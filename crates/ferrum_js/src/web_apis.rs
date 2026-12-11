@@ -1,0 +1,3134 @@
+//! Complete Browser Web APIs for `ferrum_js`:
+//! - `window`, `document`, Live DOM Elements, `style`, `classList`, Bubbling Events
+//! - `console`, `performance`, Timers (`setTimeout`/`setInterval`), `requestAnimationFrame`
+//! - `fetch` (`text()`, `json()`, `arrayBuffer()`), `localStorage`, `sessionStorage`
+//! - HTML5 `<canvas>` 2D Context (`Canvas2dContext`) & `toDataURL("image/png")`
+//! - WebGL 1.0 & WebGL 2.0 3D Programmable Shader Context (`WebGlContext`)
+//! - `WebAssembly` (`Module`, `Instance`, `Memory`, `Table`, `Global`, `instantiate`, `compile`)
+
+use crate::value::*;
+use crate::vm::{json_parse_str, JsRuntime, TimerTask, ACTIVE_JS_RUNTIME};
+use ferrum_css::values::{parse_color, CssColor};
+use ferrum_css::{element_matches_selector, parse_declarations, query_selector, query_selector_all};
+use ferrum_html::{CanvasSurface, Namespace, NodeId, NodeKind};
+use ferrum_image::RgbaImage;
+use ferrum_net::{base64, HttpRequest};
+use ferrum_render::{Canvas2dContext, PaintStyle};
+use ferrum_wasm::{
+    decode_module, validate_wasm, ExportValue, GlobalType, Limits, TableType, ValType, WasmGlobal,
+    WasmImports, WasmInstance, WasmMemory, WasmTable, WasmVal,
+};
+use ferrum_webgl::{GlslVal, WebGlContext, ALL_WEBGL_CONSTANTS};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+pub fn install_web_apis(rt: &mut JsRuntime) {
+    install_console_and_timers(rt);
+    install_window_and_storage_and_fetch(rt);
+    install_dom_and_document(rt);
+    install_canvas2d_prototype(rt);
+    install_webgl_prototype(rt);
+    install_webassembly_namespace(rt);
+}
+
+// ============================================================================
+// 1. Console, Performance, Timers & `requestAnimationFrame`
+// ============================================================================
+
+fn install_console_and_timers(rt: &mut JsRuntime) {
+    let console = rt.alloc_plain_obj();
+    rt.set_native_method(console, "log", |rt, _, args| {
+        push_console(rt, LogLevel::Log, args);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(console, "info", |rt, _, args| {
+        push_console(rt, LogLevel::Info, args);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(console, "warn", |rt, _, args| {
+        push_console(rt, LogLevel::Warn, args);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(console, "error", |rt, _, args| {
+        push_console(rt, LogLevel::Error, args);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(console, "clear", |rt, _, _| {
+        rt.console.clear();
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global("console", JsVal::Object(console));
+
+    let perf = rt.alloc_plain_obj();
+    rt.set_native_method(perf, "now", |rt, _, _| Ok(JsVal::Number(rt.now_ms())));
+    rt.set_global("performance", JsVal::Object(perf));
+
+    rt.set_global_fn("setTimeout", |rt, _, args| {
+        let Some(&JsVal::Object(cb)) = args.first() else {
+            return Ok(JsVal::Number(0.0));
+        };
+        let delay = args.get(1).map(JsVal::to_number).unwrap_or(0.0).max(0.0);
+        let id = rt.next_timer_id;
+        rt.next_timer_id += 1;
+        let fire_at = rt.now_ms() + delay;
+        rt.timers.push(TimerTask {
+            id,
+            callback: cb,
+            fire_at_ms: fire_at,
+            interval_ms: None,
+        });
+        Ok(JsVal::Number(id as f64))
+    });
+    rt.set_global_fn("clearTimeout", |rt, _, args| {
+        let id = args.first().map(JsVal::to_u32).unwrap_or(0);
+        rt.timers.retain(|t| t.id != id);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("setInterval", |rt, _, args| {
+        let Some(&JsVal::Object(cb)) = args.first() else {
+            return Ok(JsVal::Number(0.0));
+        };
+        let delay = args.get(1).map(JsVal::to_number).unwrap_or(16.0).max(4.0);
+        let id = rt.next_timer_id;
+        rt.next_timer_id += 1;
+        let fire_at = rt.now_ms() + delay;
+        rt.timers.push(TimerTask {
+            id,
+            callback: cb,
+            fire_at_ms: fire_at,
+            interval_ms: Some(delay),
+        });
+        Ok(JsVal::Number(id as f64))
+    });
+    rt.set_global_fn("clearInterval", |rt, _, args| {
+        let id = args.first().map(JsVal::to_u32).unwrap_or(0);
+        rt.timers.retain(|t| t.id != id);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("requestAnimationFrame", |rt, _, args| {
+        let Some(&JsVal::Object(cb)) = args.first() else {
+            return Ok(JsVal::Number(0.0));
+        };
+        let id = rt.next_timer_id;
+        rt.next_timer_id += 1;
+        rt.raf_queue.push((id, cb));
+        Ok(JsVal::Number(id as f64))
+    });
+    rt.set_global_fn("cancelAnimationFrame", |rt, _, args| {
+        let id = args.first().map(JsVal::to_u32).unwrap_or(0);
+        rt.raf_queue.retain(|&(rid, _)| rid != id);
+        Ok(JsVal::Undefined)
+    });
+}
+
+fn push_console(rt: &mut JsRuntime, level: LogLevel, args: &[JsVal]) {
+    let parts: Vec<String> = args.iter().map(|v| rt.format_console_val(v, 0)).collect();
+    rt.console.push(ConsoleEntry {
+        level,
+        text: parts.join(" "),
+    });
+}
+
+// ============================================================================
+// 2. Window, Location, Navigator, Storage & Fetch
+// ============================================================================
+
+fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
+    rt.set_global("devicePixelRatio", JsVal::Number(1.0));
+
+    let nav = rt.alloc_plain_obj();
+    rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
+    rt.set_prop_raw(nav, "language", JsVal::str("ru-RU"));
+    rt.set_prop_raw(nav, "platform", JsVal::str("Win64"));
+    rt.set_prop_raw(nav, "hardwareConcurrency", JsVal::Number(8.0));
+    rt.set_global("navigator", JsVal::Object(nav));
+
+    let loc = rt.alloc_plain_obj();
+    let url_str = rt.base_url.to_string();
+    let origin_str = rt.base_url.origin();
+    let proto_str = format!("{}:", rt.base_url.scheme);
+    let host_str = rt.base_url.host_header();
+    let hostname_str = rt.base_url.host.clone();
+    let path_str = rt.base_url.path.clone();
+    let search_str = rt
+        .base_url
+        .query
+        .as_ref()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let hash_str = rt
+        .base_url
+        .fragment
+        .as_ref()
+        .map(|f| format!("#{f}"))
+        .unwrap_or_default();
+
+    rt.set_prop_raw(loc, "href", JsVal::str(url_str));
+    rt.set_prop_raw(loc, "origin", JsVal::str(origin_str));
+    rt.set_prop_raw(loc, "protocol", JsVal::str(proto_str));
+    rt.set_prop_raw(loc, "host", JsVal::str(host_str));
+    rt.set_prop_raw(loc, "hostname", JsVal::str(hostname_str));
+    rt.set_prop_raw(loc, "pathname", JsVal::str(path_str));
+    rt.set_prop_raw(loc, "search", JsVal::str(search_str));
+    rt.set_prop_raw(loc, "hash", JsVal::str(hash_str));
+    rt.set_native_method(loc, "assign", |rt, _, args| {
+        if let Some(u) = args.first() {
+            rt.pending_navigation = Some(rt.val_to_string(u));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(loc, "replace", |rt, _, args| {
+        if let Some(u) = args.first() {
+            rt.pending_navigation = Some(rt.val_to_string(u));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(loc, "reload", |rt, _, _| {
+        rt.pending_reload = true;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global("location", JsVal::Object(loc));
+
+    // `localStorage` & `sessionStorage`
+    let ls = rt.alloc_plain_obj();
+    rt.set_native_method(ls, "getItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(rt
+            .local_storage
+            .get(&k)
+            .map(JsVal::str)
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(ls, "setItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let v = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.local_storage.insert(k, v);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ls, "removeItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.local_storage.remove(&k);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ls, "clear", |rt, _, _| {
+        rt.local_storage.clear();
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global("localStorage", JsVal::Object(ls));
+
+    let ss = rt.alloc_plain_obj();
+    rt.set_native_method(ss, "getItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(rt
+            .session_storage
+            .get(&k)
+            .map(JsVal::str)
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(ss, "setItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let v = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.session_storage.insert(k, v);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global("sessionStorage", JsVal::Object(ss));
+
+    rt.set_global_fn("alert", |rt, _, args| {
+        let msg = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.alerts.push(msg.clone());
+        rt.console.push(ConsoleEntry {
+            level: LogLevel::Info,
+            text: format!("[alert] {msg}"),
+        });
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("scrollTo", |rt, _, args| {
+        let x = args.first().map(JsVal::to_number).unwrap_or(0.0) as f32;
+        let y = args.get(1).map(JsVal::to_number).unwrap_or(0.0) as f32;
+        rt.scroll_pos = (x.max(0.0), y.max(0.0));
+        rt.pending_scroll = Some(rt.scroll_pos);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("scrollBy", |rt, _, args| {
+        let dx = args.first().map(JsVal::to_number).unwrap_or(0.0) as f32;
+        let dy = args.get(1).map(JsVal::to_number).unwrap_or(0.0) as f32;
+        rt.scroll_pos = ((rt.scroll_pos.0 + dx).max(0.0), (rt.scroll_pos.1 + dy).max(0.0));
+        rt.pending_scroll = Some(rt.scroll_pos);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("addEventListener", |rt, _, args| {
+        let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let Some(&JsVal::Object(cb)) = args.get(1) {
+            rt.win_listeners.entry(ev).or_default().push(cb);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("removeEventListener", |rt, _, args| {
+        let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let Some(&JsVal::Object(cb)) = args.get(1)
+            && let Some(list) = rt.win_listeners.get_mut(&ev)
+        {
+            list.retain(|&x| x != cb);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("getComputedStyle", |rt, _, args| {
+        let style_obj = rt.alloc_plain_obj();
+        if let Some(JsVal::Object(oid)) = args.first()
+            && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
+        {
+            if let Some(inline) = rt.doc.get_attribute(nid, "style") {
+                for d in parse_declarations(&inline) {
+                    rt.set_prop_raw(style_obj, &d.property, JsVal::str(&d.value));
+                }
+            }
+        }
+        rt.set_native_method(style_obj, "getPropertyValue", |rt, this, a| {
+            let k = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let v = rt.get_prop(&this, &k)?;
+            Ok(if matches!(v, JsVal::Undefined) {
+                JsVal::str("")
+            } else {
+                v
+            })
+        });
+        Ok(JsVal::Object(style_obj))
+    });
+
+    // `fetch(url, init)`
+    rt.set_global_fn("fetch", |rt, _, args| {
+        let url_raw = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let resolved = match rt.base_url.join(&url_raw) {
+            Ok(u) => u,
+            Err(e) => {
+                let err = rt.throw_str(format!("TypeError: Invalid fetch URL: {e}"));
+                let p = rt.create_promise(PromiseState::Rejected(err));
+                return Ok(JsVal::Object(p));
+            }
+        };
+
+        let mut req = HttpRequest::get(resolved);
+        if let Some(opts @ JsVal::Object(_)) = args.get(1).cloned() {
+            let m = rt.get_prop(&opts, "method")?;
+            if !m.is_nullish() {
+                req.method = rt.val_to_string(&m).to_ascii_uppercase();
+            }
+            let body = rt.get_prop(&opts, "body")?;
+            if !body.is_nullish() {
+                req.body = Some(rt.val_to_string(&body).into_bytes());
+            }
+        }
+
+        match rt.http_client.send(req) {
+            Ok(resp) => {
+                let resp_obj = rt.alloc_plain_obj();
+                let ok = (200..300).contains(&resp.status);
+                let text_body = resp.text();
+                let raw_bytes = resp.body;
+                rt.set_prop_raw(resp_obj, "ok", JsVal::Bool(ok));
+                rt.set_prop_raw(resp_obj, "status", JsVal::Number(resp.status as f64));
+                rt.set_prop_raw(resp_obj, "statusText", JsVal::str(resp.reason));
+                rt.set_prop_raw(resp_obj, "url", JsVal::str(resp.final_url.to_string()));
+                rt.set_prop_raw(resp_obj, "_text", JsVal::str(text_body));
+                let ab = rt.alloc_obj(
+                    Some(rt.object_proto),
+                    ObjectKind::ArrayBuffer(Rc::new(RefCell::new(raw_bytes))),
+                );
+                rt.set_prop_raw(resp_obj, "_ab", JsVal::Object(ab));
+
+                rt.set_native_method(resp_obj, "text", |rt, this, _| {
+                    let t = rt.get_prop(&this, "_text")?;
+                    let p = rt.create_promise(PromiseState::Fulfilled(t));
+                    Ok(JsVal::Object(p))
+                });
+                rt.set_native_method(resp_obj, "json", |rt, this, _| {
+                    let t = rt.get_prop(&this, "_text")?;
+                    let s = rt.val_to_string(&t);
+                    match json_parse_str(rt, &s) {
+                        Ok(parsed) => {
+                            let p = rt.create_promise(PromiseState::Fulfilled(parsed));
+                            Ok(JsVal::Object(p))
+                        }
+                        Err(e) => {
+                            let p = rt.create_promise(PromiseState::Rejected(e));
+                            Ok(JsVal::Object(p))
+                        }
+                    }
+                });
+                rt.set_native_method(resp_obj, "arrayBuffer", |rt, this, _| {
+                    let ab = rt.get_prop(&this, "_ab")?;
+                    let p = rt.create_promise(PromiseState::Fulfilled(ab));
+                    Ok(JsVal::Object(p))
+                });
+
+                let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(resp_obj)));
+                Ok(JsVal::Object(p))
+            }
+            Err(net_err) => {
+                let err = rt.throw_str(format!("NetworkError: {net_err}"));
+                let p = rt.create_promise(PromiseState::Rejected(err));
+                Ok(JsVal::Object(p))
+            }
+        }
+    });
+}
+
+// ============================================================================
+// 3. Live DOM (`document`, `Element`, `Node`, `style`, `classList`, `Events`)
+// ============================================================================
+
+pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
+    if let Some(&cached) = rt.dom_wrappers.get(&node_id) {
+        return JsVal::Object(cached);
+    }
+    let oid = rt.alloc_obj(Some(rt.dom_proto), ObjectKind::DomNode(node_id));
+    rt.dom_wrappers.insert(node_id, oid);
+    JsVal::Object(oid)
+}
+
+fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
+    if let JsVal::Object(oid) = val
+        && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
+    {
+        Some(nid)
+    } else {
+        None
+    }
+}
+
+fn install_dom_and_document(rt: &mut JsRuntime) {
+    let dp = rt.dom_proto;
+
+    // Element / Node prototype methods
+    rt.set_native_method(dp, "getAttribute", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(rt
+            .doc
+            .get_attribute(nid, &name)
+            .map(JsVal::str)
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(dp, "setAttribute", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let val = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            rt.doc.set_attribute(nid, &name, &val);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "removeAttribute", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            rt.doc.remove_attribute(nid, &name);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "hasAttribute", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(JsVal::Bool(rt.doc.get_attribute(nid, &name).is_some()))
+    });
+    rt.set_native_method(dp, "appendChild", |rt, this, args| {
+        let (Some(parent), Some(child_val)) = (unwrap_dom_node(rt, &this), args.first()) else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(child) = unwrap_dom_node(rt, child_val) {
+            rt.doc.append_child(parent, child);
+            rt.dom_mutated = true;
+        }
+        Ok(child_val.clone())
+    });
+    rt.set_native_method(dp, "append", |rt, this, args| {
+        let Some(parent) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        for a in args {
+            if let Some(cid) = unwrap_dom_node(rt, a) {
+                rt.doc.append_child(parent, cid);
+            } else {
+                let s = rt.val_to_string(a);
+                let tid = rt.doc.create_text(&s);
+                rt.doc.append_child(parent, tid);
+            }
+        }
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "prepend", |rt, this, args| {
+        let Some(parent) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let first = rt.doc.nodes[parent.0].first_child;
+        for a in args {
+            let cid = if let Some(c) = unwrap_dom_node(rt, a) {
+                c
+            } else {
+                let s = rt.val_to_string(a);
+                rt.doc.create_text(&s)
+            };
+            rt.doc.insert_before(parent, cid, first);
+        }
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "insertBefore", |rt, this, args| {
+        let Some(parent) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let Some(new_val) = args.first() else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(new_child) = unwrap_dom_node(rt, new_val) {
+            let ref_child = args.get(1).and_then(|v| unwrap_dom_node(rt, v));
+            rt.doc.insert_before(parent, new_child, ref_child);
+            rt.dom_mutated = true;
+        }
+        Ok(new_val.clone())
+    });
+    rt.set_native_method(dp, "removeChild", |rt, this, args| {
+        let Some(child_val) = args.first() else {
+            return Ok(JsVal::Null);
+        };
+        if let (Some(_parent), Some(child)) = (unwrap_dom_node(rt, &this), unwrap_dom_node(rt, child_val))
+        {
+            rt.doc.detach(child);
+            rt.dom_mutated = true;
+        }
+        Ok(child_val.clone())
+    });
+    rt.set_native_method(dp, "replaceChild", |rt, this, args| {
+        let (Some(parent), Some(new_v), Some(old_v)) =
+            (unwrap_dom_node(rt, &this), args.first(), args.get(1))
+        else {
+            return Ok(JsVal::Null);
+        };
+        if let (Some(new_c), Some(old_c)) = (unwrap_dom_node(rt, new_v), unwrap_dom_node(rt, old_v))
+        {
+            rt.doc.insert_before(parent, new_c, Some(old_c));
+            rt.doc.detach(old_c);
+            rt.dom_mutated = true;
+        }
+        Ok(old_v.clone())
+    });
+    rt.set_native_method(dp, "remove", |rt, this, _| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            rt.doc.detach(nid);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "cloneNode", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let deep = args.first().map(JsVal::to_bool).unwrap_or(false);
+        let cloned = rt.doc.clone_node(nid, deep);
+        Ok(wrap_dom_node(rt, cloned))
+    });
+    rt.set_native_method(dp, "querySelector", |rt, this, args| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        match query_selector(&rt.doc, root, &sel) {
+            Ok(Some(id)) => Ok(wrap_dom_node(rt, id)),
+            Ok(None) => Ok(JsVal::Null),
+            Err(e) => Err(rt.throw_str(format!("DOMException: {e}"))),
+        }
+    });
+    rt.set_native_method(dp, "querySelectorAll", |rt, this, args| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        match query_selector_all(&rt.doc, root, &sel) {
+            Ok(ids) => {
+                let items = ids.into_iter().map(|id| wrap_dom_node(rt, id)).collect();
+                Ok(JsVal::Object(rt.alloc_array(items)))
+            }
+            Err(e) => Err(rt.throw_str(format!("DOMException: {e}"))),
+        }
+    });
+    rt.set_native_method(dp, "getElementsByTagName", |rt, this, args| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let items = rt
+            .doc
+            .get_elements_by_tag_name(root, &tag)
+            .into_iter()
+            .map(|id| wrap_dom_node(rt, id))
+            .collect();
+        Ok(JsVal::Object(rt.alloc_array(items)))
+    });
+    rt.set_native_method(dp, "getElementsByClassName", |rt, this, args| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let cls = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let items = rt
+            .doc
+            .get_elements_by_class_name(root, &cls)
+            .into_iter()
+            .map(|id| wrap_dom_node(rt, id))
+            .collect();
+        Ok(JsVal::Object(rt.alloc_array(items)))
+    });
+    rt.set_native_method(dp, "matches", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(JsVal::Bool(
+            element_matches_selector(&rt.doc, nid, &sel).unwrap_or(false),
+        ))
+    });
+    rt.set_native_method(dp, "closest", |rt, this, args| {
+        let Some(mut cur) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        loop {
+            if element_matches_selector(&rt.doc, cur, &sel).unwrap_or(false) {
+                return Ok(wrap_dom_node(rt, cur));
+            }
+            let Some(p) = rt.doc.nodes[cur.0].parent else {
+                break;
+            };
+            cur = p;
+        }
+        Ok(JsVal::Null)
+    });
+    rt.set_native_method(dp, "getBoundingClientRect", |rt, this, _| {
+        let (x, y, w, h) = unwrap_dom_node(rt, &this)
+            .and_then(|nid| rt.node_bounds.get(&nid).copied())
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let vx = (x - rt.scroll_pos.0) as f64;
+        let vy = (y - rt.scroll_pos.1) as f64;
+        let wf = w as f64;
+        let hf = h as f64;
+        let rect = rt.alloc_plain_obj();
+        rt.set_prop_raw(rect, "x", JsVal::Number(vx));
+        rt.set_prop_raw(rect, "y", JsVal::Number(vy));
+        rt.set_prop_raw(rect, "left", JsVal::Number(vx));
+        rt.set_prop_raw(rect, "top", JsVal::Number(vy));
+        rt.set_prop_raw(rect, "width", JsVal::Number(wf));
+        rt.set_prop_raw(rect, "height", JsVal::Number(hf));
+        rt.set_prop_raw(rect, "right", JsVal::Number(vx + wf));
+        rt.set_prop_raw(rect, "bottom", JsVal::Number(vy + hf));
+        Ok(JsVal::Object(rect))
+    });
+    rt.set_native_method(dp, "addEventListener", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let Some(&JsVal::Object(cb)) = args.get(1) {
+            if nid == rt.doc.root() {
+                rt.doc_listeners.entry(ev).or_default().push(cb);
+            } else {
+                rt.node_listeners.entry((nid, ev)).or_default().push(cb);
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "removeEventListener", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let Some(&JsVal::Object(cb)) = args.get(1) {
+            if nid == rt.doc.root() {
+                if let Some(list) = rt.doc_listeners.get_mut(&ev) {
+                    list.retain(|&x| x != cb);
+                }
+            } else if let Some(list) = rt.node_listeners.get_mut(&(nid, ev)) {
+                list.retain(|&x| x != cb);
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "focus", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "blur", |_, _, _| Ok(JsVal::Undefined));
+
+    // `<canvas>.getContext('2d' | 'webgl' | 'webgl2')` & `<canvas>.toDataURL()`
+    rt.set_native_method(dp, "getContext", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let is_canvas = rt
+            .doc
+            .as_element(nid)
+            .map(|e| e.tag_name == "canvas")
+            .unwrap_or(false);
+        if !is_canvas {
+            return Ok(JsVal::Null);
+        }
+        let ctx_type = args
+            .first()
+            .map(|v| rt.val_to_string(v).to_ascii_lowercase())
+            .unwrap_or_default();
+        let (cw, ch) = canvas_dimensions(rt, nid);
+
+        match ctx_type.as_str() {
+            "2d" => {
+                if !rt.canvas2d_map.contains_key(&nid) {
+                    rt.canvas2d_map.insert(nid, Canvas2dContext::new(cw, ch));
+                }
+                let ctx_obj = rt.alloc_obj(Some(rt.canvas2d_proto), ObjectKind::Canvas2D(nid));
+                rt.set_prop_raw(ctx_obj, "canvas", this);
+                Ok(JsVal::Object(ctx_obj))
+            }
+            "webgl" | "experimental-webgl" | "webgl2" => {
+                if !rt.webgl_map.contains_key(&nid) {
+                    rt.webgl_map.insert(nid, WebGlContext::new(cw, ch));
+                }
+                let gl_obj = rt.alloc_obj(Some(rt.webgl_proto), ObjectKind::WebGL(nid));
+                rt.set_prop_raw(gl_obj, "canvas", this);
+                Ok(JsVal::Object(gl_obj))
+            }
+            _ => Ok(JsVal::Null),
+        }
+    });
+    rt.set_native_method(dp, "toDataURL", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::str("data:,"));
+        };
+        let surf = rt
+            .doc
+            .canvas_surfaces
+            .get(&nid)
+            .cloned()
+            .unwrap_or_else(|| CanvasSurface::new(1, 1));
+        let img = RgbaImage {
+            width: surf.width,
+            height: surf.height,
+            data: surf.rgba,
+        };
+        let png = img.encode_png();
+        Ok(JsVal::str(format!(
+            "data:image/png;base64,{}",
+            base64::encode(&png)
+        )))
+    });
+
+    // `document` object wrapping `NodeId(0)`
+    let JsVal::Object(doc_obj) = wrap_dom_node(rt, rt.doc.root()) else {
+        unreachable!()
+    };
+    rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
+    rt.set_native_method(doc_obj, "getElementById", |rt, _, args| {
+        let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(rt
+            .doc
+            .get_element_by_id(&id)
+            .map(|nid| wrap_dom_node(rt, nid))
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(doc_obj, "createElement", |rt, _, args| {
+        let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_else(|| String::from("div"));
+        let ns = if tag.eq_ignore_ascii_case("svg") {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(doc_obj, "createElementNS", |rt, _, args| {
+        let ns_uri = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_else(|| String::from("div"));
+        let ns = if ns_uri.contains("svg") {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(doc_obj, "createTextNode", |rt, _, args| {
+        let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let nid = rt.doc.create_text(&txt);
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(doc_obj, "createDocumentFragment", |rt, _, _| {
+        let nid = rt.doc.create_fragment();
+        Ok(wrap_dom_node(rt, nid))
+    });
+
+    rt.set_global("document", JsVal::Object(doc_obj));
+}
+
+pub fn get_dom_node_prop(
+    rt: &mut JsRuntime,
+    nid: NodeId,
+    key: &str,
+) -> Option<Result<JsVal, JsVal>> {
+    if nid == rt.doc.root() {
+        match key {
+            "body" => {
+                return Some(Ok(rt
+                    .doc
+                    .body()
+                    .map(|id| wrap_dom_node(rt, id))
+                    .unwrap_or(JsVal::Null)));
+            }
+            "head" => {
+                return Some(Ok(rt
+                    .doc
+                    .head()
+                    .map(|id| wrap_dom_node(rt, id))
+                    .unwrap_or(JsVal::Null)));
+            }
+            "documentElement" => {
+                return Some(Ok(rt
+                    .doc
+                    .document_element()
+                    .map(|id| wrap_dom_node(rt, id))
+                    .unwrap_or(JsVal::Null)));
+            }
+            "title" => {
+                return Some(Ok(JsVal::str(rt.doc.title().unwrap_or_default())));
+            }
+            "cookie" => {
+                let c = rt
+                    .http_client
+                    .cookies
+                    .cookie_header_for(&rt.base_url)
+                    .unwrap_or_default();
+                return Some(Ok(JsVal::str(c)));
+            }
+            _ => {}
+        }
+    }
+
+    match key {
+        "nodeType" => {
+            let nt = match &rt.doc.nodes[nid.0].kind {
+                NodeKind::Element(_) => 1.0,
+                NodeKind::Text(_) => 3.0,
+                NodeKind::Comment(_) => 8.0,
+                NodeKind::Document => 9.0,
+                NodeKind::DocumentFragment => 11.0,
+                NodeKind::Doctype(_) => 10.0,
+            };
+            Some(Ok(JsVal::Number(nt)))
+        }
+        "tagName" | "nodeName" => {
+            let name = match &rt.doc.nodes[nid.0].kind {
+                NodeKind::Element(el) => el.tag_name.to_ascii_uppercase(),
+                NodeKind::Text(_) => String::from("#text"),
+                NodeKind::Document => String::from("#document"),
+                _ => String::new(),
+            };
+            Some(Ok(JsVal::str(name)))
+        }
+        "id" => Some(Ok(JsVal::str(
+            rt.doc
+                .as_element(nid)
+                .and_then(|e| e.id.clone())
+                .unwrap_or_default(),
+        ))),
+        "className" => Some(Ok(JsVal::str(
+            rt.doc.get_attribute(nid, "class").unwrap_or_default(),
+        ))),
+        "textContent" | "innerText" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
+        "innerHTML" => Some(Ok(JsVal::str(rt.doc.inner_html(nid)))),
+        "outerHTML" => Some(Ok(JsVal::str(rt.doc.outer_html(nid)))),
+        "value" => Some(Ok(JsVal::str(
+            rt.doc
+                .as_element(nid)
+                .map(|e| e.input_value.clone())
+                .unwrap_or_default(),
+        ))),
+        "checked" => Some(Ok(JsVal::Bool(
+            rt.doc.as_element(nid).map(|e| e.checked).unwrap_or(false),
+        ))),
+        "disabled" => Some(Ok(JsVal::Bool(
+            rt.doc.as_element(nid).map(|e| e.disabled).unwrap_or(false),
+        ))),
+        "href" | "src" | "type" | "name" | "placeholder" => Some(Ok(JsVal::str(
+            rt.doc.get_attribute(nid, key).unwrap_or_default(),
+        ))),
+        "width" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("canvas") {
+                Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).0 as f64)))
+            } else {
+                let w = rt.node_bounds.get(&nid).map(|b| b.2).unwrap_or(0.0);
+                Some(Ok(JsVal::Number(w as f64)))
+            }
+        }
+        "height" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("canvas") {
+                Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).1 as f64)))
+            } else {
+                let h = rt.node_bounds.get(&nid).map(|b| b.3).unwrap_or(0.0);
+                Some(Ok(JsVal::Number(h as f64)))
+            }
+        }
+        "clientWidth" | "offsetWidth" => {
+            let w = rt
+                .node_bounds
+                .get(&nid)
+                .map(|b| b.2)
+                .unwrap_or_else(|| canvas_dimensions(rt, nid).0 as f32);
+            Some(Ok(JsVal::Number(w as f64)))
+        }
+        "clientHeight" | "offsetHeight" => {
+            let h = rt
+                .node_bounds
+                .get(&nid)
+                .map(|b| b.3)
+                .unwrap_or_else(|| canvas_dimensions(rt, nid).1 as f32);
+            Some(Ok(JsVal::Number(h as f64)))
+        }
+        "parentNode" | "parentElement" => Some(Ok(rt.doc.nodes[nid.0]
+            .parent
+            .map(|p| wrap_dom_node(rt, p))
+            .unwrap_or(JsVal::Null))),
+        "firstChild" => Some(Ok(rt.doc.nodes[nid.0]
+            .first_child
+            .map(|c| wrap_dom_node(rt, c))
+            .unwrap_or(JsVal::Null))),
+        "lastChild" => Some(Ok(rt.doc.nodes[nid.0]
+            .last_child
+            .map(|c| wrap_dom_node(rt, c))
+            .unwrap_or(JsVal::Null))),
+        "nextSibling" => Some(Ok(rt.doc.nodes[nid.0]
+            .next_sibling
+            .map(|c| wrap_dom_node(rt, c))
+            .unwrap_or(JsVal::Null))),
+        "previousSibling" => Some(Ok(rt.doc.nodes[nid.0]
+            .prev_sibling
+            .map(|c| wrap_dom_node(rt, c))
+            .unwrap_or(JsVal::Null))),
+        "firstElementChild" => {
+            let c = rt.doc.element_children(nid).into_iter().next();
+            Some(Ok(c.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
+        }
+        "lastElementChild" => {
+            let c = rt.doc.element_children(nid).into_iter().last();
+            Some(Ok(c.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
+        }
+        "children" => {
+            let kids: Vec<JsVal> = rt
+                .doc
+                .element_children(nid)
+                .into_iter()
+                .map(|id| wrap_dom_node(rt, id))
+                .collect();
+            Some(Ok(JsVal::Object(rt.alloc_array(kids))))
+        }
+        "childNodes" => {
+            let kids: Vec<JsVal> = rt
+                .doc
+                .children(nid)
+                .into_iter()
+                .map(|id| wrap_dom_node(rt, id))
+                .collect();
+            Some(Ok(JsVal::Object(rt.alloc_array(kids))))
+        }
+        "style" => {
+            let st_obj = rt.alloc_obj(Some(rt.object_proto), ObjectKind::DomStyle(nid));
+            Some(Ok(JsVal::Object(st_obj)))
+        }
+        "classList" => Some(Ok(create_class_list_obj(rt, nid))),
+        "dataset" => {
+            let ds = rt.alloc_plain_obj();
+            if let Some(el) = rt.doc.as_element(nid).cloned() {
+                for (k, v) in el.attributes {
+                    if let Some(rest) = k.strip_prefix("data-") {
+                        rt.set_prop_raw(ds, &kebab_to_camel(rest), JsVal::str(v));
+                    }
+                }
+            }
+            Some(Ok(JsVal::Object(ds)))
+        }
+        _ => None,
+    }
+}
+
+pub fn set_dom_node_prop(
+    rt: &mut JsRuntime,
+    nid: NodeId,
+    key: &str,
+    val: JsVal,
+) -> Result<bool, JsVal> {
+    if nid == rt.doc.root() {
+        match key {
+            "title" => {
+                let s = rt.val_to_string(&val);
+                rt.doc.set_title(&s);
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
+            "cookie" => {
+                let s = rt.val_to_string(&val);
+                rt.http_client.cookies.store_from_header(&rt.base_url, &s);
+                return Ok(true);
+            }
+            _ => {}
+        }
+    }
+
+    // Event property assignment e.g. `btn.onclick = (e) => ...`
+    if let Some(ev_name) = key.strip_prefix("on") {
+        let ev = ev_name.to_ascii_lowercase();
+        if let JsVal::Object(fn_id) = val
+            && matches!(rt.heap[fn_id.0].kind, ObjectKind::Function(_))
+        {
+            if nid == rt.doc.root() {
+                rt.doc_listeners.insert(ev, vec![fn_id]);
+            } else {
+                rt.node_listeners.insert((nid, ev), vec![fn_id]);
+            }
+            return Ok(true);
+        } else if val.is_nullish() {
+            rt.node_listeners.remove(&(nid, ev));
+            return Ok(true);
+        }
+    }
+
+    match key {
+        "id" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, "id", &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "className" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, "class", &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "textContent" | "innerText" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_text_content(nid, &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "innerHTML" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_inner_html(nid, &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "value" => {
+            let s = rt.val_to_string(&val);
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                el.input_value = s;
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "checked" => {
+            let b = val.to_bool();
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                el.checked = b;
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "disabled" => {
+            let b = val.to_bool();
+            if b {
+                rt.doc.set_attribute(nid, "disabled", "");
+            } else {
+                rt.doc.remove_attribute(nid, "disabled");
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "href" | "src" | "placeholder" | "type" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, key, &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "width" | "height" => {
+            let num = val.to_u32().clamp(1, 4096);
+            rt.doc.set_attribute(nid, key, &num.to_string());
+            let (cw, ch) = canvas_dimensions(rt, nid);
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.resize(cw, ch);
+            }
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.resize(cw, ch);
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+pub fn get_dom_style_prop(rt: &mut JsRuntime, nid: NodeId, key: &str) -> JsVal {
+    if key == "cssText" {
+        return JsVal::str(rt.doc.get_attribute(nid, "style").unwrap_or_default());
+    }
+    let css_prop = camel_to_kebab(key);
+    if let Some(raw) = rt.doc.get_attribute(nid, "style") {
+        for d in parse_declarations(&raw) {
+            if d.property == css_prop {
+                return JsVal::str(d.value);
+            }
+        }
+    }
+    JsVal::str("")
+}
+
+pub fn set_dom_style_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVal) {
+    let val_str = rt.val_to_string(val);
+    if key == "cssText" {
+        rt.doc.set_attribute(nid, "style", &val_str);
+        rt.dom_mutated = true;
+        return;
+    }
+    let css_prop = camel_to_kebab(key);
+    let existing = rt.doc.get_attribute(nid, "style").unwrap_or_default();
+    let mut decls = parse_declarations(&existing);
+    decls.retain(|d| d.property != css_prop);
+    if !val_str.trim().is_empty() {
+        decls.push(ferrum_css::Declaration {
+            property: css_prop,
+            value: val_str,
+            important: false,
+        });
+    }
+    let serialized: Vec<String> = decls
+        .into_iter()
+        .map(|d| {
+            if d.important {
+                format!("{}: {} !important", d.property, d.value)
+            } else {
+                format!("{}: {}", d.property, d.value)
+            }
+        })
+        .collect();
+    rt.doc.set_attribute(nid, "style", &serialized.join("; "));
+    rt.dom_mutated = true;
+}
+
+fn create_class_list_obj(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
+    let cl = rt.alloc_obj(Some(rt.object_proto), ObjectKind::DomClassList(nid));
+    rt.set_native_method(cl, "add", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::DomClassList(nid) = rt.heap[oid.0].kind
+        {
+            let mut classes = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.classes.clone())
+                .unwrap_or_default();
+            for a in args {
+                let c = rt.val_to_string(a);
+                if !c.is_empty() && !classes.contains(&c) {
+                    classes.push(c);
+                }
+            }
+            rt.doc.set_attribute(nid, "class", &classes.join(" "));
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cl, "remove", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::DomClassList(nid) = rt.heap[oid.0].kind
+        {
+            let mut classes = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.classes.clone())
+                .unwrap_or_default();
+            for a in args {
+                let c = rt.val_to_string(a);
+                classes.retain(|x| x != &c);
+            }
+            rt.doc.set_attribute(nid, "class", &classes.join(" "));
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cl, "toggle", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::DomClassList(nid) = rt.heap[oid.0].kind
+        {
+            let c = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let mut classes = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.classes.clone())
+                .unwrap_or_default();
+            let present = if let Some(force) = args.get(1).map(JsVal::to_bool) {
+                if force {
+                    if !classes.contains(&c) {
+                        classes.push(c);
+                    }
+                    true
+                } else {
+                    classes.retain(|x| x != &c);
+                    false
+                }
+            } else if classes.contains(&c) {
+                classes.retain(|x| x != &c);
+                false
+            } else {
+                classes.push(c);
+                true
+            };
+            rt.doc.set_attribute(nid, "class", &classes.join(" "));
+            rt.dom_mutated = true;
+            return Ok(JsVal::Bool(present));
+        }
+        Ok(JsVal::Bool(false))
+    });
+    rt.set_native_method(cl, "contains", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::DomClassList(nid) = rt.heap[oid.0].kind
+        {
+            let c = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            return Ok(JsVal::Bool(
+                rt.doc
+                    .as_element(nid)
+                    .map(|e| e.has_class(&c))
+                    .unwrap_or(false),
+            ));
+        }
+        Ok(JsVal::Bool(false))
+    });
+    JsVal::Object(cl)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DomEventInit {
+    pub event_type: String,
+    pub client_x: f32,
+    pub client_y: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub button: i32,
+    pub buttons: i32,
+    pub delta_y: f32,
+    pub key: String,
+    pub code: String,
+    pub key_code: u32,
+    pub ctrl_key: bool,
+    pub shift_key: bool,
+    pub alt_key: bool,
+    pub bubbles: bool,
+}
+
+/// Dispatches a DOM event at `target` (or `window` if `target == None`), bubbling up
+/// through ancestors -> `document` -> `window`. Returns `true` if `preventDefault()` was called.
+pub fn dispatch_dom_event(
+    rt: &mut JsRuntime,
+    target: Option<NodeId>,
+    init: DomEventInit,
+) -> bool {
+    rt.step_budget = 1_500_000;
+    let ev_obj = rt.alloc_plain_obj();
+    rt.set_prop_raw(ev_obj, "type", JsVal::str(&init.event_type));
+    rt.set_prop_raw(ev_obj, "clientX", JsVal::Number(init.client_x as f64));
+    rt.set_prop_raw(ev_obj, "clientY", JsVal::Number(init.client_y as f64));
+    rt.set_prop_raw(ev_obj, "offsetX", JsVal::Number(init.offset_x as f64));
+    rt.set_prop_raw(ev_obj, "offsetY", JsVal::Number(init.offset_y as f64));
+    rt.set_prop_raw(ev_obj, "button", JsVal::Number(init.button as f64));
+    rt.set_prop_raw(ev_obj, "buttons", JsVal::Number(init.buttons as f64));
+    rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
+    rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
+    rt.set_prop_raw(ev_obj, "code", JsVal::str(&init.code));
+    rt.set_prop_raw(ev_obj, "keyCode", JsVal::Number(init.key_code as f64));
+    rt.set_prop_raw(ev_obj, "ctrlKey", JsVal::Bool(init.ctrl_key));
+    rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
+    rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
+    rt.set_prop_raw(ev_obj, "defaultPrevented", JsVal::Bool(false));
+    rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+
+    let target_js = match target {
+        Some(nid) => wrap_dom_node(rt, nid),
+        None => JsVal::Object(rt.global_obj),
+    };
+    rt.set_prop_raw(ev_obj, "target", target_js);
+
+    rt.set_native_method(ev_obj, "preventDefault", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ev_obj, "stopPropagation", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    let ev_val = JsVal::Object(ev_obj);
+
+    if let Some(start_node) = target {
+        let mut path = vec![start_node];
+        if init.bubbles {
+            path.extend(rt.doc.ancestors(start_node));
+        }
+
+        for nid in path {
+            let cur_js = wrap_dom_node(rt, nid);
+            rt.set_prop_raw(ev_obj, "currentTarget", cur_js.clone());
+
+            // Inline HTML handler attribute e.g. `onclick="doSomething()"`
+            let inline_attr = format!("on{}", init.event_type);
+            if let Some(code) = rt.doc.get_attribute(nid, &inline_attr) {
+                let wrapped = format!("(function(event) {{ {code} }})");
+                if let Ok(fn_val) = rt.eval_script(&wrapped)
+                    && let JsVal::Object(fn_id) = fn_val
+                {
+                    let _ = rt.call_function(fn_id, cur_js.clone(), &[ev_val.clone()]);
+                }
+            }
+
+            let cbs = if nid == rt.doc.root() {
+                rt.doc_listeners
+                    .get(&init.event_type)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                rt.node_listeners
+                    .get(&(nid, init.event_type.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            for cb in cbs {
+                if let Err(err) = rt.call_function(cb, cur_js.clone(), &[ev_val.clone()]) {
+                    let msg = rt.format_console_val(&err, 0);
+                    rt.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: format!("Event Error: {msg}"),
+                    });
+                }
+            }
+
+            if rt
+                .get_prop(&ev_val, "_stopped")
+                .map(|v| v.to_bool())
+                .unwrap_or(false)
+            {
+                break;
+            }
+        }
+    }
+
+    // Window-level listeners
+    let stopped = rt
+        .get_prop(&ev_val, "_stopped")
+        .map(|v| v.to_bool())
+        .unwrap_or(false);
+    if !stopped && (target.is_none() || init.bubbles) {
+        let win_val = JsVal::Object(rt.global_obj);
+        rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
+        if let Some(cbs) = rt.win_listeners.get(&init.event_type).cloned() {
+            for cb in cbs {
+                let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
+            }
+        }
+    }
+
+    rt.drain_microtasks();
+    rt.get_prop(&ev_val, "defaultPrevented")
+        .map(|v| v.to_bool())
+        .unwrap_or(false)
+}
+
+// ============================================================================
+// 4. HTML5 `<canvas>` 2D Rendering Context Bindings
+// ============================================================================
+
+fn canvas_dimensions(rt: &JsRuntime, nid: NodeId) -> (u32, u32) {
+    if let Some(s) = rt.doc.canvas_surfaces.get(&nid) {
+        return (s.width, s.height);
+    }
+    let w = rt
+        .doc
+        .get_attribute(nid, "width")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(300);
+    let h = rt
+        .doc
+        .get_attribute(nid, "height")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(150);
+    (w.clamp(1, 4096), h.clamp(1, 4096))
+}
+
+fn sync_canvas2d_to_dom(rt: &mut JsRuntime, nid: NodeId) {
+    if let Some(c2d) = rt.canvas2d_map.get(&nid) {
+        let surf = rt
+            .doc
+            .canvas_surfaces
+            .entry(nid)
+            .or_insert_with(|| CanvasSurface::new(c2d.surface.width, c2d.surface.height));
+        surf.width = c2d.surface.width;
+        surf.height = c2d.surface.height;
+        surf.rgba.clear();
+        surf.rgba.extend_from_slice(&c2d.surface.data);
+    }
+}
+
+fn unwrap_c2d(rt: &JsRuntime, this: &JsVal) -> Option<NodeId> {
+    if let JsVal::Object(oid) = this
+        && let ObjectKind::Canvas2D(nid) = rt.heap[oid.0].kind
+    {
+        Some(nid)
+    } else {
+        None
+    }
+}
+
+pub fn get_canvas2d_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> Option<JsVal> {
+    let c2d = rt.canvas2d_map.get(&nid)?;
+    match key {
+        "lineWidth" => Some(JsVal::Number(c2d.state.line_width as f64)),
+        "globalAlpha" => Some(JsVal::Number(c2d.state.global_alpha as f64)),
+        "textAlign" => Some(JsVal::str(&c2d.state.text_align)),
+        "font" => Some(JsVal::str(format!(
+            "{}px {}",
+            c2d.state.font_size, c2d.state.font_family
+        ))),
+        _ => None,
+    }
+}
+
+pub fn set_canvas2d_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVal) -> bool {
+    match key {
+        "fillStyle" | "strokeStyle" => {
+            let paint = if let JsVal::Object(oid) = val
+                && let ObjectKind::CanvasGradient(grad) = rt.heap[oid.0].kind.clone()
+            {
+                grad
+            } else {
+                let s = rt.val_to_string(val);
+                let c = parse_color(&s, CssColor::BLACK).unwrap_or(CssColor::BLACK);
+                PaintStyle::Solid(c.to_rgba_array())
+            };
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                if key == "fillStyle" {
+                    c2d.state.fill_style = paint;
+                } else {
+                    c2d.state.stroke_style = paint;
+                }
+            }
+            true
+        }
+        "lineWidth" => {
+            let w = val.to_number() as f32;
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.state.line_width = w.max(0.1);
+            }
+            true
+        }
+        "globalAlpha" => {
+            let a = (val.to_number() as f32).clamp(0.0, 1.0);
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.state.global_alpha = a;
+            }
+            true
+        }
+        "font" => {
+            let s = rt.val_to_string(val);
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.set_font(&s);
+            }
+            true
+        }
+        "textAlign" => {
+            let s = rt.val_to_string(val);
+            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+                c2d.state.text_align = s;
+            }
+            true
+        }
+        "lineCap" | "lineJoin" | "textBaseline" | "shadowColor" | "shadowBlur" => true,
+        _ => false,
+    }
+}
+
+fn install_canvas2d_prototype(rt: &mut JsRuntime) {
+    let cp = rt.canvas2d_proto;
+    rt.set_native_method(cp, "save", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.save();
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "restore", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.restore();
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "translate", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.translate(f_arg(a, 0), f_arg(a, 1));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "scale", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.scale(f_arg(a, 0), f_arg(a, 1));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "rotate", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.rotate(f_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "setTransform", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            if a.is_empty() {
+                c.reset_transform();
+            } else {
+                c.set_transform(
+                    f_arg(a, 0),
+                    f_arg(a, 1),
+                    f_arg(a, 2),
+                    f_arg(a, 3),
+                    f_arg(a, 4),
+                    f_arg(a, 5),
+                );
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "resetTransform", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.reset_transform();
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "clearRect", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.clear_rect(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "fillRect", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.fill_rect(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "strokeRect", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.stroke_rect(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "beginPath", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.begin_path();
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "closePath", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.close_path();
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "moveTo", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.move_to(f_arg(a, 0), f_arg(a, 1));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "lineTo", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.line_to(f_arg(a, 0), f_arg(a, 1));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "rect", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.rect(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "quadraticCurveTo", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.quadratic_curve_to(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "bezierCurveTo", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            c.bezier_curve_to(
+                f_arg(a, 0),
+                f_arg(a, 1),
+                f_arg(a, 2),
+                f_arg(a, 3),
+                f_arg(a, 4),
+                f_arg(a, 5),
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "arc", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get_mut(&nid)
+        {
+            let ccw = a.get(5).map(JsVal::to_bool).unwrap_or(false);
+            c.arc(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3), f_arg(a, 4), ccw);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "fill", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.fill();
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "stroke", |rt, this, _| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.stroke();
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "fillText", |rt, this, a| {
+        if let Some(nid) = unwrap_c2d(rt, &this) {
+            let txt = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let x = f_arg(a, 1);
+            let y = f_arg(a, 2);
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.fill_text(&mut rt.fonts, &txt, x, y);
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "measureText", |rt, this, a| {
+        let txt = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let w = if let Some(nid) = unwrap_c2d(rt, &this)
+            && let Some(c) = rt.canvas2d_map.get(&nid)
+        {
+            rt.fonts.measure_text(
+                &txt,
+                &c.state.font_family,
+                c.state.font_size,
+                c.state.font_weight,
+                c.state.font_italic,
+                0.0,
+            )
+        } else {
+            0.0
+        };
+        let m = rt.alloc_plain_obj();
+        rt.set_prop_raw(m, "width", JsVal::Number(w as f64));
+        Ok(JsVal::Object(m))
+    });
+    rt.set_native_method(cp, "createLinearGradient", |rt, _, a| {
+        let grad = PaintStyle::LinearGradient {
+            x0: f_arg(a, 0),
+            y0: f_arg(a, 1),
+            x1: f_arg(a, 2),
+            y1: f_arg(a, 3),
+            stops: Vec::new(),
+        };
+        Ok(create_gradient_obj(rt, grad))
+    });
+    rt.set_native_method(cp, "createRadialGradient", |rt, _, a| {
+        let grad = PaintStyle::RadialGradient {
+            x0: f_arg(a, 0),
+            y0: f_arg(a, 1),
+            r0: f_arg(a, 2),
+            x1: f_arg(a, 3),
+            y1: f_arg(a, 4),
+            r1: f_arg(a, 5),
+            stops: Vec::new(),
+        };
+        Ok(create_gradient_obj(rt, grad))
+    });
+    rt.set_native_method(cp, "createImageData", |rt, _, a| {
+        let w = a.first().map(JsVal::to_u32).unwrap_or(1).clamp(1, 4096);
+        let h = a.get(1).map(JsVal::to_u32).unwrap_or(1).clamp(1, 4096);
+        Ok(alloc_image_data_obj(rt, w, h, vec![0u8; (w as usize) * (h as usize) * 4]))
+    });
+    rt.set_native_method(cp, "getImageData", |rt, this, a| {
+        let Some(nid) = unwrap_c2d(rt, &this) else {
+            return Err(rt.throw_str("Invalid Canvas2D context"));
+        };
+        let sx = a.first().map(JsVal::to_i32).unwrap_or(0);
+        let sy = a.get(1).map(JsVal::to_i32).unwrap_or(0);
+        let sw = a.get(2).map(JsVal::to_u32).unwrap_or(1).clamp(1, 4096);
+        let sh = a.get(3).map(JsVal::to_u32).unwrap_or(1).clamp(1, 4096);
+        let data = rt
+            .canvas2d_map
+            .get(&nid)
+            .map(|c| c.get_image_data(sx, sy, sw, sh))
+            .unwrap_or_else(|| vec![0u8; (sw as usize) * (sh as usize) * 4]);
+        Ok(alloc_image_data_obj(rt, sw, sh, data))
+    });
+    rt.set_native_method(cp, "putImageData", |rt, this, a| {
+        let Some(nid) = unwrap_c2d(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let Some(img_data) = a.first().cloned() else {
+            return Ok(JsVal::Undefined);
+        };
+        let dx = a.get(1).map(JsVal::to_i32).unwrap_or(0);
+        let dy = a.get(2).map(JsVal::to_i32).unwrap_or(0);
+        let w = rt.get_prop(&img_data, "width")?.to_u32();
+        let h = rt.get_prop(&img_data, "height")?.to_u32();
+        let arr_val = rt.get_prop(&img_data, "data")?;
+        if let Some(bytes) = rt.extract_buffer_source(&arr_val) {
+            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                c.put_image_data(&bytes, w, h, dx, dy);
+            }
+            sync_canvas2d_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+}
+
+fn create_gradient_obj(rt: &mut JsRuntime, grad: PaintStyle) -> JsVal {
+    let gid = rt.alloc_obj(Some(rt.object_proto), ObjectKind::CanvasGradient(grad));
+    rt.set_native_method(gid, "addColorStop", |rt, this, a| {
+        let offset = (f_arg(a, 0)).clamp(0.0, 1.0);
+        let col_str = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let col = parse_color(&col_str, CssColor::BLACK)
+            .unwrap_or(CssColor::BLACK)
+            .to_rgba_array();
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::CanvasGradient(g) = &mut rt.heap[oid.0].kind
+        {
+            match g {
+                PaintStyle::LinearGradient { stops, .. }
+                | PaintStyle::RadialGradient { stops, .. } => {
+                    stops.push((offset, col));
+                    stops.sort_by(|x, y| x.0.total_cmp(&y.0));
+                }
+                _ => {}
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    JsVal::Object(gid)
+}
+
+fn alloc_image_data_obj(rt: &mut JsRuntime, w: u32, h: u32, bytes: Vec<u8>) -> JsVal {
+    let len = bytes.len();
+    let ta = rt.alloc_obj(
+        Some(rt.typed_array_proto),
+        ObjectKind::TypedArray {
+            kind: TypedKind::Uint8Clamped,
+            buffer: Rc::new(RefCell::new(bytes)),
+            byte_offset: 0,
+            length: len,
+        },
+    );
+    let obj = rt.alloc_plain_obj();
+    rt.set_prop_raw(obj, "width", JsVal::Number(w as f64));
+    rt.set_prop_raw(obj, "height", JsVal::Number(h as f64));
+    rt.set_prop_raw(obj, "data", JsVal::Object(ta));
+    JsVal::Object(obj)
+}
+
+// ============================================================================
+// 5. WebGL 1.0 & WebGL 2.0 Programmable 3D Context Bindings
+// ============================================================================
+
+fn unwrap_gl(rt: &JsRuntime, this: &JsVal) -> Option<NodeId> {
+    if let JsVal::Object(oid) = this
+        && let ObjectKind::WebGL(nid) = rt.heap[oid.0].kind
+    {
+        Some(nid)
+    } else {
+        None
+    }
+}
+
+fn unwrap_gl_res(rt: &JsRuntime, val: Option<&JsVal>) -> Option<u32> {
+    if let Some(JsVal::Object(oid)) = val
+        && let ObjectKind::WebGLResource { gl_id, .. } = rt.heap[oid.0].kind
+    {
+        Some(gl_id)
+    } else {
+        val.and_then(|v| {
+            if matches!(v, JsVal::Number(_)) {
+                Some(v.to_u32())
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn wrap_gl_res(rt: &mut JsRuntime, kind: &'static str, gl_id: u32) -> JsVal {
+    let oid = rt.alloc_obj(
+        Some(rt.object_proto),
+        ObjectKind::WebGLResource { kind, gl_id },
+    );
+    JsVal::Object(oid)
+}
+
+fn sync_webgl_to_dom(rt: &mut JsRuntime, nid: NodeId) {
+    if let Some(gl) = rt.webgl_map.get(&nid) {
+        let surf = rt
+            .doc
+            .canvas_surfaces
+            .entry(nid)
+            .or_insert_with(|| CanvasSurface::new(gl.width, gl.height));
+        surf.width = gl.width;
+        surf.height = gl.height;
+        surf.rgba.clear();
+        surf.rgba.extend_from_slice(&gl.color_buffer);
+    }
+}
+
+pub fn get_webgl_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> Option<JsVal> {
+    let gl = rt.webgl_map.get(&nid)?;
+    match key {
+        "drawingBufferWidth" => Some(JsVal::Number(gl.width as f64)),
+        "drawingBufferHeight" => Some(JsVal::Number(gl.height as f64)),
+        _ => None,
+    }
+}
+
+fn install_webgl_prototype(rt: &mut JsRuntime) {
+    let gp = rt.webgl_proto;
+
+    // Attach all standard WebGL GL_* constants onto prototype AND global constructors
+    let gl_ctor = rt.alloc_plain_obj();
+    rt.set_prop_raw(gl_ctor, "prototype", JsVal::Object(gp));
+    for &(cname, cval) in ALL_WEBGL_CONSTANTS {
+        rt.set_prop_raw(gp, cname, JsVal::Number(cval as f64));
+        rt.set_prop_raw(gl_ctor, cname, JsVal::Number(cval as f64));
+    }
+    rt.set_global("WebGLRenderingContext", JsVal::Object(gl_ctor));
+    rt.set_global("WebGL2RenderingContext", JsVal::Object(gl_ctor));
+
+    rt.set_native_method(gp, "getContextAttributes", |rt, _, _| {
+        let attrs = rt.alloc_plain_obj();
+        rt.set_prop_raw(attrs, "alpha", JsVal::Bool(true));
+        rt.set_prop_raw(attrs, "depth", JsVal::Bool(true));
+        rt.set_prop_raw(attrs, "stencil", JsVal::Bool(false));
+        rt.set_prop_raw(attrs, "antialias", JsVal::Bool(true));
+        Ok(JsVal::Object(attrs))
+    });
+    rt.set_native_method(gp, "getExtension", |rt, this, a| {
+        let name = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        match name.as_str() {
+            "OES_element_index_uint" | "OES_standard_derivatives" | "OES_texture_float" => {
+                Ok(JsVal::Object(rt.alloc_plain_obj()))
+            }
+            "OES_vertex_array_object" => {
+                let ext = rt.alloc_plain_obj();
+                rt.set_prop_raw(ext, "_gl", this);
+                rt.set_native_method(ext, "createVertexArrayOES", |rt, t, _| {
+                    let g = rt.get_prop(&t, "_gl")?;
+                    let fn_v = rt.get_prop(&g, "createVertexArray")?;
+                    if let JsVal::Object(fid) = fn_v {
+                        rt.call_function(fid, g, &[])
+                    } else {
+                        Ok(JsVal::Null)
+                    }
+                });
+                rt.set_native_method(ext, "bindVertexArrayOES", |rt, t, args| {
+                    let g = rt.get_prop(&t, "_gl")?;
+                    let fn_v = rt.get_prop(&g, "bindVertexArray")?;
+                    if let JsVal::Object(fid) = fn_v {
+                        rt.call_function(fid, g, args)
+                    } else {
+                        Ok(JsVal::Undefined)
+                    }
+                });
+                Ok(JsVal::Object(ext))
+            }
+            _ => Ok(JsVal::Null),
+        }
+    });
+    rt.set_native_method(gp, "getSupportedExtensions", |rt, _, _| {
+        let exts = vec![
+            JsVal::str("OES_element_index_uint"),
+            JsVal::str("OES_vertex_array_object"),
+            JsVal::str("OES_texture_float"),
+        ];
+        Ok(JsVal::Object(rt.alloc_array(exts)))
+    });
+    rt.set_native_method(gp, "getParameter", |rt, this, a| {
+        let pname = u_arg(a, 0);
+        match pname {
+            ferrum_webgl::VENDOR => Ok(JsVal::str("Ferrum Browser Project")),
+            ferrum_webgl::RENDERER => Ok(JsVal::str("Ferrum Pure-Rust x64 Programmable WebGL 2.0")),
+            ferrum_webgl::VERSION => Ok(JsVal::str("WebGL 2.0 (Ferrum 0.1 x64)")),
+            ferrum_webgl::SHADING_LANGUAGE_VERSION => Ok(JsVal::str("WebGL GLSL ES 3.00")),
+            ferrum_webgl::MAX_TEXTURE_SIZE => Ok(JsVal::Number(4096.0)),
+            ferrum_webgl::MAX_VERTEX_ATTRIBS => Ok(JsVal::Number(16.0)),
+            ferrum_webgl::MAX_TEXTURE_IMAGE_UNITS => Ok(JsVal::Number(32.0)),
+            ferrum_webgl::VIEWPORT => {
+                let vp = unwrap_gl(rt, &this)
+                    .and_then(|n| rt.webgl_map.get(&n))
+                    .map(|g| g.viewport)
+                    .unwrap_or([0, 0, 300, 150]);
+                let arr = vec![
+                    JsVal::Number(vp[0] as f64),
+                    JsVal::Number(vp[1] as f64),
+                    JsVal::Number(vp[2] as f64),
+                    JsVal::Number(vp[3] as f64),
+                ];
+                Ok(JsVal::Object(rt.alloc_array(arr)))
+            }
+            _ => Ok(JsVal::Number(0.0)),
+        }
+    });
+    rt.set_native_method(gp, "getError", |rt, this, _| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let err = gl.last_error;
+            gl.last_error = 0;
+            return Ok(JsVal::Number(err as f64));
+        }
+        Ok(JsVal::Number(0.0))
+    });
+
+    // State & Clear
+    rt.set_native_method(gp, "viewport", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.viewport(i_arg(a, 0), i_arg(a, 1), i_arg(a, 2), i_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "scissor", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.scissor(i_arg(a, 0), i_arg(a, 1), i_arg(a, 2), i_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "clearColor", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.clear_color(f_arg(a, 0), f_arg(a, 1), f_arg(a, 2), f_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "clearDepth", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.clear_depth(f_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "clearStencil", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "clear", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this) {
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.clear(u_arg(a, 0));
+            }
+            sync_webgl_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "enable", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.enable(u_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "disable", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.disable(u_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "depthFunc", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.depth_func = u_arg(a, 0);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "depthMask", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.depth_mask = a.first().map(JsVal::to_bool).unwrap_or(true);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "cullFace", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.cull_mode = u_arg(a, 0);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "frontFace", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.front_face = u_arg(a, 0);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "blendFunc", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let s = u_arg(a, 0);
+            let d = u_arg(a, 1);
+            gl.blend_src_rgb = s;
+            gl.blend_dst_rgb = d;
+            gl.blend_src_a = s;
+            gl.blend_dst_a = d;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "blendFuncSeparate", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.blend_src_rgb = u_arg(a, 0);
+            gl.blend_dst_rgb = u_arg(a, 1);
+            gl.blend_src_a = u_arg(a, 2);
+            gl.blend_dst_a = u_arg(a, 3);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "blendEquation", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.blend_eq = u_arg(a, 0);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "colorMask", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.color_mask = [
+                a.first().map(JsVal::to_bool).unwrap_or(true),
+                a.get(1).map(JsVal::to_bool).unwrap_or(true),
+                a.get(2).map(JsVal::to_bool).unwrap_or(true),
+                a.get(3).map(JsVal::to_bool).unwrap_or(true),
+            ];
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "pixelStorei", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            match u_arg(a, 0) {
+                ferrum_webgl::UNPACK_FLIP_Y_WEBGL => {
+                    gl.unpack_flip_y = a.get(1).map(JsVal::to_bool).unwrap_or(false);
+                }
+                ferrum_webgl::UNPACK_PREMULTIPLY_ALPHA_WEBGL => {
+                    gl.unpack_premultiply_alpha = a.get(1).map(JsVal::to_bool).unwrap_or(false);
+                }
+                _ => {}
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "flush", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "finish", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "lineWidth", |_, _, _| Ok(JsVal::Undefined));
+
+    // Buffers & VAOs
+    rt.set_native_method(gp, "createBuffer", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let id = rt.webgl_map.get_mut(&nid).unwrap().create_buffer();
+        Ok(wrap_gl_res(rt, "WebGLBuffer", id))
+    });
+    rt.set_native_method(gp, "deleteBuffer", |rt, this, a| {
+        if let (Some(nid), Some(bid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.delete_buffer(bid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "bindBuffer", |rt, this, a| {
+        let target = u_arg(a, 0);
+        let bid = unwrap_gl_res(rt, a.get(1));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_buffer(target, bid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "bufferData", |rt, this, a| {
+        let target = u_arg(a, 0);
+        let bytes = match a.get(1) {
+            Some(JsVal::Number(size)) => vec![0u8; (*size as usize).min(64 * 1024 * 1024)],
+            Some(src) => rt.extract_buffer_source(src).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.buffer_data(target, &bytes);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "bufferSubData", |rt, this, a| {
+        let target = u_arg(a, 0);
+        let offset = u_arg(a, 1) as usize;
+        let bytes = a
+            .get(2)
+            .and_then(|v| rt.extract_buffer_source(v))
+            .unwrap_or_default();
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.buffer_sub_data(target, offset, &bytes);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "createVertexArray", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let id = rt.webgl_map.get_mut(&nid).unwrap().create_vertex_array();
+        Ok(wrap_gl_res(rt, "WebGLVertexArrayObject", id))
+    });
+    rt.set_native_method(gp, "bindVertexArray", |rt, this, a| {
+        let vid = unwrap_gl_res(rt, a.first());
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_vertex_array(vid);
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    // Shaders & Programs
+    rt.set_native_method(gp, "createShader", |rt, this, a| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let stype = u_arg(a, 0);
+        match rt.webgl_map.get_mut(&nid).unwrap().create_shader(stype) {
+            Some(id) => Ok(wrap_gl_res(rt, "WebGLShader", id)),
+            None => Ok(JsVal::Null),
+        }
+    });
+    rt.set_native_method(gp, "shaderSource", |rt, this, a| {
+        let src = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let (Some(nid), Some(sid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.shader_source(sid, &src);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "compileShader", |rt, this, a| {
+        if let (Some(nid), Some(sid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let _ = gl.compile_shader(sid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "getShaderParameter", |rt, this, a| {
+        let pname = u_arg(a, 1);
+        if let (Some(nid), Some(sid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(sh) = rt.webgl_map.get(&nid).and_then(|g| g.shaders.get(&sid))
+            && pname == ferrum_webgl::COMPILE_STATUS
+        {
+            return Ok(JsVal::Bool(sh.compiled.is_some()));
+        }
+        Ok(JsVal::Bool(true))
+    });
+    rt.set_native_method(gp, "getShaderInfoLog", |rt, this, a| {
+        if let (Some(nid), Some(sid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(sh) = rt.webgl_map.get(&nid).and_then(|g| g.shaders.get(&sid))
+        {
+            return Ok(JsVal::str(&sh.info_log));
+        }
+        Ok(JsVal::str(""))
+    });
+    rt.set_native_method(gp, "deleteShader", |_, _, _| Ok(JsVal::Undefined));
+
+    rt.set_native_method(gp, "createProgram", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let pid = rt.webgl_map.get_mut(&nid).unwrap().create_program();
+        Ok(wrap_gl_res(rt, "WebGLProgram", pid))
+    });
+    rt.set_native_method(gp, "attachShader", |rt, this, a| {
+        if let (Some(nid), Some(pid), Some(sid)) = (
+            unwrap_gl(rt, &this),
+            unwrap_gl_res(rt, a.first()),
+            unwrap_gl_res(rt, a.get(1)),
+        ) && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.attach_shader(pid, sid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "bindAttribLocation", |rt, this, a| {
+        let idx = u_arg(a, 1);
+        let name = a.get(2).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_attrib_location(pid, idx, &name);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "linkProgram", |rt, this, a| {
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let _ = gl.link_program(pid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "validateProgram", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "deleteProgram", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "getProgramParameter", |rt, this, a| {
+        let pname = u_arg(a, 1);
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(p) = rt.webgl_map.get(&nid).and_then(|g| g.programs.get(&pid))
+        {
+            match pname {
+                ferrum_webgl::LINK_STATUS | ferrum_webgl::VALIDATE_STATUS => {
+                    return Ok(JsVal::Bool(p.linked));
+                }
+                ferrum_webgl::ACTIVE_UNIFORMS => {
+                    return Ok(JsVal::Number(p.uniforms.len() as f64));
+                }
+                ferrum_webgl::ACTIVE_ATTRIBUTES => {
+                    return Ok(JsVal::Number(p.attrib_locations.len() as f64));
+                }
+                _ => {}
+            }
+        }
+        Ok(JsVal::Bool(true))
+    });
+    rt.set_native_method(gp, "getProgramInfoLog", |rt, this, a| {
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(p) = rt.webgl_map.get(&nid).and_then(|g| g.programs.get(&pid))
+        {
+            return Ok(JsVal::str(&p.info_log));
+        }
+        Ok(JsVal::str(""))
+    });
+    rt.set_native_method(gp, "useProgram", |rt, this, a| {
+        let pid = unwrap_gl_res(rt, a.first());
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.use_program(pid);
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    // Vertex Attributes
+    rt.set_native_method(gp, "getAttribLocation", |rt, this, a| {
+        let name = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get(&nid)
+        {
+            return Ok(JsVal::Number(gl.get_attrib_location(pid, &name) as f64));
+        }
+        Ok(JsVal::Number(-1.0))
+    });
+    rt.set_native_method(gp, "enableVertexAttribArray", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.enable_vertex_attrib_array(u_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "disableVertexAttribArray", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.disable_vertex_attrib_array(u_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "vertexAttribPointer", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.vertex_attrib_pointer(
+                u_arg(a, 0),
+                i_arg(a, 1),
+                u_arg(a, 2),
+                a.get(3).map(JsVal::to_bool).unwrap_or(false),
+                i_arg(a, 4),
+                u_arg(a, 5) as usize,
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "vertexAttribDivisor", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.vertex_attrib_divisor(u_arg(a, 0), u_arg(a, 1));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "vertexAttrib3f", |rt, this, a| {
+        let loc = u_arg(a, 0) as usize;
+        if loc < 16
+            && let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.generic_attribs[loc] = [f_arg(a, 1), f_arg(a, 2), f_arg(a, 3), 1.0];
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "vertexAttrib4f", |rt, this, a| {
+        let loc = u_arg(a, 0) as usize;
+        if loc < 16
+            && let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.generic_attribs[loc] = [f_arg(a, 1), f_arg(a, 2), f_arg(a, 3), f_arg(a, 4)];
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    // Uniforms
+    rt.set_native_method(gp, "getUniformLocation", |rt, this, a| {
+        let name = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let (Some(nid), Some(pid)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get(&nid)
+            && let Some(loc) = gl.get_uniform_location(pid, &name)
+        {
+            return Ok(wrap_gl_res(rt, "WebGLUniformLocation", loc));
+        }
+        Ok(JsVal::Null)
+    });
+    rt.set_native_method(gp, "uniform1f", |rt, this, a| {
+        if let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Float(f_arg(a, 1)));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform1i", |rt, this, a| {
+        if let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Int(i_arg(a, 1)));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform2f", |rt, this, a| {
+        if let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Vec2([f_arg(a, 1), f_arg(a, 2)]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform3f", |rt, this, a| {
+        if let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Vec3([f_arg(a, 1), f_arg(a, 2), f_arg(a, 3)]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform4f", |rt, this, a| {
+        if let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(
+                loc,
+                GlslVal::Vec4([f_arg(a, 1), f_arg(a, 2), f_arg(a, 3), f_arg(a, 4)]),
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform2fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(1));
+        if v.len() >= 2
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Vec2([v[0], v[1]]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform3fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(1));
+        if v.len() >= 3
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Vec3([v[0], v[1], v[2]]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniform4fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(1));
+        if v.len() >= 4
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Vec4([v[0], v[1], v[2], v[3]]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniformMatrix2fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(2));
+        if v.len() >= 4
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.set_uniform(loc, GlslVal::Mat2([v[0], v[1], v[2], v[3]]));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniformMatrix3fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(2));
+        if v.len() >= 9
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let mut m = [0.0f32; 9];
+            m.copy_from_slice(&v[..9]);
+            gl.set_uniform(loc, GlslVal::Mat3(m));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "uniformMatrix4fv", |rt, this, a| {
+        let v = extract_float_vec(rt, a.get(2));
+        if v.len() >= 16
+            && let (Some(nid), Some(loc)) = (unwrap_gl(rt, &this), unwrap_gl_res(rt, a.first()))
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            let mut m = [0.0f32; 16];
+            m.copy_from_slice(&v[..16]);
+            gl.set_uniform(loc, GlslVal::Mat4(m));
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    // Textures & Framebuffers
+    rt.set_native_method(gp, "createTexture", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let tid = rt.webgl_map.get_mut(&nid).unwrap().create_texture();
+        Ok(wrap_gl_res(rt, "WebGLTexture", tid))
+    });
+    rt.set_native_method(gp, "deleteTexture", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "activeTexture", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.active_texture(u_arg(a, 0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "bindTexture", |rt, this, a| {
+        let target = u_arg(a, 0);
+        let tid = unwrap_gl_res(rt, a.get(1));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_texture(target, tid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "texParameteri", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.tex_parameteri(u_arg(a, 0), u_arg(a, 1), u_arg(a, 2));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "generateMipmap", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(gp, "texImage2D", |rt, this, a| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        if a.len() >= 8 {
+            // `texImage2D(target, level, internalformat, width, height, border, format, type, pixels)`
+            let w = u_arg(a, 3);
+            let h = u_arg(a, 4);
+            let fmt = u_arg(a, 6);
+            let pix = a.get(8).and_then(|v| rt.extract_buffer_source(v));
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.tex_image_2d(w, h, fmt, pix.as_deref());
+            }
+        } else if a.len() == 6 {
+            // `texImage2D(target, level, internalformat, format, type, imageOrCanvasOrImageData)`
+            let fmt = u_arg(a, 3);
+            let src = &a[5];
+            let mut uploaded: Option<(u32, u32, Vec<u8>)> = None;
+            if let Some(dom_id) = unwrap_dom_node(rt, src) {
+                if let Some(surf) = rt.doc.canvas_surfaces.get(&dom_id) {
+                    uploaded = Some((surf.width, surf.height, surf.rgba.clone()));
+                } else if let Some(src_attr) = rt.doc.get_attribute(dom_id, "src")
+                    && let Some(img) = rt.images.get(&src_attr)
+                {
+                    uploaded = Some((img.width, img.height, img.data.clone()));
+                }
+            } else {
+                let w = rt.get_prop(src, "width").map(|v| v.to_u32()).unwrap_or(0);
+                let h = rt.get_prop(src, "height").map(|v| v.to_u32()).unwrap_or(0);
+                if let Ok(d) = rt.get_prop(src, "data")
+                    && let Some(bytes) = rt.extract_buffer_source(&d)
+                {
+                    uploaded = Some((w, h, bytes));
+                }
+            }
+            if let (Some((w, h, rgba)), Some(gl)) = (uploaded, rt.webgl_map.get_mut(&nid)) {
+                gl.tex_image_2d(w, h, fmt, Some(&rgba));
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    rt.set_native_method(gp, "createFramebuffer", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let fid = rt.webgl_map.get_mut(&nid).unwrap().create_framebuffer();
+        Ok(wrap_gl_res(rt, "WebGLFramebuffer", fid))
+    });
+    rt.set_native_method(gp, "bindFramebuffer", |rt, this, a| {
+        let fid = unwrap_gl_res(rt, a.get(1));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_framebuffer(fid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "framebufferTexture2D", |rt, this, a| {
+        let attachment = u_arg(a, 1);
+        let tid = unwrap_gl_res(rt, a.get(3));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.framebuffer_texture_2d(attachment, tid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "createRenderbuffer", |rt, this, _| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let rbid = rt.webgl_map.get_mut(&nid).unwrap().create_renderbuffer();
+        Ok(wrap_gl_res(rt, "WebGLRenderbuffer", rbid))
+    });
+    rt.set_native_method(gp, "bindRenderbuffer", |rt, this, a| {
+        let rbid = unwrap_gl_res(rt, a.get(1));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.bind_renderbuffer(rbid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "renderbufferStorage", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.renderbuffer_storage(u_arg(a, 2), u_arg(a, 3));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "framebufferRenderbuffer", |rt, this, a| {
+        let attachment = u_arg(a, 1);
+        let rbid = unwrap_gl_res(rt, a.get(3));
+        if let Some(nid) = unwrap_gl(rt, &this)
+            && let Some(gl) = rt.webgl_map.get_mut(&nid)
+        {
+            gl.framebuffer_renderbuffer(attachment, rbid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "checkFramebufferStatus", |_, _, _| {
+        Ok(JsVal::Number(ferrum_webgl::FRAMEBUFFER_COMPLETE as f64))
+    });
+
+    // Draw Calls & Readback
+    rt.set_native_method(gp, "drawArrays", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this) {
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.draw_arrays(u_arg(a, 0), u_arg(a, 1) as usize, u_arg(a, 2) as usize);
+            }
+            sync_webgl_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "drawArraysInstanced", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this) {
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.draw_arrays_instanced(
+                    u_arg(a, 0),
+                    u_arg(a, 1) as usize,
+                    u_arg(a, 2) as usize,
+                    u_arg(a, 3) as usize,
+                );
+            }
+            sync_webgl_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "drawElements", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this) {
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.draw_elements(
+                    u_arg(a, 0),
+                    u_arg(a, 1) as usize,
+                    u_arg(a, 2),
+                    u_arg(a, 3) as usize,
+                );
+            }
+            sync_webgl_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "drawElementsInstanced", |rt, this, a| {
+        if let Some(nid) = unwrap_gl(rt, &this) {
+            if let Some(gl) = rt.webgl_map.get_mut(&nid) {
+                gl.draw_elements_instanced(
+                    u_arg(a, 0),
+                    u_arg(a, 1) as usize,
+                    u_arg(a, 2),
+                    u_arg(a, 3) as usize,
+                    u_arg(a, 4) as usize,
+                );
+            }
+            sync_webgl_to_dom(rt, nid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(gp, "readPixels", |rt, this, a| {
+        let Some(nid) = unwrap_gl(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let x = i_arg(a, 0);
+        let y = i_arg(a, 1);
+        let w = u_arg(a, 2);
+        let h = u_arg(a, 3);
+        let Some(pixels) = rt.webgl_map.get(&nid).map(|g| g.read_pixels(x, y, w, h)) else {
+            return Ok(JsVal::Undefined);
+        };
+        if let Some(JsVal::Object(dst_oid)) = a.get(6)
+            && let ObjectKind::TypedArray {
+                buffer,
+                byte_offset,
+                length,
+                kind,
+            } = &rt.heap[dst_oid.0].kind
+        {
+            let max_bytes = (length * kind.bytes_per_element()).min(pixels.len());
+            let mut b = buffer.borrow_mut();
+            if *byte_offset + max_bytes <= b.len() {
+                b[*byte_offset..*byte_offset + max_bytes].copy_from_slice(&pixels[..max_bytes]);
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+}
+
+fn extract_float_vec(rt: &mut JsRuntime, val: Option<&JsVal>) -> Vec<f32> {
+    let Some(v) = val else {
+        return Vec::new();
+    };
+    if let JsVal::Object(oid) = v
+        && let ObjectKind::TypedArray {
+            kind,
+            buffer,
+            byte_offset,
+            length,
+        } = &rt.heap[oid.0].kind
+    {
+        let b = buffer.borrow();
+        return (0..*length)
+            .map(|i| kind.read_elem(&b, *byte_offset, i) as f32)
+            .collect();
+    }
+    rt.iterable_to_vec(v)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|x| x.to_number() as f32)
+        .collect()
+}
+
+// ============================================================================
+// 6. `WebAssembly` Global JavaScript API
+// ============================================================================
+
+fn install_webassembly_namespace(rt: &mut JsRuntime) {
+    let wasm_ns = rt.alloc_plain_obj();
+
+    // `WebAssembly.validate(bufferSource)`
+    rt.set_native_method(wasm_ns, "validate", |rt, _, args| {
+        let ok = args
+            .first()
+            .and_then(|v| rt.extract_buffer_source(v))
+            .map(|b| validate_wasm(&b))
+            .unwrap_or(false);
+        Ok(JsVal::Bool(ok))
+    });
+
+    // `new WebAssembly.Memory({ initial, maximum })`
+    let mem_proto = rt.alloc_plain_obj();
+    rt.set_native_method(mem_proto, "grow", |rt, this, args| {
+        let delta = u_arg(args, 0);
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::WasmMemory(mem) = &rt.heap[oid.0].kind
+        {
+            let res = mem.grow(delta);
+            if res < 0 {
+                return Err(rt.throw_str("RangeError: WebAssembly.Memory.grow failed"));
+            }
+            return Ok(JsVal::Number(res as f64));
+        }
+        Err(rt.throw_str("TypeError: WebAssembly.Memory.grow on non-Memory"))
+    });
+    let mem_ctor = rt.alloc_native_fn("Memory", |rt, _, args| {
+        let desc = args.first().cloned().unwrap_or(JsVal::Undefined);
+        let init = rt.get_prop(&desc, "initial")?.to_u32();
+        let max_v = rt.get_prop(&desc, "maximum")?;
+        let max = if max_v.is_nullish() {
+            None
+        } else {
+            Some(max_v.to_u32())
+        };
+        let mem = WasmMemory::new(init, max).map_err(|e| rt.throw_str(e))?;
+        let mp = mem_proto_lookup(rt);
+        let obj = rt.alloc_obj(Some(mp), ObjectKind::WasmMemory(mem));
+        Ok(JsVal::Object(obj))
+    });
+    rt.set_prop_raw(mem_ctor, "prototype", JsVal::Object(mem_proto));
+    rt.set_prop_raw(wasm_ns, "Memory", JsVal::Object(mem_ctor));
+
+    // `new WebAssembly.Global({ value, mutable }, initVal)`
+    let glob_ctor = rt.alloc_native_fn("Global", |rt, _, args| {
+        let desc = args.first().cloned().unwrap_or(JsVal::Undefined);
+        let vtype_s = rt.get_prop(&desc, "value")?;
+        let vtype_str = rt.val_to_string(&vtype_s);
+        let mutable = rt.get_prop(&desc, "mutable")?.to_bool();
+        let init_num = args.get(1).map(JsVal::to_number).unwrap_or(0.0);
+        let (val_type, init_val) = match vtype_str.as_str() {
+            "i64" => (ValType::I64, WasmVal::I64(init_num as i64)),
+            "f32" => (ValType::F32, WasmVal::F32(init_num as f32)),
+            "f64" => (ValType::F64, WasmVal::F64(init_num)),
+            _ => (ValType::I32, WasmVal::I32(init_num as i32)),
+        };
+        let wg = WasmGlobal {
+            ty: GlobalType { val_type, mutable },
+            value: Rc::new(RefCell::new(init_val)),
+        };
+        Ok(JsVal::Object(
+            rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmGlobal(wg)),
+        ))
+    });
+    rt.set_prop_raw(wasm_ns, "Global", JsVal::Object(glob_ctor));
+
+    // `new WebAssembly.Table({ initial, maximum, element })`
+    let tbl_ctor = rt.alloc_native_fn("Table", |rt, _, args| {
+        let desc = args.first().cloned().unwrap_or(JsVal::Undefined);
+        let init = rt.get_prop(&desc, "initial")?.to_u32();
+        let max_v = rt.get_prop(&desc, "maximum")?;
+        let max = if max_v.is_nullish() {
+            None
+        } else {
+            Some(max_v.to_u32())
+        };
+        let tbl = WasmTable::new(TableType {
+            elem_type: ValType::FuncRef,
+            limits: Limits { min: init, max },
+        });
+        Ok(JsVal::Object(
+            rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmTable(tbl)),
+        ))
+    });
+    rt.set_prop_raw(wasm_ns, "Table", JsVal::Object(tbl_ctor));
+
+    // `new WebAssembly.Module(bufferSource)`
+    let mod_ctor = rt.alloc_native_fn("Module", |rt, _, args| {
+        let bytes = args
+            .first()
+            .and_then(|v| rt.extract_buffer_source(v))
+            .ok_or_else(|| rt.throw_str("TypeError: WebAssembly.Module expects BufferSource"))?;
+        let m = decode_module(&bytes).map_err(|e| rt.throw_str(format!("CompileError: {e}")))?;
+        Ok(JsVal::Object(rt.alloc_obj(
+            Some(rt.object_proto),
+            ObjectKind::WasmModule(Rc::new(m)),
+        )))
+    });
+    rt.set_prop_raw(wasm_ns, "Module", JsVal::Object(mod_ctor));
+
+    // `new WebAssembly.Instance(module, importObject)`
+    let inst_ctor = rt.alloc_native_fn("Instance", |rt, _, args| {
+        let Some(JsVal::Object(mod_oid)) = args.first() else {
+            return Err(rt.throw_str("TypeError: WebAssembly.Instance expects WebAssembly.Module"));
+        };
+        let ObjectKind::WasmModule(module_rc) = rt.heap[mod_oid.0].kind.clone() else {
+            return Err(rt.throw_str("TypeError: First argument is not a WebAssembly.Module"));
+        };
+        instantiate_wasm_module_js(rt, module_rc, args.get(1))
+    });
+    rt.set_prop_raw(wasm_ns, "Instance", JsVal::Object(inst_ctor));
+
+    // `WebAssembly.compile(bufferSource)` -> `Promise<Module>`
+    rt.set_native_method(wasm_ns, "compile", |rt, _, args| {
+        let Some(bytes) = args.first().and_then(|v| rt.extract_buffer_source(v)) else {
+            let err = rt.throw_str("TypeError: WebAssembly.compile expects BufferSource");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        };
+        match decode_module(&bytes) {
+            Ok(m) => {
+                let m_obj = rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmModule(Rc::new(m)));
+                let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(m_obj)));
+                Ok(JsVal::Object(p))
+            }
+            Err(e) => {
+                let err = rt.throw_str(format!("CompileError: {e}"));
+                Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))))
+            }
+        }
+    });
+
+    // `WebAssembly.instantiate(bufferOrModule, importObject)` -> `Promise<{module, instance} | Instance>`
+    rt.set_native_method(wasm_ns, "instantiate", |rt, _, args| {
+        let first = args.first().cloned().unwrap_or(JsVal::Undefined);
+        let import_opt = args.get(1);
+
+        if let JsVal::Object(oid) = &first
+            && let ObjectKind::WasmModule(mod_rc) = rt.heap[oid.0].kind.clone()
+        {
+            return match instantiate_wasm_module_js(rt, mod_rc, import_opt) {
+                Ok(inst_val) => {
+                    let p = rt.create_promise(PromiseState::Fulfilled(inst_val));
+                    Ok(JsVal::Object(p))
+                }
+                Err(err) => Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err)))),
+            };
+        }
+
+        let Some(bytes) = rt.extract_buffer_source(&first) else {
+            let err = rt.throw_str("TypeError: WebAssembly.instantiate expects BufferSource or Module");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        };
+
+        match decode_module(&bytes) {
+            Ok(m) => {
+                let mod_rc = Rc::new(m);
+                let mod_obj = rt.alloc_obj(
+                    Some(rt.object_proto),
+                    ObjectKind::WasmModule(Rc::clone(&mod_rc)),
+                );
+                match instantiate_wasm_module_js(rt, mod_rc, import_opt) {
+                    Ok(inst_val) => {
+                        let pair = rt.alloc_plain_obj();
+                        rt.set_prop_raw(pair, "module", JsVal::Object(mod_obj));
+                        rt.set_prop_raw(pair, "instance", inst_val);
+                        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(pair)));
+                        Ok(JsVal::Object(p))
+                    }
+                    Err(err) => Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err)))),
+                }
+            }
+            Err(e) => {
+                let err = rt.throw_str(format!("CompileError: {e}"));
+                Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))))
+            }
+        }
+    });
+
+    // `WebAssembly.instantiateStreaming(responseOrPromise, importObject)`
+    rt.set_native_method(wasm_ns, "instantiateStreaming", |rt, _, args| {
+        rt.drain_microtasks();
+        let mut resp = args.first().cloned().unwrap_or(JsVal::Undefined);
+        if let JsVal::Object(pid) = &resp
+            && let ObjectKind::Promise {
+                state: PromiseState::Fulfilled(v),
+                ..
+            } = rt.heap[pid.0].kind.clone()
+        {
+            resp = v;
+        }
+        let ab = rt.get_prop(&resp, "_ab")?;
+        let mut fwd_args = vec![ab];
+        if let Some(imp) = args.get(1) {
+            fwd_args.push(imp.clone());
+        }
+        let wasm_obj = rt.lookup_ident(rt.global_env, "WebAssembly")?;
+        let inst_fn = rt.get_prop(&wasm_obj, "instantiate")?;
+        if let JsVal::Object(fid) = inst_fn {
+            rt.call_function(fid, wasm_obj, &fwd_args)
+        } else {
+            Ok(JsVal::Undefined)
+        }
+    });
+
+    rt.set_global("WebAssembly", JsVal::Object(wasm_ns));
+}
+
+fn mem_proto_lookup(rt: &mut JsRuntime) -> ObjId {
+    if let Ok(wasm) = rt.lookup_ident(rt.global_env, "WebAssembly")
+        && let Ok(mem_c) = rt.get_prop(&wasm, "Memory")
+        && let Ok(JsVal::Object(mp)) = rt.get_prop(&mem_c, "prototype")
+    {
+        mp
+    } else {
+        rt.object_proto
+    }
+}
+
+fn instantiate_wasm_module_js(
+    rt: &mut JsRuntime,
+    module_rc: Rc<ferrum_wasm::WasmModule>,
+    import_obj_opt: Option<&JsVal>,
+) -> Result<JsVal, JsVal> {
+    let mut imports = WasmImports::new();
+
+    if let Some(imp_root) = import_obj_opt
+        && !imp_root.is_nullish()
+    {
+        for imp_entry in &module_rc.imports {
+            let mod_ns = rt.get_prop(imp_root, &imp_entry.module)?;
+            if mod_ns.is_nullish() {
+                continue;
+            }
+            let val = rt.get_prop(&mod_ns, &imp_entry.name)?;
+            match (&imp_entry.kind, val) {
+                (ferrum_wasm::ImportKind::Func(tidx), JsVal::Object(js_fn_id)) => {
+                    let res_types = module_rc
+                        .types
+                        .get(*tidx as usize)
+                        .map(|t| t.results.clone())
+                        .unwrap_or_default();
+                    imports.add_func(&imp_entry.module, &imp_entry.name, move |w_args, _| {
+                        let ptr = ACTIVE_JS_RUNTIME.with(|c| c.get());
+                        if ptr.is_null() {
+                            return Err(String::from("No active JS runtime during Wasm host call"));
+                        }
+                        let host_rt = unsafe { &mut *ptr };
+                        let js_args: Vec<JsVal> = w_args
+                            .iter()
+                            .map(|wv| JsVal::Number(wv.to_f64_lossy()))
+                            .collect();
+                        let ret = host_rt
+                            .call_function(js_fn_id, JsVal::Undefined, &js_args)
+                            .map_err(|e| host_rt.format_console_val(&e, 0))?;
+                        let mut out = Vec::with_capacity(res_types.len());
+                        if let Some(rty) = res_types.first() {
+                            let n = ret.to_number();
+                            out.push(match rty {
+                                ValType::I32 => WasmVal::I32(n as i32),
+                                ValType::I64 => WasmVal::I64(n as i64),
+                                ValType::F32 => WasmVal::F32(n as f32),
+                                _ => WasmVal::F64(n),
+                            });
+                        }
+                        Ok(out)
+                    });
+                }
+                (ferrum_wasm::ImportKind::Memory(_), JsVal::Object(oid)) => {
+                    if let ObjectKind::WasmMemory(m) = rt.heap[oid.0].kind.clone() {
+                        imports
+                            .memories
+                            .insert((imp_entry.module.clone(), imp_entry.name.clone()), m);
+                    }
+                }
+                (ferrum_wasm::ImportKind::Table(_), JsVal::Object(oid)) => {
+                    if let ObjectKind::WasmTable(t) = rt.heap[oid.0].kind.clone() {
+                        imports
+                            .tables
+                            .insert((imp_entry.module.clone(), imp_entry.name.clone()), t);
+                    }
+                }
+                (ferrum_wasm::ImportKind::Global(gt), JsVal::Object(oid)) => {
+                    if let ObjectKind::WasmGlobal(g) = rt.heap[oid.0].kind.clone() {
+                        imports
+                            .globals
+                            .insert((imp_entry.module.clone(), imp_entry.name.clone()), g);
+                    }
+                    let _ = gt;
+                }
+                (ferrum_wasm::ImportKind::Global(gt), prim) => {
+                    let n = prim.to_number();
+                    let wv = match gt.val_type {
+                        ValType::I32 => WasmVal::I32(n as i32),
+                        ValType::I64 => WasmVal::I64(n as i64),
+                        ValType::F32 => WasmVal::F32(n as f32),
+                        _ => WasmVal::F64(n),
+                    };
+                    imports.globals.insert(
+                        (imp_entry.module.clone(), imp_entry.name.clone()),
+                        WasmGlobal {
+                            ty: *gt,
+                            value: Rc::new(RefCell::new(wv)),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let wasm_inst = {
+        let _guard = crate::vm::ActiveRuntimeGuard::enter(rt);
+        WasmInstance::instantiate(module_rc, imports)
+            .map_err(|e| rt.throw_str(format!("LinkError: {e}")))?
+    };
+
+    let export_entries: Vec<(String, ExportValue)> = wasm_inst
+        .exports
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let inst_rc = Rc::new(RefCell::new(wasm_inst));
+    let exports_obj = rt.alloc_plain_obj();
+    let mp = mem_proto_lookup(rt);
+
+    for (ename, eval) in export_entries {
+        let js_export = match eval {
+            ExportValue::Func(_) => {
+                let fn_id = rt.alloc_obj(
+                    Some(rt.function_proto),
+                    ObjectKind::Function(JsFunction::WasmExport {
+                        instance: Rc::clone(&inst_rc),
+                        export_name: ename.clone(),
+                    }),
+                );
+                JsVal::Object(fn_id)
+            }
+            ExportValue::Memory(mem) => {
+                JsVal::Object(rt.alloc_obj(Some(mp), ObjectKind::WasmMemory(mem)))
+            }
+            ExportValue::Global(gl) => {
+                JsVal::Object(rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmGlobal(gl)))
+            }
+            ExportValue::Table(tbl) => {
+                JsVal::Object(rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmTable(tbl)))
+            }
+        };
+        rt.set_prop_raw(exports_obj, &ename, js_export);
+    }
+
+    let inst_obj = rt.alloc_obj(Some(rt.object_proto), ObjectKind::WasmInstance(inst_rc));
+    rt.set_prop_raw(inst_obj, "exports", JsVal::Object(exports_obj));
+    Ok(JsVal::Object(inst_obj))
+}
+
+#[inline]
+fn f_arg(a: &[JsVal], idx: usize) -> f32 {
+    a.get(idx).map(JsVal::to_number).unwrap_or(0.0) as f32
+}
+
+#[inline]
+fn i_arg(a: &[JsVal], idx: usize) -> i32 {
+    a.get(idx).map(JsVal::to_i32).unwrap_or(0)
+}
+
+#[inline]
+fn u_arg(a: &[JsVal], idx: usize) -> u32 {
+    a.get(idx).map(JsVal::to_u32).unwrap_or(0)
+}
+
+fn camel_to_kebab(s: &str) -> String {
+    if s == "cssFloat" {
+        return String::from("float");
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if ch.is_ascii_uppercase() {
+            out.push('-');
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn kebab_to_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut upper_next = false;
+    for ch in s.chars() {
+        if ch == '-' {
+            upper_next = true;
+        } else if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
