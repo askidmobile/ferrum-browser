@@ -16,7 +16,13 @@ const SECPKG_CRED_OUTBOUND: DWORD = 0x0000_0002;
 const SCHANNEL_CRED_VERSION: DWORD = 4;
 const SCH_CRED_NO_DEFAULT_CREDS: DWORD = 0x0000_0010;
 const SCH_CRED_AUTO_CRED_VALIDATION: DWORD = 0x0000_0020;
+const SCH_CRED_IGNORE_NO_REVOCATION_CHECK: DWORD = 0x0000_0080;
+const SCH_CRED_IGNORE_REVOCATION_OFFLINE: DWORD = 0x0000_0100;
+const SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: DWORD = 0x0000_0400;
 const SCH_USE_STRONG_CRYPTO: DWORD = 0x0040_0000;
+
+const SP_PROT_TLS1_2_CLIENT: DWORD = 0x0000_0800;
+const SP_PROT_TLS1_3_CLIENT: DWORD = 0x0000_2000;
 
 const ISC_REQ_REPLAY_DETECT: DWORD = 0x0000_0004;
 const ISC_REQ_SEQUENCE_DETECT: DWORD = 0x0000_0008;
@@ -34,12 +40,31 @@ const SECBUFFER_STREAM_TRAILER: DWORD = 6;
 const SECBUFFER_STREAM_HEADER: DWORD = 7;
 
 const SECPKG_ATTR_STREAM_SIZES: DWORD = 4;
+const SECPKG_ATTR_CONNECTION_INFO: DWORD = 90;
 
 const SEC_E_OK: SECURITY_STATUS = 0;
 const SEC_I_CONTINUE_NEEDED: SECURITY_STATUS = 0x0009_0312;
 const SEC_I_CONTEXT_EXPIRED: SECURITY_STATUS = 0x0009_0317;
 const SEC_I_RENEGOTIATE: SECURITY_STATUS = 0x0009_0321;
 const SEC_E_INCOMPLETE_MESSAGE: SECURITY_STATUS = 0x8009_0318u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SecPkgContextConnectionInfo {
+    pub dw_protocol: DWORD,
+    pub ai_cipher: DWORD,
+    pub dw_cipher_strength: DWORD,
+    pub ai_hash: DWORD,
+    pub dw_hash_strength: DWORD,
+    pub ai_exch: DWORD,
+    pub dw_exch_strength: DWORD,
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsConnectionInfo {
+    pub protocol: String,
+    pub cipher_bits: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -159,6 +184,7 @@ pub struct SchannelStream {
     has_cred: bool,
     has_ctx: bool,
     sizes: SecPkgContextStreamSizes,
+    conn_info: TlsConnectionInfo,
     enc_in: Vec<u8>,
     dec_out: Vec<u8>,
     dec_pos: usize,
@@ -173,44 +199,62 @@ impl SchannelStream {
             .collect();
         let host_wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
 
-        let schannel_cred = SchannelCred {
-            dw_version: SCHANNEL_CRED_VERSION,
-            c_creds: 0,
-            pa_cred: null(),
-            h_root_store: null_mut(),
-            c_mappers: 0,
-            aph_mappers: null_mut(),
-            c_supported_algs: 0,
-            palg_supported_algs: null(),
-            grbit_enabled_protocols: 0, // Let OS negotiate TLS 1.2 / TLS 1.3
-            dw_minimum_cipher_strength: 0,
-            dw_maximum_cipher_strength: 0,
-            dw_session_lifespan: 0,
-            dw_flags: SCH_CRED_NO_DEFAULT_CREDS
-                | SCH_CRED_AUTO_CRED_VALIDATION
-                | SCH_USE_STRONG_CRYPTO,
-            dw_cred_format: 0,
-        };
+        let base_flags = SCH_CRED_NO_DEFAULT_CREDS
+            | SCH_CRED_AUTO_CRED_VALIDATION
+            | SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+            | SCH_CRED_IGNORE_NO_REVOCATION_CHECK
+            | SCH_CRED_IGNORE_REVOCATION_OFFLINE
+            | SCH_USE_STRONG_CRYPTO;
+
+        // Prefer explicit TLS 1.2 + TLS 1.3; fallback to TLS 1.2 if OS build rejects TLS 1.3 bit
+        let proto_candidates = [
+            SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT,
+            SP_PROT_TLS1_2_CLIENT,
+        ];
 
         let mut cred = SecHandle::default();
-        let mut expiry = SecurityInteger::default();
-        let status = unsafe {
-            AcquireCredentialsHandleW(
-                null(),
-                pkg_name.as_ptr(),
-                SECPKG_CRED_OUTBOUND,
-                null(),
-                (&schannel_cred as *const SchannelCred).cast(),
-                null(),
-                null(),
-                &mut cred,
-                &mut expiry,
-            )
-        };
-        if status != SEC_E_OK {
+        let mut last_status = SEC_E_OK;
+        for protos in proto_candidates {
+            let schannel_cred = SchannelCred {
+                dw_version: SCHANNEL_CRED_VERSION,
+                c_creds: 0,
+                pa_cred: null(),
+                h_root_store: null_mut(),
+                c_mappers: 0,
+                aph_mappers: null_mut(),
+                c_supported_algs: 0,
+                palg_supported_algs: null(),
+                grbit_enabled_protocols: protos,
+                dw_minimum_cipher_strength: 128,
+                dw_maximum_cipher_strength: 0,
+                dw_session_lifespan: 0,
+                dw_flags: base_flags,
+                dw_cred_format: 0,
+            };
+
+            let mut expiry = SecurityInteger::default();
+            last_status = unsafe {
+                AcquireCredentialsHandleW(
+                    null(),
+                    pkg_name.as_ptr(),
+                    SECPKG_CRED_OUTBOUND,
+                    null(),
+                    (&schannel_cred as *const SchannelCred).cast(),
+                    null(),
+                    null(),
+                    &mut cred,
+                    &mut expiry,
+                )
+            };
+            if last_status == SEC_E_OK {
+                break;
+            }
+        }
+
+        if last_status != SEC_E_OK {
             return Err(io::Error::other(format!(
                 "Schannel AcquireCredentialsHandleW failed: 0x{:08X}",
-                status as u32
+                last_status as u32
             )));
         }
 
@@ -221,6 +265,10 @@ impl SchannelStream {
             has_cred: true,
             has_ctx: false,
             sizes: SecPkgContextStreamSizes::default(),
+            conn_info: TlsConnectionInfo {
+                protocol: String::from("TLS"),
+                cipher_bits: 0,
+            },
             enc_in: Vec::with_capacity(16 * 1024),
             dec_out: Vec::with_capacity(16 * 1024),
             dec_pos: 0,
@@ -230,6 +278,10 @@ impl SchannelStream {
 
         stream.perform_handshake()?;
         Ok(stream)
+    }
+
+    pub fn connection_info(&self) -> &TlsConnectionInfo {
+        &self.conn_info
     }
 
     fn perform_handshake(&mut self) -> io::Result<()> {
@@ -369,6 +421,38 @@ impl SchannelStream {
                         qstatus as u32
                     )));
                 }
+                let mut ci = SecPkgContextConnectionInfo::default();
+                let ci_status = unsafe {
+                    QueryContextAttributesW(
+                        &mut self.ctx,
+                        SECPKG_ATTR_CONNECTION_INFO,
+                        (&mut ci as *mut SecPkgContextConnectionInfo).cast(),
+                    )
+                };
+                if ci_status == SEC_E_OK {
+                    // Reject deprecated protocols (< TLS 1.2) or weak ciphers (< 128-bit)
+                    if (ci.dw_protocol & (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)) == 0 {
+                        return Err(io::Error::other(format!(
+                            "Insecure TLS protocol negotiated (0x{:X}); TLS 1.2+ required",
+                            ci.dw_protocol
+                        )));
+                    }
+                    if ci.dw_cipher_strength > 0 && ci.dw_cipher_strength < 128 {
+                        return Err(io::Error::other(format!(
+                            "Weak TLS cipher strength ({} bits); >= 128 bits required",
+                            ci.dw_cipher_strength
+                        )));
+                    }
+                    let proto_name = if (ci.dw_protocol & SP_PROT_TLS1_3_CLIENT) != 0 {
+                        "TLS 1.3"
+                    } else {
+                        "TLS 1.2"
+                    };
+                    self.conn_info = TlsConnectionInfo {
+                        protocol: proto_name.to_owned(),
+                        cipher_bits: ci.dw_cipher_strength,
+                    };
+                }
                 return Ok(());
             } else if status == SEC_I_CONTINUE_NEEDED {
                 if self.enc_in.is_empty() {
@@ -454,6 +538,12 @@ impl Read for SchannelStream {
             let status = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, null_mut()) };
 
             if status == SEC_E_INCOMPLETE_MESSAGE {
+                if self.enc_in.len() > 256 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Oversized incomplete TLS record",
+                    ));
+                }
                 let mut scratch = [0u8; 16 * 1024];
                 let n = self.tcp.read(&mut scratch)?;
                 if n == 0 {
@@ -465,6 +555,7 @@ impl Read for SchannelStream {
             }
 
             let mut extra_slice: Option<(usize, usize)> = None;
+            let base_ptr = self.enc_in.as_ptr() as usize;
             for b in &bufs {
                 if b.buffer_type == SECBUFFER_DATA && b.cb_buffer > 0 && !b.pv_buffer.is_null() {
                     let slice = unsafe {
@@ -475,13 +566,14 @@ impl Read for SchannelStream {
                     && b.cb_buffer > 0
                     && !b.pv_buffer.is_null()
                 {
-                    let offset = (b.pv_buffer as usize) - (self.enc_in.as_ptr() as usize);
-                    extra_slice = Some((offset, b.cb_buffer as usize));
+                    if let Some(offset) = (b.pv_buffer as usize).checked_sub(base_ptr) {
+                        extra_slice = Some((offset, b.cb_buffer as usize));
+                    }
                 }
             }
 
             if let Some((offset, len)) = extra_slice {
-                if offset + len <= self.enc_in.len() {
+                if offset.checked_add(len).is_some_and(|end| end <= self.enc_in.len()) {
                     self.enc_in.copy_within(offset..offset + len, 0);
                     self.enc_in.truncate(len);
                 } else {

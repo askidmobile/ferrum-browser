@@ -281,6 +281,22 @@ impl TlsStream {
             ))
         }
     }
+
+    pub fn connection_summary(&self) -> String {
+        #[cfg(target_os = "windows")]
+        {
+            let ci = self.inner.connection_info();
+            if ci.cipher_bits > 0 {
+                format!("{} ({}-bit)", ci.protocol, ci.cipher_bits)
+            } else {
+                ci.protocol.clone()
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            String::from("TLS")
+        }
+    }
 }
 
 impl Read for TlsStream {
