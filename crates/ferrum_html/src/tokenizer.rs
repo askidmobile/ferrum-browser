@@ -29,8 +29,8 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             let mut close_pos = None;
             while i < bytes.len() {
                 if bytes[i] == b'<' && i + 2 + raw_tag.len() <= bytes.len() && bytes[i + 1] == b'/' {
-                    let cand = &input[i + 2..i + 2 + raw_tag.len()];
-                    if cand.eq_ignore_ascii_case(raw_tag) {
+                    let cand = &bytes[i + 2..i + 2 + raw_tag.len()];
+                    if cand.eq_ignore_ascii_case(raw_tag.as_bytes()) {
                         let after = bytes.get(i + 2 + raw_tag.len()).copied().unwrap_or(b'>');
                         if after == b'>' || after == b'/' || after.is_ascii_whitespace() {
                             close_pos = Some(i);
@@ -103,8 +103,8 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         }
 
         // Doctype / Declaration `<!DOCTYPE ...>` or `<?xml ...?>`
-        if input[i..].starts_with("<!") || input[i..].starts_with("<?") {
-            let is_doctype = input[i..].len() >= 9 && input[i..i + 9].eq_ignore_ascii_case("<!doctype");
+        if bytes[i..].starts_with(b"<!") || bytes[i..].starts_with(b"<?") {
+            let is_doctype = bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype");
             i += 2;
             let start = i;
             while i < bytes.len() && bytes[i] != b'>' {

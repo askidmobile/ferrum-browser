@@ -205,7 +205,7 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
         }
 
         // 4-char operators
-        if i + 4 <= bytes.len() && &src[i..i + 4] == ">>>=" {
+        if i + 4 <= bytes.len() && &bytes[i..i + 4] == b">>>=" {
             out.push(TokenItem {
                 tok: JsTok::UShrEq,
                 had_newline_before: nl,
@@ -216,17 +216,17 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
 
         // 3-char operators
         if i + 3 <= bytes.len() {
-            let tri = match &src[i..i + 3] {
-                "..." => Some(JsTok::DotDotDot),
-                "===" => Some(JsTok::EqEqEq),
-                "!==" => Some(JsTok::BangEqEq),
-                ">>>" => Some(JsTok::UShr),
-                "<<=" => Some(JsTok::ShlEq),
-                ">>=" => Some(JsTok::ShrEq),
-                "**=" => Some(JsTok::StarStarEq),
-                "&&=" => Some(JsTok::AmpAmpEq),
-                "||=" => Some(JsTok::PipePipeEq),
-                "??=" => Some(JsTok::QuestionQuestionEq),
+            let tri = match &bytes[i..i + 3] {
+                b"..." => Some(JsTok::DotDotDot),
+                b"===" => Some(JsTok::EqEqEq),
+                b"!==" => Some(JsTok::BangEqEq),
+                b">>>" => Some(JsTok::UShr),
+                b"<<=" => Some(JsTok::ShlEq),
+                b">>=" => Some(JsTok::ShrEq),
+                b"**=" => Some(JsTok::StarStarEq),
+                b"&&=" => Some(JsTok::AmpAmpEq),
+                b"||=" => Some(JsTok::PipePipeEq),
+                b"??=" => Some(JsTok::QuestionQuestionEq),
                 _ => None,
             };
             if let Some(tok) = tri {
@@ -241,31 +241,31 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
 
         // 2-char operators
         if i + 2 <= bytes.len() {
-            let duo = match &src[i..i + 2] {
-                "=>" => Some(JsTok::Arrow),
-                "?." if !(i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit()) => {
+            let duo = match &bytes[i..i + 2] {
+                b"=>" => Some(JsTok::Arrow),
+                b"?." if !(i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit()) => {
                     Some(JsTok::QuestionDot)
                 }
-                "??" => Some(JsTok::QuestionQuestion),
-                "**" => Some(JsTok::StarStar),
-                "++" => Some(JsTok::PlusPlus),
-                "--" => Some(JsTok::MinusMinus),
-                "<<" => Some(JsTok::Shl),
-                ">>" => Some(JsTok::Shr),
-                "&&" => Some(JsTok::AmpAmp),
-                "||" => Some(JsTok::PipePipe),
-                "==" => Some(JsTok::EqEq),
-                "!=" => Some(JsTok::BangEq),
-                "<=" => Some(JsTok::Le),
-                ">=" => Some(JsTok::Ge),
-                "+=" => Some(JsTok::PlusEq),
-                "-=" => Some(JsTok::MinusEq),
-                "*=" => Some(JsTok::StarEq),
-                "/=" => Some(JsTok::SlashEq),
-                "%=" => Some(JsTok::PercentEq),
-                "&=" => Some(JsTok::AmpEq),
-                "|=" => Some(JsTok::PipeEq),
-                "^=" => Some(JsTok::CaretEq),
+                b"??" => Some(JsTok::QuestionQuestion),
+                b"**" => Some(JsTok::StarStar),
+                b"++" => Some(JsTok::PlusPlus),
+                b"--" => Some(JsTok::MinusMinus),
+                b"<<" => Some(JsTok::Shl),
+                b">>" => Some(JsTok::Shr),
+                b"&&" => Some(JsTok::AmpAmp),
+                b"||" => Some(JsTok::PipePipe),
+                b"==" => Some(JsTok::EqEq),
+                b"!=" => Some(JsTok::BangEq),
+                b"<=" => Some(JsTok::Le),
+                b">=" => Some(JsTok::Ge),
+                b"+=" => Some(JsTok::PlusEq),
+                b"-=" => Some(JsTok::MinusEq),
+                b"*=" => Some(JsTok::StarEq),
+                b"/=" => Some(JsTok::SlashEq),
+                b"%=" => Some(JsTok::PercentEq),
+                b"&=" => Some(JsTok::AmpEq),
+                b"|=" => Some(JsTok::PipeEq),
+                b"^=" => Some(JsTok::CaretEq),
                 _ => None,
             };
             if let Some(tok) = duo {

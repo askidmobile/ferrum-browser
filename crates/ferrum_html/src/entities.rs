@@ -12,7 +12,7 @@ pub fn decode_entities(input: &str) -> String {
         if bytes[i] == b'&' {
             let rest = &input[i + 1..];
             let max_scan = rest.len().min(32);
-            if let Some(semi) = rest[..max_scan].find(';') {
+            if let Some(semi) = rest.as_bytes()[..max_scan].iter().position(|&b| b == b';') {
                 let entity = &rest[..semi];
                 if let Some(decoded) = resolve_entity(entity) {
                     out.push_str(&decoded);

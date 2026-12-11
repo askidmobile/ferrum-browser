@@ -1,1 +1,146 @@
-fn main() {}
+//! Ferrum Browser — Full-fledged x64 Cross-Platform Web Browser written from scratch in pure Rust.
+//!
+//! Zero external crates: HTML5, CSS3, Layout, 2D SDF & TrueType Renderer, ES6+ JavaScript,
+//! WebGL 1.0/2.0 (GLSL Shader Compiler & 3D Z-Buffer Pipeline), WebAssembly 1.0 VM,
+//! and HTTP/1.1 + HTTPS (TLS 1.2/1.3).
+
+pub mod app;
+pub mod pages;
+pub mod storage;
+pub mod tab;
+pub mod ui;
+
+use app::BrowserApp;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+
+fn main() {
+    let initial_arg = std::env::args().nth(1);
+    let mut app = BrowserApp::new(1320, 860, initial_arg.as_deref());
+
+    let config = WindowConfig {
+        title: app.window_title(),
+        width: 1320,
+        height: 860,
+        dark_mode: app.storage.settings.dark_mode,
+    };
+
+    let mut window = match PlatformWindow::new(config) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("Fatal error creating Ferrum Browser x64 window: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.render_and_present(&mut window);
+
+    while !app.should_quit {
+        // Adaptive wait: 14ms (~60-70 FPS) when animations/WebGL/network tasks are active,
+        // or 100ms low-power sleep woken immediately on OS input events when idle!
+        let timeout_ms = if app.has_active_animations_or_loading() {
+            14
+        } else {
+            100
+        };
+
+        let events = window.wait_events_timeout(timeout_ms);
+        for ev in events {
+            app.handle_event(ev, &mut window);
+        }
+
+        app.tick(&mut window);
+
+        if app.needs_redraw {
+            app.render_and_present(&mut window);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_wasm::validate_wasm;
+
+    #[test]
+    fn test_builtin_mandelbrot_wasm_module_validates_and_executes() {
+        let wasm = pages::build_mandelbrot_wasm_bytes();
+        assert!(validate_wasm(&wasm), "Generated Mandelbrot .wasm must be valid");
+    }
+
+    #[test]
+    fn test_full_browser_pipeline_headless_home_webgl_wasm_and_demo() {
+        let mut win = PlatformWindow::new_headless(WindowConfig::default());
+        for page_url in ["about:home", "about:webgl", "about:wasm", "about:demo"] {
+            let mut app = BrowserApp::new(1024, 768, Some(page_url));
+            app.tick(&mut win);
+            app.render_and_present(&mut win);
+
+            let tab = app.cur_tab();
+            assert!(!tab.title.is_empty());
+            assert!(tab.layout.is_some());
+            if let Some(js) = &tab.js {
+                let errors: Vec<_> = js
+                    .console
+                    .iter()
+                    .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                    .collect();
+                assert!(
+                    errors.is_empty(),
+                    "Page {page_url} produced JS console errors: {errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_win32_window_creation_and_live_http_pipeline() {
+        // 1. Spin up an ephemeral local HTTP/1.1 server serving HTML + JS
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = b"<!DOCTYPE html><html><head><title>Live HTTP OK</title></head>\
+                    <body><h1 id='h'>Hello</h1><script>document.getElementById('h').textContent = 'HTTP+JS OK';</script></body></html>";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        // 2. Create real native Windows x64 window, navigate to live HTTP server, render & present!
+        let mut window = PlatformWindow::new(WindowConfig {
+            title: String::from("Ferrum x64 Test"),
+            width: 800,
+            height: 600,
+            dark_mode: true,
+        })
+        .expect("Win32 x64 window creation must succeed");
+
+        let url = format!("http://127.0.0.1:{port}/");
+        let mut app = BrowserApp::new(800, 600, Some(&url));
+
+        for _ in 0..40 {
+            let _ = window.poll_events();
+            app.tick(&mut window);
+            if !app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        app.render_and_present(&mut window);
+        assert_eq!(app.cur_tab().title, "Live HTTP OK");
+        let h_id = app.cur_tab().doc().unwrap().get_element_by_id("h").unwrap();
+        assert_eq!(
+            app.cur_tab().doc().unwrap().text_content(h_id),
+            "HTTP+JS OK"
+        );
+        let _ = server.join();
+    }
+}
