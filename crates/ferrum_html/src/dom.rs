@@ -258,7 +258,7 @@ impl Document {
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if parent == child {
+        if parent == child || self.ancestors(parent).contains(&child) {
             return;
         }
         // Handle DocumentFragment by moving all fragment children
@@ -289,10 +289,16 @@ impl Document {
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
+        if parent == new_child || self.ancestors(parent).contains(&new_child) {
+            return;
+        }
         let Some(ref_id) = ref_child else {
             self.append_child(parent, new_child);
             return;
         };
+        if new_child == ref_id {
+            return;
+        }
         if self.nodes.get(ref_id.0).and_then(|n| n.parent) != Some(parent) {
             self.append_child(parent, new_child);
             return;

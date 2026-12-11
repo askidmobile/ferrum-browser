@@ -90,6 +90,7 @@ pub struct JsRuntime {
     pub scroll_pos: (f32, f32),
 
     pub dom_wrappers: HashMap<NodeId, ObjId>,
+    pub iframe_docs: HashMap<NodeId, NodeId>,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
     pub webgl_map: HashMap<NodeId, WebGlContext>,
     pub node_listeners: HashMap<(NodeId, String), Vec<ObjId>>,
@@ -151,6 +152,7 @@ impl JsRuntime {
             viewport_size: (1280.0, 720.0),
             scroll_pos: (0.0, 0.0),
             dom_wrappers: HashMap::new(),
+            iframe_docs: HashMap::new(),
             canvas2d_map: HashMap::new(),
             webgl_map: HashMap::new(),
             node_listeners: HashMap::new(),
@@ -1377,7 +1379,7 @@ impl JsRuntime {
                 let res = {
                     let _guard = ActiveRuntimeGuard::enter(self);
                     let mut inst = instance.borrow_mut();
-                    inst.call_export(&export_name, &wasm_args, 8_000_000)
+                    inst.call_export(&export_name, &wasm_args, 50_000_000)
                 };
 
                 match res {
@@ -1594,6 +1596,13 @@ impl JsRuntime {
                 body,
             } => {
                 let loop_env = self.alloc_env(Some(env), false);
+                let is_let_init = matches!(
+                    init.as_deref(),
+                    Some(JsStmt::VarDecl {
+                        kind: VarKind::Let,
+                        ..
+                    })
+                );
                 if let Some(init_st) = init {
                     let _ = self.exec_stmt(init_st, loop_env, this_val)?;
                 }
@@ -1603,7 +1612,20 @@ impl JsRuntime {
                     {
                         break;
                     }
-                    match self.exec_stmt(body, loop_env, this_val)? {
+                    let body_env = if is_let_init {
+                        let ie = self.alloc_env(Some(env), false);
+                        let cloned = self.envs[loop_env.0].bindings.clone();
+                        self.envs[ie.0].bindings = cloned;
+                        ie
+                    } else {
+                        loop_env
+                    };
+                    let flow = self.exec_stmt(body, body_env, this_val)?;
+                    if is_let_init {
+                        let updated = self.envs[body_env.0].bindings.clone();
+                        self.envs[loop_env.0].bindings = updated;
+                    }
+                    match flow {
                         StmtFlow::Normal(_) => {}
                         StmtFlow::Continue(None) => {}
                         StmtFlow::Continue(Some(ref l)) if Some(l) == label.as_ref() => {}
@@ -1919,7 +1941,12 @@ impl JsRuntime {
                 }
                 let arg_vals = self.eval_arg_list(args, env, this_val)?;
                 let JsVal::Object(fn_id) = fn_val else {
-                    return Err(self.throw_str("TypeError: Callee is not a function"));
+                    let hint = match &**callee {
+                        JsExpr::Ident(n) => n.clone(),
+                        JsExpr::Member { prop, .. } => format!(".{prop}"),
+                        _ => String::from("<expr>"),
+                    };
+                    return Err(self.throw_str(format!("TypeError: {hint} is not a function")));
                 };
                 self.call_function(fn_id, call_this, &arg_vals)
             }
@@ -2158,6 +2185,22 @@ impl JsRuntime {
         }
     }
 
+    fn to_numeric(&mut self, v: &JsVal) -> f64 {
+        if let JsVal::Object(oid) = v {
+            if let Some(ms) = self.heap[oid.0].props.get("_ms").cloned() {
+                return ms.value.to_number();
+            }
+            if let Ok(JsVal::Object(vo)) = self.get_prop(v, "valueOf")
+                && matches!(self.heap[vo.0].kind, ObjectKind::Function(_))
+                && let Ok(res) = self.call_function(vo, v.clone(), &[])
+                && !matches!(res, JsVal::Object(_))
+            {
+                return res.to_number();
+            }
+        }
+        v.to_number()
+    }
+
     fn eval_bin_op(&mut self, op: JsBinOp, l: JsVal, r: JsVal) -> Result<JsVal, JsVal> {
         Ok(match op {
             JsBinOp::Add => {
@@ -2177,11 +2220,11 @@ impl JsRuntime {
                     JsVal::Number(l.to_number() + r.to_number())
                 }
             }
-            JsBinOp::Sub => JsVal::Number(l.to_number() - r.to_number()),
-            JsBinOp::Mul => JsVal::Number(l.to_number() * r.to_number()),
-            JsBinOp::Div => JsVal::Number(l.to_number() / r.to_number()),
-            JsBinOp::Rem => JsVal::Number(l.to_number() % r.to_number()),
-            JsBinOp::Pow => JsVal::Number(l.to_number().powf(r.to_number())),
+            JsBinOp::Sub => JsVal::Number(self.to_numeric(&l) - self.to_numeric(&r)),
+            JsBinOp::Mul => JsVal::Number(self.to_numeric(&l) * self.to_numeric(&r)),
+            JsBinOp::Div => JsVal::Number(self.to_numeric(&l) / self.to_numeric(&r)),
+            JsBinOp::Rem => JsVal::Number(self.to_numeric(&l) % self.to_numeric(&r)),
+            JsBinOp::Pow => JsVal::Number(self.to_numeric(&l).powf(self.to_numeric(&r))),
             JsBinOp::BitAnd => JsVal::Number((l.to_i32() & r.to_i32()) as f64),
             JsBinOp::BitOr => JsVal::Number((l.to_i32() | r.to_i32()) as f64),
             JsBinOp::BitXor => JsVal::Number((l.to_i32() ^ r.to_i32()) as f64),
@@ -2194,19 +2237,19 @@ impl JsRuntime {
             JsBinOp::StrictNe => JsVal::Bool(!l.strict_eq(&r)),
             JsBinOp::Lt => match (&l, &r) {
                 (JsVal::Str(a), JsVal::Str(b)) => JsVal::Bool(a < b),
-                _ => JsVal::Bool(l.to_number() < r.to_number()),
+                _ => JsVal::Bool(self.to_numeric(&l) < self.to_numeric(&r)),
             },
             JsBinOp::Le => match (&l, &r) {
                 (JsVal::Str(a), JsVal::Str(b)) => JsVal::Bool(a <= b),
-                _ => JsVal::Bool(l.to_number() <= r.to_number()),
+                _ => JsVal::Bool(self.to_numeric(&l) <= self.to_numeric(&r)),
             },
             JsBinOp::Gt => match (&l, &r) {
                 (JsVal::Str(a), JsVal::Str(b)) => JsVal::Bool(a > b),
-                _ => JsVal::Bool(l.to_number() > r.to_number()),
+                _ => JsVal::Bool(self.to_numeric(&l) > self.to_numeric(&r)),
             },
             JsBinOp::Ge => match (&l, &r) {
                 (JsVal::Str(a), JsVal::Str(b)) => JsVal::Bool(a >= b),
-                _ => JsVal::Bool(l.to_number() >= r.to_number()),
+                _ => JsVal::Bool(self.to_numeric(&l) >= self.to_numeric(&r)),
             },
             JsBinOp::In => {
                 let key = self.val_to_string(&l);
@@ -2513,6 +2556,38 @@ impl JsRuntime {
             let radix = args.get(1).map(JsVal::to_i32).unwrap_or(0);
             Ok(JsVal::Number(parse_js_int(&s, radix)))
         });
+        self.set_global_fn("Boolean", |_, _, args| {
+            Ok(JsVal::Bool(args.first().map(JsVal::to_bool).unwrap_or(false)))
+        });
+        self.set_global_fn("encodeURI", |rt, _, args| {
+            let s = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            let mut out = String::with_capacity(s.len());
+            for &b in s.as_bytes() {
+                let keep = b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$'
+                            | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' | b'#'
+                    );
+                if keep {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            Ok(JsVal::str(out))
+        });
+        self.set_global_fn("decodeURI", |rt, _, args| {
+            let s = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            let bytes = ferrum_net::url::percent_decode(&s);
+            Ok(JsVal::str(String::from_utf8_lossy(&bytes)))
+        });
         self.set_global_fn("encodeURIComponent", |rt, _, args| {
             let s = args
                 .first()
@@ -2695,7 +2770,11 @@ impl JsRuntime {
         // `Number` & `Number.prototype`
         let np = self.number_proto;
         self.set_native_method(np, "toFixed", |_, this, args| {
-            let n = this.to_number();
+            let mut n = this.to_number();
+            if n == 0.0 {
+                // Per ES spec, (-0.0).toFixed(k) must format as "0.00...", never "-0.00..."
+                n = 0.0;
+            }
             let digits = args.first().map(JsVal::to_i32).unwrap_or(0).clamp(0, 20) as usize;
             Ok(JsVal::str(format!("{n:.digits$}")))
         });
@@ -3172,6 +3251,75 @@ impl JsRuntime {
             };
             Ok(JsVal::Object(rt.alloc_array(parts)))
         });
+        self.set_native_method(sp, "substr", |rt, this, args| {
+            let chars: Vec<char> = rt.val_to_string(&this).chars().collect();
+            let total = chars.len() as i32;
+            let raw_start = args.first().map(JsVal::to_i32).unwrap_or(0);
+            let start = if raw_start < 0 {
+                (total + raw_start).max(0) as usize
+            } else {
+                raw_start.min(total) as usize
+            };
+            let take = match args.get(1) {
+                Some(v) if !matches!(v, JsVal::Undefined) => v.to_i32().max(0) as usize,
+                _ => chars.len().saturating_sub(start),
+            };
+            let end = (start + take).min(chars.len());
+            Ok(JsVal::str(chars[start..end].iter().collect::<String>()))
+        });
+        self.set_native_method(sp, "match", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let (pattern, flags) = match args.first() {
+                Some(JsVal::Object(oid)) => match &rt.heap[oid.0].kind {
+                    ObjectKind::Regex { pattern, flags } => (pattern.clone(), flags.clone()),
+                    _ => (rt.val_to_string(&JsVal::Object(*oid)), String::new()),
+                },
+                Some(v) if !matches!(v, JsVal::Undefined) => (rt.val_to_string(v), String::new()),
+                _ => (String::new(), String::new()),
+            };
+            if flags.contains('g') && !pattern.is_empty() {
+                let mut matches = Vec::new();
+                let mut offset = 0usize;
+                while offset <= s.len() {
+                    if let Some((a, b)) = simple_regex_match(&pattern, &flags, &s[offset..]) {
+                        matches.push(JsVal::str(&s[offset + a..offset + b]));
+                        offset += b.max(a + 1);
+                        if matches.len() >= 1024 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if matches.is_empty() {
+                    Ok(JsVal::Null)
+                } else {
+                    Ok(JsVal::Object(rt.alloc_array(matches)))
+                }
+            } else if let Some((a, b)) = simple_regex_match(&pattern, &flags, &s) {
+                let arr = rt.alloc_array(vec![JsVal::str(&s[a..b])]);
+                rt.set_prop_raw(arr, "index", JsVal::Number(a as f64));
+                rt.set_prop_raw(arr, "input", JsVal::str(&s));
+                Ok(JsVal::Object(arr))
+            } else {
+                Ok(JsVal::Null)
+            }
+        });
+        self.set_native_method(sp, "search", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let (pattern, flags) = match args.first() {
+                Some(JsVal::Object(oid)) => match &rt.heap[oid.0].kind {
+                    ObjectKind::Regex { pattern, flags } => (pattern.clone(), flags.clone()),
+                    _ => (rt.val_to_string(&JsVal::Object(*oid)), String::new()),
+                },
+                Some(v) if !matches!(v, JsVal::Undefined) => (rt.val_to_string(v), String::new()),
+                _ => (String::new(), String::new()),
+            };
+            let idx = simple_regex_match(&pattern, &flags, &s)
+                .map(|(a, _)| a as f64)
+                .unwrap_or(-1.0);
+            Ok(JsVal::Number(idx))
+        });
         self.set_native_method(sp, "replace", |rt, this, args| {
             let s = rt.val_to_string(&this);
             let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -3374,6 +3522,19 @@ impl JsRuntime {
                 rt.set_prop_raw(oid, "_ms", JsVal::Number(ms));
                 rt.set_native_method(oid, "getTime", |rt, t, _| rt.get_prop(&t, "_ms"));
                 rt.set_native_method(oid, "valueOf", |rt, t, _| rt.get_prop(&t, "_ms"));
+                rt.set_native_method(oid, "setMilliseconds", |rt, t, a| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    let new_ms = a.first().map(JsVal::to_number).unwrap_or(0.0);
+                    let updated = (cur / 1000.0).floor() * 1000.0 + new_ms;
+                    if let JsVal::Object(id) = t {
+                        rt.set_prop_raw(id, "_ms", JsVal::Number(updated));
+                    }
+                    Ok(JsVal::Number(updated))
+                });
+                rt.set_native_method(oid, "getMilliseconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(cur.rem_euclid(1000.0)))
+                });
                 rt.set_native_method(oid, "toISOString", |rt, t, _| {
                     let m = rt.get_prop(&t, "_ms")?.to_number();
                     Ok(JsVal::str(format!("{}ms", m as i64)))
@@ -3384,6 +3545,19 @@ impl JsRuntime {
             }
         });
         self.set_native_method(date_ctor, "now", |_, _, _| Ok(JsVal::Number(epoch_ms_now())));
+        self.set_native_method(date_ctor, "UTC", |_, _, args| {
+            let y = args.first().map(JsVal::to_i32).unwrap_or(1970) as i64;
+            let m = args.get(1).map(JsVal::to_i32).unwrap_or(0) as i64;
+            let d = args.get(2).map(JsVal::to_i32).unwrap_or(1) as i64;
+            let h = args.get(3).map(JsVal::to_i32).unwrap_or(0) as i64;
+            let min = args.get(4).map(JsVal::to_i32).unwrap_or(0) as i64;
+            let sec = args.get(5).map(JsVal::to_i32).unwrap_or(0) as i64;
+            let ms = args.get(6).map(JsVal::to_i32).unwrap_or(0) as i64;
+            let yr = if (0..=99).contains(&y) { 1900 + y } else { y };
+            let days = (yr - 1970) * 365 + (yr - 1969) / 4 + m * 30 + (d - 1);
+            let total_ms = (((days * 24 + h) * 60 + min) * 60 + sec) * 1000 + ms;
+            Ok(JsVal::Number(total_ms as f64))
+        });
         self.set_global("Date", JsVal::Object(date_ctor));
 
         // `Error` constructors
@@ -4202,6 +4376,10 @@ fn epoch_ms_now() -> f64 {
 }
 
 fn simple_regex_match(pattern: &str, flags: &str, text: &str) -> Option<(usize, usize)> {
+    if pattern == "[]" {
+        // Empty character class never matches anything per ECMA-262
+        return None;
+    }
     let ci = flags.contains('i');
     let hay = if ci {
         text.to_lowercase()

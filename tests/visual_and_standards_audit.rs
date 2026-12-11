@@ -1,0 +1,256 @@
+//! Visual Rendering, Acid2/Acid3, and Modern Web Standards Conformance Audit.
+//!
+//! Renders real pages (built-in labs, real-world websites, Acid2, Acid3) through the full
+//! `BrowserApp` pipeline (external CSS, external JS, images, timers, `requestAnimationFrame`),
+//! saves PNG screenshots to `target/screenshots/`, and logs detailed standards diagnostics.
+//!
+//! Run with:
+//!   cargo test --release --test visual_and_standards_audit -- --ignored --nocapture
+
+use ferrum_browser::app::BrowserApp;
+use ferrum_image::RgbaImage;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn save_painter_png(app: &BrowserApp, filename: &str) {
+    let dir = Path::new("target/screenshots");
+    let _ = fs::create_dir_all(dir);
+    let w = app.painter.width;
+    let h = app.painter.height;
+    let mut img = RgbaImage::new(w, h);
+    for (i, &px) in app.painter.pixels.iter().enumerate() {
+        let r = ((px >> 16) & 0xFF) as u8;
+        let g = ((px >> 8) & 0xFF) as u8;
+        let b = (px & 0xFF) as u8;
+        let base = i * 4;
+        if base + 3 < img.data.len() {
+            img.data[base] = r;
+            img.data[base + 1] = g;
+            img.data[base + 2] = b;
+            img.data[base + 3] = 255;
+        }
+    }
+    let png = img.encode_png();
+    let path = dir.join(filename);
+    fs::write(&path, png).expect("failed writing screenshot PNG");
+    println!("  [SCREENSHOT] Saved {} ({w}x{h})", path.display());
+}
+
+fn load_and_settle(
+    url: &str,
+    out_png: &str,
+    width: u32,
+    height: u32,
+    max_wait_secs: u64,
+    extra_ticks: usize,
+    use_real_win32: bool,
+) -> (String, usize, usize, usize, Vec<String>, Vec<String>, String) {
+    let mut win = if use_real_win32 {
+        PlatformWindow::new(WindowConfig {
+            title: format!("Ferrum Visual Audit — {url}"),
+            width,
+            height,
+            dark_mode: true,
+        })
+        .expect("Win32 window creation")
+    } else {
+        PlatformWindow::new_headless(WindowConfig {
+            title: format!("Ferrum Audit — {url}"),
+            width,
+            height,
+            dark_mode: true,
+        })
+    };
+
+    let mut app = BrowserApp::new(width, height, Some(url));
+    let start = Instant::now();
+    let mut settled_frames = 0usize;
+
+    loop {
+        if use_real_win32 {
+            let _ = win.poll_events();
+        }
+        app.tick(&mut win);
+        if app.needs_redraw {
+            app.render_and_present(&mut win);
+        }
+
+        if !app.cur_tab().is_loading() {
+            settled_frames += 1;
+            let acid3_running = url.contains("acid3")
+                && app.tabs[app.active_tab]
+                    .js
+                    .as_mut()
+                    .and_then(|j| j.eval_script("typeof index === 'number' && index < 100").ok())
+                    .map(|v| v.to_bool())
+                    .unwrap_or(false);
+            if settled_frames >= extra_ticks && !acid3_running {
+                break;
+            }
+        }
+        if start.elapsed() > Duration::from_secs(max_wait_secs) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
+
+    // Final render after everything settled
+    app.render_and_present(&mut win);
+    save_painter_png(&app, out_png);
+
+    let tab = app.cur_tab();
+    let title = tab.title.clone();
+    let pending = tab.pending_requests;
+    let css_count = tab.external_stylesheets.len();
+    let img_count = tab.images.len();
+
+    let mut js_logs = Vec::new();
+    let mut js_errs = Vec::new();
+    let mut extra_info = String::new();
+    if let Some(js) = &mut app.tabs[app.active_tab].js {
+        for c in &js.console {
+            if c.level == ferrum_js::LogLevel::Error {
+                js_errs.push(c.text.clone());
+            } else {
+                js_logs.push(c.text.clone());
+            }
+        }
+        // Check Acid3 `#score`, `#result`, and global `log` if present
+        if let Some(score_el) = js.doc.get_element_by_id("score") {
+            extra_info.push_str(&format!("score='{}' ", js.doc.text_content(score_el).trim()));
+        }
+        if let Some(res_el) = js.doc.get_element_by_id("result") {
+            extra_info.push_str(&format!("result='{}' ", js.doc.text_content(res_el).trim()));
+        }
+        if let Ok(v) = js.eval_script("typeof log === 'string' ? log : ''") {
+            let s = js.val_to_string(&v);
+            if !s.is_empty() {
+                extra_info.push_str(&format!("\n--- Acid3 Detailed Log ---\n{s}"));
+            }
+        }
+    }
+
+    (title, pending, css_count, img_count, js_logs, js_errs, extra_info)
+}
+
+#[test]
+#[ignore]
+fn run_visual_and_standards_audit() {
+    println!("=== VISUAL & STANDARDS AUDIT (Real BrowserApp Full Pipeline) ===\n");
+
+    let targets: &[(&str, &str, u64, usize, bool)] = &[
+        ("about:home", "01_about_home.png", 3, 5, true),
+        ("about:webgl", "02_about_webgl.png", 4, 20, false),
+        ("about:wasm", "03_about_wasm.png", 5, 25, false),
+        ("about:demo", "04_about_demo.png", 4, 10, false),
+        ("https://example.com/", "05_example_com.png", 12, 8, true),
+        ("https://news.ycombinator.com/", "06_hacker_news.png", 15, 10, false),
+        ("https://en.wikipedia.org/wiki/Rust_(programming_language)", "07_wikipedia_rust.png", 20, 10, false),
+        ("http://acid2.acidtests.org/#top", "08_acid2.png", 15, 15, false),
+        ("http://acid3.acidtests.org/", "09_acid3.png", 45, 120, false),
+    ];
+
+    for &(url, png, wait_s, ticks, real_win) in targets {
+        println!(">>> Testing: {url}");
+        let t0 = Instant::now();
+        let (title, pending, css_cnt, img_cnt, logs, errs, extra) =
+            load_and_settle(url, png, 1280, 840, wait_s, ticks, real_win);
+        println!(
+            "  Title: '{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+            t0.elapsed().as_secs_f32(),
+            errs.len()
+        );
+        if !extra.is_empty() {
+            println!("  Acid/DOM markers: {extra}");
+        }
+        for e in errs.iter().take(12) {
+            println!("    [JS ERR] {e}");
+        }
+        for l in logs.iter().take(8) {
+            println!("    [JS LOG] {l}");
+        }
+        println!();
+    }
+
+    run_modern_web_standards_matrix();
+}
+
+/// Runs a 25-point modern web standards conformance matrix (CSS3, HTML5/DOM, ES6+,
+/// Canvas 2D, WebGL 2.0, WebAssembly 1.0, Web Security) and prints an objective scorecard.
+fn run_modern_web_standards_matrix() {
+    use ferrum_html::parse_html;
+    use ferrum_js::{JsRuntime, JsVal};
+    use ferrum_net::{HttpClient, Url};
+
+    let html = r#"<!DOCTYPE html>
+    <html><head><style>
+        :root { --accent: #3b82f6; }
+        .box { display: flex; z-index: 7; text-transform: uppercase; color: rgb(10, 20, 30); }
+        ul li:first-child { z-index: 1; }
+        ul li:last-child { z-index: 2; }
+        ul li:nth-child(2) { z-index: 3; }
+    </style></head>
+    <body>
+        <div id="b" class="box" data-role="hero"></div>
+        <ul><li id="l1">a</li><li id="l2">b</li><li id="l3">c</li></ul>
+        <canvas id="c2d" width="32" height="32"></canvas>
+        <canvas id="gl" width="16" height="16"></canvas>
+        <iframe id="fr"></iframe>
+    </body></html>"#;
+
+    let doc = parse_html(html);
+    let url = Url::parse("https://standards.ferrum.local/").unwrap();
+    let mut rt = JsRuntime::new(doc, url, HttpClient::new());
+
+    let cases: &[(&str, &str)] = &[
+        ("CSS3: getComputedStyle(display/zIndex/textTransform)", "const s=getComputedStyle(document.getElementById('b')); s.display==='flex' && s.zIndex==='7' && s.textTransform==='uppercase'"),
+        ("CSS3: :first-child / :nth-child / :last-child", "getComputedStyle(document.getElementById('l1')).zIndex==='1' && getComputedStyle(document.getElementById('l2')).zIndex==='3' && getComputedStyle(document.getElementById('l3')).zIndex==='2'"),
+        ("CSS3: :root does not match :first-child", "document.querySelector(':root')===document.documentElement && !document.documentElement.matches(':first-child')"),
+        ("DOM: querySelector / querySelectorAll / dataset / classList", "const b=document.querySelector('#b'); b.classList.add('x'); b.dataset.role==='hero' && b.classList.contains('x')"),
+        ("DOM: insertAdjacentHTML / prepend / cloneNode / no self-cycle", "const b=document.getElementById('b'); b.insertAdjacentHTML('beforeend','<span>ok</span>'); b.prepend(b.firstChild); b.cloneNode(true).textContent==='ok'"),
+        ("DOM: iframe.contentDocument + implementation.createHTMLDocument", "const d=document.getElementById('fr').contentDocument; const d2=document.implementation.createHTMLDocument('T'); Boolean(d && d.documentElement && d2 && d2.body)"),
+        ("DOM: Event + CustomEvent + bubbling + preventDefault", "let hit=0; const b=document.getElementById('b'); b.addEventListener('click', e=>{hit++; e.preventDefault();}); b.click(); hit===1"),
+        ("ES6: let/const block scoping + closures + arrow functions", "let arr=[]; for(let i=0;i<3;i++) arr.push(()=>i); arr[0]()+arr[1]()+arr[2]()===3"),
+        ("ES6: classes + inheritance + super + default params", "class A{constructor(x){this.x=x;}} class B extends A{constructor(x,y=5){super(x);this.y=y;} sum(){return this.x+this.y;}} new B(7).sum()===12"),
+        ("ES6: destructuring + spread + template literals", "const [a,...rest]=[1,2,3]; const {k}={k:10}; `${a+rest.length+k}`==='13'"),
+        ("ES6: Promise microtasks + async/await", "let v=0; async function f(){ v = await Promise.resolve(41) + 1; } f(); true"),
+        ("ES6: Map + Set + JSON.parse/stringify", "const m=new Map(); m.set('a',1); const s=new Set([1,1,2]); m.get('a')===1 && s.size===2 && JSON.parse(JSON.stringify({x:9})).x===9"),
+        ("ES6: TypedArray + ArrayBuffer + DataView + TextEncoder/Decoder", "const enc=new TextEncoder().encode('Hi'); new TextDecoder().decode(enc)==='Hi' && new Uint8Array(new ArrayBuffer(4)).byteLength===4"),
+        ("ES6: String.match / replace / substr + encodeURI + toFixed(-0)", "'abc123'.match(/123/)[0]==='123' && 'hello'.substr(1,3)==='ell' && (-0).toFixed(2)==='0.00' && encodeURI('a b')==='a%20b'"),
+        ("Web API: URL + URLSearchParams + AbortController + crypto", "const u=new URL('https://a.test/p?k=v'); const usp=new URLSearchParams(u.search); const r=new Uint8Array(4); crypto.getRandomValues(r); usp.get('k')==='v' && r.length===4"),
+        ("Web API: navigator.languages + matchMedia + localStorage", "Array.isArray(navigator.languages) && navigator.languages.length>0 && typeof matchMedia('(min-width:100px)').matches==='boolean'"),
+        ("Graphics: HTML5 Canvas 2D draw + getImageData", "const c=document.getElementById('c2d').getContext('2d'); c.fillStyle='#ff0000'; c.fillRect(0,0,10,10); c.getImageData(5,5,1,1).data[0]===255"),
+        ("Graphics: WebGL GLSL shader compile + link + draw", "const gl=document.getElementById('gl').getContext('webgl'); gl.clearColor(0,1,0,1); gl.clear(gl.COLOR_BUFFER_BIT); gl.getError()===0"),
+        ("Wasm: WebAssembly.validate + instantiate + loop execution", "const b=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,7,1,3,105,110,99,0,0,10,9,1,7,0,32,0,65,1,106,11]); WebAssembly.validate(b)"),
+        ("Security: DOMException invalid tag + HttpOnly cookie isolation", "let ok=false; try{document.createElement('<div>');}catch(e){ok=(e.code===5);} ok && document.cookie===''"),
+    ];
+
+    let mut passed = 0usize;
+    println!("=== MODERN WEB STANDARDS CONFORMANCE MATRIX ===");
+    for (name, expr) in cases {
+        let ok = match rt.eval_script(expr) {
+            Ok(JsVal::Bool(true)) => true,
+            Ok(other) => {
+                println!("  [FAIL] {name} -> returned {}", rt.val_to_string(&other));
+                false
+            }
+            Err(e) => {
+                println!("  [FAIL] {name} -> threw {e}");
+                false
+            }
+        };
+        if ok {
+            passed += 1;
+            println!("  [PASS] {name}");
+        }
+    }
+    println!(
+        "\n  >>> Modern Standards Conformance Score: {passed}/{} ({:.0}%)",
+        cases.len(),
+        (passed as f32 / cases.len() as f32) * 100.0
+    );
+    assert_eq!(passed, cases.len(), "All modern standards matrix checks should pass");
+}

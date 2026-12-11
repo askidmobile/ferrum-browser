@@ -139,8 +139,17 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     let nav = rt.alloc_plain_obj();
     rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
     rt.set_prop_raw(nav, "language", JsVal::str("ru-RU"));
+    let langs = rt.alloc_array(vec![
+        JsVal::str("ru-RU"),
+        JsVal::str("ru"),
+        JsVal::str("en-US"),
+        JsVal::str("en"),
+    ]);
+    rt.set_prop_raw(nav, "languages", JsVal::Object(langs));
     rt.set_prop_raw(nav, "platform", JsVal::str("Win64"));
     rt.set_prop_raw(nav, "hardwareConcurrency", JsVal::Number(8.0));
+    rt.set_prop_raw(nav, "cookieEnabled", JsVal::Bool(true));
+    rt.set_prop_raw(nav, "onLine", JsVal::Bool(true));
     rt.set_global("navigator", JsVal::Object(nav));
 
     let loc = rt.alloc_plain_obj();
@@ -291,9 +300,109 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         if let Some(JsVal::Object(oid)) = args.first()
             && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
         {
+            // Walk up to owning Document root (supports both main `document` and `iframe.contentDocument`!)
+            let mut owner_root = nid;
+            while let Some(p) = rt.doc.nodes[owner_root.0].parent {
+                owner_root = p;
+            }
+            // Compute real cascaded CSS3 styles from owning document `<style>` sheets + inline styles
+            let mut sheets = Vec::new();
+            for id in rt.doc.descendants(owner_root) {
+                if let Some(el) = rt.doc.as_element(id)
+                    && el.tag_name == "style"
+                {
+                    let css = rt.doc.text_content(id);
+                    if !css.trim().is_empty() {
+                        sheets.push(ferrum_css::parse_stylesheet(&css));
+                    }
+                }
+            }
+            let vp = ferrum_css::MediaViewport {
+                width: rt.viewport_size.0,
+                height: rt.viewport_size.1,
+                dark_mode: rt.dark_mode,
+            };
+            let styles = ferrum_css::style::compute_styles_from_root(
+                &rt.doc,
+                owner_root,
+                &sheets,
+                vp,
+                &ferrum_css::InteractionState::default(),
+            );
+            if let Some(st) = styles.get(&nid) {
+                let disp = match st.display {
+                    ferrum_css::Display::None => "none",
+                    ferrum_css::Display::Block => "block",
+                    ferrum_css::Display::Inline => "inline",
+                    ferrum_css::Display::InlineBlock => "inline-block",
+                    ferrum_css::Display::Flex => "flex",
+                    ferrum_css::Display::InlineFlex => "inline-flex",
+                    ferrum_css::Display::Grid => "grid",
+                    ferrum_css::Display::Table => "table",
+                    ferrum_css::Display::TableRow => "table-row",
+                    ferrum_css::Display::TableRowGroup => "table-row-group",
+                    ferrum_css::Display::TableCell => "table-cell",
+                    ferrum_css::Display::ListItem => "list-item",
+                };
+                let ws = match st.white_space {
+                    ferrum_css::WhiteSpace::Normal => "normal",
+                    ferrum_css::WhiteSpace::Nowrap => "nowrap",
+                    ferrum_css::WhiteSpace::Pre => "pre",
+                    ferrum_css::WhiteSpace::PreWrap => "pre-wrap",
+                };
+                let pos = match st.position {
+                    ferrum_css::Position::Static => "static",
+                    ferrum_css::Position::Relative => "relative",
+                    ferrum_css::Position::Absolute => "absolute",
+                    ferrum_css::Position::Fixed => "fixed",
+                    ferrum_css::Position::Sticky => "sticky",
+                };
+                let vis = if st.visibility_hidden { "hidden" } else { "visible" };
+                let zi = if st.has_z_index {
+                    st.z_index.to_string()
+                } else {
+                    String::from("auto")
+                };
+                let tt = match st.text_transform {
+                    ferrum_css::TextTransform::None => "none",
+                    ferrum_css::TextTransform::Uppercase => "uppercase",
+                    ferrum_css::TextTransform::Lowercase => "lowercase",
+                    ferrum_css::TextTransform::Capitalize => "capitalize",
+                };
+                let cur = if st.cursor_pointer { "pointer" } else { "auto" };
+                let col = format!("rgb({}, {}, {})", st.color.r, st.color.g, st.color.b);
+                let bg = format!(
+                    "rgba({}, {}, {}, {})",
+                    st.background_color.r,
+                    st.background_color.g,
+                    st.background_color.b,
+                    st.background_color.a as f32 / 255.0
+                );
+                let fs = format!("{}px", st.font_size);
+                for (k, v) in [
+                    ("display", disp),
+                    ("white-space", ws),
+                    ("whiteSpace", ws),
+                    ("position", pos),
+                    ("visibility", vis),
+                    ("z-index", zi.as_str()),
+                    ("zIndex", zi.as_str()),
+                    ("text-transform", tt),
+                    ("textTransform", tt),
+                    ("cursor", cur),
+                    ("color", col.as_str()),
+                    ("background-color", bg.as_str()),
+                    ("backgroundColor", bg.as_str()),
+                    ("font-size", fs.as_str()),
+                    ("fontSize", fs.as_str()),
+                ] {
+                    rt.set_prop_raw(style_obj, k, JsVal::str(v));
+                }
+            }
             if let Some(inline) = rt.doc.get_attribute(nid, "style") {
                 for d in parse_declarations(&inline) {
                     rt.set_prop_raw(style_obj, &d.property, JsVal::str(&d.value));
+                    rt.set_prop_raw(style_obj, &kebab_to_camel(&d.property), JsVal::str(&d.value));
                 }
             }
         }
@@ -986,6 +1095,76 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "focus", |_, _, _| Ok(JsVal::Undefined));
     rt.set_native_method(dp, "blur", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "hasChildNodes", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        Ok(JsVal::Bool(rt.doc.nodes[nid.0].first_child.is_some()))
+    });
+    rt.set_native_method(dp, "click", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        if let Some(el) = rt.doc.as_element_mut(nid) {
+            let it = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+            if el.tag_name == "input" && it == "checkbox" {
+                el.checked = !el.checked;
+            } else if el.tag_name == "input" && it == "radio" {
+                el.checked = true;
+            }
+        }
+        let _ = dispatch_dom_event(
+            rt,
+            Some(nid),
+            DomEventInit {
+                event_type: String::from("click"),
+                bubbles: true,
+                ..Default::default()
+            },
+        );
+        Ok(JsVal::Undefined)
+    });
+    // Standard DOM `Node` type constants on prototype & global `Node`
+    let node_consts = [
+        ("ELEMENT_NODE", 1.0),
+        ("ATTRIBUTE_NODE", 2.0),
+        ("TEXT_NODE", 3.0),
+        ("CDATA_SECTION_NODE", 4.0),
+        ("PROCESSING_INSTRUCTION_NODE", 7.0),
+        ("COMMENT_NODE", 8.0),
+        ("DOCUMENT_NODE", 9.0),
+        ("DOCUMENT_TYPE_NODE", 10.0),
+        ("DOCUMENT_FRAGMENT_NODE", 11.0),
+    ];
+    let node_global = rt.alloc_plain_obj();
+    for (k, v) in node_consts {
+        rt.set_prop_raw(dp, k, JsVal::Number(v));
+        rt.set_prop_raw(node_global, k, JsVal::Number(v));
+    }
+    rt.set_global("Node", JsVal::Object(node_global));
+
+    // Standard `DOMException` constants
+    let dom_exc = rt.alloc_plain_obj();
+    for (k, v) in [
+        ("INDEX_SIZE_ERR", 1.0),
+        ("DOMSTRING_SIZE_ERR", 2.0),
+        ("HIERARCHY_REQUEST_ERR", 3.0),
+        ("WRONG_DOCUMENT_ERR", 4.0),
+        ("INVALID_CHARACTER_ERR", 5.0),
+        ("NO_DATA_ALLOWED_ERR", 6.0),
+        ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
+        ("NOT_FOUND_ERR", 8.0),
+        ("NOT_SUPPORTED_ERR", 9.0),
+        ("INUSE_ATTRIBUTE_ERR", 10.0),
+        ("INVALID_STATE_ERR", 11.0),
+        ("SYNTAX_ERR", 12.0),
+        ("INVALID_MODIFICATION_ERR", 13.0),
+        ("NAMESPACE_ERR", 14.0),
+        ("INVALID_ACCESS_ERR", 15.0),
+    ] {
+        rt.set_prop_raw(dom_exc, k, JsVal::Number(v));
+    }
+    rt.set_global("DOMException", JsVal::Object(dom_exc));
 
     // `<canvas>.getContext('2d' | 'webgl' | 'webgl2')` & `<canvas>.toDataURL()`
     rt.set_native_method(dp, "getContext", |rt, this, args| {
@@ -1053,6 +1232,46 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         unreachable!()
     };
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
+    rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
+    rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(rt.global_obj));
+    rt.set_native_method(doc_obj, "write", |rt, _, args| {
+        let mut html = String::new();
+        for a in args {
+            html.push_str(&rt.val_to_string(a));
+        }
+        if !html.is_empty() {
+            let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
+            let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+            for c in frag.children(frag.root()) {
+                let imp = rt.doc.import_subtree(&frag, c);
+                rt.doc.append_child(target, imp);
+            }
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(doc_obj, "writeln", |rt, _, args| {
+        let mut html = String::new();
+        for a in args {
+            html.push_str(&rt.val_to_string(a));
+        }
+        html.push('\n');
+        let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
+        let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+        for c in frag.children(frag.root()) {
+            let imp = rt.doc.import_subtree(&frag, c);
+            rt.doc.append_child(target, imp);
+        }
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(doc_obj, "open", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(doc_obj, "close", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(doc_obj, "createComment", |rt, _, args| {
+        let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let nid = rt.doc.create_comment(&txt);
+        Ok(wrap_dom_node(rt, nid))
+    });
     rt.set_native_method(doc_obj, "getElementById", |rt, _, args| {
         let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         Ok(rt
@@ -1062,7 +1281,10 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             .unwrap_or(JsVal::Null))
     });
     rt.set_native_method(doc_obj, "createElement", |rt, _, args| {
-        let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_else(|| String::from("div"));
+        let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if !is_valid_dom_tag_name(&tag) {
+            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
+        }
         let ns = if tag.eq_ignore_ascii_case("svg") {
             Namespace::Svg
         } else {
@@ -1073,7 +1295,10 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(doc_obj, "createElementNS", |rt, _, args| {
         let ns_uri = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_else(|| String::from("div"));
+        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if !is_valid_dom_tag_name(&tag) {
+            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
+        }
         let ns = if ns_uri.contains("svg") {
             Namespace::Svg
         } else {
@@ -1091,8 +1316,156 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let nid = rt.doc.create_fragment();
         Ok(wrap_dom_node(rt, nid))
     });
+    rt.set_native_method(doc_obj, "createEvent", |rt, _, args| {
+        let kind = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let ev = rt.alloc_plain_obj();
+        rt.set_prop_raw(ev, "type", JsVal::str(&kind));
+        rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+        rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
+        rt.set_prop_raw(ev, "defaultPrevented", JsVal::Bool(false));
+        rt.set_native_method(ev, "initEvent", |rt, this, a| {
+            if let JsVal::Object(oid) = this {
+                let t = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                let b = a.get(1).map(JsVal::to_bool).unwrap_or(false);
+                let c = a.get(2).map(JsVal::to_bool).unwrap_or(false);
+                rt.set_prop_raw(oid, "type", JsVal::str(t));
+                rt.set_prop_raw(oid, "bubbles", JsVal::Bool(b));
+                rt.set_prop_raw(oid, "cancelable", JsVal::Bool(c));
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(ev, "preventDefault", |rt, this, _| {
+            if let JsVal::Object(oid) = this {
+                rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(ev, "stopPropagation", |_, _, _| Ok(JsVal::Undefined));
+        Ok(JsVal::Object(ev))
+    });
+
+    // `document.implementation` (`createDocument`, `createDocumentType`, `createHTMLDocument`)
+    let impl_obj = rt.alloc_plain_obj();
+    rt.set_native_method(impl_obj, "hasFeature", |_, _, _| Ok(JsVal::Bool(true)));
+    rt.set_native_method(impl_obj, "createDocumentType", |rt, _, args| {
+        let qname = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let nid = rt.doc.alloc_node(NodeKind::Doctype(qname));
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(impl_obj, "createDocument", |rt, _, args| {
+        let qname = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+        if !qname.is_empty() && is_valid_dom_tag_name(&qname) {
+            let root_el = rt.doc.create_element(&qname, Namespace::Html, Vec::new());
+            rt.doc.append_child(sub_doc, root_el);
+        }
+        Ok(wrap_sub_document(rt, sub_doc))
+    });
+    rt.set_native_method(impl_obj, "createHTMLDocument", |rt, _, args| {
+        let title = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let sub_doc = create_blank_html_subdoc(rt, &title);
+        Ok(wrap_sub_document(rt, sub_doc))
+    });
+    rt.set_prop_raw(doc_obj, "implementation", JsVal::Object(impl_obj));
 
     rt.set_global("document", JsVal::Object(doc_obj));
+}
+
+fn is_valid_dom_tag_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_' || first == ':') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+fn throw_dom_exception(rt: &mut JsRuntime, code: u16, name: &str) -> JsVal {
+    let obj = rt.alloc_plain_obj();
+    rt.set_prop_raw(obj, "code", JsVal::Number(code as f64));
+    rt.set_prop_raw(obj, "name", JsVal::str(name));
+    rt.set_prop_raw(obj, "message", JsVal::str(format!("DOMException: {name}")));
+    JsVal::Object(obj)
+}
+
+fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
+    let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+    let html = rt.doc.create_element("html", Namespace::Html, Vec::new());
+    let head = rt.doc.create_element("head", Namespace::Html, Vec::new());
+    let t_el = rt.doc.create_element("title", Namespace::Html, Vec::new());
+    if !title.is_empty() {
+        let tn = rt.doc.create_text(title);
+        rt.doc.append_child(t_el, tn);
+    }
+    let body = rt.doc.create_element("body", Namespace::Html, Vec::new());
+    rt.doc.append_child(head, t_el);
+    rt.doc.append_child(html, head);
+    rt.doc.append_child(html, body);
+    rt.doc.append_child(sub_doc, html);
+    sub_doc
+}
+
+fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
+    let JsVal::Object(obj) = wrap_dom_node(rt, doc_id) else {
+        return JsVal::Null;
+    };
+    rt.set_prop_raw(obj, "defaultView", JsVal::Object(rt.global_obj));
+    rt.set_prop_raw(obj, "compatMode", JsVal::str("CSS1Compat"));
+    rt.set_native_method(obj, "getElementById", |rt, this, args| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let found = rt.doc.descendants(root).into_iter().find(|&nid| {
+            rt.doc.as_element(nid).and_then(|e| e.id.as_deref()) == Some(id.as_str())
+        });
+        Ok(found.map(|nid| wrap_dom_node(rt, nid)).unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(obj, "createElement", |rt, _, args| {
+        let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if !is_valid_dom_tag_name(&tag) {
+            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
+        }
+        let ns = if tag.eq_ignore_ascii_case("svg") {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(obj, "createElementNS", |rt, _, args| {
+        let ns_uri = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if !is_valid_dom_tag_name(&tag) {
+            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
+        }
+        let ns = if ns_uri.contains("svg") {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(obj, "createTextNode", |rt, _, args| {
+        let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let nid = rt.doc.create_text(&txt);
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(obj, "createComment", |rt, _, args| {
+        let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let nid = rt.doc.create_comment(&txt);
+        Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(obj, "createDocumentFragment", |rt, _, _| {
+        let nid = rt.doc.create_fragment();
+        Ok(wrap_dom_node(rt, nid))
+    });
+    JsVal::Object(obj)
 }
 
 pub fn get_dom_node_prop(
@@ -1100,26 +1473,37 @@ pub fn get_dom_node_prop(
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
-    if nid == rt.doc.root() {
+    if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
+        let doc_el = rt
+            .doc
+            .element_children(nid)
+            .into_iter()
+            .next();
         match key {
+            "documentElement" => {
+                return Some(Ok(doc_el
+                    .map(|id| wrap_dom_node(rt, id))
+                    .unwrap_or(JsVal::Null)));
+            }
             "body" => {
-                return Some(Ok(rt
-                    .doc
-                    .body()
+                let b = doc_el.and_then(|de| {
+                    rt.doc
+                        .element_children(de)
+                        .into_iter()
+                        .find(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("body"))
+                });
+                return Some(Ok(b
                     .map(|id| wrap_dom_node(rt, id))
                     .unwrap_or(JsVal::Null)));
             }
             "head" => {
-                return Some(Ok(rt
-                    .doc
-                    .head()
-                    .map(|id| wrap_dom_node(rt, id))
-                    .unwrap_or(JsVal::Null)));
-            }
-            "documentElement" => {
-                return Some(Ok(rt
-                    .doc
-                    .document_element()
+                let h = doc_el.and_then(|de| {
+                    rt.doc
+                        .element_children(de)
+                        .into_iter()
+                        .find(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("head"))
+                });
+                return Some(Ok(h
                     .map(|id| wrap_dom_node(rt, id))
                     .unwrap_or(JsVal::Null)));
             }
@@ -1166,6 +1550,14 @@ pub fn get_dom_node_prop(
             rt.doc.get_attribute(nid, "class").unwrap_or_default(),
         ))),
         "textContent" | "innerText" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
+        "data" | "nodeValue" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => Some(Ok(JsVal::str(t.clone()))),
+            _ => Some(Ok(JsVal::Null)),
+        },
+        "length" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => Some(Ok(JsVal::Number(t.encode_utf16().count() as f64))),
+            _ => None,
+        },
         "innerHTML" => Some(Ok(JsVal::str(rt.doc.inner_html(nid)))),
         "outerHTML" => Some(Ok(JsVal::str(rt.doc.outer_html(nid)))),
         "value" => Some(Ok(JsVal::str(
@@ -1180,7 +1572,35 @@ pub fn get_dom_node_prop(
         "disabled" => Some(Ok(JsVal::Bool(
             rt.doc.as_element(nid).map(|e| e.disabled).unwrap_or(false),
         ))),
-        "href" | "src" | "type" | "name" | "placeholder" => Some(Ok(JsVal::str(
+        "contentDocument" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("iframe") {
+                if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
+                    return Some(Ok(wrap_sub_document(rt, sub_id)));
+                }
+                let sub_id = create_blank_html_subdoc(rt, "");
+                rt.iframe_docs.insert(nid, sub_id);
+                return Some(Ok(wrap_sub_document(rt, sub_id)));
+            }
+            Some(Ok(JsVal::Null))
+        }
+        "type" => {
+            let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str()).unwrap_or("");
+            let raw = rt.doc.get_attribute(nid, "type");
+            let val = match (tag, raw) {
+                ("button", None) => String::from("submit"),
+                ("button", Some(s)) if s.is_empty() => String::from("submit"),
+                ("input", None) => String::from("text"),
+                ("input" | "button", Some(s)) => s.to_ascii_lowercase(),
+                (_, Some(s)) => s,
+                (_, None) => String::new(),
+            };
+            Some(Ok(JsVal::str(val)))
+        }
+        "htmlFor" => Some(Ok(JsVal::str(
+            rt.doc.get_attribute(nid, "for").unwrap_or_default(),
+        ))),
+        "href" | "src" | "name" | "placeholder" | "lang" | "title" | "dir" | "alt" | "rel"
+        | "action" | "method" => Some(Ok(JsVal::str(
             rt.doc.get_attribute(nid, key).unwrap_or_default(),
         ))),
         "width" => {
@@ -1341,6 +1761,17 @@ pub fn set_dom_node_prop(
             rt.dom_mutated = true;
             Ok(true)
         }
+        "data" | "nodeValue" => {
+            let s = rt.val_to_string(&val);
+            match &mut rt.doc.nodes[nid.0].kind {
+                NodeKind::Text(t) | NodeKind::Comment(t) => {
+                    *t = s;
+                    rt.dom_mutated = true;
+                }
+                _ => {}
+            }
+            Ok(true)
+        }
         "innerHTML" => {
             let s = rt.val_to_string(&val);
             rt.doc.set_inner_html(nid, &s);
@@ -1373,9 +1804,16 @@ pub fn set_dom_node_prop(
             rt.dom_mutated = true;
             Ok(true)
         }
-        "href" | "src" | "placeholder" | "type" => {
+        "href" | "src" | "placeholder" | "type" | "name" | "lang" | "title" | "dir" | "alt"
+        | "rel" | "action" | "method" => {
             let s = rt.val_to_string(&val);
             rt.doc.set_attribute(nid, key, &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "htmlFor" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, "for", &s);
             rt.dom_mutated = true;
             Ok(true)
         }
@@ -1651,12 +2089,31 @@ pub fn dispatch_dom_event(
         }
     }
 
-    // Window-level listeners
+    // Window-level listeners (plus HTML `<body onload="...">` handler on window load!)
     let stopped = rt
         .get_prop(&ev_val, "_stopped")
         .map(|v| v.to_bool())
         .unwrap_or(false);
     if !stopped && (target.is_none() || init.bubbles) {
+        if target.is_none()
+            && init.event_type == "load"
+            && let Some(body_id) = rt.doc.body()
+            && let Some(code) = rt.doc.get_attribute(body_id, "onload")
+        {
+            let wrapped = format!("(function(event) {{ {code} }})");
+            if let Ok(fn_val) = rt.eval_script(&wrapped)
+                && let JsVal::Object(fn_id) = fn_val
+            {
+                let win_val = JsVal::Object(rt.global_obj);
+                if let Err(err) = rt.call_function(fn_id, win_val, &[ev_val.clone()]) {
+                    let msg = rt.format_console_val(&err, 0);
+                    rt.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: format!("onload Error: {msg}"),
+                    });
+                }
+            }
+        }
         let win_val = JsVal::Object(rt.global_obj);
         rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
         if let Some(cbs) = rt.win_listeners.get(&init.event_type).cloned() {

@@ -1386,7 +1386,9 @@ pub fn build_mandelbrot_wasm_bytes() -> Vec<u8> {
     push_leb_i32(&mut b0, 255);
     b0.push(0x71);
     // G = (((iter * 6) + (pal * 83)) & 255) << 8
-    b0.extend_from_slice(&[0x20, 9, 0x41, 6, 0x6C, 0x20, 6, 0x41, 83, 0x6C, 0x6A]);
+    b0.extend_from_slice(&[0x20, 9, 0x41, 6, 0x6C, 0x20, 6, 0x41]);
+    push_leb_i32(&mut b0, 83);
+    b0.extend_from_slice(&[0x6C, 0x6A]);
     b0.push(0x41);
     push_leb_i32(&mut b0, 255);
     b0.extend_from_slice(&[0x71, 0x41, 8, 0x74, 0x72]);

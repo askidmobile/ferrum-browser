@@ -597,8 +597,16 @@ fn matches_pseudo(
     ps: &PseudoClass,
     state: &InteractionState,
 ) -> bool {
+    let parent_is_el = doc.nodes[node.0]
+        .parent
+        .is_some_and(|p| matches!(doc.nodes[p.0].kind, NodeKind::Element(_)));
     match ps {
-        PseudoClass::Root => doc.document_element() == Some(node),
+        PseudoClass::Root => {
+            doc.document_element() == Some(node)
+                || doc.nodes[node.0]
+                    .parent
+                    .is_some_and(|p| matches!(doc.nodes[p.0].kind, NodeKind::Document))
+        }
         PseudoClass::Hover => state.hovered.contains(&node),
         PseudoClass::Active => state.active == Some(node),
         PseudoClass::Focus => state.focused == Some(node),
@@ -624,12 +632,17 @@ fn matches_pseudo(
             NodeKind::Text(t) => t.is_empty(),
             _ => false,
         }),
-        PseudoClass::FirstChild => prev_element_sibling(doc, node).is_none(),
-        PseudoClass::LastChild => next_element_sibling(doc, node).is_none(),
+        PseudoClass::FirstChild => parent_is_el && prev_element_sibling(doc, node).is_none(),
+        PseudoClass::LastChild => parent_is_el && next_element_sibling(doc, node).is_none(),
         PseudoClass::OnlyChild => {
-            prev_element_sibling(doc, node).is_none() && next_element_sibling(doc, node).is_none()
+            parent_is_el
+                && prev_element_sibling(doc, node).is_none()
+                && next_element_sibling(doc, node).is_none()
         }
         PseudoClass::FirstOfType => {
+            if !parent_is_el {
+                return false;
+            }
             let mut cur = prev_element_sibling(doc, node);
             while let Some(sib) = cur {
                 if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
@@ -640,6 +653,9 @@ fn matches_pseudo(
             true
         }
         PseudoClass::LastOfType => {
+            if !parent_is_el {
+                return false;
+            }
             let mut cur = next_element_sibling(doc, node);
             while let Some(sib) = cur {
                 if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
@@ -650,6 +666,9 @@ fn matches_pseudo(
             true
         }
         PseudoClass::NthChild(a, b) => {
+            if !parent_is_el {
+                return false;
+            }
             let mut index = 1i32;
             let mut cur = prev_element_sibling(doc, node);
             while let Some(sib) = cur {

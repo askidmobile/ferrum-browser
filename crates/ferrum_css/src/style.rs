@@ -146,6 +146,7 @@ pub struct ComputedStyle {
     pub bottom: LengthVal,
     pub left: LengthVal,
     pub z_index: i32,
+    pub has_z_index: bool,
     pub float: FloatMode,
     pub clear: ClearMode,
 
@@ -179,6 +180,7 @@ pub struct ComputedStyle {
     pub background_color: CssColor,
     pub background_gradient: Option<LinearGradient>,
     pub background_image_url: Option<String>,
+    pub has_mask_image: bool,
     pub box_shadows: Vec<BoxShadow>,
 
     pub color: CssColor,
@@ -233,6 +235,7 @@ impl Default for ComputedStyle {
             bottom: LengthVal::Auto,
             left: LengthVal::Auto,
             z_index: 0,
+            has_z_index: false,
             float: FloatMode::None,
             clear: ClearMode::None,
 
@@ -266,6 +269,7 @@ impl Default for ComputedStyle {
             background_color: CssColor::TRANSPARENT,
             background_gradient: None,
             background_image_url: None,
+            has_mask_image: false,
             box_shadows: Vec::new(),
 
             color: CssColor::rgb(24, 24, 27),
@@ -458,13 +462,29 @@ pub fn compute_styles(
     viewport: MediaViewport,
     interaction: &InteractionState,
 ) -> HashMap<NodeId, ComputedStyle> {
+    compute_styles_from_root(doc, doc.root(), author_sheets, viewport, interaction)
+}
+
+pub fn compute_styles_from_root(
+    doc: &Document,
+    doc_root: NodeId,
+    author_sheets: &[Stylesheet],
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+) -> HashMap<NodeId, ComputedStyle> {
     let mut styles = HashMap::with_capacity(doc.nodes.len());
     let rule_index = RuleIndex::build(ua_stylesheet(), author_sheets, viewport);
     let root_default = ComputedStyle::default();
     let mut root_font_size = 16.0f32;
     let mut cand_buf = Vec::with_capacity(64);
 
-    if let Some(html_id) = doc.document_element() {
+    let html_opt = doc
+        .element_children(doc_root)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
+        .or_else(|| doc.element_children(doc_root).into_iter().next());
+
+    if let Some(html_id) = html_opt {
         compute_node_recursive(
             doc,
             html_id,
@@ -479,7 +499,7 @@ pub fn compute_styles(
             &mut styles,
         );
     } else {
-        for child in doc.element_children(doc.root()) {
+        for child in doc.element_children(doc_root) {
             compute_node_recursive(
                 doc,
                 child,
@@ -922,8 +942,13 @@ fn apply_declaration(
             }
         }
         "z-index" => {
-            if let Ok(z) = val.parse::<i32>() {
+            let low = val.trim().to_ascii_lowercase();
+            if low == "auto" {
+                st.z_index = 0;
+                st.has_z_index = false;
+            } else if let Ok(z) = low.parse::<i32>() {
                 st.z_index = z;
+                st.has_z_index = true;
             }
         }
         "float" => {
@@ -1056,6 +1081,10 @@ fn apply_declaration(
             if let Some(l) = parse_length(val, ctx) {
                 st.padding_left = l;
             }
+        }
+        "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
+            let low = val.trim().to_ascii_lowercase();
+            st.has_mask_image = low != "none" && (low.contains("url(") || low.contains("gradient("));
         }
         "border" => {
             let (w, col) = parse_border_shorthand(val, ctx, cc);
@@ -1522,6 +1551,7 @@ fn parse_border_shorthand(
 ) -> (f32, Option<CssColor>) {
     let mut width = 1.0f32;
     let mut style_none = false;
+    let mut has_visible_style = false;
     let mut color = None;
 
     for tok in split_top_level_spaces(val) {
@@ -1532,14 +1562,14 @@ fn parse_border_shorthand(
             low.as_str(),
             "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"
         ) {
-            continue;
+            has_visible_style = true;
         } else if let Some(w) = parse_border_width_token(tok, ctx) {
             width = w;
         } else if let Some(c) = parse_color(tok, current_color) {
             color = Some(c);
         }
     }
-    if style_none {
+    if style_none || !has_visible_style {
         (0.0, color)
     } else {
         (width, color)

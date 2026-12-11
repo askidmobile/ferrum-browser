@@ -55,6 +55,7 @@ struct LabelFrame {
     stack_height: usize,
     branch_arity: usize,
     target_pc: usize,
+    is_loop: bool,
 }
 
 pub struct WasmInstance {
@@ -292,6 +293,7 @@ impl WasmInstance {
                     stack_height: 0,
                     branch_arity: result_arity,
                     target_pc: code.len(),
+                    is_loop: false,
                 });
 
                 let mut pc = 0usize;
@@ -315,6 +317,7 @@ impl WasmInstance {
                                 stack_height: h,
                                 branch_arity: arity.results as usize,
                                 target_pc: *end_pc,
+                                is_loop: false,
                             });
                         }
                         Instr::Loop {
@@ -327,6 +330,7 @@ impl WasmInstance {
                                 stack_height: h,
                                 branch_arity: arity.params as usize,
                                 target_pc: *start_pc,
+                                is_loop: true,
                             });
                         }
                         Instr::If {
@@ -341,12 +345,14 @@ impl WasmInstance {
                                     stack_height: h,
                                     branch_arity: arity.results as usize,
                                     target_pc: *end_pc,
+                                    is_loop: false,
                                 });
                             } else if let Some(epc) = else_pc {
                                 labels.push(LabelFrame {
                                     stack_height: h,
                                     branch_arity: arity.results as usize,
                                     target_pc: *end_pc,
+                                    is_loop: false,
                                 });
                                 pc = *epc;
                             } else {
@@ -1017,7 +1023,13 @@ fn branch_to(
     }
     let target_label_idx = labels.len() - 1 - depth;
     let frame = labels[target_label_idx];
-    labels.truncate(target_label_idx);
+    // Per Wasm spec, branching to a `loop` jumps back to its start and KEEPS the loop label active;
+    // branching to a `block`/`if` exits it and POPS its label.
+    if frame.is_loop {
+        labels.truncate(target_label_idx + 1);
+    } else {
+        labels.truncate(target_label_idx);
+    }
 
     if stack.len() < frame.stack_height + frame.branch_arity {
         return Err(String::from("WebAssembly stack underflow on branch"));

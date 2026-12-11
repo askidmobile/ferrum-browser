@@ -204,7 +204,7 @@ fn paint_node_pass(
 
         // 2. Background color / gradient / image (skip duplicate root `<html>` solid bg)
         let is_doc_root = params.doc.document_element() == ln.dom_node;
-        if !is_doc_root && ln.style.background_color.a > 0 {
+        if !is_doc_root && !ln.style.has_mask_image && ln.style.background_color.a > 0 {
             painter.fill_rounded_rect(
                 sx,
                 sy,

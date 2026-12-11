@@ -473,7 +473,9 @@ impl HttpClient {
                 .map_err(|e| format!("Body stream error: {e}"))?
         };
 
-        let body = if content_encoding.contains("gzip") {
+        let body = if raw_body.is_empty() {
+            raw_body
+        } else if content_encoding.contains("gzip") {
             deflate::decompress_gzip(&raw_body)
                 .map_err(|e| format!("GZIP decompression blocked/failed: {e}"))?
         } else if content_encoding.contains("deflate") {

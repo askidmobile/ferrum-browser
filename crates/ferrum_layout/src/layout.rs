@@ -426,8 +426,10 @@ fn intrinsic_replaced_size(
         (None, Some(eh)) => {
             if matches!(tag, "img" | "svg" | "canvas") {
                 (eh * aspect, eh)
-            } else {
+            } else if matches!(tag, "input" | "textarea" | "select") {
                 ((nat_w - horiz_pb).max(16.0), eh)
+            } else {
+                (nat_w, eh)
             }
         }
         (None, None) => {
@@ -866,7 +868,22 @@ fn layout_block_and_inline_children(
         } else {
             cursor_y
         };
-        layout_block(ctx, &mut cbox, cx, cy + child_start_y, cw, pos_cb);
+        let mut slot_x = cx;
+        let mut slot_w = cw;
+        if child_start_y < left_float_bottom && left_float_x > 0.0 {
+            let l_used = left_float_x + 12.0;
+            if slot_w - l_used >= 180.0 {
+                slot_x += l_used;
+                slot_w -= l_used;
+            }
+        }
+        if child_start_y < right_float_bottom && right_float_x < cw {
+            let r_used = (cw - right_float_x) + 12.0;
+            if slot_w - r_used >= 180.0 {
+                slot_w -= r_used;
+            }
+        }
+        layout_block(ctx, &mut cbox, slot_x, cy + child_start_y, slot_w, pos_cb);
 
         if cst.display == Display::ListItem && cst.list_style_type != ListStyleType::None {
             li_counter += 1;
