@@ -425,7 +425,17 @@ impl HttpClient {
                 {
                     is_chunked = true;
                 } else if key.eq_ignore_ascii_case("content-length") {
-                    content_length = val.parse::<usize>().ok();
+                    let parsed = val
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid Content-Length header: '{val}'"))?;
+                    if let Some(prev) = content_length
+                        && prev != parsed
+                    {
+                        return Err(String::from(
+                            "Blocked conflicting duplicate Content-Length headers",
+                        ));
+                    }
+                    content_length = Some(parsed);
                 } else if key.eq_ignore_ascii_case("content-encoding") {
                     content_encoding = val.to_ascii_lowercase();
                 } else if key.eq_ignore_ascii_case("set-cookie") {
@@ -454,11 +464,10 @@ impl HttpClient {
                     "HTTP response Content-Length {len} exceeds 64 MiB safety cap"
                 ));
             }
-            let mut buf = vec![0u8; len];
-            let actual = read_exact_or_eof(&mut reader, &mut buf)
-                .map_err(|e| format!("Body read error: {e}"))?;
-            buf.truncate(actual);
-            buf
+            // Read incrementally without pre-allocating `len` bytes upfront (blocks fake-CL OOM DoS)
+            let mut limited = reader.take(len as u64);
+            read_to_end_bounded(&mut limited, len)
+                .map_err(|e| format!("Body read error: {e}"))?
         } else {
             read_to_end_bounded(&mut reader, MAX_RESPONSE_BODY_BYTES)
                 .map_err(|e| format!("Body stream error: {e}"))?
@@ -524,19 +533,6 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<S
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    let mut read_total = 0;
-    while read_total < buf.len() {
-        match reader.read(&mut buf[read_total..]) {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(read_total)
-}
-
 fn read_to_end_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -582,9 +578,15 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
                 "Chunked HTTP body exceeded 64 MiB safety cap",
             ));
         }
-        let old_len = out.len();
-        out.resize(old_len + chunk_size, 0);
-        reader.read_exact(&mut out[old_len..])?;
+        // Read chunk incrementally in 16 KiB slices to avoid upfront huge-chunk allocation DoS
+        let mut remaining = chunk_size;
+        let mut tmp = [0u8; 16 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(tmp.len());
+            reader.read_exact(&mut tmp[..want])?;
+            out.extend_from_slice(&tmp[..want]);
+            remaining -= want;
+        }
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf);
     }
@@ -632,7 +634,16 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
 /// Loads local `file://` URLs strictly confined within the current working directory.
 fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> {
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let rel_str = url.path.trim_start_matches('/');
+    let canon_cwd = std::fs::canonicalize(&cwd).map_err(|e| e.to_string())?;
+
+    let decoded_bytes = percent_decode(&url.path);
+    if decoded_bytes.contains(&0) {
+        return Err(String::from(
+            "Access blocked: NUL byte in file:// path",
+        ));
+    }
+    let decoded = String::from_utf8_lossy(&decoded_bytes);
+    let rel_str = decoded.trim_start_matches(['/', '\\']);
     let rel_path = Path::new(rel_str);
 
     let mut clean = PathBuf::from(&cwd);
@@ -648,7 +659,21 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         }
     }
 
-    let body = std::fs::read(&clean)
+    let canon_target = std::fs::canonicalize(&clean)
+        .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
+    if !canon_target.starts_with(&canon_cwd) {
+        return Err(String::from(
+            "Access outside project folder is blocked by sandbox policy",
+        ));
+    }
+
+    let meta = std::fs::metadata(&canon_target)
+        .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
+    if meta.len() as usize > MAX_RESPONSE_BODY_BYTES {
+        return Err(String::from("Local file exceeds 64 MiB safety cap"));
+    }
+
+    let body = std::fs::read(&canon_target)
         .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
     let ext = clean
         .extension()
