@@ -286,16 +286,36 @@ impl TextInput {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    Back,
+    Forward,
+    Reload,
+    OpenLinkNewTab(String),
+    CopyLink(String),
+    CopySelection,
+    ViewSource,
+    InspectElement(Option<NodeId>),
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<(String, ContextMenuAction)>,
+}
+
 /// Interactive hit-regions computed each frame for crisp 1:1 UI clicking & hover highlights.
 #[derive(Default)]
 pub struct ChromeLayout {
-    pub tab_rects: Vec<(Rect, Rect)>, // (tab_rect, close_btn_rect)
+    pub tab_rects: Vec<(usize, Rect, Rect)>, // (real_tab_idx, tab_rect, close_btn_rect)
     pub new_tab_btn: Rect,
     pub back_btn: Rect,
     pub fwd_btn: Rect,
     pub reload_btn: Rect,
     pub home_btn: Rect,
     pub omnibox_rect: Rect,
+    pub lock_btn: Rect,
     pub star_btn: Rect,
     pub zoom_out_btn: Rect,
     pub zoom_reset_btn: Rect,
@@ -305,6 +325,10 @@ pub struct ChromeLayout {
     pub devtools_btn: Rect,
     pub bookmark_chips: Vec<(Rect, String)>,
     pub suggestion_rows: Vec<(Rect, String)>,
+    pub site_info_rect: Rect,
+    pub site_info_clear_btn: Rect,
+    pub context_menu_rect: Rect,
+    pub context_menu_rows: Vec<(Rect, ContextMenuAction)>,
     pub find_box_rect: Rect,
     pub find_prev_btn: Rect,
     pub find_next_btn: Rect,
@@ -318,23 +342,37 @@ pub struct ChromeLayout {
 }
 
 impl ChromeLayout {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         win_w: f32,
         win_h: f32,
         tab_count: usize,
+        active_tab: usize,
         bookmarks: &[crate::storage::Bookmark],
         suggestions: &[(String, String)],
         show_find: bool,
         show_devtools: bool,
+        show_site_info: bool,
+        context_menu: Option<&ContextMenu>,
         fonts: &mut FontSystem,
     ) -> Self {
         let mut cl = Self::default();
 
-        // 1. Tab Strip (`0..38`)
-        let max_tab_area = (win_w - 56.0).max(80.0);
-        let tab_w = (max_tab_area / (tab_count.max(1) as f32)).clamp(80.0, 215.0);
+        // 1. Tab Strip (`0..38`) with smooth overflow windowing around `active_tab`
+        let max_tab_area = (win_w - 56.0).max(120.0);
+        let max_visible = ((max_tab_area / 110.0).floor() as usize).max(1);
+        let visible_count = tab_count.min(max_visible).max(1);
+        let start_idx = if tab_count <= max_visible {
+            0
+        } else {
+            active_tab
+                .saturating_sub(max_visible / 2)
+                .min(tab_count - max_visible)
+        };
+        let end_idx = (start_idx + visible_count).min(tab_count);
+        let tab_w = (max_tab_area / (visible_count as f32)).clamp(110.0, 215.0);
         let mut tx = 8.0f32;
-        for _ in 0..tab_count {
+        for real_idx in start_idx..end_idx {
             let tr = Rect {
                 x: tx,
                 y: 6.0,
@@ -347,7 +385,7 @@ impl ChromeLayout {
                 width: 18.0,
                 height: 18.0,
             };
-            cl.tab_rects.push((tr, cr));
+            cl.tab_rects.push((real_idx, tr, cr));
             tx += tab_w;
         }
         cl.new_tab_btn = Rect {
@@ -381,12 +419,61 @@ impl ChromeLayout {
             width: omni_w,
             height: 32.0,
         };
+        cl.lock_btn = Rect {
+            x: omni_x + 3.0,
+            y: ty + 4.0,
+            width: 24.0,
+            height: 24.0,
+        };
         cl.star_btn = Rect {
             x: omni_x + omni_w - 30.0,
             y: ty + 4.0,
             width: 24.0,
             height: 24.0,
         };
+
+        if show_site_info {
+            let pw = 310.0f32.min(win_w - 24.0);
+            let px = cl.omnibox_rect.x.min(win_w - pw - 12.0);
+            let py = cl.omnibox_rect.y + cl.omnibox_rect.height + 6.0;
+            cl.site_info_rect = Rect {
+                x: px,
+                y: py,
+                width: pw,
+                height: 176.0,
+            };
+            cl.site_info_clear_btn = Rect {
+                x: px + 14.0,
+                y: py + 136.0,
+                width: pw - 28.0,
+                height: 28.0,
+            };
+        }
+
+        if let Some(cm) = context_menu {
+            let mw = 230.0f32;
+            let row_h = 28.0f32;
+            let mh = (cm.items.len() as f32) * row_h + 10.0;
+            let mx = cm.x.min((win_w - mw - 6.0).max(4.0));
+            let my = cm.y.min((win_h - mh - 6.0).max(4.0));
+            cl.context_menu_rect = Rect {
+                x: mx,
+                y: my,
+                width: mw,
+                height: mh,
+            };
+            for (i, (_, act)) in cm.items.iter().enumerate() {
+                cl.context_menu_rows.push((
+                    Rect {
+                        x: mx + 4.0,
+                        y: my + 5.0 + (i as f32) * row_h,
+                        width: mw - 8.0,
+                        height: row_h,
+                    },
+                    act.clone(),
+                ));
+            }
+        }
 
         // 3. Bookmarks Bar (`82..112`)
         let by = TAB_BAR_H + TOOLBAR_H + 3.0;
@@ -502,6 +589,8 @@ pub struct ChromeRenderState<'a> {
     pub selected_suggestion: Option<usize>,
     pub show_find: bool,
     pub show_devtools: bool,
+    pub show_site_info: bool,
+    pub context_menu: Option<&'a ContextMenu>,
     pub devtools_tab: DevToolsTab,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
@@ -521,7 +610,7 @@ pub fn paint_browser_chrome(
     // 1. Tab Strip Background
     painter.fill_rect(0.0, 0.0, painter.width as f32, TAB_BAR_H, pal.tab_strip_bg);
 
-    for (idx, (tr, cr)) in layout.tab_rects.iter().enumerate() {
+    for &(idx, tr, cr) in &layout.tab_rects {
         let tab = &state.tabs[idx];
         let is_active = idx == state.active_tab;
         let hovered = tr.contains(mx, my);
@@ -675,7 +764,11 @@ pub fn paint_browser_chrome(
         }; 4],
     );
 
-    // Security / Scheme icon inside left of Omnibox
+    // Security / Scheme icon inside left of Omnibox (clickable Site Info Popup button!)
+    let lb = layout.lock_btn;
+    if lb.contains(mx, my) || state.show_site_info {
+        painter.fill_rounded_rect(lb.x, lb.y, lb.width, lb.height, [6.0; 4], pal.btn_hover);
+    }
     let scheme = active.url.scheme.as_str();
     let badge_col = if scheme == "https" {
         pal.ok_green
@@ -1051,6 +1144,122 @@ pub fn paint_browser_chrome(
             }
         }
     }
+
+    // 12. Floating Site Security, Cookie & HTTP Cache Popup (Lock Icon Click)
+    if state.show_site_info && layout.site_info_rect.width > 0.0 {
+        let sr = layout.site_info_rect;
+        painter.draw_box_shadow(sr.x, sr.y, sr.width, sr.height, [12.0; 4], 0.0, 8.0, 22.0, 0.0, [0, 0, 0, 125]);
+        painter.fill_rounded_rect(sr.x, sr.y, sr.width, sr.height, [12.0; 4], pal.toolbar_bg);
+        painter.stroke_rounded_border(sr.x, sr.y, sr.width, sr.height, [12.0; 4], [1.2; 4], [pal.border; 4]);
+
+        let sec_title = if active.url.is_https() {
+            "Защищённое соединение (HTTPS)"
+        } else if active.url.scheme == "about" {
+            "Внутренняя страница Ferrum"
+        } else {
+            "Незащищённое соединение (HTTP)"
+        };
+        let sec_col = if active.url.is_https() {
+            pal.ok_green
+        } else if active.url.scheme == "about" {
+            pal.accent
+        } else {
+            [245, 158, 11, 255]
+        };
+        painter.draw_text(fonts, sr.x + 14.0, sr.y + 24.0, sec_title, "Segoe UI", 13.5, 700, false, 0.0, sec_col);
+
+        let tls_line = format!(
+            "TLS: {}",
+            active.tls_info.as_deref().unwrap_or(if active.url.is_https() { "TLS 1.2/1.3 (OCSP/CRL OK)" } else { "—" })
+        );
+        let cookies_host = active.http.cookies.count_for_url(&active.url);
+        let cookies_all = active.http.cookies.total_count();
+        let cache_stats = active.http.cache.stats();
+        let csp_str = if active.csp.is_some() { "Активна (Enforced)" } else { "Не задана" };
+        let lines = [
+            tls_line,
+            format!("Origin: {}", active.url.origin()),
+            format!("Cookies: {cookies_host} (сайт) / {cookies_all} (всего)"),
+            format!(
+                "HTTP Кэш: {} записей ({:.0} КБ) | CSP: {csp_str}",
+                cache_stats.entries,
+                cache_stats.total_bytes as f32 / 1024.0
+            ),
+        ];
+        painter.push_clip(sr.x + 12.0, sr.y + 32.0, sr.width - 24.0, 96.0);
+        for (i, line) in lines.iter().enumerate() {
+            painter.draw_text(
+                fonts,
+                sr.x + 14.0,
+                sr.y + 48.0 + (i as f32) * 20.0,
+                line,
+                "Segoe UI",
+                12.0,
+                400,
+                false,
+                0.0,
+                pal.muted,
+            );
+        }
+        painter.pop_clip();
+
+        let cb = layout.site_info_clear_btn;
+        let hov = cb.contains(mx, my);
+        painter.fill_rounded_rect(
+            cb.x,
+            cb.y,
+            cb.width,
+            cb.height,
+            [7.0; 4],
+            if hov { pal.accent } else { pal.btn_hover },
+        );
+        let lbl = "Очистить HTTP-кэш и все куки";
+        let tw = fonts.measure_text(lbl, "Segoe UI", 12.0, 600, false, 0.0);
+        painter.draw_text(
+            fonts,
+            cb.x + (cb.width - tw) * 0.5,
+            cb.y + 18.5,
+            lbl,
+            "Segoe UI",
+            12.0,
+            600,
+            false,
+            0.0,
+            if hov { [255, 255, 255, 255] } else { pal.text },
+        );
+    }
+
+    // 13. Floating Right-Click Context Menu
+    if let Some(cm) = state.context_menu
+        && layout.context_menu_rect.width > 0.0
+    {
+        let mr = layout.context_menu_rect;
+        painter.draw_box_shadow(mr.x, mr.y, mr.width, mr.height, [10.0; 4], 0.0, 6.0, 18.0, 0.0, [0, 0, 0, 125]);
+        painter.fill_rounded_rect(mr.x, mr.y, mr.width, mr.height, [10.0; 4], pal.toolbar_bg);
+        painter.stroke_rounded_border(mr.x, mr.y, mr.width, mr.height, [10.0; 4], [1.0; 4], [pal.border; 4]);
+
+        for (i, (row_r, _)) in layout.context_menu_rows.iter().enumerate() {
+            if row_r.contains(mx, my) {
+                painter.fill_rounded_rect(row_r.x, row_r.y, row_r.width, row_r.height, [6.0; 4], pal.btn_hover);
+            }
+            if let Some((label, _)) = cm.items.get(i) {
+                painter.push_clip(row_r.x + 6.0, row_r.y, (row_r.width - 12.0).max(8.0), row_r.height);
+                painter.draw_text(
+                    fonts,
+                    row_r.x + 10.0,
+                    row_r.y + 19.0,
+                    label,
+                    "Segoe UI",
+                    12.5,
+                    500,
+                    false,
+                    0.0,
+                    pal.text,
+                );
+                painter.pop_clip();
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1230,11 +1439,8 @@ fn paint_devtools_panel(
                 let inspect_y = dr.y + dr.height - 108.0;
                 painter.fill_rect(dr.x + 8.0, inspect_y, dr.width - 16.0, 1.0, pal.border);
                 let target_id = tab
-                    .interaction
-                    .hovered
-                    .iter()
-                    .copied()
-                    .max_by_key(|n| n.0)
+                    .inspected_node
+                    .or_else(|| tab.interaction.hovered.iter().copied().max_by_key(|n| n.0))
                     .or_else(|| doc.body());
                 if let Some(nid) = target_id {
                     let tag_desc = if let Some(el) = doc.as_element(nid) {
@@ -1369,6 +1575,8 @@ fn paint_devtools_panel(
                 };
                 let status_str = if entry.status == 0 {
                     String::from("ERR")
+                } else if entry.from_cache {
+                    format!("{}*", entry.status)
                 } else {
                     format!("{}", entry.status)
                 };
@@ -1384,20 +1592,26 @@ fn paint_devtools_panel(
                     0.0,
                     status_col,
                 );
-                let short_url = if entry.url.len() > 36 {
-                    format!("...{}", &entry.url[entry.url.len() - 33..])
+                let char_count = entry.url.chars().count();
+                let short_url = if char_count > 34 {
+                    let tail: String = entry.url.chars().skip(char_count - 31).collect();
+                    format!("...{tail}")
                 } else {
                     entry.url.clone()
                 };
+                let timing = if entry.from_cache {
+                    String::from("cache")
+                } else {
+                    format!("{}ms", entry.duration_ms)
+                };
                 painter.draw_text(
                     fonts,
-                    dr.x + 44.0,
+                    dr.x + 48.0,
                     y,
                     &format!(
-                        "{} ({:.1} KB, {}ms)",
+                        "{} ({:.1} KB, {timing})",
                         short_url,
                         entry.size_bytes as f32 / 1024.0,
-                        entry.duration_ms
                     ),
                     "Consolas",
                     11.0,

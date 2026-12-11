@@ -4,13 +4,7 @@
 //! WebGL 1.0/2.0 (GLSL Shader Compiler & 3D Z-Buffer Pipeline), WebAssembly 1.0 VM,
 //! and HTTP/1.1 + HTTPS (TLS 1.2/1.3).
 
-pub mod app;
-pub mod pages;
-pub mod storage;
-pub mod tab;
-pub mod ui;
-
-use app::BrowserApp;
+use ferrum_browser::app::BrowserApp;
 use ferrum_platform::{PlatformWindow, WindowConfig};
 
 fn main() {
@@ -59,6 +53,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrum_browser::pages;
     use ferrum_wasm::validate_wasm;
 
     #[test]
@@ -70,7 +65,17 @@ mod tests {
     #[test]
     fn test_full_browser_pipeline_headless_home_webgl_wasm_and_demo() {
         let mut win = PlatformWindow::new_headless(WindowConfig::default());
-        for page_url in ["about:home", "about:webgl", "about:wasm", "about:demo"] {
+        for page_url in [
+            "about:home",
+            "about:webgl",
+            "about:wasm",
+            "about:demo",
+            "about:cache",
+            "about:downloads",
+            "about:bookmarks",
+            "about:history",
+            "about:settings",
+        ] {
             let mut app = BrowserApp::new(1024, 768, Some(page_url));
             app.tick(&mut win);
             app.render_and_present(&mut win);

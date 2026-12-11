@@ -1,20 +1,22 @@
 //! Root `BrowserApp` state machine coordinating multi-tab browsing, Omnibox autocomplete,
-//! keyboard shortcuts, scrollbar dragging, Find-in-Page, DevTools, and 60 FPS rendering.
+//! keyboard shortcuts, scrollbar dragging, text selection, right-click context menus,
+//! site-info security popups, Find-in-Page, DevTools, and 60 FPS rendering.
 
 use crate::storage::BrowserStorage;
 use crate::tab::{Tab, TabAction};
 use crate::ui::{
-    paint_browser_chrome, ActiveFocus, ChromeLayout, ChromeRenderState, DevToolsTab, TextInput,
-    CHROME_TOP_H,
+    paint_browser_chrome, ActiveFocus, ChromeLayout, ChromeRenderState, ContextMenu,
+    ContextMenuAction, DevToolsTab, TextInput, CHROME_TOP_H,
 };
 use ferrum_net::{HttpClient, Url};
-use ferrum_platform::{CursorIcon, Key, Modifiers, MouseButton, PlatformWindow, WindowEvent};
+use ferrum_platform::{Clipboard, CursorIcon, Key, Modifiers, MouseButton, PlatformWindow, WindowEvent};
 use ferrum_render::{FontSystem, Painter};
 use std::time::Instant;
 
 pub struct BrowserApp {
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
+    pub closed_tabs: Vec<Url>,
     next_tab_id: u32,
 
     pub storage: BrowserStorage,
@@ -33,6 +35,8 @@ pub struct BrowserApp {
 
     pub show_find: bool,
     pub show_devtools: bool,
+    pub show_site_info: bool,
+    pub context_menu: Option<ContextMenu>,
     pub devtools_tab: DevToolsTab,
 
     pub mouse_pos: (f32, f32),
@@ -46,11 +50,13 @@ pub struct BrowserApp {
 impl BrowserApp {
     pub fn new(width: u32, height: u32, initial_url_arg: Option<&str>) -> Self {
         let mut storage = BrowserStorage::load();
-        let http = HttpClient::new();
+        let http = HttpClient::with_persistent_profile(&BrowserStorage::data_dir());
         let mut fonts = FontSystem::new();
         let painter = Painter::new(width, height);
 
-        let start_raw = initial_url_arg.unwrap_or(&storage.settings.home_url);
+        let start_raw = initial_url_arg
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&storage.settings.home_url);
         let first_url = Url::from_user_input(start_raw, &storage.settings.search_template);
 
         let vp_w = (width as f32 - 12.0).max(200.0);
@@ -64,16 +70,20 @@ impl BrowserApp {
             width as f32,
             height as f32,
             1,
+            0,
             &storage.bookmarks,
             &[],
             false,
             false,
+            false,
+            None,
             &mut fonts,
         );
 
         Self {
             tabs: vec![first_tab],
             active_tab: 0,
+            closed_tabs: Vec::new(),
             next_tab_id: 2,
             storage,
             http,
@@ -88,6 +98,8 @@ impl BrowserApp {
             selected_suggestion: None,
             show_find: false,
             show_devtools: false,
+            show_site_info: false,
+            context_menu: None,
             devtools_tab: DevToolsTab::Elements,
             mouse_pos: (0.0, 0.0),
             dragging_scrollbar: None,
@@ -148,7 +160,37 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    pub fn flush_all_tabs_storage(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(js) = &mut tab.js
+                && js.local_storage_dirty
+            {
+                let orig = js.base_url.origin();
+                self.storage.save_origin_local_storage(&orig, &js.local_storage);
+                js.local_storage_dirty = false;
+            }
+        }
+        self.http.cookies.save();
+        self.storage.save_all();
+    }
+
     pub fn close_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if let Some(js) = &mut tab.js
+                && js.local_storage_dirty
+            {
+                let orig = js.base_url.origin();
+                self.storage.save_origin_local_storage(&orig, &js.local_storage);
+                js.local_storage_dirty = false;
+            }
+            let closing_url = tab.url.clone();
+            if closing_url.to_string() != "about:blank" {
+                self.closed_tabs.push(closing_url);
+                if self.closed_tabs.len() > 32 {
+                    self.closed_tabs.remove(0);
+                }
+            }
+        }
         if self.tabs.len() <= 1 {
             let home = Url::from_user_input(
                 &self.storage.settings.home_url.clone(),
@@ -167,6 +209,15 @@ impl BrowserApp {
         }
         self.sync_omnibox_from_active_tab();
         self.needs_redraw = true;
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> bool {
+        if let Some(url) = self.closed_tabs.pop() {
+            self.open_new_tab(url, true);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn toggle_theme(&mut self, window: &mut PlatformWindow) {
@@ -202,6 +253,8 @@ impl BrowserApp {
             ("HTML5 / CSS3 / JS Showcase", "about:demo"),
             ("Закладки", "about:bookmarks"),
             ("История посещений", "about:history"),
+            ("Загрузки", "about:downloads"),
+            ("HTTP Кэш и Куки", "about:cache"),
             ("Настройки", "about:settings"),
         ];
         for (t, u) in builtins {
@@ -261,7 +314,8 @@ impl BrowserApp {
     pub fn handle_event(&mut self, event: WindowEvent, window: &mut PlatformWindow) {
         match event {
             WindowEvent::CloseRequested => {
-                self.storage.save_all();
+                // Persist per-origin localStorage, cookies, bookmarks & history before shutdown
+                self.flush_all_tabs_storage();
                 self.should_quit = true;
             }
             WindowEvent::Resized { width, height, .. } => {
@@ -307,7 +361,11 @@ impl BrowserApp {
 
                 let cursor = self.compute_hover_cursor(x, y, modifiers);
                 window.set_cursor(cursor);
-                if y < CHROME_TOP_H + 210.0 {
+                if y < CHROME_TOP_H + 230.0
+                    || self.context_menu.is_some()
+                    || self.show_site_info
+                    || self.cur_tab().needs_repaint
+                {
                     self.needs_redraw = true;
                 }
             }
@@ -349,6 +407,8 @@ impl BrowserApp {
                         TabAction::None => {}
                     }
                     self.needs_redraw = true;
+                } else {
+                    self.tabs[self.active_tab].cancel_pointer_drag();
                 }
             }
             WindowEvent::MouseWheel {
@@ -403,16 +463,19 @@ impl BrowserApp {
     }
 
     fn is_point_in_floating_ui(&self, x: f32, y: f32) -> bool {
+        let cl = &self.chrome_layout;
         if self.focus == ActiveFocus::Omnibox
-            && self
-                .chrome_layout
-                .suggestion_rows
-                .iter()
-                .any(|(r, _)| r.contains(x, y))
+            && cl.suggestion_rows.iter().any(|(r, _)| r.contains(x, y))
         {
             return true;
         }
-        if self.show_find && self.chrome_layout.find_box_rect.contains(x, y) {
+        if self.show_find && cl.find_box_rect.contains(x, y) {
+            return true;
+        }
+        if self.show_site_info && cl.site_info_rect.contains(x, y) {
+            return true;
+        }
+        if self.context_menu.is_some() && cl.context_menu_rect.contains(x, y) {
             return true;
         }
         false
@@ -420,7 +483,15 @@ impl BrowserApp {
 
     fn compute_hover_cursor(&mut self, x: f32, y: f32, mods: Modifiers) -> CursorIcon {
         let cl = &self.chrome_layout;
-        if cl.omnibox_rect.contains(x, y) && !cl.star_btn.contains(x, y) {
+        if self.context_menu.is_some() {
+            if cl.context_menu_rect.contains(x, y) {
+                return CursorIcon::Pointer;
+            }
+        }
+        if cl.omnibox_rect.contains(x, y)
+            && !cl.star_btn.contains(x, y)
+            && !cl.lock_btn.contains(x, y)
+        {
             return CursorIcon::Text;
         }
         if self.show_find
@@ -444,12 +515,18 @@ impl BrowserApp {
                 || cl.reload_btn.contains(x, y)
                 || cl.home_btn.contains(x, y)
                 || cl.star_btn.contains(x, y)
+                || cl.lock_btn.contains(x, y)
                 || cl.find_btn.contains(x, y)
                 || cl.theme_btn.contains(x, y)
                 || cl.devtools_btn.contains(x, y)
-                || cl.tab_rects.iter().any(|(tr, _)| tr.contains(x, y))
+                || cl.zoom_out_btn.contains(x, y)
+                || cl.zoom_reset_btn.contains(x, y)
+                || cl.zoom_in_btn.contains(x, y)
+                || cl.tab_rects.iter().any(|(_, tr, _)| tr.contains(x, y))
                 || cl.bookmark_chips.iter().any(|(cr, _)| cr.contains(x, y))
                 || cl.suggestion_rows.iter().any(|(sr, _)| sr.contains(x, y))
+                || cl.context_menu_rows.iter().any(|(rr, _)| rr.contains(x, y))
+                || (self.show_site_info && cl.site_info_clear_btn.contains(x, y))
             {
                 return CursorIcon::Pointer;
             }
@@ -471,7 +548,37 @@ impl BrowserApp {
         mods: Modifiers,
         window: &mut PlatformWindow,
     ) {
-        // 1. Check Omnibox Autocomplete Dropdown first
+        // 0. Dismiss site-info overlay on any click outside it (except lock button, which toggles it)
+        if self.show_site_info
+            && !self.chrome_layout.site_info_rect.contains(x, y)
+            && !self.chrome_layout.lock_btn.contains(x, y)
+        {
+            self.show_site_info = false;
+            self.needs_redraw = true;
+        }
+
+        // 1. Context menu rows take absolute priority
+        if self.context_menu.is_some() {
+            let hit_action = self
+                .chrome_layout
+                .context_menu_rows
+                .iter()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(_, a)| a.clone());
+            self.context_menu = None;
+            self.needs_redraw = true;
+            if let Some(act) = hit_action {
+                self.run_context_menu_action(act, window);
+            }
+            return;
+        }
+
+        if button == MouseButton::Right {
+            self.open_context_menu(x, y);
+            return;
+        }
+
+        // 2. Omnibox Autocomplete Dropdown
         if self.focus == ActiveFocus::Omnibox && button == MouseButton::Left {
             let hit_sug = self
                 .chrome_layout
@@ -485,27 +592,44 @@ impl BrowserApp {
             }
         }
 
-        // 2. Tab Strip clicks
-        for idx in 0..self.chrome_layout.tab_rects.len() {
-            let (tr, cr) = self.chrome_layout.tab_rects[idx];
+        // 3. Site info popup button
+        if self.show_site_info {
+            if self.chrome_layout.site_info_clear_btn.contains(x, y) {
+                self.http.cache.clear();
+                self.http.cookies.clear();
+                self.show_site_info = false;
+                self.needs_redraw = true;
+                return;
+            }
+            if self.chrome_layout.site_info_rect.contains(x, y) {
+                return;
+            }
+        }
+
+        // 4. Tab Strip clicks
+        let tab_hit = self
+            .chrome_layout
+            .tab_rects
+            .iter()
+            .find(|(_, tr, _)| tr.contains(x, y))
+            .map(|(idx, _, cr)| (*idx, *cr));
+        if let Some((idx, cr)) = tab_hit {
             if cr.contains(x, y) && button == MouseButton::Left {
                 self.close_tab(idx);
                 window.set_title(&self.window_title());
                 return;
             }
-            if tr.contains(x, y) {
-                if button == MouseButton::Middle {
-                    self.close_tab(idx);
-                    window.set_title(&self.window_title());
-                } else if button == MouseButton::Left {
-                    self.active_tab = idx;
-                    self.focus = ActiveFocus::Page;
-                    self.sync_omnibox_from_active_tab();
-                    window.set_title(&self.window_title());
-                    self.needs_redraw = true;
-                }
-                return;
+            if button == MouseButton::Middle {
+                self.close_tab(idx);
+                window.set_title(&self.window_title());
+            } else if button == MouseButton::Left {
+                self.active_tab = idx;
+                self.focus = ActiveFocus::Page;
+                self.sync_omnibox_from_active_tab();
+                window.set_title(&self.window_title());
+                self.needs_redraw = true;
             }
+            return;
         }
         if self.chrome_layout.new_tab_btn.contains(x, y) && button == MouseButton::Left {
             let home = Url::from_user_input(
@@ -521,7 +645,7 @@ impl BrowserApp {
             return;
         }
 
-        // 3. Toolbar buttons & Omnibox
+        // 5. Toolbar buttons & Omnibox
         let cl = &self.chrome_layout;
         if cl.back_btn.contains(x, y) {
             self.tabs[self.active_tab].go_back(&mut self.storage);
@@ -540,8 +664,12 @@ impl BrowserApp {
             return;
         }
         if cl.reload_btn.contains(x, y) {
-            if self.cur_tab().is_loading() {
-                self.cur_tab_mut().stop_loading();
+            if mods.shift || self.cur_tab().is_loading() {
+                if self.cur_tab().is_loading() {
+                    self.cur_tab_mut().stop_loading();
+                } else {
+                    self.tabs[self.active_tab].reload_bypass_cache(&mut self.storage);
+                }
             } else {
                 self.tabs[self.active_tab].reload(&mut self.storage);
             }
@@ -551,6 +679,11 @@ impl BrowserApp {
         if cl.home_btn.contains(x, y) {
             let home = self.storage.settings.home_url.clone();
             self.navigate_active_from_string(&home, window);
+            return;
+        }
+        if cl.lock_btn.contains(x, y) {
+            self.show_site_info = !self.show_site_info;
+            self.needs_redraw = true;
             return;
         }
         if cl.star_btn.contains(x, y) {
@@ -622,7 +755,7 @@ impl BrowserApp {
             return;
         }
 
-        // 4. Bookmarks Bar clicks
+        // 6. Bookmarks Bar clicks
         let bm_hit = self
             .chrome_layout
             .bookmark_chips
@@ -634,7 +767,7 @@ impl BrowserApp {
             return;
         }
 
-        // 5. Floating Find Bar clicks
+        // 7. Floating Find Bar clicks
         if self.show_find && self.chrome_layout.find_box_rect.contains(x, y) {
             if self.chrome_layout.find_prev_btn.contains(x, y) {
                 self.cur_tab_mut().step_find_match(false);
@@ -651,7 +784,7 @@ impl BrowserApp {
             return;
         }
 
-        // 6. Scrollbar dragging
+        // 8. Scrollbar dragging
         if self.chrome_layout.scrollbar_track.contains(x, y) {
             let thumb = self.chrome_layout.scrollbar_thumb;
             if thumb.contains(x, y) {
@@ -667,7 +800,7 @@ impl BrowserApp {
             return;
         }
 
-        // 7. DevTools clicks
+        // 9. DevTools clicks
         if self.show_devtools && self.chrome_layout.devtools_rect.contains(x, y) {
             for (i, kind) in [
                 DevToolsTab::Elements,
@@ -696,7 +829,7 @@ impl BrowserApp {
             return;
         }
 
-        // 8. Webpage Viewport clicks
+        // 10. Webpage Viewport clicks
         let vp = self.chrome_layout.webpage_viewport;
         if vp.contains(x, y) {
             self.focus = ActiveFocus::Page;
@@ -707,6 +840,101 @@ impl BrowserApp {
         }
     }
 
+    fn open_context_menu(&mut self, x: f32, y: f32) {
+        self.show_site_info = false;
+        let vp = self.chrome_layout.webpage_viewport;
+        let mut items: Vec<(String, ContextMenuAction)> = Vec::new();
+        let tab = self.cur_tab();
+        let hit = if vp.contains(x, y) {
+            tab.hit_test(vp, x, y)
+        } else {
+            None
+        };
+        let hit_link = hit
+            .as_ref()
+            .and_then(|h| h.link_href.as_ref())
+            .map(|href| {
+                tab.resolve_base_url
+                    .join(href)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| href.clone())
+            });
+        let hovered_link = hit_link.or_else(|| {
+            if vp.contains(x, y) {
+                tab.hovered_link.clone()
+            } else {
+                None
+            }
+        });
+
+        if let Some(link) = hovered_link {
+            items.push((
+                String::from("Открыть ссылку в новой вкладке"),
+                ContextMenuAction::OpenLinkNewTab(link.clone()),
+            ));
+            items.push((String::from("Копировать адрес ссылки"), ContextMenuAction::CopyLink(link)));
+        }
+        if !tab.selected_text.is_empty() {
+            items.push((String::from("Копировать выделенный текст"), ContextMenuAction::CopySelection));
+        }
+        items.push((String::from("Назад"), ContextMenuAction::Back));
+        items.push((String::from("Вперёд"), ContextMenuAction::Forward));
+        items.push((String::from("Перезагрузить"), ContextMenuAction::Reload));
+        items.push((String::from("Просмотреть исходный код"), ContextMenuAction::ViewSource));
+        if vp.contains(x, y) {
+            let node = hit.map(|h| h.node);
+            items.push((String::from("Исследовать элемент"), ContextMenuAction::InspectElement(node)));
+        }
+
+        self.context_menu = Some(ContextMenu { x, y, items });
+        self.needs_redraw = true;
+    }
+
+    fn run_context_menu_action(&mut self, act: ContextMenuAction, window: &mut PlatformWindow) {
+        match act {
+            ContextMenuAction::Back => {
+                self.tabs[self.active_tab].go_back(&mut self.storage);
+                self.sync_omnibox_from_active_tab();
+                window.set_title(&self.window_title());
+            }
+            ContextMenuAction::Forward => {
+                self.tabs[self.active_tab].go_forward(&mut self.storage);
+                self.sync_omnibox_from_active_tab();
+                window.set_title(&self.window_title());
+            }
+            ContextMenuAction::Reload => {
+                self.tabs[self.active_tab].reload(&mut self.storage);
+            }
+            ContextMenuAction::OpenLinkNewTab(link) => {
+                if let Ok(u) = self.cur_tab().resolve_base_url.join(&link) {
+                    self.open_new_tab(u, true);
+                    window.set_title(&self.window_title());
+                }
+            }
+            ContextMenuAction::CopyLink(link) => {
+                Clipboard::set_text(&link);
+            }
+            ContextMenuAction::CopySelection => {
+                self.cur_tab_mut().copy_selected_text();
+            }
+            ContextMenuAction::ViewSource => {
+                let cur = self.cur_tab().url.to_string();
+                if !cur.starts_with("view-source:") {
+                    if let Ok(u) = Url::parse(&format!("view-source:{cur}")) {
+                        self.open_new_tab(u, true);
+                        window.set_title(&self.window_title());
+                    }
+                }
+            }
+            ContextMenuAction::InspectElement(node) => {
+                self.show_devtools = true;
+                self.devtools_tab = DevToolsTab::Elements;
+                self.cur_tab_mut().inspected_node = node;
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     fn handle_key_down(
         &mut self,
         key: Key,
@@ -715,16 +943,55 @@ impl BrowserApp {
         mods: Modifiers,
         window: &mut PlatformWindow,
     ) {
+        // Dismiss overlays on Escape first
+        if key == Key::Escape {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                self.needs_redraw = true;
+                return;
+            }
+            if self.show_site_info {
+                self.show_site_info = false;
+                self.needs_redraw = true;
+                return;
+            }
+        }
+
         // Global Browser Shortcuts
         if mods.ctrl && !mods.alt {
             match key {
                 Key::Char('t') => {
-                    let home = Url::from_user_input(
-                        &self.storage.settings.home_url.clone(),
-                        &self.storage.settings.search_template.clone(),
-                    );
-                    self.open_new_tab(home, true);
-                    window.set_title(&self.window_title());
+                    if mods.shift {
+                        if self.reopen_closed_tab() {
+                            window.set_title(&self.window_title());
+                        }
+                    } else {
+                        let home = Url::from_user_input(
+                            &self.storage.settings.home_url.clone(),
+                            &self.storage.settings.search_template.clone(),
+                        );
+                        self.open_new_tab(home, true);
+                        window.set_title(&self.window_title());
+                    }
+                    return;
+                }
+                Key::Char('h') => {
+                    if let Ok(u) = Url::parse("about:history") {
+                        self.open_new_tab(u, true);
+                        window.set_title(&self.window_title());
+                    }
+                    return;
+                }
+                Key::Char('j') => {
+                    if let Ok(u) = Url::parse("about:downloads") {
+                        self.open_new_tab(u, true);
+                        window.set_title(&self.window_title());
+                    }
+                    return;
+                }
+                Key::Char('i') if mods.shift => {
+                    self.show_devtools = !self.show_devtools;
+                    self.needs_redraw = true;
                     return;
                 }
                 Key::Char('w') => {
@@ -753,7 +1020,11 @@ impl BrowserApp {
                     return;
                 }
                 Key::Char('r') => {
-                    self.tabs[self.active_tab].reload(&mut self.storage);
+                    if mods.shift {
+                        self.tabs[self.active_tab].reload_bypass_cache(&mut self.storage);
+                    } else {
+                        self.tabs[self.active_tab].reload(&mut self.storage);
+                    }
                     self.needs_redraw = true;
                     return;
                 }
@@ -774,10 +1045,10 @@ impl BrowserApp {
                 Key::Char('u') => {
                     let cur = self.cur_tab().url.to_string();
                     if !cur.starts_with("view-source:") {
-                        let vs = format!("view-source:{cur}");
-                        let u = Url::parse(&vs).unwrap();
-                        self.open_new_tab(u, true);
-                        window.set_title(&self.window_title());
+                        if let Ok(u) = Url::parse(&format!("view-source:{cur}")) {
+                            self.open_new_tab(u, true);
+                            window.set_title(&self.window_title());
+                        }
                     }
                     return;
                 }
@@ -834,7 +1105,11 @@ impl BrowserApp {
 
         match key {
             Key::F5 => {
-                self.tabs[self.active_tab].reload(&mut self.storage);
+                if mods.ctrl || mods.shift {
+                    self.tabs[self.active_tab].reload_bypass_cache(&mut self.storage);
+                } else {
+                    self.tabs[self.active_tab].reload(&mut self.storage);
+                }
                 self.needs_redraw = true;
                 return;
             }
@@ -950,6 +1225,7 @@ impl BrowserApp {
         self.focus = ActiveFocus::Page;
         self.suggestions.clear();
         self.selected_suggestion = None;
+        self.show_site_info = false;
         self.tabs[self.active_tab].navigate(target, true, &mut self.storage);
         self.sync_omnibox_from_active_tab();
         window.set_title(&self.window_title());
@@ -964,6 +1240,7 @@ impl BrowserApp {
             win_w as f32,
             win_h as f32,
             self.tabs.len(),
+            self.active_tab,
             &self.storage.bookmarks,
             if self.focus == ActiveFocus::Omnibox {
                 &self.suggestions
@@ -972,6 +1249,8 @@ impl BrowserApp {
             },
             self.show_find,
             self.show_devtools,
+            self.show_site_info,
+            self.context_menu.as_ref(),
             &mut self.fonts,
         );
 
@@ -996,6 +1275,8 @@ impl BrowserApp {
                 selected_suggestion: self.selected_suggestion,
                 show_find: self.show_find,
                 show_devtools: self.show_devtools,
+                show_site_info: self.show_site_info,
+                context_menu: self.context_menu.as_ref(),
                 devtools_tab: self.devtools_tab,
                 mouse_pos: self.mouse_pos,
                 anim_phase,

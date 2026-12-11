@@ -2,12 +2,13 @@
 //! and live interactive WebGL 3D & compiled binary WebAssembly showcases.
 
 use crate::storage::BrowserStorage;
-use ferrum_net::base64;
+use ferrum_net::{base64, HttpClient};
 
 pub fn generate_internal_page(
     url_str: &str,
     path: &str,
     storage: &BrowserStorage,
+    http: &HttpClient,
     dark_mode: bool,
 ) -> (String, String) {
     let page = path.trim().to_ascii_lowercase();
@@ -17,6 +18,8 @@ pub fn generate_internal_page(
         "demo" => (String::from("HTML5 / CSS3 / ES6+ JS Showcase — Ferrum"), page_demo(dark_mode)),
         "bookmarks" => (String::from("Закладки — Ferrum"), page_bookmarks(storage, dark_mode)),
         "history" => (String::from("История — Ferrum"), page_history(storage, dark_mode)),
+        "downloads" => (String::from("Загрузки — Ferrum"), page_downloads(storage, dark_mode)),
+        "cache" => (String::from("HTTP Кэш и Куки — Ferrum"), page_cache(http, dark_mode)),
         "settings" => (String::from("Настройки — Ferrum"), page_settings(storage, dark_mode)),
         "blank" => (String::from("about:blank"), String::from("<html><body></body></html>")),
         _ => {
@@ -260,11 +263,13 @@ html, body {{
     </div>
 
     <div class="footer-links">
-        <a href="about:bookmarks">Управление закладками</a>
-        <a href="about:history">Журнал истории</a>
-        <a href="about:settings">Настройки браузера</a>
-        <a href="https://example.com/">Проверить HTTPS (example.com)</a>
-        <a href="https://news.ycombinator.com/">Открыть Hacker News</a>
+        <a href="about:bookmarks">Закладки</a>
+        <a href="about:history">История</a>
+        <a href="about:downloads">Загрузки</a>
+        <a href="about:cache">HTTP Кэш и Куки</a>
+        <a href="about:settings">Настройки</a>
+        <a href="https://example.com/">HTTPS (example.com)</a>
+        <a href="https://news.ycombinator.com/">Hacker News</a>
     </div>
 </div>
 </body>
@@ -1020,6 +1025,100 @@ body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-fa
     <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
 </div></body></html>"##,
         count = storage.history.len()
+    )
+}
+
+fn page_downloads(storage: &BrowserStorage, dark: bool) -> String {
+    let vars = theme_vars(dark);
+    let mut rows = String::new();
+    if storage.downloads.is_empty() {
+        rows.push_str("<p>Загруженных файлов пока нет. Все загрузки сохраняются в локальную папку <code>./browser_data/downloads/</code>.</p>");
+    } else {
+        for d in storage.downloads.iter().rev() {
+            rows.push_str(&format!(
+                r#"<div class="item">
+                    <div class="title">{name} ({kb:.1} КБ)</div>
+                    <div class="url">Источник: {url}</div>
+                    <div class="url">Сохранено: <code>{path}</code></div>
+                </div>"#,
+                name = escape_html(&d.filename),
+                kb = d.size_bytes as f32 / 1024.0,
+                url = escape_html(&d.url),
+                path = escape_html(&d.saved_rel_path),
+            ));
+        }
+    }
+    format!(
+        r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Загрузки — Ferrum</title>
+<style>
+{vars}
+body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
+.wrap {{ max-width:780px; margin:0 auto; }}
+.item {{ padding:12px 16px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:8px; }}
+.title {{ font-weight:700; margin-bottom:4px; }}
+.url {{ font-size:12px; color:var(--muted); }}
+</style></head>
+<body><div class="wrap">
+    <h2>Менеджер загрузок ({count})</h2>
+    {rows}
+    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
+</div></body></html>"##,
+        count = storage.downloads.len()
+    )
+}
+
+fn page_cache(http: &HttpClient, dark: bool) -> String {
+    let vars = theme_vars(dark);
+    let stats = http.cache.stats();
+    let cookie_count = http.cookies.total_count();
+    let mut rows = String::new();
+    for (url, size, etag, fresh) in http.cache.list_entries().into_iter().take(60) {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{:.1} КБ</td><td>{}</td><td>{}</td></tr>",
+            escape_html(&url),
+            size as f32 / 1024.0,
+            if fresh { "Свежий (Fresh)" } else { "Ревалидация (Stale)" },
+            escape_html(etag.as_deref().unwrap_or("—")),
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td colspan=\"4\">Кэш пока пуст — откройте любой веб-сайт.</td></tr>");
+    }
+    format!(
+        r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>HTTP Кэш и Куки — Ferrum</title>
+<style>
+{vars}
+body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
+.wrap {{ max-width:900px; margin:0 auto; }}
+.cards {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:18px; }}
+.card {{ padding:14px; border-radius:12px; background:var(--surface); border:1px solid var(--border); }}
+.num {{ font-size:22px; font-weight:700; color:var(--accent); }}
+.lbl {{ font-size:12px; color:var(--muted); }}
+table {{ width:100%; border-collapse:collapse; background:var(--surface); }}
+th, td {{ border:1px solid var(--border); padding:8px; font-size:12px; text-align:left; }}
+th {{ background:var(--surface-2); }}
+</style></head>
+<body><div class="wrap">
+    <h2>RFC 9111 HTTP Кэш и Хранилище Куки</h2>
+    <div class="cards">
+        <div class="card"><div class="num">{entries}</div><div class="lbl">Записей в кэше</div></div>
+        <div class="card"><div class="num">{kb:.1} КБ</div><div class="lbl">Размер кэша в ОЗУ</div></div>
+        <div class="card"><div class="num">{hits} / {reval}</div><div class="lbl">Попаданий / 304</div></div>
+        <div class="card"><div class="num">{cookies}</div><div class="lbl">Активных куки</div></div>
+    </div>
+    <table>
+        <thead><tr><th>URL</th><th>Размер</th><th>Статус</th><th>ETag</th></tr></thead>
+        <tbody>{rows}</tbody>
+    </table>
+    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
+</div></body></html>"##,
+        entries = stats.entries,
+        kb = stats.total_bytes as f32 / 1024.0,
+        hits = stats.hits,
+        reval = stats.revalidations,
+        cookies = cookie_count,
     )
 }
 
