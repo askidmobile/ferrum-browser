@@ -16,6 +16,21 @@ impl<'a> Reader<'a> {
         self.pos >= self.bytes.len()
     }
 
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_checked_count(&mut self, min_bytes_per_elem: usize, hard_cap: usize) -> Result<usize, String> {
+        let count = self.read_u32_leb()? as usize;
+        let max_possible = self.remaining() / min_bytes_per_elem.max(1);
+        if count > hard_cap || count > max_possible {
+            return Err(format!(
+                "WebAssembly vector length {count} exceeds remaining section bytes"
+            ));
+        }
+        Ok(count)
+    }
+
     fn read_byte(&mut self) -> Result<u8, String> {
         if self.pos >= self.bytes.len() {
             return Err(String::from("Unexpected EOF in WebAssembly binary"));
@@ -191,18 +206,18 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             1 => {
                 // Type section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(3, 65_536)?;
                 for _ in 0..count {
                     let tag = sr.read_byte()?;
                     if tag != 0x60 {
                         return Err(format!("Invalid functype tag 0x{tag:02X}"));
                     }
-                    let np = sr.read_u32_leb()? as usize;
+                    let np = sr.read_checked_count(1, 1024)?;
                     let mut params = Vec::with_capacity(np);
                     for _ in 0..np {
                         params.push(sr.read_val_type()?);
                     }
-                    let nr = sr.read_u32_leb()? as usize;
+                    let nr = sr.read_checked_count(1, 1024)?;
                     let mut results = Vec::with_capacity(nr);
                     for _ in 0..nr {
                         results.push(sr.read_val_type()?);
@@ -212,7 +227,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             2 => {
                 // Import section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(4, 65_536)?;
                 for _ in 0..count {
                     let mod_name = sr.read_name()?;
                     let field_name = sr.read_name()?;
@@ -232,28 +247,28 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             3 => {
                 // Function section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(1, 100_000)?;
                 for _ in 0..count {
                     module.func_types.push(sr.read_u32_leb()?);
                 }
             }
             4 => {
                 // Table section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(2, 1024)?;
                 for _ in 0..count {
                     module.tables.push(sr.read_table_type()?);
                 }
             }
             5 => {
                 // Memory section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(2, 16)?;
                 for _ in 0..count {
                     module.memories.push(sr.read_limits()?);
                 }
             }
             6 => {
                 // Global section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(3, 65_536)?;
                 for _ in 0..count {
                     let gt = sr.read_global_type()?;
                     let init = decode_expr(&mut sr, &module.types)?;
@@ -262,7 +277,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             7 => {
                 // Export section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(3, 65_536)?;
                 for _ in 0..count {
                     let name = sr.read_name()?;
                     let desc = sr.read_byte()?;
@@ -339,17 +354,17 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             10 => {
                 // Code section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(2, 100_000)?;
                 for _ in 0..count {
                     let body_len = sr.read_u32_leb()? as usize;
                     let body_slice = sr.read_slice(body_len)?;
                     let mut br = Reader::new(body_slice);
-                    let decl_count = br.read_u32_leb()? as usize;
+                    let decl_count = br.read_checked_count(2, 65_536)?;
                     let mut locals = Vec::new();
                     for _ in 0..decl_count {
                         let n = br.read_u32_leb()? as usize;
                         let ty = br.read_val_type()?;
-                        if locals.len() + n > 65536 {
+                        if locals.len().saturating_add(n) > 65536 {
                             return Err(String::from("Too many local variables in Wasm function"));
                         }
                         for _ in 0..n {
@@ -362,7 +377,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             11 => {
                 // Data section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(2, 65_536)?;
                 for _ in 0..count {
                     let mode = sr.read_u32_leb()?;
                     let active_memory = match mode {
@@ -440,6 +455,9 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
     let mut ctrl_stack: Vec<OpenCtrl> = Vec::new();
 
     loop {
+        if ctrl_stack.len() > 2048 || code.len() > 1_000_000 {
+            return Err(String::from("WebAssembly control-flow or code size limit exceeded"));
+        }
         let op = r.read_byte()?;
         let ins = match op {
             0x00 => Instr::Unreachable,
@@ -518,7 +536,7 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
             0x0C => Instr::Br(r.read_u32_leb()?),
             0x0D => Instr::BrIf(r.read_u32_leb()?),
             0x0E => {
-                let n = r.read_u32_leb()? as usize;
+                let n = r.read_checked_count(1, 65_536)?;
                 let mut targets = Vec::with_capacity(n);
                 for _ in 0..n {
                     targets.push(r.read_u32_leb()?);

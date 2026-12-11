@@ -603,10 +603,12 @@ impl WasmInstance {
                             let dst = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                             let mem = self.memories.first().ok_or("No memory for memory.copy")?;
                             let mut buf = mem.data.borrow_mut();
-                            if src + n > buf.len() || dst + n > buf.len() {
+                            let src_end = src.checked_add(n).ok_or("Wasm trap: memory.copy overflow")?;
+                            let dst_end = dst.checked_add(n).ok_or("Wasm trap: memory.copy overflow")?;
+                            if src_end > buf.len() || dst_end > buf.len() {
                                 return Err(String::from("Wasm trap: memory.copy out of bounds"));
                             }
-                            buf.copy_within(src..src + n, dst);
+                            buf.copy_within(src..src_end, dst);
                         }
                         Instr::MemoryFill => {
                             let n = pop_val(&mut stack)?.as_i32()? as u32 as usize;
@@ -614,10 +616,11 @@ impl WasmInstance {
                             let dst = pop_val(&mut stack)?.as_i32()? as u32 as usize;
                             let mem = self.memories.first().ok_or("No memory for memory.fill")?;
                             let mut buf = mem.data.borrow_mut();
-                            if dst + n > buf.len() {
+                            let dst_end = dst.checked_add(n).ok_or("Wasm trap: memory.fill overflow")?;
+                            if dst_end > buf.len() {
                                 return Err(String::from("Wasm trap: memory.fill out of bounds"));
                             }
-                            buf[dst..dst + n].fill(val);
+                            buf[dst..dst_end].fill(val);
                         }
                         Instr::MemoryInit(didx) => {
                             let n = pop_val(&mut stack)?.as_i32()? as u32 as usize;
@@ -629,10 +632,12 @@ impl WasmInstance {
                                 .ok_or("Invalid data segment")?;
                             let mem = self.memories.first().ok_or("No memory")?;
                             let mut buf = mem.data.borrow_mut();
-                            if s + n > seg.len() || d + n > buf.len() {
+                            let s_end = s.checked_add(n).ok_or("Wasm trap: memory.init overflow")?;
+                            let d_end = d.checked_add(n).ok_or("Wasm trap: memory.init overflow")?;
+                            if s_end > seg.len() || d_end > buf.len() {
                                 return Err(String::from("Wasm trap: memory.init out of bounds"));
                             }
-                            buf[d..d + n].copy_from_slice(&seg[s..s + n]);
+                            buf[d..d_end].copy_from_slice(&seg[s..s_end]);
                         }
                         Instr::DataDrop(didx) => {
                             if let Some(seg) = self.passive_datas.get_mut(*didx as usize) {
@@ -954,15 +959,17 @@ impl WasmInstance {
             .ok_or("Wasm memory address overflow")?;
         let mem = self.memories.first().ok_or("No Wasm memory defined")?;
         let buf = mem.data.borrow();
-        if addr + len > buf.len() {
+        let end = addr
+            .checked_add(len)
+            .ok_or("Wasm memory address overflow")?;
+        if end > buf.len() {
             return Err(format!(
-                "Wasm trap: out of bounds memory load at {addr}..{} (len {})",
-                addr + len,
+                "Wasm trap: out of bounds memory load at {addr}..{end} (len {})",
                 buf.len()
             ));
         }
         let mut out = [0u8; 8];
-        out[..len].copy_from_slice(&buf[addr..addr + len]);
+        out[..len].copy_from_slice(&buf[addr..end]);
         Ok(out)
     }
 
@@ -979,14 +986,16 @@ impl WasmInstance {
             .ok_or("Wasm memory address overflow")?;
         let mem = self.memories.first().ok_or("No Wasm memory defined")?;
         let mut buf = mem.data.borrow_mut();
-        if addr + src.len() > buf.len() {
+        let end = addr
+            .checked_add(src.len())
+            .ok_or("Wasm memory address overflow")?;
+        if end > buf.len() {
             return Err(format!(
-                "Wasm trap: out of bounds memory store at {addr}..{} (len {})",
-                addr + src.len(),
+                "Wasm trap: out of bounds memory store at {addr}..{end} (len {})",
                 buf.len()
             ));
         }
-        buf[addr..addr + src.len()].copy_from_slice(src);
+        buf[addr..end].copy_from_slice(src);
         Ok(())
     }
 }

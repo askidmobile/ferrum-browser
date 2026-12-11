@@ -869,7 +869,8 @@ impl WebGlContext {
         count: usize,
         instance_count: usize,
     ) {
-        if count == 0 || instance_count == 0 {
+        if count == 0 || instance_count == 0 || count.saturating_mul(instance_count) > 2_000_000 {
+            self.last_error = INVALID_VALUE;
             return;
         }
         let indices: Vec<u32> = (first as u32..(first + count) as u32).collect();
@@ -888,7 +889,8 @@ impl WebGlContext {
         byte_offset: usize,
         instance_count: usize,
     ) {
-        if count == 0 || instance_count == 0 {
+        if count == 0 || instance_count == 0 || count.saturating_mul(instance_count) > 2_000_000 {
+            self.last_error = INVALID_VALUE;
             return;
         }
         let Some(ebo_id) = self
@@ -1228,9 +1230,19 @@ impl WebGlContext {
         let (x1, y1, z1, iw1) = self.clip_to_screen(tri[1].clip, target_h);
         let (x2, y2, z2, iw2) = self.clip_to_screen(tri[2].clip, target_h);
 
+        if !(x0.is_finite()
+            && y0.is_finite()
+            && x1.is_finite()
+            && y1.is_finite()
+            && x2.is_finite()
+            && y2.is_finite())
+        {
+            return;
+        }
+
         // Signed area in top-down screen coordinates (`+Y` down flips CCW sign vs bottom-up)
         let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
-        if area.abs() < 1e-5 {
+        if !area.is_finite() || area.abs() < 1e-5 {
             return;
         }
         // In top-down screen space (`sy = H - gl_y`), GL CCW corresponds to `area < 0`!

@@ -615,6 +615,7 @@ struct Compiler {
     stage: ShaderStage,
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
     next_reg: u16,
     scopes: Vec<HashMap<String, u16>>,
     attributes: Vec<ShaderVarDecl>,
@@ -640,6 +641,7 @@ impl Compiler {
             stage,
             tokens,
             pos: 0,
+            depth: 0,
             next_reg: FIRST_USER_REG,
             scopes: vec![root_scope],
             attributes: Vec::new(),
@@ -1080,7 +1082,13 @@ impl Compiler {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assign_expr()
+        if self.depth > 96 {
+            return Err(String::from("GLSL expression nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let res = self.parse_assign_expr();
+        self.depth -= 1;
+        res
     }
 
     fn parse_assign_expr(&mut self) -> Result<Expr, String> {
@@ -1406,6 +1414,9 @@ fn parse_swizzle(s: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn compile_glsl(source: &str, stage: ShaderStage) -> Result<CompiledShader, String> {
+    if source.len() > 512 * 1024 {
+        return Err(String::from("GLSL shader source exceeds 512 KiB safety limit"));
+    }
     let pre = preprocess_glsl(source);
     let tokens = tokenize_glsl(&pre)?;
     Compiler::new(stage, tokens).compile()
