@@ -254,10 +254,18 @@ fn dynamic_tables(reader: &mut BitReader<'_>) -> Result<(HuffmanTable, HuffmanTa
     Ok((lit_table, dist_table))
 }
 
-/// Decompresses a raw RFC 1951 DEFLATE stream.
+/// Hard upper bound on a single decompressed stream (64 MiB) to neutralize Gzip/Zlib bombs.
+pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (capped at `MAX_DECOMPRESSED_BYTES`).
 pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_raw_limited(input, MAX_DECOMPRESSED_BYTES)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream with an explicit maximum output byte limit.
+pub fn inflate_raw_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(input);
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3).max(256));
+    let mut out = Vec::with_capacity(input.len().saturating_mul(3).clamp(256, max_out.min(1024 * 1024)));
 
     loop {
         let bfinal = reader.read_bits(1)?;
@@ -271,6 +279,9 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
                 if len != !nlen {
                     return Err(String::from("Stored DEFLATE block LEN/NLEN mismatch"));
                 }
+                if out.len().saturating_add(len as usize) > max_out {
+                    return Err(String::from("DEFLATE decompression size limit exceeded (zip bomb blocked)"));
+                }
                 reader.copy_bytes(len as usize, &mut out)?;
             }
             1 | 2 => {
@@ -283,6 +294,9 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
                 loop {
                     let sym = lit_table.decode(&mut reader)?;
                     if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err(String::from("DEFLATE decompression size limit exceeded (zip bomb blocked)"));
+                        }
                         out.push(sym as u8);
                     } else if sym == 256 {
                         break;
@@ -303,6 +317,9 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
                                 "Invalid LZ77 back-reference distance {distance} (output len {})",
                                 out.len()
                             ));
+                        }
+                        if out.len().saturating_add(length) > max_out {
+                            return Err(String::from("DEFLATE decompression size limit exceeded (zip bomb blocked)"));
                         }
 
                         let start = out.len() - distance;

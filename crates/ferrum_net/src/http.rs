@@ -1,10 +1,18 @@
-//! Scratch-built HTTP/1.1 & HTTPS client supporting redirects, chunked encoding,
-//! GZIP/DEFLATE decompression, Cookies, `data:` URIs, and sandboxed local `file://` URLs.
+//! Production HTTP/1.1 & HTTPS Client with:
+//! - RFC 9111 HTTP Cache (fresh hits + conditional `304 Not Modified` revalidation)
+//! - RFC 6265bis Cookies (`SameSite`, `HttpOnly`, `Secure`, eTLD+1)
+//! - HSTS automatic HTTPS upgrade & Content-Security-Policy (`CSP`) extraction
+//! - Hardened redirects (blocks `http/https -> file://` escalation, strips `Authorization` cross-origin)
+//! - Bounded response/header/chunked limits & CRLF injection prevention
 
 use crate::base64;
+use crate::cache::{CacheLookup, HttpCache};
 use crate::charset;
-use crate::cookie::CookieJar;
+use crate::cookie::{CookieJar, SameSiteContext};
 use crate::deflate;
+use crate::security::{
+    is_valid_header_name, is_valid_header_value, CspPolicy, HstsStore,
+};
 use crate::url::{percent_decode, Url};
 use ferrum_platform::TlsStream;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,12 +20,22 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_COUNT: usize = 256;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Initiating page URL (used for `SameSite` cookie enforcement and `Referer` / `Origin`).
+    pub initiator_url: Option<Url>,
+    /// True for top-level document navigations (`GET` allows `SameSite=Lax`).
+    pub is_top_level_nav: bool,
+    /// When true, skips returning fresh cache hits (e.g. `Ctrl+Shift+R`).
+    pub bypass_cache: bool,
 }
 
 impl HttpRequest {
@@ -27,6 +45,21 @@ impl HttpRequest {
             url,
             headers: Vec::new(),
             body: None,
+            initiator_url: None,
+            is_top_level_nav: true,
+            bypass_cache: false,
+        }
+    }
+
+    pub fn subresource_get(url: Url, initiator: &Url) -> Self {
+        Self {
+            method: String::from("GET"),
+            url,
+            headers: Vec::new(),
+            body: None,
+            initiator_url: Some(initiator.clone()),
+            is_top_level_nav: false,
+            bypass_cache: false,
         }
     }
 
@@ -36,6 +69,9 @@ impl HttpRequest {
             url,
             headers: vec![(String::from("Content-Type"), content_type.to_string())],
             body: Some(body),
+            initiator_url: None,
+            is_top_level_nav: true,
+            bypass_cache: true,
         }
     }
 }
@@ -48,6 +84,10 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub duration_ms: u64,
+    pub from_cache: bool,
+    pub tls_info: Option<String>,
+    pub csp: Option<CspPolicy>,
+    pub nosniff: bool,
 }
 
 impl HttpResponse {
@@ -70,6 +110,8 @@ impl HttpResponse {
 #[derive(Clone)]
 pub struct HttpClient {
     pub cookies: CookieJar,
+    pub cache: HttpCache,
+    pub hsts: HstsStore,
     pub user_agent: String,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
@@ -80,8 +122,10 @@ impl Default for HttpClient {
     fn default() -> Self {
         Self {
             cookies: CookieJar::new(),
+            cache: HttpCache::new(),
+            hsts: HstsStore::new(),
             user_agent: String::from(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FerrumBrowser/0.1",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FerrumBrowser/1.0",
             ),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(15),
@@ -95,6 +139,16 @@ impl HttpClient {
         Self::default()
     }
 
+    /// Creates a production persistent `HttpClient` storing cookies, cache, and HSTS inside `data_dir`.
+    pub fn with_persistent_profile(data_dir: &Path) -> Self {
+        Self {
+            cookies: CookieJar::load_persistent(data_dir.join("cookies.tsv")),
+            cache: HttpCache::new_persistent(data_dir.join("cache")),
+            hsts: HstsStore::load_persistent(data_dir.join("hsts.tsv")),
+            ..Self::default()
+        }
+    }
+
     pub fn fetch_url(&self, url: &Url) -> Result<HttpResponse, String> {
         self.send(HttpRequest::get(url.clone()))
     }
@@ -102,7 +156,22 @@ impl HttpClient {
     pub fn send(&self, mut req: HttpRequest) -> Result<HttpResponse, String> {
         let start = Instant::now();
 
+        // Validate custom request headers against CRLF injection
+        for (k, v) in &req.headers {
+            if !is_valid_header_name(k) || !is_valid_header_value(v) {
+                return Err(format!("Blocked invalid/CRLF HTTP request header '{k}'"));
+            }
+        }
+
         for _ in 0..=self.max_redirects {
+            // Automatic HSTS upgrade (`http://` -> `https://`)
+            if req.url.scheme == "http" && self.hsts.should_upgrade_to_https(&req.url.host) {
+                req.url.scheme = String::from("https");
+                if req.url.port == Some(80) {
+                    req.url.port = None;
+                }
+            }
+
             match req.url.scheme.as_str() {
                 "data" => return decode_data_url(&req.url, start.elapsed().as_millis() as u64),
                 "file" => return load_sandboxed_file(&req.url, start.elapsed().as_millis() as u64),
@@ -110,18 +179,88 @@ impl HttpClient {
                 other => return Err(format!("Unsupported network scheme: {other}")),
             }
 
+            let is_cacheable_method = req.method == "GET";
+            let cache_key = req.url.to_string();
+            let mut stale_candidate = None;
+
+            if is_cacheable_method && !req.bypass_cache {
+                match self.cache.lookup(&cache_key) {
+                    CacheLookup::Fresh(resp) => return Ok(resp),
+                    CacheLookup::Stale {
+                        entry,
+                        if_none_match,
+                        if_modified_since,
+                    } => {
+                        if let Some(etag) = if_none_match
+                            && is_valid_header_value(&etag)
+                        {
+                            req.headers
+                                .retain(|(k, _)| !k.eq_ignore_ascii_case("if-none-match"));
+                            req.headers.push((String::from("If-None-Match"), etag));
+                        }
+                        if let Some(lm) = if_modified_since
+                            && is_valid_header_value(&lm)
+                        {
+                            req.headers
+                                .retain(|(k, _)| !k.eq_ignore_ascii_case("if-modified-since"));
+                            req.headers.push((String::from("If-Modified-Since"), lm));
+                        }
+                        stale_candidate = Some(entry);
+                    }
+                    CacheLookup::Miss => {}
+                }
+            }
+
             let resp = self.send_single(&req, start)?;
+
+            // Handle `304 Not Modified` conditional revalidation hit!
+            if resp.status == 304
+                && let Some(stale) = stale_candidate
+            {
+                return Ok(self.cache.revalidate_304(&cache_key, stale, &resp));
+            }
+
+            // Handle HTTP Redirects (`301`, `302`, `303`, `307`, `308`) with strict security checks
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = resp.header("location") {
                     let next_url = req.url.join(loc)?;
-                    if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && req.method == "POST") {
+
+                    // CRITICAL SECURITY: Network origins MUST NOT redirect to local/privileged schemes!
+                    if !matches!(next_url.scheme.as_str(), "http" | "https") {
+                        return Err(format!(
+                            "SecurityError: Blocked redirect from {} to forbidden scheme '{}'",
+                            req.url.scheme, next_url.scheme
+                        ));
+                    }
+
+                    // Strip sensitive credentials if crossing origins
+                    if !req.url.same_origin(&next_url) {
+                        req.headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
+                    // Strip conditional validation headers on redirect
+                    req.headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("if-none-match")
+                            && !k.eq_ignore_ascii_case("if-modified-since")
+                    });
+
+                    if resp.status == 303
+                        || ((resp.status == 301 || resp.status == 302) && req.method == "POST")
+                    {
                         req.method = String::from("GET");
                         req.body = None;
-                        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                        req.headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                     }
                     req.url = next_url;
                     continue;
                 }
+            }
+
+            if is_cacheable_method && resp.status == 200 {
+                self.cache.store(&cache_key, &resp);
             }
             return Ok(resp);
         }
@@ -169,17 +308,18 @@ impl HttpClient {
         if req.url.is_https() {
             let mut tls = TlsStream::connect(&req.url.host, tcp)
                 .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?;
+            let tls_summary = tls.connection_summary();
             tls.write_all(&raw_req)
                 .and_then(|_| tls.flush())
                 .map_err(|e| format!("HTTPS write failed: {e}"))?;
-            self.read_http_response(tls, &req.url, start)
+            self.read_http_response(tls, &req.url, Some(tls_summary), start)
         } else {
             let mut stream = tcp;
             stream
                 .write_all(&raw_req)
                 .and_then(|_| stream.flush())
                 .map_err(|e| format!("HTTP write failed: {e}"))?;
-            self.read_http_response(stream, &req.url, start)
+            self.read_http_response(stream, &req.url, None, start)
         }
     }
 
@@ -197,12 +337,34 @@ impl HttpClient {
         out.push_str("Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n");
         out.push_str("Connection: close\r\n");
 
-        if let Some(cookie) = self.cookies.cookie_header_for(&req.url) {
+        // Compute SameSite cookie context
+        let same_site = match &req.initiator_url {
+            Some(init) => init.is_same_site(&req.url),
+            None => true,
+        };
+        let is_safe = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let ss_ctx = SameSiteContext {
+            same_site,
+            is_top_level_safe_nav: req.is_top_level_nav && is_safe,
+        };
+
+        if let Some(cookie) = self.cookies.cookie_header_for_http(&req.url, ss_ctx) {
             out.push_str(&format!("Cookie: {cookie}\r\n"));
         }
 
+        // Send `Sec-Fetch-Site` modern security metadata header
+        let fetch_site = match &req.initiator_url {
+            None => "none",
+            Some(init) if init.same_origin(&req.url) => "same-origin",
+            Some(init) if init.is_same_site(&req.url) => "same-site",
+            Some(_) => "cross-site",
+        };
+        out.push_str(&format!("Sec-Fetch-Site: {fetch_site}\r\n"));
+
         for (k, v) in &req.headers {
-            out.push_str(&format!("{k}: {v}\r\n"));
+            if is_valid_header_name(k) && is_valid_header_value(v) {
+                out.push_str(&format!("{k}: {v}\r\n"));
+            }
         }
 
         if let Some(body) = &req.body {
@@ -221,12 +383,11 @@ impl HttpClient {
         &self,
         stream: R,
         url: &Url,
+        tls_info: Option<String>,
         start: Instant,
     ) -> Result<HttpResponse, String> {
         let mut reader = BufReader::with_capacity(16 * 1024, stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
+        let status_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
             .map_err(|e| format!("Failed reading HTTP status line: {e}"))?;
 
         let status_trimmed = status_line.trim();
@@ -244,13 +405,16 @@ impl HttpClient {
         let mut is_chunked = false;
         let mut content_length: Option<usize> = None;
         let mut content_encoding = String::new();
+        let mut csp = None;
+        let mut nosniff = false;
 
         loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
+            if headers.len() >= MAX_HEADER_COUNT {
+                return Err(String::from("HTTP response exceeded maximum header count"));
+            }
+            let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
                 .map_err(|e| format!("Failed reading HTTP headers: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            if line.is_empty() || line == "\r\n" || line == "\n" {
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
@@ -265,7 +429,15 @@ impl HttpClient {
                 } else if key.eq_ignore_ascii_case("content-encoding") {
                     content_encoding = val.to_ascii_lowercase();
                 } else if key.eq_ignore_ascii_case("set-cookie") {
-                    self.cookies.store_from_header(url, &val);
+                    let _ = self.cookies.store_from_header(url, &val);
+                } else if key.eq_ignore_ascii_case("strict-transport-security") {
+                    self.hsts.record_header(url, &val);
+                } else if key.eq_ignore_ascii_case("content-security-policy") && csp.is_none() {
+                    csp = Some(CspPolicy::parse(&val));
+                } else if key.eq_ignore_ascii_case("x-content-type-options")
+                    && val.eq_ignore_ascii_case("nosniff")
+                {
+                    nosniff = true;
                 }
                 headers.push((key, val));
             }
@@ -274,23 +446,30 @@ impl HttpClient {
         let raw_body = if status == 204 || status == 304 {
             Vec::new()
         } else if is_chunked {
-            read_chunked_body(&mut reader).map_err(|e| format!("Chunked decode error: {e}"))?
+            read_chunked_body(&mut reader, MAX_RESPONSE_BODY_BYTES)
+                .map_err(|e| format!("Chunked decode error: {e}"))?
         } else if let Some(len) = content_length {
-            let capped = len.min(64 * 1024 * 1024);
-            let mut buf = vec![0u8; capped];
-            read_exact_or_eof(&mut reader, &mut buf)
+            if len > MAX_RESPONSE_BODY_BYTES {
+                return Err(format!(
+                    "HTTP response Content-Length {len} exceeds 64 MiB safety cap"
+                ));
+            }
+            let mut buf = vec![0u8; len];
+            let actual = read_exact_or_eof(&mut reader, &mut buf)
                 .map_err(|e| format!("Body read error: {e}"))?;
+            buf.truncate(actual);
             buf
         } else {
-            let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
-            buf
+            read_to_end_bounded(&mut reader, MAX_RESPONSE_BODY_BYTES)
+                .map_err(|e| format!("Body stream error: {e}"))?
         };
 
         let body = if content_encoding.contains("gzip") {
-            deflate::decompress_gzip(&raw_body).unwrap_or(raw_body)
+            deflate::decompress_gzip(&raw_body)
+                .map_err(|e| format!("GZIP decompression blocked/failed: {e}"))?
         } else if content_encoding.contains("deflate") {
-            deflate::decompress_http_deflate(&raw_body).unwrap_or(raw_body)
+            deflate::decompress_http_deflate(&raw_body)
+                .map_err(|e| format!("DEFLATE decompression blocked/failed: {e}"))?
         } else {
             raw_body
         };
@@ -302,11 +481,50 @@ impl HttpClient {
             headers,
             body,
             duration_ms: start.elapsed().as_millis() as u64,
+            from_cache: false,
+            tls_info,
+            csp,
+            nosniff,
         })
     }
 }
 
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> {
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP header line exceeds safety limit",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = avail.len();
+            if total + take > max_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP header line exceeds safety limit",
+                ));
+            }
+            buf.extend_from_slice(avail);
+            total += take;
+            reader.consume(take);
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut read_total = 0;
     while read_total < buf.len() {
         match reader.read(&mut buf[read_total..]) {
@@ -316,32 +534,53 @@ fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<()> 
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(read_total)
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+fn read_to_end_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HTTP response stream exceeded 64 MiB cap",
+                    ));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if n == 0 {
+        let size_line = read_bounded_line(reader, 1024)?;
+        if size_line.is_empty() {
             break;
         }
-        let clean = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let clean = size_line.trim().split(';').next().unwrap_or("").trim();
         if clean.is_empty() {
             continue;
         }
         let chunk_size = usize::from_str_radix(clean, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid hex chunk size"))?;
         if chunk_size == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
+            let _ = read_bounded_line(reader, 1024);
             break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Chunked HTTP body exceeded 64 MiB safety cap",
+            ));
         }
         let old_len = out.len();
         out.resize(old_len + chunk_size, 0);
@@ -383,6 +622,10 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
         headers: vec![(String::from("Content-Type"), content_type)],
         body,
         duration_ms,
+        from_cache: false,
+        tls_info: None,
+        csp: None,
+        nosniff: false,
     })
 }
 
@@ -434,5 +677,9 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         headers: vec![(String::from("Content-Type"), mime.to_string())],
         body,
         duration_ms,
+        from_cache: false,
+        tls_info: None,
+        csp: None,
+        nosniff: false,
     })
 }

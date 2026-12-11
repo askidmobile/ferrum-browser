@@ -20,6 +20,10 @@ impl Url {
         if input.is_empty() {
             return Err(String::from("Empty URL"));
         }
+        // Reject ASCII control characters (`\r`, `\n`, `\0`, etc.) to block CRLF/Request Smuggling
+        if input.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(String::from("URL contains forbidden control characters"));
+        }
 
         // Special nested `view-source:https://...`
         if let Some(rest) = strip_prefix_ci(input, "view-source:") {
@@ -258,6 +262,90 @@ impl Url {
 
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    pub fn same_origin(&self, other: &Self) -> bool {
+        self.scheme == other.scheme
+            && self.host == other.host
+            && self.effective_port() == other.effective_port()
+            && self.opaque == other.opaque
+    }
+
+    /// Returns the eTLD+1 registrable domain (e.g. `sub.example.co.uk` -> `example.co.uk`).
+    pub fn registrable_domain(&self) -> String {
+        registrable_domain_for_host(&self.host)
+    }
+
+    pub fn is_same_site(&self, other: &Self) -> bool {
+        if self.host.is_empty() || other.host.is_empty() {
+            return self.same_origin(other);
+        }
+        self.registrable_domain() == other.registrable_domain()
+    }
+}
+
+/// Checks if a domain string is a well-known Public Suffix (eTLD) where cookies must NOT be set.
+pub fn is_public_suffix(domain: &str) -> bool {
+    let d = domain.trim_matches('.').to_ascii_lowercase();
+    if d.is_empty() {
+        return true;
+    }
+    // Single-label TLDs (`.com`, `.org`, `.ru`, `.net`, `.gov`, etc.) except `localhost`
+    if !d.contains('.') {
+        return d != "localhost";
+    }
+    matches!(
+        d.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "gov.uk"
+            | "ac.uk"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "com.br"
+            | "co.in"
+            | "com.ua"
+            | "org.ua"
+            | "com.ru"
+            | "net.ru"
+            | "org.ru"
+            | "spb.ru"
+            | "msk.ru"
+            | "github.io"
+            | "gitlab.io"
+            | "pages.dev"
+            | "workers.dev"
+            | "vercel.app"
+            | "netlify.app"
+            | "herokuapp.com"
+            | "appspot.com"
+            | "cloudfront.net"
+            | "amazonaws.com"
+            | "azurewebsites.net"
+    )
+}
+
+pub fn registrable_domain_for_host(host: &str) -> String {
+    let clean = host.trim_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean == "localhost" || clean.parse::<std::net::IpAddr>().is_ok() {
+        return clean;
+    }
+    let labels: Vec<&str> = clean.split('.').collect();
+    if labels.len() <= 2 {
+        return clean;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if is_public_suffix(&last_two) && labels.len() >= 3 {
+        format!("{}.{last_two}", labels[labels.len() - 3])
+    } else {
+        last_two
     }
 }
 
