@@ -1,0 +1,9 @@
+[package]
+name = "ferrum_render"
+version = "0.1.0"
+edition = "2024"
+description = "Scratch-built 2D vector rasterizer, SDF shapes/shadows, gradients, and TrueType (.ttf) font engine"
+
+[dependencies]
+ferrum_platform = { path = "../ferrum_platform" }
+ferrum_image = { path = "../ferrum_image" }

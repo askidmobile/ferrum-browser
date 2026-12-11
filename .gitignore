@@ -1,0 +1,17 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime local browser profile data (bookmarks, history, cookies, localStorage)
+/browser_data/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.pdb
+*.log

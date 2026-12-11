@@ -1,0 +1,40 @@
+[package]
+name = "ferrum-browser"
+version = "0.1.0"
+edition = "2024"
+description = "Full-fledged x64 cross-platform web browser written completely from scratch in pure Rust (HTML5, CSS3, ES6+ JS, WebGL 1/2, WebAssembly)"
+
+[workspace]
+members = [
+    "crates/ferrum_platform",
+    "crates/ferrum_net",
+    "crates/ferrum_image",
+    "crates/ferrum_html",
+    "crates/ferrum_css",
+    "crates/ferrum_render",
+    "crates/ferrum_wasm",
+    "crates/ferrum_webgl",
+    "crates/ferrum_layout",
+    "crates/ferrum_js",
+]
+resolver = "2"
+
+[dependencies]
+ferrum_platform = { path = "crates/ferrum_platform" }
+ferrum_net = { path = "crates/ferrum_net" }
+ferrum_image = { path = "crates/ferrum_image" }
+ferrum_html = { path = "crates/ferrum_html" }
+ferrum_css = { path = "crates/ferrum_css" }
+ferrum_render = { path = "crates/ferrum_render" }
+ferrum_wasm = { path = "crates/ferrum_wasm" }
+ferrum_webgl = { path = "crates/ferrum_webgl" }
+ferrum_layout = { path = "crates/ferrum_layout" }
+ferrum_js = { path = "crates/ferrum_js" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2

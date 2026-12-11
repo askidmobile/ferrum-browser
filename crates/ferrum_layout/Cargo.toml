@@ -1,0 +1,11 @@
+[package]
+name = "ferrum_layout"
+version = "0.1.0"
+edition = "2024"
+description = "Scratch-built CSS layout engine (Block, Inline, Flex, Grid, Table, Positioned) and DisplayList painter"
+
+[dependencies]
+ferrum_html = { path = "../ferrum_html" }
+ferrum_css = { path = "../ferrum_css" }
+ferrum_render = { path = "../ferrum_render" }
+ferrum_image = { path = "../ferrum_image" }
