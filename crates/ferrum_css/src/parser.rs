@@ -303,8 +303,8 @@ pub fn parse_declarations(input: &str) -> Vec<Declaration> {
 
             let mut val = raw_val.trim();
             let mut important = false;
-            if let Some(idx) = val.to_ascii_lowercase().rfind("!important") {
-                if val[idx + 10..].trim().is_empty() {
+            if let Some(idx) = val.rfind('!') {
+                if val[idx + 1..].trim().eq_ignore_ascii_case("important") {
                     important = true;
                     val = val[..idx].trim();
                 }
@@ -332,9 +332,66 @@ pub fn matches_media_query(cond: &str, vp: MediaViewport) -> bool {
     false
 }
 
+fn is_wrapped_in_single_parens(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 && i + 1 < bytes.len() {
+                return false;
+            }
+        }
+    }
+    depth == 0
+}
+
+fn split_media_and_parts(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            _ if depth == 0 && s[i..].starts_with("and") => {
+                let before_ok = i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || bytes[i - 1] == b')';
+                let after_ok = i + 3 == bytes.len()
+                    || bytes[i + 3].is_ascii_whitespace()
+                    || bytes[i + 3] == b'(';
+                if before_ok && after_ok {
+                    let seg = s[start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += 3;
+                    start = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
     let lower = branch.to_ascii_lowercase();
-    if lower == "print" || lower.starts_with("only print") {
+    if lower == "print" || lower.starts_with("only print") || lower.starts_with("print ") {
         return false;
     }
     if lower.starts_with("not screen") || lower.starts_with("not all") {
@@ -347,12 +404,17 @@ fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
         ..Default::default()
     };
 
-    for part in lower.split("and") {
-        let p = part.trim();
+    for p in split_media_and_parts(&lower) {
         if p.is_empty() || p == "screen" || p == "all" || p == "only screen" || p == "not print" {
             continue;
         }
-        let inner = p.trim_matches(|c| c == '(' || c == ')').trim();
+        if p == "print" || p == "only print" {
+            return false;
+        }
+        let mut inner = p;
+        while is_wrapped_in_single_parens(inner) {
+            inner = inner[1..inner.len() - 1].trim();
+        }
         if let Some((k, v)) = inner.split_once(':') {
             let k = k.trim();
             let v = v.trim();
@@ -362,6 +424,8 @@ fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
                         if vp.width < px {
                             return false;
                         }
+                    } else {
+                        return false;
                     }
                 }
                 "max-width" => {
@@ -369,6 +433,8 @@ fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
                         if vp.width > px {
                             return false;
                         }
+                    } else {
+                        return false;
                     }
                 }
                 "min-height" => {
@@ -376,6 +442,8 @@ fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
                         if vp.height < px {
                             return false;
                         }
+                    } else {
+                        return false;
                     }
                 }
                 "max-height" => {
@@ -383,6 +451,8 @@ fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
                         if vp.height > px {
                             return false;
                         }
+                    } else {
+                        return false;
                     }
                 }
                 "prefers-color-scheme" => {

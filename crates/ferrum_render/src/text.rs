@@ -32,6 +32,7 @@ pub struct FontSystem {
     fonts: Vec<TrueTypeFont>,
     slot_map: HashMap<FontKey, Option<u16>>,
     symbol_slot: Option<Option<u16>>,
+    cjk_slot: Option<Option<u16>>,
     glyph_cache: HashMap<GlyphCacheKey, Arc<RasterizedGlyph>>,
 }
 
@@ -47,6 +48,7 @@ impl FontSystem {
             fonts: Vec::new(),
             slot_map: HashMap::new(),
             symbol_slot: None,
+            cjk_slot: None,
             glyph_cache: HashMap::with_capacity(2048),
         }
     }
@@ -123,6 +125,25 @@ impl FontSystem {
         slot
     }
 
+    fn resolve_cjk_slot(&mut self) -> Option<u16> {
+        if let Some(cached) = self.cjk_slot {
+            return cached;
+        }
+        let mut slot = None;
+        for face in ["Microsoft YaHei", "SimSun", "Yu Gothic", "Malgun Gothic", "Meiryo"] {
+            if let Some(bytes) = SystemFonts::load_font_ttf(face, false, false) {
+                if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
+                    let s = self.fonts.len() as u16;
+                    self.fonts.push(ttf);
+                    slot = Some(s);
+                    break;
+                }
+            }
+        }
+        self.cjk_slot = Some(slot);
+        slot
+    }
+
     /// Returns `(ascent_px, descent_px)` where `ascent_px > 0` and `descent_px < 0`.
     pub fn font_vertical_metrics(
         &mut self,
@@ -131,6 +152,9 @@ impl FontSystem {
         weight: u16,
         italic: bool,
     ) -> (f32, f32) {
+        if size_px <= 0.1 {
+            return (0.0, 0.0);
+        }
         if let Some(slot) = self.resolve_slot(family, weight, italic) {
             let (asc, desc, _) = self.fonts[slot as usize].line_metrics(size_px);
             (asc.max(size_px * 0.78), desc.min(-size_px * 0.2))
@@ -190,6 +214,26 @@ impl FontSystem {
             }
         }
 
+        // Try CJK fallback font (Chinese/Japanese/Korean) if primary & symbol fonts lacked this glyph
+        if (ch as u32) >= 0x2E80
+            && let Some(cjk_slot) = self.resolve_cjk_slot()
+        {
+            let gid = self.fonts[cjk_slot as usize].glyph_index(ch);
+            if gid != 0 {
+                let key = GlyphCacheKey {
+                    font_slot: cjk_slot,
+                    glyph_or_char: gid as u32,
+                    size_q4,
+                };
+                if let Some(g) = self.glyph_cache.get(&key) {
+                    return Arc::clone(g);
+                }
+                let g = Arc::new(self.fonts[cjk_slot as usize].rasterize_glyph(gid, snapped_px));
+                self.glyph_cache.insert(key, Arc::clone(&g));
+                return g;
+            }
+        }
+
         // Built-in pure-Rust fallback font
         let key = GlyphCacheKey {
             font_slot: u16::MAX,
@@ -213,6 +257,9 @@ impl FontSystem {
         italic: bool,
         letter_spacing: f32,
     ) -> f32 {
+        if size_px <= 0.1 {
+            return 0.0;
+        }
         let mut w = 0.0f32;
         for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
@@ -240,6 +287,9 @@ impl FontSystem {
         italic: bool,
         letter_spacing: f32,
     ) -> Vec<f32> {
+        if size_px <= 0.1 {
+            return vec![0.0; text.chars().count() + 1];
+        }
         let mut positions = Vec::with_capacity(text.chars().count() + 1);
         let mut x = 0.0f32;
         positions.push(0.0);

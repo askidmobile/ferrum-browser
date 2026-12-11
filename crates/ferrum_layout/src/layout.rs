@@ -134,7 +134,9 @@ fn resolve_box_width(
             explicit.max(0.0)
         }
     } else if let Some(fit_w) = shrink_to_fit {
-        fit_w.min((containing_w - horiz_pb - mar.horizontal()).max(0.0))
+        (fit_w - horiz_pb - mar.horizontal())
+            .max(0.0)
+            .min((containing_w - horiz_pb - mar.horizontal()).max(0.0))
     } else {
         (containing_w - horiz_pb - mar.horizontal()).max(0.0)
     };
@@ -468,7 +470,7 @@ fn measure_intrinsic_width(ctx: &mut LayoutSession<'_, '_>, node_id: NodeId) -> 
     let Some(st) = ctx.styles.get(&node_id).cloned() else {
         return 0.0;
     };
-    if st.display == Display::None {
+    if st.display == Display::None || is_out_of_flow(&st) {
         ctx.intrinsic_cache.insert(node_id, 0.0);
         return 0.0;
     }
@@ -512,9 +514,12 @@ fn measure_intrinsic_width(ctx: &mut LayoutSession<'_, '_>, node_id: NodeId) -> 
             }
             NodeKind::Element(_) => {
                 let cw = measure_intrinsic_width(ctx, child);
-                if is_inline_level_child(ctx.doc, ctx.styles, child)
-                    || matches!(st.display, Display::Flex | Display::InlineFlex)
-                {
+                let is_row_flex = matches!(st.display, Display::Flex | Display::InlineFlex)
+                    && matches!(
+                        st.flex_direction,
+                        FlexDirection::Row | FlexDirection::RowReverse
+                    );
+                if is_inline_level_child(ctx.doc, ctx.styles, child) || is_row_flex {
                     sum_inline += cw + st.column_gap;
                 } else {
                     max_block = max_block.max(cw);
@@ -524,7 +529,15 @@ fn measure_intrinsic_width(ctx: &mut LayoutSession<'_, '_>, node_id: NodeId) -> 
         }
     }
     ctx.depth -= 1;
-    let result = sum_inline.max(max_block) + extra;
+    let mut result = sum_inline.max(max_block) + extra;
+    if let Some(xw) = st.max_width.resolve(ctx.viewport_w) {
+        let cap = if st.box_sizing == BoxSizing::BorderBox {
+            xw + mar.horizontal()
+        } else {
+            xw + extra
+        };
+        result = result.min(cap);
+    }
     ctx.intrinsic_cache.insert(node_id, result);
     result
 }
@@ -561,6 +574,26 @@ fn layout_box_internal(
         if let Some((rw, rh)) =
             intrinsic_replaced_size(ctx, dom_id, &ln.style, containing_w, pos_cb.height)
         {
+            // Apply horizontal `margin: auto` centering for block-level replaced elements (`svg { display: block; margin: auto; }`)
+            if ln.style.display == Display::Block && shrink_to_fit.is_none() {
+                let total_used = rw + pad.horizontal() + bdr.horizontal();
+                let remaining = containing_w - total_used;
+                if remaining > 0.0 {
+                    match (ln.style.margin_left.is_auto(), ln.style.margin_right.is_auto()) {
+                        (true, true) => {
+                            mar.left = remaining * 0.5;
+                            mar.right = remaining * 0.5;
+                        }
+                        (true, false) => {
+                            mar.left = (remaining - mar.right).max(0.0);
+                        }
+                        (false, true) => {
+                            mar.right = (remaining - mar.left).max(0.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             ln.dims.padding = pad;
             ln.dims.border = bdr;
             ln.dims.margin = mar;
@@ -1053,7 +1086,9 @@ fn collect_inline_atoms(
                     continue;
                 }
 
-                if is_replaced_or_atomic_inline(ctx.doc, ctx.styles, nid) {
+                if is_replaced_or_atomic_inline(ctx.doc, ctx.styles, nid)
+                    || !matches!(cst.display, Display::Inline)
+                {
                     let fit = if cst.width.is_auto() {
                         Some(measure_intrinsic_width(ctx, nid).min(containing_w))
                     } else {
@@ -1099,6 +1134,26 @@ fn collect_inline_atoms(
                     });
                 }
 
+                let extra_left = (cst.margin_left.resolve_or(containing_w, 0.0).max(0.0)
+                    + cst.padding_left.resolve_or(containing_w, 0.0).max(0.0))
+                .min(200.0);
+                let extra_right = (cst.margin_right.resolve_or(containing_w, 0.0).max(0.0)
+                    + cst.padding_right.resolve_or(containing_w, 0.0).max(0.0))
+                .min(200.0);
+                if extra_left > 0.5 && !out.is_empty() {
+                    out.push(InlineAtom::Word {
+                        text_node: nid,
+                        style_node: nid,
+                        style: cst.clone(),
+                        text: String::new(),
+                        width: extra_left,
+                        ascent: 0.0,
+                        line_h: 0.0,
+                        leading_space: 0.0,
+                        inline_bg: None,
+                    });
+                }
+
                 let kids = ctx.doc.children(nid);
                 collect_inline_atoms(ctx, &kids, nid, &cst, child_bg, containing_w, pos_cb, out);
 
@@ -1129,6 +1184,19 @@ fn collect_inline_atoms(
                         inline_bg: child_bg,
                     });
                 }
+                if extra_right > 0.5 {
+                    out.push(InlineAtom::Word {
+                        text_node: nid,
+                        style_node: nid,
+                        style: cst.clone(),
+                        text: String::new(),
+                        width: extra_right,
+                        ascent: 0.0,
+                        line_h: 0.0,
+                        leading_space: 0.0,
+                        inline_bg: None,
+                    });
+                }
             }
             _ => {}
         }
@@ -1153,6 +1221,20 @@ fn push_wrappable_words(
     let words: Vec<&str> = raw.split_whitespace().collect();
 
     if words.is_empty() {
+        // Preserve inter-element whitespace node (e.g. `<b>Hacker News</b> <span>new</span>`)
+        if !raw.is_empty() && !out.is_empty() {
+            out.push(InlineAtom::Word {
+                text_node,
+                style_node,
+                style: st.clone(),
+                text: String::new(),
+                width: 0.0,
+                ascent: asc,
+                line_h: st.line_height,
+                leading_space: sp_w,
+                inline_bg: None,
+            });
+        }
         return;
     }
 
@@ -1341,7 +1423,7 @@ fn layout_inline_run_group(
             } => {
                 if text.is_empty() {
                     if !cur_line.is_empty() {
-                        pending_space = pending_space.max(leading_space);
+                        pending_space = pending_space.max(leading_space + width);
                     }
                     continue;
                 }
@@ -1809,6 +1891,29 @@ fn layout_grid_children(
         return 0.0;
     }
 
+    // Pre-compute area map & track count so `min-content` tracks can measure their assigned items
+    let has_named_areas = !ln.style.grid_template_areas.is_empty();
+    let has_explicit_pos = has_named_areas
+        || items
+            .iter()
+            .any(|id| ctx.styles[id].grid_column.is_some() || ctx.styles[id].grid_row.is_some());
+
+    let mut area_rects: HashMap<&str, (usize, usize, usize, usize)> = HashMap::new();
+    for (ri, row) in ln.style.grid_template_areas.iter().enumerate() {
+        for (ci, name) in row.iter().enumerate() {
+            if name == "." {
+                continue;
+            }
+            let e = area_rects
+                .entry(name.as_str())
+                .or_insert((ci, ci + 1, ri, ri + 1));
+            e.0 = e.0.min(ci);
+            e.1 = e.1.max(ci + 1);
+            e.2 = e.2.min(ri);
+            e.3 = e.3.max(ri + 1);
+        }
+    }
+
     // Resolve grid column track widths
     let col_widths: Vec<f32> = if let Some(min_px) = ln.style.grid_auto_fit_min {
         let cols = (((cw + col_gap) / (min_px + col_gap)).floor() as usize).max(1);
@@ -1816,10 +1921,33 @@ fn layout_grid_children(
         vec![w; cols]
     } else if !ln.style.grid_template_columns.is_empty() {
         let tracks = &ln.style.grid_template_columns;
-        let gaps = col_gap * (tracks.len().saturating_sub(1) as f32);
+        let t_len = tracks.len();
+        let gaps = col_gap * (t_len.saturating_sub(1) as f32);
         let mut fixed_sum = 0.0f32;
         let mut fr_sum = 0.0f32;
-        let mut resolved = vec![0.0f32; tracks.len()];
+        let mut resolved = vec![0.0f32; t_len];
+
+        // Estimate per-column min-content size from items explicitly assigned to a single column
+        let mut min_col_sizes = vec![0.0f32; t_len];
+        if tracks.contains(&GridTrack::MinContent) {
+            for (idx, &cid) in items.iter().enumerate() {
+                let cst = &ctx.styles[&cid];
+                let col_range = if let Some(ref area) = cst.grid_area
+                    && let Some(&(ac0, ac1, _, _)) = area_rects.get(area.as_str())
+                {
+                    (ac0.min(t_len - 1), ac1.min(t_len))
+                } else if let Some((gc0, gc1)) = cst.grid_column {
+                    (gc0.min(t_len - 1), gc1.min(t_len))
+                } else {
+                    let c0 = idx % t_len;
+                    (c0, c0 + 1)
+                };
+                if col_range.1 == col_range.0 + 1 && tracks[col_range.0] == GridTrack::MinContent {
+                    let item_w = measure_intrinsic_width(ctx, cid).min(cw * 0.5);
+                    min_col_sizes[col_range.0] = min_col_sizes[col_range.0].max(item_w);
+                }
+            }
+        }
 
         for (i, &t) in tracks.iter().enumerate() {
             match t {
@@ -1832,8 +1960,12 @@ fn layout_grid_children(
                     resolved[i] = p;
                     fixed_sum += p;
                 }
+                GridTrack::MinContent => {
+                    resolved[i] = min_col_sizes[i];
+                    fixed_sum += min_col_sizes[i];
+                }
                 GridTrack::Fr(fr) => fr_sum += fr,
-                GridTrack::Auto => fr_sum += 1.0,
+                GridTrack::MaxCapFr(_) | GridTrack::Auto => fr_sum += 1.0,
             }
         }
         let rem = (cw - fixed_sum - gaps).max(0.0);
@@ -1841,6 +1973,7 @@ fn layout_grid_children(
             for (i, &t) in tracks.iter().enumerate() {
                 match t {
                     GridTrack::Fr(fr) => resolved[i] = rem * (fr / fr_sum),
+                    GridTrack::MaxCapFr(cap) => resolved[i] = (rem * (1.0 / fr_sum)).min(cap),
                     GridTrack::Auto => resolved[i] = rem * (1.0 / fr_sum),
                     _ => {}
                 }
@@ -1852,6 +1985,97 @@ fn layout_grid_children(
     };
 
     let num_cols = col_widths.len().max(1);
+
+    if has_explicit_pos {
+
+        // Compute column x-offsets
+        let mut col_xs = Vec::with_capacity(num_cols);
+        let mut acc_x = cx;
+        for &w in &col_widths {
+            col_xs.push(acc_x);
+            acc_x += w + col_gap;
+        }
+
+        struct PlacedGrid {
+            id: NodeId,
+            c0: usize,
+            c1: usize,
+            r0: usize,
+            r1: usize,
+        }
+        let mut placements: Vec<PlacedGrid> = Vec::with_capacity(items.len());
+        let mut max_row = ln.style.grid_template_areas.len().max(1);
+        let mut auto_idx = 0usize;
+
+        for &cid in &items {
+            let cst = &ctx.styles[&cid];
+            let (c0, c1, r0, r1) = if let Some(ref area) = cst.grid_area
+                && let Some(&(ac0, ac1, ar0, ar1)) = area_rects.get(area.as_str())
+            {
+                (
+                    ac0.min(num_cols - 1),
+                    ac1.min(num_cols).max(ac0.min(num_cols - 1) + 1),
+                    ar0,
+                    ar1.max(ar0 + 1),
+                )
+            } else if cst.grid_column.is_some() || cst.grid_row.is_some() {
+                let (gc0, gc1) = cst.grid_column.unwrap_or((0, 1));
+                let (gr0, gr1) = cst.grid_row.unwrap_or((auto_idx / num_cols, auto_idx / num_cols + 1));
+                let c0 = gc0.min(num_cols - 1);
+                let c1 = gc1.min(num_cols).max(c0 + 1);
+                (c0, c1, gr0, gr1.max(gr0 + 1))
+            } else {
+                let c0 = auto_idx % num_cols;
+                let r0 = auto_idx / num_cols;
+                auto_idx += 1;
+                (c0, c0 + 1, r0, r0 + 1)
+            };
+            max_row = max_row.max(r1);
+            placements.push(PlacedGrid { id: cid, c0, c1, r0, r1 });
+        }
+
+        // Lay out each item at its target column span, compute row heights, then translate Y
+        let mut row_heights = vec![0.0f32; max_row];
+        let mut laid_out: Vec<(LayoutNode, usize, usize)> = Vec::with_capacity(placements.len());
+
+        for p in placements {
+            let span_w: f32 = col_widths[p.c0..p.c1].iter().sum::<f32>()
+                + col_gap * ((p.c1 - p.c0).saturating_sub(1) as f32);
+            let cst = ctx.styles[&p.id].clone();
+            let mut cbox = LayoutNode::new(Some(p.id), cst);
+            layout_block(ctx, &mut cbox, col_xs[p.c0], cy, span_w, pos_cb);
+            let h = cbox.dims.margin_box().height;
+            if p.r1 == p.r0 + 1 {
+                row_heights[p.r0] = row_heights[p.r0].max(h);
+            } else {
+                let cur_span: f32 = row_heights[p.r0..p.r1].iter().sum::<f32>();
+                if h > cur_span {
+                    row_heights[p.r1 - 1] += h - cur_span;
+                }
+            }
+            laid_out.push((cbox, p.r0, p.r1));
+        }
+
+        let mut row_ys = Vec::with_capacity(max_row);
+        let mut acc_y = cy;
+        for &rh in &row_heights {
+            row_ys.push(acc_y);
+            if rh > 0.0 {
+                acc_y += rh + row_gap;
+            }
+        }
+
+        for (mut cbox, r0, _r1) in laid_out {
+            let dy = row_ys[r0] - cy;
+            if dy.abs() > 0.01 {
+                cbox.translate_subtree(0.0, dy);
+            }
+            ln.children.push(cbox);
+        }
+
+        return (acc_y - cy - row_gap).max(0.0);
+    }
+
     let mut cur_y = cy;
 
     for row_chunk in items.chunks(num_cols) {
@@ -2007,6 +2231,11 @@ fn layout_table_children(
         ln.dims.content.width = target_sum + total_spacing;
     }
 
+    let table_cellpadding = ctx
+        .doc
+        .get_attribute(table_id, "cellpadding")
+        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok());
+
     let mut cur_y = cy + spacing;
     for (tr_id, cells) in grid_rows {
         let tr_style = ctx.styles.get(&tr_id).cloned().unwrap_or_default();
@@ -2020,7 +2249,13 @@ fn layout_table_children(
             let cell_w: f32 = col_widths[col_idx..col_idx + span].iter().sum::<f32>()
                 + spacing * (span.saturating_sub(1) as f32);
 
-            let cst = ctx.styles[&cell.id].clone();
+            let mut cst = ctx.styles[&cell.id].clone();
+            if let Some(cp) = table_cellpadding {
+                cst.padding_top = LengthVal::Px(cp);
+                cst.padding_right = LengthVal::Px(cp);
+                cst.padding_bottom = LengthVal::Px(cp);
+                cst.padding_left = LengthVal::Px(cp);
+            }
             let mut cbox = LayoutNode::new(Some(cell.id), cst);
             cbox.style.width = LengthVal::Px(cell_w);
             cbox.style.box_sizing = BoxSizing::BorderBox;

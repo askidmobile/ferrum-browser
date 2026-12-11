@@ -7,8 +7,8 @@ head, title, meta, link, style, script, noscript, template, [hidden] {
 
 html {
     display: block;
-    color: #18181b;
-    background-color: #ffffff;
+    color: light-dark(#18181b, #eeeeee);
+    background-color: light-dark(#ffffff, #1e1e1e);
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 16px;
     line-height: 1.5;
@@ -22,6 +22,13 @@ body {
 article, aside, details, figcaption, figure, footer, header, hgroup, main, nav, section,
 div, form, fieldset, address, center {
     display: block;
+}
+center {
+    text-align: center;
+}
+center > table {
+    margin-left: auto;
+    margin-right: auto;
 }
 
 h1 { display: block; font-size: 2em; font-weight: 700; margin: 0.67em 0; line-height: 1.25; }
@@ -77,7 +84,7 @@ hr {
 }
 
 a {
-    color: #2563eb;
+    color: light-dark(#2563eb, #8ab4f8);
     text-decoration: underline;
     cursor: pointer;
 }
@@ -92,12 +99,13 @@ small, sub, sup { font-size: 0.82em; }
 table {
     display: table;
     border-spacing: 2px;
+    text-align: left;
 }
 thead, tbody, tfoot { display: table-row-group; }
 tr { display: table-row; }
 th, td {
     display: table-cell;
-    padding: 4px 6px;
+    padding: 1px;
 }
 th {
     font-weight: 700;

@@ -86,6 +86,7 @@ pub fn decode_svg_sized(
     let mut pos = svg_pos;
     let mut style_stack = vec![SvgStyle::default()];
     let mut img: Option<RgbaImage> = None;
+    let mut skip_depth = 0usize;
 
     while pos < text.len() {
         let Some(lt_rel) = text[pos..].find('<') else {
@@ -115,7 +116,14 @@ pub fn decode_svg_sized(
 
         if let Some(close_name) = raw_tag.strip_prefix('/') {
             let name = close_name.trim().to_ascii_lowercase();
-            if (name == "g" || name == "svg") && style_stack.len() > 1 {
+            if matches!(
+                name.as_str(),
+                "defs" | "clippath" | "mask" | "symbol" | "pattern" | "title" | "desc" | "metadata"
+            ) {
+                skip_depth = skip_depth.saturating_sub(1);
+                continue;
+            }
+            if skip_depth == 0 && (name == "g" || name == "svg") && style_stack.len() > 1 {
                 style_stack.pop();
             }
             continue;
@@ -127,6 +135,18 @@ pub fn decode_svg_sized(
             Some(i) => (clean[..i].to_ascii_lowercase(), &clean[i..]),
             None => (clean.to_ascii_lowercase(), ""),
         };
+        if matches!(
+            tag_name.as_str(),
+            "defs" | "clippath" | "mask" | "symbol" | "pattern" | "title" | "desc" | "metadata"
+        ) {
+            if !self_closing {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
         let attrs = parse_xml_attrs(attr_str);
 
         if tag_name == "svg" && img.is_none() {

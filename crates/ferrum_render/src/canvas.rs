@@ -651,7 +651,7 @@ impl Painter {
         letter_spacing: f32,
         rgba: [u8; 4],
     ) -> f32 {
-        if rgba[3] == 0 || text.is_empty() {
+        if rgba[3] == 0 || text.is_empty() || size_px <= 0.1 {
             return 0.0;
         }
         let clip = self.current_clip();

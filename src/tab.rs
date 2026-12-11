@@ -18,7 +18,7 @@ use ferrum_net::{
 };
 use ferrum_platform::{Clipboard, CursorIcon, Key, Modifiers, MouseButton};
 use ferrum_render::{FontSystem, Painter};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -81,6 +81,7 @@ pub struct Tab {
     pub stylesheets: Vec<(usize, Stylesheet)>,
     pub styles: HashMap<NodeId, ComputedStyle>,
     pub images: HashMap<String, RgbaImage>,
+    fetched_bg_urls: HashSet<String>,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
     pub layout: Option<LayoutTree>,
     pub js: Option<JsRuntime>,
@@ -148,6 +149,7 @@ impl Tab {
             stylesheets: Vec::new(),
             styles: HashMap::new(),
             images: HashMap::new(),
+            fetched_bg_urls: HashSet::new(),
             svg_cache: HashMap::new(),
             layout: None,
             js: None,
@@ -436,6 +438,7 @@ impl Tab {
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
+        self.fetched_bg_urls.clear();
         self.svg_cache.clear();
 
         let doc = parse_html(&html);
@@ -722,11 +725,24 @@ impl Tab {
                 (NetResourceKind::Stylesheet { order_idx }, Ok(resp)) => {
                     self.record_net_log(&msg.req_method, &resp);
                     if resp.status < 400 {
-                        let css_text = resp.text();
-                        let sheet = parse_stylesheet(&css_text);
-                        self.external_stylesheets.push((order_idx, sheet));
-                        self.external_stylesheets.sort_by_key(|(ord, _)| *ord);
-                        self.needs_style_and_layout = true;
+                        // Standards Mode / MIME security: ignore stylesheets served as non-CSS (e.g. `text/html` like Acid3 `empty.css`)
+                        let ct = resp.content_type().unwrap_or("").to_ascii_lowercase();
+                        let blocked_mime = !ct.is_empty()
+                            && !ct.contains("css")
+                            && (ct.contains("html")
+                                || ct.contains("javascript")
+                                || ct.contains("json")
+                                || ct.contains("text/plain")
+                                || ct.contains("xml")
+                                || ct.contains("image/")
+                                || resp.nosniff);
+                        if !blocked_mime {
+                            let css_text = resp.text();
+                            let sheet = parse_stylesheet(&css_text);
+                            self.external_stylesheets.push((order_idx, sheet));
+                            self.external_stylesheets.sort_by_key(|(ord, _)| *ord);
+                            self.needs_style_and_layout = true;
+                        }
                     }
                 }
                 (NetResourceKind::ExternalScript, Ok(resp)) => {
@@ -916,6 +932,35 @@ impl Tab {
         };
 
         self.styles = compute_styles(&js.doc, &combined_sheets, css_vp, &self.interaction);
+
+        // Fetch CSS `background-image: url(...)` assets (e.g. HN `triangle.svg`, data: URIs)
+        let mut pending_bg_fetches: Vec<(String, Url)> = Vec::new();
+        for st in self.styles.values() {
+            if let Some(ref bg_raw) = st.background_image_url {
+                if self.fetched_bg_urls.len() >= 48 {
+                    break;
+                }
+                if !self.images.contains_key(bg_raw) && self.fetched_bg_urls.insert(bg_raw.clone()) {
+                    let parsed = if bg_raw.starts_with("data:") {
+                        Url::parse(bg_raw).ok()
+                    } else {
+                        self.resolve_base_url.join(bg_raw).ok()
+                    };
+                    if let Some(u) = parsed {
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && self
+                                .csp
+                                .as_ref()
+                                .map(|p| p.allows_url("img-src", &self.url, &u))
+                                .unwrap_or(true);
+                        if allowed {
+                            pending_bg_fetches.push((bg_raw.clone(), u));
+                        }
+                    }
+                }
+            }
+        }
+
         let tree = build_layout_tree(LayoutContext {
             doc: &js.doc,
             styles: &self.styles,
@@ -935,6 +980,13 @@ impl Tab {
         self.clamp_scroll();
         if let Some(frag) = self.pending_fragment.take() {
             self.scroll_to_fragment(&frag);
+        }
+        let referrer = self.url.clone();
+        for (raw_src, img_url) in pending_bg_fetches {
+            self.spawn_net_task(
+                HttpRequest::subresource_get(img_url, &referrer),
+                NetResourceKind::Image { raw_src },
+            );
         }
     }
 

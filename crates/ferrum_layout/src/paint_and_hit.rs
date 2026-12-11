@@ -224,7 +224,12 @@ fn paint_node_pass(
         }
         if let Some(bg_url) = &ln.style.background_image_url {
             if let Some(img) = params.images.get(bg_url) {
-                painter.draw_image(sx, sy, sw, sh, radii, img, opacity);
+                let (dw, dh) = if ln.style.background_no_repeat && !ln.style.background_size_fit {
+                    ((img.width as f32) * z, (img.height as f32) * z)
+                } else {
+                    (sw, sh)
+                };
+                painter.draw_image(sx, sy, dw, dh, radii, img, opacity);
             }
         }
 

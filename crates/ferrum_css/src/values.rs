@@ -43,6 +43,58 @@ impl CssColor {
     }
 }
 
+pub fn parse_color_themed(
+    raw: &str,
+    current_color: CssColor,
+    dark_mode: bool,
+) -> Option<CssColor> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("light-dark(") && s.ends_with(')') {
+        let inner = &s["light-dark(".len()..s.len() - 1];
+        let args = split_top_level_commas(inner);
+        if args.len() >= 2 {
+            let chosen = if dark_mode { args[1] } else { args[0] };
+            return parse_color_themed(chosen, current_color, dark_mode);
+        }
+    }
+    match lower.as_str() {
+        "canvas" => {
+            return Some(if dark_mode {
+                CssColor::rgb(30, 30, 30)
+            } else {
+                CssColor::WHITE
+            });
+        }
+        "canvastext" => {
+            return Some(if dark_mode {
+                CssColor::rgb(238, 238, 238)
+            } else {
+                CssColor::BLACK
+            });
+        }
+        "linktext" => {
+            return Some(if dark_mode {
+                CssColor::rgb(138, 180, 248)
+            } else {
+                CssColor::rgb(0, 0, 238)
+            });
+        }
+        "visitedtext" => {
+            return Some(if dark_mode {
+                CssColor::rgb(197, 138, 249)
+            } else {
+                CssColor::rgb(85, 26, 139)
+            });
+        }
+        _ => {}
+    }
+    parse_color(s, current_color)
+}
+
 pub fn parse_color(raw: &str, current_color: CssColor) -> Option<CssColor> {
     let s = raw.trim();
     if s.is_empty() {
@@ -380,6 +432,7 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
         ("in", 96.0),
         ("cm", 96.0 / 2.54),
         ("mm", 96.0 / 25.4),
+        ("ex", ctx.font_size * 0.5),
         ("ch", ctx.font_size * 0.52),
     ] {
         if let Some(num) = lower.strip_suffix(unit) {
