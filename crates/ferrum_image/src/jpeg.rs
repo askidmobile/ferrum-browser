@@ -481,7 +481,6 @@ fn decode_scan(
                 if restart_interval > 0 && mcu_counter > 0 && mcu_counter % restart_interval == 0 {
                     bs.reset_for_restart();
                     prev_dc = [0; 4];
-                    eob_run = 0;
                 }
                 mcu_counter += 1;
 
