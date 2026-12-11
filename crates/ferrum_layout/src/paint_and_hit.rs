@@ -1,0 +1,849 @@
+//! Display Tree Painter (stacking-context `z-index` aware, viewport-culled,
+//! supporting `<canvas>` 2D/WebGL surfaces, `<svg>`, `<img>`, and form controls)
+//! and accurate coordinate Hit-Testing.
+
+use crate::box_model::{LayoutNode, LayoutTree, Rect, SearchMatch};
+use ferrum_css::{ComputedStyle, CssColor, Position};
+use ferrum_html::{Document, NodeId};
+use ferrum_image::svg::decode_svg_sized;
+use ferrum_image::RgbaImage;
+use ferrum_render::{FontSystem, Painter};
+use std::collections::HashMap;
+
+pub struct PaintWebpageParams<'a> {
+    pub doc: &'a Document,
+    pub layout: &'a LayoutTree,
+    pub styles: &'a HashMap<NodeId, ComputedStyle>,
+    pub images: &'a HashMap<String, RgbaImage>,
+    pub svg_cache: &'a mut HashMap<(NodeId, u32, u32), RgbaImage>,
+    pub viewport_rect: Rect,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub zoom: f32,
+    pub focused_node: Option<NodeId>,
+    pub search_matches: &'a [SearchMatch],
+    pub active_match_idx: Option<usize>,
+}
+
+/// Paints the rendered webpage into `painter` within `params.viewport_rect`.
+pub fn paint_webpage(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    mut params: PaintWebpageParams<'_>,
+) {
+    let vp = params.viewport_rect;
+    painter.push_clip(vp.x, vp.y, vp.width, vp.height);
+
+    // 1. Paint root `<html>` / `<body>` canvas background across full viewport
+    let mut canvas_bg = [255, 255, 255, 255];
+    if let Some(html_id) = params.doc.document_element() {
+        if let Some(st) = params.styles.get(&html_id) {
+            if st.background_color.a > 0 {
+                canvas_bg = st.background_color.to_rgba_array();
+            }
+        }
+    }
+    if canvas_bg == [255, 255, 255, 255] {
+        if let Some(body_id) = params.doc.body() {
+            if let Some(st) = params.styles.get(&body_id) {
+                if st.background_color.a > 0 {
+                    canvas_bg = st.background_color.to_rgba_array();
+                }
+            }
+        }
+    }
+    painter.fill_rect(vp.x, vp.y, vp.width, vp.height, canvas_bg);
+
+    // 2. Paint normal & positioned layers sorted by stacking order
+    let layout_ref = params.layout;
+    paint_node_pass(painter, fonts, &mut params, &layout_ref.root, 1.0, false);
+
+    // 3. Paint `position: fixed` viewport-pinned layers on top
+    paint_fixed_nodes(painter, fonts, &mut params, &layout_ref.root, 1.0);
+
+    // 4. Paint `Ctrl+F` search match highlights
+    let z = params.zoom;
+    for (idx, m) in params.search_matches.iter().enumerate() {
+        let sx = if m.is_fixed {
+            vp.x + m.rect.x * z
+        } else {
+            vp.x + m.rect.x * z - params.scroll_x
+        };
+        let sy = if m.is_fixed {
+            vp.y + m.rect.y * z
+        } else {
+            vp.y + m.rect.y * z - params.scroll_y
+        };
+        let col = if Some(idx) == params.active_match_idx {
+            [249, 115, 22, 160]
+        } else {
+            [250, 204, 21, 130]
+        };
+        painter.fill_rounded_rect(
+            sx,
+            sy,
+            m.rect.width * z,
+            m.rect.height * z,
+            [3.0; 4],
+            col,
+        );
+    }
+
+    painter.pop_clip();
+}
+
+fn paint_fixed_nodes(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: &mut PaintWebpageParams<'_>,
+    ln: &LayoutNode,
+    inherited_opacity: f32,
+) {
+    if ln.is_fixed {
+        paint_node_pass(painter, fonts, params, ln, inherited_opacity, true);
+        return;
+    }
+    let op = inherited_opacity * ln.style.opacity;
+    for c in &ln.children {
+        paint_fixed_nodes(painter, fonts, params, c, op);
+    }
+}
+
+fn paint_node_pass(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: &mut PaintWebpageParams<'_>,
+    ln: &LayoutNode,
+    inherited_opacity: f32,
+    in_fixed_subtree: bool,
+) {
+    if ln.is_fixed && !in_fixed_subtree {
+        return;
+    }
+    let opacity = (inherited_opacity * ln.style.opacity).clamp(0.0, 1.0);
+    if opacity <= 0.002 {
+        return;
+    }
+
+    let z = params.zoom;
+    let vp = params.viewport_rect;
+    let bb = ln.dims.border_box();
+
+    let sx = if in_fixed_subtree {
+        vp.x + bb.x * z
+    } else {
+        vp.x + bb.x * z - params.scroll_x
+    };
+    let sy = if in_fixed_subtree {
+        vp.y + bb.y * z
+    } else {
+        vp.y + bb.y * z - params.scroll_y
+    };
+    let sw = bb.width * z;
+    let sh = bb.height * z;
+
+    // Fast vertical viewport culling for normal-flow nodes without unclipped positioned children
+    let can_cull = ln.style.overflow_hidden || ln.children.is_empty();
+    if can_cull && (sy + sh < vp.y - 64.0 || sy > vp.y + vp.height + 64.0) {
+        return;
+    }
+
+    let radii = [
+        ln.style.border_radius[0] * z,
+        ln.style.border_radius[1] * z,
+        ln.style.border_radius[2] * z,
+        ln.style.border_radius[3] * z,
+    ];
+
+    if !ln.style.visibility_hidden {
+        // 1. Box shadows
+        for sh_spec in &ln.style.box_shadows {
+            if !sh_spec.inset {
+                painter.draw_box_shadow(
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    radii,
+                    sh_spec.offset_x * z,
+                    sh_spec.offset_y * z,
+                    sh_spec.blur * z,
+                    sh_spec.spread * z,
+                    sh_spec.color.with_opacity(opacity).to_rgba_array(),
+                );
+            }
+        }
+
+        // 2. Background color / gradient / image (skip duplicate root `<html>` solid bg)
+        let is_doc_root = params.doc.document_element() == ln.dom_node;
+        if !is_doc_root && ln.style.background_color.a > 0 {
+            painter.fill_rounded_rect(
+                sx,
+                sy,
+                sw,
+                sh,
+                radii,
+                ln.style.background_color.with_opacity(opacity).to_rgba_array(),
+            );
+        }
+        if let Some(grad) = &ln.style.background_gradient {
+            let stops: Vec<(f32, [u8; 4])> = grad
+                .stops
+                .iter()
+                .map(|&(p, c)| (p, c.with_opacity(opacity).to_rgba_array()))
+                .collect();
+            painter.fill_linear_gradient_rounded(sx, sy, sw, sh, radii, grad.angle_deg, &stops);
+        }
+        if let Some(bg_url) = &ln.style.background_image_url {
+            if let Some(img) = params.images.get(bg_url) {
+                painter.draw_image(sx, sy, sw, sh, radii, img, opacity);
+            }
+        }
+
+        // 3. Replaced elements (`<canvas>`, `<img>`, `<svg>`, `<input>`, `<textarea>`, `<select>`)
+        if let Some(dom_id) = ln.dom_node {
+            paint_replaced_element(
+                painter,
+                fonts,
+                params,
+                dom_id,
+                ln,
+                in_fixed_subtree,
+                radii,
+                opacity,
+            );
+        }
+
+        // 4. Borders
+        let bwidths = [
+            ln.style.border_top_width * z,
+            ln.style.border_right_width * z,
+            ln.style.border_bottom_width * z,
+            ln.style.border_left_width * z,
+        ];
+        let bcolors = [
+            ln.style.border_top_color.with_opacity(opacity).to_rgba_array(),
+            ln.style.border_right_color.with_opacity(opacity).to_rgba_array(),
+            ln.style.border_bottom_color.with_opacity(opacity).to_rgba_array(),
+            ln.style.border_left_color.with_opacity(opacity).to_rgba_array(),
+        ];
+        painter.stroke_rounded_border(sx, sy, sw, sh, radii, bwidths, bcolors);
+
+        // Focus ring on focused `<input>` / `<textarea>` / `<button>`
+        if ln.dom_node.is_some() && ln.dom_node == params.focused_node {
+            painter.stroke_rounded_border(
+                sx - 1.0,
+                sy - 1.0,
+                sw + 2.0,
+                sh + 2.0,
+                radii,
+                [2.0; 4],
+                [[59, 130, 246, 200]; 4],
+            );
+        }
+
+        // 5. List marker (`•` / `1.`)
+        if let Some((mx, my, ref marker)) = ln.list_marker {
+            let msx = if in_fixed_subtree {
+                vp.x + mx * z
+            } else {
+                vp.x + mx * z - params.scroll_x
+            };
+            let msy = if in_fixed_subtree {
+                vp.y + my * z
+            } else {
+                vp.y + my * z - params.scroll_y
+            };
+            painter.draw_text(
+                fonts,
+                msx,
+                msy,
+                marker,
+                &ln.style.font_family,
+                ln.style.font_size * z,
+                ln.style.font_weight,
+                false,
+                0.0,
+                ln.style.color.with_opacity(opacity).to_rgba_array(),
+            );
+        }
+    }
+
+    if ln.style.overflow_hidden {
+        painter.push_clip(sx, sy, sw, sh);
+    }
+
+    // 6. Paint inline text runs
+    if !ln.style.visibility_hidden {
+        for run in &ln.text_runs {
+            let rx = if in_fixed_subtree {
+                vp.x + run.rect.x * z
+            } else {
+                vp.x + run.rect.x * z - params.scroll_x
+            };
+            let ry = if in_fixed_subtree {
+                vp.y + run.rect.y * z
+            } else {
+                vp.y + run.rect.y * z - params.scroll_y
+            };
+            let rw = run.rect.width * z;
+            let rh = run.rect.height * z;
+
+            if ry + rh < vp.y - 32.0 || ry > vp.y + vp.height + 32.0 {
+                continue;
+            }
+
+            if let Some(mut ibg) = run.inline_bg {
+                ibg[3] = ((ibg[3] as f32) * opacity).round() as u8;
+                painter.fill_rounded_rect(rx - 1.0, ry, rw + 2.0, rh, [2.0; 4], ibg);
+            }
+
+            let base_y = if in_fixed_subtree {
+                vp.y + run.baseline_y * z
+            } else {
+                vp.y + run.baseline_y * z - params.scroll_y
+            };
+            let col = run.style.color.with_opacity(opacity).to_rgba_array();
+            let drawn_w = painter.draw_text(
+                fonts,
+                rx,
+                base_y,
+                &run.text,
+                &run.style.font_family,
+                run.style.font_size * z,
+                run.style.font_weight,
+                run.style.italic,
+                run.style.letter_spacing * z,
+                col,
+            );
+
+            let line_thick = (run.style.font_size * z * 0.07).max(1.0);
+            if run.style.underline {
+                painter.fill_rect(
+                    rx,
+                    base_y + (run.style.font_size * z * 0.12).max(1.5),
+                    drawn_w.max(rw),
+                    line_thick,
+                    col,
+                );
+            }
+            if run.style.line_through {
+                painter.fill_rect(
+                    rx,
+                    base_y - run.style.font_size * z * 0.3,
+                    drawn_w.max(rw),
+                    line_thick,
+                    col,
+                );
+            }
+        }
+    }
+
+    // 7. Sort children by stacking context `z-index` (positioned children respect `z_index`)
+    if ln.children.len() <= 1 {
+        for c in &ln.children {
+            paint_node_pass(painter, fonts, params, c, opacity, in_fixed_subtree);
+        }
+    } else {
+        let mut order: Vec<(i32, usize)> = ln
+            .children
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let z_ord = if c.style.position != Position::Static {
+                    c.style.z_index
+                } else {
+                    0
+                };
+                (z_ord, i)
+            })
+            .collect();
+        order.sort_by_key(|&(z_ord, idx)| (z_ord, idx));
+        for (_, idx) in order {
+            paint_node_pass(
+                painter,
+                fonts,
+                params,
+                &ln.children[idx],
+                opacity,
+                in_fixed_subtree,
+            );
+        }
+    }
+
+    if ln.style.overflow_hidden {
+        painter.pop_clip();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_replaced_element(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    params: &mut PaintWebpageParams<'_>,
+    dom_id: NodeId,
+    ln: &LayoutNode,
+    in_fixed: bool,
+    radii: [f32; 4],
+    opacity: f32,
+) {
+    let Some(el) = params.doc.as_element(dom_id) else {
+        return;
+    };
+    let z = params.zoom;
+    let vp = params.viewport_rect;
+    let cb = ln.dims.content;
+    let cx = if in_fixed {
+        vp.x + cb.x * z
+    } else {
+        vp.x + cb.x * z - params.scroll_x
+    };
+    let cy = if in_fixed {
+        vp.y + cb.y * z
+    } else {
+        vp.y + cb.y * z - params.scroll_y
+    };
+    let cw = cb.width * z;
+    let ch = cb.height * z;
+
+    match el.tag_name.as_str() {
+        "canvas" => {
+            if let Some(surf) = params.doc.canvas_surfaces.get(&dom_id) {
+                painter.draw_rgba_buffer(
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    radii,
+                    &surf.rgba,
+                    surf.width,
+                    surf.height,
+                    opacity,
+                );
+            }
+        }
+        "img" => {
+            let src = el.get_attr("src").unwrap_or("");
+            if let Some(img) = params.images.get(src) {
+                painter.draw_image(cx, cy, cw, ch, radii, img, opacity);
+            } else if cw >= 16.0 && ch >= 14.0 {
+                painter.fill_rounded_rect(cx, cy, cw, ch, radii, [226, 232, 240, 120]);
+                if let Some(alt) = el.get_attr("alt").filter(|a| !a.is_empty()) {
+                    painter.push_clip(cx + 2.0, cy + 2.0, cw - 4.0, ch - 4.0);
+                    painter.draw_text(
+                        fonts,
+                        cx + 4.0,
+                        cy + 14.0,
+                        alt,
+                        &ln.style.font_family,
+                        12.0 * z,
+                        400,
+                        false,
+                        0.0,
+                        [100, 116, 139, 220],
+                    );
+                    painter.pop_clip();
+                }
+            }
+        }
+        "svg" => {
+            let tw = (cw.round() as u32).clamp(1, 1024);
+            let th = (ch.round() as u32).clamp(1, 1024);
+            let key = (dom_id, tw, th);
+            if !params.svg_cache.contains_key(&key) {
+                let xml = params.doc.outer_html(dom_id);
+                if let Ok(img) = decode_svg_sized(
+                    xml.as_bytes(),
+                    Some(tw),
+                    Some(th),
+                    ln.style.color.to_rgba_array(),
+                ) {
+                    params.svg_cache.insert(key, img);
+                }
+            }
+            if let Some(img) = params.svg_cache.get(&key) {
+                painter.draw_image(cx, cy, cw, ch, radii, img, opacity);
+            }
+        }
+        "input" => {
+            let itype = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+            match itype.as_str() {
+                "checkbox" => {
+                    let bb = ln.dims.border_box();
+                    let bx = if in_fixed {
+                        vp.x + bb.x * z
+                    } else {
+                        vp.x + bb.x * z - params.scroll_x
+                    };
+                    let by = if in_fixed {
+                        vp.y + bb.y * z
+                    } else {
+                        vp.y + bb.y * z - params.scroll_y
+                    };
+                    let bw = bb.width * z;
+                    let bh = bb.height * z;
+                    if el.checked {
+                        painter.fill_rounded_rect(bx, by, bw, bh, [4.0; 4], [37, 99, 235, 255]);
+                        painter.stroke_svg_icon(
+                            "M 5 12 L 10 17 L 19 7",
+                            bx + 1.0,
+                            by + 1.0,
+                            bw - 2.0,
+                            24.0,
+                            2.0,
+                            [255, 255, 255, 255],
+                        );
+                    }
+                }
+                "radio" => {
+                    let bb = ln.dims.border_box();
+                    let bx = if in_fixed {
+                        vp.x + bb.x * z
+                    } else {
+                        vp.x + bb.x * z - params.scroll_x
+                    };
+                    let by = if in_fixed {
+                        vp.y + bb.y * z
+                    } else {
+                        vp.y + bb.y * z - params.scroll_y
+                    };
+                    let bw = bb.width * z;
+                    let bh = bb.height * z;
+                    painter.stroke_rounded_border(
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        [bw * 0.5; 4],
+                        [1.5; 4],
+                        [[148, 163, 184, 255]; 4],
+                    );
+                    if el.checked {
+                        painter.fill_rounded_rect(
+                            bx + bw * 0.25,
+                            by + bh * 0.25,
+                            bw * 0.5,
+                            bh * 0.5,
+                            [bw * 0.25; 4],
+                            [37, 99, 235, 255],
+                        );
+                    }
+                }
+                "submit" | "button" | "reset" => {
+                    let label = if !el.input_value.is_empty() {
+                        el.input_value.as_str()
+                    } else {
+                        "Submit"
+                    };
+                    let fs = ln.style.font_size * z;
+                    let (asc, _) =
+                        fonts.font_vertical_metrics(&ln.style.font_family, fs, ln.style.font_weight, false);
+                    let tw = fonts.measure_text(label, &ln.style.font_family, fs, ln.style.font_weight, false, 0.0);
+                    painter.draw_text(
+                        fonts,
+                        cx + ((cw - tw) * 0.5).max(0.0),
+                        cy + ((ch - fs) * 0.5).max(0.0) + asc,
+                        label,
+                        &ln.style.font_family,
+                        fs,
+                        ln.style.font_weight,
+                        false,
+                        0.0,
+                        ln.style.color.with_opacity(opacity).to_rgba_array(),
+                    );
+                }
+                "hidden" => {}
+                _ => {
+                    painter.push_clip(cx, cy, cw, ch);
+                    let fs = ln.style.font_size * z;
+                    let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
+                    let base_y = cy + ((ch - fs) * 0.5).max(0.0) + asc;
+
+                    let display_val = if itype == "password" {
+                        "•".repeat(el.input_value.chars().count())
+                    } else {
+                        el.input_value.clone()
+                    };
+
+                    if !display_val.is_empty() {
+                        let tw = painter.draw_text(
+                            fonts,
+                            cx + 2.0,
+                            base_y,
+                            &display_val,
+                            &ln.style.font_family,
+                            fs,
+                            400,
+                            false,
+                            0.0,
+                            ln.style.color.with_opacity(opacity).to_rgba_array(),
+                        );
+                        if params.focused_node == Some(dom_id) {
+                            painter.fill_rect(
+                                cx + 3.0 + tw,
+                                cy + (ch - fs) * 0.5,
+                                1.5,
+                                fs + 2.0,
+                                [37, 99, 235, 255],
+                            );
+                        }
+                    } else {
+                        if let Some(ph) = el.get_attr("placeholder") {
+                            let muted = CssColor::rgba(148, 163, 184, 230)
+                                .with_opacity(opacity)
+                                .to_rgba_array();
+                            painter.draw_text(
+                                fonts,
+                                cx + 2.0,
+                                base_y,
+                                ph,
+                                &ln.style.font_family,
+                                fs,
+                                400,
+                                false,
+                                0.0,
+                                muted,
+                            );
+                        }
+                        if params.focused_node == Some(dom_id) {
+                            painter.fill_rect(
+                                cx + 3.0,
+                                cy + (ch - fs) * 0.5,
+                                1.5,
+                                fs + 2.0,
+                                [37, 99, 235, 255],
+                            );
+                        }
+                    }
+                    painter.pop_clip();
+                }
+            }
+        }
+        "textarea" => {
+            painter.push_clip(cx, cy, cw, ch);
+            let fs = ln.style.font_size * z;
+            let lh = ln.style.line_height * z;
+            let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
+            let text = if !el.input_value.is_empty() {
+                el.input_value.as_str()
+            } else {
+                el.get_attr("placeholder").unwrap_or("")
+            };
+            let col = if !el.input_value.is_empty() {
+                ln.style.color.with_opacity(opacity).to_rgba_array()
+            } else {
+                [148, 163, 184, 220]
+            };
+            for (i, line) in text.lines().enumerate() {
+                painter.draw_text(
+                    fonts,
+                    cx + 2.0,
+                    cy + (i as f32) * lh + asc,
+                    line,
+                    &ln.style.font_family,
+                    fs,
+                    400,
+                    false,
+                    0.0,
+                    col,
+                );
+            }
+            painter.pop_clip();
+        }
+        "select" => {
+            painter.push_clip(cx, cy, cw, ch);
+            let fs = ln.style.font_size * z;
+            let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
+            let txt = if !el.input_value.is_empty() {
+                el.input_value.clone()
+            } else {
+                let raw = params.doc.text_content(dom_id);
+                raw.lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned()
+            };
+            painter.draw_text(
+                fonts,
+                cx + 2.0,
+                cy + ((ch - fs) * 0.5).max(0.0) + asc,
+                &txt,
+                &ln.style.font_family,
+                fs,
+                400,
+                false,
+                0.0,
+                ln.style.color.with_opacity(opacity).to_rgba_array(),
+            );
+            painter.stroke_svg_icon(
+                "M 6 9 L 12 15 L 18 9",
+                cx + cw - 16.0,
+                cy + (ch - 14.0) * 0.5,
+                14.0,
+                24.0,
+                1.6,
+                ln.style.color.to_rgba_array(),
+            );
+            painter.pop_clip();
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Coordinate Hit Testing
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct HitResult {
+    pub node: NodeId,
+    pub link_href: Option<String>,
+    pub link_node: Option<NodeId>,
+    pub form_input: Option<NodeId>,
+    pub cursor_pointer: bool,
+    /// Coordinates relative to the hit element's border box (`offsetX`, `offsetY` for WebGL/Canvas mouse events!)
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+pub fn hit_test_webpage(
+    doc: &Document,
+    layout: &LayoutTree,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+) -> Option<HitResult> {
+    if !viewport_rect.contains(screen_x, screen_y) {
+        return None;
+    }
+    let vp_local_x = (screen_x - viewport_rect.x) / zoom.max(0.1);
+    let vp_local_y = (screen_y - viewport_rect.y) / zoom.max(0.1);
+    let page_x = (screen_x - viewport_rect.x + scroll_x) / zoom.max(0.1);
+    let page_y = (screen_y - viewport_rect.y + scroll_y) / zoom.max(0.1);
+
+    // 1. Test `position: fixed` subtrees first (they sit on top in viewport space)
+    if let Some((nid, bb)) = hit_fixed_recursive(&layout.root, vp_local_x, vp_local_y) {
+        return Some(enrich_hit(doc, nid, vp_local_x - bb.x, vp_local_y - bb.y));
+    }
+
+    // 2. Test normal & positioned page flow in reverse paint order
+    if let Some((nid, bb)) = hit_flow_recursive(&layout.root, page_x, page_y, false) {
+        return Some(enrich_hit(doc, nid, page_x - bb.x, page_y - bb.y));
+    }
+
+    None
+}
+
+fn hit_fixed_recursive(ln: &LayoutNode, vx: f32, vy: f32) -> Option<(NodeId, Rect)> {
+    if ln.is_fixed {
+        return hit_flow_recursive(ln, vx, vy, true);
+    }
+    for c in ln.children.iter().rev() {
+        if let Some(res) = hit_fixed_recursive(c, vx, vy) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn hit_flow_recursive(
+    ln: &LayoutNode,
+    px: f32,
+    py: f32,
+    allow_fixed: bool,
+) -> Option<(NodeId, Rect)> {
+    if ln.is_fixed && !allow_fixed {
+        return None;
+    }
+    if ln.style.visibility_hidden {
+        return None;
+    }
+    let bb = ln.dims.border_box();
+    if ln.style.overflow_hidden && !bb.contains(px, py) {
+        return None;
+    }
+
+    // Check children in reverse z-index / source order
+    let mut order: Vec<(i32, usize)> = ln
+        .children
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let z_ord = if c.style.position != Position::Static {
+                c.style.z_index
+            } else {
+                0
+            };
+            (z_ord, i)
+        })
+        .collect();
+    order.sort_by_key(|&(z_ord, idx)| (z_ord, idx));
+
+    for &(_, idx) in order.iter().rev() {
+        if let Some(hit) = hit_flow_recursive(&ln.children[idx], px, py, allow_fixed) {
+            return Some(hit);
+        }
+    }
+
+    // Check inline text runs (great for inline `<a href>` links!)
+    for run in ln.text_runs.iter().rev() {
+        if run.rect.contains(px, py) {
+            return Some((run.style_node, run.rect));
+        }
+    }
+
+    if bb.contains(px, py) {
+        if let Some(id) = ln.dom_node {
+            return Some((id, bb));
+        }
+    }
+    None
+}
+
+fn enrich_hit(doc: &Document, hit_node: NodeId, offset_x: f32, offset_y: f32) -> HitResult {
+    let mut link_href = None;
+    let mut link_node = None;
+    let mut form_input = None;
+    let mut cursor_pointer = false;
+
+    let mut chain = vec![hit_node];
+    chain.extend(doc.ancestors(hit_node));
+
+    for &nid in &chain {
+        if let Some(el) = doc.as_element(nid) {
+            if el.tag_name == "a" && link_href.is_none() {
+                if let Some(h) = el.get_attr("href") {
+                    link_href = Some(h.to_owned());
+                    link_node = Some(nid);
+                    cursor_pointer = true;
+                }
+            }
+            if matches!(el.tag_name.as_str(), "button" | "summary") {
+                cursor_pointer = true;
+            }
+            if matches!(el.tag_name.as_str(), "input" | "textarea" | "select")
+                && form_input.is_none()
+            {
+                form_input = Some(nid);
+                let itype = el.get_attr("type").unwrap_or("text");
+                if matches!(itype, "submit" | "button" | "reset" | "checkbox" | "radio") {
+                    cursor_pointer = true;
+                }
+            }
+        }
+    }
+
+    HitResult {
+        node: hit_node,
+        link_href,
+        link_node,
+        form_input,
+        cursor_pointer,
+        offset_x,
+        offset_y,
+    }
+}
