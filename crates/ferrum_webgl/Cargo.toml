@@ -3,6 +3,3 @@ name = "ferrum_webgl"
 version = "0.1.0"
 edition = "2024"
 description = "Scratch-built pure-Rust GLSL ES 1.00/3.00 compiler, shader VM, and programmable 3D WebGL 1/2 pipeline"
-
-[dependencies]
-ferrum_image = { path = "../ferrum_image" }
