@@ -202,17 +202,31 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_native_method(ls, "setItem", |rt, _, args| {
         let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let v = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
-        rt.local_storage.insert(k, v);
+        if rt.local_storage.len() < 1024 && k.len() + v.len() <= 256 * 1024 {
+            rt.local_storage.insert(k, v);
+            rt.local_storage_dirty = true;
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(ls, "removeItem", |rt, _, args| {
         let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        rt.local_storage.remove(&k);
+        if rt.local_storage.remove(&k).is_some() {
+            rt.local_storage_dirty = true;
+        }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(ls, "clear", |rt, _, _| {
-        rt.local_storage.clear();
+        if !rt.local_storage.is_empty() {
+            rt.local_storage.clear();
+            rt.local_storage_dirty = true;
+        }
         Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ls, "key", |rt, _, args| {
+        let idx = args.first().map(JsVal::to_u32).unwrap_or(0) as usize;
+        let mut keys: Vec<&String> = rt.local_storage.keys().collect();
+        keys.sort();
+        Ok(keys.get(idx).map(|k| JsVal::str(k.as_str())).unwrap_or(JsVal::Null))
     });
     rt.set_global("localStorage", JsVal::Object(ls));
 
@@ -295,7 +309,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         Ok(JsVal::Object(style_obj))
     });
 
-    // `fetch(url, init)`
+    // `fetch(url, init)` with Same-Origin Policy (SOP), CORS & CSP enforcement
     rt.set_global_fn("fetch", |rt, _, args| {
         let url_raw = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let resolved = match rt.base_url.join(&url_raw) {
@@ -307,28 +321,108 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
             }
         };
 
-        let mut req = HttpRequest::get(resolved);
+        // 1. Block web origins from fetching privileged/local schemes (`file:`, `about:`, `view-source:`, `javascript:`)
+        let base_is_net = matches!(rt.base_url.scheme.as_str(), "http" | "https");
+        let target_is_priv = matches!(
+            resolved.scheme.as_str(),
+            "file" | "about" | "view-source" | "javascript"
+        );
+        if base_is_net && target_is_priv {
+            let err = rt.throw_str(format!(
+                "TypeError: SecurityError: Blocked fetch from {} to forbidden scheme '{}'",
+                rt.base_url.origin(),
+                resolved.scheme
+            ));
+            let p = rt.create_promise(PromiseState::Rejected(err));
+            return Ok(JsVal::Object(p));
+        }
+
+        // 2. Enforce CSP `connect-src`
+        if let Some(csp) = &rt.csp
+            && !csp.allows_url("connect-src", &rt.base_url, &resolved)
+        {
+            let err = rt.throw_str(format!(
+                "SecurityError: Refused to connect to '{resolved}' because it violates Content-Security-Policy connect-src"
+            ));
+            let p = rt.create_promise(PromiseState::Rejected(err));
+            return Ok(JsVal::Object(p));
+        }
+
+        let cross_origin = base_is_net
+            && matches!(resolved.scheme.as_str(), "http" | "https")
+            && !rt.base_url.same_origin(&resolved);
+
+        let mut req = HttpRequest::subresource_get(resolved, &rt.base_url);
+        if cross_origin {
+            req.headers
+                .push((String::from("Origin"), rt.base_url.origin()));
+        }
+
         if let Some(opts @ JsVal::Object(_)) = args.get(1).cloned() {
             let m = rt.get_prop(&opts, "method")?;
             if !m.is_nullish() {
                 req.method = rt.val_to_string(&m).to_ascii_uppercase();
+                if req.method != "GET" {
+                    req.bypass_cache = true;
+                }
             }
             let body = rt.get_prop(&opts, "body")?;
             if !body.is_nullish() {
                 req.body = Some(rt.val_to_string(&body).into_bytes());
             }
+            let hdrs = rt.get_prop(&opts, "headers")?;
+            if let JsVal::Object(_) = &hdrs {
+                for k in rt.enumerable_keys(&hdrs) {
+                    // Reject forbidden request headers per Fetch spec (Host, Cookie, Origin, Sec-*)
+                    let kl = k.to_ascii_lowercase();
+                    if matches!(kl.as_str(), "host" | "cookie" | "origin" | "referer" | "content-length")
+                        || kl.starts_with("sec-")
+                        || kl.starts_with("proxy-")
+                    {
+                        continue;
+                    }
+                    let v = rt.get_prop(&hdrs, &k)?;
+                    let vs = rt.val_to_string(&v);
+                    req.headers.push((k, vs));
+                }
+            }
         }
 
         match rt.http_client.send(req) {
             Ok(resp) => {
+                // 3. Enforce CORS `Access-Control-Allow-Origin` on cross-origin reads!
+                if cross_origin {
+                    let acao = resp.header("access-control-allow-origin").unwrap_or("");
+                    let my_origin = rt.base_url.origin();
+                    if acao != "*" && acao != my_origin {
+                        let err = rt.throw_str(format!(
+                            "TypeError: CORS policy blocked reading response from '{}' (Origin '{}' not allowed)",
+                            resp.final_url, my_origin
+                        ));
+                        let p = rt.create_promise(PromiseState::Rejected(err));
+                        return Ok(JsVal::Object(p));
+                    }
+                }
+
                 let resp_obj = rt.alloc_plain_obj();
                 let ok = (200..300).contains(&resp.status);
                 let text_body = resp.text();
+                let resp_headers = rt.alloc_plain_obj();
+                for (hk, hv) in &resp.headers {
+                    rt.set_prop_raw(resp_headers, &hk.to_ascii_lowercase(), JsVal::str(hv));
+                }
+                rt.set_native_method(resp_headers, "get", |rt, this, a| {
+                    let k = a.first().map(|v| rt.val_to_string(v).to_ascii_lowercase()).unwrap_or_default();
+                    let v = rt.get_prop(&this, &k)?;
+                    Ok(if matches!(v, JsVal::Undefined) { JsVal::Null } else { v })
+                });
+
                 let raw_bytes = resp.body;
                 rt.set_prop_raw(resp_obj, "ok", JsVal::Bool(ok));
                 rt.set_prop_raw(resp_obj, "status", JsVal::Number(resp.status as f64));
                 rt.set_prop_raw(resp_obj, "statusText", JsVal::str(resp.reason));
                 rt.set_prop_raw(resp_obj, "url", JsVal::str(resp.final_url.to_string()));
+                rt.set_prop_raw(resp_obj, "headers", JsVal::Object(resp_headers));
                 rt.set_prop_raw(resp_obj, "_text", JsVal::str(text_body));
                 let ab = rt.alloc_obj(
                     Some(rt.object_proto),
@@ -371,6 +465,200 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
             }
         }
     });
+
+    // Modern Web APIs for real-world websites (`URL`, `URLSearchParams`, `Event`, `CustomEvent`, `crypto`, `matchMedia`, `history`, Observers)
+    install_modern_web_platform_apis(rt);
+}
+
+fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
+    // `new URL(input, base)`
+    let url_ctor = rt.alloc_native_fn("URL", |rt, _, args| {
+        let input = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let parsed = if let Some(base_v) = args.get(1)
+            && !base_v.is_nullish()
+        {
+            let b_str = rt.val_to_string(base_v);
+            ferrum_net::Url::parse(&b_str)
+                .and_then(|b| b.join(&input))
+                .map_err(|e| rt.throw_str(format!("TypeError: Invalid URL: {e}")))?
+        } else {
+            ferrum_net::Url::parse(&input)
+                .map_err(|e| rt.throw_str(format!("TypeError: Invalid URL: {e}")))?
+        };
+        let obj = rt.alloc_plain_obj();
+        rt.set_prop_raw(obj, "href", JsVal::str(parsed.to_string()));
+        rt.set_prop_raw(obj, "origin", JsVal::str(parsed.origin()));
+        rt.set_prop_raw(obj, "protocol", JsVal::str(format!("{}:", parsed.scheme)));
+        rt.set_prop_raw(obj, "host", JsVal::str(parsed.host_header()));
+        rt.set_prop_raw(obj, "hostname", JsVal::str(&parsed.host));
+        rt.set_prop_raw(
+            obj,
+            "port",
+            JsVal::str(parsed.port.map(|p| p.to_string()).unwrap_or_default()),
+        );
+        rt.set_prop_raw(obj, "pathname", JsVal::str(&parsed.path));
+        rt.set_prop_raw(
+            obj,
+            "search",
+            JsVal::str(
+                parsed
+                    .query
+                    .as_ref()
+                    .map(|q| format!("?{q}"))
+                    .unwrap_or_default(),
+            ),
+        );
+        rt.set_prop_raw(
+            obj,
+            "hash",
+            JsVal::str(
+                parsed
+                    .fragment
+                    .as_ref()
+                    .map(|f| format!("#{f}"))
+                    .unwrap_or_default(),
+            ),
+        );
+        rt.set_native_method(obj, "toString", |rt, this, _| rt.get_prop(&this, "href"));
+        Ok(JsVal::Object(obj))
+    });
+    rt.set_global("URL", JsVal::Object(url_ctor));
+
+    // `new URLSearchParams(init)`
+    let usp_ctor = rt.alloc_native_fn("URLSearchParams", |rt, _, args| {
+        let raw = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let trimmed = raw.trim_start_matches('?');
+        let map_obj = rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()));
+        if !trimmed.is_empty()
+            && let ObjectKind::Map(entries) = &mut rt.heap[map_obj.0].kind
+        {
+            for pair in trimmed.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let dk = String::from_utf8_lossy(&ferrum_net::url::percent_decode(&k.replace('+', " "))).into_owned();
+                    let dv = String::from_utf8_lossy(&ferrum_net::url::percent_decode(&v.replace('+', " "))).into_owned();
+                    entries.push((JsVal::str(dk), JsVal::str(dv)));
+                }
+            }
+        }
+        rt.set_native_method(map_obj, "toString", |rt, this, _| {
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                let mut pairs = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    let ks = ferrum_net::url::percent_encode_query(&rt.val_to_string(&k));
+                    let vs = ferrum_net::url::percent_encode_query(&rt.val_to_string(&v));
+                    pairs.push(format!("{ks}={vs}"));
+                }
+                return Ok(JsVal::str(pairs.join("&")));
+            }
+            Ok(JsVal::str(""))
+        });
+        Ok(JsVal::Object(map_obj))
+    });
+    rt.set_global("URLSearchParams", JsVal::Object(usp_ctor));
+
+    // `new Event(type)` & `new CustomEvent(type, { detail })`
+    let ev_ctor = rt.alloc_native_fn("Event", |rt, _, args| {
+        let etype = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let obj = rt.alloc_plain_obj();
+        rt.set_prop_raw(obj, "type", JsVal::str(etype));
+        rt.set_prop_raw(obj, "defaultPrevented", JsVal::Bool(false));
+        if let Some(opts @ JsVal::Object(_)) = args.get(1) {
+            let det = rt.get_prop(opts, "detail")?;
+            rt.set_prop_raw(obj, "detail", det);
+        }
+        rt.set_native_method(obj, "preventDefault", |rt, this, _| {
+            if let JsVal::Object(oid) = this {
+                rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
+            }
+            Ok(JsVal::Undefined)
+        });
+        rt.set_native_method(obj, "stopPropagation", |_, _, _| Ok(JsVal::Undefined));
+        Ok(JsVal::Object(obj))
+    });
+    rt.set_global("Event", JsVal::Object(ev_ctor));
+    rt.set_global("CustomEvent", JsVal::Object(ev_ctor));
+
+    // `AbortController`
+    let ac_ctor = rt.alloc_native_fn("AbortController", |rt, _, _| {
+        let sig = rt.alloc_plain_obj();
+        rt.set_prop_raw(sig, "aborted", JsVal::Bool(false));
+        let ctrl = rt.alloc_plain_obj();
+        rt.set_prop_raw(ctrl, "signal", JsVal::Object(sig));
+        rt.set_native_method(ctrl, "abort", |rt, this, _| {
+            if let Ok(JsVal::Object(s)) = rt.get_prop(&this, "signal") {
+                rt.set_prop_raw(s, "aborted", JsVal::Bool(true));
+            }
+            Ok(JsVal::Undefined)
+        });
+        Ok(JsVal::Object(ctrl))
+    });
+    rt.set_global("AbortController", JsVal::Object(ac_ctor));
+
+    // `crypto.getRandomValues(typedArray)`
+    let crypto = rt.alloc_plain_obj();
+    rt.set_native_method(crypto, "getRandomValues", |rt, _, args| {
+        let Some(target) = args.first().cloned() else {
+            return Err(rt.throw_str("TypeError: crypto.getRandomValues requires a TypedArray"));
+        };
+        if let JsVal::Object(oid) = &target
+            && let ObjectKind::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } = rt.heap[oid.0].kind.clone()
+        {
+            let byte_len = (length * kind.bytes_per_element()).min(65536);
+            let mut b = buffer.borrow_mut();
+            let end = (byte_offset + byte_len).min(b.len());
+            for byte in &mut b[byte_offset..end] {
+                *byte = (rt.next_random() * 256.0) as u8;
+            }
+        }
+        Ok(target)
+    });
+    rt.set_global("crypto", JsVal::Object(crypto));
+
+    // `window.matchMedia(query)`
+    rt.set_global_fn("matchMedia", |rt, _, args| {
+        let q = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let mql = rt.alloc_plain_obj();
+        let vp = ferrum_css::MediaViewport {
+            width: rt.viewport_size.0,
+            height: rt.viewport_size.1,
+            dark_mode: rt.dark_mode,
+        };
+        let matches = ferrum_css::parser::matches_media_query(&q, vp);
+        rt.set_prop_raw(mql, "media", JsVal::str(q));
+        rt.set_prop_raw(mql, "matches", JsVal::Bool(matches));
+        rt.set_native_method(mql, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(mql, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(mql, "addListener", |_, _, _| Ok(JsVal::Undefined));
+        Ok(JsVal::Object(mql))
+    });
+
+    // `history`
+    let hist = rt.alloc_plain_obj();
+    rt.set_prop_raw(hist, "length", JsVal::Number(1.0));
+    rt.set_native_method(hist, "pushState", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(hist, "replaceState", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(hist, "back", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(hist, "forward", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_global("history", JsVal::Object(hist));
+
+    // Observer shims (`MutationObserver`, `ResizeObserver`, `IntersectionObserver`) used heavily by modern sites
+    let obs_ctor = rt.alloc_native_fn("Observer", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_native_method(o, "observe", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "unobserve", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "disconnect", |_, _, _| Ok(JsVal::Undefined));
+        Ok(JsVal::Object(o))
+    });
+    rt.set_global("MutationObserver", JsVal::Object(obs_ctor));
+    rt.set_global("ResizeObserver", JsVal::Object(obs_ctor));
+    rt.set_global("IntersectionObserver", JsVal::Object(obs_ctor));
 }
 
 // ============================================================================
@@ -531,6 +819,54 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let deep = args.first().map(JsVal::to_bool).unwrap_or(false);
         let cloned = rt.doc.clone_node(nid, deep);
         Ok(wrap_dom_node(rt, cloned))
+    });
+    rt.set_native_method(dp, "insertAdjacentHTML", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let pos = args
+            .first()
+            .map(|v| rt.val_to_string(v).to_ascii_lowercase())
+            .unwrap_or_default();
+        let html = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
+        let root_kids = frag.children(frag.root());
+        let parent_opt = rt.doc.nodes[nid.0].parent;
+        match pos.as_str() {
+            "beforeend" => {
+                for c in root_kids {
+                    let imp = rt.doc.import_subtree(&frag, c);
+                    rt.doc.append_child(nid, imp);
+                }
+            }
+            "afterbegin" => {
+                let first = rt.doc.nodes[nid.0].first_child;
+                for c in root_kids {
+                    let imp = rt.doc.import_subtree(&frag, c);
+                    rt.doc.insert_before(nid, imp, first);
+                }
+            }
+            "beforebegin" => {
+                if let Some(parent) = parent_opt {
+                    for c in root_kids {
+                        let imp = rt.doc.import_subtree(&frag, c);
+                        rt.doc.insert_before(parent, imp, Some(nid));
+                    }
+                }
+            }
+            "afterend" => {
+                if let Some(parent) = parent_opt {
+                    let next = rt.doc.nodes[nid.0].next_sibling;
+                    for c in root_kids {
+                        let imp = rt.doc.import_subtree(&frag, c);
+                        rt.doc.insert_before(parent, imp, next);
+                    }
+                }
+            }
+            _ => {}
+        }
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
     });
     rt.set_native_method(dp, "querySelector", |rt, this, args| {
         let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
@@ -791,11 +1127,8 @@ pub fn get_dom_node_prop(
                 return Some(Ok(JsVal::str(rt.doc.title().unwrap_or_default())));
             }
             "cookie" => {
-                let c = rt
-                    .http_client
-                    .cookies
-                    .cookie_header_for(&rt.base_url)
-                    .unwrap_or_default();
+                // RFC 6265: strictly hide `HttpOnly` cookies from JavaScript!
+                let c = rt.http_client.cookies.cookie_header_for_js(&rt.base_url);
                 return Some(Ok(JsVal::str(c)));
             }
             _ => {}
@@ -964,7 +1297,7 @@ pub fn set_dom_node_prop(
             }
             "cookie" => {
                 let s = rt.val_to_string(&val);
-                rt.http_client.cookies.store_from_header(&rt.base_url, &s);
+                let _ = rt.http_client.cookies.store_from_js(&rt.base_url, &s);
                 return Ok(true);
             }
             _ => {}

@@ -104,14 +104,21 @@ pub struct JsRuntime {
 
     pub console: Vec<ConsoleEntry>,
     pub local_storage: HashMap<String, String>,
+    pub local_storage_dirty: bool,
     pub session_storage: HashMap<String, String>,
     pub pending_navigation: Option<String>,
     pub pending_reload: bool,
     pub pending_scroll: Option<(f32, f32)>,
     pub alerts: Vec<String>,
     pub dom_mutated: bool,
+    pub dark_mode: bool,
+    pub csp: Option<ferrum_net::CspPolicy>,
 
     pub step_budget: usize,
+    pub call_depth: usize,
+    free_objs: Vec<usize>,
+    free_envs: Vec<usize>,
+    allocs_since_gc: usize,
     rng_state: u64,
 }
 
@@ -156,13 +163,20 @@ impl JsRuntime {
             start_instant: Instant::now(),
             console: Vec::new(),
             local_storage: HashMap::new(),
+            local_storage_dirty: false,
             session_storage: HashMap::new(),
             pending_navigation: None,
             pending_reload: false,
             pending_scroll: None,
             alerts: Vec::new(),
             dom_mutated: false,
+            dark_mode: false,
+            csp: None,
             step_budget: 1_500_000,
+            call_depth: 0,
+            free_objs: Vec::new(),
+            free_envs: Vec::new(),
+            allocs_since_gc: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -207,6 +221,11 @@ impl JsRuntime {
     }
 
     pub fn alloc_obj(&mut self, proto: Option<ObjId>, kind: ObjectKind) -> ObjId {
+        self.allocs_since_gc += 1;
+        if let Some(slot) = self.free_objs.pop() {
+            self.heap[slot] = JsObject::new(proto, kind);
+            return ObjId(slot);
+        }
         let id = ObjId(self.heap.len());
         self.heap.push(JsObject::new(proto, kind));
         id
@@ -228,6 +247,15 @@ impl JsRuntime {
     }
 
     pub fn alloc_env(&mut self, parent: Option<EnvId>, is_function_scope: bool) -> EnvId {
+        self.allocs_since_gc += 1;
+        if let Some(slot) = self.free_envs.pop() {
+            self.envs[slot] = LexEnv {
+                parent,
+                is_function_scope,
+                bindings: HashMap::new(),
+            };
+            return EnvId(slot);
+        }
         let id = EnvId(self.envs.len());
         self.envs.push(LexEnv {
             parent,
@@ -235,6 +263,218 @@ impl JsRuntime {
             bindings: HashMap::new(),
         });
         id
+    }
+
+    /// Returns `(live_objects, live_envs)` currently allocated on the JS VM heap.
+    pub fn gc_live_counts(&self) -> (usize, usize) {
+        (
+            self.heap.len().saturating_sub(self.free_objs.len()),
+            self.envs.len().saturating_sub(self.free_envs.len()),
+        )
+    }
+
+    /// Runs a complete Mark-and-Sweep Garbage Collection cycle when at top-level (`call_depth == 0`),
+    /// reclaiming dead closures, temporary arrays, TypedArrays, and frames into reusable slot freelists.
+    pub fn collect_garbage(&mut self) {
+        if self.call_depth > 0 {
+            return;
+        }
+        let mut obj_marked = vec![false; self.heap.len()];
+        let mut env_marked = vec![false; self.envs.len()];
+        let mut obj_work: Vec<ObjId> = Vec::with_capacity(256);
+        let mut env_work: Vec<EnvId> = Vec::with_capacity(128);
+
+        let mark_obj = |id: ObjId, marked: &mut [bool], work: &mut Vec<ObjId>| {
+            if id.0 < marked.len() && !marked[id.0] {
+                marked[id.0] = true;
+                work.push(id);
+            }
+        };
+        let mark_env = |id: EnvId, marked: &mut [bool], work: &mut Vec<EnvId>| {
+            if id.0 < marked.len() && !marked[id.0] {
+                marked[id.0] = true;
+                work.push(id);
+            }
+        };
+
+        // 1. Mark all GC roots
+        for root_o in [
+            self.global_obj,
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.promise_proto,
+            self.typed_array_proto,
+            self.dataview_proto,
+            self.map_proto,
+            self.set_proto,
+            self.dom_proto,
+            self.canvas2d_proto,
+            self.webgl_proto,
+        ] {
+            mark_obj(root_o, &mut obj_marked, &mut obj_work);
+        }
+        mark_env(self.global_env, &mut env_marked, &mut env_work);
+
+        for &w in self.dom_wrappers.values() {
+            mark_obj(w, &mut obj_marked, &mut obj_work);
+        }
+        for list in self.node_listeners.values() {
+            for &cb in list {
+                mark_obj(cb, &mut obj_marked, &mut obj_work);
+            }
+        }
+        for list in self.doc_listeners.values() {
+            for &cb in list {
+                mark_obj(cb, &mut obj_marked, &mut obj_work);
+            }
+        }
+        for list in self.win_listeners.values() {
+            for &cb in list {
+                mark_obj(cb, &mut obj_marked, &mut obj_work);
+            }
+        }
+        for t in &self.timers {
+            mark_obj(t.callback, &mut obj_marked, &mut obj_work);
+        }
+        for &(_, cb) in &self.raf_queue {
+            mark_obj(cb, &mut obj_marked, &mut obj_work);
+        }
+        for mt in &self.microtasks {
+            if let Some(h) = mt.handler {
+                mark_obj(h, &mut obj_marked, &mut obj_work);
+            }
+            if let JsVal::Object(a) = mt.arg {
+                mark_obj(a, &mut obj_marked, &mut obj_work);
+            }
+            mark_obj(mt.child_promise, &mut obj_marked, &mut obj_work);
+        }
+
+        // 2. Transitive closure over object graph & lexical environments
+        while !obj_work.is_empty() || !env_work.is_empty() {
+            while let Some(oid) = obj_work.pop() {
+                let obj = &self.heap[oid.0];
+                if let Some(p) = obj.proto {
+                    mark_obj(p, &mut obj_marked, &mut obj_work);
+                }
+                for slot in obj.props.values() {
+                    if let JsVal::Object(v) = slot.value {
+                        mark_obj(v, &mut obj_marked, &mut obj_work);
+                    }
+                    if let Some(g) = slot.getter {
+                        mark_obj(g, &mut obj_marked, &mut obj_work);
+                    }
+                    if let Some(s) = slot.setter {
+                        mark_obj(s, &mut obj_marked, &mut obj_work);
+                    }
+                }
+                match &obj.kind {
+                    ObjectKind::Array(items) | ObjectKind::Set(items) => {
+                        for item in items {
+                            if let JsVal::Object(v) = *item {
+                                mark_obj(v, &mut obj_marked, &mut obj_work);
+                            }
+                        }
+                    }
+                    ObjectKind::Map(entries) => {
+                        for (k, v) in entries {
+                            if let JsVal::Object(ko) = *k {
+                                mark_obj(ko, &mut obj_marked, &mut obj_work);
+                            }
+                            if let JsVal::Object(vo) = *v {
+                                mark_obj(vo, &mut obj_marked, &mut obj_work);
+                            }
+                        }
+                    }
+                    ObjectKind::Promise { state, reactions } => {
+                        match state {
+                            PromiseState::Fulfilled(JsVal::Object(v))
+                            | PromiseState::Rejected(JsVal::Object(v)) => {
+                                mark_obj(*v, &mut obj_marked, &mut obj_work);
+                            }
+                            _ => {}
+                        }
+                        for r in reactions {
+                            if let Some(f) = r.on_fulfilled {
+                                mark_obj(f, &mut obj_marked, &mut obj_work);
+                            }
+                            if let Some(f) = r.on_rejected {
+                                mark_obj(f, &mut obj_marked, &mut obj_work);
+                            }
+                            mark_obj(r.child_promise, &mut obj_marked, &mut obj_work);
+                        }
+                    }
+                    ObjectKind::Function(JsFunction::User {
+                        closure,
+                        lexical_this,
+                        super_ctor,
+                        ..
+                    }) => {
+                        mark_env(*closure, &mut env_marked, &mut env_work);
+                        if let Some(JsVal::Object(t)) = lexical_this {
+                            mark_obj(*t, &mut obj_marked, &mut obj_work);
+                        }
+                        if let Some(sc) = super_ctor {
+                            mark_obj(*sc, &mut obj_marked, &mut obj_work);
+                        }
+                    }
+                    ObjectKind::Function(JsFunction::Bound {
+                        target,
+                        bound_this,
+                        bound_args,
+                    }) => {
+                        mark_obj(*target, &mut obj_marked, &mut obj_work);
+                        if let JsVal::Object(t) = bound_this {
+                            mark_obj(*t, &mut obj_marked, &mut obj_work);
+                        }
+                        for a in bound_args {
+                            if let JsVal::Object(ao) = *a {
+                                mark_obj(ao, &mut obj_marked, &mut obj_work);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            while let Some(eid) = env_work.pop() {
+                let env = &self.envs[eid.0];
+                if let Some(p) = env.parent {
+                    mark_env(p, &mut env_marked, &mut env_work);
+                }
+                for entry in env.bindings.values() {
+                    if let JsVal::Object(v) = entry.val {
+                        mark_obj(v, &mut obj_marked, &mut obj_work);
+                    }
+                }
+            }
+        }
+
+        // 3. Sweep unmarked slots into reusable freelists & release memory
+        self.free_objs.clear();
+        for (i, &marked) in obj_marked.iter().enumerate() {
+            if !marked {
+                self.heap[i] = JsObject::new(None, ObjectKind::Ordinary);
+                self.free_objs.push(i);
+            }
+        }
+        self.free_envs.clear();
+        for (i, &marked) in env_marked.iter().enumerate() {
+            if !marked {
+                self.envs[i].parent = None;
+                self.envs[i].bindings.clear();
+                self.free_envs.push(i);
+            }
+        }
+        self.allocs_since_gc = 0;
+    }
+
+    pub fn maybe_collect_garbage(&mut self) {
+        if self.call_depth == 0 && self.allocs_since_gc >= 512 {
+            self.collect_garbage();
+        }
     }
 
     pub fn set_prop_raw(&mut self, obj: ObjId, key: &str, val: JsVal) {
@@ -450,6 +690,7 @@ impl JsRuntime {
 
         if ran_any {
             self.drain_microtasks();
+            self.maybe_collect_garbage();
         }
         ran_any
     }
@@ -1065,6 +1306,21 @@ impl JsRuntime {
     }
 
     pub fn call_function(
+        &mut self,
+        fn_obj: ObjId,
+        this_val: JsVal,
+        args: &[JsVal],
+    ) -> Result<JsVal, JsVal> {
+        if self.call_depth >= 256 {
+            return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
+        }
+        self.call_depth += 1;
+        let result = self.call_function_inner(fn_obj, this_val, args);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn call_function_inner(
         &mut self,
         fn_obj: ObjId,
         this_val: JsVal,
@@ -2296,6 +2552,13 @@ impl JsRuntime {
             }
         });
         self.set_global_fn("eval", |rt, _, args| {
+            if let Some(csp) = &rt.csp
+                && !csp.allows_eval()
+            {
+                return Err(rt.throw_str(
+                    "EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed by Content-Security-Policy",
+                ));
+            }
             let code = args
                 .first()
                 .map(|v| rt.val_to_string(v))

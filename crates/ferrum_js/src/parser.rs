@@ -7,19 +7,28 @@ use std::rc::Rc;
 
 pub fn parse_script(source: &str) -> Result<Vec<JsStmt>, String> {
     let tokens = tokenize_js(source)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_stmt_list(&JsTok::Eof)
 }
 
 pub fn parse_single_expr(source: &str) -> Result<JsExpr, String> {
     let tokens = tokenize_js(source)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_expr()
 }
 
 struct Parser {
     tokens: Vec<TokenItem>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -119,6 +128,16 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self, pending_label: Option<String>) -> Result<JsStmt, String> {
+        if self.depth > 160 {
+            return Err(String::from("SyntaxError: Maximum JavaScript statement nesting depth exceeded"));
+        }
+        self.depth += 1;
+        let res = self.parse_stmt_inner(pending_label);
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(&mut self, pending_label: Option<String>) -> Result<JsStmt, String> {
         if self.eat(&JsTok::Semi) {
             return Ok(JsStmt::Empty);
         }
@@ -684,16 +703,24 @@ impl Parser {
     // --- Expressions ---
 
     fn parse_expr(&mut self) -> Result<JsExpr, String> {
-        let first = self.parse_assign_expr()?;
-        if self.peek() == &JsTok::Comma {
-            let mut list = vec![first];
-            while self.eat(&JsTok::Comma) {
-                list.push(self.parse_assign_expr()?);
-            }
-            Ok(JsExpr::Sequence(list))
-        } else {
-            Ok(first)
+        if self.depth > 160 {
+            return Err(String::from("SyntaxError: Maximum JavaScript expression nesting depth exceeded"));
         }
+        self.depth += 1;
+        let res = (|| {
+            let first = self.parse_assign_expr()?;
+            if self.peek() == &JsTok::Comma {
+                let mut list = vec![first];
+                while self.eat(&JsTok::Comma) {
+                    list.push(self.parse_assign_expr()?);
+                }
+                Ok(JsExpr::Sequence(list))
+            } else {
+                Ok(first)
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn try_parse_arrow_fn(&mut self, is_async: bool) -> Option<Result<JsExpr, String>> {
