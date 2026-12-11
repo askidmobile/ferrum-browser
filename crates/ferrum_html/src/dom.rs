@@ -348,17 +348,33 @@ impl Document {
 
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
-        self.collect_descendants(root, &mut out);
+        let mut stack = Vec::new();
+        if let Some(first) = self.nodes.get(root.0).and_then(|n| n.first_child) {
+            stack.push(first);
+        }
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            if let Some(next) = self.nodes[id.0].next_sibling {
+                stack.push(next);
+            }
+            if let Some(child) = self.nodes[id.0].first_child {
+                stack.push(child);
+            }
+        }
         out
     }
 
-    fn collect_descendants(&self, node: NodeId, out: &mut Vec<NodeId>) {
-        let mut cur = self.nodes.get(node.0).and_then(|n| n.first_child);
-        while let Some(id) = cur {
-            out.push(id);
-            self.collect_descendants(id, out);
-            cur = self.nodes[id.0].next_sibling;
+    pub fn base_href(&self) -> Option<String> {
+        let head = self.head()?;
+        for cid in self.element_children(head) {
+            if let Some(el) = self.as_element(cid)
+                && el.tag_name == "base"
+                && let Some(h) = el.get_attr("href").map(str::trim).filter(|s| !s.is_empty())
+            {
+                return Some(h.to_owned());
+            }
         }
+        None
     }
 
     pub fn ancestors(&self, node: NodeId) -> Vec<NodeId> {
@@ -512,25 +528,29 @@ impl Document {
 
     pub fn text_content(&self, node: NodeId) -> String {
         let mut out = String::new();
-        self.collect_text(node, &mut out);
-        out
-    }
-
-    fn collect_text(&self, node: NodeId, out: &mut String) {
-        let Some(n) = self.nodes.get(node.0) else {
-            return;
-        };
-        match &n.kind {
-            NodeKind::Text(t) => out.push_str(t),
-            NodeKind::Element(_) | NodeKind::Document | NodeKind::DocumentFragment => {
-                let mut cur = n.first_child;
-                while let Some(c) = cur {
-                    self.collect_text(c, out);
-                    cur = self.nodes[c.0].next_sibling;
+        let mut stack = vec![node];
+        while let Some(id) = stack.pop() {
+            let Some(n) = self.nodes.get(id.0) else {
+                continue;
+            };
+            match &n.kind {
+                NodeKind::Text(t) => out.push_str(t),
+                NodeKind::Element(_) | NodeKind::Document | NodeKind::DocumentFragment => {
+                    // Push children in reverse so pop order is document order
+                    let mut kids = Vec::new();
+                    let mut cur = n.first_child;
+                    while let Some(c) = cur {
+                        kids.push(c);
+                        cur = self.nodes[c.0].next_sibling;
+                    }
+                    for k in kids.into_iter().rev() {
+                        stack.push(k);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
+        out
     }
 
     pub fn set_text_content(&mut self, node: NodeId, text: &str) {
@@ -615,13 +635,20 @@ impl Document {
     }
 
     fn serialize_node(&self, node: NodeId, out: &mut String) {
+        self.serialize_node_depth(node, out, 0);
+    }
+
+    fn serialize_node_depth(&self, node: NodeId, out: &mut String, depth: usize) {
+        if depth > 512 {
+            return;
+        }
         let Some(n) = self.nodes.get(node.0) else {
             return;
         };
         match &n.kind {
             NodeKind::Document | NodeKind::DocumentFragment => {
                 for c in self.children(node) {
-                    self.serialize_node(c, out);
+                    self.serialize_node_depth(c, out, depth + 1);
                 }
             }
             NodeKind::Doctype(d) => {
@@ -669,7 +696,7 @@ impl Document {
                     out.push_str(&self.text_content(node));
                 } else {
                     for c in self.children(node) {
-                        self.serialize_node(c, out);
+                        self.serialize_node_depth(c, out, depth + 1);
                     }
                 }
                 out.push_str("</");

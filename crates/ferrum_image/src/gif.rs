@@ -9,7 +9,12 @@ pub fn decode_gif(bytes: &[u8]) -> Result<RgbaImage, String> {
 
     let screen_w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
     let screen_h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-    if screen_w == 0 || screen_h == 0 {
+    if screen_w == 0
+        || screen_h == 0
+        || screen_w > 8192
+        || screen_h > 8192
+        || (screen_w as u64).saturating_mul(screen_h as u64) > 32_000_000
+    {
         return Err(String::from("Invalid GIF logical screen size"));
     }
 
@@ -70,6 +75,9 @@ pub fn decode_gif(bytes: &[u8]) -> Result<RgbaImage, String> {
                 let top = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
                 let fw = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]) as usize;
                 let fh = u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
+                if fw == 0 || fh == 0 || fw > 8192 || fh > 8192 || fw.saturating_mul(fh) > 32_000_000 {
+                    return Err(String::from("Invalid GIF frame dimensions"));
+                }
                 let ipacked = bytes[pos + 8];
                 pos += 9;
 

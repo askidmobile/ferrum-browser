@@ -845,15 +845,27 @@ fn parse_kern_table(data: &[u8], kern: TableRecord) -> HashMap<u32, i16> {
 
 #[inline]
 fn read_u16(d: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes([d[o], d[o + 1]])
+    if o + 2 <= d.len() {
+        u16::from_be_bytes([d[o], d[o + 1]])
+    } else {
+        0
+    }
 }
 
 #[inline]
 fn read_i16(d: &[u8], o: usize) -> i16 {
-    i16::from_be_bytes([d[o], d[o + 1]])
+    if o + 2 <= d.len() {
+        i16::from_be_bytes([d[o], d[o + 1]])
+    } else {
+        0
+    }
 }
 
 #[inline]
 fn read_u32(d: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+    if o + 4 <= d.len() {
+        u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+    } else {
+        0
+    }
 }

@@ -348,14 +348,110 @@ fn ua_stylesheet() -> &'static Stylesheet {
 }
 
 #[derive(Clone)]
+struct IndexedRule<'a> {
+    selector: &'a crate::selector::ComplexSelector,
+    declarations: &'a [Declaration],
+    is_author: bool,
+    source_order: u32,
+}
+
+#[derive(Default)]
+struct RuleIndex<'a> {
+    by_id: HashMap<&'a str, Vec<IndexedRule<'a>>>,
+    by_class: HashMap<&'a str, Vec<IndexedRule<'a>>>,
+    by_tag: HashMap<&'a str, Vec<IndexedRule<'a>>>,
+    universal: Vec<IndexedRule<'a>>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn build(ua: &'a Stylesheet, author_sheets: &'a [Stylesheet], viewport: MediaViewport) -> Self {
+        let mut idx = Self::default();
+        let mut order = 0u32;
+
+        for rule in &ua.rules {
+            for sel in &rule.selectors {
+                order += 1;
+                idx.insert(IndexedRule {
+                    selector: sel,
+                    declarations: &rule.declarations,
+                    is_author: false,
+                    source_order: order,
+                });
+            }
+        }
+
+        for sheet in author_sheets {
+            for rule in &sheet.rules {
+                if let Some(cond) = &rule.media_condition
+                    && !matches_media_query(cond, viewport)
+                {
+                    continue;
+                }
+                for sel in &rule.selectors {
+                    order += 1;
+                    idx.insert(IndexedRule {
+                        selector: sel,
+                        declarations: &rule.declarations,
+                        is_author: true,
+                        source_order: order,
+                    });
+                }
+            }
+        }
+
+        idx
+    }
+
+    fn insert(&mut self, item: IndexedRule<'a>) {
+        if let Some(key_part) = item.selector.parts.last() {
+            if let Some(id) = &key_part.id {
+                self.by_id.entry(id.as_str()).or_default().push(item);
+                return;
+            }
+            if let Some(cls) = key_part.classes.first() {
+                self.by_class.entry(cls.as_str()).or_default().push(item);
+                return;
+            }
+            if let Some(tag) = &key_part.tag {
+                self.by_tag.entry(tag.as_str()).or_default().push(item);
+                return;
+            }
+        }
+        self.universal.push(item);
+    }
+
+    fn collect_candidates<'b>(
+        &'b self,
+        el: &ferrum_html::ElementData,
+        out: &mut Vec<&'b IndexedRule<'a>>,
+    ) {
+        out.clear();
+        if let Some(id) = &el.id
+            && let Some(bucket) = self.by_id.get(id.as_str())
+        {
+            out.extend(bucket.iter());
+        }
+        for cls in &el.classes {
+            if let Some(bucket) = self.by_class.get(cls.as_str()) {
+                out.extend(bucket.iter());
+            }
+        }
+        if let Some(bucket) = self.by_tag.get(el.tag_name.as_str()) {
+            out.extend(bucket.iter());
+        }
+        out.extend(self.universal.iter());
+    }
+}
+
+#[derive(Clone)]
 struct MatchedDecl<'a> {
-    /// `(origin_rank, important_flag, inline_flag, specificity, source_order)`
-    key: (u8, u8, u8, Specificity, u32),
+    /// `(origin_rank, important_flag, inline_flag, specificity, source_order, decl_idx)`
+    key: (u8, u8, u8, Specificity, u32, u16),
     decl: &'a Declaration,
     pseudo_el: Option<PseudoElement>,
 }
 
-/// Computes `ComputedStyle` for every element in `doc`.
+/// Computes `ComputedStyle` for every element in `doc` using a hash-indexed rule table.
 pub fn compute_styles(
     doc: &Document,
     author_sheets: &[Stylesheet],
@@ -363,8 +459,10 @@ pub fn compute_styles(
     interaction: &InteractionState,
 ) -> HashMap<NodeId, ComputedStyle> {
     let mut styles = HashMap::with_capacity(doc.nodes.len());
+    let rule_index = RuleIndex::build(ua_stylesheet(), author_sheets, viewport);
     let root_default = ComputedStyle::default();
     let mut root_font_size = 16.0f32;
+    let mut cand_buf = Vec::with_capacity(64);
 
     if let Some(html_id) = doc.document_element() {
         compute_node_recursive(
@@ -373,9 +471,11 @@ pub fn compute_styles(
             &root_default,
             &mut root_font_size,
             true,
-            author_sheets,
+            0,
+            &rule_index,
             viewport,
             interaction,
+            &mut cand_buf,
             &mut styles,
         );
     } else {
@@ -386,9 +486,11 @@ pub fn compute_styles(
                 &root_default,
                 &mut root_font_size,
                 false,
-                author_sheets,
+                0,
+                &rule_index,
                 viewport,
                 interaction,
+                &mut cand_buf,
                 &mut styles,
             );
         }
@@ -398,95 +500,81 @@ pub fn compute_styles(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_node_recursive(
+fn compute_node_recursive<'a, 'b>(
     doc: &Document,
     node: NodeId,
     parent_style: &ComputedStyle,
     root_font_size: &mut f32,
     is_root_html: bool,
-    author_sheets: &[Stylesheet],
+    depth: usize,
+    rule_index: &'b RuleIndex<'a>,
     viewport: MediaViewport,
     interaction: &InteractionState,
+    cand_buf: &mut Vec<&'b IndexedRule<'a>>,
     out: &mut HashMap<NodeId, ComputedStyle>,
 ) {
+    if depth > 512 {
+        return;
+    }
     let Some(el) = doc.as_element(node) else {
         return;
     };
 
     let mut style = ComputedStyle::inherit_from(parent_style);
-    let mut matched: Vec<MatchedDecl<'_>> = Vec::new();
-    let mut order_counter = 0u32;
+    let mut matched: Vec<MatchedDecl<'_>> = Vec::with_capacity(32);
 
-    // 1. User-Agent rules (origin = 0)
-    for rule in &ua_stylesheet().rules {
-        for sel in &rule.selectors {
-            if matches_complex(doc, node, sel, interaction) {
-                for d in &rule.declarations {
-                    order_counter += 1;
-                    matched.push(MatchedDecl {
-                        key: (0, u8::from(d.important), 0, sel.specificity, order_counter),
-                        decl: d,
-                        pseudo_el: sel.pseudo_element,
-                    });
-                }
+    // 1. Indexed UA + Author rules (O(1) bucket lookup by `#id`, `.class`, `tag`, `*`)
+    rule_index.collect_candidates(el, cand_buf);
+    for ir in cand_buf.iter() {
+        if matches_complex(doc, node, ir.selector, interaction) {
+            for (di, d) in ir.declarations.iter().enumerate() {
+                let origin = if !ir.is_author {
+                    0
+                } else if d.important {
+                    4
+                } else {
+                    2
+                };
+                matched.push(MatchedDecl {
+                    key: (
+                        origin,
+                        u8::from(d.important),
+                        0,
+                        ir.selector.specificity,
+                        ir.source_order,
+                        di as u16,
+                    ),
+                    decl: d,
+                    pseudo_el: ir.selector.pseudo_element,
+                });
             }
         }
     }
 
-    // 2. HTML presentational attributes (`width`, `height`, `bgcolor`, `align`, `color`, `border`, `cellpadding`)
+    // 2. HTML presentational attributes
     let pres_decls = extract_presentational_attrs(el);
-    for d in &pres_decls {
-        order_counter += 1;
+    for (di, d) in pres_decls.iter().enumerate() {
         matched.push(MatchedDecl {
-            key: (1, 0, 0, Specificity(0, 0, 0), order_counter),
+            key: (1, 0, 0, Specificity(0, 0, 0), 0, di as u16),
             decl: d,
             pseudo_el: None,
         });
     }
 
-    // 3. Author stylesheets (origin = 2)
-    for sheet in author_sheets {
-        for rule in &sheet.rules {
-            if let Some(cond) = &rule.media_condition {
-                if !matches_media_query(cond, viewport) {
-                    continue;
-                }
-            }
-            for sel in &rule.selectors {
-                if matches_complex(doc, node, sel, interaction) {
-                    for d in &rule.declarations {
-                        order_counter += 1;
-                        matched.push(MatchedDecl {
-                            key: (
-                                if d.important { 4 } else { 2 },
-                                u8::from(d.important),
-                                0,
-                                sel.specificity,
-                                order_counter,
-                            ),
-                            decl: d,
-                            pseudo_el: sel.pseudo_element,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. Inline `style="..."` attribute (origin = 3, or 5 if `!important`)
+    // 3. Inline `style="..."` attribute
     let inline_decls = el
         .get_attr("style")
         .map(parse_declarations)
         .unwrap_or_default();
-    for d in &inline_decls {
-        order_counter += 1;
+    for (di, d) in inline_decls.iter().enumerate() {
         matched.push(MatchedDecl {
             key: (
                 if d.important { 5 } else { 3 },
                 u8::from(d.important),
                 1,
                 Specificity(1000, 0, 0),
-                order_counter,
+                0,
+                di as u16,
             ),
             decl: d,
             pseudo_el: None,
@@ -572,9 +660,11 @@ fn compute_node_recursive(
             &style,
             root_font_size,
             false,
-            author_sheets,
+            depth + 1,
+            rule_index,
             viewport,
             interaction,
+            cand_buf,
             out,
         );
     }
@@ -645,13 +735,17 @@ fn substitute_css_vars(
     vars: &HashMap<String, String>,
     depth: usize,
 ) -> String {
-    if depth > 12 || !input.contains("var(") {
+    const MAX_VAR_EXPANDED_LEN: usize = 4096;
+    if depth > 12 || input.len() > MAX_VAR_EXPANDED_LEN || !input.contains("var(") {
         return input.to_owned();
     }
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(MAX_VAR_EXPANDED_LEN));
     let mut rest = input;
 
     while let Some(idx) = rest.find("var(") {
+        if out.len() + idx > MAX_VAR_EXPANDED_LEN {
+            return out;
+        }
         out.push_str(&rest[..idx]);
         let after_var = &rest[idx + 4..];
         let mut paren = 1i32;
@@ -679,13 +773,21 @@ fn substitute_css_vars(
             None => (inner, None),
         };
 
-        if let Some(val) = vars.get(var_name) {
-            out.push_str(&substitute_css_vars(val, vars, depth + 1));
+        let expanded = if let Some(val) = vars.get(var_name) {
+            substitute_css_vars(val, vars, depth + 1)
         } else if let Some(fb) = fallback {
-            out.push_str(&substitute_css_vars(fb, vars, depth + 1));
+            substitute_css_vars(fb, vars, depth + 1)
+        } else {
+            String::new()
+        };
+        if out.len() + expanded.len() > MAX_VAR_EXPANDED_LEN {
+            return out;
         }
+        out.push_str(&expanded);
     }
-    out.push_str(rest);
+    if out.len() + rest.len() <= MAX_VAR_EXPANDED_LEN {
+        out.push_str(rest);
+    }
     out
 }
 
@@ -1161,9 +1263,10 @@ fn apply_declaration(
             st.visibility_hidden = val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse");
         }
         "overflow" | "overflow-x" | "overflow-y" => {
-            if val.to_ascii_lowercase().contains("hidden") || val.to_ascii_lowercase().contains("clip") {
+            let low = val.to_ascii_lowercase();
+            if low.contains("hidden") || low.contains("clip") || low.contains("auto") || low.contains("scroll") {
                 st.overflow_hidden = true;
-            } else if val.eq_ignore_ascii_case("visible") {
+            } else if low == "visible" {
                 st.overflow_hidden = false;
             }
         }

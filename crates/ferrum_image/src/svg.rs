@@ -252,8 +252,11 @@ pub fn decode_svg_sized(
                 let tpts: Vec<(f32, f32)> = pts
                     .into_iter()
                     .map(|(x, y)| style.transform.apply(x, y))
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
                     .collect();
-                tx_paths.push((tpts, closed));
+                if tpts.len() >= 2 {
+                    tx_paths.push((tpts, closed));
+                }
             }
 
             if let Some(mut fill_col) = style.fill {
@@ -641,7 +644,7 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
         }
     };
 
-    while i < bytes.len() {
+    while i < bytes.len() && subpaths.len() < 4096 && cur_pts.len() < 32768 {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }

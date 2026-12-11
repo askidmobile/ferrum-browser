@@ -289,7 +289,14 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage, String> {
                 height = u16::from_be_bytes([seg[1], seg[2]]) as usize;
                 width = u16::from_be_bytes([seg[3], seg[4]]) as usize;
                 let ncomp = seg[5] as usize;
-                if width == 0 || height == 0 || (ncomp != 1 && ncomp != 3) || seg.len() < 6 + ncomp * 3 {
+                if width == 0
+                    || height == 0
+                    || width > 8192
+                    || height > 8192
+                    || (width as u64).saturating_mul(height as u64) > 32_000_000
+                    || (ncomp != 1 && ncomp != 3)
+                    || seg.len() < 6 + ncomp * 3
+                {
                     return Err(format!("Unsupported JPEG frame {width}x{height} components={ncomp}"));
                 }
                 components.clear();
@@ -298,15 +305,15 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage, String> {
                 for i in 0..ncomp {
                     let base = 6 + i * 3;
                     let id = seg[base];
-                    let h = (seg[base + 1] >> 4) as usize;
-                    let v = (seg[base + 1] & 0x0F) as usize;
+                    let h = ((seg[base + 1] >> 4) as usize).clamp(1, 4);
+                    let v = ((seg[base + 1] & 0x0F) as usize).clamp(1, 4);
                     let q = (seg[base + 2] & 0x0F) as usize;
-                    max_h = max_h.max(h.max(1));
-                    max_v = max_v.max(v.max(1));
+                    max_h = max_h.max(h);
+                    max_v = max_v.max(v);
                     components.push(Component {
                         id,
-                        h_samp: h.max(1),
-                        v_samp: v.max(1),
+                        h_samp: h,
+                        v_samp: v,
                         quant_id: q.min(3),
                         ..Default::default()
                     });
@@ -347,6 +354,9 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbaImage, String> {
                 let se = seg[meta_off + 1] as usize;
                 let ah = seg[meta_off + 2] >> 4;
                 let al = seg[meta_off + 2] & 0x0F;
+                if scan_comps.is_empty() || ss > se || se >= 64 || ah >= 16 || al >= 16 {
+                    return Err(String::from("Invalid JPEG SOS spectral/approximation parameters"));
+                }
 
                 let mut bs = JpegBitStream::new(bytes, pos);
                 decode_scan(

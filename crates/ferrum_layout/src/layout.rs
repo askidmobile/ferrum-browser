@@ -17,6 +17,25 @@ pub struct LayoutContext<'a> {
     pub viewport_h: f32,
 }
 
+struct LayoutSession<'a, 'b> {
+    ctx: &'a mut LayoutContext<'b>,
+    intrinsic_cache: HashMap<NodeId, f32>,
+    depth: usize,
+}
+
+impl<'a, 'b> std::ops::Deref for LayoutSession<'a, 'b> {
+    type Target = LayoutContext<'b>;
+    fn deref(&self) -> &Self::Target {
+        self.ctx
+    }
+}
+
+impl<'a, 'b> std::ops::DerefMut for LayoutSession<'a, 'b> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.ctx
+    }
+}
+
 pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
     let vw = ctx.viewport_w.max(100.0);
     let vh = ctx.viewport_h.max(100.0);
@@ -31,8 +50,14 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
             ..ComputedStyle::default()
         });
 
+    let mut session = LayoutSession {
+        ctx: &mut ctx,
+        intrinsic_cache: HashMap::with_capacity(256),
+        depth: 0,
+    };
+
     let mut root_box = LayoutNode::new(Some(root_dom), root_style);
-    layout_block(&mut ctx, &mut root_box, 0.0, 0.0, vw, Rect {
+    layout_block(&mut session, &mut root_box, 0.0, 0.0, vw, Rect {
         x: 0.0,
         y: 0.0,
         width: vw,
@@ -431,30 +456,44 @@ fn intrinsic_replaced_size(
     Some((w.max(0.0), h.max(0.0)))
 }
 
-fn measure_intrinsic_width(ctx: &mut LayoutContext<'_>, node_id: NodeId) -> f32 {
+fn measure_intrinsic_width(ctx: &mut LayoutSession<'_, '_>, node_id: NodeId) -> f32 {
+    if let Some(&cached) = ctx.intrinsic_cache.get(&node_id) {
+        return cached;
+    }
+    if ctx.depth > 256 {
+        return 0.0;
+    }
     let Some(st) = ctx.styles.get(&node_id).cloned() else {
         return 0.0;
     };
     if st.display == Display::None {
+        ctx.intrinsic_cache.insert(node_id, 0.0);
         return 0.0;
     }
     let (pad, bdr, mar) = resolve_edges(&st, ctx.viewport_w);
     let extra = pad.horizontal() + bdr.horizontal() + mar.horizontal();
 
     if let Some(ew) = st.width.resolve(ctx.viewport_w) {
-        return if st.box_sizing == BoxSizing::BorderBox {
+        let w = if st.box_sizing == BoxSizing::BorderBox {
             ew + mar.horizontal()
         } else {
             ew + extra
         };
+        ctx.intrinsic_cache.insert(node_id, w);
+        return w;
     }
-    if let Some((rw, _)) = intrinsic_replaced_size(ctx, node_id, &st, ctx.viewport_w, ctx.viewport_h) {
-        return rw + extra;
+    let (vw, vh) = (ctx.viewport_w, ctx.viewport_h);
+    if let Some((rw, _)) = intrinsic_replaced_size(ctx, node_id, &st, vw, vh) {
+        let w = rw + extra;
+        ctx.intrinsic_cache.insert(node_id, w);
+        return w;
     }
 
+    ctx.depth += 1;
     let mut sum_inline = 0.0f32;
     let mut max_block = 0.0f32;
-    for child in ctx.doc.children(node_id) {
+    let children = ctx.doc.children(node_id);
+    for child in children {
         match &ctx.doc.nodes[child.0].kind {
             NodeKind::Text(t) => {
                 let clean = collapse_whitespace(t);
@@ -482,22 +521,30 @@ fn measure_intrinsic_width(ctx: &mut LayoutContext<'_>, node_id: NodeId) -> f32 
             _ => {}
         }
     }
-    sum_inline.max(max_block) + extra
+    ctx.depth -= 1;
+    let result = sum_inline.max(max_block) + extra;
+    ctx.intrinsic_cache.insert(node_id, result);
+    result
 }
 
 fn layout_block(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     origin_x: f32,
     origin_y: f32,
     containing_w: f32,
     pos_cb: Rect,
 ) {
+    if ctx.depth > 256 {
+        return;
+    }
+    ctx.depth += 1;
     layout_box_internal(ctx, ln, origin_x, origin_y, containing_w, pos_cb, None);
+    ctx.depth -= 1;
 }
 
 fn layout_box_internal(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     origin_x: f32,
     origin_y: f32,
@@ -686,7 +733,7 @@ fn apply_relative_offset(ln: &mut LayoutNode, cw: f32, ch: f32) {
 }
 
 fn layout_block_and_inline_children(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
 ) -> f32 {
@@ -709,7 +756,7 @@ fn layout_block_and_inline_children(
     let mut left_float_x = 0.0f32;
     let mut right_float_x = cw;
 
-    let flush_inline = |ctx: &mut LayoutContext<'_>,
+    let flush_inline = |ctx: &mut LayoutSession<'_, '_>,
                         ln: &mut LayoutNode,
                         batch: &mut Vec<NodeId>,
                         cur_y: &mut f32,
@@ -891,7 +938,7 @@ enum InlineAtom {
 }
 
 fn collect_inline_atoms(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     nodes: &[NodeId],
     inherited_style_node: NodeId,
     inherited_style: &ComputedStyle,
@@ -1199,7 +1246,7 @@ fn push_wrappable_words(
 }
 
 fn layout_inline_run_group(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     parent: &mut LayoutNode,
     items: &[NodeId],
     start_x: f32,
@@ -1399,7 +1446,7 @@ fn layout_inline_run_group(
 // ============================================================================
 
 fn layout_flex_children(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
 ) -> f32 {
@@ -1717,7 +1764,7 @@ fn layout_flex_children(
 // ============================================================================
 
 fn layout_grid_children(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
 ) -> f32 {
@@ -1827,7 +1874,7 @@ fn layout_grid_children(
 // ============================================================================
 
 fn layout_table_children(
-    ctx: &mut LayoutContext<'_>,
+    ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
 ) -> f32 {

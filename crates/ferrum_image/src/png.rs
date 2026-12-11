@@ -71,8 +71,25 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
         }
     }
 
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || (width as u64).saturating_mul(height as u64) > 32_000_000
+    {
         return Err(format!("Invalid PNG dimensions {width}x{height}"));
+    }
+
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth {
+        return Err(format!(
+            "Invalid PNG color_type={color_type} bit_depth={bit_depth}"
+        ));
     }
 
     let channels: usize = match color_type {

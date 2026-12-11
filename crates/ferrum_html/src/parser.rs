@@ -10,6 +10,8 @@ const P_CLOSERS: &[&str] = &[
     "hgroup", "hr", "main", "menu", "nav", "ol", "p", "pre", "section", "table", "ul",
 ];
 
+const MAX_DOM_DEPTH: usize = 512;
+
 const HEAD_ONLY_TAGS: &[&str] = &["base", "link", "meta", "title"];
 
 pub fn parse_html(source: &str) -> Document {
@@ -131,7 +133,7 @@ pub fn parse_html(source: &str) -> Document {
                 } else {
                     self_closing
                 };
-                if !is_leaf {
+                if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el_id);
                 }
             }
@@ -217,7 +219,7 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
                 } else {
                     self_closing
                 };
-                if !is_leaf {
+                if !is_leaf && open_stack.len() < MAX_DOM_DEPTH {
                     open_stack.push(el);
                 }
             }

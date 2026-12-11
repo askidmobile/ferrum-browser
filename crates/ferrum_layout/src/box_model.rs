@@ -187,4 +187,58 @@ impl LayoutTree {
             Self::collect_matches(c, q_lower, fixed, out);
         }
     }
+
+    /// Extracts selected text and visual highlight rectangles between two page-space points
+    /// `(start_x, start_y)` and `(end_x, end_y)` for drag-selection and `Ctrl+C` copy.
+    pub fn extract_selected_text(&self, p0: (f32, f32), p1: (f32, f32)) -> (String, Vec<Rect>) {
+        let (start, end) = if p0.1 < p1.1 - 6.0 || ((p0.1 - p1.1).abs() <= 6.0 && p0.0 <= p1.0) {
+            (p0, p1)
+        } else {
+            (p1, p0)
+        };
+        let mut runs: Vec<(f32, f32, Rect, &str)> = Vec::new();
+        Self::collect_all_text_runs(&self.root, &mut runs);
+
+        let mut text = String::new();
+        let mut rects = Vec::new();
+        let mut prev_y: Option<f32> = None;
+
+        for (ry, rx, r, content) in runs {
+            let line_mid_y = ry + r.height * 0.5;
+            if line_mid_y < start.1 - r.height * 0.4 || line_mid_y > end.1 + r.height * 0.4 {
+                continue;
+            }
+            let same_start_line = (line_mid_y - start.1).abs() <= r.height * 0.7;
+            let same_end_line = (line_mid_y - end.1).abs() <= r.height * 0.7;
+
+            if same_start_line && rx + r.width < start.0 {
+                continue;
+            }
+            if same_end_line && rx > end.0 {
+                continue;
+            }
+
+            if let Some(py) = prev_y {
+                if (ry - py).abs() > r.height * 0.6 {
+                    text.push('\n');
+                } else {
+                    text.push(' ');
+                }
+            }
+            prev_y = Some(ry);
+            text.push_str(content);
+            rects.push(r);
+        }
+
+        (text, rects)
+    }
+
+    fn collect_all_text_runs<'a>(ln: &'a LayoutNode, out: &mut Vec<(f32, f32, Rect, &'a str)>) {
+        for run in &ln.text_runs {
+            out.push((run.rect.y, run.rect.x, run.rect, run.text.as_str()));
+        }
+        for c in &ln.children {
+            Self::collect_all_text_runs(c, out);
+        }
+    }
 }

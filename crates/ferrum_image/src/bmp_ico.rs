@@ -77,19 +77,31 @@ fn decode_dib(
     let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
     let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
 
-    if width <= 0 || raw_height == 0 || (compression != 0 && compression != 3) {
-        return Err(String::from("Unsupported BMP/DIB dimensions or compression"));
+    if width <= 0
+        || width > 8192
+        || raw_height == 0
+        || raw_height == i32::MIN
+        || header_size < 40
+        || header_size > dib.len()
+        || (compression != 0 && compression != 3)
+        || !matches!(bpp, 1 | 4 | 8 | 24 | 32)
+    {
+        return Err(String::from("Unsupported BMP/DIB dimensions, header, or bpp"));
     }
     let top_down = raw_height < 0;
     let abs_h = raw_height.unsigned_abs() as usize;
     let height = if is_ico { abs_h / 2 } else { abs_h };
     let w = width as usize;
+    if height == 0 || height > 8192 || (w as u64).saturating_mul(height as u64) > 32_000_000 {
+        return Err(String::from("BMP/DIB dimensions exceed safety cap"));
+    }
 
     let palette_entries = if bpp <= 8 {
+        let max_p = 1usize << bpp;
         if clr_used > 0 {
-            clr_used
+            clr_used.min(max_p)
         } else {
-            1usize << bpp
+            max_p
         }
     } else {
         0
@@ -98,7 +110,7 @@ fn decode_dib(
     let mut palette = Vec::with_capacity(palette_entries);
     let pal_off = header_size;
     for i in 0..palette_entries {
-        let p = pal_off + i * 4;
+        let p = pal_off.saturating_add(i * 4);
         if p + 4 <= dib.len() {
             palette.push([dib[p + 2], dib[p + 1], dib[p]]);
         }
@@ -107,11 +119,15 @@ fn decode_dib(
     let (pixel_src, pix_start) = if let Some((full, off)) = bmp_full {
         (full, off)
     } else {
-        (dib, pal_off + palette_entries * 4)
+        (dib, pal_off.saturating_add(palette_entries * 4))
     };
 
     let row_stride = ((w * (bpp as usize) + 31) / 32) * 4;
-    if pix_start + row_stride * height > pixel_src.len() {
+    let needed_bytes = row_stride
+        .checked_mul(height)
+        .and_then(|n| pix_start.checked_add(n))
+        .ok_or_else(|| String::from("BMP/DIB buffer size overflow"))?;
+    if needed_bytes > pixel_src.len() {
         return Err(String::from("Truncated DIB pixel buffer"));
     }
 

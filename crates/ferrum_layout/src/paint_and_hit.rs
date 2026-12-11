@@ -23,6 +23,8 @@ pub struct PaintWebpageParams<'a> {
     pub focused_node: Option<NodeId>,
     pub search_matches: &'a [SearchMatch],
     pub active_match_idx: Option<usize>,
+    pub selection_rects: &'a [Rect],
+    pub inspected_node: Option<NodeId>,
 }
 
 /// Paints the rendered webpage into `painter` within `params.viewport_rect`.
@@ -87,6 +89,32 @@ pub fn paint_webpage(
             [3.0; 4],
             col,
         );
+    }
+
+    // 5. Paint Webpage Drag Text-Selection Highlights
+    for sr in params.selection_rects {
+        let sx = vp.x + sr.x * z - params.scroll_x;
+        let sy = vp.y + sr.y * z - params.scroll_y;
+        painter.fill_rounded_rect(
+            sx,
+            sy,
+            sr.width * z,
+            sr.height * z,
+            [2.0; 4],
+            [59, 130, 246, 95],
+        );
+    }
+
+    // 6. Paint DevTools Inspected Element Box Overlay
+    if let Some(insp_id) = params.inspected_node
+        && let Some(r) = params.layout.node_bounds.get(&insp_id)
+    {
+        let sx = vp.x + r.x * z - params.scroll_x;
+        let sy = vp.y + r.y * z - params.scroll_y;
+        let sw = r.width * z;
+        let sh = r.height * z;
+        painter.fill_rect(sx, sy, sw, sh, [59, 130, 246, 48]);
+        painter.stroke_rounded_border(sx, sy, sw, sh, [0.0; 4], [1.5; 4], [[59, 130, 246, 220]; 4]);
     }
 
     painter.pop_clip();
