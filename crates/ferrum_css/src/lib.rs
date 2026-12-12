@@ -12,7 +12,7 @@ pub use selector::{
 };
 pub use style::{
     compute_styles, AlignItems, BgPos, BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection,
-    FlexWrap, FloatMode, GridTrack, JustifyContent, ListStyleType, Position, TextAlign,
+    FlexWrap, FloatMode, GridTrack, JustifyContent, ListStyleType, ObjectFit, Position, TextAlign,
     TextTransform, WhiteSpace,
 };
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};

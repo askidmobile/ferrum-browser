@@ -803,15 +803,21 @@ unsafe extern "system" fn wnd_proc(
     if msg == WM_NCCALCSIZE {
         if wparam != 0 && lparam != 0 {
             let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
-            if unsafe { IsZoomed(hwnd) } != 0 {
-                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
-                    ..Default::default()
-                };
-                if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
-                    params.rgrc[0] = mi.rcWork;
-                }
+            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+                ..Default::default()
+            };
+            let has_mi = !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0;
+            let r = params.rgrc[0];
+            // Detect both `IsZoomed` AND the initial maximize transition where Windows overhangs
+            // the monitor edges by the invisible 8px resize frame (`SM_CXSIZEFRAME + SM_CXPADDEDBORDER`).
+            let overhangs_monitor = has_mi
+                && r.left < mi.rcWork.left
+                && r.top < mi.rcWork.top
+                && r.right > mi.rcWork.right;
+            if has_mi && (unsafe { IsZoomed(hwnd) } != 0 || overhangs_monitor) {
+                params.rgrc[0] = mi.rcWork;
             }
             // Return 0 so client area fills the entire window (tabs sit right at y=0, no OS titlebar!)
             return 0;
@@ -823,6 +829,20 @@ unsafe extern "system" fn wnd_proc(
         let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
         mmi.ptMinTrackSize.x = 480;
         mmi.ptMinTrackSize.y = 360;
+        let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if !mon.is_null() {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+                // Ensure maximized window maps directly onto the monitor work area without an 8px top clip!
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
+        }
         return 0;
     }
 
@@ -836,15 +856,33 @@ unsafe extern "system" fn wnd_proc(
         WM_NCHITTEST => {
             let sx = (lparam & 0xFFFF) as i16 as i32;
             let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let maximized = unsafe { IsZoomed(hwnd) } != 0;
             let mut wr = RECT::default();
             unsafe {
                 let _ = GetWindowRect(hwnd, &mut wr);
             }
-            let lx = sx - wr.left;
-            let ly = sy - wr.top;
-            let w = wr.right - wr.left;
-            let h = wr.bottom - wr.top;
-            let maximized = unsafe { IsZoomed(hwnd) } != 0;
+            // When maximized, client origin is `mi.rcWork.left/top` even if `GetWindowRect` overhangs by 8px
+            let (origin_x, origin_y, w, h) = if maximized {
+                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+                    ..Default::default()
+                };
+                if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+                    (
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        mi.rcWork.right - mi.rcWork.left,
+                        mi.rcWork.bottom - mi.rcWork.top,
+                    )
+                } else {
+                    (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top)
+                }
+            } else {
+                (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top)
+            };
+            let lx = sx - origin_x;
+            let ly = sy - origin_y;
 
             if !maximized {
                 let border = (6.0 * state.dpi_scale).round().max(5.0) as i32;

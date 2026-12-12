@@ -3384,14 +3384,72 @@ impl JsRuntime {
             let Some(JsVal::Object(cb)) = args.first().cloned() else {
                 return Ok(JsVal::Object(rt.alloc_array(Vec::new())));
             };
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undefined);
             let items = rt.iterable_to_vec(&this)?;
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.into_iter().enumerate() {
                 out.push(rt.call_function(
                     cb,
-                    JsVal::Undefined,
+                    this_arg.clone(),
                     &[item, JsVal::Number(i as f64), this.clone()],
                 )?);
+            }
+            Ok(JsVal::Object(rt.alloc_array(out)))
+        });
+        self.set_native_method(ap, "flat", |rt, this, args| {
+            fn flatten_into(rt: &JsRuntime, val: JsVal, depth: usize, out: &mut Vec<JsVal>) {
+                if depth > 0
+                    && let JsVal::Object(oid) = val
+                    && let ObjectKind::Array(ref items) = rt.heap[oid.0].kind
+                {
+                    let cloned = items.clone();
+                    for item in cloned {
+                        flatten_into(rt, item, depth - 1, out);
+                    }
+                    return;
+                }
+                out.push(val);
+            }
+            let depth = match args.first() {
+                None | Some(JsVal::Undefined) => 1usize,
+                Some(v) => {
+                    let n = v.to_number();
+                    if n.is_infinite() && n > 0.0 {
+                        64
+                    } else if n > 0.0 {
+                        (n as usize).min(64)
+                    } else {
+                        0
+                    }
+                }
+            };
+            let items = rt.iterable_to_vec(&this)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                flatten_into(rt, item, depth, &mut out);
+            }
+            Ok(JsVal::Object(rt.alloc_array(out)))
+        });
+        self.set_native_method(ap, "flatMap", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first().cloned() else {
+                return Ok(JsVal::Object(rt.alloc_array(Vec::new())));
+            };
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            let items = rt.iterable_to_vec(&this)?;
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                let mapped = rt.call_function(
+                    cb,
+                    this_arg.clone(),
+                    &[item, JsVal::Number(i as f64), this.clone()],
+                )?;
+                if let JsVal::Object(oid) = mapped
+                    && let ObjectKind::Array(ref inner) = rt.heap[oid.0].kind
+                {
+                    out.extend(inner.iter().cloned());
+                } else {
+                    out.push(mapped);
+                }
             }
             Ok(JsVal::Object(rt.alloc_array(out)))
         });

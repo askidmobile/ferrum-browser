@@ -255,6 +255,63 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_prop_raw(xhr_ctor, "DONE", JsVal::Number(4.0));
     rt.set_global("XMLHttpRequest", JsVal::Object(xhr_ctor));
 
+    // `MediaRecorder` Web API stub with `isTypeSupported`
+    let mr_proto = rt.alloc_plain_obj();
+    rt.set_native_method(mr_proto, "start", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(mr_proto, "stop", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(mr_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(mr_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    let mr_ctor = rt.alloc_native_fn("MediaRecorder", |rt, this, _| {
+        let obj = if let JsVal::Object(oid) = this {
+            oid
+        } else {
+            rt.alloc_plain_obj()
+        };
+        rt.set_prop_raw(obj, "state", JsVal::str("inactive"));
+        Ok(JsVal::Object(obj))
+    });
+    rt.set_prop_raw(mr_ctor, "prototype", JsVal::Object(mr_proto));
+    rt.set_native_method(mr_ctor, "isTypeSupported", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_global("MediaRecorder", JsVal::Object(mr_ctor));
+
+    // `window.customElements` (CustomElementRegistry)
+    let ce_reg = rt.alloc_plain_obj();
+    let ce_map = rt.alloc_plain_obj();
+    rt.set_prop_raw(ce_reg, "__registry", JsVal::Object(ce_map));
+    rt.set_native_method(ce_reg, "define", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let Some(JsVal::Object(reg)) = rt.get_prop(&JsVal::Object(oid), "__registry").ok()
+        {
+            let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let ctor = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            if !name.is_empty() {
+                rt.set_prop_raw(reg, &name, ctor);
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ce_reg, "get", |rt, this, args| {
+        if let JsVal::Object(oid) = this
+            && let Some(JsVal::Object(reg)) = rt.get_prop(&JsVal::Object(oid), "__registry").ok()
+        {
+            let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            return rt.get_prop(&JsVal::Object(reg), &name);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ce_reg, "whenDefined", |rt, _, _| {
+        let p = rt.alloc_obj(
+            Some(rt.promise_proto),
+            ObjectKind::Promise {
+                state: PromiseState::Fulfilled(JsVal::Undefined),
+                reactions: Vec::new(),
+            },
+        );
+        Ok(JsVal::Object(p))
+    });
+    rt.set_native_method(ce_reg, "upgrade", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_global("customElements", JsVal::Object(ce_reg));
+
     rt.set_global_fn("setTimeout", |rt, _, args| {
         let Some(&JsVal::Object(cb)) = args.first() else {
             return Ok(JsVal::Number(0.0));
@@ -648,6 +705,27 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
+    rt.set_global_fn("dispatchEvent", |rt, _, args| {
+        let Some(JsVal::Object(ev_obj)) = args.first().cloned() else {
+            return Ok(JsVal::Bool(true));
+        };
+        let ev_type = rt
+            .get_prop(&JsVal::Object(ev_obj), "type")
+            .map(|v| rt.val_to_string(&v))
+            .unwrap_or_default();
+        let win_val = JsVal::Object(rt.global_obj);
+        rt.set_prop_raw(ev_obj, "target", win_val.clone());
+        rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
+        let listeners = rt.win_listeners.get(&ev_type).cloned().unwrap_or_default();
+        for (cb, _) in listeners {
+            let _ = rt.call_function(cb, win_val.clone(), &[JsVal::Object(ev_obj)]);
+        }
+        let prevented = rt
+            .get_prop(&JsVal::Object(ev_obj), "defaultPrevented")
+            .map(|v| v.to_bool())
+            .unwrap_or(false);
+        Ok(JsVal::Bool(!prevented))
+    });
     rt.set_global_fn("getComputedStyle", |rt, _, args| {
         let style_obj = rt.alloc_plain_obj();
         if let Some(JsVal::Object(oid)) = args.first()
@@ -904,6 +982,102 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     install_modern_web_platform_apis(rt);
 }
 
+fn alloc_url_search_params(rt: &mut JsRuntime, raw: &str) -> ObjId {
+    let trimmed = raw.trim_start_matches('?');
+    let map_obj = rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()));
+    if !trimmed.is_empty()
+        && let ObjectKind::Map(entries) = &mut rt.heap[map_obj.0].kind
+    {
+        for pair in trimmed.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let dk = String::from_utf8_lossy(&ferrum_net::url::percent_decode(
+                &k.replace('+', " "),
+            ))
+            .into_owned();
+            let dv = String::from_utf8_lossy(&ferrum_net::url::percent_decode(
+                &v.replace('+', " "),
+            ))
+            .into_owned();
+            entries.push((JsVal::str(dk), JsVal::str(dv)));
+        }
+    }
+    rt.set_native_method(map_obj, "has", |rt, this, args| {
+        let key = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let val_filter = args.get(1).filter(|v| !matches!(v, JsVal::Undefined)).map(|v| rt.val_to_string(v));
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+        {
+            for (k, v) in entries {
+                if rt.val_to_string(&k) == key {
+                    if let Some(ref vf) = val_filter {
+                        if rt.val_to_string(&v) == *vf {
+                            return Ok(JsVal::Bool(true));
+                        }
+                    } else {
+                        return Ok(JsVal::Bool(true));
+                    }
+                }
+            }
+        }
+        Ok(JsVal::Bool(false))
+    });
+    rt.set_native_method(map_obj, "get", |rt, this, args| {
+        let key = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+        {
+            for (k, v) in entries {
+                if rt.val_to_string(&k) == key {
+                    return Ok(v);
+                }
+            }
+        }
+        Ok(JsVal::Null)
+    });
+    rt.set_native_method(map_obj, "getAll", |rt, this, args| {
+        let key = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let mut out = Vec::new();
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+        {
+            for (k, v) in entries {
+                if rt.val_to_string(&k) == key {
+                    out.push(v);
+                }
+            }
+        }
+        Ok(JsVal::Object(rt.alloc_array(out)))
+    });
+    rt.set_native_method(map_obj, "append", |rt, this, args| {
+        let key = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let val = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::Map(entries) = &mut rt.heap[oid.0].kind
+        {
+            entries.push((JsVal::str(key), JsVal::str(val)));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(map_obj, "toString", |rt, this, _| {
+        if let JsVal::Object(oid) = this
+            && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+        {
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let ks = ferrum_net::url::percent_encode_query(&rt.val_to_string(&k));
+                let vs = ferrum_net::url::percent_encode_query(&rt.val_to_string(&v));
+                pairs.push(format!("{ks}={vs}"));
+            }
+            return Ok(JsVal::str(pairs.join("&")));
+        }
+        Ok(JsVal::str(""))
+    });
+    map_obj
+}
+
 fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     // `new URL(input, base)`
     let url_ctor = rt.alloc_native_fn("URL", |rt, _, args| {
@@ -953,6 +1127,9 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
                     .unwrap_or_default(),
             ),
         );
+        let query_str = parsed.query.clone().unwrap_or_default();
+        let search_params = alloc_url_search_params(rt, &query_str);
+        rt.set_prop_raw(obj, "searchParams", JsVal::Object(search_params));
         rt.set_native_method(obj, "toString", |rt, this, _| rt.get_prop(&this, "href"));
         Ok(JsVal::Object(obj))
     });
@@ -961,33 +1138,7 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     // `new URLSearchParams(init)`
     let usp_ctor = rt.alloc_native_fn("URLSearchParams", |rt, _, args| {
         let raw = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let trimmed = raw.trim_start_matches('?');
-        let map_obj = rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()));
-        if !trimmed.is_empty()
-            && let ObjectKind::Map(entries) = &mut rt.heap[map_obj.0].kind
-        {
-            for pair in trimmed.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let dk = String::from_utf8_lossy(&ferrum_net::url::percent_decode(&k.replace('+', " "))).into_owned();
-                    let dv = String::from_utf8_lossy(&ferrum_net::url::percent_decode(&v.replace('+', " "))).into_owned();
-                    entries.push((JsVal::str(dk), JsVal::str(dv)));
-                }
-            }
-        }
-        rt.set_native_method(map_obj, "toString", |rt, this, _| {
-            if let JsVal::Object(oid) = this
-                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
-            {
-                let mut pairs = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    let ks = ferrum_net::url::percent_encode_query(&rt.val_to_string(&k));
-                    let vs = ferrum_net::url::percent_encode_query(&rt.val_to_string(&v));
-                    pairs.push(format!("{ks}={vs}"));
-                }
-                return Ok(JsVal::str(pairs.join("&")));
-            }
-            Ok(JsVal::str(""))
-        });
+        let map_obj = alloc_url_search_params(rt, &raw);
         Ok(JsVal::Object(map_obj))
     });
     rt.set_global("URLSearchParams", JsVal::Object(usp_ctor));
@@ -3829,10 +3980,58 @@ pub fn set_dom_node_prop(
 }
 
 pub fn get_dom_style_prop(rt: &mut JsRuntime, nid: NodeId, key: &str) -> JsVal {
-    if key == "cssText" {
-        return JsVal::str(rt.doc.get_attribute(nid, "style").unwrap_or_default());
+    match key {
+        "cssText" => return JsVal::str(rt.doc.get_attribute(nid, "style").unwrap_or_default()),
+        "setProperty" => {
+            let f = rt.alloc_native_fn("setProperty", |rt, this, args| {
+                if let JsVal::Object(oid) = this
+                    && let ObjectKind::DomStyle(nid) = rt.heap[oid.0].kind
+                {
+                    let prop = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                    let val = args.get(1).cloned().unwrap_or(JsVal::str(""));
+                    if !prop.is_empty() {
+                        set_dom_style_prop(rt, nid, &prop, &val);
+                    }
+                }
+                Ok(JsVal::Undefined)
+            });
+            return JsVal::Object(f);
+        }
+        "getPropertyValue" => {
+            let f = rt.alloc_native_fn("getPropertyValue", |rt, this, args| {
+                if let JsVal::Object(oid) = this
+                    && let ObjectKind::DomStyle(nid) = rt.heap[oid.0].kind
+                {
+                    let prop = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                    return Ok(get_dom_style_prop(rt, nid, &prop));
+                }
+                Ok(JsVal::str(""))
+            });
+            return JsVal::Object(f);
+        }
+        "removeProperty" => {
+            let f = rt.alloc_native_fn("removeProperty", |rt, this, args| {
+                if let JsVal::Object(oid) = this
+                    && let ObjectKind::DomStyle(nid) = rt.heap[oid.0].kind
+                {
+                    let prop = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                    let prev = get_dom_style_prop(rt, nid, &prop);
+                    if !prop.is_empty() {
+                        set_dom_style_prop(rt, nid, &prop, &JsVal::str(""));
+                    }
+                    return Ok(prev);
+                }
+                Ok(JsVal::str(""))
+            });
+            return JsVal::Object(f);
+        }
+        _ => {}
     }
-    let css_prop = camel_to_kebab(key);
+    let css_prop = if key.starts_with("--") {
+        key.to_owned()
+    } else {
+        camel_to_kebab(key)
+    };
     if let Some(raw) = rt.doc.get_attribute(nid, "style") {
         for d in parse_declarations(&raw) {
             if d.property == css_prop {
@@ -3850,7 +4049,11 @@ pub fn set_dom_style_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVa
         rt.dom_mutated = true;
         return;
     }
-    let css_prop = camel_to_kebab(key);
+    let css_prop = if key.starts_with("--") {
+        key.to_owned()
+    } else {
+        camel_to_kebab(key)
+    };
     let existing = rt.doc.get_attribute(nid, "style").unwrap_or_default();
     let mut decls = parse_declarations(&existing);
     decls.retain(|d| d.property != css_prop);

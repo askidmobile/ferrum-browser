@@ -180,9 +180,13 @@ fn paint_node_pass(
             }
         }
 
-        // 2. Background color / gradient / image (skip duplicate root `<html>` solid bg)
+        // 2. Background color / gradient / image (skip duplicate root `<html>` solid bg & `background-clip: text`)
         let is_doc_root = params.doc.document_element() == ln.dom_node;
-        if !is_doc_root && !ln.style.has_mask_image && ln.style.background_color.a > 0 {
+        if !is_doc_root
+            && !ln.style.has_mask_image
+            && !ln.style.background_clip_text
+            && ln.style.background_color.a > 0
+        {
             painter.fill_rounded_rect(
                 sx,
                 sy,
@@ -192,7 +196,9 @@ fn paint_node_pass(
                 ln.style.background_color.with_opacity(opacity).to_rgba_array(),
             );
         }
-        if let Some(grad) = &ln.style.background_gradient {
+        if !ln.style.background_clip_text
+            && let Some(grad) = &ln.style.background_gradient
+        {
             let stops: Vec<(f32, [u8; 4])> = grad
                 .stops
                 .iter()
@@ -329,8 +335,11 @@ fn paint_node_pass(
         ];
         painter.stroke_rounded_border(sx, sy, sw, sh, radii, bwidths, bcolors);
 
-        // Focus ring on focused `<input>` / `<textarea>` / `<button>`
-        if ln.dom_node.is_some() && ln.dom_node == params.focused_node {
+        // Focus ring on focused `<input>` / `<textarea>` / `<button>` unless `outline: none`
+        if ln.dom_node.is_some()
+            && ln.dom_node == params.focused_node
+            && !ln.style.outline_none
+        {
             painter.stroke_rounded_border(
                 sx - 1.0,
                 sy - 1.0,
@@ -403,7 +412,23 @@ fn paint_node_pass(
             } else {
                 vp.y + run.baseline_y * z - params.scroll_y
             };
-            let col = run.style.color.with_opacity(opacity).to_rgba_array();
+            let col = if run.style.color.a == 0
+                && (run.style.background_clip_text || ln.style.background_clip_text)
+            {
+                // For `background-clip: text; color: transparent`, pick a visible stop from the gradient
+                let grad_opt = run
+                    .style
+                    .background_gradient
+                    .as_ref()
+                    .or(ln.style.background_gradient.as_ref());
+                grad_opt
+                    .and_then(|g| g.stops.iter().find(|(_, c)| c.a > 0 && (c.r > 20 || c.g > 20 || c.b > 20)))
+                    .or_else(|| grad_opt.and_then(|g| g.stops.first()))
+                    .map(|(_, c)| c.with_opacity(opacity).to_rgba_array())
+                    .unwrap_or([92, 62, 232, (255.0 * opacity).round() as u8])
+            } else {
+                run.style.color.with_opacity(opacity).to_rgba_array()
+            };
             if let Some((sdx, sdy, scol)) = run.style.text_shadow {
                 let sc = scol.with_opacity(opacity).to_rgba_array();
                 painter.draw_text(
@@ -461,18 +486,23 @@ fn paint_node_pass(
             paint_node_pass(painter, fonts, params, c, opacity, in_fixed_subtree);
         }
     } else {
+        let parent_supports_static_z = matches!(
+            ln.style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid
+        );
         let mut order: Vec<(i32, u8, usize)> = ln
             .children
             .iter()
             .enumerate()
             .map(|(i, c)| {
                 let is_pos = c.style.position != Position::Static;
-                let z_ord = if is_pos && c.style.has_z_index {
+                let z_applies = is_pos || parent_supports_static_z;
+                let z_ord = if z_applies && c.style.has_z_index {
                     c.style.z_index
                 } else {
                     effective_unscoped_pos_z(c, 0)
                 };
-                let layer: u8 = if is_pos && z_ord < 0 {
+                let layer: u8 = if z_applies && z_ord < 0 {
                     0
                 } else if z_ord > 0 {
                     5
@@ -592,7 +622,36 @@ fn paint_replaced_element(
         "img" => {
             let src = el.get_attr("src").unwrap_or("");
             if let Some(img) = params.images.get(src) {
-                painter.draw_image(cx, cy, cw, ch, radii, img, opacity);
+                let iw = img.width.max(1) as f32;
+                let ih = img.height.max(1) as f32;
+                match ln.style.object_fit {
+                    ferrum_css::ObjectFit::Contain | ferrum_css::ObjectFit::ScaleDown if cw > 0.5 && ch > 0.5 => {
+                        let mut scale = (cw / iw).min(ch / ih);
+                        if ln.style.object_fit == ferrum_css::ObjectFit::ScaleDown {
+                            scale = scale.min(z);
+                        }
+                        let dw = iw * scale;
+                        let dh = ih * scale;
+                        let dx = cx + (cw - dw) * 0.5;
+                        let dy = cy + (ch - dh) * 0.5;
+                        painter.push_clip(cx, cy, cw, ch);
+                        painter.draw_image(dx, dy, dw, dh, radii, img, opacity);
+                        painter.pop_clip();
+                    }
+                    ferrum_css::ObjectFit::Cover if cw > 0.5 && ch > 0.5 => {
+                        let scale = (cw / iw).max(ch / ih);
+                        let dw = iw * scale;
+                        let dh = ih * scale;
+                        let dx = cx + (cw - dw) * 0.5;
+                        let dy = cy + (ch - dh) * 0.5;
+                        painter.push_clip(cx, cy, cw, ch);
+                        painter.draw_image(dx, dy, dw, dh, radii, img, opacity);
+                        painter.pop_clip();
+                    }
+                    _ => {
+                        painter.draw_image(cx, cy, cw, ch, radii, img, opacity);
+                    }
+                }
             } else if cw >= 16.0 && ch >= 14.0 {
                 painter.fill_rounded_rect(cx, cy, cw, ch, radii, [226, 232, 240, 120]);
                 if let Some(alt) = el.get_attr("alt").filter(|a| !a.is_empty()) {
@@ -959,13 +1018,19 @@ fn hit_flow_recursive(
         return None;
     }
 
-    // Check children in reverse z-index / source order
+    // Check children in reverse z-index / source order (CSS Flexbox §5.4 & Grid §5.4:
+    // `z-index` also applies to static-positioned flex and grid items!)
+    let parent_supports_static_z = matches!(
+        ln.style.display,
+        Display::Flex | Display::InlineFlex | Display::Grid
+    );
     let mut order: Vec<(i32, usize)> = ln
         .children
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let z_ord = if c.style.position != Position::Static {
+            let z_applies = c.style.position != Position::Static || parent_supports_static_z;
+            let z_ord = if z_applies && c.style.has_z_index {
                 c.style.z_index
             } else {
                 0
@@ -979,6 +1044,10 @@ fn hit_flow_recursive(
         if let Some(hit) = hit_flow_recursive(&ln.children[idx], px, py, allow_fixed) {
             return Some(hit);
         }
+    }
+
+    if ln.style.pointer_events_none {
+        return None;
     }
 
     // Check inline text runs (great for inline `<a href>` links!)
@@ -1024,6 +1093,22 @@ fn enrich_hit(doc: &Document, hit_node: NodeId, offset_x: f32, offset_y: f32) ->
                 let itype = el.get_attr("type").unwrap_or("text");
                 if matches!(itype, "submit" | "button" | "reset" | "checkbox" | "radio") {
                     cursor_pointer = true;
+                }
+            } else if el.tag_name == "label" && form_input.is_none() {
+                // HTML `<label for="id">` or wrapping `<label><input></label>` forwards click focus!
+                if let Some(target_id) = el.get_attr("for") {
+                    if let Some(tid) = doc.get_element_by_id(target_id) {
+                        form_input = Some(tid);
+                    }
+                } else {
+                    for desc in doc.descendants(nid) {
+                        if let Some(del) = doc.as_element(desc)
+                            && matches!(del.tag_name.as_str(), "input" | "textarea" | "select")
+                        {
+                            form_input = Some(desc);
+                            break;
+                        }
+                    }
                 }
             }
         }

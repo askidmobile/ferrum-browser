@@ -156,6 +156,125 @@ fn run_google_probe() {
 
 #[test]
 #[ignore]
+fn run_yandex_market_probe() {
+    let t0 = Instant::now();
+    let (title, pending, css_cnt, img_cnt, _logs, errs, _) =
+        load_and_settle("https://market.yandex.ru/", "13_yandex_market.png", 1280, 840, 20, 25, false);
+    println!(
+        "YandexMarket: title='{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+        t0.elapsed().as_secs_f32(),
+        errs.len()
+    );
+    for (i, e) in errs.iter().enumerate() {
+        println!("  [JS ERR #{i}] {e}");
+    }
+}
+
+#[test]
+#[ignore]
+fn run_ya_and_alice_probe() {
+    for (name, url, png, expect_zero_errs) in [
+        ("ya", "https://ya.ru/?nr=1&redirect_ts=1797067267.00000", "20_ya_ru.png", false),
+        ("alice", "https://alice.yandex.ru/?utm_source=yandex&utm_campaign=morda_search_alice&utm_medium=interface&theme=serp", "21_alice.png", true),
+    ] {
+        let t0 = Instant::now();
+        let mut win = PlatformWindow::new_headless(WindowConfig {
+            title: String::from(name),
+            width: 1280,
+            height: 840,
+            dark_mode: true,
+        });
+        let mut app = BrowserApp::new(1280, 840, Some(url));
+        let mut settled = 0usize;
+        loop {
+            app.tick(&mut win);
+            if app.needs_redraw {
+                app.render_and_present(&mut win);
+            }
+            if !app.cur_tab().is_loading() {
+                settled += 1;
+                if settled >= 25 {
+                    break;
+                }
+            }
+            if t0.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        app.render_and_present(&mut win);
+        save_painter_png(&app, png);
+
+        let tab = app.cur_tab();
+        let errs: Vec<String> = tab
+            .js
+            .as_ref()
+            .map(|j| {
+                j.console
+                    .iter()
+                    .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                    .map(|c| c.text.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "=== {name}: title='{}' | elapsed={:.2}s | stylesheets={} | imgs={} | js_errs={} ===",
+            tab.title,
+            t0.elapsed().as_secs_f32(),
+            tab.stylesheets.len(),
+            tab.images.len(),
+            errs.len()
+        );
+        for (i, e) in errs.iter().take(10).enumerate() {
+            println!("  [JS ERR #{i}] {e}");
+        }
+        if expect_zero_errs {
+            assert_eq!(errs.len(), 0, "{name} must load with zero JS console errors");
+        }
+        // Verify primary text input / textarea is hit-testable & focusable!
+        if let (Some(doc), Some(lt)) = (tab.doc(), &tab.layout) {
+            fn find_text_input(
+                doc: &ferrum_html::Document,
+                ln: &ferrum_layout::LayoutNode,
+            ) -> Option<ferrum_layout::Rect> {
+                if let Some(id) = ln.dom_node
+                    && let Some(el) = doc.as_element(id)
+                {
+                    let is_text = el.tag_name == "textarea"
+                        || (el.tag_name == "input"
+                            && !matches!(
+                                el.get_attr("type").unwrap_or("text"),
+                                "hidden" | "radio" | "checkbox" | "submit" | "button"
+                            ));
+                    let bb = ln.dims.border_box();
+                    if is_text && bb.width >= 40.0 && bb.height >= 16.0 {
+                        return Some(bb);
+                    }
+                }
+                for c in &ln.children {
+                    if let Some(bb) = find_text_input(doc, c) {
+                        return Some(bb);
+                    }
+                }
+                None
+            }
+            let bb = find_text_input(doc, &lt.root)
+                .unwrap_or_else(|| panic!("{name} must have a visible text input/textarea"));
+            let vp = ferrum_layout::Rect { x: 0.0, y: 112.0, width: 1268.0, height: 728.0 };
+            let hit = tab
+                .hit_test(vp, vp.x + bb.x + bb.width * 0.5, vp.y + bb.y + bb.height * 0.5)
+                .unwrap_or_else(|| panic!("{name} text input must be hittable"));
+            assert!(
+                hit.form_input.is_some(),
+                "{name} click on text input center must resolve form_input (got {:?})",
+                hit.node
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn run_acid2_only() {
     let t0 = Instant::now();
     let (title, pending, css_cnt, img_cnt, _logs, errs, _) = load_and_settle(
@@ -283,6 +402,8 @@ fn run_visual_and_standards_audit() {
         ("https://css3test.com/", "16_css3test.png", 25, 50, false),
         ("https://www.rust-lang.org/", "17_rust_lang.png", 20, 15, false),
         ("https://www.google.com/", "19_google.png", 20, 25, false),
+        ("https://ya.ru/?nr=1&redirect_ts=1797067267.00000", "20_ya_ru.png", 20, 25, false),
+        ("https://alice.yandex.ru/?utm_source=yandex&utm_campaign=morda_search_alice&utm_medium=interface&theme=serp", "21_alice.png", 20, 25, false),
     ];
 
     for &(url, png, wait_s, ticks, real_win) in targets {

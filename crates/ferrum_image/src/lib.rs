@@ -6,6 +6,8 @@ pub mod gif;
 pub mod jpeg;
 pub mod png;
 pub mod svg;
+#[cfg(windows)]
+pub mod wic;
 
 #[derive(Debug, Clone)]
 pub struct RgbaImage {
@@ -112,6 +114,21 @@ pub fn decode_image(bytes: &[u8]) -> Result<RgbaImage, String> {
         }
     }
 
+    // Native Windows WIC fallback for modern formats (WebP `RIFF....WEBP`, AVIF, JPEG XL, HEIF, TIFF)
+    #[cfg(windows)]
+    {
+        let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+        let is_isobmff = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+        let is_tiff = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
+        let is_jxl = bytes.starts_with(&[0xFF, 0x0A])
+            || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0CJXL \r\n\x87\n");
+        if is_webp || is_isobmff || is_tiff || is_jxl {
+            if let Ok(img) = wic::decode_via_wic(bytes) {
+                return Ok(img);
+            }
+        }
+    }
+
     Err(String::from("Unrecognized or unsupported image format"))
 }
 
@@ -158,5 +175,19 @@ mod tests {
         assert_eq!(img.width, 1);
         assert_eq!(img.height, 1);
         assert_eq!(img.get_pixel(0, 0), [255, 0, 0, 255]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_webp_1x1_wic_decode() {
+        // Minimal valid 1x1 lossless WebP (RIFF....WEBPVP8L)
+        let webp_bytes: &[u8] = &[
+            0x52, 0x49, 0x46, 0x46, 0x1A, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+            0x38, 0x4C, 0x0D, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11,
+            0x11, 0x88, 0x88, 0xFE, 0x07, 0x00,
+        ];
+        let img = decode_image(webp_bytes).expect("Windows WIC should decode lossless WebP");
+        assert_eq!(img.width, 1);
+        assert_eq!(img.height, 1);
     }
 }

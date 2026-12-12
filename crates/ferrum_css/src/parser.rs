@@ -154,7 +154,18 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
                     };
                     parse_rules_into(block_inner, Some(&combined), sheet);
                 } else if lower_hdr.starts_with("@supports") {
-                    parse_rules_into(block_inner, media, sheet);
+                    let cond = lower_hdr.trim_start_matches("@supports").trim();
+                    // Skip `@supports not (...)` fallback blocks for features Ferrum supports
+                    let skip_not = cond.starts_with("not")
+                        && (cond.contains("display")
+                            || cond.contains("aspect-ratio")
+                            || cond.contains("grid")
+                            || cond.contains("flex")
+                            || cond.contains("overflow")
+                            || cond.contains("gap"));
+                    if !skip_not {
+                        parse_rules_into(block_inner, media, sheet);
+                    }
                 } else if lower_hdr.starts_with("@font-face") {
                     let decls = parse_declarations(block_inner);
                     let mut fam = None;

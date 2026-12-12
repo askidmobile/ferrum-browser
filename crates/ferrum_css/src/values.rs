@@ -535,16 +535,20 @@ fn parse_calc_expr(expr: &str, ctx: UnitContext) -> Option<LengthVal> {
                 break;
             }
         }
-        if let Some((lhs, rhs)) = t.split_once('*') {
+        if let Some((lhs, rhs)) = split_top_level_op(t, b'*') {
             if let Ok(mult) = rhs.trim().parse::<f32>() {
                 add_dim_term(lhs, sgn * mult, ctx, &mut px_total, &mut pct_total)?;
             } else if let Ok(mult) = lhs.trim().parse::<f32>() {
                 add_dim_term(rhs, sgn * mult, ctx, &mut px_total, &mut pct_total)?;
+            } else {
+                return None;
             }
-        } else if let Some((lhs, rhs)) = t.split_once('/') {
+        } else if let Some((lhs, rhs)) = split_top_level_op(t, b'/') {
             let div = rhs.trim().parse::<f32>().ok()?;
             if div.abs() > 1e-6 {
                 add_dim_term(lhs, sgn / div, ctx, &mut px_total, &mut pct_total)?;
+            } else {
+                return None;
             }
         } else {
             add_dim_term(t, sgn, ctx, &mut px_total, &mut pct_total)?;
@@ -561,6 +565,19 @@ fn parse_calc_expr(expr: &str, ctx: UnitContext) -> Option<LengthVal> {
     }
 }
 
+fn split_top_level_op(s: &str, op: u8) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            c if c == op && depth == 0 => return Some((&s[..i], &s[i + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn add_dim_term(
     s: &str,
     scale: f32,
@@ -569,12 +586,11 @@ fn add_dim_term(
     pct: &mut f32,
 ) -> Option<()> {
     let trimmed = s.trim();
-    let parsed = if let Some(inner) = trimmed
-        .strip_prefix("calc(")
-        .or_else(|| trimmed.strip_prefix("CALC("))
-        .and_then(|x| x.strip_suffix(')'))
-    {
+    let lower = trimmed.to_ascii_lowercase();
+    let parsed = if let Some(inner) = lower.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
         parse_calc_expr(inner, ctx)?
+    } else if lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(") {
+        parse_length(trimmed, ctx)?
     } else if let Some(inner) = trimmed
         .strip_prefix('(')
         .and_then(|x| x.strip_suffix(')'))

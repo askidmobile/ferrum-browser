@@ -169,7 +169,19 @@ impl CspPolicy {
             let name = tokens[0].to_ascii_lowercase();
             let sources: Vec<String> = tokens[1..]
                 .iter()
-                .map(|s| s.to_ascii_lowercase())
+                .map(|s| {
+                    // Preserve exact base64 case for `'nonce-...'` and `'sha256-...'` / `'sha384-...'` / `'sha512-...'`
+                    let low = s.to_ascii_lowercase();
+                    if low.starts_with("'nonce-")
+                        || low.starts_with("'sha256-")
+                        || low.starts_with("'sha384-")
+                        || low.starts_with("'sha512-")
+                    {
+                        (*s).to_owned()
+                    } else {
+                        low
+                    }
+                })
                 .collect();
             directives.entry(name).or_insert(sources);
         }
@@ -180,20 +192,69 @@ impl CspPolicy {
     }
 
     fn effective_sources(&self, directive: &str) -> Option<&[String]> {
-        self.directives
-            .get(directive)
+        let primary = match directive {
+            "script-src" => self
+                .directives
+                .get("script-src-elem")
+                .or_else(|| self.directives.get("script-src")),
+            "style-src" => self
+                .directives
+                .get("style-src-elem")
+                .or_else(|| self.directives.get("style-src")),
+            other => self.directives.get(other),
+        };
+        primary
             .or_else(|| self.directives.get("default-src"))
             .map(Vec::as_slice)
     }
 
+    fn matches_nonce(srcs: &[String], nonce: Option<&str>) -> bool {
+        let Some(n) = nonce.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        srcs.iter().any(|s| {
+            if let Some(inner) = s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+                if inner.len() > 6 && inner[..6].eq_ignore_ascii_case("nonce-") {
+                    return &inner[6..] == n;
+                }
+            }
+            false
+        })
+    }
+
     pub fn allows_inline_script(&self) -> bool {
+        self.allows_inline_script_with_nonce(None)
+    }
+
+    pub fn allows_inline_script_with_nonce(&self, nonce: Option<&str>) -> bool {
         let Some(srcs) = self.effective_sources("script-src") else {
             return true;
         };
         if srcs.iter().any(|s| s == "'none'") {
             return false;
         }
+        if Self::matches_nonce(srcs, nonce) {
+            return true;
+        }
         srcs.iter().any(|s| s == "'unsafe-inline'")
+    }
+
+    pub fn allows_script_url_with_nonce(
+        &self,
+        page_url: &Url,
+        target: &Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        let Some(srcs) = self.effective_sources("script-src") else {
+            return true;
+        };
+        if srcs.iter().any(|s| s == "'none'") {
+            return false;
+        }
+        if Self::matches_nonce(srcs, nonce) {
+            return true;
+        }
+        self.allows_url("script-src", page_url, target)
     }
 
     pub fn allows_eval(&self) -> bool {
@@ -226,18 +287,31 @@ impl CspPolicy {
                 }
             }
             if let Some(wild_host) = expr.strip_prefix("*.") {
+                let wild_host = wild_host.split('/').next().unwrap_or(wild_host);
+                let wild_host = wild_host.split(':').next().unwrap_or(wild_host);
                 if target.host == wild_host || target.host.ends_with(&format!(".{wild_host}")) {
                     return true;
                 }
-            } else if expr.contains("://") {
-                if let Ok(u) = Url::parse(expr)
-                    && u.scheme == target.scheme
-                    && u.host == target.host
-                {
+            } else if let Some((scheme_part, rest)) = expr.split_once("://") {
+                if target.scheme == scheme_part {
+                    let host_port = rest.split('/').next().unwrap_or("");
+                    let host_expr = host_port.split(':').next().unwrap_or("");
+                    if let Some(wild_host) = host_expr.strip_prefix("*.") {
+                        if target.host == wild_host
+                            || target.host.ends_with(&format!(".{wild_host}"))
+                        {
+                            return true;
+                        }
+                    } else if target.host == host_expr {
+                        return true;
+                    }
+                }
+            } else if !expr.starts_with('\'') {
+                let host_port = expr.split('/').next().unwrap_or("");
+                let host_expr = host_port.split(':').next().unwrap_or("");
+                if target.host == host_expr {
                     return true;
                 }
-            } else if !expr.starts_with('\'') && target.host == *expr {
-                return true;
             }
         }
         false

@@ -83,6 +83,8 @@ pub struct Tab {
     pub styles: HashMap<NodeId, ComputedStyle>,
     pub images: HashMap<String, RgbaImage>,
     fetched_bg_urls: HashSet<String>,
+    fetched_css_urls: HashSet<String>,
+    next_dynamic_style_order: usize,
     pending_webfonts: Vec<(String, Vec<u8>)>,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
     pub layout: Option<LayoutTree>,
@@ -152,6 +154,8 @@ impl Tab {
             styles: HashMap::new(),
             images: HashMap::new(),
             fetched_bg_urls: HashSet::new(),
+            fetched_css_urls: HashSet::new(),
+            next_dynamic_style_order: 10_000,
             pending_webfonts: Vec::new(),
             svg_cache: HashMap::new(),
             layout: None,
@@ -442,6 +446,8 @@ impl Tab {
         self.external_stylesheets.clear();
         self.stylesheets.clear();
         self.fetched_bg_urls.clear();
+        self.fetched_css_urls.clear();
+        self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
 
         let doc = parse_html(&html);
@@ -478,6 +484,7 @@ impl Tab {
                                     .unwrap_or(true);
                                 if allowed {
                                     style_order += 1;
+                                    self.fetched_css_urls.insert(u.to_string());
                                     external_css.push((style_order, u));
                                 }
                             }
@@ -495,6 +502,7 @@ impl Tab {
                                     .unwrap_or(true);
                                 if allowed {
                                     style_order += 1;
+                                    self.fetched_css_urls.insert(u.to_string());
                                     external_css.push((style_order, u));
                                 }
                             }
@@ -510,11 +518,12 @@ impl Tab {
                         || stype.contains("ecmascript")
                         || stype == "module";
                     if is_js {
+                        let nonce = el.get_attr("nonce");
                         if let Some(src) = el.get_attr("src") {
                             if let Ok(u) = resolve_base.join(src) {
                                 let allowed = csp
                                     .as_ref()
-                                    .map(|p| p.allows_url("script-src", &final_url, &u))
+                                    .map(|p| p.allows_script_url_with_nonce(&final_url, &u, nonce))
                                     .unwrap_or(true);
                                 if allowed {
                                     scripts.push((nid, Some(u), String::new()));
@@ -524,7 +533,7 @@ impl Tab {
                             let code = doc.text_content(nid);
                             let allowed = csp
                                 .as_ref()
-                                .map(|p| p.allows_inline_script())
+                                .map(|p| p.allows_inline_script_with_nonce(nonce))
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
                                 scripts.push((nid, None, code));
@@ -1096,6 +1105,35 @@ impl Tab {
             }
         }
 
+        // Scan DOM for dynamically inserted `<link rel="stylesheet">` elements (e.g. SPA / Alice critical CSS loader)
+        let mut pending_css_fetches: Vec<(usize, Url)> = Vec::new();
+        for nid in js.doc.descendants(js.doc.root()) {
+            if is_inside_inert_subtree(&js.doc, nid, self.js_enabled) {
+                continue;
+            }
+            if let Some(el) = js.doc.as_element(nid)
+                && el.tag_name == "link"
+                && el
+                    .get_attr("rel")
+                    .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                && let Some(href) = el.get_attr("href")
+                && let Ok(u) = self.resolve_base_url.join(href)
+            {
+                let key = u.to_string();
+                if self.fetched_css_urls.len() < 64 && self.fetched_css_urls.insert(key) {
+                    let allowed = self
+                        .csp
+                        .as_ref()
+                        .map(|p| p.allows_url("style-src", &self.url, &u))
+                        .unwrap_or(true);
+                    if allowed {
+                        self.next_dynamic_style_order += 1;
+                        pending_css_fetches.push((self.next_dynamic_style_order, u));
+                    }
+                }
+            }
+        }
+
         let tree = build_layout_tree(LayoutContext {
             doc: &js.doc,
             styles: &self.styles,
@@ -1117,6 +1155,12 @@ impl Tab {
             self.scroll_to_fragment(&frag);
         }
         let referrer = self.url.clone();
+        for (order_idx, css_url) in pending_css_fetches {
+            self.spawn_net_task(
+                HttpRequest::subresource_get(css_url, &referrer),
+                NetResourceKind::Stylesheet { order_idx },
+            );
+        }
         for (family, font_url) in pending_font_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(font_url, &referrer),
@@ -1665,50 +1709,66 @@ impl Tab {
         if let Some(fid) = self.interaction.focused {
             let mut submit_form = None;
             let mut handled = false;
-            if let Some(js) = &mut self.js
-                && let Some(el) = js.doc.as_element_mut(fid)
-            {
-                match key {
-                    Key::Backspace => {
-                        el.input_value.pop();
-                        handled = true;
-                    }
-                    Key::Enter if el.tag_name == "textarea" => {
-                        el.input_value.push('\n');
-                        handled = true;
-                    }
-                    Key::Enter if el.tag_name == "input" => {
-                        submit_form = find_enclosing_form(&js.doc, fid);
-                        handled = true;
-                    }
-                    Key::Char('c') if mods.ctrl => {
-                        if !el.input_value.is_empty() {
-                            let _ = Clipboard::set_text(&el.input_value);
-                        }
-                        return true;
-                    }
-                    Key::Char('v') if mods.ctrl => {
-                        if let Some(clip) = Clipboard::get_text() {
-                            el.input_value.push_str(&clip);
+            if let Some(js) = &mut self.js {
+                let is_search_textarea_enter = key == Key::Enter
+                    && !mods.shift
+                    && js.doc.as_element(fid).is_some_and(|el| {
+                        el.tag_name == "textarea"
+                            && (el.get_attr("role") == Some("combobox")
+                                || el.get_attr("rows") == Some("1"))
+                    });
+                let enclosing_form = if key == Key::Enter {
+                    find_enclosing_form(&js.doc, fid)
+                } else {
+                    None
+                };
+                if let Some(el) = js.doc.as_element_mut(fid) {
+                    match key {
+                        Key::Backspace => {
+                            el.input_value.pop();
                             handled = true;
                         }
+                        Key::Enter if el.tag_name == "textarea" => {
+                            if is_search_textarea_enter && enclosing_form.is_some() {
+                                submit_form = enclosing_form;
+                            } else {
+                                el.input_value.push('\n');
+                            }
+                            handled = true;
+                        }
+                        Key::Enter if el.tag_name == "input" => {
+                            submit_form = enclosing_form;
+                            handled = true;
+                        }
+                        Key::Char('c') if mods.ctrl => {
+                            if !el.input_value.is_empty() {
+                                let _ = Clipboard::set_text(&el.input_value);
+                            }
+                            return true;
+                        }
+                        Key::Char('v') if mods.ctrl => {
+                            if let Some(clip) = Clipboard::get_text() {
+                                el.input_value.push_str(&clip);
+                                handled = true;
+                            }
+                        }
+                        Key::Escape => {
+                            self.interaction.focused = None;
+                            handled = true;
+                        }
+                        _ => {}
                     }
-                    Key::Escape => {
-                        self.interaction.focused = None;
-                        handled = true;
+                    if handled && submit_form.is_none() {
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(fid),
+                            DomEventInit {
+                                event_type: String::from("input"),
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
                     }
-                    _ => {}
-                }
-                if handled && submit_form.is_none() {
-                    let _ = dispatch_dom_event(
-                        js,
-                        Some(fid),
-                        DomEventInit {
-                            event_type: String::from("input"),
-                            bubbles: true,
-                            ..Default::default()
-                        },
-                    );
                 }
             }
             if let Some(form_id) = submit_form {
