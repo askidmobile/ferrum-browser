@@ -2,6 +2,7 @@
 //! HTML Table (`colspan` & auto-column sizing), Floats, and `relative`/`absolute`/`fixed` positioning.
 
 use crate::box_model::*;
+use crate::first_srcset_url;
 use ferrum_css::*;
 use ferrum_html::{Document, NodeId, NodeKind};
 use ferrum_image::RgbaImage;
@@ -389,7 +390,12 @@ fn intrinsic_replaced_size(
         }
         "img" => {
             let src = el.get_attr("src").unwrap_or("");
-            if let Some(img) = ctx.images.get(src) {
+            let img_opt = ctx.images.get(src).or_else(|| {
+                el.get_attr("srcset")
+                    .and_then(first_srcset_url)
+                    .and_then(|u| ctx.images.get(u))
+            });
+            if let Some(img) = img_opt {
                 (img.width as f32, img.height as f32)
             } else {
                 let aw = el

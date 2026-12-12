@@ -10,8 +10,8 @@ use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_image::{decode_image, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, hit_test_webpage, paint_webpage, HitResult, LayoutContext, LayoutTree,
-    PaintWebpageParams, Rect, SearchMatch,
+    build_layout_tree, first_srcset_url, hit_test_webpage, paint_webpage, HitResult, LayoutContext,
+    LayoutTree, PaintWebpageParams, Rect, SearchMatch,
 };
 use ferrum_net::{
     extract_attachment_filename, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url,
@@ -84,6 +84,8 @@ pub struct Tab {
     pub images: HashMap<String, RgbaImage>,
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<String>,
+    fetched_img_urls: HashSet<String>,
+    fetched_script_urls: HashSet<String>,
     next_dynamic_style_order: usize,
     pending_webfonts: Vec<(String, Vec<u8>)>,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
@@ -155,6 +157,8 @@ impl Tab {
             images: HashMap::new(),
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
+            fetched_img_urls: HashSet::new(),
+            fetched_script_urls: HashSet::new(),
             next_dynamic_style_order: 10_000,
             pending_webfonts: Vec::new(),
             svg_cache: HashMap::new(),
@@ -447,6 +451,9 @@ impl Tab {
         self.stylesheets.clear();
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
+        self.fetched_img_urls.clear();
+        self.fetched_script_urls.clear();
+        self.interaction.focused = None;
         self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
 
@@ -462,6 +469,7 @@ impl Tab {
         let mut scripts: Vec<(NodeId, Option<Url>, String)> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut favicon_url: Option<Url> = None;
+        let mut autofocus_node: Option<NodeId> = None;
 
         for nid in doc.descendants(doc.root()) {
             if is_inside_inert_subtree(&doc, nid, self.js_enabled) {
@@ -526,6 +534,7 @@ impl Tab {
                                     .map(|p| p.allows_script_url_with_nonce(&final_url, &u, nonce))
                                     .unwrap_or(true);
                                 if allowed {
+                                    self.fetched_script_urls.insert(u.to_string());
                                     scripts.push((nid, Some(u), String::new()));
                                 }
                             }
@@ -542,7 +551,12 @@ impl Tab {
                     }
                 }
                 "img" => {
-                    if let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty()) {
+                    let raw_src_opt = el
+                        .get_attr("src")
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| el.get_attr("srcset").and_then(first_srcset_url));
+                    if let Some(src) = raw_src_opt {
+                        self.fetched_img_urls.insert(src.to_owned());
                         if let Ok(u) = resolve_base.join(src) {
                             let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
                                 && csp
@@ -563,8 +577,20 @@ impl Tab {
                         }
                     }
                 }
+                "input" | "textarea" => {
+                    if autofocus_node.is_none()
+                        && el.get_attr("autofocus").is_some()
+                        && el
+                            .get_attr("type")
+                            .map(|t| !t.eq_ignore_ascii_case("hidden"))
+                            .unwrap_or(true)
+                    {
+                        autofocus_node = Some(nid);
+                    }
+                }
                 "object" => {
                     if let Some(data) = el.get_attr("data").filter(|s| !s.trim().is_empty()) {
+                        self.fetched_img_urls.insert(data.to_owned());
                         if let Ok(u) = resolve_base.join(data) {
                             if u.scheme == "data" {
                                 if let Ok(resp) = self.http.send(HttpRequest::get(u))
@@ -625,6 +651,14 @@ impl Tab {
                     ..Default::default()
                 },
             );
+        }
+
+        if rt.focus_changed {
+            rt.focus_changed = false;
+            self.interaction.focused = rt.focused_node;
+        } else if let Some(af) = autofocus_node {
+            self.interaction.focused = Some(af);
+            rt.focused_node = Some(af);
         }
 
         self.title = rt
@@ -796,6 +830,12 @@ impl Tab {
                         let code = resp.text();
                         if let Some(js) = &mut self.js {
                             let _ = js.eval_script(&code);
+                            if js.focus_changed {
+                                js.focus_changed = false;
+                                self.interaction.focused = js.focused_node;
+                                self.needs_style_and_layout = true;
+                                self.needs_repaint = true;
+                            }
                             if js.dom_mutated {
                                 js.dom_mutated = false;
                                 self.needs_style_and_layout = true;
@@ -803,16 +843,57 @@ impl Tab {
                         }
                     }
                 }
-                (NetResourceKind::Image { raw_src }, Ok(resp)) => {
-                    self.record_net_log(&msg.req_method, &resp);
-                    if resp.status < 400
-                        && let Ok(img) = decode_image(&resp.body)
-                    {
-                        if let Some(js) = &mut self.js {
-                            js.images.insert(raw_src.clone(), img.clone());
+                (NetResourceKind::Image { raw_src }, img_res) => {
+                    let mut decoded_ok = false;
+                    if let Ok(resp) = img_res {
+                        self.record_net_log(&msg.req_method, &resp);
+                        if resp.status < 400
+                            && let Ok(img) = decode_image(&resp.body)
+                        {
+                            if let Some(js) = &mut self.js {
+                                js.images.insert(raw_src.clone(), img.clone());
+                            }
+                            self.images.insert(raw_src.clone(), img);
+                            self.needs_style_and_layout = true;
+                            self.needs_repaint = true;
+                            decoded_ok = true;
                         }
-                        self.images.insert(raw_src, img);
-                        self.needs_style_and_layout = true;
+                    }
+                    if self.js_enabled
+                        && let Some(js) = &mut self.js
+                    {
+                        let targets: Vec<NodeId> = js
+                            .doc
+                            .descendants(js.doc.root())
+                            .into_iter()
+                            .filter(|&nid| {
+                                js.doc.as_element(nid).is_some_and(|el| {
+                                    el.tag_name == "img"
+                                        && (el.get_attr("src") == Some(raw_src.as_str())
+                                            || el
+                                                .get_attr("srcset")
+                                                .and_then(first_srcset_url)
+                                                == Some(raw_src.as_str()))
+                                })
+                            })
+                            .collect();
+                        let ev_name = if decoded_ok { "load" } else { "error" };
+                        for tid in targets {
+                            let _ = dispatch_dom_event(
+                                js,
+                                Some(tid),
+                                DomEventInit {
+                                    event_type: String::from(ev_name),
+                                    bubbles: false,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        if js.dom_mutated {
+                            js.dom_mutated = false;
+                            self.needs_style_and_layout = true;
+                            self.needs_repaint = true;
+                        }
                     }
                 }
                 (NetResourceKind::WebFont { family }, Ok(resp)) => {
@@ -857,6 +938,14 @@ impl Tab {
                 let orig = js.base_url.origin();
                 storage.save_origin_local_storage(&orig, &js.local_storage);
                 js.local_storage_dirty = false;
+            }
+            if js.focus_changed {
+                js.focus_changed = false;
+                if self.interaction.focused != js.focused_node {
+                    self.interaction.focused = js.focused_node;
+                    self.needs_style_and_layout = true;
+                    self.needs_repaint = true;
+                }
             }
             if js.dom_mutated {
                 js.dom_mutated = false;
@@ -1105,32 +1194,127 @@ impl Tab {
             }
         }
 
-        // Scan DOM for dynamically inserted `<link rel="stylesheet">` elements (e.g. SPA / Alice critical CSS loader)
+        // Scan DOM for dynamically inserted `<link rel="stylesheet">`, `<img>`, `<object>`, and `<script src>` elements
         let mut pending_css_fetches: Vec<(usize, Url)> = Vec::new();
+        let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
+        let mut pending_script_fetches: Vec<Url> = Vec::new();
         for nid in js.doc.descendants(js.doc.root()) {
             if is_inside_inert_subtree(&js.doc, nid, self.js_enabled) {
                 continue;
             }
-            if let Some(el) = js.doc.as_element(nid)
-                && el.tag_name == "link"
-                && el
-                    .get_attr("rel")
-                    .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
-                && let Some(href) = el.get_attr("href")
-                && let Ok(u) = self.resolve_base_url.join(href)
-            {
-                let key = u.to_string();
-                if self.fetched_css_urls.len() < 64 && self.fetched_css_urls.insert(key) {
-                    let allowed = self
-                        .csp
-                        .as_ref()
-                        .map(|p| p.allows_url("style-src", &self.url, &u))
-                        .unwrap_or(true);
-                    if allowed {
-                        self.next_dynamic_style_order += 1;
-                        pending_css_fetches.push((self.next_dynamic_style_order, u));
+            let Some(el) = js.doc.as_element(nid) else {
+                continue;
+            };
+            match el.tag_name.as_str() {
+                "link" => {
+                    if el
+                        .get_attr("rel")
+                        .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                        && let Some(href) = el.get_attr("href")
+                        && let Ok(u) = self.resolve_base_url.join(href)
+                    {
+                        let key = u.to_string();
+                        if self.fetched_css_urls.len() < 64 && self.fetched_css_urls.insert(key) {
+                            let allowed = self
+                                .csp
+                                .as_ref()
+                                .map(|p| p.allows_url("style-src", &self.url, &u))
+                                .unwrap_or(true);
+                            if allowed {
+                                self.next_dynamic_style_order += 1;
+                                pending_css_fetches.push((self.next_dynamic_style_order, u));
+                            }
+                        }
                     }
                 }
+                "img" => {
+                    let raw_src_opt = el
+                        .get_attr("src")
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| el.get_attr("srcset").and_then(first_srcset_url));
+                    if let Some(raw_src) = raw_src_opt
+                        && !self.images.contains_key(raw_src)
+                        && self.fetched_img_urls.len() < 160
+                        && self.fetched_img_urls.insert(raw_src.to_owned())
+                    {
+                        let parsed = if raw_src.starts_with("data:") {
+                            Url::parse(raw_src).ok()
+                        } else {
+                            self.resolve_base_url.join(raw_src).ok()
+                        };
+                        if let Some(u) = parsed {
+                            let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                                && self
+                                    .csp
+                                    .as_ref()
+                                    .map(|p| p.allows_url("img-src", &self.url, &u))
+                                    .unwrap_or(true);
+                            if allowed {
+                                if u.scheme == "data" {
+                                    if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                        && let Ok(img) = decode_image(&resp.body)
+                                    {
+                                        js.images.insert(raw_src.to_owned(), img.clone());
+                                        self.images.insert(raw_src.to_owned(), img);
+                                    }
+                                } else {
+                                    pending_img_fetches.push((raw_src.to_owned(), u));
+                                }
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    if let Some(data) = el.get_attr("data").filter(|s| !s.trim().is_empty())
+                        && !self.images.contains_key(data)
+                        && self.fetched_img_urls.len() < 160
+                        && self.fetched_img_urls.insert(data.to_owned())
+                        && let Ok(u) = self.resolve_base_url.join(data)
+                    {
+                        if u.scheme == "data" {
+                            if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                && resp
+                                    .content_type()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .starts_with("image/")
+                                && let Ok(img) = decode_image(&resp.body)
+                            {
+                                js.images.insert(data.to_owned(), img.clone());
+                                self.images.insert(data.to_owned(), img);
+                            }
+                        } else if matches!(u.scheme.as_str(), "http" | "https") {
+                            pending_img_fetches.push((data.to_owned(), u));
+                        }
+                    }
+                }
+                "script" if self.js_enabled => {
+                    let stype = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+                    let is_js = stype.is_empty()
+                        || stype.contains("javascript")
+                        || stype.contains("ecmascript")
+                        || stype == "module";
+                    if is_js
+                        && let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
+                        && let Ok(u) = self.resolve_base_url.join(src)
+                    {
+                        let key = u.to_string();
+                        if self.fetched_script_urls.len() < 64
+                            && self.fetched_script_urls.insert(key)
+                        {
+                            let nonce = el.get_attr("nonce");
+                            let allowed = self
+                                .csp
+                                .as_ref()
+                                .map(|p| p.allows_script_url_with_nonce(&self.url, &u, nonce))
+                                .unwrap_or(true);
+                            if allowed {
+                                pending_script_fetches.push(u);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -1171,6 +1355,18 @@ impl Tab {
             self.spawn_net_task(
                 HttpRequest::subresource_get(img_url, &referrer),
                 NetResourceKind::Image { raw_src },
+            );
+        }
+        for (raw_src, img_url) in pending_img_fetches {
+            self.spawn_net_task(
+                HttpRequest::subresource_get(img_url, &referrer),
+                NetResourceKind::Image { raw_src },
+            );
+        }
+        for script_url in pending_script_fetches {
+            self.spawn_net_task(
+                HttpRequest::subresource_get(script_url, &referrer),
+                NetResourceKind::ExternalScript,
             );
         }
     }
@@ -1270,7 +1466,13 @@ impl Tab {
         }
     }
 
-    pub fn paint(&mut self, painter: &mut Painter, fonts: &mut FontSystem, vp_rect: Rect) {
+    pub fn paint(
+        &mut self,
+        painter: &mut Painter,
+        fonts: &mut FontSystem,
+        vp_rect: Rect,
+        caret_visible: bool,
+    ) {
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
 
@@ -1289,6 +1491,7 @@ impl Tab {
                     scroll_y: self.scroll_y,
                     zoom: self.zoom,
                     focused_node: self.interaction.focused,
+                    caret_visible,
                     search_matches: &self.search_matches,
                     active_match_idx: self.active_match,
                     selection_rects: &self.sel_rects,
@@ -1463,11 +1666,56 @@ impl Tab {
                 self.sel_anchor_page = Some(page_pt);
             }
 
+            let prev_focus = self.interaction.focused;
             let next_focus = hit.as_ref().and_then(|h| h.form_input);
-            if self.interaction.focused != next_focus {
+            if prev_focus != next_focus {
                 self.interaction.focused = next_focus;
                 self.needs_style_and_layout = true;
                 self.needs_repaint = true;
+                if let Some(js) = &mut self.js {
+                    js.focused_node = next_focus;
+                    js.focus_changed = false;
+                    if let Some(pf) = prev_focus {
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(pf),
+                            DomEventInit {
+                                event_type: String::from("blur"),
+                                bubbles: false,
+                                ..Default::default()
+                            },
+                        );
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(pf),
+                            DomEventInit {
+                                event_type: String::from("focusout"),
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    if let Some(nf) = next_focus {
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(nf),
+                            DomEventInit {
+                                event_type: String::from("focus"),
+                                bubbles: false,
+                                ..Default::default()
+                            },
+                        );
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(nf),
+                            DomEventInit {
+                                event_type: String::from("focusin"),
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
             }
             self.interaction.active = hit.as_ref().map(|h| h.node);
         }
@@ -1498,6 +1746,13 @@ impl Tab {
                     ..Default::default()
                 },
             );
+            if js.focus_changed {
+                js.focus_changed = false;
+                if self.interaction.focused != js.focused_node {
+                    self.interaction.focused = js.focused_node;
+                    self.needs_style_and_layout = true;
+                }
+            }
             if js.dom_mutated {
                 js.dom_mutated = false;
                 self.needs_style_and_layout = true;
@@ -1579,6 +1834,13 @@ impl Tab {
                 );
             }
 
+            if js.focus_changed {
+                js.focus_changed = false;
+                if self.interaction.focused != js.focused_node {
+                    self.interaction.focused = js.focused_node;
+                    self.needs_style_and_layout = true;
+                }
+            }
             if js.dom_mutated {
                 js.dom_mutated = false;
                 self.needs_style_and_layout = true;
@@ -1722,6 +1984,7 @@ impl Tab {
                 } else {
                     None
                 };
+                let mut blurred_escape = false;
                 if let Some(el) = js.doc.as_element_mut(fid) {
                     match key {
                         Key::Backspace => {
@@ -1753,22 +2016,45 @@ impl Tab {
                             }
                         }
                         Key::Escape => {
-                            self.interaction.focused = None;
+                            blurred_escape = true;
                             handled = true;
                         }
                         _ => {}
                     }
-                    if handled && submit_form.is_none() {
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(fid),
-                            DomEventInit {
-                                event_type: String::from("input"),
-                                bubbles: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
+                }
+                if blurred_escape {
+                    self.interaction.focused = None;
+                    js.focused_node = None;
+                    js.focus_changed = false;
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(fid),
+                        DomEventInit {
+                            event_type: String::from("blur"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(fid),
+                        DomEventInit {
+                            event_type: String::from("focusout"),
+                            bubbles: true,
+                            ..Default::default()
+                        },
+                    );
+                    self.needs_style_and_layout = true;
+                } else if handled && submit_form.is_none() {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(fid),
+                        DomEventInit {
+                            event_type: String::from("input"),
+                            bubbles: true,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
             if let Some(form_id) = submit_form {
@@ -1797,6 +2083,14 @@ impl Tab {
                     ..Default::default()
                 },
             );
+            if js.focus_changed {
+                js.focus_changed = false;
+                if self.interaction.focused != js.focused_node {
+                    self.interaction.focused = js.focused_node;
+                    self.needs_style_and_layout = true;
+                    self.needs_repaint = true;
+                }
+            }
             if js.dom_mutated {
                 js.dom_mutated = false;
                 self.needs_style_and_layout = true;

@@ -898,3 +898,349 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
 
     let _ = srv.join();
 }
+
+#[test]
+fn behavior_text_input_blinking_caret_focus_within_and_dom_focus_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        body { margin: 0; padding: 20px; background: #fff; font-family: Arial, sans-serif; }
+        #wrap { padding: 12px; background: #f8fafc; border: 2px solid #cbd5e1; width: 320px; }
+        #wrap:focus-within { background: #dbeafe; border-color: #2563eb; }
+        #ta { display: block; width: 260px; height: 56px; outline: none; border: none; background: #ffffff; color: #111111; font-size: 16px; line-height: 22px; padding: 4px; }
+        #inp { display: block; margin-top: 12px; width: 200px; height: 32px; outline: none; border: none; background: #ffffff; color: #111111; font-size: 15px; padding: 4px; }
+    </style></head><body>
+        <div id="wrap">
+            <textarea id="ta"></textarea>
+            <input id="inp" type="text" />
+        </div>
+        <div id="log"></div>
+        <script>
+            var log = [];
+            function rec(name) {
+                log.push(name);
+                document.getElementById('log').textContent = log.join(',');
+            }
+            var ta = document.getElementById('ta');
+            var inp = document.getElementById('inp');
+            ta.addEventListener('focus', function() { rec('focus:ta'); });
+            ta.addEventListener('focusin', function() { rec('focusin:ta'); });
+            ta.addEventListener('blur', function() { rec('blur:ta'); });
+            ta.addEventListener('focusout', function() { rec('focusout:ta'); });
+            inp.addEventListener('focus', function() { rec('focus:inp'); });
+            inp.addEventListener('focusin', function() { rec('focusin:inp'); });
+            inp.addEventListener('blur', function() { rec('blur:inp'); });
+            inp.addEventListener('focusout', function() { rec('focusout:inp'); });
+        </script>
+    </body></html>"#;
+
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        title: String::from("Caret & Focus UX"),
+        width: 900,
+        height: 640,
+        dark_mode: false,
+    });
+    let mut app = BrowserApp::new(900, 640, Some(&format!("http://127.0.0.1:{port}/")));
+    for _ in 0..80 {
+        app.tick(&mut win);
+        if !app.cur_tab().is_loading() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    app.render_and_present(&mut win);
+
+    let vp = app.chrome_layout.webpage_viewport;
+    let ta_id = app.cur_tab().doc().unwrap().get_element_by_id("ta").unwrap();
+    let inp_id = app.cur_tab().doc().unwrap().get_element_by_id("inp").unwrap();
+    let wrap_id = app.cur_tab().doc().unwrap().get_element_by_id("wrap").unwrap();
+
+    // Locate textarea on screen and click inside it
+    let ta_rect = *app.cur_tab().layout.as_ref().unwrap().node_bounds.get(&ta_id).unwrap();
+    let click_x = vp.x + ta_rect.x + 20.0;
+    let click_y = vp.y + ta_rect.y + 15.0;
+    app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: click_x,
+            y: click_y,
+            modifiers: Modifiers::default(),
+        },
+        &mut win,
+    );
+    app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: click_x,
+            y: click_y,
+            modifiers: Modifiers::default(),
+        },
+        &mut win,
+    );
+    app.render_and_present(&mut win);
+
+    assert_eq!(
+        app.cur_tab().interaction.focused,
+        Some(ta_id),
+        "Clicking <textarea> must focus it"
+    );
+
+    // Verify `:focus-within` matched the ancestor `#wrap` (`#dbeafe` = rgb(219, 234, 254))
+    let wrap_bg = app.cur_tab().styles.get(&wrap_id).unwrap().background_color;
+    assert_eq!(
+        (wrap_bg.r, wrap_bg.g, wrap_bg.b),
+        (219, 234, 254),
+        ":focus-within on ancestor #wrap must activate when child <textarea> is focused"
+    );
+
+    // Verify `focus` + `focusin` DOM events fired and `document.activeElement.id === 'ta'`
+    let log_id = app.cur_tab().doc().unwrap().get_element_by_id("log").unwrap();
+    let log_txt = app.cur_tab().doc().unwrap().text_content(log_id);
+    assert!(
+        log_txt.contains("focus:ta") && log_txt.contains("focusin:ta"),
+        "Expected focus/focusin events on #ta, got: {log_txt}"
+    );
+    let active_id = {
+        let js = app.cur_tab_mut().js.as_mut().unwrap();
+        let v = js
+            .eval_script("document.activeElement ? document.activeElement.id : ''")
+            .unwrap();
+        js.val_to_string(&v)
+    };
+    assert_eq!(active_id, "ta");
+
+    // Helper to count dark pixels inside a DOM rect painted onto a fresh Painter
+    let count_dark_pixels = |tab: &mut ferrum_browser::tab::Tab,
+                             fonts: &mut ferrum_render::FontSystem,
+                             rect: ferrum_layout::Rect,
+                             caret_on: bool| -> usize {
+        let mut p = ferrum_render::Painter::new(900, 640);
+        tab.paint(
+            &mut p,
+            fonts,
+            ferrum_layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 900.0,
+                height: 640.0,
+            },
+            caret_on,
+        );
+        let x0 = (rect.x as u32).min(899);
+        let y0 = (rect.y as u32).min(639);
+        let x1 = ((rect.x + rect.width) as u32).min(900);
+        let y1 = ((rect.y + rect.height) as u32).min(640);
+        let mut dark = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = p.pixels[(y * 900 + x) as usize];
+                let r = (px >> 16) & 0xFF;
+                let g = (px >> 8) & 0xFF;
+                let b = px & 0xFF;
+                if r < 80 && g < 80 && b < 80 {
+                    dark += 1;
+                }
+            }
+        }
+        dark
+    };
+
+    // Empty focused <textarea> must render a visible dark caret when caret_visible=true and 0 dark pixels when false!
+    let mut fonts = ferrum_render::FontSystem::new();
+    let dark_on = count_dark_pixels(app.cur_tab_mut(), &mut fonts, ta_rect, true);
+    let dark_off = count_dark_pixels(app.cur_tab_mut(), &mut fonts, ta_rect, false);
+    assert!(
+        dark_on >= 15 && dark_off == 0,
+        "Empty focused <textarea> must paint crisp blinking caret (on={dark_on}, off={dark_off})"
+    );
+
+    // Type text + Enter (newline) and verify caret still renders cleanly on the next line
+    app.handle_event(WindowEvent::CharInput('A'), &mut win);
+    app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Enter,
+            code: String::from("Enter"),
+            key_code: 13,
+            modifiers: Modifiers::default(),
+            repeat: false,
+        },
+        &mut win,
+    );
+    let dark_after_nl_on = count_dark_pixels(app.cur_tab_mut(), &mut fonts, ta_rect, true);
+    let dark_after_nl_off = count_dark_pixels(app.cur_tab_mut(), &mut fonts, ta_rect, false);
+    assert!(
+        dark_after_nl_on > dark_after_nl_off + 10,
+        "Caret must be visible on line 2 after trailing newline (on={dark_after_nl_on}, off={dark_after_nl_off})"
+    );
+
+    // Switch focus via JS `inp.focus()` and verify blur/focus events + input caret
+    app.cur_tab_mut()
+        .js
+        .as_mut()
+        .unwrap()
+        .eval_script("document.getElementById('inp').focus()")
+        .unwrap();
+    app.tick(&mut win);
+    app.render_and_present(&mut win);
+
+    assert_eq!(app.cur_tab().interaction.focused, Some(inp_id));
+    let log_txt2 = app.cur_tab().doc().unwrap().text_content(log_id);
+    assert!(
+        log_txt2.contains("blur:ta")
+            && log_txt2.contains("focusout:ta")
+            && log_txt2.contains("focus:inp")
+            && log_txt2.contains("focusin:inp"),
+        "JS inp.focus() must dispatch blur/focusout on #ta and focus/focusin on #inp, got: {log_txt2}"
+    );
+    let inp_rect = *app.cur_tab().layout.as_ref().unwrap().node_bounds.get(&inp_id).unwrap();
+    let inp_dark_on = count_dark_pixels(app.cur_tab_mut(), &mut fonts, inp_rect, true);
+    let inp_dark_off = count_dark_pixels(app.cur_tab_mut(), &mut fonts, inp_rect, false);
+    assert!(
+        inp_dark_on >= 15 && inp_dark_off == 0,
+        "Focused <input> must paint crisp blinking caret (on={inp_dark_on}, off={inp_dark_off})"
+    );
+
+    let _ = srv.join();
+}
+
+#[test]
+fn behavior_dynamic_js_images_srcset_onload_and_dynamic_scripts() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut red_img = ferrum_image::RgbaImage::new(24, 24);
+    for px in red_img.data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[220, 38, 38, 255]);
+    }
+    let red_png = ferrum_image::png::encode_png(&red_img);
+
+    let mut green_img = ferrum_image::RgbaImage::new(20, 20);
+    for px in green_img.data.chunks_exact_mut(4) {
+        px.copy_from_slice(&[22, 163, 74, 255]);
+    }
+    let green_png = ferrum_image::png::encode_png(&green_img);
+
+    let html = r#"<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        <div id="host"></div>
+        <div id="img-status">pending</div>
+        <div id="script-status">pending</div>
+        <script>
+            var host = document.getElementById('host');
+            var img1 = document.createElement('img');
+            img1.id = 'dyn-http';
+            img1.addEventListener('load', function() {
+                document.getElementById('img-status').textContent = 'img-loaded';
+            });
+            img1.setAttribute('src', '/red.png');
+            host.appendChild(img1);
+
+            var img2 = document.createElement('img');
+            img2.id = 'dyn-srcset';
+            img2.setAttribute('srcset', '/green.png 1x, /green.png 2x');
+            host.appendChild(img2);
+
+            var sc = document.createElement('script');
+            sc.setAttribute('src', '/dyn.js');
+            document.body.appendChild(sc);
+        </script>
+    </body></html>"#;
+    let dyn_js = b"document.getElementById('script-status').textContent = 'dynamic-script-ran';";
+
+    let srv = thread::spawn(move || {
+        for _ in 0..10 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, body): (&str, &[u8]) = match path {
+                "/red.png" => ("image/png", &red_png),
+                "/green.png" => ("image/png", &green_png),
+                "/dyn.js" => ("application/javascript", dyn_js),
+                _ => ("text/html; charset=utf-8", html.as_bytes()),
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+
+    let mut win = PlatformWindow::new_headless(WindowConfig {
+        title: String::from("Dynamic JS Subresources"),
+        width: 800,
+        height: 600,
+        dark_mode: false,
+    });
+    let mut app = BrowserApp::new(800, 600, Some(&format!("http://127.0.0.1:{port}/")));
+    for _ in 0..100 {
+        app.tick(&mut win);
+        app.render_and_present(&mut win);
+        let tab = app.cur_tab();
+        let ok_imgs = tab.images.contains_key("/red.png") && tab.images.contains_key("/green.png");
+        let ok_script = tab
+            .doc()
+            .and_then(|d| d.get_element_by_id("script-status").map(|id| d.text_content(id)))
+            .as_deref()
+            == Some("dynamic-script-ran");
+        let ok_onload = tab
+            .doc()
+            .and_then(|d| d.get_element_by_id("img-status").map(|id| d.text_content(id)))
+            .as_deref()
+            == Some("img-loaded");
+        if ok_imgs && ok_script && ok_onload {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let tab = app.cur_tab();
+    assert!(
+        tab.images.contains_key("/red.png"),
+        "Dynamically JS-inserted <img src='/red.png'> must be fetched and decoded"
+    );
+    assert!(
+        tab.images.contains_key("/green.png"),
+        "Dynamically JS-inserted <img srcset='/green.png 1x'> must be fetched and decoded"
+    );
+    let img_st = tab
+        .doc()
+        .unwrap()
+        .text_content(tab.doc().unwrap().get_element_by_id("img-status").unwrap());
+    assert_eq!(img_st, "img-loaded", "img 'load' event must fire after dynamic image fetch");
+
+    let script_st = tab
+        .doc()
+        .unwrap()
+        .text_content(tab.doc().unwrap().get_element_by_id("script-status").unwrap());
+    assert_eq!(
+        script_st, "dynamic-script-ran",
+        "Dynamically JS-inserted <script src='/dyn.js'> must be fetched and executed"
+    );
+
+    // Shut down server thread cleanly
+    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{port}"));
+    drop(srv);
+}

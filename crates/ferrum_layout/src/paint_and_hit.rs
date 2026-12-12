@@ -3,6 +3,7 @@
 //! and accurate coordinate Hit-Testing.
 
 use crate::box_model::{LayoutNode, LayoutTree, Rect, SearchMatch};
+use crate::first_srcset_url;
 use ferrum_css::{ComputedStyle, CssColor, Display, FloatMode, Position};
 use ferrum_html::{Document, NodeId};
 use ferrum_image::svg::decode_svg_sized;
@@ -21,6 +22,7 @@ pub struct PaintWebpageParams<'a> {
     pub scroll_y: f32,
     pub zoom: f32,
     pub focused_node: Option<NodeId>,
+    pub caret_visible: bool,
     pub search_matches: &'a [SearchMatch],
     pub active_match_idx: Option<usize>,
     pub selection_rects: &'a [Rect],
@@ -621,7 +623,12 @@ fn paint_replaced_element(
         }
         "img" => {
             let src = el.get_attr("src").unwrap_or("");
-            if let Some(img) = params.images.get(src) {
+            let img_opt = params.images.get(src).or_else(|| {
+                el.get_attr("srcset")
+                    .and_then(first_srcset_url)
+                    .and_then(|u| params.images.get(u))
+            });
+            if let Some(img) = img_opt {
                 let iw = img.width.max(1) as f32;
                 let ih = img.height.max(1) as f32;
                 match ln.style.object_fit {
@@ -782,19 +789,47 @@ fn paint_replaced_element(
                 _ => {
                     painter.push_clip(cx, cy, cw, ch);
                     let fs = ln.style.font_size * z;
-                    let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-                    let base_y = cy + ((ch - fs) * 0.5).max(0.0) + asc;
+                    let (asc, desc) =
+                        fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
+                    let glyph_h = (asc + desc).max(fs);
+                    let base_y = cy + ((ch - glyph_h) * 0.5).max(0.0) + asc;
 
                     let display_val = if itype == "password" {
                         "•".repeat(el.input_value.chars().count())
                     } else {
                         el.input_value.clone()
                     };
+                    let caret_col = if ln.style.color.a > 20 {
+                        let mut c = ln.style.color.with_opacity(opacity).to_rgba_array();
+                        c[3] = c[3].max(230);
+                        c
+                    } else {
+                        [37, 99, 235, 255]
+                    };
+                    let caret_w = (1.8 * z).max(1.5);
+                    let caret_h = (fs * 1.15).max(12.0).min(ch.max(fs));
+                    let caret_y = cy + ((ch - caret_h) * 0.5).max(0.0);
 
                     if !display_val.is_empty() {
+                        let tw_est = fonts.measure_text(
+                            &display_val,
+                            &ln.style.font_family,
+                            fs,
+                            400,
+                            false,
+                            0.0,
+                        );
+                        let h_scroll = if params.focused_node == Some(dom_id)
+                            && cw > 12.0
+                            && tw_est > cw - 8.0
+                        {
+                            tw_est - (cw - 8.0)
+                        } else {
+                            0.0
+                        };
                         let tw = painter.draw_text(
                             fonts,
-                            cx + 2.0,
+                            cx + 2.0 - h_scroll,
                             base_y,
                             &display_val,
                             &ln.style.font_family,
@@ -804,13 +839,13 @@ fn paint_replaced_element(
                             0.0,
                             ln.style.color.with_opacity(opacity).to_rgba_array(),
                         );
-                        if params.focused_node == Some(dom_id) {
+                        if params.focused_node == Some(dom_id) && params.caret_visible {
                             painter.fill_rect(
-                                cx + 3.0 + tw,
-                                cy + (ch - fs) * 0.5,
-                                1.5,
-                                fs + 2.0,
-                                [37, 99, 235, 255],
+                                cx + 2.5 + tw - h_scroll,
+                                caret_y,
+                                caret_w,
+                                caret_h,
+                                caret_col,
                             );
                         }
                     } else {
@@ -820,7 +855,7 @@ fn paint_replaced_element(
                                 .to_rgba_array();
                             painter.draw_text(
                                 fonts,
-                                cx + 2.0,
+                                cx + 4.0,
                                 base_y,
                                 ph,
                                 &ln.style.font_family,
@@ -831,14 +866,8 @@ fn paint_replaced_element(
                                 muted,
                             );
                         }
-                        if params.focused_node == Some(dom_id) {
-                            painter.fill_rect(
-                                cx + 3.0,
-                                cy + (ch - fs) * 0.5,
-                                1.5,
-                                fs + 2.0,
-                                [37, 99, 235, 255],
-                            );
+                        if params.focused_node == Some(dom_id) && params.caret_visible {
+                            painter.fill_rect(cx + 1.0, caret_y, caret_w, caret_h, caret_col);
                         }
                     }
                     painter.pop_clip();
@@ -848,31 +877,74 @@ fn paint_replaced_element(
         "textarea" => {
             painter.push_clip(cx, cy, cw, ch);
             let fs = ln.style.font_size * z;
-            let lh = ln.style.line_height * z;
-            let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-            let text = if !el.input_value.is_empty() {
-                el.input_value.as_str()
+            let lh = (ln.style.line_height * z).max(fs * 1.15);
+            let (asc, desc) =
+                fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
+            let glyph_h = (asc + desc).max(fs);
+            let top_pad = ((lh.min(ch) - glyph_h) * 0.5).max(0.0);
+            let caret_col = if ln.style.color.a > 20 {
+                let mut c = ln.style.color.with_opacity(opacity).to_rgba_array();
+                c[3] = c[3].max(230);
+                c
             } else {
-                el.get_attr("placeholder").unwrap_or("")
+                [37, 99, 235, 255]
             };
-            let col = if !el.input_value.is_empty() {
-                ln.style.color.with_opacity(opacity).to_rgba_array()
+            let caret_w = (1.8 * z).max(1.5);
+            let caret_h = glyph_h.max(12.0).min(ch.max(fs));
+
+            if !el.input_value.is_empty() {
+                let col = ln.style.color.with_opacity(opacity).to_rgba_array();
+                let mut last_line_idx = 0usize;
+                let mut last_line_w = 0.0f32;
+                for (i, line) in el.input_value.split('\n').enumerate() {
+                    let drawn_w = if !line.is_empty() {
+                        painter.draw_text(
+                            fonts,
+                            cx + 2.0,
+                            cy + (i as f32) * lh + top_pad + asc,
+                            line,
+                            &ln.style.font_family,
+                            fs,
+                            400,
+                            false,
+                            0.0,
+                            col,
+                        )
+                    } else {
+                        0.0
+                    };
+                    last_line_idx = i;
+                    last_line_w = drawn_w;
+                }
+                if params.focused_node == Some(dom_id) && params.caret_visible {
+                    let caret_y = cy
+                        + (last_line_idx as f32) * lh
+                        + ((lh.min(ch) - caret_h) * 0.5).max(0.0);
+                    let caret_x =
+                        (cx + 2.5 + last_line_w).min((cx + cw - caret_w - 1.0).max(cx + 1.0));
+                    painter.fill_rect(caret_x, caret_y, caret_w, caret_h, caret_col);
+                }
             } else {
-                [148, 163, 184, 220]
-            };
-            for (i, line) in text.lines().enumerate() {
-                painter.draw_text(
-                    fonts,
-                    cx + 2.0,
-                    cy + (i as f32) * lh + asc,
-                    line,
-                    &ln.style.font_family,
-                    fs,
-                    400,
-                    false,
-                    0.0,
-                    col,
-                );
+                if let Some(ph) = el.get_attr("placeholder").filter(|s| !s.is_empty()) {
+                    for (i, line) in ph.split('\n').enumerate() {
+                        painter.draw_text(
+                            fonts,
+                            cx + 4.0,
+                            cy + (i as f32) * lh + top_pad + asc,
+                            line,
+                            &ln.style.font_family,
+                            fs,
+                            400,
+                            false,
+                            0.0,
+                            [148, 163, 184, 220],
+                        );
+                    }
+                }
+                if params.focused_node == Some(dom_id) && params.caret_visible {
+                    let caret_y = cy + ((lh.min(ch) - caret_h) * 0.5).max(0.0);
+                    painter.fill_rect(cx + 1.0, caret_y, caret_w, caret_h, caret_col);
+                }
             }
             painter.pop_clip();
         }

@@ -1635,8 +1635,85 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let prevented = dispatch_existing_event(rt, Some(nid), ev_obj);
         Ok(JsVal::Bool(!prevented))
     });
-    rt.set_native_method(dp, "focus", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(dp, "blur", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "focus", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        if rt.focused_node != Some(nid) {
+            let prev = rt.focused_node;
+            rt.focused_node = Some(nid);
+            rt.focus_changed = true;
+            rt.dom_mutated = true;
+            if let Some(p) = prev {
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(p),
+                    DomEventInit {
+                        event_type: String::from("blur"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(p),
+                    DomEventInit {
+                        event_type: String::from("focusout"),
+                        bubbles: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            let _ = dispatch_dom_event(
+                rt,
+                Some(nid),
+                DomEventInit {
+                    event_type: String::from("focus"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+            let _ = dispatch_dom_event(
+                rt,
+                Some(nid),
+                DomEventInit {
+                    event_type: String::from("focusin"),
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "blur", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        if rt.focused_node == Some(nid) {
+            rt.focused_node = None;
+            rt.focus_changed = true;
+            rt.dom_mutated = true;
+            let _ = dispatch_dom_event(
+                rt,
+                Some(nid),
+                DomEventInit {
+                    event_type: String::from("blur"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+            let _ = dispatch_dom_event(
+                rt,
+                Some(nid),
+                DomEventInit {
+                    event_type: String::from("focusout"),
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(JsVal::Undefined)
+    });
     rt.set_native_method(dp, "hasChildNodes", |rt, this, _| {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Bool(false));
@@ -3073,6 +3150,18 @@ pub fn get_dom_node_prop(
                         .find(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("body"))
                 });
                 return Some(Ok(b
+                    .map(|id| wrap_dom_node(rt, id))
+                    .unwrap_or(JsVal::Null)));
+            }
+            "activeElement" => {
+                let active = rt.focused_node.or_else(|| {
+                    doc_el.and_then(|de| {
+                        rt.doc.element_children(de).into_iter().find(|&c| {
+                            rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("body")
+                        })
+                    })
+                });
+                return Some(Ok(active
                     .map(|id| wrap_dom_node(rt, id))
                     .unwrap_or(JsVal::Null)));
             }

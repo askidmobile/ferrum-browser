@@ -10,6 +10,21 @@ pub use box_model::{
 pub use layout::{build_layout_tree, LayoutContext};
 pub use paint_and_hit::{hit_test_webpage, paint_webpage, HitResult, PaintWebpageParams};
 
+/// Extracts the first candidate URL from an HTML `srcset` attribute (handling `data:` URIs safely).
+pub fn first_srcset_url(srcset: &str) -> Option<&str> {
+    let s = srcset.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("data:") {
+        return s.split_whitespace().next();
+    }
+    s.split(',')
+        .next()
+        .and_then(|entry| entry.split_whitespace().next())
+        .filter(|u| !u.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

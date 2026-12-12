@@ -45,6 +45,8 @@ pub struct BrowserApp {
     pub should_quit: bool,
     pub needs_redraw: bool,
     start_time: Instant,
+    caret_epoch: Instant,
+    last_caret_on: bool,
 }
 
 impl BrowserApp {
@@ -107,7 +109,18 @@ impl BrowserApp {
             should_quit: false,
             needs_redraw: true,
             start_time: Instant::now(),
+            caret_epoch: Instant::now(),
+            last_caret_on: true,
         }
+    }
+
+    fn caret_is_visible(&self) -> bool {
+        (self.caret_epoch.elapsed().as_millis() / 530) % 2 == 0
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.caret_epoch = Instant::now();
+        self.last_caret_on = true;
     }
 
     pub fn cur_tab(&self) -> &Tab {
@@ -309,6 +322,15 @@ impl BrowserApp {
         if self.cur_tab().is_loading() {
             self.needs_redraw = true;
         }
+        let has_caret =
+            self.focus != ActiveFocus::Page || self.cur_tab().interaction.focused.is_some();
+        if has_caret {
+            let caret_on = self.caret_is_visible();
+            if caret_on != self.last_caret_on {
+                self.last_caret_on = caret_on;
+                self.needs_redraw = true;
+            }
+        }
     }
 
     pub fn handle_event(&mut self, event: WindowEvent, window: &mut PlatformWindow) {
@@ -376,6 +398,7 @@ impl BrowserApp {
                 modifiers,
             } => {
                 self.mouse_pos = (x, y);
+                self.reset_caret_blink();
                 self.handle_mouse_down(button, x, y, modifiers, window);
             }
             WindowEvent::MouseUp {
@@ -432,9 +455,11 @@ impl BrowserApp {
                 modifiers,
                 ..
             } => {
+                self.reset_caret_blink();
                 self.handle_key_down(key, &code, key_code, modifiers, window);
             }
             WindowEvent::CharInput(ch) => {
+                self.reset_caret_blink();
                 match self.focus {
                     ActiveFocus::Omnibox => {
                         self.omnibox.insert_str(&ch.to_string());
@@ -1277,7 +1302,13 @@ impl BrowserApp {
         );
 
         let vp = self.chrome_layout.webpage_viewport;
-        self.tabs[self.active_tab].paint(&mut self.painter, &mut self.fonts, vp);
+        let caret_on = self.caret_is_visible();
+        self.tabs[self.active_tab].paint(
+            &mut self.painter,
+            &mut self.fonts,
+            vp,
+            caret_on && self.focus == ActiveFocus::Page,
+        );
         self.tabs[self.active_tab].needs_repaint = false;
 
         let anim_phase = self.start_time.elapsed().as_secs_f32();
@@ -1303,6 +1334,7 @@ impl BrowserApp {
                 devtools_tab: self.devtools_tab,
                 mouse_pos: self.mouse_pos,
                 anim_phase,
+                caret_visible: caret_on,
                 is_maximized,
             },
         );

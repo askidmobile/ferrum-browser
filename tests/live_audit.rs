@@ -133,6 +133,7 @@ fn probe_live_sites_and_badssl() {
                         scroll_y: 0.0,
                         zoom: 1.0,
                         focused_node: None,
+                        caret_visible: true,
                         search_matches: &[],
                         active_match_idx: None,
                         selection_rects: &[],

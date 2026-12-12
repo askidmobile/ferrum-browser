@@ -608,6 +608,7 @@ pub struct ChromeRenderState<'a> {
     pub devtools_tab: DevToolsTab,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
+    pub caret_visible: bool,
     pub is_maximized: bool,
 }
 
@@ -859,6 +860,7 @@ pub fn paint_browser_chrome(
         },
         13.5,
         omni_focused,
+        state.caret_visible,
         "Введите адрес сайта или поисковый запрос...",
         &pal,
     );
@@ -1047,6 +1049,7 @@ pub fn paint_browser_chrome(
             },
             13.0,
             state.focus == ActiveFocus::FindBar,
+            state.caret_visible,
             "Поиск на странице...",
             &pal,
         );
@@ -1370,6 +1373,7 @@ fn draw_text_input(
     rect: Rect,
     font_size: f32,
     focused: bool,
+    caret_visible: bool,
     placeholder: &str,
     pal: &UiPalette,
 ) {
@@ -1428,7 +1432,7 @@ fn draw_text_input(
         );
     }
 
-    if focused {
+    if focused && caret_visible {
         let cx = rect.x + caret_px - scroll_x;
         painter.fill_rect(
             cx,
@@ -1622,6 +1626,7 @@ fn paint_devtools_panel(
                 },
                 12.5,
                 repl_focused,
+                state.caret_visible,
                 "Выполнить JavaScript (Enter)...",
                 pal,
             );

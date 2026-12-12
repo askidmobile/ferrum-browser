@@ -60,6 +60,7 @@ pub enum PseudoClass {
     Hover,
     Active,
     Focus,
+    FocusWithin,
     Link,
     Visited,
     Checked,
@@ -328,7 +329,8 @@ fn parse_compound(
                     ("root", None) => PseudoClass::Root,
                     ("hover", None) => PseudoClass::Hover,
                     ("active", None) => PseudoClass::Active,
-                    ("focus" | "focus-visible" | "focus-within", None) => PseudoClass::Focus,
+                    ("focus" | "focus-visible", None) => PseudoClass::Focus,
+                    ("focus-within", None) => PseudoClass::FocusWithin,
                     ("link", None) | ("any-link", None) => PseudoClass::Link,
                     ("visited", None) => PseudoClass::Visited,
                     ("checked", None) => PseudoClass::Checked,
@@ -728,6 +730,9 @@ fn matches_pseudo(
         PseudoClass::Hover => state.hovered.contains(&node),
         PseudoClass::Active => state.active == Some(node),
         PseudoClass::Focus => state.focused == Some(node),
+        PseudoClass::FocusWithin => state
+            .focused
+            .is_some_and(|f| f == node || doc.ancestors(f).into_iter().any(|a| a == node)),
         PseudoClass::Link => {
             el.tag_name == "a"
                 && el

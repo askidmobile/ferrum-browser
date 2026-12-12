@@ -507,3 +507,144 @@ fn run_modern_web_standards_matrix() {
     );
     assert_eq!(passed, cases.len(), "All modern standards matrix checks should pass");
 }
+
+#[test]
+#[ignore]
+fn live_focused_input_visual_check() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    for (label, url, empty_png, typed_png, sample_text) in [
+        (
+            "Google",
+            "https://www.google.com/",
+            "19_google_focused_empty.png",
+            "19_google_focused_typed.png",
+            "yandex",
+        ),
+        (
+            "Alice AI",
+            "https://alice.yandex.ru/",
+            "21_alice_focused_empty.png",
+            "21_alice_focused_typed.png",
+            "Привет",
+        ),
+    ] {
+        println!("\n=== LIVE FOCUSED INPUT VISUAL CHECK: {label} ({url}) ===");
+        let mut win = PlatformWindow::new_headless(WindowConfig {
+            title: format!("Ferrum Focus Audit — {label}"),
+            width: 1280,
+            height: 820,
+            dark_mode: true,
+        });
+        let mut app = BrowserApp::new(1280, 820, Some(url));
+        let start = Instant::now();
+        let mut settled = 0usize;
+        loop {
+            app.tick(&mut win);
+            if app.needs_redraw {
+                app.render_and_present(&mut win);
+            }
+            if !app.cur_tab().is_loading() {
+                settled += 1;
+                if settled >= 15 {
+                    break;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(18) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        app.render_and_present(&mut win);
+
+        let vp = app.chrome_layout.webpage_viewport;
+        let target_info = {
+            let tab = app.cur_tab();
+            let doc = tab.doc().unwrap();
+            let layout = tab.layout.as_ref().unwrap();
+            doc.descendants(doc.root())
+                .into_iter()
+                .find_map(|nid| {
+                    let el = doc.as_element(nid)?;
+                    if el.tag_name == "textarea"
+                        || (el.tag_name == "input"
+                            && matches!(
+                                el.get_attr("type").unwrap_or("text"),
+                                "text" | "search" | ""
+                            ))
+                    {
+                        let r = *layout.node_bounds.get(&nid)?;
+                        if r.width >= 60.0 && r.height >= 16.0 {
+                            return Some((nid, el.tag_name.clone(), r));
+                        }
+                    }
+                    None
+                })
+        };
+
+        if let Some((nid, tag, rect)) = target_info {
+            let cx = vp.x + rect.x + rect.width.min(40.0) * 0.5;
+            let cy = vp.y + rect.y + rect.height * 0.5;
+            println!(
+                "  Found <{tag}> rect=({:.1},{:.1},{:.1}x{:.1}) -> clicking screen=({cx:.1},{cy:.1})",
+                rect.x, rect.y, rect.width, rect.height
+            );
+            app.handle_event(
+                WindowEvent::MouseDown {
+                    button: MouseButton::Left,
+                    x: cx,
+                    y: cy,
+                    modifiers: Modifiers::default(),
+                },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp {
+                    button: MouseButton::Left,
+                    x: cx,
+                    y: cy,
+                    modifiers: Modifiers::default(),
+                },
+                &mut win,
+            );
+            app.tick(&mut win);
+            app.render_and_present(&mut win);
+            println!(
+                "  After click: focused={:?} (expected {:?}), js_errors={}",
+                app.cur_tab().interaction.focused,
+                Some(nid),
+                app.cur_tab()
+                    .js
+                    .as_ref()
+                    .map(|j| j
+                        .console
+                        .iter()
+                        .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                        .count())
+                    .unwrap_or(0)
+            );
+            if let Some(js) = &app.cur_tab().js {
+                for c in &js.console {
+                    if c.level == ferrum_js::LogLevel::Error {
+                        println!("    [JS ERR] {}", c.text);
+                    }
+                }
+            }
+            assert_eq!(
+                app.cur_tab().interaction.focused,
+                Some(nid),
+                "Clicking <{tag}> on {label} must focus it!"
+            );
+            save_painter_png(&app, empty_png);
+
+            for ch in sample_text.chars() {
+                app.handle_event(WindowEvent::CharInput(ch), &mut win);
+            }
+            app.tick(&mut win);
+            app.render_and_present(&mut win);
+            save_painter_png(&app, typed_png);
+        } else {
+            panic!("Could not find visible text input/textarea on {label}");
+        }
+    }
+}

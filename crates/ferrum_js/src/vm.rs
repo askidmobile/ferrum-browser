@@ -130,6 +130,8 @@ pub struct JsRuntime {
     pub pending_scroll: Option<(f32, f32)>,
     pub alerts: Vec<String>,
     pub dom_mutated: bool,
+    pub focused_node: Option<NodeId>,
+    pub focus_changed: bool,
     pub dark_mode: bool,
     pub csp: Option<ferrum_net::CspPolicy>,
 
@@ -200,6 +202,8 @@ impl JsRuntime {
             pending_scroll: None,
             alerts: Vec::new(),
             dom_mutated: false,
+            focused_node: None,
+            focus_changed: false,
             dark_mode: false,
             csp: None,
             step_budget: 1_500_000,
@@ -3799,6 +3803,43 @@ impl JsRuntime {
                 Ok(JsVal::Null)
             }
         });
+        self.set_native_method(sp, "matchAll", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let (pattern, flags) = match args.first() {
+                Some(JsVal::Object(oid)) => match &rt.heap[oid.0].kind {
+                    ObjectKind::Regex { pattern, flags } => {
+                        if !flags.contains('g') {
+                            return Err(rt.throw_str(
+                                "TypeError: String.prototype.matchAll called with a non-global RegExp argument",
+                            ));
+                        }
+                        (pattern.clone(), flags.clone())
+                    }
+                    _ => (rt.val_to_string(&JsVal::Object(*oid)), String::from("g")),
+                },
+                Some(v) if !matches!(v, JsVal::Undefined) => (rt.val_to_string(v), String::from("g")),
+                _ => (String::new(), String::from("g")),
+            };
+            let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                .map_err(|e| rt.throw_str(e))?;
+            let matches: Vec<JsVal> = re
+                .find_all(&s)
+                .into_iter()
+                .map(|m| {
+                    let elems: Vec<JsVal> = m
+                        .captures
+                        .into_iter()
+                        .map(|c| c.map(JsVal::str).unwrap_or(JsVal::Undefined))
+                        .collect();
+                    let arr = rt.alloc_array(elems);
+                    let idx_chars = s[..m.start_byte].chars().count();
+                    rt.set_prop_raw(arr, "index", JsVal::Number(idx_chars as f64));
+                    rt.set_prop_raw(arr, "input", JsVal::str(&s));
+                    JsVal::Object(arr)
+                })
+                .collect();
+            Ok(JsVal::Object(rt.alloc_array(matches)))
+        });
         self.set_native_method(sp, "search", |rt, this, args| {
             let s = rt.val_to_string(&this);
             let (pattern, flags) = match args.first() {
@@ -4275,7 +4316,82 @@ impl JsRuntime {
             let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr)));
             Ok(JsVal::Object(p))
         });
+        self.set_native_method(prom_ctor, "allSettled", |rt, _, args| {
+            let items = match args.first() {
+                Some(v) => rt.iterable_to_vec(v)?,
+                None => Vec::new(),
+            };
+            rt.drain_microtasks();
+            let mut results = Vec::with_capacity(items.len());
+            for item in items {
+                let entry = rt.alloc_plain_obj();
+                if let JsVal::Object(oid) = &item
+                    && let ObjectKind::Promise { state, .. } = &rt.heap[oid.0].kind
+                {
+                    match state.clone() {
+                        PromiseState::Fulfilled(v) => {
+                            rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
+                            rt.set_prop_raw(entry, "value", v);
+                        }
+                        PromiseState::Rejected(e) => {
+                            rt.set_prop_raw(entry, "status", JsVal::str("rejected"));
+                            rt.set_prop_raw(entry, "reason", e);
+                        }
+                        PromiseState::Pending => {
+                            rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
+                            rt.set_prop_raw(entry, "value", JsVal::Undefined);
+                        }
+                    }
+                } else {
+                    rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
+                    rt.set_prop_raw(entry, "value", item);
+                }
+                results.push(JsVal::Object(entry));
+            }
+            let arr = rt.alloc_array(results);
+            let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr)));
+            Ok(JsVal::Object(p))
+        });
+        self.set_native_method(prom_ctor, "race", |rt, _, args| {
+            let items = match args.first() {
+                Some(v) => rt.iterable_to_vec(v)?,
+                None => Vec::new(),
+            };
+            rt.drain_microtasks();
+            for item in items {
+                if let JsVal::Object(oid) = &item
+                    && let ObjectKind::Promise { state, .. } = &rt.heap[oid.0].kind
+                {
+                    match state.clone() {
+                        PromiseState::Fulfilled(v) => {
+                            return Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(v))));
+                        }
+                        PromiseState::Rejected(e) => {
+                            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(e))));
+                        }
+                        PromiseState::Pending => {}
+                    }
+                } else {
+                    return Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(item))));
+                }
+            }
+            Ok(JsVal::Object(rt.create_promise(PromiseState::Pending)))
+        });
         self.set_global("Promise", JsVal::Object(prom_ctor));
+
+        let qm_fn = self.alloc_native_fn("queueMicrotask", |rt, _, args| {
+            if let Some(JsVal::Object(cb)) = args.first() {
+                let dummy = rt.create_promise(PromiseState::Pending);
+                rt.microtasks.push_back(Microtask {
+                    handler: Some(*cb),
+                    arg: JsVal::Undefined,
+                    is_reject: false,
+                    child_promise: dummy,
+                });
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_global("queueMicrotask", JsVal::Object(qm_fn));
 
         // `Map`
         let mp = self.map_proto;
