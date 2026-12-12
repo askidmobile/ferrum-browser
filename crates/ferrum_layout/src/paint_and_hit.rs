@@ -27,6 +27,7 @@ pub struct PaintWebpageParams<'a> {
     pub active_match_idx: Option<usize>,
     pub selection_rects: &'a [Rect],
     pub inspected_node: Option<NodeId>,
+    pub elem_scroll_y: Option<&'a HashMap<NodeId, f32>>,
 }
 
 /// Paints the rendered webpage into `painter` within `params.viewport_rect`.
@@ -60,7 +61,7 @@ pub fn paint_webpage(
 
     // 2. Paint normal, floated, inline, positioned & viewport-pinned fixed layers in CSS2.1 Appendix E stacking order
     let layout_ref = params.layout;
-    paint_node_pass(painter, fonts, &mut params, &layout_ref.root, 1.0, false);
+    paint_node_pass(painter, fonts, &mut params, &layout_ref.root, 1.0, false, 0.0);
 
     // 4. Paint `Ctrl+F` search match highlights
     let z = params.zoom;
@@ -119,6 +120,36 @@ pub fn paint_webpage(
     painter.pop_clip();
 }
 
+fn has_fixed_descendant(ln: &LayoutNode) -> bool {
+    ln.children
+        .iter()
+        .any(|c| c.is_fixed || has_fixed_descendant(c))
+}
+
+fn scrollable_content_bottom(ln: &LayoutNode) -> f32 {
+    let mut max_b = ln.dims.border_box().bottom();
+    for r in &ln.text_runs {
+        if r.rect.bottom() > max_b {
+            max_b = r.rect.bottom();
+        }
+    }
+    for c in &ln.children {
+        if c.is_fixed {
+            continue;
+        }
+        let cb = if c.style.overflow_hidden {
+            c.dims.border_box().bottom()
+        } else {
+            scrollable_content_bottom(c)
+        };
+        if cb > max_b {
+            max_b = cb;
+        }
+    }
+    max_b
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_node_pass(
     painter: &mut Painter,
     fonts: &mut FontSystem,
@@ -126,8 +157,11 @@ fn paint_node_pass(
     ln: &LayoutNode,
     inherited_opacity: f32,
     in_fixed_subtree: bool,
+    extra_scroll_y: f32,
 ) {
+    let entering_fixed = !in_fixed_subtree && ln.is_fixed;
     let in_fixed_subtree = in_fixed_subtree || ln.is_fixed;
+    let base_extra_sy = if entering_fixed { 0.0 } else { extra_scroll_y };
     let opacity = (inherited_opacity * ln.style.opacity).clamp(0.0, 1.0);
     if opacity <= 0.002 {
         return;
@@ -143,17 +177,23 @@ fn paint_node_pass(
         vp.x + bb.x * z - params.scroll_x
     };
     let sy = if in_fixed_subtree {
-        vp.y + bb.y * z
+        vp.y + (bb.y - base_extra_sy) * z
     } else {
-        vp.y + bb.y * z - params.scroll_y
+        vp.y + (bb.y - base_extra_sy) * z - params.scroll_y
     };
     let sw = bb.width * z;
     let sh = bb.height * z;
 
-    // Fast vertical viewport culling for normal-flow nodes without unclipped positioned children
-    let can_cull = ln.style.overflow_hidden || ln.children.is_empty();
+    // Fast vertical viewport culling for normal-flow nodes without `position: fixed` descendants
+    let can_cull = ln.children.is_empty()
+        || (ln.style.overflow_hidden && !has_fixed_descendant(ln));
     if can_cull && (sy + sh < vp.y - 64.0 || sy > vp.y + vp.height + 64.0) {
         return;
+    }
+
+    // CSS Positioned Layout §3: viewport-fixed subtrees escape ancestor `overflow: hidden` clips
+    if entering_fixed {
+        painter.push_viewport_clip(vp.x, vp.y, vp.width, vp.height);
     }
 
     let radii = [
@@ -317,6 +357,7 @@ fn paint_node_pass(
                 dom_id,
                 ln,
                 in_fixed_subtree,
+                base_extra_sy,
                 radii,
                 opacity,
             );
@@ -361,9 +402,9 @@ fn paint_node_pass(
                 vp.x + mx * z - params.scroll_x
             };
             let msy = if in_fixed_subtree {
-                vp.y + my * z
+                vp.y + (my - base_extra_sy) * z
             } else {
-                vp.y + my * z - params.scroll_y
+                vp.y + (my - base_extra_sy) * z - params.scroll_y
             };
             painter.draw_text(
                 fonts,
@@ -380,6 +421,12 @@ fn paint_node_pass(
         }
     }
 
+    let local_sy = ln
+        .dom_node
+        .and_then(|id| params.elem_scroll_y.and_then(|m| m.get(&id).copied()))
+        .unwrap_or(0.0);
+    let child_extra_sy = base_extra_sy + local_sy;
+
     if ln.style.overflow_hidden {
         painter.push_clip(sx, sy, sw, sh);
     }
@@ -393,9 +440,9 @@ fn paint_node_pass(
                 vp.x + run.rect.x * z - params.scroll_x
             };
             let ry = if in_fixed_subtree {
-                vp.y + run.rect.y * z
+                vp.y + (run.rect.y - child_extra_sy) * z
             } else {
-                vp.y + run.rect.y * z - params.scroll_y
+                vp.y + (run.rect.y - child_extra_sy) * z - params.scroll_y
             };
             let rw = run.rect.width * z;
             let rh = run.rect.height * z;
@@ -410,9 +457,9 @@ fn paint_node_pass(
             }
 
             let base_y = if in_fixed_subtree {
-                vp.y + run.baseline_y * z
+                vp.y + (run.baseline_y - child_extra_sy) * z
             } else {
-                vp.y + run.baseline_y * z - params.scroll_y
+                vp.y + (run.baseline_y - child_extra_sy) * z - params.scroll_y
             };
             let col = if run.style.color.a == 0
                 && (run.style.background_clip_text || ln.style.background_clip_text)
@@ -485,7 +532,7 @@ fn paint_node_pass(
     //    negative z-index -> normal blocks -> floats -> inline/inline-block -> z-index 0 positioned -> positive z-index
     if ln.children.len() <= 1 {
         for c in &ln.children {
-            paint_node_pass(painter, fonts, params, c, opacity, in_fixed_subtree);
+            paint_node_pass(painter, fonts, params, c, opacity, in_fixed_subtree, child_extra_sy);
         }
     } else {
         let parent_supports_static_z = matches!(
@@ -533,6 +580,27 @@ fn paint_node_pass(
                 &ln.children[idx],
                 opacity,
                 in_fixed_subtree,
+                child_extra_sy,
+            );
+        }
+    }
+
+    // Subtle overlay scrollbar thumb for `overflow-y: auto | scroll` containers with overflowing content
+    if ln.style.overflow_y_scrollable && sh > 36.0 && sw > 24.0 {
+        let max_s = (scrollable_content_bottom(ln) - bb.bottom()).max(0.0);
+        if max_s > 4.0 {
+            let total_h = (bb.height + max_s).max(1.0);
+            let track_h = (sh - 8.0).max(20.0);
+            let thumb_h = ((bb.height / total_h) * track_h).clamp(24.0, track_h);
+            let frac = (local_sy / max_s).clamp(0.0, 1.0);
+            let thumb_y = sy + 4.0 + frac * (track_h - thumb_h);
+            painter.fill_rounded_rect(
+                sx + sw - 8.0,
+                thumb_y,
+                5.0,
+                thumb_h,
+                [2.5; 4],
+                [100, 116, 139, 150],
             );
         }
     }
@@ -540,20 +608,24 @@ fn paint_node_pass(
     if ln.style.overflow_hidden {
         painter.pop_clip();
     }
+    if entering_fixed {
+        painter.pop_clip();
+    }
 }
 
-/// CSS2.1 Appendix E: a transparent non-stacking-context container (`z-index: auto`)
-/// with positive-`z-index` positioned descendants elevates above `z-index: auto` siblings
-/// (e.g. Apple `.tile-content` containing `.tile-copy-wrapper { z-index: 2 }` over `.tile-image-wrapper`).
+/// CSS2.1 Appendix E: a non-stacking-context container (`z-index: auto`) with
+/// positive-`z-index` positioned/fixed descendants elevates above `z-index: auto` siblings
+/// (e.g. Apple `.tile-content` containing `.tile-copy-wrapper { z-index: 2 }`, or Google
+/// `.LSCOAf { height: 0; overflow: hidden }` containing fixed `.vUd4jb { z-index: 9997 }`).
+/// Note: `overflow: hidden` alone does NOT establish a CSS stacking context!
 fn effective_unscoped_pos_z(node: &LayoutNode, depth: usize) -> i32 {
-    if depth > 4 {
+    if depth > 6 {
         return 0;
     }
     if node.style.position != Position::Static && node.style.has_z_index {
         return node.style.z_index;
     }
     if node.style.opacity < 0.999
-        || node.style.overflow_hidden
         || node.style.background_color.a > 0
         || node.style.background_image_url.is_some()
     {
@@ -577,6 +649,7 @@ fn paint_replaced_element(
     dom_id: NodeId,
     ln: &LayoutNode,
     in_fixed: bool,
+    extra_scroll_y: f32,
     radii: [f32; 4],
     opacity: f32,
 ) {
@@ -592,9 +665,9 @@ fn paint_replaced_element(
         vp.x + cb.x * z - params.scroll_x
     };
     let cy = if in_fixed {
-        vp.y + cb.y * z
+        vp.y + (cb.y - extra_scroll_y) * z
     } else {
-        vp.y + cb.y * z - params.scroll_y
+        vp.y + (cb.y - extra_scroll_y) * z - params.scroll_y
     };
     let cw = cb.width * z;
     let ch = cb.height * z;
@@ -709,9 +782,9 @@ fn paint_replaced_element(
                         vp.x + bb.x * z - params.scroll_x
                     };
                     let by = if in_fixed {
-                        vp.y + bb.y * z
+                        vp.y + (bb.y - extra_scroll_y) * z
                     } else {
-                        vp.y + bb.y * z - params.scroll_y
+                        vp.y + (bb.y - extra_scroll_y) * z - params.scroll_y
                     };
                     let bw = bb.width * z;
                     let bh = bb.height * z;
@@ -736,9 +809,9 @@ fn paint_replaced_element(
                         vp.x + bb.x * z - params.scroll_x
                     };
                     let by = if in_fixed {
-                        vp.y + bb.y * z
+                        vp.y + (bb.y - extra_scroll_y) * z
                     } else {
-                        vp.y + bb.y * z - params.scroll_y
+                        vp.y + (bb.y - extra_scroll_y) * z - params.scroll_y
                     };
                     let bw = bb.width * z;
                     let bh = bb.height * z;
@@ -1030,6 +1103,7 @@ pub struct HitResult {
     pub offset_y: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hit_test_webpage(
     doc: &Document,
     layout: &LayoutTree,
@@ -1040,6 +1114,31 @@ pub fn hit_test_webpage(
     scroll_y: f32,
     zoom: f32,
 ) -> Option<HitResult> {
+    hit_test_webpage_scrolled(
+        doc,
+        layout,
+        viewport_rect,
+        screen_x,
+        screen_y,
+        scroll_x,
+        scroll_y,
+        zoom,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_webpage_scrolled(
+    doc: &Document,
+    layout: &LayoutTree,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+) -> Option<HitResult> {
     if !viewport_rect.contains(screen_x, screen_y) {
         return None;
     }
@@ -1049,24 +1148,111 @@ pub fn hit_test_webpage(
     let page_y = (screen_y - viewport_rect.y + scroll_y) / zoom.max(0.1);
 
     // 1. Test `position: fixed` subtrees first (they sit on top in viewport space)
-    if let Some((nid, bb)) = hit_fixed_recursive(&layout.root, vp_local_x, vp_local_y) {
+    if let Some((nid, bb)) = hit_fixed_recursive(&layout.root, vp_local_x, vp_local_y, elem_scroll_y) {
         return Some(enrich_hit(doc, nid, vp_local_x - bb.x, vp_local_y - bb.y));
     }
 
     // 2. Test normal & positioned page flow in reverse paint order
-    if let Some((nid, bb)) = hit_flow_recursive(&layout.root, page_x, page_y, false) {
+    if let Some((nid, bb)) = hit_flow_recursive(&layout.root, page_x, page_y, false, elem_scroll_y) {
         return Some(enrich_hit(doc, nid, page_x - bb.x, page_y - bb.y));
     }
 
     None
 }
 
-fn hit_fixed_recursive(ln: &LayoutNode, vx: f32, vy: f32) -> Option<(NodeId, Rect)> {
+/// Finds the deepest scrollable (`overflow-y: auto | scroll`) element under `(screen_x, screen_y)`
+/// whose content height exceeds its box height, returning `(container_node_id, max_scroll_y_css_px)`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_scrollable_container_at(
+    layout: &LayoutTree,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+) -> Option<(NodeId, f32)> {
+    if !viewport_rect.contains(screen_x, screen_y) {
+        return None;
+    }
+    let vp_local_x = (screen_x - viewport_rect.x) / zoom.max(0.1);
+    let vp_local_y = (screen_y - viewport_rect.y) / zoom.max(0.1);
+    let page_x = (screen_x - viewport_rect.x + scroll_x) / zoom.max(0.1);
+    let page_y = (screen_y - viewport_rect.y + scroll_y) / zoom.max(0.1);
+
+    if let Some(res) =
+        find_scrollable_fixed_recursive(&layout.root, vp_local_x, vp_local_y, elem_scroll_y)
+    {
+        return Some(res);
+    }
+    find_scrollable_flow_recursive(&layout.root, page_x, page_y, false, elem_scroll_y)
+}
+
+fn find_scrollable_fixed_recursive(
+    ln: &LayoutNode,
+    vx: f32,
+    vy: f32,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+) -> Option<(NodeId, f32)> {
     if ln.is_fixed {
-        return hit_flow_recursive(ln, vx, vy, true);
+        return find_scrollable_flow_recursive(ln, vx, vy, true, elem_scroll_y);
     }
     for c in ln.children.iter().rev() {
-        if let Some(res) = hit_fixed_recursive(c, vx, vy) {
+        if let Some(res) = find_scrollable_fixed_recursive(c, vx, vy, elem_scroll_y) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn find_scrollable_flow_recursive(
+    ln: &LayoutNode,
+    px: f32,
+    py: f32,
+    allow_fixed: bool,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+) -> Option<(NodeId, f32)> {
+    if (ln.is_fixed && !allow_fixed) || ln.style.visibility_hidden {
+        return None;
+    }
+    let bb = ln.dims.border_box();
+    if ln.style.overflow_hidden && !bb.contains(px, py) {
+        return None;
+    }
+    let local_sy = ln
+        .dom_node
+        .and_then(|id| elem_scroll_y.and_then(|m| m.get(&id).copied()))
+        .unwrap_or(0.0);
+    let child_py = py + local_sy;
+    for c in ln.children.iter().rev() {
+        if let Some(hit) = find_scrollable_flow_recursive(c, px, child_py, allow_fixed, elem_scroll_y) {
+            return Some(hit);
+        }
+    }
+    if ln.style.overflow_y_scrollable
+        && bb.contains(px, py)
+        && let Some(nid) = ln.dom_node
+    {
+        let max_s = (scrollable_content_bottom(ln) - bb.bottom()).max(0.0);
+        if max_s > 1.0 {
+            return Some((nid, max_s));
+        }
+    }
+    None
+}
+
+fn hit_fixed_recursive(
+    ln: &LayoutNode,
+    vx: f32,
+    vy: f32,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+) -> Option<(NodeId, Rect)> {
+    if ln.is_fixed {
+        return hit_flow_recursive(ln, vx, vy, true, elem_scroll_y);
+    }
+    for c in ln.children.iter().rev() {
+        if let Some(res) = hit_fixed_recursive(c, vx, vy, elem_scroll_y) {
             return Some(res);
         }
     }
@@ -1078,6 +1264,7 @@ fn hit_flow_recursive(
     px: f32,
     py: f32,
     allow_fixed: bool,
+    elem_scroll_y: Option<&HashMap<NodeId, f32>>,
 ) -> Option<(NodeId, Rect)> {
     if ln.is_fixed && !allow_fixed {
         return None;
@@ -1089,6 +1276,12 @@ fn hit_flow_recursive(
     if ln.style.overflow_hidden && !bb.contains(px, py) {
         return None;
     }
+
+    let local_sy = ln
+        .dom_node
+        .and_then(|id| elem_scroll_y.and_then(|m| m.get(&id).copied()))
+        .unwrap_or(0.0);
+    let child_py = py + local_sy;
 
     // Check children in reverse z-index / source order (CSS Flexbox §5.4 & Grid §5.4:
     // `z-index` also applies to static-positioned flex and grid items!)
@@ -1113,7 +1306,7 @@ fn hit_flow_recursive(
     order.sort_by_key(|&(z_ord, idx)| (z_ord, idx));
 
     for &(_, idx) in order.iter().rev() {
-        if let Some(hit) = hit_flow_recursive(&ln.children[idx], px, py, allow_fixed) {
+        if let Some(hit) = hit_flow_recursive(&ln.children[idx], px, child_py, allow_fixed, elem_scroll_y) {
             return Some(hit);
         }
     }
@@ -1122,9 +1315,9 @@ fn hit_flow_recursive(
         return None;
     }
 
-    // Check inline text runs (great for inline `<a href>` links!)
+    // Check inline text runs (great for inline `<a href>` links!), ignoring anonymous `NodeId(0)` runs
     for run in ln.text_runs.iter().rev() {
-        if run.rect.contains(px, py) {
+        if run.style_node != NodeId(0) && run.rect.contains(px, child_py) {
             return Some((run.style_node, run.rect));
         }
     }

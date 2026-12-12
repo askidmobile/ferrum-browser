@@ -10,6 +10,7 @@ pub enum JsTok {
     /// Template literal: `parts.len() == expr_sources.len() + 1`
     Template {
         parts: Vec<String>,
+        raw_parts: Vec<String>,
         expr_sources: Vec<String>,
     },
     Regex {
@@ -93,6 +94,8 @@ pub struct TokenItem {
 
 pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
     let mut out: Vec<TokenItem> = Vec::new();
+    let mut paren_is_ctrl: Vec<bool> = Vec::new();
+    let mut last_rparen_was_ctrl = false;
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut had_nl = false;
@@ -139,6 +142,7 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
 
         let nl = had_nl;
         had_nl = false;
+        let prev_rparen_ctrl = std::mem::take(&mut last_rparen_was_ctrl);
 
         // Strings `'...'` or `"..."`
         if b == b'\'' || b == b'"' {
@@ -175,6 +179,21 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
             continue;
         }
 
+        // ES2022 Private identifier (`#field` / `#method`)
+        if b == b'#' && i + 1 < bytes.len() && is_js_ident_start(bytes[i + 1]) {
+            let st = i;
+            i += 1;
+            while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                let ch = src[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            out.push(TokenItem {
+                tok: JsTok::Ident(src[st..i].to_owned()),
+                had_newline_before: nl,
+            });
+            continue;
+        }
+
         // Identifiers / Keywords
         if is_js_ident_start(b) {
             let st = i;
@@ -190,7 +209,7 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
         }
 
         // Regex literal `/pattern/flags` vs Division `/` or `/=`
-        if b == b'/' && can_precede_regex(out.last().map(|t| &t.tok)) {
+        if b == b'/' && can_precede_regex(out.last().map(|t| &t.tok), prev_rparen_ctrl) {
             if let Some((pat, flags, next_i)) = try_read_regex(src, i) {
                 i = next_i;
                 out.push(TokenItem {
@@ -311,6 +330,15 @@ pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
                 ));
             }
         };
+        if b == b'(' {
+            let is_ctrl = matches!(
+                out.last().map(|t| &t.tok),
+                Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "if" | "while" | "for" | "with")
+            );
+            paren_is_ctrl.push(is_ctrl);
+        } else if b == b')' {
+            last_rparen_was_ctrl = paren_is_ctrl.pop().unwrap_or(false);
+        }
         out.push(TokenItem {
             tok: single,
             had_newline_before: nl,
@@ -333,7 +361,7 @@ fn is_js_ident_continue(b: u8) -> bool {
     is_js_ident_start(b) || b.is_ascii_digit()
 }
 
-fn can_precede_regex(prev: Option<&JsTok>) -> bool {
+fn can_precede_regex(prev: Option<&JsTok>, prev_rparen_ctrl: bool) -> bool {
     match prev {
         None => true,
         Some(JsTok::Ident(kw)) => matches!(
@@ -351,11 +379,12 @@ fn can_precede_regex(prev: Option<&JsTok>) -> bool {
                 | "await"
                 | "yield"
                 | "else"
+                | "do"
         ),
+        Some(JsTok::RParen) => prev_rparen_ctrl,
+        Some(JsTok::RBrace) => true,
         Some(
-            JsTok::RParen
-            | JsTok::RBracket
-            | JsTok::RBrace
+            JsTok::RBracket
             | JsTok::Number(_)
             | JsTok::Str(_)
             | JsTok::Template { .. }
@@ -506,33 +535,40 @@ fn read_template_literal(src: &str, start: usize) -> Result<(JsTok, usize), Stri
     let bytes = src.as_bytes();
     let mut i = start + 1;
     let mut parts = Vec::new();
+    let mut raw_parts = Vec::new();
     let mut expr_sources = Vec::new();
     let mut cur = String::new();
+    let mut raw_cur = String::new();
 
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'`' {
             parts.push(cur);
+            raw_parts.push(raw_cur);
             return Ok((
                 JsTok::Template {
                     parts,
+                    raw_parts,
                     expr_sources,
                 },
                 i + 1,
             ));
         }
         if b == b'\\' {
+            let bs_start = i;
             i += 1;
             if i >= bytes.len() {
                 break;
             }
             let (esc, next_i) = decode_escape(src, i)?;
             cur.push_str(&esc);
+            raw_cur.push_str(&src[bs_start..next_i]);
             i = next_i;
             continue;
         }
         if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
             parts.push(std::mem::take(&mut cur));
+            raw_parts.push(std::mem::take(&mut raw_cur));
             i += 2;
             let expr_start = i;
             let mut brace_depth = 1i32;
@@ -573,6 +609,7 @@ fn read_template_literal(src: &str, start: usize) -> Result<(JsTok, usize), Stri
 
         let ch = src[i..].chars().next().unwrap();
         cur.push(ch);
+        raw_cur.push(ch);
         i += ch.len_utf8();
     }
 

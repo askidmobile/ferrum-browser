@@ -432,6 +432,10 @@ impl JsRuntime {
                             }
                         }
                     }
+                    ObjectKind::Proxy { target, handler } => {
+                        mark_obj(*target, &mut obj_marked, &mut obj_work);
+                        mark_obj(*handler, &mut obj_marked, &mut obj_work);
+                    }
                     ObjectKind::Promise { state, reactions } => {
                         match state {
                             PromiseState::Fulfilled(JsVal::Object(v))
@@ -565,6 +569,7 @@ impl JsRuntime {
             JsVal::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
             JsVal::Number(n) => format_js_number(*n),
             JsVal::Str(s) => s.to_string(),
+            JsVal::Symbol(s) => s.to_string(),
             JsVal::Object(id) => match &self.heap[id.0].kind {
                 ObjectKind::Array(items) => {
                     let cloned = items.clone();
@@ -601,6 +606,7 @@ impl JsRuntime {
         match val {
             JsVal::Str(s) if depth > 0 => format!("\"{s}\""),
             JsVal::Str(s) => s.to_string(),
+            JsVal::Symbol(s) => format!("Symbol({s})"),
             JsVal::Object(id) => match self.heap[id.0].kind.clone() {
                 ObjectKind::Array(items) => {
                     let parts: Vec<String> = items
@@ -660,8 +666,17 @@ impl JsRuntime {
     // --- Public Execution Entry Points ---
 
     pub fn eval_script(&mut self, source: &str) -> Result<JsVal, String> {
-        let stmts = parse_script(source)?;
-        self.step_budget = 2_000_000;
+        let stmts = match parse_script(source) {
+            Ok(s) => s,
+            Err(e) => {
+                self.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: format!("Uncaught SyntaxError: {e}"),
+                });
+                return Err(e);
+            }
+        };
+        self.step_budget = 30_000_000;
         let global_env = self.global_env;
         self.hoist_declarations(&stmts, global_env);
         let res = match self.exec_stmt_list(&stmts, global_env, JsVal::Object(self.global_obj)) {
@@ -703,7 +718,7 @@ impl JsRuntime {
             } else {
                 self.timers.retain(|t| t.id != tid);
             }
-            self.step_budget = 1_500_000;
+            self.step_budget = 30_000_000;
             let win = JsVal::Object(self.global_obj);
             if let Err(err) = self.call_function(cb, win, &[]) {
                 let msg = self.format_console_val(&err, 0);
@@ -712,6 +727,7 @@ impl JsRuntime {
                     text: format!("Timer Error: {msg}"),
                 });
             }
+            self.drain_microtasks();
             ran_any = true;
         }
 
@@ -721,7 +737,7 @@ impl JsRuntime {
             let ts = JsVal::Number(now);
             let win = JsVal::Object(self.global_obj);
             for (_, cb) in batch {
-                self.step_budget = 2_000_000;
+                self.step_budget = 30_000_000;
                 if let Err(err) = self.call_function(cb, win.clone(), &[ts.clone()]) {
                     let msg = self.format_console_val(&err, 0);
                     self.console.push(ConsoleEntry {
@@ -751,7 +767,7 @@ impl JsRuntime {
             if guard > 4096 {
                 break;
             }
-            self.step_budget = 1_500_000;
+            self.step_budget = 30_000_000;
             match task.handler {
                 Some(fn_id) => match self.call_function(fn_id, JsVal::Undefined, &[task.arg]) {
                     Ok(res) => self.settle_promise(task.child_promise, res, false),
@@ -871,6 +887,19 @@ impl JsRuntime {
                     self.assign_ident(env, name, val)?;
                 }
             }
+            BindingPattern::Target(target_expr) => match &**target_expr {
+                JsExpr::Member { object, prop, .. } => {
+                    let obj = self.eval_expr(object, env, this_val)?;
+                    self.set_prop(&obj, prop, val)?;
+                }
+                JsExpr::Index { object, index, .. } => {
+                    let obj = self.eval_expr(object, env, this_val)?;
+                    let idx = self.eval_expr(index, env, this_val)?;
+                    let k = self.val_to_string(&idx);
+                    self.set_prop(&obj, &k, val)?;
+                }
+                _ => return Err(self.throw_str("SyntaxError: Invalid destructuring target")),
+            },
             BindingPattern::Array(elems, rest_opt) => {
                 let items = self.iterable_to_vec(&val)?;
                 for (i, slot) in elems.iter().enumerate() {
@@ -898,15 +927,43 @@ impl JsRuntime {
                     }
                 }
             }
-            BindingPattern::Object(fields) => {
+            BindingPattern::Object(fields, rest) => {
+                let mut used_keys: Vec<String> = Vec::with_capacity(fields.len());
                 for (key, sub_pat, def_opt) in fields {
-                    let mut fv = self.get_prop(&val, key)?;
+                    let k_str = match key {
+                        PropKey::Static(s) => s.clone(),
+                        PropKey::Computed(ke) => {
+                            let kv = self.eval_expr(ke, env, this_val)?;
+                            self.val_to_string(&kv)
+                        }
+                    };
+                    used_keys.push(k_str.clone());
+                    let mut fv = self.get_prop(&val, &k_str)?;
                     if matches!(fv, JsVal::Undefined)
                         && let Some(def_e) = def_opt
                     {
                         fv = self.eval_expr(def_e, env, this_val)?;
                     }
                     self.bind_pattern(env, sub_pat, fv, kind, this_val)?;
+                }
+                if let Some(rest_name) = rest {
+                    let rest_obj = self.alloc_plain_obj();
+                    if let JsVal::Object(oid) = &val {
+                        let entries: Vec<(String, JsVal)> = self.heap[oid.0]
+                            .props
+                            .iter()
+                            .filter(|(k, _)| !used_keys.contains(k))
+                            .map(|(k, slot)| (k.clone(), slot.value.clone()))
+                            .collect();
+                        for (k, v) in entries {
+                            self.set_prop_raw(rest_obj, &k, v);
+                        }
+                    }
+                    if let Some(vk) = kind {
+                        self.define_var(env, rest_name, JsVal::Object(rest_obj), vk);
+                    } else {
+                        self.assign_ident(env, rest_name, JsVal::Object(rest_obj))?;
+                    }
                 }
             }
         }
@@ -975,6 +1032,9 @@ impl JsRuntime {
                     }
                 }
                 JsStmt::Block(inner) => self.hoist_declarations(inner, env),
+                JsStmt::Labeled(_, inner) => {
+                    self.hoist_declarations(std::slice::from_ref(inner), env);
+                }
                 JsStmt::If {
                     then_branch,
                     else_branch,
@@ -983,6 +1043,45 @@ impl JsRuntime {
                     self.hoist_declarations(std::slice::from_ref(then_branch), env);
                     if let Some(eb) = else_branch {
                         self.hoist_declarations(std::slice::from_ref(eb), env);
+                    }
+                }
+                JsStmt::While { body, .. } | JsStmt::DoWhile { body, .. } => {
+                    self.hoist_declarations(std::slice::from_ref(body), env);
+                }
+                JsStmt::For { init, body, .. } => {
+                    if let Some(init_s) = init {
+                        self.hoist_declarations(std::slice::from_ref(init_s), env);
+                    }
+                    self.hoist_declarations(std::slice::from_ref(body), env);
+                }
+                JsStmt::ForInOf {
+                    var_kind,
+                    pattern,
+                    body,
+                    ..
+                } => {
+                    if *var_kind == Some(VarKind::Var) {
+                        self.hoist_var_pattern(pattern, env);
+                    }
+                    self.hoist_declarations(std::slice::from_ref(body), env);
+                }
+                JsStmt::Switch { cases, .. } => {
+                    for (_, stmts) in cases {
+                        self.hoist_declarations(stmts, env);
+                    }
+                }
+                JsStmt::Try {
+                    try_block,
+                    catch_block,
+                    finally_block,
+                    ..
+                } => {
+                    self.hoist_declarations(try_block, env);
+                    if let Some(cb) = catch_block {
+                        self.hoist_declarations(cb, env);
+                    }
+                    if let Some(fb) = finally_block {
+                        self.hoist_declarations(fb, env);
                     }
                 }
                 _ => {}
@@ -997,6 +1096,7 @@ impl JsRuntime {
                     self.define_var(env, name, JsVal::Undefined, VarKind::Var);
                 }
             }
+            BindingPattern::Target(_) => {}
             BindingPattern::Array(elems, rest) => {
                 for slot in elems.iter().flatten() {
                     self.hoist_var_pattern(&slot.0, env);
@@ -1007,9 +1107,14 @@ impl JsRuntime {
                     self.define_var(env, r, JsVal::Undefined, VarKind::Var);
                 }
             }
-            BindingPattern::Object(fields) => {
+            BindingPattern::Object(fields, rest) => {
                 for (_, sub, _) in fields {
                     self.hoist_var_pattern(sub, env);
+                }
+                if let Some(r) = rest
+                    && !self.envs[env.0].bindings.contains_key(r)
+                {
+                    self.define_var(env, r, JsVal::Undefined, VarKind::Var);
                 }
             }
         }
@@ -1080,6 +1185,30 @@ impl JsRuntime {
                 }
                 return self.lookup_proto_prop(self.string_proto, target.clone(), key);
             }
+            JsVal::Symbol(s) => {
+                if key == "description" {
+                    let desc = s
+                        .strip_prefix("@@global:")
+                        .or_else(|| {
+                            s.strip_prefix("@@sym:")
+                                .and_then(|rest| rest.split_once(':').map(|(_, d)| d))
+                        })
+                        .or_else(|| s.strip_prefix("@@"))
+                        .unwrap_or(s);
+                    return Ok(JsVal::str(desc));
+                }
+                if key == "toString" {
+                    let f = self.alloc_native_fn("toString", |_, this, _| {
+                        if let JsVal::Symbol(sym) = this {
+                            Ok(JsVal::str(format!("Symbol({sym})")))
+                        } else {
+                            Ok(JsVal::str(""))
+                        }
+                    });
+                    return Ok(JsVal::Object(f));
+                }
+                return self.lookup_proto_prop(self.object_proto, target.clone(), key);
+            }
             JsVal::Number(_) => {
                 return self.lookup_proto_prop(self.number_proto, target.clone(), key);
             }
@@ -1087,6 +1216,18 @@ impl JsRuntime {
             JsVal::Object(oid) => {
                 let obj_id = *oid;
                 // Exotic object fast paths
+                if let ObjectKind::Proxy { target: pt, handler: ph } = self.heap[obj_id.0].kind {
+                    if let Ok(JsVal::Object(get_fn)) = self.get_prop(&JsVal::Object(ph), "get")
+                        && matches!(self.heap[get_fn.0].kind, ObjectKind::Function(_))
+                    {
+                        return self.call_function(
+                            get_fn,
+                            JsVal::Object(ph),
+                            &[JsVal::Object(pt), JsVal::str(key), JsVal::Object(obj_id)],
+                        );
+                    }
+                    return self.get_prop(&JsVal::Object(pt), key);
+                }
                 match &self.heap[obj_id.0].kind {
                     ObjectKind::Array(items) => {
                         if key == "length" {
@@ -1163,6 +1304,13 @@ impl JsRuntime {
                     }
                     ObjectKind::DomNode(nid) => {
                         let node_id = *nid;
+                        if let Some(getter) = self.heap[obj_id.0]
+                            .props
+                            .get(key)
+                            .and_then(|s| s.getter)
+                        {
+                            return self.call_function(getter, target.clone(), &[]);
+                        }
                         if let Some(res) = crate::web_apis::get_dom_node_prop(self, node_id, key) {
                             return res;
                         }
@@ -1213,6 +1361,49 @@ impl JsRuntime {
                     }
                     ObjectKind::WasmGlobal(g) if key == "value" => {
                         return Ok(JsVal::Number(g.value.borrow().to_f64_lossy()));
+                    }
+                    ObjectKind::Function(f) if key == "length" || key == "name" => {
+                        if !self.heap[obj_id.0].props.contains_key(key) {
+                            let f_cloned = f.clone();
+                            if key == "length" {
+                                let arity = match f_cloned {
+                                    JsFunction::User { ast, .. } => ast
+                                        .params
+                                        .iter()
+                                        .take_while(|p| !p.is_rest && p.default.is_none())
+                                        .count(),
+                                    JsFunction::Bound {
+                                        target,
+                                        bound_args,
+                                        ..
+                                    } => {
+                                        let target_len = self
+                                            .get_prop(&JsVal::Object(target), "length")
+                                            .map(|v| v.to_u32() as usize)
+                                            .unwrap_or(0);
+                                        target_len.saturating_sub(bound_args.len())
+                                    }
+                                    JsFunction::Native { .. } | JsFunction::WasmExport { .. } => 0,
+                                };
+                                return Ok(JsVal::Number(arity as f64));
+                            } else {
+                                let fname = match f_cloned {
+                                    JsFunction::User { ast, .. } => {
+                                        ast.name.clone().unwrap_or_default()
+                                    }
+                                    JsFunction::Native { name, .. } => name.to_owned(),
+                                    JsFunction::Bound { target, .. } => {
+                                        let tn = self
+                                            .get_prop(&JsVal::Object(target), "name")
+                                            .map(|v| self.val_to_string(&v))
+                                            .unwrap_or_default();
+                                        format!("bound {tn}")
+                                    }
+                                    JsFunction::WasmExport { export_name, .. } => export_name,
+                                };
+                                return Ok(JsVal::str(fname));
+                            }
+                        }
                     }
                     ObjectKind::WasmTable(t) if key == "length" => {
                         return Ok(JsVal::Number(t.elements.borrow().len() as f64));
@@ -1284,6 +1475,19 @@ impl JsRuntime {
         }
 
         // Exotic object property intercepted writes
+        if let ObjectKind::Proxy { target: pt, handler: ph } = self.heap[obj_id.0].kind {
+            if let Ok(JsVal::Object(set_fn)) = self.get_prop(&JsVal::Object(ph), "set")
+                && matches!(self.heap[set_fn.0].kind, ObjectKind::Function(_))
+            {
+                let _ = self.call_function(
+                    set_fn,
+                    JsVal::Object(ph),
+                    &[JsVal::Object(pt), JsVal::str(key), val, JsVal::Object(obj_id)],
+                )?;
+                return Ok(());
+            }
+            return self.set_prop(&JsVal::Object(pt), key, val);
+        }
         match self.heap[obj_id.0].kind.clone() {
             ObjectKind::Array(mut items) => {
                 if key == "length" {
@@ -1325,6 +1529,14 @@ impl JsRuntime {
                 }
             }
             ObjectKind::DomNode(nid) => {
+                if let Some(setter) = self.heap[obj_id.0]
+                    .props
+                    .get(key)
+                    .and_then(|s| s.setter)
+                {
+                    let _ = self.call_function(setter, target.clone(), &[val])?;
+                    return Ok(());
+                }
                 if crate::web_apis::set_dom_node_prop(self, nid, key, val.clone())? {
                     return Ok(());
                 }
@@ -1394,7 +1606,7 @@ impl JsRuntime {
         this_val: JsVal,
         args: &[JsVal],
     ) -> Result<JsVal, JsVal> {
-        if self.call_depth >= 256 {
+        if self.call_depth >= 768 {
             return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
         }
         self.call_depth += 1;
@@ -1409,6 +1621,19 @@ impl JsRuntime {
         this_val: JsVal,
         args: &[JsVal],
     ) -> Result<JsVal, JsVal> {
+        if let ObjectKind::Proxy { target: pt, handler: ph } = self.heap[fn_obj.0].kind {
+            if let Ok(JsVal::Object(apply_fn)) = self.get_prop(&JsVal::Object(ph), "apply")
+                && matches!(self.heap[apply_fn.0].kind, ObjectKind::Function(_))
+            {
+                let args_arr = self.alloc_array(args.to_vec());
+                return self.call_function(
+                    apply_fn,
+                    JsVal::Object(ph),
+                    &[JsVal::Object(pt), this_val, JsVal::Object(args_arr)],
+                );
+            }
+            return self.call_function(pt, this_val, args);
+        }
         let ObjectKind::Function(js_fn) = self.heap[fn_obj.0].kind.clone() else {
             return Err(self.throw_str("TypeError: Value is not a function"));
         };
@@ -1486,7 +1711,17 @@ impl JsRuntime {
                 lexical_this,
                 super_ctor,
             } => {
-                let effective_this = lexical_this.unwrap_or(this_val);
+                let is_strict = matches!(
+                    ast.body.first(),
+                    Some(JsStmt::Expr(JsExpr::Str(s))) if s == "use strict"
+                );
+                let effective_this = if let Some(lt) = lexical_this {
+                    lt
+                } else if !is_strict && this_val.is_nullish() {
+                    JsVal::Object(self.global_obj)
+                } else {
+                    this_val
+                };
                 let call_env = self.alloc_env(Some(closure), true);
 
                 if !ast.is_arrow {
@@ -1527,6 +1762,24 @@ impl JsRuntime {
                         Some(VarKind::Var),
                         &effective_this,
                     )?;
+                }
+
+                if !ast.class_fields.is_empty() {
+                    for cf in &ast.class_fields {
+                        let k_str = match &cf.key {
+                            PropKey::Static(s) => s.clone(),
+                            PropKey::Computed(ke) => {
+                                let kv = self.eval_expr(ke, call_env, &effective_this)?;
+                                self.val_to_string(&kv)
+                            }
+                        };
+                        let v = if let Some(init_e) = &cf.init {
+                            self.eval_expr(init_e, call_env, &effective_this)?
+                        } else {
+                            JsVal::Undefined
+                        };
+                        let _ = self.set_prop(&effective_this, &k_str, v);
+                    }
                 }
 
                 self.hoist_declarations(&ast.body, call_env);
@@ -1598,8 +1851,24 @@ impl JsRuntime {
                 let block_env = self.alloc_env(Some(env), false);
                 self.exec_stmt_list(list, block_env, this_val.clone())
             }
+            JsStmt::Labeled(lbl, inner) => match self.exec_stmt(inner, env, this_val)? {
+                StmtFlow::Break(Some(ref l)) if l == lbl => Ok(StmtFlow::Normal(JsVal::Undefined)),
+                other => Ok(other),
+            },
             JsStmt::VarDecl { kind, decls } => {
                 for (pat, init_opt) in decls {
+                    if *kind == VarKind::Var && init_opt.is_none() {
+                        let mut target = env;
+                        while !self.envs[target.0].is_function_scope {
+                            if let Some(p) = self.envs[target.0].parent {
+                                target = p;
+                            } else {
+                                break;
+                            }
+                        }
+                        self.hoist_var_pattern(pat, target);
+                        continue;
+                    }
                     let val = match init_opt {
                         Some(e) => self.eval_expr(e, env, this_val)?,
                         None => JsVal::Undefined,
@@ -1855,6 +2124,56 @@ impl JsRuntime {
                 }
                 Ok(JsVal::str(out))
             }
+            JsExpr::TaggedTemplate {
+                tag,
+                parts,
+                raw_parts,
+                exprs,
+            } => {
+                let (fn_val, call_this) = match &**tag {
+                    JsExpr::Member {
+                        object,
+                        prop,
+                        optional,
+                    } => {
+                        let recv = self.eval_expr(object, env, this_val)?;
+                        if *optional && recv.is_nullish() {
+                            return Ok(JsVal::Undefined);
+                        }
+                        let f = self.get_prop(&recv, prop)?;
+                        (f, recv)
+                    }
+                    JsExpr::Index {
+                        object,
+                        index,
+                        optional,
+                    } => {
+                        let recv = self.eval_expr(object, env, this_val)?;
+                        if *optional && recv.is_nullish() {
+                            return Ok(JsVal::Undefined);
+                        }
+                        let k_val = self.eval_expr(index, env, this_val)?;
+                        let k = self.val_to_string(&k_val);
+                        let f = self.get_prop(&recv, &k)?;
+                        (f, recv)
+                    }
+                    other => (self.eval_expr(other, env, this_val)?, JsVal::Undefined),
+                };
+                let cooked: Vec<JsVal> = parts.iter().map(|s| JsVal::str(s.clone())).collect();
+                let raw: Vec<JsVal> = raw_parts.iter().map(|s| JsVal::str(s.clone())).collect();
+                let raw_arr = self.alloc_array(raw);
+                let strings_arr = self.alloc_array(cooked);
+                self.set_prop_raw(strings_arr, "raw", JsVal::Object(raw_arr));
+                let mut call_args = Vec::with_capacity(exprs.len() + 1);
+                call_args.push(JsVal::Object(strings_arr));
+                for e in exprs {
+                    call_args.push(self.eval_expr(e, env, this_val)?);
+                }
+                let JsVal::Object(fn_id) = fn_val else {
+                    return Err(self.throw_str("TypeError: Tagged template tag is not a function"));
+                };
+                self.call_function(fn_id, call_this, &call_args)
+            }
             JsExpr::Array(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 let mut holes = Vec::new();
@@ -1958,11 +2277,15 @@ impl JsRuntime {
                 super_class,
                 constructor,
                 methods,
+                fields,
+                static_blocks,
             } => self.eval_class_expr(
                 name.as_deref(),
                 super_class.as_deref(),
                 constructor.clone(),
                 methods,
+                fields,
+                static_blocks,
                 env,
                 this_val,
             ),
@@ -1971,6 +2294,17 @@ impl JsRuntime {
                 prop,
                 optional,
             } => {
+                if matches!(&**object, JsExpr::Super) {
+                    let sup = self.lookup_ident(env, "__super__")?;
+                    let sup_proto = self.get_prop(&sup, "prototype").unwrap_or(JsVal::Undefined);
+                    if matches!(sup_proto, JsVal::Object(_)) {
+                        let v = self.get_prop(&sup_proto, prop)?;
+                        if !matches!(v, JsVal::Undefined) {
+                            return Ok(v);
+                        }
+                    }
+                    return self.get_prop(&sup, prop);
+                }
                 let obj = self.eval_expr(object, env, this_val)?;
                 if *optional && obj.is_nullish() {
                     return Ok(JsVal::Undefined);
@@ -1995,19 +2329,37 @@ impl JsRuntime {
                 args,
                 optional,
             } => {
-                // Preserve receiver `this` for `obj.method(...)` & `super(...)`!
+                // Preserve receiver `this` for `obj.method(...)`, `super.method(...)`, & `super(...)`!
+                let is_super_call = matches!(&**callee, JsExpr::Super);
                 let (fn_val, call_this) = match &**callee {
                     JsExpr::Member {
                         object,
                         prop,
                         optional: mem_opt,
                     } => {
-                        let recv = self.eval_expr(object, env, this_val)?;
-                        if *mem_opt && recv.is_nullish() {
-                            return Ok(JsVal::Undefined);
+                        if matches!(&**object, JsExpr::Super) {
+                            let sup = self.lookup_ident(env, "__super__")?;
+                            let sup_proto =
+                                self.get_prop(&sup, "prototype").unwrap_or(JsVal::Undefined);
+                            let f = if matches!(sup_proto, JsVal::Object(_)) {
+                                let pv = self.get_prop(&sup_proto, prop)?;
+                                if matches!(pv, JsVal::Undefined) {
+                                    self.get_prop(&sup, prop)?
+                                } else {
+                                    pv
+                                }
+                            } else {
+                                self.get_prop(&sup, prop)?
+                            };
+                            (f, this_val.clone())
+                        } else {
+                            let recv = self.eval_expr(object, env, this_val)?;
+                            if *mem_opt && recv.is_nullish() {
+                                return Ok(JsVal::Undefined);
+                            }
+                            let f = self.get_prop(&recv, prop)?;
+                            (f, recv)
                         }
-                        let f = self.get_prop(&recv, prop)?;
-                        (f, recv)
                     }
                     JsExpr::Index {
                         object,
@@ -2042,14 +2394,67 @@ impl JsRuntime {
                     };
                     return Err(self.throw_str(format!("TypeError: {hint} is not a function")));
                 };
-                self.call_function(fn_id, call_this, &arg_vals)
+                if !matches!(
+                    self.heap[fn_id.0].kind,
+                    ObjectKind::Function(_) | ObjectKind::Proxy { .. }
+                ) {
+                    let hint = match &**callee {
+                        JsExpr::Ident(n) => n.clone(),
+                        JsExpr::Member { prop, .. } => format!(".{prop}"),
+                        _ => String::from("<expr>"),
+                    };
+                    return Err(self.throw_str(format!("TypeError: {hint} is not a function")));
+                }
+                let ret = self.call_function(fn_id, call_this, &arg_vals)?;
+                if is_super_call
+                    && let (JsVal::Object(this_oid), JsVal::Object(ret_oid)) = (this_val, &ret)
+                    && *this_oid != *ret_oid
+                {
+                    let ret_kind = self.heap[ret_oid.0].kind.clone();
+                    if !matches!(ret_kind, ObjectKind::Ordinary) {
+                        self.heap[this_oid.0].kind = ret_kind;
+                    }
+                    let ret_props: Vec<(String, PropSlot)> = self.heap[ret_oid.0]
+                        .props
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    for (k, v) in ret_props {
+                        self.heap[this_oid.0].props.entry(k).or_insert(v);
+                    }
+                }
+                Ok(ret)
             }
             JsExpr::New { callee, args } => {
                 let ctor_val = self.eval_expr(callee, env, this_val)?;
                 let arg_vals = self.eval_arg_list(args, env, this_val)?;
-                let JsVal::Object(ctor_id) = ctor_val else {
-                    return Err(self.throw_str("TypeError: Constructor is not a function"));
+                let hint_fn = |expr: &JsExpr| -> String {
+                    let e = match expr {
+                        JsExpr::Sequence(list) => list.last().unwrap_or(expr),
+                        other => other,
+                    };
+                    match e {
+                        JsExpr::Ident(n) => n.clone(),
+                        JsExpr::Member { prop, .. } => format!(".{prop}"),
+                        JsExpr::Index { .. } => String::from("[index]"),
+                        _ => format!("{e:?}").chars().take(60).collect(),
+                    }
                 };
+                let JsVal::Object(ctor_id) = ctor_val else {
+                    return Err(self.throw_str(format!(
+                        "TypeError: {} is not a constructor",
+                        hint_fn(callee)
+                    )));
+                };
+                if !matches!(
+                    self.heap[ctor_id.0].kind,
+                    ObjectKind::Function(_) | ObjectKind::Proxy { .. }
+                ) {
+                    return Err(self.throw_str(format!(
+                        "TypeError: {} is not a constructor",
+                        hint_fn(callee)
+                    )));
+                }
                 self.construct_object(ctor_id, &arg_vals)
             }
             JsExpr::Unary(op, inner) => {
@@ -2444,12 +2849,16 @@ impl JsRuntime {
         }
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_class_expr(
         &mut self,
         name: Option<&str>,
         super_expr: Option<&JsExpr>,
         ctor_ast: Option<Rc<FunctionAst>>,
         methods: &[ClassMethod],
+        fields: &[ClassField],
+        static_blocks: &[Vec<JsStmt>],
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
@@ -2468,21 +2877,78 @@ impl JsRuntime {
             (None, Some(self.object_proto))
         };
 
-        let effective_ctor = ctor_ast.unwrap_or_else(|| {
+        // ECMA-262 §15.7.14: Named class definitions bind their class name in an inner
+        // lexical scope visible to the constructor, methods, static fields, and static blocks.
+        let class_env = if name.is_some() {
+            self.alloc_env(Some(env), false)
+        } else {
+            env
+        };
+
+        let inst_fields: Vec<ClassField> = fields
+            .iter()
+            .filter(|f| !f.is_static)
+            .cloned()
+            .collect();
+
+        let effective_ctor = if let Some(c) = ctor_ast {
+            if inst_fields.is_empty() {
+                c
+            } else {
+                let mut cloned = (*c).clone();
+                cloned.class_fields = inst_fields;
+                Rc::new(cloned)
+            }
+        } else if super_ctor.is_some() {
+            // ECMA-262 §15.7.14: default derived class constructor forwards `super(...args)`!
+            Rc::new(FunctionAst {
+                name: name.map(str::to_owned),
+                params: vec![ParamSpec {
+                    pattern: BindingPattern::Ident(String::from("__super_args__")),
+                    default: None,
+                    is_rest: true,
+                }],
+                body: vec![JsStmt::Expr(JsExpr::Call {
+                    callee: Box::new(JsExpr::Super),
+                    args: vec![ArrayElem::Spread(JsExpr::Ident(String::from(
+                        "__super_args__",
+                    )))],
+                    optional: false,
+                })],
+                is_arrow: false,
+                is_async: false,
+                class_fields: inst_fields,
+            })
+        } else {
             Rc::new(FunctionAst {
                 name: name.map(str::to_owned),
                 params: Vec::new(),
                 body: Vec::new(),
                 is_arrow: false,
                 is_async: false,
+                class_fields: inst_fields,
             })
-        });
+        };
 
         let JsVal::Object(ctor_id) =
-            self.instantiate_user_fn(effective_ctor, env, None, super_ctor)
+            self.instantiate_user_fn(effective_ctor, class_env, None, super_ctor)
         else {
             unreachable!()
         };
+        if let Some(cname) = name {
+            self.envs[class_env.0].bindings.insert(
+                cname.to_owned(),
+                EnvEntry {
+                    val: JsVal::Object(ctor_id),
+                    is_const: true,
+                    readonly_silent: false,
+                },
+            );
+        }
+        if let Some(sc) = super_ctor {
+            // ECMA-262 §15.7.14: Derived constructor inherits static properties from superclass
+            self.heap[ctor_id.0].proto = Some(sc);
+        }
 
         let proto_id = match self.get_prop(&JsVal::Object(ctor_id), "prototype")? {
             JsVal::Object(pid) => pid,
@@ -2491,29 +2957,59 @@ impl JsRuntime {
         self.heap[proto_id.0].proto = super_proto;
 
         for m in methods {
+            let m_key = match &m.key {
+                PropKey::Static(s) => s.clone(),
+                PropKey::Computed(ke) => {
+                    let kv = self.eval_expr(ke, class_env, this_val)?;
+                    self.val_to_string(&kv)
+                }
+            };
             let JsVal::Object(m_fn) =
-                self.instantiate_user_fn(Rc::clone(&m.func), env, None, super_ctor)
+                self.instantiate_user_fn(Rc::clone(&m.func), class_env, None, super_ctor)
             else {
                 continue;
             };
             let target_obj = if m.is_static { ctor_id } else { proto_id };
             match m.kind {
-                MethodKind::Method => self.set_prop_raw(target_obj, &m.key, JsVal::Object(m_fn)),
+                MethodKind::Method => self.set_prop_raw(target_obj, &m_key, JsVal::Object(m_fn)),
                 MethodKind::Getter => {
                     let slot = self.heap[target_obj.0]
                         .props
-                        .entry(m.key.clone())
+                        .entry(m_key)
                         .or_insert_with(|| PropSlot::data(JsVal::Undefined));
                     slot.getter = Some(m_fn);
                 }
                 MethodKind::Setter => {
                     let slot = self.heap[target_obj.0]
                         .props
-                        .entry(m.key.clone())
+                        .entry(m_key)
                         .or_insert_with(|| PropSlot::data(JsVal::Undefined));
                     slot.setter = Some(m_fn);
                 }
             }
+        }
+
+        // ES2022 static class fields & static initialization blocks
+        let ctor_val = JsVal::Object(ctor_id);
+        for f in fields.iter().filter(|f| f.is_static) {
+            let k_str = match &f.key {
+                PropKey::Static(s) => s.clone(),
+                PropKey::Computed(ke) => {
+                    let kv = self.eval_expr(ke, class_env, &ctor_val)?;
+                    self.val_to_string(&kv)
+                }
+            };
+            let v = if let Some(init_e) = &f.init {
+                self.eval_expr(init_e, class_env, &ctor_val)?
+            } else {
+                JsVal::Undefined
+            };
+            self.set_prop_raw(ctor_id, &k_str, v);
+        }
+        for block in static_blocks {
+            let block_env = self.alloc_env(Some(class_env), true);
+            self.hoist_declarations(block, block_env);
+            let _ = self.exec_stmt_list(block, block_env, ctor_val.clone())?;
         }
 
         Ok(JsVal::Object(ctor_id))
@@ -2541,6 +3037,25 @@ impl JsRuntime {
                         .collect())
                 }
                 _ => {
+                    // Check ES6 `[Symbol.iterator]()` protocol first!
+                    if let Ok(JsVal::Object(iter_fn)) = self.get_prop(val, "@@iterator")
+                        && matches!(self.heap[iter_fn.0].kind, ObjectKind::Function(_))
+                    {
+                        let iter_obj = self.call_function(iter_fn, val.clone(), &[])?;
+                        let mut out = Vec::new();
+                        for _ in 0..65536 {
+                            let next_fn = self.get_prop(&iter_obj, "next")?;
+                            let JsVal::Object(nf_id) = next_fn else {
+                                break;
+                            };
+                            let step = self.call_function(nf_id, iter_obj.clone(), &[])?;
+                            if self.get_prop(&step, "done")?.to_bool() {
+                                break;
+                            }
+                            out.push(self.get_prop(&step, "value")?);
+                        }
+                        return Ok(out);
+                    }
                     let len = self.get_prop(val, "length")?.to_u32() as usize;
                     let mut out = Vec::with_capacity(len.min(65536));
                     for i in 0..len.min(65536) {
@@ -2553,14 +3068,111 @@ impl JsRuntime {
         }
     }
 
+    pub fn alloc_iterator(&mut self, items: Vec<JsVal>) -> ObjId {
+        let items_arr = self.alloc_array(items);
+        let it = self.alloc_plain_obj();
+        self.set_prop_raw(it, "__items__", JsVal::Object(items_arr));
+        self.set_prop_raw(it, "__idx__", JsVal::Number(0.0));
+        self.set_native_method(it, "next", |rt, this, _| {
+            let idx = rt.get_prop(&this, "__idx__")?.to_u32() as usize;
+            let items_v = rt.get_prop(&this, "__items__")?;
+            let res = rt.alloc_plain_obj();
+            if let JsVal::Object(arr_id) = items_v
+                && let ObjectKind::Array(vec) = &rt.heap[arr_id.0].kind
+                && idx < vec.len()
+            {
+                let v = vec[idx].clone();
+                let _ = rt.set_prop(&this, "__idx__", JsVal::Number((idx + 1) as f64));
+                rt.set_prop_raw(res, "value", v);
+                rt.set_prop_raw(res, "done", JsVal::Bool(false));
+            } else {
+                rt.set_prop_raw(res, "value", JsVal::Undefined);
+                rt.set_prop_raw(res, "done", JsVal::Bool(true));
+            }
+            Ok(JsVal::Object(res))
+        });
+        self.set_native_method(it, "@@iterator", |_, this, _| Ok(this));
+        it
+    }
+
     pub fn enumerable_keys(&self, val: &JsVal) -> Vec<String> {
         let JsVal::Object(oid) = *val else {
             return Vec::new();
         };
-        if let ObjectKind::Array(items) = &self.heap[oid.0].kind {
-            return (0..items.len()).map(|i| i.to_string()).collect();
+        match &self.heap[oid.0].kind {
+            ObjectKind::Array(items) => (0..items.len()).map(|i| i.to_string()).collect(),
+            ObjectKind::Function(_) => self.heap[oid.0]
+                .props
+                .keys()
+                .filter(|k| k.as_str() != "prototype" && !k.starts_with("@@"))
+                .cloned()
+                .collect(),
+            _ => self.heap[oid.0]
+                .props
+                .keys()
+                .filter(|k| !k.starts_with("@@"))
+                .cloned()
+                .collect(),
         }
-        self.heap[oid.0].props.keys().cloned().collect()
+    }
+
+    pub fn define_own_property_from_desc(
+        &mut self,
+        target_id: ObjId,
+        key: &str,
+        desc_id: ObjId,
+    ) -> Result<(), JsVal> {
+        let desc_val = JsVal::Object(desc_id);
+        let has_get = self.has_prop_on_chain(desc_id, "get");
+        let has_set = self.has_prop_on_chain(desc_id, "set");
+        let has_val = self.has_prop_on_chain(desc_id, "value");
+        if has_get || has_set {
+            let getter = if has_get {
+                match self.get_prop(&desc_val, "get")? {
+                    JsVal::Object(g) if matches!(self.heap[g.0].kind, ObjectKind::Function(_)) => {
+                        Some(g)
+                    }
+                    _ => None,
+                }
+            } else {
+                self.heap[target_id.0]
+                    .props
+                    .get(key)
+                    .and_then(|s| s.getter)
+            };
+            let setter = if has_set {
+                match self.get_prop(&desc_val, "set")? {
+                    JsVal::Object(s) if matches!(self.heap[s.0].kind, ObjectKind::Function(_)) => {
+                        Some(s)
+                    }
+                    _ => None,
+                }
+            } else {
+                self.heap[target_id.0]
+                    .props
+                    .get(key)
+                    .and_then(|s| s.setter)
+            };
+            self.heap[target_id.0].props.insert(
+                key.to_owned(),
+                PropSlot {
+                    value: JsVal::Undefined,
+                    getter,
+                    setter,
+                },
+            );
+        } else if has_val {
+            let v = self.get_prop(&desc_val, "value")?;
+            self.heap[target_id.0]
+                .props
+                .insert(key.to_owned(), PropSlot::data(v));
+        } else {
+            self.heap[target_id.0]
+                .props
+                .entry(key.to_owned())
+                .or_insert_with(|| PropSlot::data(JsVal::Undefined));
+        }
+        Ok(())
     }
 
     pub fn create_regex_obj(&mut self, pattern: &str, flags: &str) -> JsVal {
@@ -2710,7 +3322,15 @@ impl JsRuntime {
             crate::regexp::CompiledRegex::compile(&pat, &flags).map_err(|e| rt.throw_str(e))?;
             Ok(rt.create_regex_obj(&pat, &flags))
         });
+        let regexp_proto = self.alloc_plain_obj();
+        self.set_prop_raw(regexp_ctor, "prototype", JsVal::Object(regexp_proto));
         self.set_global("RegExp", JsVal::Object(regexp_ctor));
+        let bool_proto = self.alloc_plain_obj();
+        let bool_ctor = self.alloc_native_fn("Boolean", |_, _, args| {
+            Ok(JsVal::Bool(args.first().map(|v| v.to_bool()).unwrap_or(false)))
+        });
+        self.set_prop_raw(bool_ctor, "prototype", JsVal::Object(bool_proto));
+        self.set_global("Boolean", JsVal::Object(bool_ctor));
         self.set_global_fn("parseFloat", |rt, _, args| {
             let s = args
                 .first()
@@ -2868,6 +3488,7 @@ impl JsRuntime {
                 JsVal::Bool(_) => "Boolean",
                 JsVal::Number(_) => "Number",
                 JsVal::Str(_) => "String",
+                JsVal::Symbol(_) => "Symbol",
                 JsVal::Object(oid) => match &rt.heap[oid.0].kind {
                     ObjectKind::Array(_) => "Array",
                     ObjectKind::Function(_) => "Function",
@@ -2894,10 +3515,67 @@ impl JsRuntime {
                 .map(|v| rt.val_to_string(v))
                 .unwrap_or_default();
             if let JsVal::Object(oid) = this {
-                Ok(JsVal::Bool(rt.heap[oid.0].props.contains_key(&k)))
+                if rt.heap[oid.0].props.contains_key(&k) {
+                    return Ok(JsVal::Bool(true));
+                }
+                if let ObjectKind::Array(ref items) = rt.heap[oid.0].kind {
+                    if k == "length" {
+                        return Ok(JsVal::Bool(true));
+                    }
+                    if let Ok(idx) = k.parse::<usize>()
+                        && idx < items.len()
+                        && !rt.heap[oid.0].array_holes.contains(&idx)
+                    {
+                        return Ok(JsVal::Bool(true));
+                    }
+                }
+                Ok(JsVal::Bool(false))
             } else {
                 Ok(JsVal::Bool(false))
             }
+        });
+        self.set_native_method(op, "propertyIsEnumerable", |rt, this, args| {
+            let k = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            if let JsVal::Object(oid) = this {
+                if matches!(rt.heap[oid.0].kind, ObjectKind::Function(_)) && k == "prototype" {
+                    return Ok(JsVal::Bool(false));
+                }
+                if rt.heap[oid.0].props.contains_key(&k) {
+                    return Ok(JsVal::Bool(true));
+                }
+                if let ObjectKind::Array(ref items) = rt.heap[oid.0].kind
+                    && let Ok(idx) = k.parse::<usize>()
+                    && idx < items.len()
+                    && !rt.heap[oid.0].array_holes.contains(&idx)
+                {
+                    return Ok(JsVal::Bool(true));
+                }
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(op, "isPrototypeOf", |rt, this, args| {
+            let (JsVal::Object(self_id), Some(&JsVal::Object(mut cur_id))) = (this, args.first()) else {
+                return Ok(JsVal::Bool(false));
+            };
+            let mut depth = 0;
+            while let Some(p) = rt.heap[cur_id.0].proto {
+                if p == self_id {
+                    return Ok(JsVal::Bool(true));
+                }
+                cur_id = p;
+                depth += 1;
+                if depth > 64 {
+                    break;
+                }
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(op, "valueOf", |_, this, _| Ok(this));
+        self.set_native_method(op, "toLocaleString", |rt, this, _| {
+            Ok(JsVal::str(rt.val_to_string(&this)))
         });
 
         let obj_ctor = self.alloc_native_fn("Object", |rt, _, args| {
@@ -2908,6 +3586,55 @@ impl JsRuntime {
             }
         });
         self.set_prop_raw(obj_ctor, "prototype", JsVal::Object(op));
+        self.set_native_method(obj_ctor, "hasOwn", |rt, _, args| {
+            let k = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                if rt.heap[oid.0].props.contains_key(&k) {
+                    return Ok(JsVal::Bool(true));
+                }
+                if let ObjectKind::Array(ref items) = rt.heap[oid.0].kind
+                    && (k == "length"
+                        || k.parse::<usize>().is_ok_and(|idx| {
+                            idx < items.len() && !rt.heap[oid.0].array_holes.contains(&idx)
+                        }))
+                {
+                    return Ok(JsVal::Bool(true));
+                }
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(obj_ctor, "getOwnPropertyDescriptors", |rt, _, args| {
+            let out = rt.alloc_plain_obj();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                let entries: Vec<(String, PropSlot)> = rt.heap[oid.0]
+                    .props
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                for (k, slot) in entries {
+                    let d = rt.alloc_plain_obj();
+                    if slot.getter.is_some() || slot.setter.is_some() {
+                        rt.set_prop_raw(
+                            d,
+                            "get",
+                            slot.getter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                        );
+                        rt.set_prop_raw(
+                            d,
+                            "set",
+                            slot.setter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                        );
+                    } else {
+                        rt.set_prop_raw(d, "value", slot.value);
+                        rt.set_prop_raw(d, "writable", JsVal::Bool(true));
+                    }
+                    rt.set_prop_raw(d, "enumerable", JsVal::Bool(true));
+                    rt.set_prop_raw(d, "configurable", JsVal::Bool(true));
+                    rt.set_prop_raw(out, &k, JsVal::Object(d));
+                }
+            }
+            Ok(JsVal::Object(out))
+        });
         self.set_native_method(obj_ctor, "keys", |rt, _, args| {
             let keys = args
                 .first()
@@ -2963,10 +3690,8 @@ impl JsRuntime {
             if let Some(JsVal::Object(props_id)) = args.get(1) {
                 let keys = rt.enumerable_keys(&JsVal::Object(*props_id));
                 for k in keys {
-                    if let Ok(JsVal::Object(desc_id)) = rt.get_prop(&JsVal::Object(*props_id), &k)
-                        && let Ok(val) = rt.get_prop(&JsVal::Object(desc_id), "value")
-                    {
-                        let _ = rt.set_prop(&JsVal::Object(created), &k, val);
+                    if let Ok(JsVal::Object(desc_id)) = rt.get_prop(&JsVal::Object(*props_id), &k) {
+                        let _ = rt.define_own_property_from_desc(created, &k, desc_id);
                     }
                 }
             }
@@ -2975,35 +3700,18 @@ impl JsRuntime {
         self.set_native_method(obj_ctor, "defineProperty", |rt, _, args| {
             let target = args.first().cloned().unwrap_or(JsVal::Undefined);
             let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
-            if let Some(JsVal::Object(desc_id)) = args.get(2) {
-                let desc_val = JsVal::Object(*desc_id);
-                let has_val = rt.heap[desc_id.0].props.contains_key("value");
-                if has_val {
-                    let v = rt.get_prop(&desc_val, "value")?;
-                    rt.set_prop(&target, &key, v)?;
-                } else if let Ok(JsVal::Object(getter)) = rt.get_prop(&desc_val, "get") {
-                    if let Ok(v) = rt.call_function(getter, target.clone(), &[]) {
-                        let _ = rt.set_prop(&target, &key, v);
-                    }
-                }
+            if let (JsVal::Object(tid), Some(JsVal::Object(desc_id))) = (&target, args.get(2)) {
+                rt.define_own_property_from_desc(*tid, &key, *desc_id)?;
             }
             Ok(target)
         });
         self.set_native_method(obj_ctor, "defineProperties", |rt, _, args| {
             let target = args.first().cloned().unwrap_or(JsVal::Undefined);
-            if let Some(JsVal::Object(props_id)) = args.get(1) {
+            if let (JsVal::Object(tid), Some(JsVal::Object(props_id))) = (&target, args.get(1)) {
                 let keys = rt.enumerable_keys(&JsVal::Object(*props_id));
                 for k in keys {
                     if let Ok(JsVal::Object(desc_id)) = rt.get_prop(&JsVal::Object(*props_id), &k) {
-                        let desc_val = JsVal::Object(desc_id);
-                        if rt.heap[desc_id.0].props.contains_key("value") {
-                            let v = rt.get_prop(&desc_val, "value")?;
-                            let _ = rt.set_prop(&target, &k, v);
-                        } else if let Ok(JsVal::Object(getter)) = rt.get_prop(&desc_val, "get")
-                            && let Ok(v) = rt.call_function(getter, target.clone(), &[])
-                        {
-                            let _ = rt.set_prop(&target, &k, v);
-                        }
+                        rt.define_own_property_from_desc(*tid, &k, desc_id)?;
                     }
                 }
             }
@@ -3029,20 +3737,44 @@ impl JsRuntime {
         self.set_native_method(obj_ctor, "getOwnPropertyDescriptor", |rt, _, args| {
             let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             if let Some(JsVal::Object(oid)) = args.first()
-                && rt.heap[oid.0].props.contains_key(&key)
+                && let Some(slot) = rt.heap[oid.0].props.get(&key).cloned()
             {
-                let val = rt.get_prop(&JsVal::Object(*oid), &key)?;
                 let d = rt.alloc_plain_obj();
-                rt.set_prop_raw(d, "value", val);
-                rt.set_prop_raw(d, "writable", JsVal::Bool(true));
+                if slot.getter.is_some() || slot.setter.is_some() {
+                    rt.set_prop_raw(
+                        d,
+                        "get",
+                        slot.getter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                    );
+                    rt.set_prop_raw(
+                        d,
+                        "set",
+                        slot.setter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                    );
+                } else {
+                    rt.set_prop_raw(d, "value", slot.value);
+                    rt.set_prop_raw(d, "writable", JsVal::Bool(true));
+                }
                 rt.set_prop_raw(d, "enumerable", JsVal::Bool(true));
                 rt.set_prop_raw(d, "configurable", JsVal::Bool(true));
                 return Ok(JsVal::Object(d));
             }
             Ok(JsVal::Undefined)
         });
-        self.set_native_method(obj_ctor, "getOwnPropertySymbols", |rt, _, _| {
-            Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+        self.set_native_method(obj_ctor, "getOwnPropertySymbols", |rt, _, args| {
+            let mut out = Vec::new();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                let syms: Vec<String> = rt.heap[oid.0]
+                    .props
+                    .keys()
+                    .filter(|k| k.starts_with("@@"))
+                    .cloned()
+                    .collect();
+                for k in syms {
+                    out.push(JsVal::symbol(k));
+                }
+            }
+            Ok(JsVal::Object(rt.alloc_array(out)))
         });
         self.set_native_method(obj_ctor, "freeze", |_, _, args| {
             Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
@@ -3122,6 +3854,8 @@ impl JsRuntime {
             }
             Ok(JsVal::Object(out))
         });
+        let op = self.object_proto;
+        self.set_prop_raw(op, "constructor", JsVal::Object(obj_ctor));
         self.set_global("Object", JsVal::Object(obj_ctor));
 
         // `Function` constructor
@@ -3143,6 +3877,7 @@ impl JsRuntime {
         });
         let fp = self.function_proto;
         self.set_prop_raw(fn_ctor, "prototype", JsVal::Object(fp));
+        self.set_prop_raw(fp, "constructor", JsVal::Object(fn_ctor));
         self.set_global("Function", JsVal::Object(fn_ctor));
 
         // `Number` & `Number.prototype`
@@ -3224,7 +3959,15 @@ impl JsRuntime {
             Ok(JsVal::Number(args.first().map(JsVal::to_number).unwrap_or(0.0)))
         });
         self.set_prop_raw(num_ctor, "prototype", JsVal::Object(np));
+        self.set_prop_raw(np, "constructor", JsVal::Object(num_ctor));
         self.set_prop_raw(num_ctor, "MAX_SAFE_INTEGER", JsVal::Number(9007199254740991.0));
+        self.set_prop_raw(num_ctor, "MIN_SAFE_INTEGER", JsVal::Number(-9007199254740991.0));
+        self.set_prop_raw(num_ctor, "EPSILON", JsVal::Number(f64::EPSILON));
+        self.set_prop_raw(num_ctor, "MAX_VALUE", JsVal::Number(f64::MAX));
+        self.set_prop_raw(num_ctor, "MIN_VALUE", JsVal::Number(5e-324));
+        self.set_prop_raw(num_ctor, "POSITIVE_INFINITY", JsVal::Number(f64::INFINITY));
+        self.set_prop_raw(num_ctor, "NEGATIVE_INFINITY", JsVal::Number(f64::NEG_INFINITY));
+        self.set_prop_raw(num_ctor, "NaN", JsVal::Number(f64::NAN));
         self.set_native_method(num_ctor, "isNaN", |_, _, args| {
             Ok(JsVal::Bool(matches!(args.first(), Some(JsVal::Number(n)) if n.is_nan())))
         });
@@ -3234,7 +3977,59 @@ impl JsRuntime {
         self.set_native_method(num_ctor, "isInteger", |_, _, args| {
             Ok(JsVal::Bool(matches!(args.first(), Some(JsVal::Number(n)) if n.is_finite() && n.fract() == 0.0)))
         });
+        self.set_native_method(num_ctor, "isSafeInteger", |_, _, args| {
+            Ok(JsVal::Bool(matches!(
+                args.first(),
+                Some(JsVal::Number(n)) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0
+            )))
+        });
+        self.set_native_method(num_ctor, "parseInt", |rt, _, args| {
+            let s = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let radix = args.get(1).map(|v| v.to_i32()).unwrap_or(0);
+            Ok(JsVal::Number(parse_js_int(&s, radix)))
+        });
+        self.set_native_method(num_ctor, "parseFloat", |rt, _, args| {
+            let s = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            Ok(JsVal::Number(s.trim().parse::<f64>().unwrap_or(f64::NAN)))
+        });
         self.set_global("Number", JsVal::Object(num_ctor));
+
+        // ES2020 `BigInt`
+        let bigint_ctor = self.alloc_native_fn("BigInt", |rt, _, args| {
+            let n = match args.first() {
+                Some(JsVal::Number(v)) => v.trunc(),
+                Some(JsVal::Bool(b)) => if *b { 1.0 } else { 0.0 },
+                Some(v) => {
+                    let s = rt.val_to_string(v);
+                    let st = s.trim();
+                    if let Some(hex) = st.strip_prefix("0x").or_else(|| st.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16).map(|u| u as f64).unwrap_or(0.0)
+                    } else {
+                        st.parse::<f64>().unwrap_or(0.0).trunc()
+                    }
+                }
+                None => 0.0,
+            };
+            Ok(JsVal::Number(n))
+        });
+        self.set_native_method(bigint_ctor, "asIntN", |_, _, args| {
+            let bits = args.first().map(|v| v.to_u32().clamp(0, 64)).unwrap_or(64);
+            let n = args.get(1).map(|v| v.to_number() as i64).unwrap_or(0);
+            if bits == 0 || bits >= 64 {
+                return Ok(JsVal::Number(n as f64));
+            }
+            let shift = 64 - bits;
+            Ok(JsVal::Number(((n << shift) >> shift) as f64))
+        });
+        self.set_native_method(bigint_ctor, "asUintN", |_, _, args| {
+            let bits = args.first().map(|v| v.to_u32().clamp(0, 64)).unwrap_or(64);
+            let n = args.get(1).map(|v| v.to_number() as u64).unwrap_or(0);
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits).wrapping_sub(1) };
+            Ok(JsVal::Number((n & mask) as f64))
+        });
+        let bigint_proto = self.alloc_plain_obj();
+        self.set_prop_raw(bigint_ctor, "prototype", JsVal::Object(bigint_proto));
+        self.set_global("BigInt", JsVal::Object(bigint_ctor));
 
         // `Array` & `Array.prototype`
         self.install_array_builtins();
@@ -3367,12 +4162,46 @@ impl JsRuntime {
         self.set_native_method(ap, "indexOf", |rt, this, args| {
             let needle = args.first().cloned().unwrap_or(JsVal::Undefined);
             let items = rt.iterable_to_vec(&this)?;
-            let pos = items
-                .iter()
-                .position(|x| x.strict_eq(&needle))
-                .map(|i| i as f64)
-                .unwrap_or(-1.0);
+            let len = items.len() as i32;
+            let mut from = args.get(1).map(JsVal::to_i32).unwrap_or(0);
+            if from < 0 {
+                from = (len + from).max(0);
+            }
+            let pos = if (from as usize) < items.len() {
+                items[from as usize..]
+                    .iter()
+                    .position(|x| x.strict_eq(&needle))
+                    .map(|i| (from as usize + i) as f64)
+                    .unwrap_or(-1.0)
+            } else {
+                -1.0
+            };
             Ok(JsVal::Number(pos))
+        });
+        self.set_native_method(ap, "lastIndexOf", |rt, this, args| {
+            let needle = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let items = rt.iterable_to_vec(&this)?;
+            if items.is_empty() {
+                return Ok(JsVal::Number(-1.0));
+            }
+            let len = items.len() as i32;
+            let mut from = match args.get(1) {
+                Some(v) if !matches!(v, JsVal::Undefined) => v.to_i32(),
+                _ => len - 1,
+            };
+            if from < 0 {
+                from += len;
+            }
+            if from < 0 {
+                return Ok(JsVal::Number(-1.0));
+            }
+            let end = (from as usize).min(items.len() - 1);
+            for i in (0..=end).rev() {
+                if items[i].strict_eq(&needle) {
+                    return Ok(JsVal::Number(i as f64));
+                }
+            }
+            Ok(JsVal::Number(-1.0))
         });
         self.set_native_method(ap, "forEach", |rt, this, args| {
             let Some(JsVal::Object(cb)) = args.first().cloned() else {
@@ -3632,6 +4461,46 @@ impl JsRuntime {
             }
             Ok(JsVal::Object(rt.alloc_array(items)))
         });
+        self.set_native_method(self.array_proto, "at", |rt, this, args| {
+            let items = rt.iterable_to_vec(&this).unwrap_or_default();
+            let mut idx = args.first().map(JsVal::to_i32).unwrap_or(0);
+            if idx < 0 {
+                idx += items.len() as i32;
+            }
+            Ok(if idx >= 0 && (idx as usize) < items.len() {
+                items[idx as usize].clone()
+            } else {
+                JsVal::Undefined
+            })
+        });
+        self.set_native_method(self.array_proto, "toReversed", |rt, this, _| {
+            let mut items = rt.iterable_to_vec(&this).unwrap_or_default();
+            items.reverse();
+            Ok(JsVal::Object(rt.alloc_array(items)))
+        });
+        self.set_native_method(self.array_proto, "entries", |rt, this, _| {
+            let items = rt.iterable_to_vec(&this).unwrap_or_default();
+            let pairs: Vec<JsVal> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| JsVal::Object(rt.alloc_array(vec![JsVal::Number(i as f64), v])))
+                .collect();
+            Ok(JsVal::Object(rt.alloc_iterator(pairs)))
+        });
+        self.set_native_method(self.array_proto, "keys", |rt, this, _| {
+            let len = rt.get_prop(&this, "length").map(|v| v.to_u32()).unwrap_or(0);
+            let keys: Vec<JsVal> = (0..len).map(|i| JsVal::Number(i as f64)).collect();
+            Ok(JsVal::Object(rt.alloc_iterator(keys)))
+        });
+        self.set_native_method(self.array_proto, "values", |rt, this, _| {
+            let items = rt.iterable_to_vec(&this).unwrap_or_default();
+            Ok(JsVal::Object(rt.alloc_iterator(items)))
+        });
+        self.set_native_method(self.array_proto, "@@iterator", |rt, this, _| {
+            let items = rt.iterable_to_vec(&this).unwrap_or_default();
+            Ok(JsVal::Object(rt.alloc_iterator(items)))
+        });
+        self.set_prop_raw(self.array_proto, "constructor", JsVal::Object(arr_ctor));
         self.set_global("Array", JsVal::Object(arr_ctor));
     }
 
@@ -3671,8 +4540,51 @@ impl JsRuntime {
         self.set_native_method(sp, "indexOf", |rt, this, args| {
             let s = rt.val_to_string(&this);
             let sub = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-            let pos = s
+            let char_len = s.chars().count();
+            let from = args.get(1).map(JsVal::to_i32).unwrap_or(0).max(0) as usize;
+            if from > char_len {
+                return Ok(JsVal::Number(-1.0));
+            }
+            let start_byte = s
+                .char_indices()
+                .nth(from)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let pos = s[start_byte..]
                 .find(&sub)
+                .map(|b| (from + s[start_byte..start_byte + b].chars().count()) as f64)
+                .unwrap_or(-1.0);
+            Ok(JsVal::Number(pos))
+        });
+        self.set_native_method(sp, "lastIndexOf", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let sub = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let char_len = s.chars().count();
+            let from = match args.get(1) {
+                Some(v) if !matches!(v, JsVal::Undefined) => {
+                    let n = v.to_number();
+                    if n.is_nan() {
+                        char_len
+                    } else if n < 0.0 {
+                        0
+                    } else {
+                        (n as usize).min(char_len)
+                    }
+                }
+                _ => char_len,
+            };
+            let sub_chars = sub.chars().count();
+            if sub_chars == 0 {
+                return Ok(JsVal::Number(from as f64));
+            }
+            let end_char = (from + sub_chars).min(char_len);
+            let end_byte = s
+                .char_indices()
+                .nth(end_char)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let pos = s[..end_byte]
+                .rfind(&sub)
                 .map(|b| s[..b].chars().count() as f64)
                 .unwrap_or(-1.0);
             Ok(JsVal::Number(pos))
@@ -3702,6 +4614,59 @@ impl JsRuntime {
                     .map(|c| (c as u32) as f64)
                     .unwrap_or(f64::NAN),
             ))
+        });
+        self.set_native_method(sp, "codePointAt", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let idx = args.first().map(JsVal::to_i32).unwrap_or(0);
+            if idx < 0 {
+                return Ok(JsVal::Undefined);
+            }
+            Ok(s.chars()
+                .nth(idx as usize)
+                .map(|c| JsVal::Number((c as u32) as f64))
+                .unwrap_or(JsVal::Undefined))
+        });
+        self.set_native_method(sp, "at", |rt, this, args| {
+            let chars: Vec<char> = rt.val_to_string(&this).chars().collect();
+            let mut idx = args.first().map(JsVal::to_i32).unwrap_or(0);
+            if idx < 0 {
+                idx += chars.len() as i32;
+            }
+            Ok(if idx >= 0 && (idx as usize) < chars.len() {
+                JsVal::str(chars[idx as usize].to_string())
+            } else {
+                JsVal::Undefined
+            })
+        });
+        self.set_native_method(sp, "normalize", |rt, this, _| {
+            Ok(JsVal::str(rt.val_to_string(&this)))
+        });
+        self.set_native_method(sp, "trimStart", |rt, this, _| {
+            Ok(JsVal::str(rt.val_to_string(&this).trim_start().to_owned()))
+        });
+        self.set_native_method(sp, "trimEnd", |rt, this, _| {
+            Ok(JsVal::str(rt.val_to_string(&this).trim_end().to_owned()))
+        });
+        self.set_native_method(sp, "localeCompare", |rt, this, args| {
+            let a = rt.val_to_string(&this);
+            let b = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            Ok(JsVal::Number(a.cmp(&b) as i32 as f64))
+        });
+        self.set_native_method(sp, "padEnd", |rt, this, args| {
+            let s = rt.val_to_string(&this);
+            let target_len = args.first().map(JsVal::to_u32).unwrap_or(0) as usize;
+            let fill = args
+                .get(1)
+                .filter(|v| !matches!(v, JsVal::Undefined))
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_else(|| String::from(" "));
+            let cur_len = s.chars().count();
+            if cur_len >= target_len || fill.is_empty() {
+                return Ok(JsVal::str(s));
+            }
+            let needed = target_len - cur_len;
+            let suffix: String = fill.chars().cycle().take(needed).collect();
+            Ok(JsVal::str(format!("{s}{suffix}")))
         });
         self.set_native_method(sp, "slice", |rt, this, args| {
             let chars: Vec<char> = rt.val_to_string(&this).chars().collect();
@@ -3736,17 +4701,75 @@ impl JsRuntime {
         });
         self.set_native_method(sp, "split", |rt, this, args| {
             let s = rt.val_to_string(&this);
-            let parts: Vec<JsVal> = match args.first() {
+            let limit = match args.get(1) {
+                Some(JsVal::Undefined) | None => usize::MAX,
+                Some(v) => v.to_u32() as usize,
+            };
+            if limit == 0 {
+                return Ok(JsVal::Object(rt.alloc_array(Vec::new())));
+            }
+            let mut parts: Vec<JsVal> = match args.first() {
                 None | Some(JsVal::Undefined) => vec![JsVal::str(s)],
+                Some(JsVal::Object(oid))
+                    if matches!(rt.heap[oid.0].kind, ObjectKind::Regex { .. }) =>
+                {
+                    let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone() else {
+                        unreachable!()
+                    };
+                    let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                        .map_err(|e| rt.throw_str(e))?;
+                    let mut out: Vec<JsVal> = Vec::new();
+                    let mut last_end = 0usize;
+                    let mut search_pos = 0usize;
+                    while out.len() < limit {
+                        let Some(m) = re.exec(&s, search_pos) else {
+                            break;
+                        };
+                        if m.start_byte == m.end_byte && m.end_byte == last_end {
+                            if search_pos >= s.len() {
+                                break;
+                            }
+                            let next_ch = s[search_pos..].chars().next().unwrap().len_utf8();
+                            search_pos += next_ch;
+                            continue;
+                        }
+                        out.push(JsVal::str(&s[last_end..m.start_byte]));
+                        if out.len() >= limit {
+                            break;
+                        }
+                        for cap in m.captures.into_iter().skip(1) {
+                            if out.len() >= limit {
+                                break;
+                            }
+                            out.push(match cap {
+                                Some(c) => JsVal::str(c),
+                                None => JsVal::Undefined,
+                            });
+                        }
+                        last_end = m.end_byte;
+                        search_pos = m.end_byte;
+                        if m.start_byte == m.end_byte {
+                            if search_pos >= s.len() {
+                                break;
+                            }
+                            search_pos += s[search_pos..].chars().next().unwrap().len_utf8();
+                        }
+                    }
+                    if out.len() < limit {
+                        out.push(JsVal::str(&s[last_end..]));
+                    }
+                    out
+                }
                 Some(sep_val) => {
                     let sep = rt.val_to_string(sep_val);
                     if sep.is_empty() {
-                        s.chars().map(|c| JsVal::str(c.to_string())).collect()
+                        s.chars().take(limit).map(|c| JsVal::str(c.to_string())).collect()
                     } else {
-                        s.split(&sep).map(JsVal::str).collect()
+                        s.split(&sep).take(limit).map(JsVal::str).collect()
                     }
                 }
             };
+            parts.truncate(limit);
             Ok(JsVal::Object(rt.alloc_array(parts)))
         });
         self.set_native_method(sp, "substr", |rt, this, args| {
@@ -3860,20 +4883,131 @@ impl JsRuntime {
         });
         self.set_native_method(sp, "replace", |rt, this, args| {
             let s = rt.val_to_string(&this);
-            let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let replacer_fn = match args.get(1) {
+                Some(JsVal::Object(fid))
+                    if matches!(rt.heap[fid.0].kind, ObjectKind::Function(_)) =>
+                {
+                    Some(*fid)
+                }
+                _ => None,
+            };
             if let Some(JsVal::Object(oid)) = args.first()
                 && let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone()
             {
                 let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
                     .map_err(|e| rt.throw_str(e))?;
+                if let Some(fid) = replacer_fn {
+                    let matches = if flags.contains('g') {
+                        re.find_all(&s)
+                    } else {
+                        re.exec(&s, 0).into_iter().collect()
+                    };
+                    let mut out = String::with_capacity(s.len());
+                    let mut last = 0usize;
+                    for m in matches {
+                        out.push_str(&s[last..m.start_byte]);
+                        let mut cb_args: Vec<JsVal> = Vec::with_capacity(m.captures.len() + 2);
+                        for cap in m.captures {
+                            cb_args.push(match cap {
+                                Some(c) => JsVal::str(c),
+                                None => JsVal::Undefined,
+                            });
+                        }
+                        let char_off = s[..m.start_byte].chars().count();
+                        cb_args.push(JsVal::Number(char_off as f64));
+                        cb_args.push(JsVal::str(&s));
+                        let rep_v = rt.call_function(fid, JsVal::Undefined, &cb_args)?;
+                        out.push_str(&rt.val_to_string(&rep_v));
+                        last = m.end_byte;
+                    }
+                    out.push_str(&s[last..]);
+                    return Ok(JsVal::str(out));
+                }
+                let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
                 return Ok(JsVal::str(re.replace(&s, &rep, flags.contains('g'))));
             }
             let pat = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(fid) = replacer_fn {
+                if let Some(byte_pos) = s.find(&pat) {
+                    let char_off = s[..byte_pos].chars().count();
+                    let rep_v = rt.call_function(
+                        fid,
+                        JsVal::Undefined,
+                        &[JsVal::str(&pat), JsVal::Number(char_off as f64), JsVal::str(&s)],
+                    )?;
+                    let rep_s = rt.val_to_string(&rep_v);
+                    let mut out = String::with_capacity(s.len() + rep_s.len());
+                    out.push_str(&s[..byte_pos]);
+                    out.push_str(&rep_s);
+                    out.push_str(&s[byte_pos + pat.len()..]);
+                    return Ok(JsVal::str(out));
+                }
+                return Ok(JsVal::str(s));
+            }
+            let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             Ok(JsVal::str(s.replacen(&pat, &rep, 1)))
         });
         self.set_native_method(sp, "replaceAll", |rt, this, args| {
             let s = rt.val_to_string(&this);
+            let replacer_fn = match args.get(1) {
+                Some(JsVal::Object(fid))
+                    if matches!(rt.heap[fid.0].kind, ObjectKind::Function(_)) =>
+                {
+                    Some(*fid)
+                }
+                _ => None,
+            };
+            if let Some(JsVal::Object(oid)) = args.first()
+                && let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone()
+            {
+                let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                    .map_err(|e| rt.throw_str(e))?;
+                if let Some(fid) = replacer_fn {
+                    let matches = re.find_all(&s);
+                    let mut out = String::with_capacity(s.len());
+                    let mut last = 0usize;
+                    for m in matches {
+                        out.push_str(&s[last..m.start_byte]);
+                        let mut cb_args: Vec<JsVal> = Vec::with_capacity(m.captures.len() + 2);
+                        for cap in m.captures {
+                            cb_args.push(match cap {
+                                Some(c) => JsVal::str(c),
+                                None => JsVal::Undefined,
+                            });
+                        }
+                        cb_args.push(JsVal::Number(s[..m.start_byte].chars().count() as f64));
+                        cb_args.push(JsVal::str(&s));
+                        let rep_v = rt.call_function(fid, JsVal::Undefined, &cb_args)?;
+                        out.push_str(&rt.val_to_string(&rep_v));
+                        last = m.end_byte;
+                    }
+                    out.push_str(&s[last..]);
+                    return Ok(JsVal::str(out));
+                }
+                let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+                return Ok(JsVal::str(re.replace(&s, &rep, true)));
+            }
             let pat = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(fid) = replacer_fn {
+                if pat.is_empty() {
+                    return Ok(JsVal::str(s));
+                }
+                let mut out = String::with_capacity(s.len());
+                let mut last = 0usize;
+                for (byte_pos, _) in s.match_indices(&pat) {
+                    out.push_str(&s[last..byte_pos]);
+                    let char_off = s[..byte_pos].chars().count();
+                    let rep_v = rt.call_function(
+                        fid,
+                        JsVal::Undefined,
+                        &[JsVal::str(&pat), JsVal::Number(char_off as f64), JsVal::str(&s)],
+                    )?;
+                    out.push_str(&rt.val_to_string(&rep_v));
+                    last = byte_pos + pat.len();
+                }
+                out.push_str(&s[last..]);
+                return Ok(JsVal::str(out));
+            }
             let rep = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             Ok(JsVal::str(s.replace(&pat, &rep)))
         });
@@ -3905,6 +5039,7 @@ impl JsRuntime {
             ))
         });
         self.set_prop_raw(str_ctor, "prototype", JsVal::Object(sp));
+        self.set_prop_raw(sp, "constructor", JsVal::Object(str_ctor));
         self.set_native_method(str_ctor, "fromCharCode", |_, _, args| {
             let mut s = String::with_capacity(args.len());
             for a in args {
@@ -3913,6 +5048,33 @@ impl JsRuntime {
                 }
             }
             Ok(JsVal::str(s))
+        });
+        self.set_native_method(str_ctor, "fromCodePoint", |_, _, args| {
+            let mut s = String::with_capacity(args.len());
+            for a in args {
+                if let Some(c) = char::from_u32(a.to_u32()) {
+                    s.push(c);
+                }
+            }
+            Ok(JsVal::str(s))
+        });
+        self.set_native_method(str_ctor, "raw", |rt, _, args| {
+            let Some(template) = args.first() else {
+                return Err(rt.throw_str("TypeError: Cannot convert undefined or null to object"));
+            };
+            let raw_val = rt.get_prop(template, "raw")?;
+            let raw_len = rt.get_prop(&raw_val, "length")?.to_u32() as usize;
+            let mut out = String::new();
+            for i in 0..raw_len {
+                let seg = rt.get_prop(&raw_val, &i.to_string())?;
+                out.push_str(&rt.val_to_string(&seg));
+                if i + 1 < raw_len
+                    && let Some(sub) = args.get(i + 1)
+                {
+                    out.push_str(&rt.val_to_string(sub));
+                }
+            }
+            Ok(JsVal::str(out))
         });
         self.set_global("String", JsVal::Object(str_ctor));
     }
@@ -4124,6 +5286,43 @@ impl JsRuntime {
                     let cur = rt.get_prop(&t, "_ms")?.to_number();
                     Ok(JsVal::Number(date_weekday_from_ms(cur)))
                 });
+                rt.set_native_method(oid, "getHours", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 3_600_000.0).floor().rem_euclid(24.0)) as f64))
+                });
+                rt.set_native_method(oid, "getUTCHours", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 3_600_000.0).floor().rem_euclid(24.0)) as f64))
+                });
+                rt.set_native_method(oid, "getMinutes", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 60_000.0).floor().rem_euclid(60.0)) as f64))
+                });
+                rt.set_native_method(oid, "getUTCMinutes", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 60_000.0).floor().rem_euclid(60.0)) as f64))
+                });
+                rt.set_native_method(oid, "getSeconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 1_000.0).floor().rem_euclid(60.0)) as f64))
+                });
+                rt.set_native_method(oid, "getUTCSeconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(((cur / 1_000.0).floor().rem_euclid(60.0)) as f64))
+                });
+                rt.set_native_method(oid, "getMilliseconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(cur.rem_euclid(1_000.0)))
+                });
+                rt.set_native_method(oid, "getUTCMilliseconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(cur.rem_euclid(1_000.0)))
+                });
+                rt.set_native_method(oid, "getTimezoneOffset", |_, _, _| Ok(JsVal::Number(0.0)));
+                rt.set_native_method(oid, "toUTCString", |rt, t, _| {
+                    let m = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::str(format!("{}ms UTC", m as i64)))
+                });
                 rt.set_native_method(oid, "toISOString", |rt, t, _| {
                     let m = rt.get_prop(&t, "_ms")?.to_number();
                     Ok(JsVal::str(format!("{}ms", m as i64)))
@@ -4134,20 +5333,64 @@ impl JsRuntime {
             }
         });
         self.set_native_method(date_ctor, "now", |_, _, _| Ok(JsVal::Number(epoch_ms_now())));
+        self.set_native_method(date_ctor, "parse", |rt, _, args| {
+            let s = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Ok(n) = s.trim().parse::<f64>() {
+                Ok(JsVal::Number(n))
+            } else {
+                Ok(JsVal::Number(epoch_ms_now()))
+            }
+        });
         self.set_native_method(date_ctor, "UTC", |_, _, args| {
             Ok(JsVal::Number(make_date_utc_ms(args)))
         });
+        let date_proto = self.alloc_plain_obj();
+        self.set_prop_raw(date_proto, "constructor", JsVal::Object(date_ctor));
+        self.set_prop_raw(date_ctor, "prototype", JsVal::Object(date_proto));
         self.set_global("Date", JsVal::Object(date_ctor));
 
-        // `Error` constructors
-        for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError"] {
-            let ctor = self.alloc_native_fn(err_name, |rt, _, args| {
+        // `Error` constructors & proper `Error.prototype` inheritance hierarchy
+        let err_base_proto = self.alloc_plain_obj();
+        self.set_prop_raw(err_base_proto, "name", JsVal::str("Error"));
+        self.set_prop_raw(err_base_proto, "message", JsVal::str(""));
+        for err_name in [
+            "Error",
+            "TypeError",
+            "RangeError",
+            "ReferenceError",
+            "SyntaxError",
+            "URIError",
+            "EvalError",
+            "AggregateError",
+        ] {
+            let err_proto = if err_name == "Error" {
+                err_base_proto
+            } else {
+                let sub = self.alloc_obj(Some(err_base_proto), ObjectKind::Ordinary);
+                self.set_prop_raw(sub, "name", JsVal::str(err_name));
+                self.set_prop_raw(sub, "message", JsVal::str(""));
+                sub
+            };
+            let ctor = self.alloc_native_fn(err_name, |rt, this, args| {
                 let msg = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-                let obj = rt.alloc_plain_obj();
-                rt.set_prop_raw(obj, "name", JsVal::str("Error"));
+                let obj = if let JsVal::Object(oid) = this {
+                    oid
+                } else {
+                    let ep = rt
+                        .get_prop(&JsVal::Object(rt.global_obj), "Error")
+                        .ok()
+                        .and_then(|c| rt.get_prop(&c, "prototype").ok())
+                        .and_then(|v| match v {
+                            JsVal::Object(id) => Some(id),
+                            _ => None,
+                        });
+                    rt.alloc_obj(ep.or(Some(rt.object_proto)), ObjectKind::Ordinary)
+                };
                 rt.set_prop_raw(obj, "message", JsVal::str(msg));
                 Ok(JsVal::Object(obj))
             });
+            self.set_prop_raw(err_proto, "constructor", JsVal::Object(ctor));
+            self.set_prop_raw(ctor, "prototype", JsVal::Object(err_proto));
             self.set_global(err_name, JsVal::Object(ctor));
         }
     }
@@ -4295,26 +5538,103 @@ impl JsRuntime {
                 None => Vec::new(),
             };
             rt.drain_microtasks();
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
+            if items.is_empty() {
+                let arr = rt.alloc_array(Vec::new());
+                return Ok(JsVal::Object(
+                    rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr))),
+                ));
+            }
+            let out_p = rt.create_promise(PromiseState::Pending);
+            let res_arr = rt.alloc_array(vec![JsVal::Undefined; items.len()]);
+            let state_obj = rt.alloc_plain_obj();
+            rt.set_prop_raw(state_obj, "results", JsVal::Object(res_arr));
+            rt.set_prop_raw(state_obj, "out", JsVal::Object(out_p));
+            let mut remaining = items.len();
+            let mut pending_indices = Vec::new();
+            for (i, item) in items.into_iter().enumerate() {
                 if let JsVal::Object(oid) = &item
                     && let ObjectKind::Promise { state, .. } = &rt.heap[oid.0].kind
                 {
                     match state.clone() {
-                        PromiseState::Fulfilled(v) => results.push(v),
-                        PromiseState::Rejected(e) => {
-                            let rp = rt.create_promise(PromiseState::Rejected(e));
-                            return Ok(JsVal::Object(rp));
+                        PromiseState::Fulfilled(v) => {
+                            if let ObjectKind::Array(vec) = &mut rt.heap[res_arr.0].kind {
+                                vec[i] = v;
+                            }
+                            remaining -= 1;
                         }
-                        PromiseState::Pending => results.push(JsVal::Undefined),
+                        PromiseState::Rejected(e) => {
+                            rt.settle_promise(out_p, e, true);
+                            return Ok(JsVal::Object(out_p));
+                        }
+                        PromiseState::Pending => {
+                            pending_indices.push((i, *oid));
+                        }
                     }
                 } else {
-                    results.push(item);
+                    if let ObjectKind::Array(vec) = &mut rt.heap[res_arr.0].kind {
+                        vec[i] = item;
+                    }
+                    remaining -= 1;
                 }
             }
-            let arr = rt.alloc_array(results);
-            let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr)));
-            Ok(JsVal::Object(p))
+            if remaining == 0 {
+                rt.settle_promise(out_p, JsVal::Object(res_arr), false);
+                return Ok(JsVal::Object(out_p));
+            }
+            rt.set_prop_raw(state_obj, "remaining", JsVal::Number(remaining as f64));
+            let on_item_ok = rt.alloc_native_fn("__all_ok__", |rt, this, a| {
+                let idx = a.first().map(|v| v.to_u32() as usize).unwrap_or(0);
+                let val = a.get(1).cloned().unwrap_or(JsVal::Undefined);
+                if let Ok(JsVal::Object(arr_id)) = rt.get_prop(&this, "results")
+                    && let ObjectKind::Array(vec) = &mut rt.heap[arr_id.0].kind
+                    && idx < vec.len()
+                {
+                    vec[idx] = val;
+                }
+                let rem = rt.get_prop(&this, "remaining")?.to_i32() - 1;
+                let _ = rt.set_prop(&this, "remaining", JsVal::Number(rem as f64));
+                if rem == 0
+                    && let (Ok(JsVal::Object(out_id)), Ok(res_v)) =
+                        (rt.get_prop(&this, "out"), rt.get_prop(&this, "results"))
+                {
+                    rt.settle_promise(out_id, res_v, false);
+                }
+                Ok(JsVal::Undefined)
+            });
+            let on_item_err = rt.alloc_native_fn("__all_err__", |rt, this, a| {
+                let reason = a.first().cloned().unwrap_or(JsVal::Undefined);
+                if let Ok(JsVal::Object(out_id)) = rt.get_prop(&this, "out") {
+                    rt.settle_promise(out_id, reason, true);
+                }
+                Ok(JsVal::Undefined)
+            });
+            let bound_err = rt.alloc_obj(
+                Some(rt.function_proto),
+                ObjectKind::Function(JsFunction::Bound {
+                    target: on_item_err,
+                    bound_this: JsVal::Object(state_obj),
+                    bound_args: Vec::new(),
+                }),
+            );
+            for (idx, pid) in pending_indices {
+                let bound_ok = rt.alloc_obj(
+                    Some(rt.function_proto),
+                    ObjectKind::Function(JsFunction::Bound {
+                        target: on_item_ok,
+                        bound_this: JsVal::Object(state_obj),
+                        bound_args: vec![JsVal::Number(idx as f64)],
+                    }),
+                );
+                let dummy = rt.create_promise(PromiseState::Pending);
+                if let ObjectKind::Promise { reactions, .. } = &mut rt.heap[pid.0].kind {
+                    reactions.push(PromiseReaction {
+                        on_fulfilled: Some(bound_ok),
+                        on_rejected: Some(bound_err),
+                        child_promise: dummy,
+                    });
+                }
+            }
+            Ok(JsVal::Object(out_p))
         });
         self.set_native_method(prom_ctor, "allSettled", |rt, _, args| {
             let items = match args.first() {
@@ -4322,35 +5642,116 @@ impl JsRuntime {
                 None => Vec::new(),
             };
             rt.drain_microtasks();
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
-                let entry = rt.alloc_plain_obj();
+            if items.is_empty() {
+                let arr = rt.alloc_array(Vec::new());
+                return Ok(JsVal::Object(
+                    rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr))),
+                ));
+            }
+            let out_p = rt.create_promise(PromiseState::Pending);
+            let res_arr = rt.alloc_array(vec![JsVal::Undefined; items.len()]);
+            let state_obj = rt.alloc_plain_obj();
+            rt.set_prop_raw(state_obj, "results", JsVal::Object(res_arr));
+            rt.set_prop_raw(state_obj, "out", JsVal::Object(out_p));
+            let mut remaining = items.len();
+            let mut pending_indices = Vec::new();
+            for (i, item) in items.into_iter().enumerate() {
                 if let JsVal::Object(oid) = &item
                     && let ObjectKind::Promise { state, .. } = &rt.heap[oid.0].kind
                 {
                     match state.clone() {
                         PromiseState::Fulfilled(v) => {
+                            let entry = rt.alloc_plain_obj();
                             rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
                             rt.set_prop_raw(entry, "value", v);
+                            if let ObjectKind::Array(vec) = &mut rt.heap[res_arr.0].kind {
+                                vec[i] = JsVal::Object(entry);
+                            }
+                            remaining -= 1;
                         }
                         PromiseState::Rejected(e) => {
+                            let entry = rt.alloc_plain_obj();
                             rt.set_prop_raw(entry, "status", JsVal::str("rejected"));
                             rt.set_prop_raw(entry, "reason", e);
+                            if let ObjectKind::Array(vec) = &mut rt.heap[res_arr.0].kind {
+                                vec[i] = JsVal::Object(entry);
+                            }
+                            remaining -= 1;
                         }
                         PromiseState::Pending => {
-                            rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
-                            rt.set_prop_raw(entry, "value", JsVal::Undefined);
+                            pending_indices.push((i, *oid));
                         }
                     }
                 } else {
+                    let entry = rt.alloc_plain_obj();
                     rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
                     rt.set_prop_raw(entry, "value", item);
+                    if let ObjectKind::Array(vec) = &mut rt.heap[res_arr.0].kind {
+                        vec[i] = JsVal::Object(entry);
+                    }
+                    remaining -= 1;
                 }
-                results.push(JsVal::Object(entry));
             }
-            let arr = rt.alloc_array(results);
-            let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(arr)));
-            Ok(JsVal::Object(p))
+            if remaining == 0 {
+                rt.settle_promise(out_p, JsVal::Object(res_arr), false);
+                return Ok(JsVal::Object(out_p));
+            }
+            rt.set_prop_raw(state_obj, "remaining", JsVal::Number(remaining as f64));
+            let on_settled = rt.alloc_native_fn("__all_settled__", |rt, this, a| {
+                let idx = a.first().map(|v| v.to_u32() as usize).unwrap_or(0);
+                let is_rej = a.get(1).map(|v| v.to_bool()).unwrap_or(false);
+                let val = a.get(2).cloned().unwrap_or(JsVal::Undefined);
+                let entry = rt.alloc_plain_obj();
+                if is_rej {
+                    rt.set_prop_raw(entry, "status", JsVal::str("rejected"));
+                    rt.set_prop_raw(entry, "reason", val);
+                } else {
+                    rt.set_prop_raw(entry, "status", JsVal::str("fulfilled"));
+                    rt.set_prop_raw(entry, "value", val);
+                }
+                if let Ok(JsVal::Object(arr_id)) = rt.get_prop(&this, "results")
+                    && let ObjectKind::Array(vec) = &mut rt.heap[arr_id.0].kind
+                    && idx < vec.len()
+                {
+                    vec[idx] = JsVal::Object(entry);
+                }
+                let rem = rt.get_prop(&this, "remaining")?.to_i32() - 1;
+                let _ = rt.set_prop(&this, "remaining", JsVal::Number(rem as f64));
+                if rem == 0
+                    && let (Ok(JsVal::Object(out_id)), Ok(res_v)) =
+                        (rt.get_prop(&this, "out"), rt.get_prop(&this, "results"))
+                {
+                    rt.settle_promise(out_id, res_v, false);
+                }
+                Ok(JsVal::Undefined)
+            });
+            for (idx, pid) in pending_indices {
+                let b_ok = rt.alloc_obj(
+                    Some(rt.function_proto),
+                    ObjectKind::Function(JsFunction::Bound {
+                        target: on_settled,
+                        bound_this: JsVal::Object(state_obj),
+                        bound_args: vec![JsVal::Number(idx as f64), JsVal::Bool(false)],
+                    }),
+                );
+                let b_err = rt.alloc_obj(
+                    Some(rt.function_proto),
+                    ObjectKind::Function(JsFunction::Bound {
+                        target: on_settled,
+                        bound_this: JsVal::Object(state_obj),
+                        bound_args: vec![JsVal::Number(idx as f64), JsVal::Bool(true)],
+                    }),
+                );
+                let dummy = rt.create_promise(PromiseState::Pending);
+                if let ObjectKind::Promise { reactions, .. } = &mut rt.heap[pid.0].kind {
+                    reactions.push(PromiseReaction {
+                        on_fulfilled: Some(b_ok),
+                        on_rejected: Some(b_err),
+                        child_promise: dummy,
+                    });
+                }
+            }
+            Ok(JsVal::Object(out_p))
         });
         self.set_native_method(prom_ctor, "race", |rt, _, args| {
             let items = match args.first() {
@@ -4358,24 +5759,38 @@ impl JsRuntime {
                 None => Vec::new(),
             };
             rt.drain_microtasks();
+            let out_p = rt.create_promise(PromiseState::Pending);
+            let mut pending_pids = Vec::new();
             for item in items {
                 if let JsVal::Object(oid) = &item
                     && let ObjectKind::Promise { state, .. } = &rt.heap[oid.0].kind
                 {
                     match state.clone() {
                         PromiseState::Fulfilled(v) => {
-                            return Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(v))));
+                            rt.settle_promise(out_p, v, false);
+                            return Ok(JsVal::Object(out_p));
                         }
                         PromiseState::Rejected(e) => {
-                            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(e))));
+                            rt.settle_promise(out_p, e, true);
+                            return Ok(JsVal::Object(out_p));
                         }
-                        PromiseState::Pending => {}
+                        PromiseState::Pending => pending_pids.push(*oid),
                     }
                 } else {
-                    return Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(item))));
+                    rt.settle_promise(out_p, item, false);
+                    return Ok(JsVal::Object(out_p));
                 }
             }
-            Ok(JsVal::Object(rt.create_promise(PromiseState::Pending)))
+            for pid in pending_pids {
+                if let ObjectKind::Promise { reactions, .. } = &mut rt.heap[pid.0].kind {
+                    reactions.push(PromiseReaction {
+                        on_fulfilled: None,
+                        on_rejected: None,
+                        child_promise: out_p,
+                    });
+                }
+            }
+            Ok(JsVal::Object(out_p))
         });
         self.set_global("Promise", JsVal::Object(prom_ctor));
 
@@ -4392,6 +5807,59 @@ impl JsRuntime {
             Ok(JsVal::Undefined)
         });
         self.set_global("queueMicrotask", JsVal::Object(qm_fn));
+
+        let sc_fn = self.alloc_native_fn("structuredClone", |rt, _, args| {
+            let val = args.first().cloned().unwrap_or(JsVal::Undefined);
+            fn clone_val(rt: &mut JsRuntime, v: &JsVal, depth: usize) -> JsVal {
+                if depth > 32 {
+                    return v.clone();
+                }
+                match v {
+                    JsVal::Object(oid) => match rt.heap[oid.0].kind.clone() {
+                        ObjectKind::Array(items) => {
+                            let cloned: Vec<JsVal> = items
+                                .iter()
+                                .map(|it| clone_val(rt, it, depth + 1))
+                                .collect();
+                            JsVal::Object(rt.alloc_array(cloned))
+                        }
+                        ObjectKind::Map(entries) => {
+                            let cloned: Vec<(JsVal, JsVal)> = entries
+                                .iter()
+                                .map(|(k, val)| {
+                                    (clone_val(rt, k, depth + 1), clone_val(rt, val, depth + 1))
+                                })
+                                .collect();
+                            JsVal::Object(rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(cloned)))
+                        }
+                        ObjectKind::Set(items) => {
+                            let cloned: Vec<JsVal> = items
+                                .iter()
+                                .map(|it| clone_val(rt, it, depth + 1))
+                                .collect();
+                            JsVal::Object(rt.alloc_obj(Some(rt.set_proto), ObjectKind::Set(cloned)))
+                        }
+                        ObjectKind::Ordinary => {
+                            let props: Vec<(String, JsVal)> = rt.heap[oid.0]
+                                .props
+                                .iter()
+                                .map(|(k, slot)| (k.clone(), slot.value.clone()))
+                                .collect();
+                            let out = rt.alloc_plain_obj();
+                            for (k, pv) in props {
+                                let cv = clone_val(rt, &pv, depth + 1);
+                                rt.set_prop_raw(out, &k, cv);
+                            }
+                            JsVal::Object(out)
+                        }
+                        _ => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+            }
+            Ok(clone_val(rt, &val, 0))
+        });
+        self.set_global("structuredClone", JsVal::Object(sc_fn));
 
         // `Map`
         let mp = self.map_proto;
@@ -4450,8 +5918,83 @@ impl JsRuntime {
             }
             Ok(JsVal::Undefined)
         });
-        let map_ctor = self.alloc_native_fn("Map", |rt, _, _| {
-            Ok(JsVal::Object(rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()))))
+        self.set_native_method(mp, "entries", |rt, this, _| {
+            let pairs = if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                entries
+                    .into_iter()
+                    .map(|(k, v)| JsVal::Object(rt.alloc_array(vec![k, v])))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(pairs)))
+        });
+        self.set_native_method(mp, "keys", |rt, this, _| {
+            let keys = if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                entries.into_iter().map(|(k, _)| k).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(keys)))
+        });
+        self.set_native_method(mp, "values", |rt, this, _| {
+            let vals = if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                entries.into_iter().map(|(_, v)| v).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(vals)))
+        });
+        self.set_native_method(mp, "@@iterator", |rt, this, _| {
+            let pairs = if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                entries
+                    .into_iter()
+                    .map(|(k, v)| JsVal::Object(rt.alloc_array(vec![k, v])))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(pairs)))
+        });
+        self.set_native_method(mp, "forEach", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first() else {
+                return Ok(JsVal::Undefined);
+            };
+            let cb_this = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = rt.heap[oid.0].kind.clone()
+            {
+                for (k, v) in entries {
+                    let _ = rt.call_function(*cb, cb_this.clone(), &[v, k, this.clone()])?;
+                }
+            }
+            Ok(JsVal::Undefined)
+        });
+        let map_ctor = self.alloc_native_fn("Map", |rt, _, args| {
+            let mut entries = Vec::new();
+            if let Some(iter) = args.first()
+                && !iter.is_nullish()
+                && let Ok(items) = rt.iterable_to_vec(iter)
+            {
+                for item in items {
+                    if let (Ok(k), Ok(v)) = (rt.get_prop(&item, "0"), rt.get_prop(&item, "1")) {
+                        if let Some(pair) = entries.iter_mut().find(|(ek, _): &&mut (JsVal, JsVal)| ek.strict_eq(&k)) {
+                            pair.1 = v;
+                        } else {
+                            entries.push((k, v));
+                        }
+                    }
+                }
+            }
+            Ok(JsVal::Object(rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(entries))))
         });
         self.set_prop_raw(map_ctor, "prototype", JsVal::Object(mp));
         self.set_global("Map", JsVal::Object(map_ctor));
@@ -4488,6 +6031,71 @@ impl JsRuntime {
             }
             Ok(JsVal::Bool(false))
         });
+        self.set_native_method(stp, "clear", |rt, this, _| {
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = &mut rt.heap[oid.0].kind
+            {
+                items.clear();
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_native_method(stp, "values", |rt, this, _| {
+            let items = if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = rt.heap[oid.0].kind.clone()
+            {
+                items
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(items)))
+        });
+        self.set_native_method(stp, "keys", |rt, this, _| {
+            let items = if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = rt.heap[oid.0].kind.clone()
+            {
+                items
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(items)))
+        });
+        self.set_native_method(stp, "entries", |rt, this, _| {
+            let pairs = if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = rt.heap[oid.0].kind.clone()
+            {
+                items
+                    .into_iter()
+                    .map(|v| JsVal::Object(rt.alloc_array(vec![v.clone(), v])))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(pairs)))
+        });
+        self.set_native_method(stp, "@@iterator", |rt, this, _| {
+            let items = if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = rt.heap[oid.0].kind.clone()
+            {
+                items
+            } else {
+                Vec::new()
+            };
+            Ok(JsVal::Object(rt.alloc_iterator(items)))
+        });
+        self.set_native_method(stp, "forEach", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first() else {
+                return Ok(JsVal::Undefined);
+            };
+            let cb_this = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Set(items) = rt.heap[oid.0].kind.clone()
+            {
+                for v in items {
+                    let _ = rt.call_function(*cb, cb_this.clone(), &[v.clone(), v, this.clone()])?;
+                }
+            }
+            Ok(JsVal::Undefined)
+        });
         let set_ctor = self.alloc_native_fn("Set", |rt, _, args| {
             let mut items = Vec::new();
             if let Some(init) = args.first()
@@ -4517,24 +6125,203 @@ impl JsRuntime {
         self.set_prop_raw(ws_ctor, "prototype", JsVal::Object(stp));
         self.set_global("WeakSet", JsVal::Object(ws_ctor));
 
-        // ES6 `Symbol`
+        // ES2021 `WeakRef` & `FinalizationRegistry`
+        let wr_proto = self.alloc_plain_obj();
+        self.set_native_method(wr_proto, "deref", |rt, this, _| rt.get_prop(&this, "__target__"));
+        let wr_ctor = self.alloc_native_fn("WeakRef", |rt, this, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            if let JsVal::Object(oid) = this {
+                rt.set_prop_raw(oid, "__target__", target);
+                return Ok(JsVal::Object(oid));
+            }
+            let o = rt.alloc_plain_obj();
+            rt.set_prop_raw(o, "__target__", target);
+            Ok(JsVal::Object(o))
+        });
+        self.set_prop_raw(wr_ctor, "prototype", JsVal::Object(wr_proto));
+        self.set_global("WeakRef", JsVal::Object(wr_ctor));
+
+        let fr_proto = self.alloc_plain_obj();
+        self.set_native_method(fr_proto, "register", |_, _, _| Ok(JsVal::Undefined));
+        self.set_native_method(fr_proto, "unregister", |_, _, _| Ok(JsVal::Bool(false)));
+        let fr_ctor = self.alloc_native_fn("FinalizationRegistry", |_, this, _| Ok(this));
+        self.set_prop_raw(fr_ctor, "prototype", JsVal::Object(fr_proto));
+        self.set_global("FinalizationRegistry", JsVal::Object(fr_ctor));
+
+        // ES6 `Symbol` (true primitive type: `typeof Symbol() === "symbol"`)
         let sym_ctor = self.alloc_native_fn("Symbol", |rt, _, args| {
-            let desc = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let desc = args
+                .first()
+                .filter(|v| !matches!(v, JsVal::Undefined))
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
             let id = rt.next_timer_id;
             rt.next_timer_id += 1;
-            Ok(JsVal::str(format!("Symbol({desc})#{id}")))
+            Ok(JsVal::symbol(format!("@@sym:{id}:{desc}")))
         });
-        self.set_prop_raw(sym_ctor, "iterator", JsVal::str("@@iterator"));
-        self.set_prop_raw(sym_ctor, "asyncIterator", JsVal::str("@@asyncIterator"));
-        self.set_prop_raw(sym_ctor, "toStringTag", JsVal::str("@@toStringTag"));
-        self.set_prop_raw(sym_ctor, "hasInstance", JsVal::str("@@hasInstance"));
-        self.set_prop_raw(sym_ctor, "toPrimitive", JsVal::str("@@toPrimitive"));
-        self.set_prop_raw(sym_ctor, "species", JsVal::str("@@species"));
+        self.set_prop_raw(sym_ctor, "iterator", JsVal::symbol("@@iterator"));
+        self.set_prop_raw(sym_ctor, "asyncIterator", JsVal::symbol("@@asyncIterator"));
+        self.set_prop_raw(sym_ctor, "toStringTag", JsVal::symbol("@@toStringTag"));
+        self.set_prop_raw(sym_ctor, "hasInstance", JsVal::symbol("@@hasInstance"));
+        self.set_prop_raw(sym_ctor, "toPrimitive", JsVal::symbol("@@toPrimitive"));
+        self.set_prop_raw(sym_ctor, "species", JsVal::symbol("@@species"));
         self.set_native_method(sym_ctor, "for", |rt, _, args| {
             let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-            Ok(JsVal::str(format!("@@global:{k}")))
+            Ok(JsVal::symbol(format!("@@global:{k}")))
         });
+        self.set_native_method(sym_ctor, "keyFor", |_, _, args| {
+            if let Some(JsVal::Symbol(s)) = args.first()
+                && let Some(k) = s.strip_prefix("@@global:")
+            {
+                return Ok(JsVal::str(k));
+            }
+            Ok(JsVal::Undefined)
+        });
+        let sym_proto = self.alloc_plain_obj();
+        self.set_prop_raw(sym_ctor, "prototype", JsVal::Object(sym_proto));
         self.set_global("Symbol", JsVal::Object(sym_ctor));
+
+        // ES6 `Proxy` & `Reflect`
+        let proxy_ctor = self.alloc_native_fn("Proxy", |rt, _, args| {
+            let (Some(JsVal::Object(target)), Some(JsVal::Object(handler))) =
+                (args.first(), args.get(1))
+            else {
+                return Err(rt.throw_str(
+                    "TypeError: Cannot create proxy with a non-object as target or handler",
+                ));
+            };
+            let proto = rt.heap[target.0].proto;
+            let pid = rt.alloc_obj(
+                proto,
+                ObjectKind::Proxy {
+                    target: *target,
+                    handler: *handler,
+                },
+            );
+            Ok(JsVal::Object(pid))
+        });
+        self.set_native_method(proxy_ctor, "revocable", |rt, _, args| {
+            let (Some(JsVal::Object(target)), Some(JsVal::Object(handler))) =
+                (args.first(), args.get(1))
+            else {
+                return Err(rt.throw_str(
+                    "TypeError: Cannot create proxy with a non-object as target or handler",
+                ));
+            };
+            let proto = rt.heap[target.0].proto;
+            let pid = rt.alloc_obj(
+                proto,
+                ObjectKind::Proxy {
+                    target: *target,
+                    handler: *handler,
+                },
+            );
+            let res = rt.alloc_plain_obj();
+            rt.set_prop_raw(res, "proxy", JsVal::Object(pid));
+            let rev = rt.alloc_native_fn("revoke", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_prop_raw(res, "revoke", JsVal::Object(rev));
+            Ok(JsVal::Object(res))
+        });
+        self.set_global("Proxy", JsVal::Object(proxy_ctor));
+
+        let reflect = self.alloc_plain_obj();
+        self.set_native_method(reflect, "get", |rt, _, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            rt.get_prop(&target, &key)
+        });
+        self.set_native_method(reflect, "set", |rt, _, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+            rt.set_prop(&target, &key, val)?;
+            Ok(JsVal::Bool(true))
+        });
+        self.set_native_method(reflect, "has", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                return Ok(JsVal::Bool(rt.has_prop_on_chain(*oid, &key)));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(reflect, "apply", |rt, _, args| {
+            let Some(JsVal::Object(fn_id)) = args.first() else {
+                return Err(rt.throw_str("TypeError: Reflect.apply target is not a function"));
+            };
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            let arg_list = match args.get(2) {
+                Some(v) => rt.iterable_to_vec(v)?,
+                None => Vec::new(),
+            };
+            rt.call_function(*fn_id, this_arg, &arg_list)
+        });
+        self.set_native_method(reflect, "construct", |rt, _, args| {
+            let Some(JsVal::Object(ctor_id)) = args.first() else {
+                return Err(rt.throw_str("TypeError: Reflect.construct target is not a constructor"));
+            };
+            let arg_list = match args.get(1) {
+                Some(v) => rt.iterable_to_vec(v)?,
+                None => Vec::new(),
+            };
+            rt.construct_object(*ctor_id, &arg_list)
+        });
+        self.set_native_method(reflect, "deleteProperty", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                rt.heap[oid.0].props.remove(&key);
+                return Ok(JsVal::Bool(true));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(reflect, "ownKeys", |rt, _, args| {
+            let mut keys = Vec::new();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                keys = rt.heap[oid.0]
+                    .props
+                    .keys()
+                    .map(|k| JsVal::str(k.clone()))
+                    .collect();
+            }
+            Ok(JsVal::Object(rt.alloc_array(keys)))
+        });
+        self.set_native_method(reflect, "defineProperty", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let (Some(JsVal::Object(tid)), Some(JsVal::Object(desc_id))) =
+                (args.first(), args.get(2))
+            {
+                let _ = rt.define_own_property_from_desc(*tid, &key, *desc_id);
+                return Ok(JsVal::Bool(true));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(reflect, "getOwnPropertyDescriptor", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first()
+                && let Some(slot) = rt.heap[oid.0].props.get(&key).cloned()
+            {
+                let d = rt.alloc_plain_obj();
+                if slot.getter.is_some() || slot.setter.is_some() {
+                    rt.set_prop_raw(
+                        d,
+                        "get",
+                        slot.getter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                    );
+                    rt.set_prop_raw(
+                        d,
+                        "set",
+                        slot.setter.map(JsVal::Object).unwrap_or(JsVal::Undefined),
+                    );
+                } else {
+                    rt.set_prop_raw(d, "value", slot.value);
+                    rt.set_prop_raw(d, "writable", JsVal::Bool(true));
+                }
+                rt.set_prop_raw(d, "enumerable", JsVal::Bool(true));
+                rt.set_prop_raw(d, "configurable", JsVal::Bool(true));
+                return Ok(JsVal::Object(d));
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_global("Reflect", JsVal::Object(reflect));
     }
 
     fn install_binary_and_typed_arrays(&mut self) {
@@ -4685,17 +6472,101 @@ impl JsRuntime {
             Ok(this)
         });
 
+        self.set_native_method(tap, "forEach", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first().cloned() else {
+                return Ok(JsVal::Undefined);
+            };
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            let vals = rt.iterable_to_vec(&this)?;
+            for (i, v) in vals.into_iter().enumerate() {
+                let _ = rt.call_function(cb, this_arg.clone(), &[v, JsVal::Number(i as f64), this.clone()])?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_native_method(tap, "map", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first().cloned() else {
+                return Ok(this);
+            };
+            let this_arg = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            let kind = if let JsVal::Object(oid) = this
+                && let ObjectKind::TypedArray { kind, .. } = rt.heap[oid.0].kind
+            {
+                kind
+            } else {
+                TypedKind::Uint8
+            };
+            let vals = rt.iterable_to_vec(&this)?;
+            let mut out = Vec::with_capacity(vals.len());
+            for (i, v) in vals.into_iter().enumerate() {
+                out.push(rt.call_function(cb, this_arg.clone(), &[v, JsVal::Number(i as f64), this.clone()])?);
+            }
+            Ok(JsVal::Object(alloc_typed_array_from_vals(rt, kind, &out)))
+        });
+        self.set_native_method(tap, "indexOf", |rt, this, args| {
+            let needle = args.first().map(JsVal::to_number).unwrap_or(f64::NAN);
+            let vals = rt.iterable_to_vec(&this)?;
+            let len = vals.len() as i32;
+            let from = resolve_rel_idx(args.get(1).map(JsVal::to_i32).unwrap_or(0), len);
+            for (i, v) in vals.iter().enumerate().skip(from) {
+                if v.to_number() == needle {
+                    return Ok(JsVal::Number(i as f64));
+                }
+            }
+            Ok(JsVal::Number(-1.0))
+        });
+        self.set_native_method(tap, "includes", |rt, this, args| {
+            let needle = args.first().map(JsVal::to_number).unwrap_or(f64::NAN);
+            let vals = rt.iterable_to_vec(&this)?;
+            Ok(JsVal::Bool(vals.iter().any(|v| {
+                let n = v.to_number();
+                n == needle || (n.is_nan() && needle.is_nan())
+            })))
+        });
+        self.set_native_method(tap, "join", |rt, this, args| {
+            let sep = match args.first() {
+                Some(v) if !matches!(v, JsVal::Undefined) => rt.val_to_string(v),
+                _ => String::from(","),
+            };
+            let vals = rt.iterable_to_vec(&this)?;
+            let joined: Vec<String> = vals.iter().map(|v| rt.val_to_string(v)).collect();
+            Ok(JsVal::str(joined.join(&sep)))
+        });
+        self.set_native_method(tap, "reduce", |rt, this, args| {
+            let Some(JsVal::Object(cb)) = args.first().cloned() else {
+                return Err(rt.throw_str("TypeError: TypedArray.reduce requires callback"));
+            };
+            let vals = rt.iterable_to_vec(&this)?;
+            let mut idx = 0usize;
+            let mut acc = if args.len() >= 2 {
+                args[1].clone()
+            } else if !vals.is_empty() {
+                idx = 1;
+                vals[0].clone()
+            } else {
+                return Err(rt.throw_str("TypeError: Reduce of empty TypedArray with no initial value"));
+            };
+            while idx < vals.len() {
+                acc = rt.call_function(cb, JsVal::Undefined, &[acc, vals[idx].clone(), JsVal::Number(idx as f64), this.clone()])?;
+                idx += 1;
+            }
+            Ok(acc)
+        });
+        self.set_native_method(tap, "@@iterator", |rt, this, _| {
+            let vals = rt.iterable_to_vec(&this)?;
+            Ok(JsVal::Object(rt.alloc_iterator(vals)))
+        });
+
         // All 9 TypedArray constructors
-        for (name, kind, fn_ptr) in [
-            ("Int8Array", TypedKind::Int8, construct_ta::<0> as NativeFn),
-            ("Uint8Array", TypedKind::Uint8, construct_ta::<1> as NativeFn),
-            ("Uint8ClampedArray", TypedKind::Uint8Clamped, construct_ta::<2> as NativeFn),
-            ("Int16Array", TypedKind::Int16, construct_ta::<3> as NativeFn),
-            ("Uint16Array", TypedKind::Uint16, construct_ta::<4> as NativeFn),
-            ("Int32Array", TypedKind::Int32, construct_ta::<5> as NativeFn),
-            ("Uint32Array", TypedKind::Uint32, construct_ta::<6> as NativeFn),
-            ("Float32Array", TypedKind::Float32, construct_ta::<7> as NativeFn),
-            ("Float64Array", TypedKind::Float64, construct_ta::<8> as NativeFn),
+        for (name, kind, fn_ptr, from_ptr, of_ptr) in [
+            ("Int8Array", TypedKind::Int8, construct_ta::<0> as NativeFn, construct_ta_from::<0> as NativeFn, construct_ta_of::<0> as NativeFn),
+            ("Uint8Array", TypedKind::Uint8, construct_ta::<1> as NativeFn, construct_ta_from::<1> as NativeFn, construct_ta_of::<1> as NativeFn),
+            ("Uint8ClampedArray", TypedKind::Uint8Clamped, construct_ta::<2> as NativeFn, construct_ta_from::<2> as NativeFn, construct_ta_of::<2> as NativeFn),
+            ("Int16Array", TypedKind::Int16, construct_ta::<3> as NativeFn, construct_ta_from::<3> as NativeFn, construct_ta_of::<3> as NativeFn),
+            ("Uint16Array", TypedKind::Uint16, construct_ta::<4> as NativeFn, construct_ta_from::<4> as NativeFn, construct_ta_of::<4> as NativeFn),
+            ("Int32Array", TypedKind::Int32, construct_ta::<5> as NativeFn, construct_ta_from::<5> as NativeFn, construct_ta_of::<5> as NativeFn),
+            ("Uint32Array", TypedKind::Uint32, construct_ta::<6> as NativeFn, construct_ta_from::<6> as NativeFn, construct_ta_of::<6> as NativeFn),
+            ("Float32Array", TypedKind::Float32, construct_ta::<7> as NativeFn, construct_ta_from::<7> as NativeFn, construct_ta_of::<7> as NativeFn),
+            ("Float64Array", TypedKind::Float64, construct_ta::<8> as NativeFn, construct_ta_from::<8> as NativeFn, construct_ta_of::<8> as NativeFn),
         ] {
             let ctor = self.alloc_native_fn(name, fn_ptr);
             self.set_prop_raw(ctor, "prototype", JsVal::Object(tap));
@@ -4704,6 +6575,8 @@ impl JsRuntime {
                 "BYTES_PER_ELEMENT",
                 JsVal::Number(kind.bytes_per_element() as f64),
             );
+            self.set_native_method(ctor, "from", from_ptr);
+            self.set_native_method(ctor, "of", of_ptr);
             self.set_global(name, JsVal::Object(ctor));
         }
 
@@ -4791,12 +6664,8 @@ impl JsRuntime {
     }
 }
 
-fn construct_ta<const KIND_ID: u8>(
-    rt: &mut JsRuntime,
-    _this: JsVal,
-    args: &[JsVal],
-) -> Result<JsVal, JsVal> {
-    let kind = match KIND_ID {
+fn typed_kind_from_id(id: u8) -> TypedKind {
+    match id {
         0 => TypedKind::Int8,
         1 => TypedKind::Uint8,
         2 => TypedKind::Uint8Clamped,
@@ -4806,7 +6675,62 @@ fn construct_ta<const KIND_ID: u8>(
         6 => TypedKind::Uint32,
         7 => TypedKind::Float32,
         _ => TypedKind::Float64,
-    };
+    }
+}
+
+fn alloc_typed_array_from_vals(rt: &mut JsRuntime, kind: TypedKind, vals: &[JsVal]) -> ObjId {
+    let bpe = kind.bytes_per_element();
+    let mut raw = vec![0u8; vals.len() * bpe];
+    for (i, v) in vals.iter().enumerate() {
+        kind.write_elem(&mut raw, 0, i, v.to_number());
+    }
+    rt.alloc_obj(
+        Some(rt.typed_array_proto),
+        ObjectKind::TypedArray {
+            kind,
+            buffer: Rc::new(RefCell::new(raw)),
+            byte_offset: 0,
+            length: vals.len(),
+        },
+    )
+}
+
+fn construct_ta_from<const KIND_ID: u8>(
+    rt: &mut JsRuntime,
+    _this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let kind = typed_kind_from_id(KIND_ID);
+    let src = args.first().cloned().unwrap_or(JsVal::Undefined);
+    let mut vals = rt.iterable_to_vec(&src)?;
+    if let Some(JsVal::Object(map_fn)) = args.get(1).cloned()
+        && matches!(rt.heap[map_fn.0].kind, ObjectKind::Function(_))
+    {
+        let this_arg = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+        let mut mapped = Vec::with_capacity(vals.len());
+        for (i, v) in vals.into_iter().enumerate() {
+            mapped.push(rt.call_function(map_fn, this_arg.clone(), &[v, JsVal::Number(i as f64)])?);
+        }
+        vals = mapped;
+    }
+    Ok(JsVal::Object(alloc_typed_array_from_vals(rt, kind, &vals)))
+}
+
+fn construct_ta_of<const KIND_ID: u8>(
+    rt: &mut JsRuntime,
+    _this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let kind = typed_kind_from_id(KIND_ID);
+    Ok(JsVal::Object(alloc_typed_array_from_vals(rt, kind, args)))
+}
+
+fn construct_ta<const KIND_ID: u8>(
+    rt: &mut JsRuntime,
+    _this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let kind = typed_kind_from_id(KIND_ID);
     let bpe = kind.bytes_per_element();
 
     match args.first() {
@@ -5177,6 +7101,7 @@ fn json_stringify_val(rt: &mut JsRuntime, val: &JsVal, depth: usize) -> String {
             }
         }
         JsVal::Str(s) => escape_json_str(s),
+        JsVal::Symbol(_) => String::from("null"),
         JsVal::Object(oid) => match rt.heap[oid.0].kind.clone() {
             ObjectKind::Array(items) => {
                 let parts: Vec<String> = items

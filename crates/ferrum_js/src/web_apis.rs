@@ -82,10 +82,77 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     });
     rt.set_native_method(perf, "clearMarks", |_, _, _| Ok(JsVal::Undefined));
     rt.set_native_method(perf, "clearMeasures", |_, _, _| Ok(JsVal::Undefined));
+    let epoch_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(1_700_000_000_000.0);
+    rt.set_prop_raw(perf, "timeOrigin", JsVal::Number(epoch_ms));
+    let timing = rt.alloc_plain_obj();
+    for (k, off) in [
+        ("navigationStart", 0.0),
+        ("unloadEventStart", 0.0),
+        ("unloadEventEnd", 0.0),
+        ("redirectStart", 0.0),
+        ("redirectEnd", 0.0),
+        ("fetchStart", 1.0),
+        ("domainLookupStart", 2.0),
+        ("domainLookupEnd", 3.0),
+        ("connectStart", 3.0),
+        ("secureConnectionStart", 4.0),
+        ("connectEnd", 8.0),
+        ("requestStart", 9.0),
+        ("responseStart", 25.0),
+        ("responseEnd", 40.0),
+        ("domLoading", 42.0),
+        ("domInteractive", 80.0),
+        ("domContentLoadedEventStart", 85.0),
+        ("domContentLoadedEventEnd", 90.0),
+        ("domComplete", 110.0),
+        ("loadEventStart", 110.0),
+        ("loadEventEnd", 115.0),
+    ] {
+        rt.set_prop_raw(timing, k, JsVal::Number(if off == 0.0 && k != "navigationStart" { 0.0 } else { epoch_ms + off }));
+    }
+    rt.set_prop_raw(perf, "timing", JsVal::Object(timing));
+    let pnav = rt.alloc_plain_obj();
+    rt.set_prop_raw(pnav, "type", JsVal::Number(0.0));
+    rt.set_prop_raw(pnav, "redirectCount", JsVal::Number(0.0));
+    rt.set_prop_raw(perf, "navigation", JsVal::Object(pnav));
     rt.set_native_method(perf, "getEntries", |rt, _, _| {
         Ok(JsVal::Object(rt.alloc_array(Vec::new())))
     });
-    rt.set_native_method(perf, "getEntriesByType", |rt, _, _| {
+    rt.set_native_method(perf, "getEntriesByType", |rt, _, args| {
+        let ty = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        if ty == "navigation" {
+            let nav = rt.alloc_plain_obj();
+            let href = rt.base_url.to_string();
+            rt.set_prop_raw(nav, "name", JsVal::str(&href));
+            rt.set_prop_raw(nav, "entryType", JsVal::str("navigation"));
+            rt.set_prop_raw(nav, "type", JsVal::str("navigate"));
+            rt.set_prop_raw(nav, "startTime", JsVal::Number(0.0));
+            rt.set_prop_raw(nav, "duration", JsVal::Number(115.0));
+            rt.set_prop_raw(nav, "fetchStart", JsVal::Number(1.0));
+            rt.set_prop_raw(nav, "domainLookupStart", JsVal::Number(2.0));
+            rt.set_prop_raw(nav, "domainLookupEnd", JsVal::Number(3.0));
+            rt.set_prop_raw(nav, "connectStart", JsVal::Number(3.0));
+            rt.set_prop_raw(nav, "secureConnectionStart", JsVal::Number(4.0));
+            rt.set_prop_raw(nav, "connectEnd", JsVal::Number(8.0));
+            rt.set_prop_raw(nav, "requestStart", JsVal::Number(9.0));
+            rt.set_prop_raw(nav, "responseStart", JsVal::Number(25.0));
+            rt.set_prop_raw(nav, "responseEnd", JsVal::Number(40.0));
+            rt.set_prop_raw(nav, "domInteractive", JsVal::Number(80.0));
+            rt.set_prop_raw(nav, "domContentLoadedEventStart", JsVal::Number(85.0));
+            rt.set_prop_raw(nav, "domContentLoadedEventEnd", JsVal::Number(90.0));
+            rt.set_prop_raw(nav, "domComplete", JsVal::Number(110.0));
+            rt.set_prop_raw(nav, "loadEventStart", JsVal::Number(110.0));
+            rt.set_prop_raw(nav, "loadEventEnd", JsVal::Number(115.0));
+            rt.set_prop_raw(nav, "transferSize", JsVal::Number(0.0));
+            rt.set_prop_raw(nav, "encodedBodySize", JsVal::Number(0.0));
+            rt.set_prop_raw(nav, "decodedBodySize", JsVal::Number(0.0));
+            rt.set_prop_raw(nav, "redirectCount", JsVal::Number(0.0));
+            rt.set_prop_raw(nav, "nextHopProtocol", JsVal::str("h2"));
+            return Ok(JsVal::Object(rt.alloc_array(vec![JsVal::Object(nav)])));
+        }
         Ok(JsVal::Object(rt.alloc_array(Vec::new())))
     });
     rt.set_native_method(perf, "getEntriesByName", |rt, _, _| {
@@ -172,6 +239,68 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     let img_proto = rt.alloc_plain_obj();
     rt.set_prop_raw(img_ctor, "prototype", JsVal::Object(img_proto));
     rt.set_global("Image", JsVal::Object(img_ctor));
+
+    // HTML5 `Audio(src)` & `Option(text, value)` constructors
+    let audio_ctor = rt.alloc_native_fn("Audio", |rt, _, args| {
+        let nid = rt.doc.create_element("audio", Namespace::Html, Vec::new());
+        if let Some(src) = args.first()
+            && !src.is_nullish()
+        {
+            let s = rt.val_to_string(src);
+            rt.doc.set_attribute(nid, "src", &s);
+        }
+        let w = wrap_dom_node(rt, nid);
+        if let JsVal::Object(oid) = w {
+            rt.set_prop_raw(oid, "paused", JsVal::Bool(true));
+            rt.set_prop_raw(oid, "volume", JsVal::Number(1.0));
+            rt.set_prop_raw(oid, "muted", JsVal::Bool(false));
+            rt.set_prop_raw(oid, "currentTime", JsVal::Number(0.0));
+            rt.set_prop_raw(oid, "duration", JsVal::Number(f64::NAN));
+            rt.set_prop_raw(oid, "readyState", JsVal::Number(0.0));
+            rt.set_prop_raw(oid, "ended", JsVal::Bool(false));
+        }
+        Ok(w)
+    });
+    let audio_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(audio_ctor, "prototype", JsVal::Object(audio_proto));
+    rt.set_global("Audio", JsVal::Object(audio_ctor));
+    rt.set_global("HTMLAudioElement", JsVal::Object(audio_ctor));
+    rt.set_global("HTMLMediaElement", JsVal::Object(audio_ctor));
+    rt.set_global("HTMLVideoElement", JsVal::Object(audio_ctor));
+
+    let opt_ctor = rt.alloc_native_fn("Option", |rt, _, args| {
+        let nid = rt.doc.create_element("option", Namespace::Html, Vec::new());
+        if let Some(text) = args.first()
+            && !text.is_nullish()
+        {
+            let t = rt.val_to_string(text);
+            let tid = rt.doc.create_text(&t);
+            rt.doc.append_child(nid, tid);
+        }
+        if let Some(val) = args.get(1)
+            && !val.is_nullish()
+        {
+            let v = rt.val_to_string(val);
+            rt.doc.set_attribute(nid, "value", &v);
+        }
+        Ok(wrap_dom_node(rt, nid))
+    });
+    let opt_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(opt_ctor, "prototype", JsVal::Object(opt_proto));
+    rt.set_global("Option", JsVal::Object(opt_ctor));
+
+    let ms_ctor = rt.alloc_native_fn("MediaSource", |rt, this, _| {
+        let o = match this {
+            JsVal::Object(oid) => oid,
+            _ => rt.alloc_plain_obj(),
+        };
+        rt.set_prop_raw(o, "readyState", JsVal::str("closed"));
+        Ok(JsVal::Object(o))
+    });
+    rt.set_native_method(ms_ctor, "isTypeSupported", |_, _, _| Ok(JsVal::Bool(false)));
+    let ms_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(ms_ctor, "prototype", JsVal::Object(ms_proto));
+    rt.set_global("MediaSource", JsVal::Object(ms_ctor));
 
     // `XMLHttpRequest` (XHR Level 2)
     let xhr_proto = rt.alloc_plain_obj();
@@ -659,6 +788,21 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         rt.session_storage.insert(k, v);
         Ok(JsVal::Undefined)
     });
+    rt.set_native_method(ss, "removeItem", |rt, _, args| {
+        let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.session_storage.remove(&k);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ss, "clear", |rt, _, _| {
+        rt.session_storage.clear();
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ss, "key", |rt, _, args| {
+        let idx = args.first().map(JsVal::to_u32).unwrap_or(0) as usize;
+        let mut keys: Vec<&String> = rt.session_storage.keys().collect();
+        keys.sort();
+        Ok(keys.get(idx).map(|k| JsVal::str(k.as_str())).unwrap_or(JsVal::Null))
+    });
     rt.set_global("sessionStorage", JsVal::Object(ss));
 
     rt.set_global_fn("alert", |rt, _, args| {
@@ -1080,6 +1224,7 @@ fn alloc_url_search_params(rt: &mut JsRuntime, raw: &str) -> ObjId {
 
 fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     // `new URL(input, base)`
+    let url_proto = rt.alloc_plain_obj();
     let url_ctor = rt.alloc_native_fn("URL", |rt, _, args| {
         let input = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let parsed = if let Some(base_v) = args.get(1)
@@ -1089,11 +1234,21 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
             ferrum_net::Url::parse(&b_str)
                 .and_then(|b| b.join(&input))
                 .map_err(|e| rt.throw_str(format!("TypeError: Invalid URL: {e}")))?
+        } else if input.starts_with("//") {
+            rt.base_url
+                .join(&input)
+                .map_err(|e| rt.throw_str(format!("TypeError: Invalid URL: {e}")))?
         } else {
             ferrum_net::Url::parse(&input)
                 .map_err(|e| rt.throw_str(format!("TypeError: Invalid URL: {e}")))?
         };
-        let obj = rt.alloc_plain_obj();
+        let proto = rt
+            .get_prop(&JsVal::Object(rt.global_obj), "URL")
+            .ok()
+            .and_then(|u| rt.get_prop(&u, "prototype").ok())
+            .and_then(|p| if let JsVal::Object(o) = p { Some(o) } else { None })
+            .unwrap_or(rt.object_proto);
+        let obj = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
         rt.set_prop_raw(obj, "href", JsVal::str(parsed.to_string()));
         rt.set_prop_raw(obj, "origin", JsVal::str(parsed.origin()));
         rt.set_prop_raw(obj, "protocol", JsVal::str(format!("{}:", parsed.scheme)));
@@ -1133,6 +1288,21 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         rt.set_native_method(obj, "toString", |rt, this, _| rt.get_prop(&this, "href"));
         Ok(JsVal::Object(obj))
     });
+    rt.set_prop_raw(url_ctor, "prototype", JsVal::Object(url_proto));
+    rt.set_native_method(url_ctor, "canParse", |rt, _, args| {
+        let input = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let ok = if let Some(base_v) = args.get(1)
+            && !base_v.is_nullish()
+        {
+            let b_str = rt.val_to_string(base_v);
+            ferrum_net::Url::parse(&b_str)
+                .and_then(|b| b.join(&input))
+                .is_ok()
+        } else {
+            ferrum_net::Url::parse(&input).is_ok()
+        };
+        Ok(JsVal::Bool(ok))
+    });
     rt.set_global("URL", JsVal::Object(url_ctor));
 
     // `new URLSearchParams(init)`
@@ -1162,24 +1332,446 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         rt.set_native_method(obj, "stopPropagation", |_, _, _| Ok(JsVal::Undefined));
         Ok(JsVal::Object(obj))
     });
-    rt.set_global("Event", JsVal::Object(ev_ctor));
-    rt.set_global("CustomEvent", JsVal::Object(ev_ctor));
+    let ev_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(ev_ctor, "prototype", JsVal::Object(ev_proto));
+    for ev_name in [
+        "Event",
+        "CustomEvent",
+        "UIEvent",
+        "MouseEvent",
+        "KeyboardEvent",
+        "PointerEvent",
+        "FocusEvent",
+        "InputEvent",
+        "MessageEvent",
+        "ErrorEvent",
+        "HashChangeEvent",
+        "PopStateEvent",
+        "TransitionEvent",
+        "AnimationEvent",
+    ] {
+        rt.set_global(ev_name, JsVal::Object(ev_ctor));
+    }
 
-    // `AbortController`
-    let ac_ctor = rt.alloc_native_fn("AbortController", |rt, _, _| {
+    // `AbortSignal` & `AbortController`
+    let sig_proto = rt.alloc_plain_obj();
+    rt.set_native_method(sig_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(sig_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(sig_proto, "throwIfAborted", |rt, this, _| {
+        if rt.get_prop(&this, "aborted").map(|v| v.to_bool()).unwrap_or(false) {
+            let reason = rt.get_prop(&this, "reason").unwrap_or_else(|_| JsVal::str("AbortError"));
+            return Err(reason);
+        }
+        Ok(JsVal::Undefined)
+    });
+    let as_ctor = rt.alloc_native_fn("AbortSignal", |rt, _, _| {
+        Err(rt.throw_str("TypeError: Illegal constructor"))
+    });
+    rt.set_prop_raw(as_ctor, "prototype", JsVal::Object(sig_proto));
+    rt.set_native_method(as_ctor, "abort", |rt, _, args| {
         let sig = rt.alloc_plain_obj();
+        rt.set_prop_raw(sig, "aborted", JsVal::Bool(true));
+        rt.set_prop_raw(
+            sig,
+            "reason",
+            args.first().cloned().unwrap_or_else(|| JsVal::str("AbortError")),
+        );
+        Ok(JsVal::Object(sig))
+    });
+    rt.set_native_method(as_ctor, "timeout", |rt, _, _| {
+        let sig = rt.alloc_plain_obj();
+        rt.set_prop_raw(sig, "aborted", JsVal::Bool(false));
+        Ok(JsVal::Object(sig))
+    });
+    rt.set_native_method(as_ctor, "any", |rt, _, _| {
+        let sig = rt.alloc_plain_obj();
+        rt.set_prop_raw(sig, "aborted", JsVal::Bool(false));
+        Ok(JsVal::Object(sig))
+    });
+    rt.set_global("AbortSignal", JsVal::Object(as_ctor));
+
+    let ac_ctor = rt.alloc_native_fn("AbortController", |rt, _, _| {
+        let sig_p = rt
+            .get_prop(&JsVal::Object(rt.global_obj), "AbortSignal")
+            .ok()
+            .and_then(|v| rt.get_prop(&v, "prototype").ok())
+            .and_then(|v| match v {
+                JsVal::Object(p) => Some(p),
+                _ => None,
+            });
+        let sig = rt.alloc_obj(sig_p.or(Some(rt.object_proto)), ObjectKind::Ordinary);
         rt.set_prop_raw(sig, "aborted", JsVal::Bool(false));
         let ctrl = rt.alloc_plain_obj();
         rt.set_prop_raw(ctrl, "signal", JsVal::Object(sig));
-        rt.set_native_method(ctrl, "abort", |rt, this, _| {
+        rt.set_native_method(ctrl, "abort", |rt, this, args| {
             if let Ok(JsVal::Object(s)) = rt.get_prop(&this, "signal") {
                 rt.set_prop_raw(s, "aborted", JsVal::Bool(true));
+                if let Some(r) = args.first() {
+                    rt.set_prop_raw(s, "reason", r.clone());
+                }
             }
             Ok(JsVal::Undefined)
         });
         Ok(JsVal::Object(ctrl))
     });
+    let ac_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(ac_ctor, "prototype", JsVal::Object(ac_proto));
     rt.set_global("AbortController", JsVal::Object(ac_ctor));
+
+    // `MessageChannel` (used by React 19 Scheduler!) & `BroadcastChannel`
+    let mc_ctor = rt.alloc_native_fn("MessageChannel", |rt, _, _| {
+        let make_port = |rt: &mut JsRuntime| -> ObjId {
+            let p = rt.alloc_plain_obj();
+            let q = rt.alloc_array(Vec::new());
+            let ls = rt.alloc_array(Vec::new());
+            rt.set_prop_raw(p, "__queue__", JsVal::Object(q));
+            rt.set_prop_raw(p, "__listeners__", JsVal::Object(ls));
+            rt.set_prop_raw(p, "onmessage", JsVal::Null);
+            rt.set_native_method(p, "start", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(p, "close", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(p, "addEventListener", |rt, this, args| {
+                let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                if ev == "message"
+                    && let Some(cb) = args.get(1)
+                    && let Ok(JsVal::Object(ls_id)) = rt.get_prop(&this, "__listeners__")
+                    && let ObjectKind::Array(vec) = &mut rt.heap[ls_id.0].kind
+                {
+                    vec.push(cb.clone());
+                }
+                Ok(JsVal::Undefined)
+            });
+            rt.set_native_method(p, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(p, "postMessage", |rt, this, args| {
+                let data = args.first().cloned().unwrap_or(JsVal::Undefined);
+                let Ok(JsVal::Object(peer)) = rt.get_prop(&this, "__peer__") else {
+                    return Ok(JsVal::Undefined);
+                };
+                if let Ok(JsVal::Object(q_id)) = rt.get_prop(&JsVal::Object(peer), "__queue__")
+                    && let ObjectKind::Array(vec) = &mut rt.heap[q_id.0].kind
+                {
+                    vec.push(data);
+                }
+                let deliver = rt.alloc_native_fn("__mc_deliver__", |rt, bound_peer, _| {
+                    let msg_val = if let Ok(JsVal::Object(q_id)) =
+                        rt.get_prop(&bound_peer, "__queue__")
+                        && let ObjectKind::Array(vec) = &mut rt.heap[q_id.0].kind
+                        && !vec.is_empty()
+                    {
+                        vec.remove(0)
+                    } else {
+                        return Ok(JsVal::Undefined);
+                    };
+                    let ev = rt.alloc_plain_obj();
+                    rt.set_prop_raw(ev, "type", JsVal::str("message"));
+                    rt.set_prop_raw(ev, "data", msg_val);
+                    if let Ok(JsVal::Object(cb)) = rt.get_prop(&bound_peer, "onmessage")
+                        && matches!(rt.heap[cb.0].kind, ObjectKind::Function(_))
+                        && let Err(err) = rt.call_function(cb, bound_peer.clone(), &[JsVal::Object(ev)])
+                    {
+                        let msg = rt.format_console_val(&err, 0);
+                        rt.console.push(crate::value::ConsoleEntry {
+                            level: crate::value::LogLevel::Error,
+                            text: format!("MessageChannel Error: {msg}"),
+                        });
+                    }
+                    if let Ok(JsVal::Object(ls_id)) = rt.get_prop(&bound_peer, "__listeners__")
+                        && let ObjectKind::Array(cbs) = rt.heap[ls_id.0].kind.clone()
+                    {
+                        for cbv in cbs {
+                            if let JsVal::Object(cb) = cbv
+                                && let Err(err) =
+                                    rt.call_function(cb, bound_peer.clone(), &[JsVal::Object(ev)])
+                            {
+                                let msg = rt.format_console_val(&err, 0);
+                                rt.console.push(crate::value::ConsoleEntry {
+                                    level: crate::value::LogLevel::Error,
+                                    text: format!("MessageChannel Error: {msg}"),
+                                });
+                            }
+                        }
+                    }
+                    Ok(JsVal::Undefined)
+                });
+                let bound = rt.alloc_obj(
+                    Some(rt.function_proto),
+                    ObjectKind::Function(JsFunction::Bound {
+                        target: deliver,
+                        bound_this: JsVal::Object(peer),
+                        bound_args: Vec::new(),
+                    }),
+                );
+                let tid = rt.next_timer_id;
+                rt.next_timer_id += 1;
+                let fire_at = rt.now_ms();
+                rt.timers.push(crate::vm::TimerTask {
+                    id: tid,
+                    callback: bound,
+                    fire_at_ms: fire_at,
+                    interval_ms: None,
+                });
+                Ok(JsVal::Undefined)
+            });
+            p
+        };
+        let p1 = make_port(rt);
+        let p2 = make_port(rt);
+        rt.set_prop_raw(p1, "__peer__", JsVal::Object(p2));
+        rt.set_prop_raw(p2, "__peer__", JsVal::Object(p1));
+        let ch = rt.alloc_plain_obj();
+        rt.set_prop_raw(ch, "port1", JsVal::Object(p1));
+        rt.set_prop_raw(ch, "port2", JsVal::Object(p2));
+        Ok(JsVal::Object(ch))
+    });
+    let mc_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(mc_ctor, "prototype", JsVal::Object(mc_proto));
+    rt.set_global("MessageChannel", JsVal::Object(mc_ctor));
+
+    let bc_ctor = rt.alloc_native_fn("BroadcastChannel", |rt, _, args| {
+        let o = rt.alloc_plain_obj();
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.set_prop_raw(o, "name", JsVal::str(name));
+        rt.set_native_method(o, "postMessage", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "close", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+        Ok(JsVal::Object(o))
+    });
+    let bc_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(bc_ctor, "prototype", JsVal::Object(bc_proto));
+    rt.set_global("BroadcastChannel", JsVal::Object(bc_ctor));
+
+    // `Headers`, `FormData`, `Blob`, `File`, `Request`, `Response`
+    let headers_ctor = rt.alloc_native_fn("Headers", |rt, _, args| {
+        let h = rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()));
+        rt.set_native_method(h, "append", |rt, this, a| {
+            let k = a.first().map(|v| rt.val_to_string(v).to_ascii_lowercase()).unwrap_or_default();
+            let v = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Map(entries) = &mut rt.heap[oid.0].kind
+            {
+                if let Some(pair) = entries.iter_mut().find(|(ek, _)| ek.strict_eq(&JsVal::str(&k))) {
+                    let cur = match &pair.1 {
+                        JsVal::Str(s) => format!("{s}, {v}"),
+                        _ => v,
+                    };
+                    pair.1 = JsVal::str(cur);
+                } else {
+                    entries.push((JsVal::str(k), JsVal::str(v)));
+                }
+            }
+            Ok(JsVal::Undefined)
+        });
+        if let Some(JsVal::Object(init_id)) = args.first() {
+            let pairs: Vec<(String, JsVal)> = rt.heap[init_id.0]
+                .props
+                .iter()
+                .map(|(k, s)| (k.to_ascii_lowercase(), s.value.clone()))
+                .collect();
+            if let ObjectKind::Map(entries) = &mut rt.heap[h.0].kind {
+                for (k, v) in pairs {
+                    entries.push((JsVal::str(k), v));
+                }
+            }
+        }
+        Ok(JsVal::Object(h))
+    });
+    rt.set_prop_raw(headers_ctor, "prototype", JsVal::Object(rt.map_proto));
+    rt.set_global("Headers", JsVal::Object(headers_ctor));
+    rt.set_global("FormData", JsVal::Object(headers_ctor));
+
+    let blob_proto = rt.alloc_plain_obj();
+    rt.set_native_method(blob_proto, "text", |rt, this, _| {
+        let t = rt.get_prop(&this, "__text__").unwrap_or_else(|_| JsVal::str(""));
+        Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(t))))
+    });
+    rt.set_native_method(blob_proto, "arrayBuffer", |rt, this, _| {
+        let s = rt
+            .get_prop(&this, "__text__")
+            .map(|v| rt.val_to_string(&v))
+            .unwrap_or_default();
+        let ab = rt.alloc_obj(
+            Some(rt.object_proto),
+            ObjectKind::ArrayBuffer(Rc::new(RefCell::new(s.into_bytes()))),
+        );
+        Ok(JsVal::Object(
+            rt.create_promise(PromiseState::Fulfilled(JsVal::Object(ab))),
+        ))
+    });
+    let blob_ctor = rt.alloc_native_fn("Blob", |rt, _, args| {
+        let mut combined = String::new();
+        if let Some(parts) = args.first()
+            && let Ok(items) = rt.iterable_to_vec(parts)
+        {
+            for it in items {
+                combined.push_str(&rt.val_to_string(&it));
+            }
+        }
+        let mime = args
+            .get(1)
+            .and_then(|opt| rt.get_prop(opt, "type").ok())
+            .map(|v| rt.val_to_string(&v))
+            .unwrap_or_default();
+        let bp = rt
+            .get_prop(&JsVal::Object(rt.global_obj), "Blob")
+            .ok()
+            .and_then(|c| rt.get_prop(&c, "prototype").ok())
+            .and_then(|v| match v {
+                JsVal::Object(id) => Some(id),
+                _ => None,
+            });
+        let b = rt.alloc_obj(bp.or(Some(rt.object_proto)), ObjectKind::Ordinary);
+        rt.set_prop_raw(b, "size", JsVal::Number(combined.len() as f64));
+        rt.set_prop_raw(b, "type", JsVal::str(mime));
+        rt.set_prop_raw(b, "__text__", JsVal::str(combined));
+        Ok(JsVal::Object(b))
+    });
+    rt.set_prop_raw(blob_ctor, "prototype", JsVal::Object(blob_proto));
+    rt.set_global("Blob", JsVal::Object(blob_ctor));
+    rt.set_global("File", JsVal::Object(blob_ctor));
+
+    let req_proto = rt.alloc_plain_obj();
+    let req_ctor = rt.alloc_native_fn("Request", |rt, _, args| {
+        let o = rt.alloc_plain_obj();
+        let url = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.set_prop_raw(o, "url", JsVal::str(url));
+        rt.set_prop_raw(o, "method", JsVal::str("GET"));
+        Ok(JsVal::Object(o))
+    });
+    rt.set_prop_raw(req_ctor, "prototype", JsVal::Object(req_proto));
+    rt.set_global("Request", JsVal::Object(req_ctor));
+
+    let resp_proto = rt.alloc_plain_obj();
+    let resp_ctor = rt.alloc_native_fn("Response", |rt, _, args| {
+        let body = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "status", JsVal::Number(200.0));
+        rt.set_prop_raw(o, "ok", JsVal::Bool(true));
+        rt.set_prop_raw(o, "__body__", JsVal::str(body));
+        rt.set_native_method(o, "text", |rt, this, _| {
+            let t = rt.get_prop(&this, "__body__").unwrap_or_else(|_| JsVal::str(""));
+            Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(t))))
+        });
+        rt.set_native_method(o, "json", |rt, this, _| {
+            let s = rt
+                .get_prop(&this, "__body__")
+                .map(|v| rt.val_to_string(&v))
+                .unwrap_or_default();
+            let v = crate::vm::json_parse_str(rt, &s).unwrap_or(JsVal::Null);
+            Ok(JsVal::Object(rt.create_promise(PromiseState::Fulfilled(v))))
+        });
+        Ok(JsVal::Object(o))
+    });
+    rt.set_prop_raw(resp_ctor, "prototype", JsVal::Object(resp_proto));
+    rt.set_global("Response", JsVal::Object(resp_ctor));
+
+    // `DOMParser` & `XMLSerializer`
+    let dp_ctor = rt.alloc_native_fn("DOMParser", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_native_method(o, "parseFromString", |rt, _, args| {
+            let src = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let parsed = ferrum_html::parse_html(&src);
+            let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+            for c in parsed.children(parsed.root()) {
+                let imp = rt.doc.import_subtree(&parsed, c);
+                rt.doc.append_child(sub_doc, imp);
+            }
+            Ok(wrap_sub_document(rt, sub_doc))
+        });
+        Ok(JsVal::Object(o))
+    });
+    let dp_p = rt.alloc_plain_obj();
+    rt.set_prop_raw(dp_ctor, "prototype", JsVal::Object(dp_p));
+    rt.set_global("DOMParser", JsVal::Object(dp_ctor));
+
+    let xs_ctor = rt.alloc_native_fn("XMLSerializer", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_native_method(o, "serializeToString", |rt, _, args| {
+            let s = args
+                .first()
+                .and_then(|v| unwrap_dom_node(rt, v))
+                .map(|nid| rt.doc.outer_html(nid))
+                .unwrap_or_default();
+            Ok(JsVal::str(s))
+        });
+        Ok(JsVal::Object(o))
+    });
+    let xs_p = rt.alloc_plain_obj();
+    rt.set_prop_raw(xs_ctor, "prototype", JsVal::Object(xs_p));
+    rt.set_global("XMLSerializer", JsVal::Object(xs_ctor));
+
+    // `DOMRect`, `Range`, `Storage`, `History`, `Intl`
+    let dr_ctor = rt.alloc_native_fn("DOMRect", |rt, _, args| {
+        let x = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+        let y = args.get(1).map(|v| v.to_number()).unwrap_or(0.0);
+        let w = args.get(2).map(|v| v.to_number()).unwrap_or(0.0);
+        let h = args.get(3).map(|v| v.to_number()).unwrap_or(0.0);
+        let r = rt.alloc_plain_obj();
+        rt.set_prop_raw(r, "x", JsVal::Number(x));
+        rt.set_prop_raw(r, "y", JsVal::Number(y));
+        rt.set_prop_raw(r, "left", JsVal::Number(x));
+        rt.set_prop_raw(r, "top", JsVal::Number(y));
+        rt.set_prop_raw(r, "width", JsVal::Number(w));
+        rt.set_prop_raw(r, "height", JsVal::Number(h));
+        rt.set_prop_raw(r, "right", JsVal::Number(x + w));
+        rt.set_prop_raw(r, "bottom", JsVal::Number(y + h));
+        Ok(JsVal::Object(r))
+    });
+    let dr_p = rt.alloc_plain_obj();
+    rt.set_prop_raw(dr_ctor, "prototype", JsVal::Object(dr_p));
+    rt.set_global("DOMRect", JsVal::Object(dr_ctor));
+    rt.set_global("DOMRectReadOnly", JsVal::Object(dr_ctor));
+
+    for iface in ["Range", "Storage", "History"] {
+        let c = rt.alloc_native_fn(iface, |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
+        let p = rt.alloc_plain_obj();
+        rt.set_prop_raw(c, "prototype", JsVal::Object(p));
+        rt.set_global(iface, JsVal::Object(c));
+    }
+
+    let intl = rt.alloc_plain_obj();
+    let fmt_ctor = rt.alloc_native_fn("IntlFormat", |rt, _, _| {
+        let f = rt.alloc_plain_obj();
+        rt.set_native_method(f, "format", |rt, _, args| {
+            Ok(JsVal::str(
+                args.first().map(|v| rt.val_to_string(v)).unwrap_or_default(),
+            ))
+        });
+        rt.set_native_method(f, "resolvedOptions", |rt, _, _| {
+            let o = rt.alloc_plain_obj();
+            rt.set_prop_raw(o, "locale", JsVal::str("ru-RU"));
+            rt.set_prop_raw(o, "timeZone", JsVal::str("UTC"));
+            Ok(JsVal::Object(o))
+        });
+        rt.set_native_method(f, "compare", |rt, _, args| {
+            let a = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let b = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            Ok(JsVal::Number(a.cmp(&b) as i32 as f64))
+        });
+        rt.set_native_method(f, "select", |_, _, _| Ok(JsVal::str("other")));
+        Ok(JsVal::Object(f))
+    });
+    let fmt_p = rt.alloc_plain_obj();
+    rt.set_prop_raw(fmt_ctor, "prototype", JsVal::Object(fmt_p));
+    for sub in [
+        "DateTimeFormat",
+        "NumberFormat",
+        "Collator",
+        "PluralRules",
+        "RelativeTimeFormat",
+        "ListFormat",
+        "Segmenter",
+    ] {
+        rt.set_prop_raw(intl, sub, JsVal::Object(fmt_ctor));
+    }
+    rt.set_native_method(intl, "getCanonicalLocales", |rt, _, args| {
+        let arr = match args.first() {
+            Some(JsVal::Str(s)) => vec![JsVal::str(s.clone())],
+            Some(v) => rt.iterable_to_vec(v).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok(JsVal::Object(rt.alloc_array(arr)))
+    });
+    rt.set_global("Intl", JsVal::Object(intl));
 
     // `crypto.getRandomValues(typedArray)`
     let crypto = rt.alloc_plain_obj();
@@ -1204,6 +1796,19 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         }
         Ok(target)
     });
+    rt.set_native_method(crypto, "randomUUID", |rt, _, _| {
+        let mut b = [0u8; 16];
+        for slot in &mut b {
+            *slot = (rt.next_random() * 256.0) as u8;
+        }
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        Ok(JsVal::str(format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        )))
+    });
     rt.set_global("crypto", JsVal::Object(crypto));
 
     // `window.matchMedia(query)`
@@ -1227,23 +1832,223 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     // `history`
     let hist = rt.alloc_plain_obj();
     rt.set_prop_raw(hist, "length", JsVal::Number(1.0));
-    rt.set_native_method(hist, "pushState", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(hist, "replaceState", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_prop_raw(hist, "state", JsVal::Null);
+    rt.set_prop_raw(hist, "scrollRestoration", JsVal::str("auto"));
+    rt.set_native_method(hist, "pushState", |rt, this, args| {
+        if let JsVal::Object(hid) = this {
+            let st = args.first().cloned().unwrap_or(JsVal::Null);
+            rt.set_prop_raw(hid, "state", st);
+            let cur_len = rt.get_prop(&this, "length").map(|v| v.to_number()).unwrap_or(1.0);
+            rt.set_prop_raw(hid, "length", JsVal::Number(cur_len + 1.0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(hist, "replaceState", |rt, this, args| {
+        if let JsVal::Object(hid) = this {
+            let st = args.first().cloned().unwrap_or(JsVal::Null);
+            rt.set_prop_raw(hid, "state", st);
+        }
+        Ok(JsVal::Undefined)
+    });
     rt.set_native_method(hist, "back", |_, _, _| Ok(JsVal::Undefined));
     rt.set_native_method(hist, "forward", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(hist, "go", |_, _, _| Ok(JsVal::Undefined));
     rt.set_global("history", JsVal::Object(hist));
 
-    // Observer shims (`MutationObserver`, `ResizeObserver`, `IntersectionObserver`) used heavily by modern sites
+    // Observer shims (`MutationObserver`, `ResizeObserver`, `IntersectionObserver`, `PerformanceObserver`)
     let obs_ctor = rt.alloc_native_fn("Observer", |rt, _, _| {
         let o = rt.alloc_plain_obj();
         rt.set_native_method(o, "observe", |_, _, _| Ok(JsVal::Undefined));
         rt.set_native_method(o, "unobserve", |_, _, _| Ok(JsVal::Undefined));
         rt.set_native_method(o, "disconnect", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "takeRecords", |rt, _, _| {
+            Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+        });
         Ok(JsVal::Object(o))
     });
+    let obs_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(obs_ctor, "prototype", JsVal::Object(obs_proto));
     rt.set_global("MutationObserver", JsVal::Object(obs_ctor));
     rt.set_global("ResizeObserver", JsVal::Object(obs_ctor));
     rt.set_global("IntersectionObserver", JsVal::Object(obs_ctor));
+    let po_ctor = rt.alloc_native_fn("PerformanceObserver", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_native_method(o, "observe", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "disconnect", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(o, "takeRecords", |rt, _, _| {
+            Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+        });
+        Ok(JsVal::Object(o))
+    });
+    let po_types = rt.alloc_array(
+        ["navigation", "resource", "mark", "measure", "paint", "longtask", "largest-contentful-paint", "layout-shift", "first-input", "event"]
+            .into_iter()
+            .map(JsVal::str)
+            .collect(),
+    );
+    rt.set_prop_raw(po_ctor, "supportedEntryTypes", JsVal::Object(po_types));
+    rt.set_prop_raw(po_ctor, "prototype", JsVal::Object(obs_proto));
+    rt.set_global("PerformanceObserver", JsVal::Object(po_ctor));
+
+    // Web Audio API (`AudioContext` / `webkitAudioContext`)
+    let ac_proto = rt.alloc_plain_obj();
+    rt.set_native_method(ac_proto, "resume", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "state", JsVal::str("running"));
+        }
+        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
+        Ok(JsVal::Object(p))
+    });
+    rt.set_native_method(ac_proto, "suspend", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "state", JsVal::str("suspended"));
+        }
+        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
+        Ok(JsVal::Object(p))
+    });
+    rt.set_native_method(ac_proto, "close", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "state", JsVal::str("closed"));
+        }
+        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
+        Ok(JsVal::Object(p))
+    });
+    rt.set_native_method(ac_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(ac_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    for m in [
+        "createGain",
+        "createAnalyser",
+        "createBufferSource",
+        "createMediaStreamSource",
+        "createMediaElementSource",
+        "createOscillator",
+        "createBiquadFilter",
+        "createDynamicsCompressor",
+        "createScriptProcessor",
+    ] {
+        rt.set_native_method(ac_proto, m, |rt, _, _| {
+            let node = rt.alloc_plain_obj();
+            rt.set_native_method(node, "connect", |_, _, args| {
+                Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
+            });
+            rt.set_native_method(node, "disconnect", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "start", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "stop", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+            let gain = rt.alloc_plain_obj();
+            rt.set_prop_raw(gain, "value", JsVal::Number(1.0));
+            rt.set_native_method(gain, "setValueAtTime", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_prop_raw(node, "gain", JsVal::Object(gain));
+            rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
+            rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
+            rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
+            Ok(JsVal::Object(node))
+        });
+    }
+    rt.set_native_method(ac_proto, "decodeAudioData", |rt, _, _| {
+        let buf = rt.alloc_plain_obj();
+        rt.set_prop_raw(buf, "duration", JsVal::Number(0.0));
+        rt.set_prop_raw(buf, "sampleRate", JsVal::Number(48000.0));
+        rt.set_prop_raw(buf, "numberOfChannels", JsVal::Number(1.0));
+        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf)));
+        Ok(JsVal::Object(p))
+    });
+    let ac_ctor = rt.alloc_native_fn("AudioContext", |rt, this, _| {
+        let o = match this {
+            JsVal::Object(oid) => oid,
+            _ => rt.alloc_plain_obj(),
+        };
+        rt.set_prop_raw(o, "state", JsVal::str("suspended"));
+        rt.set_prop_raw(o, "sampleRate", JsVal::Number(48000.0));
+        rt.set_prop_raw(o, "currentTime", JsVal::Number(0.0));
+        rt.set_prop_raw(o, "baseLatency", JsVal::Number(0.01));
+        let dest = rt.alloc_plain_obj();
+        rt.set_prop_raw(dest, "maxChannelCount", JsVal::Number(2.0));
+        rt.set_prop_raw(o, "destination", JsVal::Object(dest));
+        Ok(JsVal::Object(o))
+    });
+    rt.set_prop_raw(ac_ctor, "prototype", JsVal::Object(ac_proto));
+    rt.set_global("AudioContext", JsVal::Object(ac_ctor));
+    rt.set_global("webkitAudioContext", JsVal::Object(ac_ctor));
+    rt.set_global("OfflineAudioContext", JsVal::Object(ac_ctor));
+    for iface in [
+        "AudioNode",
+        "AnalyserNode",
+        "GainNode",
+        "AudioBuffer",
+        "AudioBufferSourceNode",
+        "AudioDestinationNode",
+        "MediaStream",
+        "MediaStreamTrack",
+    ] {
+        let p = rt.alloc_plain_obj();
+        let c = rt.alloc_native_fn(iface, |rt, this, _| {
+            let o = match this {
+                JsVal::Object(oid) => oid,
+                _ => rt.alloc_plain_obj(),
+            };
+            Ok(JsVal::Object(o))
+        });
+        rt.set_prop_raw(c, "prototype", JsVal::Object(p));
+        rt.set_global(iface, JsVal::Object(c));
+    }
+
+    // `WebSocket`, `EventSource`, `Worker`, `FileReader` constructors
+    let ws_proto = rt.alloc_plain_obj();
+    for (k, v) in [("CONNECTING", 0.0), ("OPEN", 1.0), ("CLOSING", 2.0), ("CLOSED", 3.0)] {
+        rt.set_prop_raw(ws_proto, k, JsVal::Number(v));
+    }
+    rt.set_native_method(ws_proto, "send", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(ws_proto, "close", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "readyState", JsVal::Number(3.0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ws_proto, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(ws_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    let ws_ctor = rt.alloc_native_fn("WebSocket", |rt, this, args| {
+        let o = match this {
+            JsVal::Object(oid) => oid,
+            _ => rt.alloc_plain_obj(),
+        };
+        let url = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        rt.set_prop_raw(o, "url", JsVal::str(url));
+        rt.set_prop_raw(o, "readyState", JsVal::Number(3.0));
+        rt.set_prop_raw(o, "bufferedAmount", JsVal::Number(0.0));
+        rt.set_prop_raw(o, "protocol", JsVal::str(""));
+        rt.set_prop_raw(o, "extensions", JsVal::str(""));
+        rt.set_prop_raw(o, "binaryType", JsVal::str("blob"));
+        Ok(JsVal::Object(o))
+    });
+    for (k, v) in [("CONNECTING", 0.0), ("OPEN", 1.0), ("CLOSING", 2.0), ("CLOSED", 3.0)] {
+        rt.set_prop_raw(ws_ctor, k, JsVal::Number(v));
+    }
+    rt.set_prop_raw(ws_ctor, "prototype", JsVal::Object(ws_proto));
+    rt.set_global("WebSocket", JsVal::Object(ws_ctor));
+
+    for (iface, methods) in [
+        ("FileReader", &["readAsText", "readAsDataURL", "readAsArrayBuffer", "abort", "addEventListener", "removeEventListener"][..]),
+        ("Worker", &["postMessage", "terminate", "addEventListener", "removeEventListener"][..]),
+        ("EventSource", &["close", "addEventListener", "removeEventListener"][..]),
+    ] {
+        let p = rt.alloc_plain_obj();
+        for &m in methods {
+            rt.set_native_method(p, m, |_, _, _| Ok(JsVal::Undefined));
+        }
+        let c = rt.alloc_native_fn(iface, |rt, this, _| {
+            let o = match this {
+                JsVal::Object(oid) => oid,
+                _ => rt.alloc_plain_obj(),
+            };
+            rt.set_prop_raw(o, "readyState", JsVal::Number(0.0));
+            Ok(JsVal::Object(o))
+        });
+        rt.set_prop_raw(c, "prototype", JsVal::Object(p));
+        rt.set_global(iface, JsVal::Object(c));
+    }
 }
 
 // ============================================================================
@@ -1315,6 +2120,167 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         Ok(JsVal::Bool(rt.doc.get_attribute(nid, &name).is_some()))
     });
+    // Namespace-aware DOM attribute APIs (used by React 19 for SVG `xlink:href`, `xml:lang`, etc.)
+    rt.set_native_method(dp, "setAttributeNS", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let qname = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let val = args.get(2).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let local = qname.rsplit_once(':').map(|(_, l)| l).unwrap_or(&qname);
+            rt.doc.set_attribute(nid, &qname, &val);
+            if local != qname {
+                rt.doc.set_attribute(nid, local, &val);
+            }
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "getAttributeNS", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let local = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(rt
+            .doc
+            .get_attribute(nid, &local)
+            .map(JsVal::str)
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(dp, "removeAttributeNS", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let local = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            rt.doc.remove_attribute(nid, &local);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "hasAttributeNS", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let local = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        Ok(JsVal::Bool(rt.doc.get_attribute(nid, &local).is_some()))
+    });
+    // HTMLMediaElement methods on `dom_proto` (`<audio>` / `<video>`)
+    rt.set_native_method(dp, "canPlayType", |_, _, _| Ok(JsVal::str("")));
+    rt.set_native_method(dp, "play", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "paused", JsVal::Bool(false));
+        }
+        let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Undefined));
+        Ok(JsVal::Object(p))
+    });
+    rt.set_native_method(dp, "pause", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "paused", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "load", |_, _, _| Ok(JsVal::Undefined));
+    // HTMLInputElement / HTMLTextAreaElement selection methods
+    rt.set_native_method(dp, "setSelectionRange", |rt, this, args| {
+        if let JsVal::Object(oid) = this {
+            let start = args.first().map(|v| v.to_number().max(0.0)).unwrap_or(0.0);
+            let end = args.get(1).map(|v| v.to_number().max(start)).unwrap_or(start);
+            rt.set_prop_raw(oid, "selectionStart", JsVal::Number(start));
+            rt.set_prop_raw(oid, "selectionEnd", JsVal::Number(end));
+            if let Some(dir) = args.get(2) {
+                let d = rt.val_to_string(dir);
+                rt.set_prop_raw(oid, "selectionDirection", JsVal::str(d));
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "select", |rt, this, _| {
+        if let (JsVal::Object(oid), Some(nid)) = (this.clone(), unwrap_dom_node(rt, &this)) {
+            let len = rt
+                .doc
+                .as_element(nid)
+                .map(|e| e.input_value.chars().count() as f64)
+                .unwrap_or(0.0);
+            rt.set_prop_raw(oid, "selectionStart", JsVal::Number(0.0));
+            rt.set_prop_raw(oid, "selectionEnd", JsVal::Number(len));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "setRangeText", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let repl = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                let cur: Vec<char> = el.input_value.chars().collect();
+                let s = args
+                    .get(1)
+                    .map(|v| (v.to_number().max(0.0) as usize).min(cur.len()))
+                    .unwrap_or(cur.len());
+                let e = args
+                    .get(2)
+                    .map(|v| (v.to_number().max(s as f64) as usize).min(cur.len()))
+                    .unwrap_or(cur.len());
+                let mut next: String = cur[..s].iter().collect();
+                next.push_str(&repl);
+                next.extend(&cur[e..]);
+                el.input_value = next;
+                rt.dom_mutated = true;
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    // HTML Living Standard GlobalEventHandlers (`"oninput" in document === true` for React 19!)
+    for ev_prop in [
+        "oninput",
+        "onbeforeinput",
+        "onchange",
+        "onclick",
+        "ondblclick",
+        "onkeydown",
+        "onkeyup",
+        "onkeypress",
+        "onfocus",
+        "onblur",
+        "onfocusin",
+        "onfocusout",
+        "onmousedown",
+        "onmouseup",
+        "onmousemove",
+        "onmouseenter",
+        "onmouseleave",
+        "onmouseover",
+        "onmouseout",
+        "onpointerdown",
+        "onpointerup",
+        "onpointermove",
+        "onpointerenter",
+        "onpointerleave",
+        "onpointercancel",
+        "onsubmit",
+        "onreset",
+        "onscroll",
+        "onwheel",
+        "onresize",
+        "onload",
+        "onerror",
+        "onpaste",
+        "oncopy",
+        "oncut",
+        "onselect",
+        "onselectionchange",
+        "oncontextmenu",
+        "ondrag",
+        "ondragstart",
+        "ondragend",
+        "ondragover",
+        "ondragenter",
+        "ondragleave",
+        "ondrop",
+        "onanimationstart",
+        "onanimationend",
+        "ontransitionend",
+        "oncompositionstart",
+        "oncompositionupdate",
+        "oncompositionend",
+    ] {
+        rt.set_prop_raw(dp, ev_prop, JsVal::Null);
+        rt.set_prop_raw(rt.global_obj, ev_prop, JsVal::Null);
+    }
     rt.set_native_method(dp, "toggleAttribute", |rt, this, args| {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Bool(false));
@@ -2061,7 +3027,99 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let n = rt.doc.text_content(nid).encode_utf16().count();
         Ok(JsVal::Number(n as f64))
     });
-    // Standard DOM `Node` type constants on prototype & global `Node`
+    rt.set_native_method(dp, "getRootNode", |rt, this, _| {
+        let Some(mut cur) = unwrap_dom_node(rt, &this) else {
+            return Ok(this);
+        };
+        while let Some(p) = rt.doc.nodes[cur.0].parent {
+            cur = p;
+        }
+        Ok(wrap_dom_node(rt, cur))
+    });
+    rt.set_native_method(dp, "contains", |rt, this, args| {
+        let Some(this_nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let Some(other_nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+            return Ok(JsVal::Bool(false));
+        };
+        if this_nid == other_nid {
+            return Ok(JsVal::Bool(true));
+        }
+        let mut cur = rt.doc.nodes[other_nid.0].parent;
+        while let Some(p) = cur {
+            if p == this_nid {
+                return Ok(JsVal::Bool(true));
+            }
+            cur = rt.doc.nodes[p.0].parent;
+        }
+        Ok(JsVal::Bool(false))
+    });
+    // Prototype `value` / `checked` accessors so React's `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')` works
+    let val_getter = rt.alloc_native_fn("get value", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        get_dom_node_prop(rt, nid, "value").unwrap_or(Ok(JsVal::Undefined))
+    });
+    let val_setter = rt.alloc_native_fn("set value", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let v = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let _ = set_dom_node_prop(rt, nid, "value", v)?;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[dp.0].props.insert(
+        String::from("value"),
+        crate::value::PropSlot {
+            value: JsVal::Undefined,
+            getter: Some(val_getter),
+            setter: Some(val_setter),
+        },
+    );
+    let chk_getter = rt.alloc_native_fn("get checked", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        get_dom_node_prop(rt, nid, "checked").unwrap_or(Ok(JsVal::Bool(false)))
+    });
+    let chk_setter = rt.alloc_native_fn("set checked", |rt, this, args| {
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let v = args.first().cloned().unwrap_or(JsVal::Bool(false));
+            let _ = set_dom_node_prop(rt, nid, "checked", v)?;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[dp.0].props.insert(
+        String::from("checked"),
+        crate::value::PropSlot {
+            value: JsVal::Undefined,
+            getter: Some(chk_getter),
+            setter: Some(chk_setter),
+        },
+    );
+    rt.set_native_method(dp, "scrollIntoView", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "scrollTo", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "scrollBy", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "setPointerCapture", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "releasePointerCapture", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(dp, "hasPointerCapture", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(dp, "submit", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let _ = dispatch_dom_event(
+            rt,
+            Some(nid),
+            DomEventInit {
+                event_type: String::from("submit"),
+                bubbles: true,
+                ..Default::default()
+            },
+        );
+        Ok(JsVal::Undefined)
+    });
+    // Standard DOM `Node` type constants on prototype & standard DOM interface constructors
     let node_consts = [
         ("ELEMENT_NODE", 1.0),
         ("ATTRIBUTE_NODE", 2.0),
@@ -2073,12 +3131,57 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         ("DOCUMENT_TYPE_NODE", 10.0),
         ("DOCUMENT_FRAGMENT_NODE", 11.0),
     ];
-    let node_global = rt.alloc_plain_obj();
+    let node_global = rt.alloc_native_fn("Node", |rt, _, _| {
+        Err(rt.throw_str("TypeError: Illegal constructor"))
+    });
+    rt.set_prop_raw(node_global, "prototype", JsVal::Object(dp));
     for (k, v) in node_consts {
         rt.set_prop_raw(dp, k, JsVal::Number(v));
         rt.set_prop_raw(node_global, k, JsVal::Number(v));
     }
     rt.set_global("Node", JsVal::Object(node_global));
+
+    for dom_iface in [
+        "EventTarget",
+        "Element",
+        "HTMLElement",
+        "HTMLInputElement",
+        "HTMLTextAreaElement",
+        "HTMLButtonElement",
+        "HTMLFormElement",
+        "HTMLAnchorElement",
+        "HTMLImageElement",
+        "HTMLScriptElement",
+        "HTMLLinkElement",
+        "HTMLIFrameElement",
+        "HTMLCanvasElement",
+        "HTMLDivElement",
+        "HTMLSpanElement",
+        "HTMLSelectElement",
+        "HTMLOptionElement",
+        "HTMLHeadElement",
+        "HTMLBodyElement",
+        "HTMLHtmlElement",
+        "SVGElement",
+        "Document",
+        "HTMLDocument",
+        "DocumentFragment",
+        "CharacterData",
+        "Text",
+        "Comment",
+        "ShadowRoot",
+    ] {
+        let ctor = rt.alloc_native_fn(dom_iface, |rt, _, _| {
+            Err(rt.throw_str("TypeError: Illegal constructor"))
+        });
+        rt.set_prop_raw(ctor, "prototype", JsVal::Object(dp));
+        rt.set_global(dom_iface, JsVal::Object(ctor));
+    }
+    let win_ctor = rt.alloc_native_fn("Window", |rt, _, _| {
+        Err(rt.throw_str("TypeError: Illegal constructor"))
+    });
+    rt.set_prop_raw(win_ctor, "prototype", JsVal::Object(rt.object_proto));
+    rt.set_global("Window", JsVal::Object(win_ctor));
 
     // Standard `DOMException` constants
     let dom_ex_ctor = rt.alloc_plain_obj();
@@ -2153,6 +3256,37 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
     rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(rt.global_obj));
+    let base_href = rt.base_url.to_string();
+    rt.set_prop_raw(doc_obj, "baseURI", JsVal::str(&base_href));
+    rt.set_prop_raw(doc_obj, "documentURI", JsVal::str(&base_href));
+    rt.set_prop_raw(doc_obj, "URL", JsVal::str(&base_href));
+    // W3C Selection API (`window.getSelection()` / `document.getSelection()`)
+    let get_sel_fn = rt.alloc_native_fn("getSelection", |rt, _, _| {
+        let sel = rt.alloc_plain_obj();
+        rt.set_prop_raw(sel, "anchorNode", JsVal::Null);
+        rt.set_prop_raw(sel, "anchorOffset", JsVal::Number(0.0));
+        rt.set_prop_raw(sel, "focusNode", JsVal::Null);
+        rt.set_prop_raw(sel, "focusOffset", JsVal::Number(0.0));
+        rt.set_prop_raw(sel, "isCollapsed", JsVal::Bool(true));
+        rt.set_prop_raw(sel, "rangeCount", JsVal::Number(0.0));
+        rt.set_prop_raw(sel, "type", JsVal::str("None"));
+        rt.set_native_method(sel, "toString", |_, _, _| Ok(JsVal::str("")));
+        rt.set_native_method(sel, "removeAllRanges", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "empty", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "addRange", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "collapse", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "collapseToStart", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "collapseToEnd", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "selectAllChildren", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(sel, "containsNode", |_, _, _| Ok(JsVal::Bool(false)));
+        rt.set_native_method(sel, "getRangeAt", |rt, _, _| {
+            let root = rt.doc.root();
+            Ok(crate::dom_traversal_range::create_range(rt, root))
+        });
+        Ok(JsVal::Object(sel))
+    });
+    rt.set_prop_raw(doc_obj, "getSelection", JsVal::Object(get_sel_fn));
+    rt.set_global("getSelection", JsVal::Object(get_sel_fn));
     rt.set_native_method(doc_obj, "write", |rt, _, args| {
         let mut html = String::new();
         for a in args {
@@ -4383,8 +5517,33 @@ fn create_dom_event_obj(rt: &mut JsRuntime, args: &[JsVal]) -> JsVal {
     JsVal::Object(ev)
 }
 
+fn invoke_listener_callback(
+    rt: &mut JsRuntime,
+    cb: ObjId,
+    this_val: JsVal,
+    ev_val: &JsVal,
+) {
+    let call_res = if matches!(rt.heap[cb.0].kind, ObjectKind::Function(_)) {
+        rt.call_function(cb, this_val, std::slice::from_ref(ev_val))
+    } else if let Ok(JsVal::Object(he_fn)) = rt.get_prop(&JsVal::Object(cb), "handleEvent")
+        && matches!(rt.heap[he_fn.0].kind, ObjectKind::Function(_))
+    {
+        rt.call_function(he_fn, JsVal::Object(cb), std::slice::from_ref(ev_val))
+    } else {
+        Ok(JsVal::Undefined)
+    };
+    if let Err(err) = call_res {
+        let msg = rt.format_console_val(&err, 0);
+        rt.console.push(ConsoleEntry {
+            level: LogLevel::Error,
+            text: format!("Event Error: {msg}"),
+        });
+    }
+}
+
 fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: ObjId) -> bool {
     rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+    rt.set_prop_raw(ev_obj, "_imm_stopped", JsVal::Bool(false));
     let ev_val = JsVal::Object(ev_obj);
     let event_type = rt
         .get_prop(&ev_val, "type")
@@ -4398,12 +5557,40 @@ fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: O
         Some(nid) => wrap_dom_node(rt, nid),
         None => JsVal::Object(rt.global_obj),
     };
-    rt.set_prop_raw(ev_obj, "target", target_js);
+    rt.set_prop_raw(ev_obj, "target", target_js.clone());
+    rt.set_prop_raw(ev_obj, "srcElement", target_js);
+
+    // Build real `event.composedPath()` array (`[target, ...ancestors, window]`)
+    let mut path_vals = Vec::new();
+    if let Some(sn) = target {
+        path_vals.push(wrap_dom_node(rt, sn));
+        for anc in rt.doc.ancestors(sn) {
+            path_vals.push(wrap_dom_node(rt, anc));
+        }
+    }
+    path_vals.push(JsVal::Object(rt.global_obj));
+    let path_arr = rt.alloc_array(path_vals);
+    rt.set_prop_raw(ev_obj, "__path__", JsVal::Object(path_arr));
+    rt.set_native_method(ev_obj, "composedPath", |rt, this, _| {
+        if let Ok(JsVal::Object(pa)) = rt.get_prop(&this, "__path__")
+            && let ObjectKind::Array(items) = rt.heap[pa.0].kind.clone()
+        {
+            return Ok(JsVal::Object(rt.alloc_array(items)));
+        }
+        Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+    });
+    rt.set_native_method(ev_obj, "stopImmediatePropagation", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(true));
+            rt.set_prop_raw(oid, "_imm_stopped", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
 
     let invoke_listeners = |rt: &mut JsRuntime, nid: NodeId, want_capture: Option<bool>| {
         let cur_js = wrap_dom_node(rt, nid);
         rt.set_prop_raw(ev_obj, "currentTarget", cur_js.clone());
-        // Inline `on<type>` attribute runs during AT_TARGET or BUBBLE (not capture)
+        // Inline `on<type>` HTML attribute & JS property (`el.onclick = fn`) run during AT_TARGET or BUBBLE
         if want_capture != Some(true) {
             let inline_attr = format!("on{event_type}");
             if let Some(code) = rt.doc.get_attribute(nid, &inline_attr) {
@@ -4412,6 +5599,19 @@ fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: O
                     && let JsVal::Object(fn_id) = fn_val
                 {
                     let _ = rt.call_function(fn_id, cur_js.clone(), &[ev_val.clone()]);
+                }
+            }
+            if let JsVal::Object(cur_oid) = cur_js
+                && let Some(slot) = rt.heap[cur_oid.0].props.get(&inline_attr)
+                && let JsVal::Object(prop_fn) = slot.value
+                && matches!(rt.heap[prop_fn.0].kind, ObjectKind::Function(_))
+            {
+                if let Err(err) = rt.call_function(prop_fn, cur_js.clone(), &[ev_val.clone()]) {
+                    let msg = rt.format_console_val(&err, 0);
+                    rt.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: format!("Event Error: {msg}"),
+                    });
                 }
             }
         }
@@ -4427,18 +5627,19 @@ fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: O
                 .unwrap_or_default()
         };
         for (cb, is_cap) in cbs {
+            if rt
+                .get_prop(&ev_val, "_imm_stopped")
+                .map(|v| v.to_bool())
+                .unwrap_or(false)
+            {
+                break;
+            }
             if let Some(want) = want_capture
                 && is_cap != want
             {
                 continue;
             }
-            if let Err(err) = rt.call_function(cb, cur_js.clone(), &[ev_val.clone()]) {
-                let msg = rt.format_console_val(&err, 0);
-                rt.console.push(ConsoleEntry {
-                    level: LogLevel::Error,
-                    text: format!("Event Error: {msg}"),
-                });
-            }
+            invoke_listener_callback(rt, cb, cur_js.clone(), &ev_val);
         }
     };
 
@@ -4453,7 +5654,7 @@ fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: O
             rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
             for (cb, is_cap) in wcbs {
                 if is_cap {
-                    let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
+                    invoke_listener_callback(rt, cb, win_val.clone(), &ev_val);
                 }
             }
         }
@@ -4529,7 +5730,7 @@ fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: O
         if let Some(cbs) = rt.win_listeners.get(&event_type).cloned() {
             for (cb, is_cap) in cbs {
                 if target.is_none() || !is_cap {
-                    let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
+                    invoke_listener_callback(rt, cb, win_val.clone(), &ev_val);
                 }
             }
         }
@@ -4546,30 +5747,52 @@ pub fn dispatch_dom_event(
     target: Option<NodeId>,
     init: DomEventInit,
 ) -> bool {
-    rt.step_budget = 1_500_000;
-    let ev_obj = rt.alloc_plain_obj();
+    rt.step_budget = 30_000_000;
+    let ev_proto = rt
+        .get_prop(&JsVal::Object(rt.global_obj), "Event")
+        .ok()
+        .and_then(|c| rt.get_prop(&c, "prototype").ok())
+        .and_then(|v| match v {
+            JsVal::Object(id) => Some(id),
+            _ => None,
+        });
+    let ev_obj = rt.alloc_obj(ev_proto.or(Some(rt.object_proto)), ObjectKind::Ordinary);
     rt.set_prop_raw(ev_obj, "type", JsVal::str(&init.event_type));
     rt.set_prop_raw(ev_obj, "bubbles", JsVal::Bool(init.bubbles));
     rt.set_prop_raw(ev_obj, "cancelable", JsVal::Bool(init.cancelable));
+    rt.set_prop_raw(ev_obj, "composed", JsVal::Bool(true));
+    rt.set_prop_raw(ev_obj, "isTrusted", JsVal::Bool(true));
+    rt.set_prop_raw(ev_obj, "timeStamp", JsVal::Number(rt.now_ms()));
     rt.set_prop_raw(ev_obj, "eventPhase", JsVal::Number(0.0));
     rt.set_prop_raw(ev_obj, "CAPTURING_PHASE", JsVal::Number(1.0));
     rt.set_prop_raw(ev_obj, "AT_TARGET", JsVal::Number(2.0));
     rt.set_prop_raw(ev_obj, "BUBBLING_PHASE", JsVal::Number(3.0));
     rt.set_prop_raw(ev_obj, "clientX", JsVal::Number(init.client_x as f64));
     rt.set_prop_raw(ev_obj, "clientY", JsVal::Number(init.client_y as f64));
+    rt.set_prop_raw(ev_obj, "pageX", JsVal::Number((init.client_x + rt.scroll_pos.0) as f64));
+    rt.set_prop_raw(ev_obj, "pageY", JsVal::Number((init.client_y + rt.scroll_pos.1) as f64));
+    rt.set_prop_raw(ev_obj, "screenX", JsVal::Number(init.client_x as f64));
+    rt.set_prop_raw(ev_obj, "screenY", JsVal::Number(init.client_y as f64));
     rt.set_prop_raw(ev_obj, "offsetX", JsVal::Number(init.offset_x as f64));
     rt.set_prop_raw(ev_obj, "offsetY", JsVal::Number(init.offset_y as f64));
     rt.set_prop_raw(ev_obj, "button", JsVal::Number(init.button as f64));
     rt.set_prop_raw(ev_obj, "buttons", JsVal::Number(init.buttons as f64));
+    rt.set_prop_raw(ev_obj, "detail", JsVal::Number(1.0));
+    rt.set_prop_raw(ev_obj, "pointerId", JsVal::Number(1.0));
+    rt.set_prop_raw(ev_obj, "pointerType", JsVal::str("mouse"));
+    rt.set_prop_raw(ev_obj, "isPrimary", JsVal::Bool(true));
     rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
     rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
     rt.set_prop_raw(ev_obj, "code", JsVal::str(&init.code));
     rt.set_prop_raw(ev_obj, "keyCode", JsVal::Number(init.key_code as f64));
+    rt.set_prop_raw(ev_obj, "which", JsVal::Number(if init.key_code > 0 { init.key_code as f64 } else { (init.button + 1) as f64 }));
     rt.set_prop_raw(ev_obj, "ctrlKey", JsVal::Bool(init.ctrl_key));
     rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
     rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
+    rt.set_prop_raw(ev_obj, "metaKey", JsVal::Bool(false));
     rt.set_prop_raw(ev_obj, "defaultPrevented", JsVal::Bool(false));
     rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+    rt.set_prop_raw(ev_obj, "_imm_stopped", JsVal::Bool(false));
 
     rt.set_native_method(ev_obj, "preventDefault", |rt, this, _| {
         if let JsVal::Object(oid) = this {

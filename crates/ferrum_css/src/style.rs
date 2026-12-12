@@ -237,6 +237,7 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub visibility_hidden: bool,
     pub overflow_hidden: bool,
+    pub overflow_y_scrollable: bool,
 
     pub font_family: String,
     pub font_size: f32,
@@ -363,6 +364,7 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             visibility_hidden: false,
             overflow_hidden: false,
+            overflow_y_scrollable: false,
 
             font_family: String::from("Segoe UI"),
             font_size: 16.0,
@@ -1806,10 +1808,23 @@ fn apply_declaration(
         }
         "overflow" | "overflow-x" | "overflow-y" => {
             let low = val.to_ascii_lowercase();
+            let tokens: Vec<&str> = low.split_whitespace().collect();
+            let y_tok = if prop == "overflow" && tokens.len() >= 2 {
+                tokens[1]
+            } else {
+                tokens.first().copied().unwrap_or("")
+            };
             if low.contains("hidden") || low.contains("clip") || low.contains("auto") || low.contains("scroll") {
                 st.overflow_hidden = true;
             } else if low == "visible" {
                 st.overflow_hidden = false;
+            }
+            if prop == "overflow" || prop == "overflow-y" {
+                if y_tok == "auto" || y_tok == "scroll" {
+                    st.overflow_y_scrollable = true;
+                } else if y_tok == "hidden" || y_tok == "clip" || y_tok == "visible" {
+                    st.overflow_y_scrollable = false;
+                }
             }
         }
         "font" => {

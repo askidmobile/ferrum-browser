@@ -47,6 +47,7 @@ pub struct BrowserApp {
     start_time: Instant,
     caret_epoch: Instant,
     last_caret_on: bool,
+    last_focused_node: Option<ferrum_html::NodeId>,
 }
 
 impl BrowserApp {
@@ -111,6 +112,7 @@ impl BrowserApp {
             start_time: Instant::now(),
             caret_epoch: Instant::now(),
             last_caret_on: true,
+            last_focused_node: None,
         }
     }
 
@@ -322,8 +324,13 @@ impl BrowserApp {
         if self.cur_tab().is_loading() {
             self.needs_redraw = true;
         }
-        let has_caret =
-            self.focus != ActiveFocus::Page || self.cur_tab().interaction.focused.is_some();
+        let cur_focused = self.cur_tab().interaction.focused;
+        if cur_focused != self.last_focused_node {
+            self.last_focused_node = cur_focused;
+            self.reset_caret_blink();
+            self.needs_redraw = true;
+        }
+        let has_caret = self.focus != ActiveFocus::Page || cur_focused.is_some();
         if has_caret {
             let caret_on = self.caret_is_visible();
             if caret_on != self.last_caret_on {
@@ -437,14 +444,17 @@ impl BrowserApp {
             WindowEvent::MouseWheel {
                 delta_x,
                 delta_y,
+                x,
+                y,
                 modifiers,
-                ..
             } => {
                 if modifiers.ctrl {
                     let cur_z = self.cur_tab().zoom;
                     self.cur_tab_mut().set_zoom(cur_z + delta_y * 0.1);
                 } else {
-                    self.cur_tab_mut().scroll_by(-delta_x * 48.0, -delta_y * 64.0);
+                    let vp = self.chrome_layout.webpage_viewport;
+                    self.cur_tab_mut()
+                        .scroll_at(vp, x, y, -delta_x * 48.0, -delta_y * 64.0);
                 }
                 self.needs_redraw = true;
             }

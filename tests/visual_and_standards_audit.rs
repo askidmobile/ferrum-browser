@@ -648,3 +648,465 @@ fn live_focused_input_visual_check() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn live_human_interaction_audit() {
+    use ferrum_platform::{Modifiers, MouseButton, WindowEvent};
+
+    // 1. GOOGLE — Real Win32 window, full JS execution, real mouse clicks & typing
+    {
+        println!("\n==================== HUMAN INTERACTION: GOOGLE ====================");
+        let mut win = PlatformWindow::new(WindowConfig {
+            title: String::from("Ferrum Human Audit — Google"),
+            width: 1280,
+            height: 840,
+            dark_mode: true,
+        })
+        .expect("Real Win32 window");
+        let mut app = BrowserApp::new(1280, 840, Some("https://www.google.com/"));
+        let start = Instant::now();
+        let mut settled = 0usize;
+        loop {
+            let _ = win.poll_events();
+            app.tick(&mut win);
+            if app.needs_redraw {
+                app.render_and_present(&mut win);
+            }
+            if !app.cur_tab().is_loading() {
+                settled += 1;
+                if settled >= 30 {
+                    break;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        app.render_and_present(&mut win);
+        save_painter_png(&app, "human_01_google_loaded.png");
+
+        let tab = app.cur_tab();
+        let (nl, dl, wl, errs) = if let Some(js) = &tab.js {
+            let errs: Vec<String> = js
+                .console
+                .iter()
+                .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                .map(|c| c.text.clone())
+                .collect();
+            (js.node_listeners.len(), js.doc_listeners.len(), js.win_listeners.len(), errs)
+        } else {
+            (0, 0, 0, vec![])
+        };
+        println!(
+            "  Google loaded: focused={:?}, listeners=(node={nl}, doc={dl}, win={wl}), js_errs={}",
+            tab.interaction.focused,
+            errs.len()
+        );
+        if let Some(fid) = tab.interaction.focused {
+            if let Some(doc) = tab.doc() {
+                if let Some(el) = doc.as_element(fid) {
+                    let b = tab.layout.as_ref().and_then(|lt| lt.node_bounds.get(&fid).copied());
+                    println!("  Google focused detail: <{} id={:?} class={:?} style={:?}> bounds={b:?}", el.tag_name, el.get_attr("id"), el.get_attr("class"), el.get_attr("style"));
+                }
+            }
+        }
+        for e in errs.iter().take(10) {
+            println!("    [JS ERR] {e}");
+        }
+
+        // If Google displayed the EU consent modal (`#xe7COe`), scroll down inside `.jw8mI`
+        // if needed and dismiss it like a real human by clicking "Отклонить все" (`#W0wltc`)!
+        let vp = app.chrome_layout.webpage_viewport;
+        let consent_btn = {
+            let doc = app.cur_tab().doc().unwrap();
+            let lt = app.cur_tab().layout.as_ref().unwrap();
+            doc.get_element_by_id("W0wltc")
+                .or_else(|| doc.get_element_by_id("L2AGLb"))
+                .and_then(|nid| lt.node_bounds.get(&nid).copied())
+                .filter(|r| r.width > 20.0 && r.height > 10.0)
+        };
+        if let Some(cr) = consent_btn {
+            // Scroll the modal container with real mouse wheel events until the button is visible!
+            if cr.y + cr.height > vp.height - 8.0 {
+                for _ in 0..6 {
+                    app.handle_event(
+                        WindowEvent::MouseWheel {
+                            delta_x: 0.0,
+                            delta_y: -1.0,
+                            x: vp.x + vp.width * 0.5,
+                            y: vp.y + vp.height * 0.5,
+                            modifiers: Modifiers::default(),
+                        },
+                        &mut win,
+                    );
+                }
+                app.render_and_present(&mut win);
+                save_painter_png(&app, "human_01a_google_consent_scrolled.png");
+            }
+            let modal_sy: f32 = app.cur_tab().elem_scroll_y.values().copied().sum();
+            let cx = vp.x + cr.x + cr.width * 0.5;
+            let cy = vp.y + (cr.y - modal_sy) + cr.height * 0.5;
+            println!(
+                "  Google EU consent modal visible! elem_scroll_y={modal_sy:.1}, clicking reject button at screen=({cx:.1},{cy:.1})"
+            );
+            app.handle_event(
+                WindowEvent::MouseMove { x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..25 {
+                app.tick(&mut win);
+                if app.needs_redraw {
+                    app.render_and_present(&mut win);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            let modal_still_open = app
+                .cur_tab()
+                .doc()
+                .and_then(|d| d.get_element_by_id("xe7COe"))
+                .and_then(|nid| app.cur_tab().layout.as_ref().and_then(|lt| lt.node_bounds.get(&nid)))
+                .is_some();
+            println!("  After clicking consent reject: #xe7COe still in layout = {modal_still_open}");
+            assert!(!modal_still_open, "Google EU consent modal must dismiss after clicking reject");
+            save_painter_png(&app, "human_01b_google_after_consent.png");
+        }
+
+        // Check placeholder & bounding rect of <textarea class="gLFyf">
+        let (ta_rect, apps_rect, plus_rect) = {
+            let doc = app.cur_tab().doc().unwrap();
+            let lt = app.cur_tab().layout.as_ref().unwrap();
+            let mut ta = None;
+            let mut apps = None;
+            let mut plus = None;
+            for nid in doc.descendants(doc.root()) {
+                let Some(el) = doc.as_element(nid) else { continue; };
+                if ta.is_none() && el.tag_name == "textarea" {
+                    if let Some(&r) = lt.node_bounds.get(&nid) && r.width > 50.0 {
+                        println!(
+                            "  <textarea class={:?} placeholder={:?} aria-label={:?} value={:?}> rect={:?}",
+                            el.get_attr("class"),
+                            el.get_attr("placeholder"),
+                            el.get_attr("aria-label"),
+                            el.input_value,
+                            r
+                        );
+                        ta = Some(r);
+                    }
+                }
+                if apps.is_none()
+                    && el
+                        .get_attr("aria-label")
+                        .is_some_and(|a| a.contains("Приложения Google") || a.contains("Google apps"))
+                    && let Some(&r) = lt.node_bounds.get(&nid)
+                    && r.width > 5.0
+                {
+                    println!("  Found Apps btn rect={r:?}");
+                    apps = Some(r);
+                }
+                if plus.is_none()
+                    && el
+                        .get_attr("aria-label")
+                        .is_some_and(|a| a.contains("Добавить") || a.contains("Загрузить") || a.contains("Upload"))
+                    && let Some(&r) = lt.node_bounds.get(&nid)
+                    && r.width > 5.0
+                {
+                    println!("  Found Plus btn rect={r:?}");
+                    plus = Some(r);
+                }
+            }
+            (ta, apps, plus)
+        };
+
+        // Click search textarea, type "rust", let timers run
+        if let Some(r) = ta_rect {
+            let cx = vp.x + r.x + 60.0;
+            let cy = vp.y + r.y + r.height * 0.5;
+            app.handle_event(
+                WindowEvent::MouseMove { x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..10 {
+                app.tick(&mut win);
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            save_painter_png(&app, "human_02_google_clicked.png");
+
+            for ch in "rust".chars() {
+                app.handle_event(WindowEvent::CharInput(ch), &mut win);
+            }
+            for _ in 0..25 {
+                app.tick(&mut win);
+                if app.needs_redraw {
+                    app.render_and_present(&mut win);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            app.render_and_present(&mut win);
+            save_painter_png(&app, "human_03_google_typed.png");
+            if let Some(js) = &mut app.tabs[app.active_tab].js {
+                let errs_typed: Vec<String> = js
+                    .console
+                    .iter()
+                    .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                    .map(|c| c.text.clone())
+                    .collect();
+                let ta_val = js
+                    .eval_script("document.querySelector('textarea.gLFyf').value")
+                    .map(|v| js.val_to_string(&v))
+                    .unwrap_or_default();
+                let active_tag = js
+                    .eval_script("document.activeElement ? document.activeElement.tagName : ''")
+                    .map(|v| js.val_to_string(&v))
+                    .unwrap_or_default();
+                println!("  Google after typing: js_errs={}, val={ta_val:?}, active={active_tag}", errs_typed.len());
+                assert_eq!(errs_typed.len(), 0, "Google must run with 0 JS errors: {errs_typed:?}");
+                assert_eq!(ta_val, "rust", "Google textarea must receive typed input");
+                assert_eq!(active_tag, "TEXTAREA", "Google textarea must retain active focus");
+            }
+        }
+
+        // Click Apps button (if found)
+        if let Some(r) = apps_rect {
+            let cx = vp.x + r.x + r.width * 0.5;
+            let cy = vp.y + r.y + r.height * 0.5;
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..20 {
+                app.tick(&mut win);
+                thread::sleep(Duration::from_millis(25));
+            }
+            app.render_and_present(&mut win);
+            println!("  After clicking Google Apps: url={}", app.cur_tab().url);
+            save_painter_png(&app, "human_04_google_apps.png");
+        }
+        let _ = plus_rect;
+    }
+
+    // 2. ALICE AI — Real Win32 window, React 19 hydration + real clicks & typing
+    {
+        println!("\n==================== HUMAN INTERACTION: ALICE AI ====================");
+        let mut win = PlatformWindow::new(WindowConfig {
+            title: String::from("Ferrum Human Audit — Alice AI"),
+            width: 1280,
+            height: 840,
+            dark_mode: true,
+        })
+        .expect("Real Win32 window");
+        let mut app = BrowserApp::new(1280, 840, Some("https://alice.yandex.ru/"));
+        let start = Instant::now();
+        let mut settled = 0usize;
+        loop {
+            let _ = win.poll_events();
+            app.tick(&mut win);
+            if app.needs_redraw {
+                app.render_and_present(&mut win);
+            }
+            if !app.cur_tab().is_loading() {
+                settled += 1;
+                if settled >= 40 {
+                    break;
+                }
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(16));
+        }
+        app.render_and_present(&mut win);
+        save_painter_png(&app, "human_05_alice_loaded.png");
+
+        let tab = app.cur_tab();
+        let (nl, dl, wl, errs) = if let Some(js) = &tab.js {
+            let errs: Vec<String> = js
+                .console
+                .iter()
+                .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                .map(|c| c.text.clone())
+                .collect();
+            (js.node_listeners.len(), js.doc_listeners.len(), js.win_listeners.len(), errs)
+        } else {
+            (0, 0, 0, vec![])
+        };
+        println!(
+            "  Alice loaded: focused={:?}, listeners=(node={nl}, doc={dl}, win={wl}), js_errs={}",
+            tab.interaction.focused,
+            errs.len()
+        );
+        assert_eq!(errs.len(), 0, "Alice AI must load with 0 JS errors: {errs:?}");
+        assert!(nl >= 50, "Alice AI React 19 hydration must attach live DOM listeners (got {nl})");
+
+        // Click Alice prompt, type text, click SmartModelSelector & sidebar collapse
+        let vp = app.chrome_layout.webpage_viewport;
+        let ta_rect = {
+            let doc = app.cur_tab().doc().unwrap();
+            let lt = app.cur_tab().layout.as_ref().unwrap();
+            doc.descendants(doc.root()).into_iter().find_map(|nid| {
+                let el = doc.as_element(nid)?;
+                if el.tag_name == "textarea" {
+                    let r = *lt.node_bounds.get(&nid)?;
+                    if r.width > 50.0 {
+                        println!(
+                            "  Alice <textarea placeholder={:?}> rect={r:?}",
+                            el.get_attr("placeholder")
+                        );
+                        return Some(r);
+                    }
+                }
+                None
+            })
+        };
+        if let Some(r) = ta_rect {
+            let cx = vp.x + r.x + 80.0;
+            let cy = vp.y + r.y + r.height * 0.5;
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..10 {
+                app.tick(&mut win);
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            save_painter_png(&app, "human_06_alice_clicked.png");
+
+            for ch in "Привет Алиса".chars() {
+                app.handle_event(WindowEvent::CharInput(ch), &mut win);
+            }
+            for _ in 0..15 {
+                app.tick(&mut win);
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            save_painter_png(&app, "human_07_alice_typed.png");
+        }
+
+        // Click Alice "Интеллект: Авто" (`SmartModelSelector`) button to verify live React 19 click interactivity!
+        let (btn_rect, btn_label) = {
+            let doc = app.cur_tab().doc().unwrap();
+            let lt = app.cur_tab().layout.as_ref().unwrap();
+            let mut found = (None, String::new());
+            for nid in doc.descendants(doc.root()) {
+                let Some(el) = doc.as_element(nid) else { continue; };
+                if el.tag_name == "button" {
+                    let txt = doc.text_content(nid);
+                    let aria = el.get_attr("aria-label").unwrap_or("");
+                    if (el.has_class("SmartModelSelector") || txt.contains("Интеллект"))
+                        && let Some(&r) = lt.node_bounds.get(&nid)
+                        && r.width > 12.0 && r.height > 12.0
+                    {
+                        found = (Some(r), format!("text={:?} aria={:?}", txt.trim(), aria));
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        if let Some(r) = btn_rect {
+            let nodes_before = app.cur_tab().doc().unwrap().nodes.len();
+            let cx = vp.x + r.x + r.width * 0.5;
+            let cy = vp.y + r.y + r.height * 0.5;
+            println!("  Clicking Alice React button ({btn_label}) at screen=({cx:.1},{cy:.1})");
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..25 {
+                app.tick(&mut win);
+                if app.needs_redraw {
+                    app.render_and_present(&mut win);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            let nodes_after = app.cur_tab().doc().unwrap().nodes.len();
+            let errs_after = app
+                .cur_tab()
+                .js
+                .as_ref()
+                .map(|j| {
+                    j.console
+                        .iter()
+                        .filter(|c| c.level == ferrum_js::LogLevel::Error)
+                        .map(|c| c.text.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            println!(
+                "  After clicking Alice button: nodes {nodes_before} -> {nodes_after}, js_errs={}",
+                errs_after.len()
+            );
+            assert_eq!(errs_after.len(), 0, "Alice AI click must produce 0 JS errors: {errs_after:?}");
+            save_painter_png(&app, "human_08_alice_after_click.png");
+        }
+
+        // Also click Alice Sidebar Collapse button (`<<`) to visually verify another live React 19 UI transition!
+        let collapse_rect = {
+            let doc = app.cur_tab().doc().unwrap();
+            let lt = app.cur_tab().layout.as_ref().unwrap();
+            doc.descendants(doc.root()).into_iter().find_map(|nid| {
+                let el = doc.as_element(nid)?;
+                if el.tag_name == "button" && el.has_class("ChatSidebar-CollapseButton") {
+                    lt.node_bounds.get(&nid).copied().filter(|r| r.width > 10.0)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(r) = collapse_rect {
+            let cx = vp.x + r.x + r.width * 0.5;
+            let cy = vp.y + r.y + r.height * 0.5;
+            println!("  Clicking Alice ChatSidebar-CollapseButton at screen=({cx:.1},{cy:.1})");
+            app.handle_event(
+                WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            app.handle_event(
+                WindowEvent::MouseUp { button: MouseButton::Left, x: cx, y: cy, modifiers: Modifiers::default() },
+                &mut win,
+            );
+            for _ in 0..20 {
+                app.tick(&mut win);
+                if app.needs_redraw {
+                    app.render_and_present(&mut win);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            app.render_and_present(&mut win);
+            save_painter_png(&app, "human_09_alice_sidebar_collapsed.png");
+        }
+    }
+}

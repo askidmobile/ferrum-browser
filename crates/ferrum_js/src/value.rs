@@ -24,12 +24,17 @@ pub enum JsVal {
     Bool(bool),
     Number(f64),
     Str(Rc<str>),
+    Symbol(Rc<str>),
     Object(ObjId),
 }
 
 impl JsVal {
     pub fn str(s: impl AsRef<str>) -> Self {
         Self::Str(Rc::from(s.as_ref()))
+    }
+
+    pub fn symbol(s: impl AsRef<str>) -> Self {
+        Self::Symbol(Rc::from(s.as_ref()))
     }
 
     pub fn is_nullish(&self) -> bool {
@@ -42,7 +47,7 @@ impl JsVal {
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::Str(s) => !s.is_empty(),
-            Self::Object(_) => true,
+            Self::Symbol(_) | Self::Object(_) => true,
         }
     }
 
@@ -64,7 +69,7 @@ impl JsVal {
                     t.parse::<f64>().unwrap_or(f64::NAN)
                 }
             }
-            Self::Object(_) => f64::NAN,
+            Self::Symbol(_) | Self::Object(_) => f64::NAN,
         }
     }
 
@@ -88,6 +93,7 @@ impl JsVal {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::Str(_) => "string",
+            Self::Symbol(_) => "symbol",
             Self::Object(id) => {
                 if matches!(heap[id.0].kind, ObjectKind::Function(_)) {
                     "function"
@@ -104,6 +110,7 @@ impl JsVal {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Number(a), Self::Number(b)) => a == b,
             (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Symbol(a), Self::Symbol(b)) => a == b,
             (Self::Object(a), Self::Object(b)) => a == b,
             _ => false,
         }
@@ -270,6 +277,10 @@ pub enum ObjectKind {
     },
     Map(Vec<(JsVal, JsVal)>),
     Set(Vec<JsVal>),
+    Proxy {
+        target: ObjId,
+        handler: ObjId,
+    },
     DomNode(NodeId),
     DomStyle(NodeId),
     DomClassList(NodeId),

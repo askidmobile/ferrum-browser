@@ -142,12 +142,15 @@ impl Parser {
             return Ok(JsStmt::Empty);
         }
         if self.peek() == &JsTok::LBrace {
-            return Ok(JsStmt::Block(self.parse_block()?));
+            let blk = JsStmt::Block(self.parse_block()?);
+            return Ok(match pending_label {
+                Some(lbl) => JsStmt::Labeled(lbl, Box::new(blk)),
+                None => blk,
+            });
         }
 
-        // Labeled statement `label: for (...)`
-        if pending_label.is_none()
-            && let JsTok::Ident(lbl) = self.peek().clone()
+        // Labeled statement `label: stmt` (supports labeled blocks `e: { ... break e; }`, loops, nested labels)
+        if let JsTok::Ident(lbl) = self.peek().clone()
             && self.peek_at(1) == &JsTok::Colon
             && !matches!(
                 lbl.as_str(),
@@ -156,8 +159,37 @@ impl Parser {
         {
             self.bump();
             self.bump();
-            return self.parse_stmt(Some(lbl));
+            let is_loop = matches!(
+                self.peek(),
+                JsTok::Ident(k) if matches!(k.as_str(), "while" | "do" | "for")
+            );
+            let inner = if is_loop && pending_label.is_none() {
+                self.parse_stmt(Some(lbl))?
+            } else {
+                let s = self.parse_stmt(if is_loop { Some(lbl.clone()) } else { None })?;
+                JsStmt::Labeled(lbl, Box::new(s))
+            };
+            return Ok(match pending_label {
+                Some(outer) => JsStmt::Labeled(outer, Box::new(inner)),
+                None => inner,
+            });
         }
+
+        let stmt = self.parse_stmt_body(pending_label.clone())?;
+        Ok(match (&stmt, pending_label) {
+            (
+                JsStmt::While { .. }
+                | JsStmt::DoWhile { .. }
+                | JsStmt::For { .. }
+                | JsStmt::ForInOf { .. },
+                _,
+            ) => stmt,
+            (_, Some(lbl)) => JsStmt::Labeled(lbl, Box::new(stmt)),
+            (_, None) => stmt,
+        })
+    }
+
+    fn parse_stmt_body(&mut self, pending_label: Option<String>) -> Result<JsStmt, String> {
 
         if let JsTok::Ident(kw) = self.peek().clone() {
             match kw.as_str() {
@@ -531,12 +563,26 @@ impl Parser {
             JsTok::LBrace => {
                 self.bump();
                 let mut fields = Vec::new();
+                let mut rest = None;
                 while self.peek() != &JsTok::RBrace && self.peek() != &JsTok::Eof {
-                    let key = self.parse_prop_ident_name()?;
+                    if self.eat(&JsTok::DotDotDot) {
+                        rest = Some(self.expect_ident()?);
+                        let _ = self.eat(&JsTok::Comma);
+                        break;
+                    }
+                    let key = if self.eat(&JsTok::LBracket) {
+                        let ce = self.parse_assign_expr()?;
+                        self.expect(&JsTok::RBracket)?;
+                        PropKey::Computed(ce)
+                    } else {
+                        PropKey::Static(self.parse_prop_ident_name()?)
+                    };
                     let pat = if self.eat(&JsTok::Colon) {
                         self.parse_binding_pattern()?
+                    } else if let PropKey::Static(ref name) = key {
+                        BindingPattern::Ident(name.clone())
                     } else {
-                        BindingPattern::Ident(key.clone())
+                        return Err(String::from("Computed property in destructuring pattern requires ':'"));
                     };
                     let def = if self.eat(&JsTok::Eq) {
                         Some(self.parse_assign_expr()?)
@@ -549,7 +595,7 @@ impl Parser {
                     }
                 }
                 self.expect(&JsTok::RBrace)?;
-                Ok(BindingPattern::Object(fields))
+                Ok(BindingPattern::Object(fields, rest))
             }
             _ => Ok(BindingPattern::Ident(self.expect_ident()?)),
         }
@@ -597,6 +643,7 @@ impl Parser {
             body,
             is_arrow: false,
             is_async,
+            class_fields: Vec::new(),
         })
     }
 
@@ -621,54 +668,96 @@ impl Parser {
         self.expect(&JsTok::LBrace)?;
         let mut constructor = None;
         let mut methods = Vec::new();
+        let mut fields = Vec::new();
+        let mut static_blocks = Vec::new();
 
         while self.peek() != &JsTok::RBrace && self.peek() != &JsTok::Eof {
             if self.eat(&JsTok::Semi) {
                 continue;
             }
-            let is_static = if self.is_kw("static") && self.peek_at(1) != &JsTok::LParen {
+            let is_static = if self.is_kw("static")
+                && !matches!(
+                    self.peek_at(1),
+                    JsTok::LParen | JsTok::Eq | JsTok::Semi | JsTok::RBrace
+                ) {
                 self.bump();
                 true
             } else {
                 false
             };
-            let is_async = if self.is_kw("async") && self.peek_at(1) != &JsTok::LParen {
+            // ES2022 `static { ... }` class initialization block
+            if is_static && self.peek() == &JsTok::LBrace {
+                static_blocks.push(self.parse_block()?);
+                continue;
+            }
+            let is_async = if self.is_kw("async")
+                && !matches!(
+                    self.peek_at(1),
+                    JsTok::LParen | JsTok::Eq | JsTok::Semi | JsTok::RBrace
+                ) {
                 self.bump();
                 true
             } else {
                 false
             };
-            let kind = if self.is_kw("get") && self.peek_at(1) != &JsTok::LParen {
+            let kind = if self.is_kw("get")
+                && !matches!(
+                    self.peek_at(1),
+                    JsTok::LParen | JsTok::Eq | JsTok::Semi | JsTok::RBrace
+                ) {
                 self.bump();
                 MethodKind::Getter
-            } else if self.is_kw("set") && self.peek_at(1) != &JsTok::LParen {
+            } else if self.is_kw("set")
+                && !matches!(
+                    self.peek_at(1),
+                    JsTok::LParen | JsTok::Eq | JsTok::Semi | JsTok::RBrace
+                ) {
                 self.bump();
                 MethodKind::Setter
             } else {
                 MethodKind::Method
             };
+            let _is_generator = self.eat(&JsTok::Star);
 
-            let key = self.parse_prop_ident_name()?;
-            if self.peek() == &JsTok::Eq || self.peek() == &JsTok::Semi {
-                // Class field `field = expr;` -> skip/consume gracefully
-                if self.eat(&JsTok::Eq) {
-                    let _ = self.parse_assign_expr()?;
-                }
+            let key = if self.eat(&JsTok::LBracket) {
+                let ce = self.parse_assign_expr()?;
+                self.expect(&JsTok::RBracket)?;
+                PropKey::Computed(ce)
+            } else {
+                PropKey::Static(self.parse_prop_ident_name()?)
+            };
+            if self.peek() != &JsTok::LParen {
+                // ES2022 class field `field = expr;` or `field;`
+                let init = if self.eat(&JsTok::Eq) {
+                    Some(self.parse_assign_expr()?)
+                } else {
+                    None
+                };
                 let _ = self.eat(&JsTok::Semi);
+                fields.push(ClassField {
+                    key,
+                    init,
+                    is_static,
+                });
                 continue;
             }
 
             let params = self.parse_params()?;
             let body = self.parse_block()?;
+            let fn_name = match &key {
+                PropKey::Static(s) => Some(s.clone()),
+                PropKey::Computed(_) => None,
+            };
             let func = Rc::new(FunctionAst {
-                name: Some(key.clone()),
+                name: fn_name,
                 params,
                 body,
                 is_arrow: false,
                 is_async,
+                class_fields: Vec::new(),
             });
 
-            if !is_static && key == "constructor" {
+            if !is_static && matches!(&key, PropKey::Static(s) if s == "constructor") {
                 constructor = Some(func);
             } else {
                 methods.push(ClassMethod {
@@ -688,6 +777,8 @@ impl Parser {
                 super_class,
                 constructor,
                 methods,
+                fields,
+                static_blocks,
             },
         ))
     }
@@ -767,10 +858,40 @@ impl Parser {
             body,
             is_arrow: true,
             is_async,
+            class_fields: Vec::new(),
         })))
     }
 
     fn parse_assign_expr(&mut self) -> Result<JsExpr, String> {
+        // ES6 generator `yield expr` / `yield* expr`
+        if self.is_kw("yield") {
+            let next_same_line = !self
+                .tokens
+                .get(self.pos + 1)
+                .map(|t| t.had_newline_before)
+                .unwrap_or(true);
+            let can_yield_arg = match self.peek_at(1) {
+                JsTok::Ident(k) => !matches!(k.as_str(), "in" | "instanceof"),
+                JsTok::Star
+                | JsTok::Number(_)
+                | JsTok::Str(_)
+                | JsTok::Regex { .. }
+                | JsTok::Template { .. }
+                | JsTok::LParen
+                | JsTok::LBracket
+                | JsTok::LBrace
+                | JsTok::Bang
+                | JsTok::Tilde
+                | JsTok::PlusPlus
+                | JsTok::MinusMinus => true,
+                _ => false,
+            };
+            if next_same_line && can_yield_arg {
+                self.bump();
+                let _star = self.eat(&JsTok::Star);
+                return self.parse_assign_expr();
+            }
+        }
         // Check `async (...) => ...` or `async x => ...`
         if self.is_kw("async") && !self.tokens.get(self.pos + 1).map(|t| t.had_newline_before).unwrap_or(true) {
             let saved = self.pos;
@@ -964,15 +1085,25 @@ impl Parser {
 
     fn parse_left_hand_side_expr(&mut self) -> Result<JsExpr, String> {
         let mut expr = if self.eat_kw("new") {
-            let callee = self.parse_member_only_expr()?;
-            let args = if self.peek() == &JsTok::LParen {
-                self.parse_call_args()?
+            if self.eat(&JsTok::Dot) {
+                let _meta = self.parse_prop_ident_name()?;
+                // ES6 `new.target` -> inside constructors resolves to `this.constructor`
+                JsExpr::Member {
+                    object: Box::new(JsExpr::This),
+                    prop: String::from("constructor"),
+                    optional: true,
+                }
             } else {
-                Vec::new()
-            };
-            JsExpr::New {
-                callee: Box::new(callee),
-                args,
+                let callee = self.parse_member_only_expr()?;
+                let args = if self.peek() == &JsTok::LParen {
+                    self.parse_call_args()?
+                } else {
+                    Vec::new()
+                };
+                JsExpr::New {
+                    callee: Box::new(callee),
+                    args,
+                }
             }
         } else {
             self.parse_primary_expr()?
@@ -1034,6 +1165,25 @@ impl Parser {
                         optional: false,
                     };
                 }
+                JsTok::Template { .. } => {
+                    if let JsTok::Template {
+                        parts,
+                        raw_parts,
+                        expr_sources,
+                    } = self.bump()
+                    {
+                        let mut exprs = Vec::with_capacity(expr_sources.len());
+                        for src in expr_sources {
+                            exprs.push(parse_single_expr(&src)?);
+                        }
+                        expr = JsExpr::TaggedTemplate {
+                            tag: Box::new(expr),
+                            parts,
+                            raw_parts,
+                            exprs,
+                        };
+                    }
+                }
                 _ => break,
             }
         }
@@ -1043,15 +1193,24 @@ impl Parser {
 
     fn parse_member_only_expr(&mut self) -> Result<JsExpr, String> {
         let mut expr = if self.eat_kw("new") {
-            let callee = self.parse_member_only_expr()?;
-            let args = if self.peek() == &JsTok::LParen {
-                self.parse_call_args()?
+            if self.eat(&JsTok::Dot) {
+                let _meta = self.parse_prop_ident_name()?;
+                JsExpr::Member {
+                    object: Box::new(JsExpr::This),
+                    prop: String::from("constructor"),
+                    optional: true,
+                }
             } else {
-                Vec::new()
-            };
-            JsExpr::New {
-                callee: Box::new(callee),
-                args,
+                let callee = self.parse_member_only_expr()?;
+                let args = if self.peek() == &JsTok::LParen {
+                    self.parse_call_args()?
+                } else {
+                    Vec::new()
+                };
+                JsExpr::New {
+                    callee: Box::new(callee),
+                    args,
+                }
             }
         } else {
             self.parse_primary_expr()?
@@ -1077,6 +1236,25 @@ impl Parser {
                         index: Box::new(idx),
                         optional: false,
                     };
+                }
+                JsTok::Template { .. } => {
+                    if let JsTok::Template {
+                        parts,
+                        raw_parts,
+                        expr_sources,
+                    } = self.bump()
+                    {
+                        let mut exprs = Vec::with_capacity(expr_sources.len());
+                        for src in expr_sources {
+                            exprs.push(parse_single_expr(&src)?);
+                        }
+                        expr = JsExpr::TaggedTemplate {
+                            tag: Box::new(expr),
+                            parts,
+                            raw_parts,
+                            exprs,
+                        };
+                    }
                 }
                 _ => break,
             }
@@ -1119,6 +1297,7 @@ impl Parser {
             JsTok::Template {
                 parts,
                 expr_sources,
+                ..
             } => {
                 self.bump();
                 let mut exprs = Vec::with_capacity(expr_sources.len());
@@ -1237,6 +1416,7 @@ impl Parser {
                 MethodKind::Method
             };
 
+            let _is_gen = self.eat(&JsTok::Star);
             let key = if self.eat(&JsTok::LBracket) {
                 let ce = self.parse_assign_expr()?;
                 self.expect(&JsTok::RBracket)?;
@@ -1254,6 +1434,7 @@ impl Parser {
                     body,
                     is_arrow: false,
                     is_async,
+                    class_fields: Vec::new(),
                 }));
                 props.push(PropDef::KeyVal {
                     key,
@@ -1307,14 +1488,21 @@ fn expr_to_destructure_pattern(expr: &JsExpr) -> Option<BindingPattern> {
                         target,
                         value,
                     }) => {
-                        if let JsExpr::Ident(name) = &**target {
-                            elems.push(Some((
-                                BindingPattern::Ident(name.clone()),
-                                Some((**value).clone()),
-                            )));
-                        } else {
-                            return None;
-                        }
+                        let pat = match &**target {
+                            JsExpr::Ident(name) => BindingPattern::Ident(name.clone()),
+                            JsExpr::Member { .. } | JsExpr::Index { .. } => {
+                                BindingPattern::Target(target.clone())
+                            }
+                            other => expr_to_destructure_pattern(other)?,
+                        };
+                        elems.push(Some((pat, Some((**value).clone()))));
+                    }
+                    ArrayElem::Single(other @ (JsExpr::Member { .. } | JsExpr::Index { .. })) => {
+                        elems.push(Some((BindingPattern::Target(Box::new(other.clone())), None)));
+                    }
+                    ArrayElem::Single(other) => {
+                        let pat = expr_to_destructure_pattern(other)?;
+                        elems.push(Some((pat, None)));
                     }
                     _ => return None,
                 }
@@ -1323,23 +1511,47 @@ fn expr_to_destructure_pattern(expr: &JsExpr) -> Option<BindingPattern> {
         }
         JsExpr::Object(props) => {
             let mut fields = Vec::new();
+            let mut rest = None;
             for p in props {
-                if let PropDef::KeyVal {
-                    key: PropKey::Static(k),
-                    val,
-                    ..
-                } = p
-                {
-                    if let JsExpr::Ident(vname) = val {
-                        fields.push((k.clone(), BindingPattern::Ident(vname.clone()), None));
-                    } else {
-                        return None;
+                match p {
+                    PropDef::Spread(JsExpr::Ident(rname)) => {
+                        rest = Some(rname.clone());
+                        break;
                     }
-                } else {
-                    return None;
+                    PropDef::KeyVal { key, val, .. } => match val {
+                        JsExpr::Ident(vname) => {
+                            fields.push((key.clone(), BindingPattern::Ident(vname.clone()), None));
+                        }
+                        JsExpr::Member { .. } | JsExpr::Index { .. } => {
+                            fields.push((
+                                key.clone(),
+                                BindingPattern::Target(Box::new(val.clone())),
+                                None,
+                            ));
+                        }
+                        JsExpr::Assign {
+                            op: JsAssignOp::Assign,
+                            target,
+                            value,
+                        } => {
+                            let pat = match &**target {
+                                JsExpr::Ident(vname) => BindingPattern::Ident(vname.clone()),
+                                JsExpr::Member { .. } | JsExpr::Index { .. } => {
+                                    BindingPattern::Target(target.clone())
+                                }
+                                other => expr_to_destructure_pattern(other)?,
+                            };
+                            fields.push((key.clone(), pat, Some((**value).clone())));
+                        }
+                        other => {
+                            let pat = expr_to_destructure_pattern(other)?;
+                            fields.push((key.clone(), pat, None));
+                        }
+                    },
+                    _ => return None,
                 }
             }
-            Some(BindingPattern::Object(fields))
+            Some(BindingPattern::Object(fields, rest))
         }
         _ => None,
     }

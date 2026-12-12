@@ -762,7 +762,16 @@ impl<'a> RegexParser<'a> {
             'v' => Ok(ClassItem::Char('\u{000B}')),
             '0' => Ok(ClassItem::Char(self.parse_octal_from('0'))),
             'x' => Ok(ClassItem::Char(self.parse_hex(2).unwrap_or('x'))),
-            'u' => Ok(ClassItem::Char(self.parse_hex(4).unwrap_or('u'))),
+            'u' => Ok(ClassItem::Char(self.parse_unicode_escape().unwrap_or('u'))),
+            'p' | 'P' => {
+                let neg = esc == 'P';
+                if self.peek() == Some('{') {
+                    let prop = self.parse_braced_name();
+                    Ok(self.unicode_prop_class_item(&prop, neg))
+                } else {
+                    Ok(ClassItem::Char(esc))
+                }
+            }
             other => Ok(ClassItem::Char(other)),
         }
     }
@@ -822,7 +831,19 @@ impl<'a> RegexParser<'a> {
                 }
             }
             'x' => Ok(Node::Literal(self.parse_hex(2).unwrap_or('x'))),
-            'u' => Ok(Node::Literal(self.parse_hex(4).unwrap_or('u'))),
+            'u' => Ok(Node::Literal(self.parse_unicode_escape().unwrap_or('u'))),
+            'p' | 'P' => {
+                let neg = esc == 'P';
+                if self.peek() == Some('{') {
+                    let prop = self.parse_braced_name();
+                    Ok(Node::CharClass {
+                        negated: false,
+                        items: vec![self.unicode_prop_class_item(&prop, neg)],
+                    })
+                } else {
+                    Ok(Node::Literal(esc))
+                }
+            }
             other => Ok(Node::Literal(other)),
         }
     }
@@ -846,6 +867,11 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_hex(&mut self, count: usize) -> Option<char> {
+        let val = self.parse_hex_u32(count)?;
+        char::from_u32(val)
+    }
+
+    fn parse_hex_u32(&mut self, count: usize) -> Option<u32> {
         if self.pos + count > self.chars.len() {
             return None;
         }
@@ -855,7 +881,78 @@ impl<'a> RegexParser<'a> {
             val = (val << 4) | d;
         }
         self.pos += count;
-        char::from_u32(val)
+        Some(val)
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        if self.peek() == Some('{') {
+            let saved = self.pos;
+            self.bump(); // '{'
+            let mut val = 0u32;
+            let mut digits = 0usize;
+            while let Some(c) = self.peek() {
+                if c == '}' {
+                    self.bump();
+                    if digits > 0 {
+                        return char::from_u32(val).or(Some('\u{FFFD}'));
+                    }
+                    break;
+                }
+                if let Some(d) = c.to_digit(16) {
+                    val = val.saturating_mul(16).saturating_add(d);
+                    digits += 1;
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            self.pos = saved;
+            return None;
+        }
+        let hi = self.parse_hex_u32(4)?;
+        if (0xD800..=0xDBFF).contains(&hi)
+            && self.chars.get(self.pos) == Some(&'\\')
+            && self.chars.get(self.pos + 1) == Some(&'u')
+        {
+            let saved = self.pos;
+            self.pos += 2;
+            if let Some(lo) = self.parse_hex_u32(4)
+                && (0xDC00..=0xDFFF).contains(&lo)
+            {
+                let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                if let Some(ch) = char::from_u32(cp) {
+                    return Some(ch);
+                }
+            }
+            self.pos = saved;
+        }
+        if (0xD800..=0xDFFF).contains(&hi) {
+            // Unpaired UTF-16 surrogate in JS regex: map to adjacent valid scalar preserving range order
+            return Some(if hi <= 0xDBFF { '\u{D7FF}' } else { '\u{E000}' });
+        }
+        char::from_u32(hi)
+    }
+
+    fn parse_braced_name(&mut self) -> String {
+        self.bump(); // '{'
+        let mut s = String::new();
+        while let Some(c) = self.bump() {
+            if c == '}' {
+                break;
+            }
+            s.push(c);
+        }
+        s
+    }
+
+    fn unicode_prop_class_item(&self, prop: &str, negated: bool) -> ClassItem {
+        match prop {
+            "Nd" | "Number" | "N" => ClassItem::Digit(negated),
+            "White_Space" | "Space_Separator" | "Zs" | "Z" => ClassItem::Space(negated),
+            "Alphabetic" | "Letter" | "L" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "ID_Start"
+            | "ID_Continue" => ClassItem::Word(negated),
+            _ => ClassItem::Word(negated),
+        }
     }
 
     fn parse_quantifier(

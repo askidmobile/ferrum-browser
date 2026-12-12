@@ -138,6 +138,7 @@ fn probe_live_sites_and_badssl() {
                         active_match_idx: None,
                         selection_rects: &[],
                         inspected_node: None,
+                        elem_scroll_y: None,
                     },
                 );
                 let paint_ms = t_paint.elapsed().as_millis();
@@ -187,4 +188,108 @@ fn probe_live_sites_and_badssl() {
         r2.from_cache || stats.hits > 0 || stats.revalidations > 0,
         "Expected second fetch of example.com to hit HTTP cache or revalidate via 304 (stats={stats:?})"
     );
+}
+
+#[test]
+#[ignore]
+fn audit_real_site_js_execution() {
+    use ferrum_js::parser::parse_script;
+    use ferrum_js::JsRuntime;
+    let client = HttpClient::new();
+
+    for (name, url_str) in [
+        ("google", "https://www.google.com/"),
+        ("alice", "https://alice.yandex.ru/"),
+    ] {
+        println!("\n============================================================");
+        println!("=== JS ENGINE HONEST AUDIT: {name} ({url_str}) ===");
+        let url = Url::parse(url_str).unwrap();
+        let resp = client.fetch_url(&url).expect("fetch");
+        let html = resp.text();
+        let doc = parse_html(&html);
+        let base = doc
+            .base_href()
+            .and_then(|b| resp.final_url.join(&b).ok())
+            .unwrap_or_else(|| resp.final_url.clone());
+
+        let mut rt = JsRuntime::new(doc.clone(), resp.final_url.clone(), client.clone());
+        if name == "google" {
+            let _ = rt.eval_script("this._hd = {_DumpException: function(e){ console.error('CAUGHT_HD:', e); }}; this.gbar_ = {_DumpException: function(e){ console.error('CAUGHT_GBAR:', e); }};");
+        }
+        let mut inline_total = 0usize;
+        let mut inline_parse_ok = 0usize;
+        let mut inline_run_ok = 0usize;
+        let mut ext_total = 0usize;
+        let mut ext_parse_ok = 0usize;
+        let mut ext_run_ok = 0usize;
+
+        for nid in doc.descendants(doc.root()) {
+            let Some(el) = doc.as_element(nid) else {
+                continue;
+            };
+            if el.tag_name != "script" {
+                continue;
+            }
+            let stype = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+            let is_js = stype.is_empty()
+                || stype.contains("javascript")
+                || stype.contains("ecmascript")
+                || stype == "module";
+            if !is_js {
+                continue;
+            }
+            if let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty()) {
+                if name == "google" {
+                    let _ = rt.eval_script("this.gbar_ = this.gbar_ || {}; this.gbar_._DumpException = function(e){ console.error('CAUGHT_GBAR:', e); };");
+                }
+                ext_total += 1;
+                if let Ok(u) = base.join(src) {
+                    match client.fetch_url(&u) {
+                        Ok(r) if r.status < 400 => {
+                            let code = r.text();
+                            match parse_script(&code) {
+                                Ok(_) => {
+                                    ext_parse_ok += 1;
+                                    match rt.eval_script(&code) {
+                                        Ok(_) => ext_run_ok += 1,
+                                        Err(e) => println!("  [EXT RUN ERR] {} ({}B): {e}", &src[..src.len().min(70)], code.len()),
+                                    }
+                                }
+                                Err(e) => println!("  [EXT PARSE ERR] {} ({}B): {e}", &src[..src.len().min(70)], code.len()),
+                            }
+                        }
+                        Ok(r) => println!("  [EXT HTTP {}] {}", r.status, &src[..src.len().min(70)]),
+                        Err(e) => println!("  [EXT NET ERR] {}: {e}", &src[..src.len().min(70)]),
+                    }
+                }
+            } else {
+                let code = doc.text_content(nid);
+                if code.trim().is_empty() {
+                    continue;
+                }
+                inline_total += 1;
+                match parse_script(&code) {
+                    Ok(_) => {
+                        inline_parse_ok += 1;
+                        match rt.eval_script(&code) {
+                            Ok(_) => inline_run_ok += 1,
+                            Err(e) => println!("  [INLINE #{inline_total} RUN ERR] ({}B): {e}", code.len()),
+                        }
+                    }
+                    Err(e) => println!("  [INLINE #{inline_total} PARSE ERR] ({}B): {e}", code.len()),
+                }
+            }
+        }
+        println!(
+            "SUMMARY {name}: inline={inline_run_ok}/{inline_parse_ok}/{inline_total} (run/parse/total), ext={ext_run_ok}/{ext_parse_ok}/{ext_total}, listeners: node={} doc={} win={}",
+            rt.node_listeners.len(),
+            rt.doc_listeners.len(),
+            rt.win_listeners.len(),
+        );
+        for c in &rt.console {
+            if c.level == ferrum_js::LogLevel::Error {
+                println!("  [CONSOLE ERR] {}", c.text);
+            }
+        }
+    }
 }

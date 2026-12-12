@@ -12,8 +12,9 @@ pub enum VarKind {
 #[derive(Debug, Clone)]
 pub enum BindingPattern {
     Ident(String),
+    Target(Box<JsExpr>),
     Array(Vec<Option<(BindingPattern, Option<JsExpr>)>>, Option<String>),
-    Object(Vec<(String, BindingPattern, Option<JsExpr>)>),
+    Object(Vec<(PropKey, BindingPattern, Option<JsExpr>)>, Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -24,17 +25,25 @@ pub struct ParamSpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClassField {
+    pub key: PropKey,
+    pub init: Option<JsExpr>,
+    pub is_static: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct FunctionAst {
     pub name: Option<String>,
     pub params: Vec<ParamSpec>,
     pub body: Vec<JsStmt>,
     pub is_arrow: bool,
     pub is_async: bool,
+    pub class_fields: Vec<ClassField>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ClassMethod {
-    pub key: String,
+    pub key: PropKey,
     pub func: Rc<FunctionAst>,
     pub is_static: bool,
     pub kind: MethodKind,
@@ -147,6 +156,12 @@ pub enum JsExpr {
         parts: Vec<String>,
         exprs: Vec<JsExpr>,
     },
+    TaggedTemplate {
+        tag: Box<JsExpr>,
+        parts: Vec<String>,
+        raw_parts: Vec<String>,
+        exprs: Vec<JsExpr>,
+    },
     Array(Vec<ArrayElem>),
     Object(Vec<PropDef>),
     Function(Rc<FunctionAst>),
@@ -155,6 +170,8 @@ pub enum JsExpr {
         super_class: Option<Box<JsExpr>>,
         constructor: Option<Rc<FunctionAst>>,
         methods: Vec<ClassMethod>,
+        fields: Vec<ClassField>,
+        static_blocks: Vec<Vec<JsStmt>>,
     },
     Member {
         object: Box<JsExpr>,
@@ -201,6 +218,7 @@ pub enum JsExpr {
 pub enum JsStmt {
     Empty,
     Block(Vec<JsStmt>),
+    Labeled(String, Box<JsStmt>),
     VarDecl {
         kind: VarKind,
         decls: Vec<(BindingPattern, Option<JsExpr>)>,

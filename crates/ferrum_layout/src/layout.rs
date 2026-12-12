@@ -1045,6 +1045,9 @@ fn layout_box_internal(
             }
 
             let mut abs_node = LayoutNode::new(Some(child_id), abs_style);
+            if cst.position == Position::Fixed && has_transform {
+                abs_node.is_fixed = false;
+            }
             layout_box_internal(ctx, &mut abs_node, cb.x, cb.y, avail_w, cb, fit);
             abs_node.style.height = cst.height;
             let bb = abs_node.dims.border_box();
@@ -2321,6 +2324,13 @@ fn layout_flex_children(
                         target_outer_w.max(1.0),
                         pos_cb,
                     );
+                    if let Some(pdom) = ln.dom_node {
+                        for tr in &mut tbox.text_runs {
+                            if tr.style_node == NodeId(0) {
+                                tr.style_node = pdom;
+                            }
+                        }
+                    }
                     tbox.dims.content.width = target_outer_w;
                     tbox.dims.content.height = used_h;
                     line_cross_h = line_cross_h.max(used_h);
@@ -2453,6 +2463,13 @@ fn layout_flex_children(
             if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
                 let mut tbox = LayoutNode::new(None, ComputedStyle::inherit_from(&ln.style));
                 let h = layout_inline_run_group(ctx, &mut tbox, &[id], 0.0, 0.0, cw, pos_cb);
+                if let Some(pdom) = ln.dom_node {
+                    for tr in &mut tbox.text_runs {
+                        if tr.style_node == NodeId(0) {
+                            tr.style_node = pdom;
+                        }
+                    }
+                }
                 tbox.dims.content.width = cw;
                 tbox.dims.content.height = h;
                 col_boxes.push(tbox);

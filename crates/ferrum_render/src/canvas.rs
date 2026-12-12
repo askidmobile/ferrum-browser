@@ -90,6 +90,20 @@ impl Painter {
         self.clip_stack.push(merged);
     }
 
+    /// Pushes a viewport-level clip intersected only with the root canvas clip,
+    /// allowing `position: fixed` subtrees to escape ancestor `overflow: hidden` clips
+    /// per CSS Positioned Layout §3.
+    pub fn push_viewport_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let next = ClipRect {
+            x0: x.floor() as i32,
+            y0: y.floor() as i32,
+            x1: (x + w).ceil() as i32,
+            y1: (y + h).ceil() as i32,
+        };
+        let root_clip = self.clip_stack[0];
+        self.clip_stack.push(root_clip.intersect(next));
+    }
+
     pub fn pop_clip(&mut self) {
         if self.clip_stack.len() > 1 {
             self.clip_stack.pop();
