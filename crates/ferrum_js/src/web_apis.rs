@@ -152,6 +152,109 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         rt.set_global(iface, JsVal::Object(ctor));
     }
 
+    // HTML5 `Image(width, height)` constructor
+    let img_ctor = rt.alloc_native_fn("Image", |rt, _, args| {
+        let nid = rt.doc.create_element("img", Namespace::Html, Vec::new());
+        if let Some(w) = args.first()
+            && !w.is_nullish()
+        {
+            let ws = rt.val_to_string(w);
+            rt.doc.set_attribute(nid, "width", &ws);
+        }
+        if let Some(h) = args.get(1)
+            && !h.is_nullish()
+        {
+            let hs = rt.val_to_string(h);
+            rt.doc.set_attribute(nid, "height", &hs);
+        }
+        Ok(wrap_dom_node(rt, nid))
+    });
+    let img_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(img_ctor, "prototype", JsVal::Object(img_proto));
+    rt.set_global("Image", JsVal::Object(img_ctor));
+
+    // `XMLHttpRequest` (XHR Level 2)
+    let xhr_proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(xhr_proto, "UNSENT", JsVal::Number(0.0));
+    rt.set_prop_raw(xhr_proto, "OPENED", JsVal::Number(1.0));
+    rt.set_prop_raw(xhr_proto, "HEADERS_RECEIVED", JsVal::Number(2.0));
+    rt.set_prop_raw(xhr_proto, "LOADING", JsVal::Number(3.0));
+    rt.set_prop_raw(xhr_proto, "DONE", JsVal::Number(4.0));
+    rt.set_native_method(xhr_proto, "open", |rt, this, args| {
+        if let JsVal::Object(oid) = this {
+            let method = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_else(|| String::from("GET"));
+            let url = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            rt.set_prop_raw(oid, "__xhr_method", JsVal::str(method.to_ascii_uppercase()));
+            rt.set_prop_raw(oid, "__xhr_url", JsVal::str(url));
+            rt.set_prop_raw(oid, "readyState", JsVal::Number(1.0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(xhr_proto, "setRequestHeader", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(xhr_proto, "overrideMimeType", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(xhr_proto, "abort", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "readyState", JsVal::Number(0.0));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(xhr_proto, "getResponseHeader", |_, _, _| Ok(JsVal::Null));
+    rt.set_native_method(xhr_proto, "getAllResponseHeaders", |_, _, _| Ok(JsVal::str("")));
+    rt.set_native_method(xhr_proto, "addEventListener", |rt, this, args| {
+        if let (JsVal::Object(oid), Some(ev), Some(cb @ JsVal::Object(_))) =
+            (this, args.first(), args.get(1))
+        {
+            let ev_name = format!("on{}", rt.val_to_string(ev));
+            rt.set_prop_raw(oid, &ev_name, cb.clone());
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(xhr_proto, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(xhr_proto, "send", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "readyState", JsVal::Number(4.0));
+            rt.set_prop_raw(oid, "status", JsVal::Number(200.0));
+            rt.set_prop_raw(oid, "statusText", JsVal::str("OK"));
+            rt.set_prop_raw(oid, "responseText", JsVal::str(""));
+            rt.set_prop_raw(oid, "response", JsVal::str(""));
+        }
+        Ok(JsVal::Undefined)
+    });
+    let xhr_ctor = rt.alloc_native_fn("XMLHttpRequest", |rt, this, _| {
+        let obj = if let JsVal::Object(oid) = this {
+            oid
+        } else {
+            let g = JsVal::Object(rt.global_obj);
+            let proto = rt
+                .get_prop(&g, "XMLHttpRequest")
+                .ok()
+                .and_then(|v| rt.get_prop(&v, "prototype").ok())
+                .and_then(|v| match v {
+                    JsVal::Object(p) => Some(p),
+                    _ => None,
+                });
+            rt.alloc_obj(proto, ObjectKind::Ordinary)
+        };
+        rt.set_prop_raw(obj, "readyState", JsVal::Number(0.0));
+        rt.set_prop_raw(obj, "status", JsVal::Number(0.0));
+        rt.set_prop_raw(obj, "statusText", JsVal::str(""));
+        rt.set_prop_raw(obj, "responseText", JsVal::str(""));
+        rt.set_prop_raw(obj, "response", JsVal::str(""));
+        rt.set_prop_raw(obj, "responseType", JsVal::str(""));
+        rt.set_prop_raw(obj, "withCredentials", JsVal::Bool(false));
+        Ok(JsVal::Object(obj))
+    });
+    rt.set_prop_raw(xhr_ctor, "prototype", JsVal::Object(xhr_proto));
+    rt.set_prop_raw(xhr_ctor, "UNSENT", JsVal::Number(0.0));
+    rt.set_prop_raw(xhr_ctor, "OPENED", JsVal::Number(1.0));
+    rt.set_prop_raw(xhr_ctor, "HEADERS_RECEIVED", JsVal::Number(2.0));
+    rt.set_prop_raw(xhr_ctor, "LOADING", JsVal::Number(3.0));
+    rt.set_prop_raw(xhr_ctor, "DONE", JsVal::Number(4.0));
+    rt.set_global("XMLHttpRequest", JsVal::Object(xhr_ctor));
+
     rt.set_global_fn("setTimeout", |rt, _, args| {
         let Some(&JsVal::Object(cb)) = args.first() else {
             return Ok(JsVal::Number(0.0));
@@ -1060,6 +1163,30 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         Ok(JsVal::Bool(rt.doc.get_attribute(nid, &name).is_some()))
+    });
+    rt.set_native_method(dp, "toggleAttribute", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let exists = rt.doc.get_attribute(nid, &name).is_some();
+        let should_add = match args.get(1) {
+            Some(v) if !matches!(v, JsVal::Undefined) => v.to_bool(),
+            _ => !exists,
+        };
+        if should_add {
+            if !exists {
+                rt.doc.set_attribute(nid, &name, "");
+                rt.dom_mutated = true;
+            }
+            Ok(JsVal::Bool(true))
+        } else {
+            if exists {
+                rt.doc.remove_attribute(nid, &name);
+                rt.dom_mutated = true;
+            }
+            Ok(JsVal::Bool(false))
+        }
     });
     rt.set_native_method(dp, "appendChild", |rt, this, args| {
         let (Some(parent), Some(child_val)) = (unwrap_dom_node(rt, &this), args.first()) else {
@@ -2165,6 +2292,14 @@ fn compute_element_style_for_js(
     }
     let mut sheets = Vec::new();
     for id in rt.doc.descendants(owner_root) {
+        if rt
+            .doc
+            .ancestors(id)
+            .into_iter()
+            .any(|a| rt.doc.as_element(a).is_some_and(|ae| matches!(ae.tag_name.as_str(), "noscript" | "template")))
+        {
+            continue;
+        }
         if let Some(el) = rt.doc.as_element(id)
             && el.tag_name == "style"
         {

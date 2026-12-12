@@ -401,6 +401,29 @@ pub fn parse_length(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
     if let Some(inner) = lower.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
         return parse_calc_expr(inner, ctx);
     }
+    if let Some(inner) = lower.strip_prefix("min(").and_then(|x| x.strip_suffix(')')) {
+        let vals: Vec<f32> = split_top_level_commas(inner)
+            .into_iter()
+            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
+            .collect();
+        return vals.into_iter().reduce(f32::min).map(LengthVal::Px);
+    }
+    if let Some(inner) = lower.strip_prefix("max(").and_then(|x| x.strip_suffix(')')) {
+        let vals: Vec<f32> = split_top_level_commas(inner)
+            .into_iter()
+            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
+            .collect();
+        return vals.into_iter().reduce(f32::max).map(LengthVal::Px);
+    }
+    if let Some(inner) = lower.strip_prefix("clamp(").and_then(|x| x.strip_suffix(')')) {
+        let vals: Vec<f32> = split_top_level_commas(inner)
+            .into_iter()
+            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
+            .collect();
+        if vals.len() == 3 {
+            return Some(LengthVal::Px(vals[1].clamp(vals[0], vals[2])));
+        }
+    }
     parse_single_dim(s, ctx)
 }
 
@@ -425,6 +448,12 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
     for (unit, factor) in [
         ("rem", ctx.root_font_size),
         ("em", ctx.font_size),
+        ("dvw", ctx.viewport_w / 100.0),
+        ("svw", ctx.viewport_w / 100.0),
+        ("lvw", ctx.viewport_w / 100.0),
+        ("dvh", ctx.viewport_h / 100.0),
+        ("svh", ctx.viewport_h / 100.0),
+        ("lvh", ctx.viewport_h / 100.0),
         ("vw", ctx.viewport_w / 100.0),
         ("vh", ctx.viewport_h / 100.0),
         ("vmin", ctx.viewport_w.min(ctx.viewport_h) / 100.0),

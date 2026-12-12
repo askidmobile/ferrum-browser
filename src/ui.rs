@@ -310,6 +310,11 @@ pub struct ContextMenu {
 pub struct ChromeLayout {
     pub tab_rects: Vec<(usize, Rect, Rect)>, // (real_tab_idx, tab_rect, close_btn_rect)
     pub new_tab_btn: Rect,
+    pub win_min_btn: Rect,
+    pub win_max_btn: Rect,
+    pub win_close_btn: Rect,
+    pub caption_drag_x0: f32,
+    pub caption_drag_x1: f32,
     pub back_btn: Rect,
     pub fwd_btn: Rect,
     pub reload_btn: Rect,
@@ -358,8 +363,15 @@ impl ChromeLayout {
     ) -> Self {
         let mut cl = Self::default();
 
-        // 1. Tab Strip (`0..38`) with smooth overflow windowing around `active_tab`
-        let max_tab_area = (win_w - 56.0).max(120.0);
+        // 1. Tab Strip (`0..38`) with native-style window caption controls (`—`, `□`, `✕`) on the right
+        let win_btn_w = 46.0f32;
+        let win_controls_w = win_btn_w * 3.0;
+        let win_ctrl_x = (win_w - win_controls_w).max(0.0);
+        cl.win_min_btn = Rect { x: win_ctrl_x, y: 0.0, width: win_btn_w, height: TAB_BAR_H };
+        cl.win_max_btn = Rect { x: win_ctrl_x + win_btn_w, y: 0.0, width: win_btn_w, height: TAB_BAR_H };
+        cl.win_close_btn = Rect { x: win_ctrl_x + win_btn_w * 2.0, y: 0.0, width: win_btn_w, height: TAB_BAR_H };
+
+        let max_tab_area = (win_ctrl_x - 76.0).max(120.0);
         let max_visible = ((max_tab_area / 110.0).floor() as usize).max(1);
         let visible_count = tab_count.min(max_visible).max(1);
         let start_idx = if tab_count <= max_visible {
@@ -394,6 +406,8 @@ impl ChromeLayout {
             width: 26.0,
             height: 26.0,
         };
+        cl.caption_drag_x0 = cl.new_tab_btn.x + cl.new_tab_btn.width + 4.0;
+        cl.caption_drag_x1 = win_ctrl_x;
 
         // 2. Navigation Toolbar (`38..82`)
         let ty = TAB_BAR_H + 6.0;
@@ -594,6 +608,7 @@ pub struct ChromeRenderState<'a> {
     pub devtools_tab: DevToolsTab,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
+    pub is_maximized: bool,
 }
 
 pub fn paint_browser_chrome(
@@ -697,6 +712,53 @@ pub fn paint_browser_chrome(
         24.0,
         1.8,
         pal.text,
+    );
+
+    // Native-style Windows 11 caption controls (`—`, `□`/`❐`, `✕`) integrated into the tab strip
+    let min_b = layout.win_min_btn;
+    if min_b.contains(mx, my) {
+        painter.fill_rect(min_b.x, min_b.y, min_b.width, min_b.height, pal.btn_hover);
+    }
+    painter.fill_rect(
+        min_b.x + (min_b.width - 10.0) * 0.5,
+        min_b.y + min_b.height * 0.5,
+        10.0,
+        1.3,
+        pal.text,
+    );
+
+    let max_b = layout.win_max_btn;
+    if max_b.contains(mx, my) {
+        painter.fill_rect(max_b.x, max_b.y, max_b.width, max_b.height, pal.btn_hover);
+    }
+    if state.is_maximized {
+        // Restore (overlapping twin squares)
+        let rx = max_b.x + (max_b.width - 10.0) * 0.5;
+        let ry = max_b.y + (max_b.height - 10.0) * 0.5;
+        painter.stroke_rounded_border(rx + 2.0, ry - 1.0, 8.5, 8.5, [0.0; 4], [1.2; 4], [pal.text; 4]);
+        painter.fill_rect(rx - 0.5, ry + 1.5, 8.5, 8.5, if max_b.contains(mx, my) { pal.btn_hover } else { pal.tab_strip_bg });
+        painter.stroke_rounded_border(rx - 0.5, ry + 1.5, 8.5, 8.5, [0.0; 4], [1.2; 4], [pal.text; 4]);
+    } else {
+        // Maximize (crisp 10x10 square)
+        let rx = max_b.x + (max_b.width - 10.0) * 0.5;
+        let ry = max_b.y + (max_b.height - 10.0) * 0.5;
+        painter.stroke_rounded_border(rx, ry, 10.0, 10.0, [0.0; 4], [1.2; 4], [pal.text; 4]);
+    }
+
+    let cls_b = layout.win_close_btn;
+    let cls_hover = cls_b.contains(mx, my);
+    if cls_hover {
+        painter.fill_rect(cls_b.x, cls_b.y, cls_b.width, cls_b.height, [232, 17, 35, 255]);
+    }
+    let cls_col = if cls_hover { [255, 255, 255, 255] } else { pal.text };
+    painter.stroke_svg_icon(
+        "M 6 6 L 18 18 M 18 6 L 6 18",
+        cls_b.x + (cls_b.width - 12.0) * 0.5,
+        cls_b.y + (cls_b.height - 12.0) * 0.5,
+        12.0,
+        24.0,
+        1.5,
+        cls_col,
     );
 
     // 2. Navigation Toolbar + Bookmarks Bar Background

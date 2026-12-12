@@ -550,6 +550,19 @@ fn intrinsic_replaced_size(
             w = mw;
         }
     }
+    if let Some(max_h) = resolve_height_len(style.max_height, containing_h) {
+        let mh = if style.box_sizing == BoxSizing::BorderBox {
+            (max_h - vert_pb).max(0.0)
+        } else {
+            max_h.max(0.0)
+        };
+        if h > mh && mh > 0.0 {
+            if matches!(tag, "img" | "svg" | "canvas") && exp_w.is_none() && h > 0.01 {
+                w *= mh / h;
+            }
+            h = mh;
+        }
+    }
 
     Some((w.max(0.0), h.max(0.0)))
 }
@@ -653,6 +666,14 @@ fn measure_intrinsic_width_inner(
             xw + extra
         };
         result = result.min(cap);
+    }
+    if width_applies && let Some(mw) = st.min_width.resolve(ctx.viewport_w) {
+        let floor = if st.box_sizing == BoxSizing::BorderBox {
+            mw + mar.horizontal()
+        } else {
+            mw + extra
+        };
+        result = result.max(floor);
     }
     ctx.intrinsic_cache.insert(node_id, result);
     result
@@ -818,6 +839,22 @@ fn layout_box_internal(
         auto_h,
     );
 
+    // HTML/Blink `<button>` vertically centers its normal-flow contents inside its content box
+    if let Some(dom_id) = ln.dom_node
+        && matches!(ln.style.display, Display::InlineBlock | Display::Block)
+        && ctx.doc.as_element(dom_id).map(|e| e.tag_name.as_str()) == Some("button")
+        && ln.dims.content.height > auto_h + 0.5
+    {
+        let dy = (ln.dims.content.height - auto_h) * 0.5;
+        for c in &mut ln.children {
+            c.translate_subtree(0.0, dy);
+        }
+        for r in &mut ln.text_runs {
+            r.rect.y += dy;
+            r.baseline_y += dy;
+        }
+    }
+
     if establishes_pos_cb {
         pos_cb = ln.dims.padding_box();
     }
@@ -881,7 +918,9 @@ fn layout_box_internal(
             if cst.display == Display::None || !is_out_of_flow(&cst) {
                 continue;
             }
-            let cb = if cst.position == Position::Fixed {
+            let has_transform = !matches!(ln.style.transform_tx, LengthVal::Px(v) if v.abs() < 0.01)
+                || !matches!(ln.style.transform_ty, LengthVal::Px(v) if v.abs() < 0.01);
+            let cb = if cst.position == Position::Fixed && !has_transform {
                 Rect {
                     x: 0.0,
                     y: 0.0,
@@ -905,13 +944,57 @@ fn layout_box_internal(
                 cb.width
             };
 
-            let mut abs_node = LayoutNode::new(Some(child_id), cst.clone());
+            let mut abs_style = cst.clone();
+            // CSS2.1 §10.6.4: non-replaced abspos/fixed element with `height: auto` and both
+            // `top` and `bottom` specified (e.g. `inset: 0`) stretches between them.
+            let stretched_inset_h = if cst.height.is_auto()
+                && intrinsic_replaced_size(ctx, child_id, &cst, avail_w, cb.height).is_none()
+                && let (Some(t), Some(b)) = (cst.top.resolve(cb.height), cst.bottom.resolve(cb.height))
+            {
+                let (apad, abdr, amar) = resolve_edges(&cst, cb.width);
+                let avail_h = (cb.height - t - b - amar.vertical()).max(0.0);
+                Some(if cst.box_sizing == BoxSizing::BorderBox {
+                    avail_h
+                } else {
+                    (avail_h - apad.vertical() - abdr.vertical()).max(0.0)
+                })
+            } else {
+                None
+            };
+            if let Some(h_val) = stretched_inset_h {
+                abs_style.height = LengthVal::Px(h_val);
+            }
+
+            let mut abs_node = LayoutNode::new(Some(child_id), abs_style);
             layout_box_internal(ctx, &mut abs_node, cb.x, cb.y, avail_w, cb, fit);
+            abs_node.style.height = cst.height;
             let bb = abs_node.dims.border_box();
+            let is_flex_parent = matches!(ln.style.display, Display::Flex | Display::InlineFlex);
+            let is_flex_row = matches!(
+                ln.style.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
             let target_x = if let Some(l) = cst.left.resolve(cb.width) {
                 cb.x + l + abs_node.dims.margin.left
             } else if let Some(r) = cst.right.resolve(cb.width) {
                 cb.x + cb.width - r - bb.width - abs_node.dims.margin.right
+            } else if is_flex_parent {
+                // CSS Flexbox §4.1: static position of abspos child inside a flex container
+                let free_x = (ln.dims.content.width - bb.width).max(0.0);
+                let off_x = if is_flex_row {
+                    match ln.style.justify_content {
+                        JustifyContent::Center => free_x * 0.5,
+                        JustifyContent::FlexEnd => free_x,
+                        _ => 0.0,
+                    }
+                } else {
+                    match cst.align_self.unwrap_or(ln.style.align_items) {
+                        AlignItems::Center => free_x * 0.5,
+                        AlignItems::FlexEnd => free_x,
+                        _ => 0.0,
+                    }
+                };
+                content_x + off_x + abs_node.dims.margin.left
             } else {
                 cb.x + abs_node.dims.margin.left
             };
@@ -919,6 +1002,23 @@ fn layout_box_internal(
                 cb.y + t + abs_node.dims.margin.top
             } else if let Some(b) = cst.bottom.resolve(cb.height) {
                 cb.y + cb.height - b - bb.height - abs_node.dims.margin.bottom
+            } else if is_flex_parent {
+                // CSS Flexbox §4.1: static position of abspos child inside a flex container
+                let free_y = (ln.dims.content.height - bb.height).max(0.0);
+                let off_y = if is_flex_row {
+                    match cst.align_self.unwrap_or(ln.style.align_items) {
+                        AlignItems::Center => free_y * 0.5,
+                        AlignItems::FlexEnd => free_y,
+                        _ => 0.0,
+                    }
+                } else {
+                    match ln.style.justify_content {
+                        JustifyContent::Center => free_y * 0.5,
+                        JustifyContent::FlexEnd => free_y,
+                        _ => 0.0,
+                    }
+                };
+                content_y + off_y + abs_node.dims.margin.top
             } else {
                 content_y + auto_h + abs_node.dims.margin.top
             };

@@ -1250,33 +1250,45 @@ fn apply_declaration(
                 _ => st.clear,
             };
         }
-        "width" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "width" | "inline-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.width = LengthVal::Auto;
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.width = l;
             }
         }
-        "min-width" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "min-width" | "min-inline-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.min_width = LengthVal::zero();
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.min_width = l;
             }
         }
-        "max-width" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "max-width" | "max-inline-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.max_width = LengthVal::None;
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.max_width = l;
             }
         }
-        "height" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "height" | "block-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.height = LengthVal::Auto;
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.height = l;
             }
         }
-        "min-height" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "min-height" | "min-block-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.min_height = LengthVal::zero();
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.min_height = l;
             }
         }
-        "max-height" => {
-            if let Some(l) = parse_length(val, ctx) {
+        "max-height" | "max-block-size" => {
+            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+                st.max_height = LengthVal::None;
+            } else if let Some(l) = parse_length(val, ctx) {
                 st.max_height = l;
             }
         }
@@ -1399,25 +1411,25 @@ fn apply_declaration(
             st.border_bottom_color = c;
             st.border_left_color = c;
         }
-        "border-top" => {
+        "border-top" | "border-block-start" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[0] = raw_w;
             st.border_style_none[0] = is_none;
             st.border_top_color = col.unwrap_or(cc);
         }
-        "border-right" => {
+        "border-right" | "border-inline-end" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[1] = raw_w;
             st.border_style_none[1] = is_none;
             st.border_right_color = col.unwrap_or(cc);
         }
-        "border-bottom" => {
+        "border-bottom" | "border-block-end" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[2] = raw_w;
             st.border_style_none[2] = is_none;
             st.border_bottom_color = col.unwrap_or(cc);
         }
-        "border-left" => {
+        "border-left" | "border-inline-start" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[3] = raw_w;
             st.border_style_none[3] = is_none;
@@ -1779,6 +1791,13 @@ fn apply_declaration(
                 "row-reverse" => FlexDirection::RowReverse,
                 "column" => FlexDirection::Column,
                 "column-reverse" => FlexDirection::ColumnReverse,
+                _ => st.flex_direction,
+            };
+        }
+        "-webkit-box-orient" | "box-orient" => {
+            st.flex_direction = match val.to_ascii_lowercase().as_str() {
+                "vertical" | "block-axis" => FlexDirection::Column,
+                "horizontal" | "inline-axis" => FlexDirection::Row,
                 _ => st.flex_direction,
             };
         }

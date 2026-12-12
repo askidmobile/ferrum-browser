@@ -138,6 +138,24 @@ fn load_and_settle(
 
 #[test]
 #[ignore]
+fn run_google_probe() {
+    let t0 = Instant::now();
+    let (title, pending, css_cnt, img_cnt, logs, errs, _) =
+        load_and_settle("https://www.google.com/", "19_google.png", 1280, 840, 20, 25, false);
+    println!(
+        "Google: title='{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={} | js_logs={}",
+        t0.elapsed().as_secs_f32(),
+        errs.len(),
+        logs.len()
+    );
+    for (i, e) in errs.iter().enumerate() {
+        println!("  [JS ERR #{i}] {e}");
+    }
+    assert_eq!(errs.len(), 0, "google.com must load with zero JS console errors");
+}
+
+#[test]
+#[ignore]
 fn run_acid2_only() {
     let t0 = Instant::now();
     let (title, pending, css_cnt, img_cnt, _logs, errs, _) = load_and_settle(
@@ -264,6 +282,7 @@ fn run_visual_and_standards_audit() {
         ("https://www.avito.ru/", "15_avito.png", 12, 10, false),
         ("https://css3test.com/", "16_css3test.png", 25, 50, false),
         ("https://www.rust-lang.org/", "17_rust_lang.png", 20, 15, false),
+        ("https://www.google.com/", "19_google.png", 20, 25, false),
     ];
 
     for &(url, png, wait_s, ticks, real_win) in targets {

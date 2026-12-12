@@ -53,6 +53,10 @@ const WM_PAINT: UINT = 0x000F;
 const WM_CLOSE: UINT = 0x0010;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_SETCURSOR: UINT = 0x0020;
+const WM_GETMINMAXINFO: UINT = 0x0024;
+const WM_NCCALCSIZE: UINT = 0x0083;
+const WM_NCHITTEST: UINT = 0x0084;
+const WM_NCMOUSEMOVE: UINT = 0x00A0;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_KEYUP: UINT = 0x0101;
 const WM_CHAR: UINT = 0x0102;
@@ -70,6 +74,20 @@ const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_DPICHANGED: UINT = 0x02E0;
 
 const HTCLIENT: isize = 1;
+const HTCAPTION: isize = 2;
+const HTLEFT: isize = 10;
+const HTRIGHT: isize = 11;
+const HTTOP: isize = 12;
+const HTTOPLEFT: isize = 13;
+const HTTOPRIGHT: isize = 14;
+const HTBOTTOM: isize = 15;
+const HTBOTTOMLEFT: isize = 16;
+const HTBOTTOMRIGHT: isize = 17;
+
+const SW_MAXIMIZE: i32 = 3;
+const SW_MINIMIZE: i32 = 6;
+const SW_RESTORE: i32 = 9;
+const MONITOR_DEFAULTTONEAREST: DWORD = 2;
 
 const IDC_ARROW: usize = 32512;
 const IDC_IBEAM: usize = 32513;
@@ -111,8 +129,11 @@ const SRCCOPY: DWORD = 0x00CC_0020;
 const CF_UNICODETEXT: UINT = 13;
 const GMEM_MOVEABLE: UINT = 0x0002;
 
+const SWP_NOSIZE: UINT = 0x0001;
+const SWP_NOMOVE: UINT = 0x0002;
 const SWP_NOZORDER: UINT = 0x0004;
 const SWP_NOACTIVATE: UINT = 0x0010;
+const SWP_FRAMECHANGED: UINT = 0x0020;
 
 const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
@@ -137,6 +158,39 @@ pub struct RECT {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MARGINS {
+    cxLeftWidth: i32,
+    cxRightWidth: i32,
+    cyTopHeight: i32,
+    cyBottomHeight: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MONITORINFO {
+    cbSize: DWORD,
+    rcMonitor: RECT,
+    rcWork: RECT,
+    dwFlags: DWORD,
+}
+
+#[repr(C)]
+struct NCCALCSIZE_PARAMS {
+    rgrc: [RECT; 3],
+    lppos: *mut c_void,
+}
+
+#[repr(C)]
+struct MINMAXINFO {
+    ptReserved: POINT,
+    ptMaxSize: POINT,
+    ptMaxPosition: POINT,
+    ptMinTrackSize: POINT,
+    ptMaxTrackSize: POINT,
 }
 
 #[repr(C)]
@@ -248,7 +302,11 @@ unsafe extern "system" {
     fn GetDC(hWnd: HWND) -> HDC;
     fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
-    fn AdjustWindowRect(lpRect: *mut RECT, dwStyle: DWORD, bMenu: BOOL) -> BOOL;
+    fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    fn IsZoomed(hWnd: HWND) -> BOOL;
+    fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    fn MonitorFromWindow(hWnd: HWND, dwFlags: DWORD) -> *mut c_void;
+    fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> BOOL;
     fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
     fn SetWindowPos(
         hWnd: HWND,
@@ -377,6 +435,22 @@ fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
                 if hr != 0 {
                     let _ = func(hwnd, 19, (&val as *const BOOL).cast(), 4);
                 }
+                // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2 (Windows 11 rounded corners)
+                let corner_pref: DWORD = 2;
+                let _ = func(hwnd, 33, (&corner_pref as *const DWORD).cast(), 4);
+            }
+            // Extend 1px top DWM glass margin so borderless custom titlebar keeps native DWM drop shadow
+            let ext_proc = GetProcAddress(dwm, b"DwmExtendFrameIntoClientArea\0".as_ptr());
+            if !ext_proc.is_null() {
+                let ext_fn: unsafe extern "system" fn(HWND, *const MARGINS) -> i32 =
+                    std::mem::transmute(ext_proc);
+                let margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 1,
+                    cyBottomHeight: 0,
+                };
+                let _ = ext_fn(hwnd, &margins);
             }
         }
     }
@@ -453,6 +527,8 @@ struct Win32State {
     buf_height: u32,
     high_surrogate: Option<u16>,
     mouse_buttons_down: u8,
+    /// Draggable custom titlebar strip `(x0, x1, height)` in client pixels (empty space in tab bar).
+    caption_drag: (f32, f32, f32),
 }
 
 pub struct Win32Window {
@@ -487,14 +563,9 @@ impl Win32Window {
                 let _ = RegisterClassExW(&wc);
             });
 
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: config.width.max(320) as i32,
-                bottom: config.height.max(240) as i32,
-            };
+            let init_w = config.width.max(480) as i32;
+            let init_h = config.height.max(360) as i32;
             let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
-            let _ = AdjustWindowRect(&mut rect, style, 0);
 
             let title_w = to_wide_null(&config.title);
             let hwnd = CreateWindowExW(
@@ -504,8 +575,8 @@ impl Win32Window {
                 style | WS_VISIBLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
+                init_w,
+                init_h,
                 null_mut(),
                 null_mut(),
                 hinstance,
@@ -517,6 +588,16 @@ impl Win32Window {
             }
 
             apply_dwm_dark_mode(hwnd, config.dark_mode);
+            // Trigger `WM_NCCALCSIZE` so the custom frameless client area & DWM shadow take effect immediately
+            let _ = SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
 
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
@@ -535,6 +616,7 @@ impl Win32Window {
                 buf_height: 0,
                 high_surrogate: None,
                 mouse_buttons_down: 0,
+                caption_drag: (0.0, (width as f32 - 140.0).max(0.0), 38.0),
             });
 
             let state_ptr: *mut Win32State = &mut *state;
@@ -610,6 +692,30 @@ impl Win32Window {
 
     pub fn dpi_scale(&self) -> f32 {
         self.state.dpi_scale
+    }
+
+    pub fn set_caption_drag_region(&mut self, x0: f32, x1: f32, height: f32) {
+        self.state.caption_drag = (x0, x1, height);
+    }
+
+    pub fn minimize(&mut self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+        }
+    }
+
+    pub fn toggle_maximize(&mut self) {
+        unsafe {
+            if IsZoomed(self.hwnd) != 0 {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd) != 0 }
     }
 }
 
@@ -693,6 +799,33 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Handle `WM_NCCALCSIZE` before `GWLP_USERDATA` is attached so the OS titlebar never flashes on startup!
+    if msg == WM_NCCALCSIZE {
+        if wparam != 0 && lparam != 0 {
+            let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+            if unsafe { IsZoomed(hwnd) } != 0 {
+                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+                    ..Default::default()
+                };
+                if !mon.is_null() && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+                    params.rgrc[0] = mi.rcWork;
+                }
+            }
+            // Return 0 so client area fills the entire window (tabs sit right at y=0, no OS titlebar!)
+            return 0;
+        }
+        return 0;
+    }
+
+    if msg == WM_GETMINMAXINFO && lparam != 0 {
+        let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+        mmi.ptMinTrackSize.x = 480;
+        mmi.ptMinTrackSize.y = 360;
+        return 0;
+    }
+
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32State };
     if state_ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -700,6 +833,68 @@ unsafe extern "system" fn wnd_proc(
     let state = unsafe { &mut *state_ptr };
 
     match msg {
+        WM_NCHITTEST => {
+            let sx = (lparam & 0xFFFF) as i16 as i32;
+            let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut wr);
+            }
+            let lx = sx - wr.left;
+            let ly = sy - wr.top;
+            let w = wr.right - wr.left;
+            let h = wr.bottom - wr.top;
+            let maximized = unsafe { IsZoomed(hwnd) } != 0;
+
+            if !maximized {
+                let border = (6.0 * state.dpi_scale).round().max(5.0) as i32;
+                let top_border = if lx >= w - 140 { 4 } else { border };
+                let on_left = lx < border;
+                let on_right = lx >= w - border;
+                let on_top = ly < top_border;
+                let on_bottom = ly >= h - border;
+                if on_top && on_left {
+                    return HTTOPLEFT;
+                }
+                if on_top && on_right {
+                    return HTTOPRIGHT;
+                }
+                if on_bottom && on_left {
+                    return HTBOTTOMLEFT;
+                }
+                if on_bottom && on_right {
+                    return HTBOTTOMRIGHT;
+                }
+                if on_top {
+                    return HTTOP;
+                }
+                if on_bottom {
+                    return HTBOTTOM;
+                }
+                if on_left {
+                    return HTLEFT;
+                }
+                if on_right {
+                    return HTRIGHT;
+                }
+            }
+
+            let (dx0, dx1, dh) = state.caption_drag;
+            let lxf = lx as f32;
+            let lyf = ly as f32;
+            if lyf >= 0.0 && lyf < dh && ((lxf >= dx0 && lxf < dx1) || lxf < 8.0) {
+                return HTCAPTION;
+            }
+            HTCLIENT
+        }
+        WM_NCMOUSEMOVE => {
+            state.events.push(WindowEvent::MouseMove {
+                x: -1.0,
+                y: -1.0,
+                modifiers: current_modifiers(),
+            });
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             state.events.push(WindowEvent::CloseRequested);
             0
@@ -1116,6 +1311,10 @@ mod tests {
         assert_eq!(std::mem::size_of::<MSG>(), 48);
         assert_eq!(std::mem::size_of::<PAINTSTRUCT>(), 72);
         assert_eq!(std::mem::size_of::<BITMAPINFOHEADER>(), 40);
+        assert_eq!(std::mem::size_of::<MARGINS>(), 16);
+        assert_eq!(std::mem::size_of::<MONITORINFO>(), 40);
+        assert_eq!(std::mem::size_of::<NCCALCSIZE_PARAMS>(), 56);
+        assert_eq!(std::mem::size_of::<MINMAXINFO>(), 40);
     }
 
     #[test]
@@ -1125,5 +1324,40 @@ mod tests {
         let bytes = ttf.expect("Should extract system TrueType tables via GetFontData in memory");
         assert!(bytes.len() > 10_000);
         assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn verify_frameless_custom_titlebar_removes_os_caption() {
+        let mut win = Win32Window::new(WindowConfig {
+            title: String::from("Ferrum Frameless Verification"),
+            width: 900,
+            height: 600,
+            dark_mode: true,
+        })
+        .expect("Win32Window should create cleanly");
+        win.set_caption_drag_region(240.0, 760.0, 38.0);
+        let _ = win.poll_events();
+
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        unsafe {
+            assert_ne!(GetWindowRect(win.hwnd, &mut wr), 0);
+            assert_ne!(GetClientRect(win.hwnd, &mut cr), 0);
+        }
+        let win_w = (wr.right - wr.left).max(0);
+        let win_h = (wr.bottom - wr.top).max(0);
+        let cli_w = (cr.right - cr.left).max(0);
+        let cli_h = (cr.bottom - cr.top).max(0);
+
+        // With WM_NCCALCSIZE removing the standard OS titlebar & frame, client area == full window area!
+        assert_eq!(
+            cli_w, win_w,
+            "Client width ({cli_w}) must equal window width ({win_w}) with no OS side frame"
+        );
+        assert_eq!(
+            cli_h, win_h,
+            "Client height ({cli_h}) must equal window height ({win_h}) with no OS titlebar"
+        );
+        assert!(!win.is_maximized());
     }
 }

@@ -458,6 +458,9 @@ impl Tab {
         let mut favicon_url: Option<Url> = None;
 
         for nid in doc.descendants(doc.root()) {
+            if is_inside_inert_subtree(&doc, nid, self.js_enabled) {
+                continue;
+            }
             let Some(el) = doc.as_element(nid) else {
                 continue;
             };
@@ -966,6 +969,9 @@ impl Tab {
         let mut dom_order = 0usize;
         let mut used_ext_orders: HashSet<usize> = HashSet::new();
         for nid in js.doc.descendants(js.doc.root()) {
+            if is_inside_inert_subtree(&js.doc, nid, self.js_enabled) {
+                continue;
+            }
             let Some(el) = js.doc.as_element(nid) else {
                 continue;
             };
@@ -1900,6 +1906,17 @@ impl Tab {
         }
         false
     }
+}
+
+fn is_inside_inert_subtree(doc: &Document, node: NodeId, skip_noscript: bool) -> bool {
+    for anc in doc.ancestors(node) {
+        if let Some(el) = doc.as_element(anc) {
+            if el.tag_name == "template" || (skip_noscript && el.tag_name == "noscript") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn find_enclosing_form(doc: &Document, start: NodeId) -> Option<NodeId> {

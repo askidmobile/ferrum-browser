@@ -337,7 +337,14 @@ impl Painter {
         widths: [f32; 4], // [top, right, bottom, left]
         colors: [[u8; 4]; 4],
     ) {
-        if w <= 0.0 || h <= 0.0 || widths.iter().all(|&bw| bw <= 0.05) {
+        if w <= 0.0
+            || h <= 0.0
+            || widths.iter().all(|&bw| bw <= 0.05)
+            || widths
+                .iter()
+                .zip(colors.iter())
+                .all(|(&bw, c)| bw <= 0.05 || c[3] == 0)
+        {
             return;
         }
 
@@ -454,15 +461,38 @@ impl Painter {
                 let col = if uniform_c {
                     colors[0]
                 } else {
-                    let nx = (px_f - cx) / hw.max(1.0);
-                    let ny = (py_f - cy) / hh.max(1.0);
-                    if ny.abs() >= nx.abs() {
-                        if ny < 0.0 { colors[0] } else { colors[2] }
-                    } else if nx > 0.0 {
-                        colors[1]
-                    } else {
-                        colors[3]
+                    // Pick color ONLY among sides that actually have a non-zero border width!
+                    let [bt, br, bb, bl] = widths;
+                    let mut best_ratio = f32::INFINITY;
+                    let mut chosen = [0u8; 4];
+                    if bt > 0.05 {
+                        let r = (py_f - y) / bt;
+                        if r < best_ratio {
+                            best_ratio = r;
+                            chosen = colors[0];
+                        }
                     }
+                    if br > 0.05 {
+                        let r = ((x + w) - px_f) / br;
+                        if r < best_ratio {
+                            best_ratio = r;
+                            chosen = colors[1];
+                        }
+                    }
+                    if bb > 0.05 {
+                        let r = ((y + h) - py_f) / bb;
+                        if r < best_ratio {
+                            best_ratio = r;
+                            chosen = colors[2];
+                        }
+                    }
+                    if bl > 0.05 {
+                        let r = (px_f - x) / bl;
+                        if r < best_ratio {
+                            chosen = colors[3];
+                        }
+                    }
+                    chosen
                 };
                 let a = ((col[3] as f32) * cov).round() as u8;
                 self.blend_px(px, py, col[0], col[1], col[2], a);

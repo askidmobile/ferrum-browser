@@ -606,7 +606,23 @@ impl BrowserApp {
             }
         }
 
-        // 4. Tab Strip clicks
+        // 4. Custom Titlebar Window Controls (`—`, `□`, `✕`) & Tab Strip clicks
+        if button == MouseButton::Left {
+            if self.chrome_layout.win_min_btn.contains(x, y) {
+                window.minimize();
+                return;
+            }
+            if self.chrome_layout.win_max_btn.contains(x, y) {
+                window.toggle_maximize();
+                self.needs_redraw = true;
+                return;
+            }
+            if self.chrome_layout.win_close_btn.contains(x, y) {
+                self.flush_all_tabs_storage();
+                self.should_quit = true;
+                return;
+            }
+        }
         let tab_hit = self
             .chrome_layout
             .tab_rects
@@ -1254,11 +1270,18 @@ impl BrowserApp {
             &mut self.fonts,
         );
 
+        window.set_caption_drag_region(
+            self.chrome_layout.caption_drag_x0,
+            self.chrome_layout.caption_drag_x1,
+            crate::ui::TAB_BAR_H,
+        );
+
         let vp = self.chrome_layout.webpage_viewport;
         self.tabs[self.active_tab].paint(&mut self.painter, &mut self.fonts, vp);
         self.tabs[self.active_tab].needs_repaint = false;
 
         let anim_phase = self.start_time.elapsed().as_secs_f32();
+        let is_maximized = window.is_maximized();
         paint_browser_chrome(
             &mut self.painter,
             &mut self.fonts,
@@ -1280,6 +1303,7 @@ impl BrowserApp {
                 devtools_tab: self.devtools_tab,
                 mouse_pos: self.mouse_pos,
                 anim_phase,
+                is_maximized,
             },
         );
 

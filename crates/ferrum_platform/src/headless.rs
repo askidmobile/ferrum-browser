@@ -73,6 +73,16 @@ impl HeadlessWindow {
     pub fn dpi_scale(&self) -> f32 {
         1.0
     }
+
+    pub fn set_caption_drag_region(&mut self, _x0: f32, _x1: f32, _height: f32) {}
+
+    pub fn minimize(&mut self) {}
+
+    pub fn toggle_maximize(&mut self) {}
+
+    pub fn is_maximized(&self) -> bool {
+        false
+    }
 }
 
 pub fn clipboard_get_text() -> Option<String> {

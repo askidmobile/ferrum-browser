@@ -125,7 +125,7 @@ impl Default for HttpClient {
             cache: HttpCache::new(),
             hsts: HstsStore::new(),
             user_agent: String::from(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FerrumBrowser/1.0",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Ferrum/1.0",
             ),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(15),

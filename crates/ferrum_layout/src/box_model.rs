@@ -124,6 +124,13 @@ impl LayoutNode {
             r.baseline_y += dy;
         }
         for c in &mut self.children {
+            // `position: fixed` descendants are anchored to the viewport (unless the parent
+            // itself establishes a transformed containing block).
+            let parent_has_transform = !matches!(self.style.transform_tx, ferrum_css::LengthVal::Px(v) if v.abs() < 0.01)
+                || !matches!(self.style.transform_ty, ferrum_css::LengthVal::Px(v) if v.abs() < 0.01);
+            if c.is_fixed && !parent_has_transform {
+                continue;
+            }
             c.translate_subtree(dx, dy);
         }
     }

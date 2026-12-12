@@ -227,6 +227,38 @@ impl PlatformWindow {
             PlatformWindow::Headless(w) => w.dpi_scale(),
         }
     }
+
+    pub fn set_caption_drag_region(&mut self, x0: f32, x1: f32, height: f32) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.set_caption_drag_region(x0, x1, height),
+            PlatformWindow::Headless(w) => w.set_caption_drag_region(x0, x1, height),
+        }
+    }
+
+    pub fn minimize(&mut self) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.minimize(),
+            PlatformWindow::Headless(w) => w.minimize(),
+        }
+    }
+
+    pub fn toggle_maximize(&mut self) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.toggle_maximize(),
+            PlatformWindow::Headless(w) => w.toggle_maximize(),
+        }
+    }
+
+    pub fn is_maximized(&self) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.is_maximized(),
+            PlatformWindow::Headless(w) => w.is_maximized(),
+        }
+    }
 }
 
 /// Cross-platform system clipboard access.
