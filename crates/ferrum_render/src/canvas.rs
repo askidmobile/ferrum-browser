@@ -347,18 +347,53 @@ impl Painter {
         let uniform_c = colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
 
         if radii.iter().all(|&r| r <= 0.25) && (!uniform_w || !uniform_c) {
-            // Sharp per-side CSS borders (e.g. `border-left: 3px solid ...`)
-            if widths[0] > 0.0 {
-                self.fill_rect(x, y, w, widths[0], colors[0]);
+            // Sharp CSS2.1 mitered borders (supports CSS triangles/diamonds & multi-color borders)
+            let [bt, br, bb, bl] = widths;
+            let clip = self.current_clip();
+            let x0 = (x.floor() as i32).max(clip.x0);
+            let y0 = (y.floor() as i32).max(clip.y0);
+            let x1 = ((x + w).ceil() as i32).min(clip.x1);
+            let y1 = ((y + h).ceil() as i32).min(clip.y1);
+            if x1 <= x0 || y1 <= y0 {
+                return;
             }
-            if widths[2] > 0.0 {
-                self.fill_rect(x, y + h - widths[2], w, widths[2], colors[2]);
-            }
-            if widths[3] > 0.0 {
-                self.fill_rect(x, y, widths[3], h, colors[3]);
-            }
-            if widths[1] > 0.0 {
-                self.fill_rect(x + w - widths[1], y, widths[1], h, colors[1]);
+            for py in y0..y1 {
+                let ty = py as f32 + 0.5 - y;
+                let by = (y + h) - (py as f32 + 0.5);
+                let in_top = bt > 0.05 && ty < bt;
+                let in_bot = bb > 0.05 && by < bb;
+                for px in x0..x1 {
+                    let lx = px as f32 + 0.5 - x;
+                    let rx = (x + w) - (px as f32 + 0.5);
+                    let in_left = bl > 0.05 && lx < bl;
+                    let in_right = br > 0.05 && rx < br;
+                    if !in_top && !in_bot && !in_left && !in_right {
+                        continue;
+                    }
+                    let col = if in_top
+                        && (!in_left || ty * bl <= lx * bt)
+                        && (!in_right || ty * br <= rx * bt)
+                    {
+                        colors[0]
+                    } else if in_bot
+                        && (!in_left || by * bl <= lx * bb)
+                        && (!in_right || by * br <= rx * bb)
+                    {
+                        colors[2]
+                    } else if in_left
+                        && (!in_top || lx * bt < ty * bl)
+                        && (!in_bot || lx * bb < by * bl)
+                    {
+                        colors[3]
+                    } else if in_right {
+                        colors[1]
+                    } else {
+                        continue;
+                    };
+                    if col[3] > 0 {
+                        self.blend_px(px, py, col[0], col[1], col[2], col[3]);
+                    }
+                }
             }
             return;
         }
@@ -635,6 +670,59 @@ impl Painter {
             img.height,
             opacity,
         );
+    }
+
+    /// Paints a solid `tint_rgba` color masked by the alpha channel of `mask_img`
+    /// (CSS `mask-image` / `-webkit-mask-image` monochrome SVG icons).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_masked_image(
+        &mut self,
+        x: f32,
+        y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        mask_img: &RgbaImage,
+        tint_rgba: [u8; 4],
+    ) {
+        if dst_w <= 0.5 || dst_h <= 0.5 || mask_img.width == 0 || mask_img.height == 0 || tint_rgba[3] == 0 {
+            return;
+        }
+        let clip = self.current_clip();
+        let x0 = (x.floor() as i32).max(clip.x0);
+        let y0 = (y.floor() as i32).max(clip.y0);
+        let x1 = ((x + dst_w).ceil() as i32).min(clip.x1);
+        let y1 = ((y + dst_h).ceil() as i32).min(clip.y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let sw = mask_img.width as usize;
+        let sh = mask_img.height as usize;
+        for py in y0..y1 {
+            let v = (((py as f32 + 0.5) - y) / dst_h).clamp(0.0, 1.0);
+            let fy = (v * (sh as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+            let sy0 = fy.floor() as usize;
+            let sy1 = (sy0 + 1).min(sh - 1);
+            let ty = fy - sy0 as f32;
+            for px in x0..x1 {
+                let u = (((px as f32 + 0.5) - x) / dst_w).clamp(0.0, 1.0);
+                let fx = (u * (sw as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+                let sx0 = fx.floor() as usize;
+                let sx1 = (sx0 + 1).min(sw - 1);
+                let tx = fx - sx0 as f32;
+
+                let a00 = mask_img.data[(sy0 * sw + sx0) * 4 + 3] as f32;
+                let a10 = mask_img.data[(sy0 * sw + sx1) * 4 + 3] as f32;
+                let a01 = mask_img.data[(sy1 * sw + sx0) * 4 + 3] as f32;
+                let a11 = mask_img.data[(sy1 * sw + sx1) * 4 + 3] as f32;
+                let top = a00 + (a10 - a00) * tx;
+                let bot = a01 + (a11 - a01) * tx;
+                let mask_a = (top + (bot - top) * ty) / 255.0;
+                let final_a = ((tint_rgba[3] as f32) * mask_a).round() as u8;
+                if final_a > 0 {
+                    self.blend_px(px, py, tint_rgba[0], tint_rgba[1], tint_rgba[2], final_a);
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

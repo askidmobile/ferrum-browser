@@ -80,6 +80,10 @@ pub enum PseudoClass {
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
+    Has {
+        direct_child: bool,
+        selectors: Vec<ComplexSelector>,
+    },
     Unknown(String),
 }
 
@@ -219,7 +223,12 @@ fn compound_specificity(c: &CompoundSelector) -> Specificity {
     for ps in &c.pseudos {
         match ps {
             PseudoClass::Where(_) => {}
-            PseudoClass::Not(inner) | PseudoClass::Is(inner) => {
+            PseudoClass::Not(inner)
+            | PseudoClass::Is(inner)
+            | PseudoClass::Has {
+                selectors: inner,
+                ..
+            } => {
                 if let Some(max_s) = inner.iter().map(|x| x.specificity).max() {
                     a += max_s.0;
                     b += max_s.1;
@@ -358,6 +367,21 @@ fn parse_compound(
                     ("not", Some(inner)) => PseudoClass::Not(parse_selector_list(inner)?),
                     ("is" | "matches", Some(inner)) => PseudoClass::Is(parse_selector_list(inner)?),
                     ("where", Some(inner)) => PseudoClass::Where(parse_selector_list(inner)?),
+                    ("has", Some(inner)) => {
+                        let trimmed = inner.trim();
+                        let (direct_child, rest) = if let Some(r) = trimmed.strip_prefix('>') {
+                            (true, r.trim())
+                        } else {
+                            (false, trimmed)
+                        };
+                        match parse_selector_list(rest) {
+                            Ok(selectors) => PseudoClass::Has {
+                                direct_child,
+                                selectors,
+                            },
+                            Err(_) => PseudoClass::Unknown(lname),
+                        }
+                    }
                     _ => PseudoClass::Unknown(lname),
                 };
                 comp.pseudos.push(pc);
@@ -457,9 +481,35 @@ fn parse_attr_matcher(inner: &str) -> Result<AttrMatcher, String> {
                 ci = true;
                 val_part = stripped.trim();
             }
-            let val = val_part
-                .trim_matches(|c| c == '"' || c == '\'')
-                .to_owned();
+            let val = if (val_part.starts_with('"') && val_part.ends_with('"') && val_part.len() >= 2)
+                || (val_part.starts_with('\'') && val_part.ends_with('\'') && val_part.len() >= 2)
+            {
+                let inner_q = &val_part[1..val_part.len() - 1];
+                let mut out = String::with_capacity(inner_q.len());
+                let mut k = 0usize;
+                let qb = inner_q.as_bytes();
+                while k < qb.len() {
+                    if qb[k] == b'\\' && k + 1 < qb.len() {
+                        k += 1;
+                        let ch = inner_q[k..].chars().next().unwrap();
+                        out.push(ch);
+                        k += ch.len_utf8();
+                    } else {
+                        let ch = inner_q[k..].chars().next().unwrap();
+                        out.push(ch);
+                        k += ch.len_utf8();
+                    }
+                }
+                out
+            } else {
+                // CSS2.1 §5.8: unquoted attribute value must be a single valid CSS IDENT
+                // (escapes like `second\ two` are valid; unescaped spaces like `second two` are invalid).
+                let (ident, next_i) = read_ident(val_part, 0);
+                if next_i != val_part.len() || ident.is_empty() {
+                    return Err(format!("Invalid unquoted attribute selector value: '{val_part}'"));
+                }
+                ident
+            };
             return Ok(AttrMatcher {
                 name,
                 op,
@@ -837,6 +887,22 @@ fn matches_pseudo(
         PseudoClass::Is(list) | PseudoClass::Where(list) => list
             .iter()
             .any(|s| s.pseudo_element.is_none() && matches_complex(doc, node, s, state)),
+        PseudoClass::Has {
+            direct_child,
+            selectors,
+        } => {
+            let candidates = if *direct_child {
+                doc.element_children(node)
+            } else {
+                doc.descendants(node)
+            };
+            candidates.into_iter().any(|cand| {
+                doc.as_element(cand).is_some()
+                    && selectors
+                        .iter()
+                        .any(|s| s.pseudo_element.is_none() && matches_complex(doc, cand, s, state))
+            })
+        }
         PseudoClass::Unknown(_) => false,
     }
 }

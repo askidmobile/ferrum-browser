@@ -60,8 +60,97 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_global("console", JsVal::Object(console));
 
     let perf = rt.alloc_plain_obj();
+    rt.set_prop_raw(perf, "timeOrigin", JsVal::Number(1700000000000.0));
     rt.set_native_method(perf, "now", |rt, _, _| Ok(JsVal::Number(rt.now_ms())));
+    rt.set_native_method(perf, "mark", |rt, _, args| {
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let entry = rt.alloc_plain_obj();
+        rt.set_prop_raw(entry, "name", JsVal::str(name));
+        rt.set_prop_raw(entry, "entryType", JsVal::str("mark"));
+        rt.set_prop_raw(entry, "startTime", JsVal::Number(rt.now_ms()));
+        rt.set_prop_raw(entry, "duration", JsVal::Number(0.0));
+        Ok(JsVal::Object(entry))
+    });
+    rt.set_native_method(perf, "measure", |rt, _, args| {
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let entry = rt.alloc_plain_obj();
+        rt.set_prop_raw(entry, "name", JsVal::str(name));
+        rt.set_prop_raw(entry, "entryType", JsVal::str("measure"));
+        rt.set_prop_raw(entry, "startTime", JsVal::Number(rt.now_ms()));
+        rt.set_prop_raw(entry, "duration", JsVal::Number(0.0));
+        Ok(JsVal::Object(entry))
+    });
+    rt.set_native_method(perf, "clearMarks", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(perf, "clearMeasures", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(perf, "getEntries", |rt, _, _| {
+        Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+    });
+    rt.set_native_method(perf, "getEntriesByType", |rt, _, _| {
+        Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+    });
+    rt.set_native_method(perf, "getEntriesByName", |rt, _, _| {
+        Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+    });
     rt.set_global("performance", JsVal::Object(perf));
+
+    // `window.screen` (CSSOM View)
+    let scr = rt.alloc_plain_obj();
+    rt.set_prop_raw(scr, "width", JsVal::Number(1920.0));
+    rt.set_prop_raw(scr, "height", JsVal::Number(1080.0));
+    rt.set_prop_raw(scr, "availWidth", JsVal::Number(1920.0));
+    rt.set_prop_raw(scr, "availHeight", JsVal::Number(1040.0));
+    rt.set_prop_raw(scr, "colorDepth", JsVal::Number(24.0));
+    rt.set_prop_raw(scr, "pixelDepth", JsVal::Number(24.0));
+    let orient = rt.alloc_plain_obj();
+    rt.set_prop_raw(orient, "type", JsVal::str("landscape-primary"));
+    rt.set_prop_raw(orient, "angle", JsVal::Number(0.0));
+    rt.set_prop_raw(scr, "orientation", JsVal::Object(orient));
+    rt.set_global("screen", JsVal::Object(scr));
+
+    // `window.CSS` (`CSS.supports`, `CSS.escape`)
+    let css_ns = rt.alloc_plain_obj();
+    rt.set_native_method(css_ns, "supports", |rt, _, args| {
+        let supported = if args.len() >= 2 {
+            let prop = rt.val_to_string(&args[0]);
+            let val = rt.val_to_string(&args[1]);
+            css_supports_prop_val(&prop, &val)
+        } else if let Some(first) = args.first() {
+            let cond = rt.val_to_string(first);
+            let inner = cond.trim().trim_start_matches('(').trim_end_matches(')');
+            if let Some((p, v)) = inner.split_once(':') {
+                css_supports_prop_val(p.trim(), v.trim())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Ok(JsVal::Bool(supported))
+    });
+    rt.set_native_method(css_ns, "escape", |rt, _, args| {
+        let s = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let mut out = String::with_capacity(s.len());
+        for (i, ch) in s.chars().enumerate() {
+            if i == 0 && ch.is_ascii_digit() {
+                out.push_str(&format!("\\3{} ", ch));
+            } else if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+                out.push(ch);
+            } else {
+                out.push('\\');
+                out.push(ch);
+            }
+        }
+        Ok(JsVal::str(out))
+    });
+    rt.set_global("CSS", JsVal::Object(css_ns));
+
+    // Standard DOM interface constructors (`HTMLElement`, `Element`, `Node`, `Document`, `EventTarget`)
+    for iface in ["EventTarget", "Node", "Element", "HTMLElement", "SVGElement", "Document"] {
+        let ctor = rt.alloc_native_fn(iface, |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
+        let proto = rt.alloc_plain_obj();
+        rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
+        rt.set_global(iface, JsVal::Object(ctor));
+    }
 
     rt.set_global_fn("setTimeout", |rt, _, args| {
         let Some(&JsVal::Object(cb)) = args.first() else {
@@ -127,6 +216,141 @@ fn push_console(rt: &mut JsRuntime, level: LogLevel, args: &[JsVal]) {
         level,
         text: parts.join(" "),
     });
+}
+
+/// Honest `CSS.supports(property, value)` & `prop in element.style` check against Ferrum's CSS engine.
+pub fn is_supported_css_prop(prop: &str) -> bool {
+    let raw = prop.trim();
+    if raw.is_empty() || raw.starts_with("webkit") || raw.starts_with("moz") || raw.starts_with("ms") || raw.starts_with("o") && raw.len() > 1 && raw.as_bytes()[1].is_ascii_uppercase() {
+        return false;
+    }
+    let p = camel_to_kebab(raw).to_ascii_lowercase();
+    if p.starts_with("--") {
+        return true;
+    }
+    matches!(
+        p.as_str(),
+        "display"
+            | "position"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "z-index"
+            | "float"
+            | "clear"
+            | "width"
+            | "min-width"
+            | "max-width"
+            | "height"
+            | "min-height"
+            | "max-height"
+            | "box-sizing"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-inline"
+            | "margin-block"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline"
+            | "padding-block"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-style"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "border-collapse"
+            | "border-spacing"
+            | "color"
+            | "color-scheme"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-repeat"
+            | "background-position"
+            | "background-size"
+            | "background-attachment"
+            | "mask-image"
+            | "box-shadow"
+            | "text-shadow"
+            | "opacity"
+            | "visibility"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "letter-spacing"
+            | "text-align"
+            | "text-decoration"
+            | "text-transform"
+            | "white-space"
+            | "vertical-align"
+            | "list-style"
+            | "list-style-type"
+            | "cursor"
+            | "content"
+            | "transform"
+            | "flex"
+            | "flex-direction"
+            | "flex-wrap"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex-basis"
+            | "justify-content"
+            | "align-items"
+            | "align-self"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid-template-columns"
+            | "grid-template-areas"
+            | "grid-auto-flow"
+            | "grid-area"
+            | "grid-column"
+            | "grid-row"
+    )
+}
+
+fn css_supports_prop_val(prop: &str, val: &str) -> bool {
+    let p = prop.trim().to_ascii_lowercase();
+    let v = val.trim();
+    if p.is_empty() || v.is_empty() || !is_supported_css_prop(&p) {
+        return false;
+    }
+    let decls = ferrum_css::parse_declarations(&format!("{p}: {v}"));
+    !decls.is_empty()
 }
 
 // ============================================================================
@@ -340,6 +564,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
                     ferrum_css::Display::TableRowGroup => "table-row-group",
                     ferrum_css::Display::TableCell => "table-cell",
                     ferrum_css::Display::ListItem => "list-item",
+                    ferrum_css::Display::Contents => "contents",
                 };
                 let ws = match st.white_space {
                     ferrum_css::WhiteSpace::Normal => "normal",
@@ -1621,6 +1846,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let nid = rt.doc.create_comment(&txt);
         Ok(wrap_dom_node(rt, nid))
     });
+    rt.set_native_method(doc_obj, "hasFocus", |_, _, _| Ok(JsVal::Bool(true)));
     rt.set_native_method(doc_obj, "getElementById", |rt, _, args| {
         let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         Ok(rt

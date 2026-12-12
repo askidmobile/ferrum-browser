@@ -3,7 +3,7 @@
 //! and accurate coordinate Hit-Testing.
 
 use crate::box_model::{LayoutNode, LayoutTree, Rect, SearchMatch};
-use ferrum_css::{ComputedStyle, CssColor, Position};
+use ferrum_css::{ComputedStyle, CssColor, Display, FloatMode, Position};
 use ferrum_html::{Document, NodeId};
 use ferrum_image::svg::decode_svg_sized;
 use ferrum_image::RgbaImage;
@@ -56,12 +56,9 @@ pub fn paint_webpage(
     }
     painter.fill_rect(vp.x, vp.y, vp.width, vp.height, canvas_bg);
 
-    // 2. Paint normal & positioned layers sorted by stacking order
+    // 2. Paint normal, floated, inline, positioned & viewport-pinned fixed layers in CSS2.1 Appendix E stacking order
     let layout_ref = params.layout;
     paint_node_pass(painter, fonts, &mut params, &layout_ref.root, 1.0, false);
-
-    // 3. Paint `position: fixed` viewport-pinned layers on top
-    paint_fixed_nodes(painter, fonts, &mut params, &layout_ref.root, 1.0);
 
     // 4. Paint `Ctrl+F` search match highlights
     let z = params.zoom;
@@ -120,23 +117,6 @@ pub fn paint_webpage(
     painter.pop_clip();
 }
 
-fn paint_fixed_nodes(
-    painter: &mut Painter,
-    fonts: &mut FontSystem,
-    params: &mut PaintWebpageParams<'_>,
-    ln: &LayoutNode,
-    inherited_opacity: f32,
-) {
-    if ln.is_fixed {
-        paint_node_pass(painter, fonts, params, ln, inherited_opacity, true);
-        return;
-    }
-    let op = inherited_opacity * ln.style.opacity;
-    for c in &ln.children {
-        paint_fixed_nodes(painter, fonts, params, c, op);
-    }
-}
-
 fn paint_node_pass(
     painter: &mut Painter,
     fonts: &mut FontSystem,
@@ -145,9 +125,7 @@ fn paint_node_pass(
     inherited_opacity: f32,
     in_fixed_subtree: bool,
 ) {
-    if ln.is_fixed && !in_fixed_subtree {
-        return;
-    }
+    let in_fixed_subtree = in_fixed_subtree || ln.is_fixed;
     let opacity = (inherited_opacity * ln.style.opacity).clamp(0.0, 1.0);
     if opacity <= 0.002 {
         return;
@@ -222,6 +200,31 @@ fn paint_node_pass(
                 .collect();
             painter.fill_linear_gradient_rounded(sx, sy, sw, sh, radii, grad.angle_deg, &stops);
         }
+        if let Some(mask_url) = &ln.style.mask_image_url {
+            if let Some(mask_img) = params.images.get(mask_url) {
+                let tint = if ln.style.background_color.a > 0 {
+                    ln.style.background_color
+                } else {
+                    ln.style.color
+                }
+                .with_opacity(opacity)
+                .to_rgba_array();
+                let mw = sw.max((mask_img.width as f32) * z);
+                let mh = sh.max((mask_img.height as f32) * z);
+                // Preserve icon aspect ratio centered inside box
+                let aspect = (mask_img.width as f32) / (mask_img.height.max(1) as f32);
+                let (dw, dh) = if sw > 0.5 && sh > 0.5 {
+                    let s = (sw / (mask_img.width as f32)).min(sh / (mask_img.height as f32));
+                    ((mask_img.width as f32) * s, (mask_img.height as f32) * s)
+                } else {
+                    let side = mw.min(mh).min(24.0 * z);
+                    (side, side / aspect.max(0.1))
+                };
+                let mx = sx + (sw - dw) * 0.5;
+                let my = sy + (sh - dh) * 0.5;
+                painter.draw_masked_image(mx, my, dw, dh, mask_img, tint);
+            }
+        }
         if let Some(bg_url) = &ln.style.background_image_url {
             if let Some(img) = params.images.get(bg_url) {
                 // CSS Backgrounds & Borders §3.7: default `background-origin` is `padding-box`
@@ -233,20 +236,67 @@ fn paint_node_pass(
                 let py = sy + bt;
                 let pw = (sw - bl - br).max(0.0);
                 let ph = (sh - bt - bb_w).max(0.0);
-                let (dw, dh) = if ln.style.background_no_repeat && !ln.style.background_size_fit {
-                    ((img.width as f32) * z, (img.height as f32) * z)
-                } else {
-                    (pw, ph)
-                };
-                let ix = match ln.style.background_pos_x {
-                    ferrum_css::BgPos::Ratio(r) => px + (pw - dw) * r,
-                    ferrum_css::BgPos::Px(p) => px + p * z,
-                };
-                let iy = match ln.style.background_pos_y {
-                    ferrum_css::BgPos::Ratio(r) => py + (ph - dh) * r,
-                    ferrum_css::BgPos::Px(p) => py + p * z,
-                };
-                painter.draw_image(ix, iy, dw, dh, radii, img, opacity);
+                let iw = (img.width as f32) * z;
+                let ih = (img.height as f32) * z;
+                if pw > 0.0 && ph > 0.0 && iw > 0.0 && ih > 0.0 {
+                    let (orig_x, orig_y, area_w, area_h) = if ln.style.background_fixed {
+                        (vp.x, vp.y, vp.width, vp.height)
+                    } else {
+                        (px, py, pw, ph)
+                    };
+                    let (dw, dh) = if ln.style.background_size_fit {
+                        (area_w, area_h)
+                    } else {
+                        (iw, ih)
+                    };
+                    let ix = match ln.style.background_pos_x {
+                        ferrum_css::BgPos::Ratio(r) => orig_x + (area_w - dw) * r,
+                        ferrum_css::BgPos::Px(p) => orig_x + p * z,
+                    };
+                    let iy = match ln.style.background_pos_y {
+                        ferrum_css::BgPos::Ratio(r) => orig_y + (area_h - dh) * r,
+                        ferrum_css::BgPos::Px(p) => orig_y + p * z,
+                    };
+                    painter.push_clip(px, py, pw, ph);
+                    if ln.style.background_no_repeat || ln.style.background_size_fit {
+                        painter.draw_image(ix, iy, dw, dh, radii, img, opacity);
+                    } else {
+                        // Tile background cleanly across padding-box aligned to `(ix, iy)`
+                        let mut start_x = ix + ((px - ix) / dw).floor() * dw;
+                        let mut start_y = iy + ((py - iy) / dh).floor() * dh;
+                        while start_x > px {
+                            start_x -= dw;
+                        }
+                        while start_y > py {
+                            start_y -= dh;
+                        }
+                        if dw <= 2.0 && dh <= 2.0 && img.width == 1 && img.height == 1 {
+                            // Fast path for 1x1 solid color PNG tiles (e.g. Acid2 `.forehead`)
+                            let rgba = [
+                                img.data[0],
+                                img.data[1],
+                                img.data[2],
+                                ((img.data[3] as f32) * opacity).round() as u8,
+                            ];
+                            painter.fill_rect(px, py, pw, ph, rgba);
+                        } else {
+                            let mut ty = start_y;
+                            let mut rows_drawn = 0usize;
+                            while ty < py + ph && rows_drawn < 512 {
+                                let mut tx = start_x;
+                                let mut cols_drawn = 0usize;
+                                while tx < px + pw && cols_drawn < 512 {
+                                    painter.draw_image(tx, ty, dw, dh, [0.0; 4], img, opacity);
+                                    tx += dw;
+                                    cols_drawn += 1;
+                                }
+                                ty += dh;
+                                rows_drawn += 1;
+                            }
+                        }
+                    }
+                    painter.pop_clip();
+                }
             }
         }
 
@@ -404,27 +454,46 @@ fn paint_node_pass(
         }
     }
 
-    // 7. Sort children by stacking context `z-index` (positioned children respect `z_index`)
+    // 7. Sort children by CSS2.1 Appendix E painting order:
+    //    negative z-index -> normal blocks -> floats -> inline/inline-block -> z-index 0 positioned -> positive z-index
     if ln.children.len() <= 1 {
         for c in &ln.children {
             paint_node_pass(painter, fonts, params, c, opacity, in_fixed_subtree);
         }
     } else {
-        let mut order: Vec<(i32, usize)> = ln
+        let mut order: Vec<(i32, u8, usize)> = ln
             .children
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let z_ord = if c.style.position != Position::Static {
+                let is_pos = c.style.position != Position::Static;
+                let z_ord = if is_pos && c.style.has_z_index {
                     c.style.z_index
                 } else {
-                    0
+                    effective_unscoped_pos_z(c, 0)
                 };
-                (z_ord, i)
+                let layer: u8 = if is_pos && z_ord < 0 {
+                    0
+                } else if z_ord > 0 {
+                    5
+                } else if is_pos {
+                    4
+                } else if c.style.float != FloatMode::None {
+                    2
+                } else if matches!(
+                    c.style.display,
+                    Display::Inline | Display::InlineBlock | Display::InlineFlex
+                ) || c.style.height == ferrum_css::LengthVal::Px(0.0) && !c.children.is_empty()
+                {
+                    3
+                } else {
+                    1
+                };
+                (z_ord, layer, i)
             })
             .collect();
-        order.sort_by_key(|&(z_ord, idx)| (z_ord, idx));
-        for (_, idx) in order {
+        order.sort_by_key(|&(z_ord, layer, idx)| (z_ord, layer, idx));
+        for (_, _, idx) in order {
             paint_node_pass(
                 painter,
                 fonts,
@@ -439,6 +508,33 @@ fn paint_node_pass(
     if ln.style.overflow_hidden {
         painter.pop_clip();
     }
+}
+
+/// CSS2.1 Appendix E: a transparent non-stacking-context container (`z-index: auto`)
+/// with positive-`z-index` positioned descendants elevates above `z-index: auto` siblings
+/// (e.g. Apple `.tile-content` containing `.tile-copy-wrapper { z-index: 2 }` over `.tile-image-wrapper`).
+fn effective_unscoped_pos_z(node: &LayoutNode, depth: usize) -> i32 {
+    if depth > 4 {
+        return 0;
+    }
+    if node.style.position != Position::Static && node.style.has_z_index {
+        return node.style.z_index;
+    }
+    if node.style.opacity < 0.999
+        || node.style.overflow_hidden
+        || node.style.background_color.a > 0
+        || node.style.background_image_url.is_some()
+    {
+        return 0;
+    }
+    let mut max_z = 0i32;
+    for child in &node.children {
+        let cz = effective_unscoped_pos_z(child, depth + 1);
+        if cz > max_z {
+            max_z = cz;
+        }
+    }
+    max_z
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -485,6 +581,12 @@ fn paint_replaced_element(
                     surf.height,
                     opacity,
                 );
+            }
+        }
+        "object" => {
+            let data = el.get_attr("data").unwrap_or("");
+            if let Some(img) = params.images.get(data) {
+                painter.draw_image(cx, cy, cw, ch, radii, img, opacity);
             }
         }
         "img" => {
@@ -719,16 +821,41 @@ fn paint_replaced_element(
             painter.push_clip(cx, cy, cw, ch);
             let fs = ln.style.font_size * z;
             let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-            let txt = if !el.input_value.is_empty() {
-                el.input_value.clone()
-            } else {
-                let raw = params.doc.text_content(dom_id);
-                raw.lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned()
-            };
+            let mut txt = String::new();
+            let mut first_opt = String::new();
+            for child_id in params.doc.element_children(dom_id) {
+                if let Some(opt_el) = params.doc.as_element(child_id)
+                    && opt_el.tag_name == "option"
+                {
+                    let label = params.doc.text_content(child_id).trim().to_owned();
+                    if first_opt.is_empty() && !label.is_empty() {
+                        first_opt = label.clone();
+                    }
+                    let opt_val = opt_el.get_attr("value").unwrap_or(&label);
+                    if (!el.input_value.is_empty() && opt_val == el.input_value)
+                        || (el.input_value.is_empty() && opt_el.get_attr("selected").is_some())
+                    {
+                        txt = label;
+                        break;
+                    }
+                }
+            }
+            if txt.is_empty() {
+                txt = if !first_opt.is_empty() {
+                    first_opt
+                } else if !el.input_value.is_empty() {
+                    el.input_value.clone()
+                } else {
+                    params
+                        .doc
+                        .text_content(dom_id)
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned()
+                };
+            }
             painter.draw_text(
                 fonts,
                 cx + 2.0,

@@ -138,6 +138,84 @@ fn load_and_settle(
 
 #[test]
 #[ignore]
+fn run_acid2_only() {
+    let t0 = Instant::now();
+    let (title, pending, css_cnt, img_cnt, _logs, errs, _) = load_and_settle(
+        "http://acid2.acidtests.org/#top",
+        "08_acid2.png",
+        1280,
+        840,
+        15,
+        20,
+        false,
+    );
+    println!(
+        "Acid2: title='{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+        t0.elapsed().as_secs_f32(),
+        errs.len()
+    );
+}
+
+#[test]
+#[ignore]
+fn run_wiki_hn_probe() {
+    let targets: &[(&str, &str, u64, usize)] = &[
+        ("https://www.w3.org/Style/CSS/Test/CSS1/current/test5526c.htm", "10_acid1.png", 15, 15),
+        ("http://acid2.acidtests.org/#top", "08_acid2.png", 15, 20),
+        ("https://news.ycombinator.com/", "06_hacker_news.png", 15, 12),
+        ("https://en.wikipedia.org/wiki/Rust_(programming_language)", "07_wikipedia_rust.png", 20, 15),
+        ("https://www.rust-lang.org/", "17_rust_lang.png", 20, 15),
+        ("https://www.apple.com/", "11_apple.png", 25, 25),
+        ("https://market.yandex.ru/", "13_yandex_market.png", 15, 12),
+        ("https://css3test.com/", "16_css3test.png", 25, 50),
+    ];
+    for &(url, png, wait_s, ticks) in targets {
+        println!(">>> Probing: {url}");
+        let t0 = Instant::now();
+        let (title, pending, css_cnt, img_cnt, _logs, errs, _) =
+            load_and_settle(url, png, 1280, 840, wait_s, ticks, false);
+        println!(
+            "  Title: '{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+            t0.elapsed().as_secs_f32(),
+            errs.len()
+        );
+        for e in errs.iter().take(4) {
+            println!("    [JS ERR] {e}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn run_new_sites_probe() {
+    let targets: &[(&str, &str, u64, usize)] = &[
+        ("https://www.w3.org/Style/CSS/Test/CSS1/current/test5526c.htm", "10_acid1.png", 15, 15),
+        ("https://www.apple.com/", "11_apple.png", 25, 25),
+        ("https://www.rust-lang.org/", "17_rust_lang.png", 20, 15),
+        ("https://css3test.com/", "16_css3test.png", 20, 40),
+        ("https://www.ozon.ru/", "12_ozon.png", 12, 10),
+        ("https://market.yandex.ru/", "13_yandex_market.png", 12, 10),
+        ("https://www.wildberries.ru/", "14_wb.png", 12, 10),
+        ("https://www.avito.ru/", "15_avito.png", 12, 10),
+    ];
+    for &(url, png, wait_s, ticks) in targets {
+        println!(">>> Probing: {url}");
+        let t0 = Instant::now();
+        let (title, pending, css_cnt, img_cnt, _logs, errs, _) =
+            load_and_settle(url, png, 1280, 840, wait_s, ticks, false);
+        println!(
+            "  Title: '{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+            t0.elapsed().as_secs_f32(),
+            errs.len()
+        );
+        for e in errs.iter().take(6) {
+            println!("    [JS ERR] {e}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn run_acid3_only() {
     let t0 = Instant::now();
     let (title, pending, css_cnt, img_cnt, logs, errs, extra) = load_and_settle(
@@ -174,10 +252,18 @@ fn run_visual_and_standards_audit() {
         ("about:wasm", "03_about_wasm.png", 5, 25, false),
         ("about:demo", "04_about_demo.png", 4, 10, false),
         ("https://example.com/", "05_example_com.png", 12, 8, true),
-        ("https://news.ycombinator.com/", "06_hacker_news.png", 15, 10, false),
-        ("https://en.wikipedia.org/wiki/Rust_(programming_language)", "07_wikipedia_rust.png", 20, 10, false),
-        ("http://acid2.acidtests.org/#top", "08_acid2.png", 15, 15, false),
+        ("https://news.ycombinator.com/", "06_hacker_news.png", 15, 12, false),
+        ("https://en.wikipedia.org/wiki/Rust_(programming_language)", "07_wikipedia_rust.png", 20, 15, false),
+        ("http://acid2.acidtests.org/#top", "08_acid2.png", 15, 20, false),
         ("http://acid3.acidtests.org/", "09_acid3.png", 45, 120, false),
+        ("https://www.w3.org/Style/CSS/Test/CSS1/current/test5526c.htm", "10_acid1.png", 15, 15, false),
+        ("https://www.apple.com/", "11_apple.png", 25, 25, false),
+        ("https://www.ozon.ru/", "12_ozon.png", 12, 10, false),
+        ("https://market.yandex.ru/", "13_yandex_market.png", 15, 12, false),
+        ("https://www.wildberries.ru/", "14_wb.png", 12, 10, false),
+        ("https://www.avito.ru/", "15_avito.png", 12, 10, false),
+        ("https://css3test.com/", "16_css3test.png", 25, 50, false),
+        ("https://www.rust-lang.org/", "17_rust_lang.png", 20, 15, false),
     ];
 
     for &(url, png, wait_s, ticks, real_win) in targets {

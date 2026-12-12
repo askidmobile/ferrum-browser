@@ -442,8 +442,8 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
             return Some(LengthVal::Px(num.trim().parse::<f32>().ok()? * factor));
         }
     }
-    // Unitless fallback as px
-    s.parse::<f32>().ok().map(LengthVal::Px)
+    // CSS2.1 §4.3.2: non-zero lengths require a unit (only `0` is valid unitless)
+    None
 }
 
 fn parse_calc_expr(expr: &str, ctx: UnitContext) -> Option<LengthVal> {
@@ -484,7 +484,28 @@ fn parse_calc_expr(expr: &str, ctx: UnitContext) -> Option<LengthVal> {
     }
 
     for (sgn, term) in terms {
-        let t = term.trim().trim_matches(|c| c == '(' || c == ')');
+        let mut t = term.trim();
+        while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+            // Only strip outer parens if they actually match each other
+            let mut d = 0i32;
+            let mut wraps_all = true;
+            for (idx, b) in t.bytes().enumerate() {
+                if b == b'(' {
+                    d += 1;
+                } else if b == b')' {
+                    d -= 1;
+                    if d == 0 && idx + 1 < t.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+            }
+            if wraps_all && d == 0 {
+                t = t[1..t.len() - 1].trim();
+            } else {
+                break;
+            }
+        }
         if let Some((lhs, rhs)) = t.split_once('*') {
             if let Ok(mult) = rhs.trim().parse::<f32>() {
                 add_dim_term(lhs, sgn * mult, ctx, &mut px_total, &mut pct_total)?;
@@ -518,7 +539,22 @@ fn add_dim_term(
     px: &mut f32,
     pct: &mut f32,
 ) -> Option<()> {
-    match parse_single_dim(s, ctx)? {
+    let trimmed = s.trim();
+    let parsed = if let Some(inner) = trimmed
+        .strip_prefix("calc(")
+        .or_else(|| trimmed.strip_prefix("CALC("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        parse_calc_expr(inner, ctx)?
+    } else if let Some(inner) = trimmed
+        .strip_prefix('(')
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        parse_calc_expr(inner, ctx)?
+    } else {
+        parse_single_dim(trimmed, ctx)?
+    };
+    match parsed {
         LengthVal::Px(v) => *px += v * scale,
         LengthVal::Percent(p) => *pct += p * scale,
         LengthVal::Calc { px: a, percent: b } => {

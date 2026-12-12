@@ -1,7 +1,7 @@
 //! Default HTML5 User-Agent Stylesheet for Ferrum Browser.
 
 pub const USER_AGENT_CSS: &str = r#"
-head, title, meta, link, style, script, noscript, template, [hidden] {
+head, title, meta, link, style, script, noscript, noframes, template, [hidden], input[type="hidden"] {
     display: none;
 }
 
@@ -131,5 +131,20 @@ button, input, select, textarea {
 button, input[type="submit"], input[type="button"], input[type="reset"] {
     background-color: #f1f5f9;
     cursor: pointer;
+}
+
+input[type="radio"], input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    padding: 0;
+    margin: 3px;
+    border: 1px solid #64748b;
+    background-color: #ffffff;
+}
+input[type="radio"] {
+    border-radius: 50%;
+}
+input[type="checkbox"] {
+    border-radius: 3px;
 }
 "#;

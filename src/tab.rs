@@ -538,7 +538,35 @@ impl Tab {
                                     .map(|p| p.allows_url("img-src", &final_url, &u))
                                     .unwrap_or(true);
                             if allowed {
-                                image_urls.push((src.to_owned(), u));
+                                if u.scheme == "data" {
+                                    if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                        && let Ok(img) = decode_image(&resp.body)
+                                    {
+                                        self.images.insert(src.to_owned(), img);
+                                    }
+                                } else {
+                                    image_urls.push((src.to_owned(), u));
+                                }
+                            }
+                        }
+                    }
+                }
+                "object" => {
+                    if let Some(data) = el.get_attr("data").filter(|s| !s.trim().is_empty()) {
+                        if let Ok(u) = resolve_base.join(data) {
+                            if u.scheme == "data" {
+                                if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                    && resp
+                                        .content_type()
+                                        .unwrap_or("")
+                                        .to_ascii_lowercase()
+                                        .starts_with("image/")
+                                    && let Ok(img) = decode_image(&resp.body)
+                                {
+                                    self.images.insert(data.to_owned(), img);
+                                }
+                            } else if matches!(u.scheme.as_str(), "http" | "https") {
+                                image_urls.push((data.to_owned(), u));
                             }
                         }
                     }
@@ -928,20 +956,50 @@ impl Tab {
             return;
         };
 
-        // Re-collect live inline `<style>` tags (handles dynamic JS-injected stylesheets!)
-        let mut combined_sheets: Vec<Stylesheet> = self
+        // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
+        let ext_map: HashMap<usize, &Stylesheet> = self
             .external_stylesheets
             .iter()
-            .map(|(_, s)| s.clone())
+            .map(|(ord, s)| (*ord, s))
             .collect();
+        let mut combined_sheets: Vec<Stylesheet> = Vec::new();
+        let mut dom_order = 0usize;
+        let mut used_ext_orders: HashSet<usize> = HashSet::new();
         for nid in js.doc.descendants(js.doc.root()) {
-            if let Some(el) = js.doc.as_element(nid)
-                && el.tag_name == "style"
-            {
+            let Some(el) = js.doc.as_element(nid) else {
+                continue;
+            };
+            if el.tag_name == "style" {
                 let txt = js.doc.text_content(nid);
                 if !txt.trim().is_empty() {
-                    combined_sheets.push(parse_stylesheet(&txt));
+                    dom_order += 1;
+                    let sheet = parse_stylesheet(&txt);
+                    let import_cnt = sheet.imports.len();
+                    combined_sheets.push(sheet);
+                    for _ in 0..import_cnt {
+                        dom_order += 1;
+                        if let Some(s) = ext_map.get(&dom_order) {
+                            combined_sheets.push((*s).clone());
+                            used_ext_orders.insert(dom_order);
+                        }
+                    }
                 }
+            } else if el.tag_name == "link"
+                && el
+                    .get_attr("rel")
+                    .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
+                && el.get_attr("href").is_some()
+            {
+                dom_order += 1;
+                if let Some(s) = ext_map.get(&dom_order) {
+                    combined_sheets.push((*s).clone());
+                    used_ext_orders.insert(dom_order);
+                }
+            }
+        }
+        for (ord, s) in &self.external_stylesheets {
+            if !used_ext_orders.contains(ord) {
+                combined_sheets.push(s.clone());
             }
         }
         self.stylesheets = combined_sheets
@@ -972,28 +1030,60 @@ impl Tab {
             }
         }
 
-        // Fetch CSS `background-image: url(...)` assets (e.g. HN `triangle.svg`, data: URIs)
+        // Fetch CSS `background-image: url(...)` and `mask-image: url(...)` assets
+        // (including `::before` / `::after` icon masks, HN `triangle.svg`, and `data:` URIs)
         let mut pending_bg_fetches: Vec<(String, Url)> = Vec::new();
+        let mut css_img_urls: Vec<String> = Vec::new();
         for st in self.styles.values() {
-            if let Some(ref bg_raw) = st.background_image_url {
-                if self.fetched_bg_urls.len() >= 48 {
-                    break;
+            if let Some(ref u) = st.background_image_url {
+                css_img_urls.push(u.clone());
+            }
+            if let Some(ref u) = st.mask_image_url {
+                css_img_urls.push(u.clone());
+            }
+            if let Some(ref b) = st.before_block {
+                if let Some(ref u) = b.background_image_url {
+                    css_img_urls.push(u.clone());
                 }
-                if !self.images.contains_key(bg_raw) && self.fetched_bg_urls.insert(bg_raw.clone()) {
-                    let parsed = if bg_raw.starts_with("data:") {
-                        Url::parse(bg_raw).ok()
-                    } else {
-                        self.resolve_base_url.join(bg_raw).ok()
-                    };
-                    if let Some(u) = parsed {
-                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
-                            && self
-                                .csp
-                                .as_ref()
-                                .map(|p| p.allows_url("img-src", &self.url, &u))
-                                .unwrap_or(true);
-                        if allowed {
-                            pending_bg_fetches.push((bg_raw.clone(), u));
+                if let Some(ref u) = b.mask_image_url {
+                    css_img_urls.push(u.clone());
+                }
+            }
+            if let Some(ref a) = st.after_block {
+                if let Some(ref u) = a.background_image_url {
+                    css_img_urls.push(u.clone());
+                }
+                if let Some(ref u) = a.mask_image_url {
+                    css_img_urls.push(u.clone());
+                }
+            }
+        }
+        for bg_raw in css_img_urls {
+            if self.fetched_bg_urls.len() >= 96 {
+                break;
+            }
+            if !self.images.contains_key(&bg_raw) && self.fetched_bg_urls.insert(bg_raw.clone()) {
+                let parsed = if bg_raw.starts_with("data:") {
+                    Url::parse(&bg_raw).ok()
+                } else {
+                    self.resolve_base_url.join(&bg_raw).ok()
+                };
+                if let Some(u) = parsed {
+                    let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                        && self
+                            .csp
+                            .as_ref()
+                            .map(|p| p.allows_url("img-src", &self.url, &u))
+                            .unwrap_or(true);
+                    if allowed {
+                        if u.scheme == "data" {
+                            if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                && let Ok(img) = decode_image(&resp.body)
+                            {
+                                self.images.insert(bg_raw, img);
+                            }
+                        } else {
+                            pending_bg_fetches.push((bg_raw, u));
                         }
                     }
                 }
@@ -1085,7 +1175,7 @@ impl Tab {
         if let (Some(nid), Some(lt)) = (target_node, &self.layout)
             && let Some(r) = lt.node_bounds.get(&nid)
         {
-            self.scroll_y = (r.y * self.zoom - 16.0).max(0.0);
+            self.scroll_y = (r.y * self.zoom).max(0.0);
             self.clamp_scroll();
             self.needs_repaint = true;
         }

@@ -50,6 +50,7 @@ impl Affine2D {
 #[derive(Clone)]
 struct SvgStyle {
     fill: Option<[u8; 4]>,
+    fill_rule_evenodd: bool,
     stroke: Option<[u8; 4]>,
     stroke_width: f32,
     opacity: f32,
@@ -60,6 +61,7 @@ impl Default for SvgStyle {
     fn default() -> Self {
         Self {
             fill: Some([0, 0, 0, 255]),
+            fill_rule_evenodd: false,
             stroke: None,
             stroke_width: 1.0,
             opacity: 1.0,
@@ -179,12 +181,23 @@ pub fn decode_svg_sized(
             } else {
                 (0.0, 0.0, base_w, base_h)
             };
-            let sx = (out_w as f32) / vw.max(0.001);
-            let sy = (out_h as f32) / vh.max(0.001);
+            let raw_sx = (out_w as f32) / vw.max(0.001);
+            let raw_sy = (out_h as f32) / vh.max(0.001);
+            let par_none = get_attr(&attrs, "preserveAspectRatio")
+                .map(|v| v.trim().eq_ignore_ascii_case("none"))
+                .unwrap_or(false);
+            let (sx, sy, off_x, off_y) = if par_none {
+                (raw_sx, raw_sy, 0.0, 0.0)
+            } else {
+                let s = raw_sx.min(raw_sy);
+                let ox = ((out_w as f32) - vw * s) * 0.5;
+                let oy = ((out_h as f32) - vh * s) * 0.5;
+                (s, s, ox, oy)
+            };
 
             let mut root_style = apply_style_attrs(&style_stack[0], &attrs, current_color);
             root_style.transform = Affine2D {
-                m: [sx, 0.0, 0.0, sy, -vx * sx, -vy * sy],
+                m: [sx, 0.0, 0.0, sy, off_x - vx * sx, off_y - vy * sy],
             }
             .then(root_style.transform);
             style_stack.push(root_style);
@@ -282,7 +295,7 @@ pub fn decode_svg_sized(
             if let Some(mut fill_col) = style.fill {
                 fill_col[3] = ((fill_col[3] as f32) * style.opacity).round().clamp(0.0, 255.0) as u8;
                 if fill_col[3] > 0 && tag_name != "line" {
-                    rasterize_fill(surface, &tx_paths, fill_col);
+                    rasterize_fill(surface, &tx_paths, fill_col, style.fill_rule_evenodd);
                 }
             }
             if let Some(mut stroke_col) = style.stroke {
@@ -392,6 +405,14 @@ fn apply_style_attrs(
         let kl = k.to_ascii_lowercase();
         match kl.as_str() {
             "fill" => st.fill = parse_svg_paint(v, current_color),
+            "fill-rule" => {
+                let lv = v.trim().to_ascii_lowercase();
+                if lv == "evenodd" {
+                    st.fill_rule_evenodd = true;
+                } else if lv == "nonzero" {
+                    st.fill_rule_evenodd = false;
+                }
+            }
             "stroke" => st.stroke = parse_svg_paint(v, current_color),
             "stroke-width" => {
                 if let Some(w) = parse_svg_len(v) {
@@ -976,8 +997,13 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 4], cov: f32) {
     img.data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-/// 4x vertical supersampled scanline polygon fill (non-zero winding rule).
-fn rasterize_fill(img: &mut RgbaImage, subpaths: &[(Vec<(f32, f32)>, bool)], col: [u8; 4]) {
+/// 4x vertical supersampled scanline polygon fill (supports both `nonzero` and `evenodd` rules).
+fn rasterize_fill(
+    img: &mut RgbaImage,
+    subpaths: &[(Vec<(f32, f32)>, bool)],
+    col: [u8; 4],
+    even_odd: bool,
+) {
     let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut min_y = img.height as f32;
     let mut max_y = 0.0f32;
@@ -1025,13 +1051,19 @@ fn rasterize_fill(img: &mut RgbaImage, subpaths: &[(Vec<(f32, f32)>, bool)], col
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
 
             let mut winding = 0i32;
+            let mut inside = false;
             let mut span_start = 0.0f32;
             for &(x, dir) in &crossings {
-                if winding == 0 {
-                    span_start = x;
-                }
+                let was_inside = inside;
                 winding += dir;
-                if winding == 0 {
+                inside = if even_odd {
+                    (winding & 1) != 0
+                } else {
+                    winding != 0
+                };
+                if !was_inside && inside {
+                    span_start = x;
+                } else if was_inside && !inside {
                     let x0 = span_start.max(0.0);
                     let x1 = x.min(w as f32);
                     if x1 > x0 {

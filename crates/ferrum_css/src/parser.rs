@@ -266,6 +266,10 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
                 quote = None;
             }
         } else {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
             match b {
                 b'"' | b'\'' => quote = Some(b),
                 b'{' => depth += 1,
@@ -357,9 +361,13 @@ pub fn parse_declarations(input: &str) -> Vec<Declaration> {
             let mut val = raw_val.trim();
             let mut important = false;
             if let Some(idx) = val.rfind('!') {
-                if val[idx + 1..].trim().eq_ignore_ascii_case("important") {
+                let after = val[idx + 1..].trim();
+                if after.eq_ignore_ascii_case("important") {
                     important = true;
                     val = val[..idx].trim();
+                } else if !val.contains("url(") && !val.contains('"') && !val.contains('\'') {
+                    // CSS2.1: `!` followed by anything other than `important` invalidates the declaration
+                    continue;
                 }
             }
             if !val.is_empty() {

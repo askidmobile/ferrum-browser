@@ -29,6 +29,7 @@ pub enum Display {
     TableRow,
     TableCell,
     ListItem,
+    Contents,
     None,
 }
 
@@ -197,6 +198,8 @@ pub struct ComputedStyle {
     pub border_right_width: f32,
     pub border_bottom_width: f32,
     pub border_left_width: f32,
+    pub raw_border_width: [f32; 4],
+    pub border_style_none: [bool; 4],
     pub border_top_color: CssColor,
     pub border_right_color: CssColor,
     pub border_bottom_color: CssColor,
@@ -207,13 +210,18 @@ pub struct ComputedStyle {
     pub background_gradient: Option<LinearGradient>,
     pub background_image_url: Option<String>,
     pub background_no_repeat: bool,
+    pub background_fixed: bool,
     pub background_size_fit: bool,
     pub background_pos_x: BgPos,
     pub background_pos_y: BgPos,
     pub has_mask_image: bool,
+    pub mask_image_url: Option<String>,
     pub box_shadows: Vec<BoxShadow>,
     pub text_shadow: Option<(f32, f32, CssColor)>,
     pub vertical_align_px: f32,
+    pub vertical_align_bottom: bool,
+    pub transform_tx: LengthVal,
+    pub transform_ty: LengthVal,
 
     pub color: CssColor,
     pub opacity: f32,
@@ -245,6 +253,7 @@ pub struct ComputedStyle {
 
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_auto_fit_min: Option<f32>,
+    pub grid_auto_flow_column: bool,
     pub grid_template_areas: Vec<Vec<String>>,
     pub grid_area: Option<String>,
     pub grid_column: Option<(usize, usize)>,
@@ -260,6 +269,8 @@ pub struct ComputedStyle {
     pub before_out_of_flow: bool,
     pub after_out_of_flow: bool,
     pub after_positioned: Option<Box<PositionedPseudo>>,
+    pub before_block: Option<Box<ComputedStyle>>,
+    pub after_block: Option<Box<ComputedStyle>>,
     pub cursor_pointer: bool,
     pub cursor: String,
     pub custom_props: HashMap<String, String>,
@@ -301,6 +312,8 @@ impl Default for ComputedStyle {
             border_right_width: 0.0,
             border_bottom_width: 0.0,
             border_left_width: 0.0,
+            raw_border_width: [3.0; 4],
+            border_style_none: [true; 4],
             border_top_color: CssColor::BLACK,
             border_right_color: CssColor::BLACK,
             border_bottom_color: CssColor::BLACK,
@@ -311,13 +324,18 @@ impl Default for ComputedStyle {
             background_gradient: None,
             background_image_url: None,
             background_no_repeat: false,
+            background_fixed: false,
             background_size_fit: false,
             background_pos_x: BgPos::Ratio(0.0),
             background_pos_y: BgPos::Ratio(0.0),
             has_mask_image: false,
+            mask_image_url: None,
             box_shadows: Vec::new(),
             text_shadow: None,
             vertical_align_px: 0.0,
+            vertical_align_bottom: false,
+            transform_tx: LengthVal::zero(),
+            transform_ty: LengthVal::zero(),
 
             color: CssColor::rgb(24, 24, 27),
             opacity: 1.0,
@@ -349,6 +367,7 @@ impl Default for ComputedStyle {
 
             grid_template_columns: Vec::new(),
             grid_auto_fit_min: None,
+            grid_auto_flow_column: false,
             grid_template_areas: Vec::new(),
             grid_area: None,
             grid_column: None,
@@ -357,13 +376,15 @@ impl Default for ComputedStyle {
 
             list_style_type: ListStyleType::Disc,
             border_collapse: false,
-            border_spacing: 2.0,
+            border_spacing: 0.0,
 
             before_content: None,
             after_content: None,
             before_out_of_flow: false,
             after_out_of_flow: false,
             after_positioned: None,
+            before_block: None,
+            after_block: None,
             cursor_pointer: false,
             cursor: String::from("auto"),
             custom_props: HashMap::new(),
@@ -719,12 +740,22 @@ fn compute_node_recursive<'a, 'b>(
 
     // Pass C: Apply all cascaded declarations
     let mut after_pos_decl: Option<PositionedPseudo> = None;
+    let mut before_decls: Vec<(&str, String)> = Vec::new();
+    let mut after_decls: Vec<(&str, String)> = Vec::new();
     for m in &matched {
         if m.decl.property.starts_with("--") {
             continue;
         }
         let val = substitute_css_vars(&m.decl.value, &style.custom_props, 0);
         if let Some(pe) = m.pseudo_el {
+            match pe {
+                PseudoElement::Before => {
+                    before_decls.push((m.decl.property.as_str(), val.trim().to_owned()));
+                }
+                PseudoElement::After => {
+                    after_decls.push((m.decl.property.as_str(), val.trim().to_owned()));
+                }
+            }
             if m.decl.property == "content" {
                 let parsed = parse_pseudo_content(&val);
                 match pe {
@@ -823,11 +854,34 @@ fn compute_node_recursive<'a, 'b>(
             &mut explicit_line_height_ratio,
         );
     }
+    finalize_border_widths(&mut style);
     if style.after_out_of_flow
         && let Some(ap) = after_pos_decl
         && !ap.content.is_empty()
     {
         style.after_positioned = Some(Box::new(ap));
+    }
+    if style.before_content.is_some() && !before_decls.is_empty() {
+        let mut bst = ComputedStyle::inherit_from(&style);
+        let mut blh = None;
+        for (prop, val) in &before_decls {
+            apply_declaration(&mut bst, &style, prop, val, unit_ctx, unit_ctx, &mut blh);
+        }
+        finalize_border_widths(&mut bst);
+        if bst.display == Display::Block || bst.mask_image_url.is_some() {
+            style.before_block = Some(Box::new(bst));
+        }
+    }
+    if style.after_content.is_some() && !after_decls.is_empty() && !style.after_out_of_flow {
+        let mut ast = ComputedStyle::inherit_from(&style);
+        let mut alh = None;
+        for (prop, val) in &after_decls {
+            apply_declaration(&mut ast, &style, prop, val, unit_ctx, unit_ctx, &mut alh);
+        }
+        finalize_border_widths(&mut ast);
+        if ast.display == Display::Block || ast.mask_image_url.is_some() {
+            style.after_block = Some(Box::new(ast));
+        }
     }
 
     if let Some(ratio) = explicit_line_height_ratio {
@@ -1041,9 +1095,38 @@ fn apply_declaration(
         match prop {
             "color" => st.color = parent.color,
             "background-color" => st.background_color = parent.background_color,
+            "background" => {
+                st.background_color = parent.background_color;
+                st.background_gradient = parent.background_gradient.clone();
+                st.background_image_url = parent.background_image_url.clone();
+                st.background_no_repeat = parent.background_no_repeat;
+                st.background_fixed = parent.background_fixed;
+                st.background_pos_x = parent.background_pos_x;
+                st.background_pos_y = parent.background_pos_y;
+            }
+            "float" => st.float = parent.float,
+            "clear" => st.clear = parent.clear,
+            "display" => st.display = parent.display,
+            "position" => st.position = parent.position,
+            "border-top-color" => st.border_top_color = parent.border_top_color,
+            "border-right-color" => st.border_right_color = parent.border_right_color,
+            "border-bottom-color" => st.border_bottom_color = parent.border_bottom_color,
+            "border-left-color" => st.border_left_color = parent.border_left_color,
+            "border-color" => {
+                st.border_top_color = parent.border_top_color;
+                st.border_right_color = parent.border_right_color;
+                st.border_bottom_color = parent.border_bottom_color;
+                st.border_left_color = parent.border_left_color;
+            }
             "font-family" => st.font_family = parent.font_family.clone(),
             "font-weight" => st.font_weight = parent.font_weight,
             "font-style" => st.italic = parent.italic,
+            "line-height" => {
+                st.line_height = parent.line_height;
+                *line_height_ratio = None;
+            }
+            "text-align" => st.text_align = parent.text_align,
+            "visibility" => st.visibility_hidden = parent.visibility_hidden,
             "font" => {
                 st.font_family = parent.font_family.clone();
                 st.font_size = parent.font_size;
@@ -1064,7 +1147,8 @@ fn apply_declaration(
             st.display = match val.to_ascii_lowercase().as_str() {
                 "none" => Display::None,
                 "block" | "flow-root" => Display::Block,
-                "inline" | "contents" => Display::Inline,
+                "inline" => Display::Inline,
+                "contents" => Display::Contents,
                 "inline-block" => Display::InlineBlock,
                 "flex" | "-webkit-box" | "-webkit-flex" => Display::Flex,
                 "inline-flex" => Display::InlineFlex,
@@ -1096,24 +1180,34 @@ fn apply_declaration(
                 _ => st.position,
             };
         }
-        "top" => {
+        "top" | "inset-block-start" => {
             if let Some(l) = parse_length(val, ctx) {
                 st.top = l;
             }
         }
-        "right" => {
+        "right" | "inset-inline-end" => {
             if let Some(l) = parse_length(val, ctx) {
                 st.right = l;
             }
         }
-        "bottom" => {
+        "bottom" | "inset-block-end" => {
             if let Some(l) = parse_length(val, ctx) {
                 st.bottom = l;
             }
         }
-        "left" => {
+        "left" | "inset-inline-start" => {
             if let Some(l) = parse_length(val, ctx) {
                 st.left = l;
+            }
+        }
+        "transform" => {
+            if val.eq_ignore_ascii_case("none") {
+                st.transform_tx = LengthVal::zero();
+                st.transform_ty = LengthVal::zero();
+            } else {
+                let (tx, ty) = parse_transform_translate(val, ctx);
+                st.transform_tx = tx;
+                st.transform_ty = ty;
             }
         }
         "inset" => {
@@ -1143,6 +1237,7 @@ fn apply_declaration(
                 "left" | "inline-start" => FloatMode::Left,
                 "right" | "inline-end" => FloatMode::Right,
                 "none" => FloatMode::None,
+                "inherit" => parent.float,
                 _ => st.float,
             };
         }
@@ -1269,16 +1364,35 @@ fn apply_declaration(
                 st.padding_left = l;
             }
         }
+        "padding-inline" => {
+            let parts: Vec<LengthVal> = split_top_level_spaces(val)
+                .into_iter()
+                .filter_map(|p| parse_length(p, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                st.padding_left = first;
+                st.padding_right = parts.get(1).copied().unwrap_or(first);
+            }
+        }
+        "padding-block" => {
+            let parts: Vec<LengthVal> = split_top_level_spaces(val)
+                .into_iter()
+                .filter_map(|p| parse_length(p, ctx))
+                .collect();
+            if let Some(&first) = parts.first() {
+                st.padding_top = first;
+                st.padding_bottom = parts.get(1).copied().unwrap_or(first);
+            }
+        }
         "mask-image" | "-webkit-mask-image" | "mask" | "-webkit-mask" => {
             let low = val.trim().to_ascii_lowercase();
             st.has_mask_image = low != "none" && (low.contains("url(") || low.contains("gradient("));
+            st.mask_image_url = if low == "none" { None } else { extract_css_url(val) };
         }
         "border" => {
-            let (w, col) = parse_border_shorthand(val, ctx, cc, dark);
-            st.border_top_width = w;
-            st.border_right_width = w;
-            st.border_bottom_width = w;
-            st.border_left_width = w;
+            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            st.raw_border_width = [raw_w; 4];
+            st.border_style_none = [is_none; 4];
             let c = col.unwrap_or(cc);
             st.border_top_color = c;
             st.border_right_color = c;
@@ -1286,23 +1400,27 @@ fn apply_declaration(
             st.border_left_color = c;
         }
         "border-top" => {
-            let (w, col) = parse_border_shorthand(val, ctx, cc, dark);
-            st.border_top_width = w;
+            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            st.raw_border_width[0] = raw_w;
+            st.border_style_none[0] = is_none;
             st.border_top_color = col.unwrap_or(cc);
         }
         "border-right" => {
-            let (w, col) = parse_border_shorthand(val, ctx, cc, dark);
-            st.border_right_width = w;
+            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            st.raw_border_width[1] = raw_w;
+            st.border_style_none[1] = is_none;
             st.border_right_color = col.unwrap_or(cc);
         }
         "border-bottom" => {
-            let (w, col) = parse_border_shorthand(val, ctx, cc, dark);
-            st.border_bottom_width = w;
+            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            st.raw_border_width[2] = raw_w;
+            st.border_style_none[2] = is_none;
             st.border_bottom_color = col.unwrap_or(cc);
         }
         "border-left" => {
-            let (w, col) = parse_border_shorthand(val, ctx, cc, dark);
-            st.border_left_width = w;
+            let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
+            st.raw_border_width[3] = raw_w;
+            st.border_style_none[3] = is_none;
             st.border_left_color = col.unwrap_or(cc);
         }
         "border-width" => {
@@ -1310,31 +1428,28 @@ fn apply_declaration(
                 .into_iter()
                 .filter_map(|p| parse_border_width_token(p, ctx))
                 .collect();
-            if let Some([t, r, b, l]) = expand_box_4(&parts) {
-                st.border_top_width = t;
-                st.border_right_width = r;
-                st.border_bottom_width = b;
-                st.border_left_width = l;
+            if let Some(ws) = expand_box_4(&parts) {
+                st.raw_border_width = ws;
             }
         }
         "border-top-width" => {
             if let Some(w) = parse_border_width_token(val, ctx) {
-                st.border_top_width = w;
+                st.raw_border_width[0] = w;
             }
         }
         "border-right-width" => {
             if let Some(w) = parse_border_width_token(val, ctx) {
-                st.border_right_width = w;
+                st.raw_border_width[1] = w;
             }
         }
         "border-bottom-width" => {
             if let Some(w) = parse_border_width_token(val, ctx) {
-                st.border_bottom_width = w;
+                st.raw_border_width[2] = w;
             }
         }
         "border-left-width" => {
             if let Some(w) = parse_border_width_token(val, ctx) {
-                st.border_left_width = w;
+                st.raw_border_width[3] = w;
             }
         }
         "border-color" => {
@@ -1350,31 +1465,45 @@ fn apply_declaration(
             }
         }
         "border-top-color" => {
-            if let Some(c) = parse_color_themed(val, cc, dark) {
+            if val.eq_ignore_ascii_case("inherit") {
+                st.border_top_color = parent.border_top_color;
+            } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_top_color = c;
             }
         }
         "border-right-color" => {
-            if let Some(c) = parse_color_themed(val, cc, dark) {
+            if val.eq_ignore_ascii_case("inherit") {
+                st.border_right_color = parent.border_right_color;
+            } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_right_color = c;
             }
         }
         "border-bottom-color" => {
-            if let Some(c) = parse_color_themed(val, cc, dark) {
+            if val.eq_ignore_ascii_case("inherit") {
+                st.border_bottom_color = parent.border_bottom_color;
+            } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_bottom_color = c;
             }
         }
         "border-left-color" => {
-            if let Some(c) = parse_color_themed(val, cc, dark) {
+            if val.eq_ignore_ascii_case("inherit") {
+                st.border_left_color = parent.border_left_color;
+            } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_left_color = c;
             }
         }
         "border-style" => {
-            if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("hidden") {
-                st.border_top_width = 0.0;
-                st.border_right_width = 0.0;
-                st.border_bottom_width = 0.0;
-                st.border_left_width = 0.0;
+            let parts: Vec<bool> = split_top_level_spaces(val)
+                .into_iter()
+                .filter_map(|p| match p.to_ascii_lowercase().as_str() {
+                    "none" | "hidden" => Some(true),
+                    "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset"
+                    | "outset" => Some(false),
+                    _ => None,
+                })
+                .collect();
+            if let Some(flags) = expand_box_4(&parts) {
+                st.border_style_none = flags;
             }
         }
         "border-radius" => {
@@ -1443,18 +1572,47 @@ fn apply_declaration(
             let low = val.trim().to_ascii_lowercase();
             st.background_size_fit = low != "auto" && !low.is_empty();
         }
+        "background-attachment" => {
+            st.background_fixed = val.trim().eq_ignore_ascii_case("fixed");
+        }
         "background" => {
             if val.eq_ignore_ascii_case("none") || val.eq_ignore_ascii_case("transparent") {
                 st.background_color = CssColor::TRANSPARENT;
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_no_repeat = false;
+                st.background_fixed = false;
                 st.background_pos_x = BgPos::Ratio(0.0);
                 st.background_pos_y = BgPos::Ratio(0.0);
             } else {
+                // CSS2.1 §14.2.1: reject `background:` shorthand containing >1 color (e.g. `background: red pink`)
+                let toks = split_top_level_spaces(val);
+                let mut found_color: Option<CssColor> = None;
+                let mut color_count = 0usize;
+                for tok in &toks {
+                    if let Some(c) = parse_color_themed(tok, cc, dark) {
+                        found_color = Some(c);
+                        color_count += 1;
+                    }
+                }
+                if color_count > 1 {
+                    return;
+                }
+                // Shorthand resets unspecified sub-properties to initial values
+                st.background_color = CssColor::TRANSPARENT;
+                st.background_gradient = None;
+                st.background_image_url = None;
+                st.background_no_repeat = false;
+                st.background_fixed = false;
+                st.background_pos_x = BgPos::Ratio(0.0);
+                st.background_pos_y = BgPos::Ratio(0.0);
+
                 let low = val.to_ascii_lowercase();
                 if low.contains("no-repeat") {
                     st.background_no_repeat = true;
+                }
+                if toks.iter().any(|t| t.eq_ignore_ascii_case("fixed")) {
+                    st.background_fixed = true;
                 }
                 if let Some(u) = extract_css_url(val) {
                     st.background_image_url = Some(u);
@@ -1464,13 +1622,8 @@ fn apply_declaration(
                     st.background_gradient = Some(grad);
                 } else if let Some(c) = parse_color_themed(val, cc, dark) {
                     st.background_color = c;
-                    st.background_gradient = None;
-                } else {
-                    for tok in split_top_level_spaces(val) {
-                        if let Some(c) = parse_color_themed(tok, cc, dark) {
-                            st.background_color = c;
-                        }
-                    }
+                } else if let Some(c) = found_color {
+                    st.background_color = c;
                 }
             }
         }
@@ -1482,6 +1635,7 @@ fn apply_declaration(
         }
         "vertical-align" => {
             let low = val.trim().to_ascii_lowercase();
+            st.vertical_align_bottom = low == "bottom" || low == "text-bottom";
             if matches!(low.as_str(), "baseline" | "sub" | "super" | "top" | "text-top" | "middle" | "bottom" | "text-bottom") {
                 st.vertical_align_px = 0.0;
             } else if let Some(px) = parse_px(val, ctx) {
@@ -1540,11 +1694,13 @@ fn apply_declaration(
             }
         }
         "font-family" => {
-            if let Some(first) = val.split(',').next() {
-                let clean = first.trim().trim_matches(|c| c == '"' || c == '\'');
-                if !clean.is_empty() {
-                    st.font_family = clean.to_owned();
-                }
+            let cleaned: Vec<&str> = val
+                .split(',')
+                .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\''))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !cleaned.is_empty() {
+                st.font_family = cleaned.join(", ");
             }
         }
         "font-weight" => {
@@ -1743,6 +1899,9 @@ fn apply_declaration(
             st.grid_template_columns = tracks;
             st.grid_auto_fit_min = auto_min;
         }
+        "grid-auto-flow" => {
+            st.grid_auto_flow_column = val.to_ascii_lowercase().contains("column");
+        }
         "grid-template-areas" => {
             if val.eq_ignore_ascii_case("none") {
                 st.grid_template_areas.clear();
@@ -1915,13 +2074,20 @@ fn parse_border_width_token(s: &str, ctx: UnitContext) -> Option<f32> {
     }
 }
 
-fn parse_border_shorthand(
+fn finalize_border_widths(st: &mut ComputedStyle) {
+    st.border_top_width = if st.border_style_none[0] { 0.0 } else { st.raw_border_width[0] };
+    st.border_right_width = if st.border_style_none[1] { 0.0 } else { st.raw_border_width[1] };
+    st.border_bottom_width = if st.border_style_none[2] { 0.0 } else { st.raw_border_width[2] };
+    st.border_left_width = if st.border_style_none[3] { 0.0 } else { st.raw_border_width[3] };
+}
+
+fn parse_border_shorthand_full(
     val: &str,
     ctx: UnitContext,
     current_color: CssColor,
     dark_mode: bool,
-) -> (f32, Option<CssColor>) {
-    let mut width = 1.0f32;
+) -> (f32, bool, Option<CssColor>) {
+    let mut width = 3.0f32; // CSS initial `border-width: medium` (3px)
     let mut style_none = false;
     let mut has_visible_style = false;
     let mut color = None;
@@ -1941,11 +2107,8 @@ fn parse_border_shorthand(
             color = Some(c);
         }
     }
-    if style_none || !has_visible_style {
-        (0.0, color)
-    } else {
-        (width, color)
-    }
+    let is_none = style_none || !has_visible_style;
+    (width, is_none, color)
 }
 
 enum FontLineHeight {
@@ -2057,12 +2220,16 @@ fn parse_font_shorthand(
     };
 
     let fam_joined = toks[i..].join(" ");
-    let font_family = fam_joined
+    let cleaned_fams: Vec<&str> = fam_joined
         .split(',')
-        .next()
         .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\''))
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .collect();
+    let font_family = if cleaned_fams.is_empty() {
+        None
+    } else {
+        Some(cleaned_fams.join(", "))
+    };
 
     Some(ParsedFontShorthand {
         italic,
@@ -2071,6 +2238,73 @@ fn parse_font_shorthand(
         line_height,
         font_family,
     })
+}
+
+fn parse_transform_translate(val: &str, ctx: UnitContext) -> (LengthVal, LengthVal) {
+    let mut tx = LengthVal::zero();
+    let mut ty = LengthVal::zero();
+    let lower = val.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(rel) = lower[i..].find("translate") {
+            let start = i + rel;
+            let after_kw = start + "translate".len();
+            let Some(paren_rel) = lower[after_kw..].find('(') else {
+                break;
+            };
+            let kind = &lower[after_kw..after_kw + paren_rel];
+            let arg_start = after_kw + paren_rel + 1;
+            let mut depth = 1i32;
+            let mut end = arg_start;
+            while end < bytes.len() {
+                if bytes[end] == b'(' {
+                    depth += 1;
+                } else if bytes[end] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                end += 1;
+            }
+            let inner = &val[arg_start..end];
+            let args: Vec<&str> = inner.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            match kind {
+                "x" => {
+                    if let Some(&a0) = args.first()
+                        && let Some(l) = parse_length(a0, ctx)
+                    {
+                        tx = l;
+                    }
+                }
+                "y" => {
+                    if let Some(&a0) = args.first()
+                        && let Some(l) = parse_length(a0, ctx)
+                    {
+                        ty = l;
+                    }
+                }
+                "" | "3d" => {
+                    if let Some(&a0) = args.first()
+                        && let Some(l) = parse_length(a0, ctx)
+                    {
+                        tx = l;
+                    }
+                    if let Some(&a1) = args.get(1)
+                        && let Some(l) = parse_length(a1, ctx)
+                    {
+                        ty = l;
+                    }
+                }
+                _ => {}
+            }
+            i = (end + 1).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    (tx, ty)
 }
 
 fn parse_background_pos_tokens(

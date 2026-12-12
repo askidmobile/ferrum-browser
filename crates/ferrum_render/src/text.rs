@@ -31,6 +31,7 @@ struct GlyphCacheKey {
 pub struct FontSystem {
     fonts: Vec<TrueTypeFont>,
     slot_map: HashMap<FontKey, Option<u16>>,
+    named_slot_map: HashMap<(&'static str, bool, bool), Option<u16>>,
     custom_fonts: HashMap<String, u16>,
     symbol_slot: Option<Option<u16>>,
     cjk_slot: Option<Option<u16>>,
@@ -48,6 +49,7 @@ impl FontSystem {
         Self {
             fonts: Vec::new(),
             slot_map: HashMap::new(),
+            named_slot_map: HashMap::new(),
             custom_fonts: HashMap::new(),
             symbol_slot: None,
             cjk_slot: None,
@@ -89,13 +91,78 @@ impl FontSystem {
         false
     }
 
-    fn resolve_slot(&mut self, family: &str, weight: u16, italic: bool) -> Option<u16> {
-        let clean_fam = family.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
-        if let Some(&slot) = self.custom_fonts.get(&clean_fam) {
-            return Some(slot);
+    fn map_known_system_face(name_lower: &str) -> Option<&'static str> {
+        match name_lower {
+            "verdana" => Some("Verdana"),
+            "georgia" => Some("Georgia"),
+            "times" | "times new roman" => Some("Times New Roman"),
+            "arial" | "helvetica" | "helvetica neue" => Some("Arial"),
+            "segoe ui" | "-apple-system" | "blinkmacsystemfont" | "sf pro display"
+            | "sf pro text" | "inter" | "roboto" => Some("Segoe UI"),
+            "tahoma" | "geneva" => Some("Tahoma"),
+            "trebuchet ms" => Some("Trebuchet MS"),
+            "cambria" => Some("Cambria"),
+            "calibri" => Some("Calibri"),
+            "consolas" | "menlo" | "monaco" | "sf mono" | "fira code" => Some("Consolas"),
+            "courier" | "courier new" => Some("Courier New"),
+            _ => None,
         }
-        let generic = Self::classify_family(family);
+    }
+
+    fn load_named_slot(&mut self, face: &'static str, bold: bool, italic: bool) -> Option<u16> {
+        let key = (face, bold, italic);
+        if let Some(&cached) = self.named_slot_map.get(&key) {
+            return cached;
+        }
+        let mut loaded = None;
+        if let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic)
+            && let Ok(ttf) = TrueTypeFont::from_bytes(bytes)
+        {
+            let slot = self.fonts.len() as u16;
+            self.fonts.push(ttf);
+            loaded = Some(slot);
+        }
+        self.named_slot_map.insert(key, loaded);
+        loaded
+    }
+
+    fn resolve_slot(&mut self, family: &str, weight: u16, italic: bool) -> Option<u16> {
         let bold = weight >= 600;
+        // Walk the CSS `font-family` fallback stack in priority order
+        let mut fallback_generic: Option<GenericFamily> = None;
+        for raw_part in family.split(',') {
+            let clean = raw_part
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(&slot) = self.custom_fonts.get(&clean) {
+                return Some(slot);
+            }
+            if let Some(sys_face) = Self::map_known_system_face(&clean) {
+                if let Some(slot) = self.load_named_slot(sys_face, bold, italic) {
+                    return Some(slot);
+                }
+            }
+            match clean.as_str() {
+                "serif" => {
+                    fallback_generic = Some(GenericFamily::Serif);
+                    break;
+                }
+                "sans-serif" | "system-ui" | "ui-sans-serif" => {
+                    fallback_generic = Some(GenericFamily::SansSerif);
+                    break;
+                }
+                "monospace" | "ui-monospace" => {
+                    fallback_generic = Some(GenericFamily::Monospace);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let generic = fallback_generic.unwrap_or_else(|| Self::classify_family(family));
         let key = FontKey {
             generic,
             bold,

@@ -91,6 +91,7 @@ pub struct LayoutNode {
     pub text_runs: Vec<TextRun>,
     pub list_marker: Option<(f32, f32, String)>,
     pub is_fixed: bool,
+    pub rel_dy: f32,
 }
 
 impl LayoutNode {
@@ -104,6 +105,7 @@ impl LayoutNode {
             text_runs: Vec::new(),
             list_marker: None,
             is_fixed,
+            rel_dy: 0.0,
         }
     }
 

@@ -2355,6 +2355,11 @@ impl JsRuntime {
                                 .unwrap_or(false)
                             || self.has_prop_on_chain(oid, &key)
                     }
+                    ObjectKind::DomStyle(_) => {
+                        key == "cssText"
+                            || crate::web_apis::is_supported_css_prop(&key)
+                            || self.has_prop_on_chain(oid, &key)
+                    }
                     _ => self.has_prop_on_chain(oid, &key),
                 };
                 JsVal::Bool(exists)
@@ -2852,7 +2857,33 @@ impl JsRuntime {
 
         // `Object` & `Object.prototype`
         let op = self.object_proto;
-        self.set_native_method(op, "toString", |_, _, _| Ok(JsVal::str("[object Object]")));
+        self.set_native_method(op, "toString", |rt, this, _| {
+            let tag = match &this {
+                JsVal::Undefined => "Undefined",
+                JsVal::Null => "Null",
+                JsVal::Bool(_) => "Boolean",
+                JsVal::Number(_) => "Number",
+                JsVal::Str(_) => "String",
+                JsVal::Object(oid) => match &rt.heap[oid.0].kind {
+                    ObjectKind::Array(_) => "Array",
+                    ObjectKind::Function(_) => "Function",
+                    ObjectKind::Map(_) => "Map",
+                    ObjectKind::Set(_) => "Set",
+                    ObjectKind::Promise { .. } => "Promise",
+                    ObjectKind::ArrayBuffer(_) => "ArrayBuffer",
+                    ObjectKind::DomStyle(_) => "CSSStyleDeclaration",
+                    ObjectKind::DomNode(_) => "HTMLElement",
+                    _ => {
+                        if rt.heap[oid.0].props.contains_key("__regex_source") {
+                            "RegExp"
+                        } else {
+                            "Object"
+                        }
+                    }
+                },
+            };
+            Ok(JsVal::str(format!("[object {tag}]")))
+        });
         self.set_native_method(op, "hasOwnProperty", |rt, this, args| {
             let k = args
                 .first()
@@ -2924,9 +2955,191 @@ impl JsRuntime {
                 Some(JsVal::Null) => None,
                 _ => Some(rt.object_proto),
             };
-            Ok(JsVal::Object(rt.alloc_obj(proto, ObjectKind::Ordinary)))
+            let created = rt.alloc_obj(proto, ObjectKind::Ordinary);
+            if let Some(JsVal::Object(props_id)) = args.get(1) {
+                let keys = rt.enumerable_keys(&JsVal::Object(*props_id));
+                for k in keys {
+                    if let Ok(JsVal::Object(desc_id)) = rt.get_prop(&JsVal::Object(*props_id), &k)
+                        && let Ok(val) = rt.get_prop(&JsVal::Object(desc_id), "value")
+                    {
+                        let _ = rt.set_prop(&JsVal::Object(created), &k, val);
+                    }
+                }
+            }
+            Ok(JsVal::Object(created))
+        });
+        self.set_native_method(obj_ctor, "defineProperty", |rt, _, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(desc_id)) = args.get(2) {
+                let desc_val = JsVal::Object(*desc_id);
+                let has_val = rt.heap[desc_id.0].props.contains_key("value");
+                if has_val {
+                    let v = rt.get_prop(&desc_val, "value")?;
+                    rt.set_prop(&target, &key, v)?;
+                } else if let Ok(JsVal::Object(getter)) = rt.get_prop(&desc_val, "get") {
+                    if let Ok(v) = rt.call_function(getter, target.clone(), &[]) {
+                        let _ = rt.set_prop(&target, &key, v);
+                    }
+                }
+            }
+            Ok(target)
+        });
+        self.set_native_method(obj_ctor, "defineProperties", |rt, _, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            if let Some(JsVal::Object(props_id)) = args.get(1) {
+                let keys = rt.enumerable_keys(&JsVal::Object(*props_id));
+                for k in keys {
+                    if let Ok(JsVal::Object(desc_id)) = rt.get_prop(&JsVal::Object(*props_id), &k) {
+                        let desc_val = JsVal::Object(desc_id);
+                        if rt.heap[desc_id.0].props.contains_key("value") {
+                            let v = rt.get_prop(&desc_val, "value")?;
+                            let _ = rt.set_prop(&target, &k, v);
+                        } else if let Ok(JsVal::Object(getter)) = rt.get_prop(&desc_val, "get")
+                            && let Ok(v) = rt.call_function(getter, target.clone(), &[])
+                        {
+                            let _ = rt.set_prop(&target, &k, v);
+                        }
+                    }
+                }
+            }
+            Ok(target)
+        });
+        self.set_native_method(obj_ctor, "getOwnPropertyNames", |rt, _, args| {
+            let target = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let mut out: Vec<JsVal> = Vec::new();
+            if let JsVal::Object(oid) = target {
+                if let ObjectKind::Array(ref elems) = rt.heap[oid.0].kind {
+                    for i in 0..elems.len() {
+                        out.push(JsVal::str(i.to_string()));
+                    }
+                    out.push(JsVal::str("length"));
+                }
+                let keys: Vec<String> = rt.heap[oid.0].props.keys().cloned().collect();
+                for k in keys {
+                    out.push(JsVal::str(k));
+                }
+            }
+            Ok(JsVal::Object(rt.alloc_array(out)))
+        });
+        self.set_native_method(obj_ctor, "getOwnPropertyDescriptor", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first()
+                && rt.heap[oid.0].props.contains_key(&key)
+            {
+                let val = rt.get_prop(&JsVal::Object(*oid), &key)?;
+                let d = rt.alloc_plain_obj();
+                rt.set_prop_raw(d, "value", val);
+                rt.set_prop_raw(d, "writable", JsVal::Bool(true));
+                rt.set_prop_raw(d, "enumerable", JsVal::Bool(true));
+                rt.set_prop_raw(d, "configurable", JsVal::Bool(true));
+                return Ok(JsVal::Object(d));
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_native_method(obj_ctor, "getOwnPropertySymbols", |rt, _, _| {
+            Ok(JsVal::Object(rt.alloc_array(Vec::new())))
+        });
+        self.set_native_method(obj_ctor, "freeze", |_, _, args| {
+            Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
+        });
+        self.set_native_method(obj_ctor, "seal", |_, _, args| {
+            Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
+        });
+        self.set_native_method(obj_ctor, "preventExtensions", |_, _, args| {
+            Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
+        });
+        self.set_native_method(obj_ctor, "isFrozen", |_, _, _| Ok(JsVal::Bool(false)));
+        self.set_native_method(obj_ctor, "isSealed", |_, _, _| Ok(JsVal::Bool(false)));
+        self.set_native_method(obj_ctor, "isExtensible", |_, _, _| Ok(JsVal::Bool(true)));
+        self.set_native_method(obj_ctor, "getPrototypeOf", |rt, _, args| {
+            if let Some(JsVal::Object(oid)) = args.first() {
+                return Ok(rt.heap[oid.0]
+                    .proto
+                    .map(JsVal::Object)
+                    .unwrap_or(JsVal::Null));
+            }
+            Ok(JsVal::Null)
+        });
+        self.set_native_method(obj_ctor, "setPrototypeOf", |rt, _, args| {
+            if let Some(JsVal::Object(oid)) = args.first() {
+                let p = match args.get(1) {
+                    Some(JsVal::Object(pid)) => Some(*pid),
+                    _ => None,
+                };
+                rt.heap[oid.0].proto = p;
+                return Ok(JsVal::Object(*oid));
+            }
+            Ok(JsVal::Undefined)
+        });
+        self.set_native_method(obj_ctor, "hasOwn", |rt, _, args| {
+            let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                return Ok(JsVal::Bool(rt.heap[oid.0].props.contains_key(&key)));
+            }
+            Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(obj_ctor, "is", |_, _, args| {
+            let a = args.first().cloned().unwrap_or(JsVal::Undefined);
+            let b = args.get(1).cloned().unwrap_or(JsVal::Undefined);
+            let same = match (&a, &b) {
+                (JsVal::Number(x), JsVal::Number(y)) => {
+                    if x.is_nan() && y.is_nan() {
+                        true
+                    } else if *x == 0.0 && *y == 0.0 {
+                        x.is_sign_positive() == y.is_sign_positive()
+                    } else {
+                        x == y
+                    }
+                }
+                _ => a.strict_eq(&b),
+            };
+            Ok(JsVal::Bool(same))
+        });
+        self.set_native_method(obj_ctor, "fromEntries", |rt, _, args| {
+            let out = rt.alloc_plain_obj();
+            if let Some(JsVal::Object(oid)) = args.first() {
+                let elems = match &rt.heap[oid.0].kind {
+                    ObjectKind::Array(v) => v.clone(),
+                    _ => Vec::new(),
+                };
+                for pair in elems {
+                    if let JsVal::Object(pid) = pair {
+                        let k = rt
+                            .get_prop(&JsVal::Object(pid), "0")
+                            .map(|v| rt.val_to_string(&v))
+                            .unwrap_or_default();
+                        let v = rt
+                            .get_prop(&JsVal::Object(pid), "1")
+                            .unwrap_or(JsVal::Undefined);
+                        let _ = rt.set_prop(&JsVal::Object(out), &k, v);
+                    }
+                }
+            }
+            Ok(JsVal::Object(out))
         });
         self.set_global("Object", JsVal::Object(obj_ctor));
+
+        // `Function` constructor
+        let fn_ctor = self.alloc_native_fn("Function", |rt, _, args| {
+            let body = args
+                .last()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            let params: Vec<String> = if args.len() > 1 {
+                args[..args.len() - 1]
+                    .iter()
+                    .map(|v| rt.val_to_string(v))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let src = format!("(function({}) {{ {} }})", params.join(", "), body);
+            rt.eval_script(&src).map_err(|e| rt.throw_str(&e))
+        });
+        let fp = self.function_proto;
+        self.set_prop_raw(fn_ctor, "prototype", JsVal::Object(fp));
+        self.set_global("Function", JsVal::Object(fn_ctor));
 
         // `Number` & `Number.prototype`
         let np = self.number_proto;
@@ -3370,6 +3583,13 @@ impl JsRuntime {
         });
         self.set_native_method(sp, "trim", |rt, this, _| {
             Ok(JsVal::str(rt.val_to_string(&this).trim()))
+        });
+        self.set_native_method(sp, "concat", |rt, this, args| {
+            let mut s = rt.val_to_string(&this);
+            for a in args {
+                s.push_str(&rt.val_to_string(a));
+            }
+            Ok(JsVal::str(s))
         });
         self.set_native_method(sp, "includes", |rt, this, args| {
             let s = rt.val_to_string(&this);
@@ -4109,6 +4329,38 @@ impl JsRuntime {
         });
         self.set_prop_raw(set_ctor, "prototype", JsVal::Object(stp));
         self.set_global("Set", JsVal::Object(set_ctor));
+
+        // `WeakMap` & `WeakSet` (backed by Map/Set semantics)
+        let wm_ctor = self.alloc_native_fn("WeakMap", |rt, _, _| {
+            Ok(JsVal::Object(rt.alloc_obj(Some(rt.map_proto), ObjectKind::Map(Vec::new()))))
+        });
+        self.set_prop_raw(wm_ctor, "prototype", JsVal::Object(mp));
+        self.set_global("WeakMap", JsVal::Object(wm_ctor));
+
+        let ws_ctor = self.alloc_native_fn("WeakSet", |rt, _, _| {
+            Ok(JsVal::Object(rt.alloc_obj(Some(rt.set_proto), ObjectKind::Set(Vec::new()))))
+        });
+        self.set_prop_raw(ws_ctor, "prototype", JsVal::Object(stp));
+        self.set_global("WeakSet", JsVal::Object(ws_ctor));
+
+        // ES6 `Symbol`
+        let sym_ctor = self.alloc_native_fn("Symbol", |rt, _, args| {
+            let desc = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let id = rt.next_timer_id;
+            rt.next_timer_id += 1;
+            Ok(JsVal::str(format!("Symbol({desc})#{id}")))
+        });
+        self.set_prop_raw(sym_ctor, "iterator", JsVal::str("@@iterator"));
+        self.set_prop_raw(sym_ctor, "asyncIterator", JsVal::str("@@asyncIterator"));
+        self.set_prop_raw(sym_ctor, "toStringTag", JsVal::str("@@toStringTag"));
+        self.set_prop_raw(sym_ctor, "hasInstance", JsVal::str("@@hasInstance"));
+        self.set_prop_raw(sym_ctor, "toPrimitive", JsVal::str("@@toPrimitive"));
+        self.set_prop_raw(sym_ctor, "species", JsVal::str("@@species"));
+        self.set_native_method(sym_ctor, "for", |rt, _, args| {
+            let k = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            Ok(JsVal::str(format!("@@global:{k}")))
+        });
+        self.set_global("Symbol", JsVal::Object(sym_ctor));
     }
 
     fn install_binary_and_typed_arrays(&mut self) {
