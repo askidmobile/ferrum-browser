@@ -11,7 +11,7 @@ pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
 };
 pub use style::{
-    compute_styles, AlignItems, BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection,
+    compute_styles, AlignItems, BgPos, BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection,
     FlexWrap, FloatMode, GridTrack, JustifyContent, ListStyleType, Position, TextAlign,
     TextTransform, WhiteSpace,
 };

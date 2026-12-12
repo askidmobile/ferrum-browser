@@ -21,6 +21,7 @@ pub struct StyleRule {
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub imports: Vec<String>,
+    pub font_faces: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,8 +155,27 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
                     parse_rules_into(block_inner, Some(&combined), sheet);
                 } else if lower_hdr.starts_with("@supports") {
                     parse_rules_into(block_inner, media, sheet);
+                } else if lower_hdr.starts_with("@font-face") {
+                    let decls = parse_declarations(block_inner);
+                    let mut fam = None;
+                    let mut url = None;
+                    for d in decls {
+                        if d.property == "font-family" {
+                            let clean = d.value.trim().trim_matches(|c| c == '"' || c == '\'');
+                            if !clean.is_empty() {
+                                fam = Some(clean.to_owned());
+                            }
+                        } else if d.property == "src" {
+                            if let Some(u) = extract_css_url_local(&d.value) {
+                                url = Some(u);
+                            }
+                        }
+                    }
+                    if let (Some(f), Some(u)) = (fam, url) {
+                        sheet.font_faces.push((f, u));
+                    }
                 }
-                // `@keyframes`, `@font-face`, `@page` cleanly skipped
+                // `@keyframes`, `@page` cleanly skipped
                 continue;
             }
             break;
@@ -179,7 +199,7 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
         if i >= bytes.len() {
             break;
         }
-        let sel_text = src[sel_start..i].trim();
+        let sel_text = trim_css_selector(&src[sel_start..i]);
         let (decl_text, after_block) = read_balanced_braces(src, i);
         i = after_block;
 
@@ -193,6 +213,39 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
                 });
             }
         }
+    }
+}
+
+fn trim_css_selector(s: &str) -> &str {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        // Count preceding backslashes: if odd, this single whitespace char is CSS-escaped (e.g. `#\ `)
+        let mut bs = 0usize;
+        let mut j = end - 1;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            bs += 1;
+            j -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn extract_css_url_local(val: &str) -> Option<String> {
+    let low = val.to_ascii_lowercase();
+    let idx = low.find("url(")?;
+    let rest = &val[idx + 4..];
+    let end = rest.find(')')?;
+    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_owned())
     }
 }
 
@@ -390,82 +443,147 @@ fn split_media_and_parts(s: &str) -> Vec<&str> {
 }
 
 fn eval_media_branch(branch: &str, vp: MediaViewport) -> bool {
-    let lower = branch.to_ascii_lowercase();
-    if lower == "print" || lower.starts_with("only print") || lower.starts_with("print ") {
-        return false;
+    let lower = branch.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
     }
-    if lower.starts_with("not screen") || lower.starts_with("not all") {
+
+    let parts = split_media_and_parts(&lower);
+    if parts.is_empty() {
         return false;
     }
 
-    let ctx = UnitContext {
-        viewport_w: vp.width,
-        viewport_h: vp.height,
-        ..Default::default()
-    };
+    let mut negated = false;
+    let mut start_idx = 0usize;
+    let first = parts[0].trim();
 
-    for p in split_media_and_parts(&lower) {
-        if p.is_empty() || p == "screen" || p == "all" || p == "only screen" || p == "not print" {
-            continue;
-        }
-        if p == "print" || p == "only print" {
+    if !first.starts_with('(') {
+        let mut tokens: Vec<&str> = first.split_whitespace().collect();
+        if tokens.is_empty() {
             return false;
         }
-        let mut inner = p;
-        while is_wrapped_in_single_parens(inner) {
-            inner = inner[1..inner.len() - 1].trim();
+        if tokens[0] == "not" {
+            negated = true;
+            tokens.remove(0);
+        } else if tokens[0] == "only" {
+            tokens.remove(0);
         }
-        if let Some((k, v)) = inner.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            match k {
-                "min-width" => {
-                    if let Some(px) = parse_px(v, ctx) {
-                        if vp.width < px {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-                "max-width" => {
-                    if let Some(px) = parse_px(v, ctx) {
-                        if vp.width > px {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-                "min-height" => {
-                    if let Some(px) = parse_px(v, ctx) {
-                        if vp.height < px {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-                "max-height" => {
-                    if let Some(px) = parse_px(v, ctx) {
-                        if vp.height > px {
-                            return false;
-                        }
-                    } else {
-                        return false;
-                    }
-                }
-                "prefers-color-scheme" => {
-                    if v == "dark" && !vp.dark_mode {
-                        return false;
-                    }
-                    if v == "light" && vp.dark_mode {
-                        return false;
-                    }
-                }
-                _ => {}
+        if tokens.len() != 1 {
+            return false;
+        }
+        let media_type = tokens[0];
+        let type_matches = match media_type {
+            "all" | "screen" => true,
+            "print" | "speech" | "aural" | "braille" | "embossed" | "handheld" | "projection"
+            | "tty" | "tv" => false,
+            _ => return false,
+        };
+        if !type_matches {
+            // Still verify syntax of subsequent parts; if syntax valid, `!type_matches` negated is true!
+            let all_syntax_ok = parts[1..]
+                .iter()
+                .all(|p| eval_media_feature(p.trim(), vp).is_some());
+            return negated && all_syntax_ok;
+        }
+        start_idx = 1;
+    }
+
+    let mut all_match = true;
+    for p in &parts[start_idx..] {
+        match eval_media_feature(p.trim(), vp) {
+            Some(true) => {}
+            Some(false) => {
+                all_match = false;
+            }
+            None => {
+                // Unknown or malformed media feature invalidates the whole branch (even with `not`)!
+                return false;
             }
         }
     }
-    true
+
+    if negated { !all_match } else { all_match }
+}
+
+/// Evaluates a single parenthesized media feature `(feature)` or `(feature: value)`.
+/// Returns `None` if malformed (missing parens) or unrecognized feature name (per Media Queries 3/4).
+fn eval_media_feature(p: &str, vp: MediaViewport) -> Option<bool> {
+    if !is_wrapped_in_single_parens(p) {
+        return None;
+    }
+    let mut inner = p;
+    while is_wrapped_in_single_parens(inner) {
+        inner = inner[1..inner.len() - 1].trim();
+    }
+    if inner.is_empty() {
+        return None;
+    }
+
+    let ctx = UnitContext {
+        font_size: 16.0,
+        root_font_size: 16.0,
+        viewport_w: vp.width,
+        viewport_h: vp.height,
+    };
+
+    if let Some((k_raw, v_raw)) = inner.split_once(':') {
+        let k = k_raw.trim();
+        let v = v_raw.trim();
+        match k {
+            "min-width" => parse_px(v, ctx).map(|px| vp.width >= px),
+            "max-width" => parse_px(v, ctx).map(|px| vp.width <= px),
+            "width" => parse_px(v, ctx).map(|px| (vp.width - px).abs() < 0.5),
+            "min-height" => parse_px(v, ctx).map(|px| vp.height >= px),
+            "max-height" => parse_px(v, ctx).map(|px| vp.height <= px),
+            "height" => parse_px(v, ctx).map(|px| (vp.height - px).abs() < 0.5),
+            "min-color" => v.parse::<i32>().ok().map(|n| 8 >= n),
+            "max-color" => v.parse::<i32>().ok().map(|n| 8 <= n),
+            "color" => v.parse::<i32>().ok().map(|n| 8 == n),
+            "min-monochrome" => v.parse::<i32>().ok().map(|n| 0 >= n),
+            "max-monochrome" => v.parse::<i32>().ok().map(|n| 0 <= n),
+            "monochrome" => v.parse::<i32>().ok().map(|n| 0 == n),
+            "min-device-pixel-ratio" | "-webkit-min-device-pixel-ratio" => {
+                v.parse::<f32>().ok().map(|n| 1.0 >= n)
+            }
+            "max-device-pixel-ratio" | "-webkit-max-device-pixel-ratio" => {
+                v.parse::<f32>().ok().map(|n| 1.0 <= n)
+            }
+            "prefers-color-scheme" => match v {
+                "dark" => Some(vp.dark_mode),
+                "light" => Some(!vp.dark_mode),
+                _ => Some(false),
+            },
+            "prefers-reduced-motion" => match v {
+                "reduce" => Some(false),
+                "no-preference" => Some(true),
+                _ => Some(false),
+            },
+            "hover" => match v {
+                "hover" => Some(true),
+                "none" => Some(false),
+                _ => Some(false),
+            },
+            "pointer" => match v {
+                "fine" => Some(true),
+                "coarse" | "none" => Some(false),
+                _ => Some(false),
+            },
+            "orientation" => match v {
+                "landscape" => Some(vp.width >= vp.height),
+                "portrait" => Some(vp.height > vp.width),
+                _ => Some(false),
+            },
+            _ => None,
+        }
+    } else {
+        // Boolean media features without `: value`
+        match inner {
+            "color" => Some(true),
+            "monochrome" => Some(false),
+            "grid" => Some(false),
+            "hover" => Some(true),
+            "pointer" => Some(true),
+            _ => None,
+        }
+    }
 }

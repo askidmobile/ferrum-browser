@@ -1112,6 +1112,7 @@ impl Parser {
                 Ok(JsExpr::Str(s))
             }
             JsTok::Regex { pattern, flags } => {
+                crate::regexp::CompiledRegex::compile(&pattern, &flags)?;
                 self.bump();
                 Ok(JsExpr::Regex { pattern, flags })
             }

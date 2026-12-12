@@ -138,6 +138,30 @@ pub enum GridTrack {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BgPos {
+    Ratio(f32),
+    Px(f32),
+}
+
+impl Default for BgPos {
+    fn default() -> Self {
+        BgPos::Ratio(0.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PositionedPseudo {
+    pub content: String,
+    pub top: Option<f32>,
+    pub left: Option<f32>,
+    pub background_color: CssColor,
+    pub color: CssColor,
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedStyle {
     pub display: Display,
@@ -184,8 +208,12 @@ pub struct ComputedStyle {
     pub background_image_url: Option<String>,
     pub background_no_repeat: bool,
     pub background_size_fit: bool,
+    pub background_pos_x: BgPos,
+    pub background_pos_y: BgPos,
     pub has_mask_image: bool,
     pub box_shadows: Vec<BoxShadow>,
+    pub text_shadow: Option<(f32, f32, CssColor)>,
+    pub vertical_align_px: f32,
 
     pub color: CssColor,
     pub opacity: f32,
@@ -229,7 +257,11 @@ pub struct ComputedStyle {
 
     pub before_content: Option<String>,
     pub after_content: Option<String>,
+    pub before_out_of_flow: bool,
+    pub after_out_of_flow: bool,
+    pub after_positioned: Option<Box<PositionedPseudo>>,
     pub cursor_pointer: bool,
+    pub cursor: String,
     pub custom_props: HashMap<String, String>,
 }
 
@@ -280,8 +312,12 @@ impl Default for ComputedStyle {
             background_image_url: None,
             background_no_repeat: false,
             background_size_fit: false,
+            background_pos_x: BgPos::Ratio(0.0),
+            background_pos_y: BgPos::Ratio(0.0),
             has_mask_image: false,
             box_shadows: Vec::new(),
+            text_shadow: None,
+            vertical_align_px: 0.0,
 
             color: CssColor::rgb(24, 24, 27),
             opacity: 1.0,
@@ -325,7 +361,11 @@ impl Default for ComputedStyle {
 
             before_content: None,
             after_content: None,
+            before_out_of_flow: false,
+            after_out_of_flow: false,
+            after_positioned: None,
             cursor_pointer: false,
+            cursor: String::from("auto"),
             custom_props: HashMap::new(),
         }
     }
@@ -356,6 +396,7 @@ impl ComputedStyle {
             border_collapse: parent.border_collapse,
             border_spacing: parent.border_spacing,
             cursor_pointer: parent.cursor_pointer,
+            cursor: parent.cursor.clone(),
             dark_color_scheme: parent.dark_color_scheme,
             custom_props: parent.custom_props.clone(),
             ..Self::default()
@@ -677,6 +718,7 @@ fn compute_node_recursive<'a, 'b>(
     };
 
     // Pass C: Apply all cascaded declarations
+    let mut after_pos_decl: Option<PositionedPseudo> = None;
     for m in &matched {
         if m.decl.property.starts_with("--") {
             continue;
@@ -687,7 +729,86 @@ fn compute_node_recursive<'a, 'b>(
                 let parsed = parse_pseudo_content(&val);
                 match pe {
                     PseudoElement::Before => style.before_content = parsed,
-                    PseudoElement::After => style.after_content = parsed,
+                    PseudoElement::After => {
+                        if let Some(ref txt) = parsed {
+                            let ap = after_pos_decl.get_or_insert_with(|| PositionedPseudo {
+                                content: String::new(),
+                                top: None,
+                                left: None,
+                                background_color: CssColor::TRANSPARENT,
+                                color: style.color,
+                                font_family: style.font_family.clone(),
+                                font_size: style.font_size,
+                                line_height: style.line_height,
+                            });
+                            ap.content = txt.clone();
+                        }
+                        style.after_content = parsed;
+                    }
+                }
+            } else if pe == PseudoElement::After {
+                let ap = after_pos_decl.get_or_insert_with(|| PositionedPseudo {
+                    content: String::new(),
+                    top: None,
+                    left: None,
+                    background_color: CssColor::TRANSPARENT,
+                    color: style.color,
+                    font_family: style.font_family.clone(),
+                    font_size: style.font_size,
+                    line_height: style.line_height,
+                });
+                let v = val.trim();
+                match m.decl.property.as_str() {
+                    "position" => {
+                        let low = v.to_ascii_lowercase();
+                        if low == "absolute" || low == "fixed" {
+                            style.after_out_of_flow = true;
+                        }
+                    }
+                    "top" => ap.top = parse_px(v, unit_ctx),
+                    "left" => ap.left = parse_px(v, unit_ctx),
+                    "color" => {
+                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
+                            ap.color = c;
+                        }
+                    }
+                    "background" | "background-color" => {
+                        if let Some(c) = parse_color_themed(v, style.color, style.dark_color_scheme) {
+                            ap.background_color = c;
+                        }
+                    }
+                    "font" => {
+                        if let Some(p) = parse_font_shorthand(v, style.font_weight, unit_ctx) {
+                            ap.font_size = p.font_size.clamp(0.0, 400.0);
+                            ap.line_height = match p.line_height {
+                                FontLineHeight::Ratio(r) => ap.font_size * r,
+                                FontLineHeight::Px(px) => px,
+                                FontLineHeight::Normal => ap.font_size * 1.2,
+                            };
+                            if let Some(fam) = p.font_family {
+                                ap.font_family = fam;
+                            }
+                        }
+                    }
+                    "font-family" => {
+                        if let Some(first) = v.split(',').next() {
+                            let clean = first.trim().trim_matches(|c| c == '"' || c == '\'');
+                            if !clean.is_empty() {
+                                ap.font_family = clean.to_owned();
+                            }
+                        }
+                    }
+                    "font-size" => {
+                        if let Some(fs) = resolve_font_size(v, unit_ctx) {
+                            ap.font_size = fs.clamp(0.0, 400.0);
+                        }
+                    }
+                    _ => {}
+                }
+            } else if m.decl.property == "position" {
+                let low = val.trim().to_ascii_lowercase();
+                if low == "absolute" || low == "fixed" {
+                    style.before_out_of_flow = true;
                 }
             }
             continue;
@@ -701,6 +822,12 @@ fn compute_node_recursive<'a, 'b>(
             parent_unit_ctx,
             &mut explicit_line_height_ratio,
         );
+    }
+    if style.after_out_of_flow
+        && let Some(ap) = after_pos_decl
+        && !ap.content.is_empty()
+    {
+        style.after_positioned = Some(Box::new(ap));
     }
 
     if let Some(ratio) = explicit_line_height_ratio {
@@ -1322,6 +1449,8 @@ fn apply_declaration(
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_no_repeat = false;
+                st.background_pos_x = BgPos::Ratio(0.0);
+                st.background_pos_y = BgPos::Ratio(0.0);
             } else {
                 let low = val.to_ascii_lowercase();
                 if low.contains("no-repeat") {
@@ -1330,6 +1459,7 @@ fn apply_declaration(
                 if let Some(u) = extract_css_url(val) {
                     st.background_image_url = Some(u);
                 }
+                parse_background_pos_tokens(val, ctx, &mut st.background_pos_x, &mut st.background_pos_y);
                 if let Some(grad) = parse_linear_gradient(val, cc) {
                     st.background_gradient = Some(grad);
                 } else if let Some(c) = parse_color_themed(val, cc, dark) {
@@ -1342,6 +1472,20 @@ fn apply_declaration(
                         }
                     }
                 }
+            }
+        }
+        "background-position" => {
+            parse_background_pos_tokens(val, ctx, &mut st.background_pos_x, &mut st.background_pos_y);
+        }
+        "text-shadow" => {
+            st.text_shadow = parse_text_shadow(val, ctx, cc, dark);
+        }
+        "vertical-align" => {
+            let low = val.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "baseline" | "sub" | "super" | "top" | "text-top" | "middle" | "bottom" | "text-bottom") {
+                st.vertical_align_px = 0.0;
+            } else if let Some(px) = parse_px(val, ctx) {
+                st.vertical_align_px = px;
             }
         }
         "box-shadow" => {
@@ -1364,7 +1508,12 @@ fn apply_declaration(
             }
         }
         "font" => {
-            if let Some(p) = parse_font_shorthand(val, parent.font_weight, parent_ctx) {
+            if val.eq_ignore_ascii_case("inherit") {
+                st.font_size = parent.font_size;
+                st.font_weight = parent.font_weight;
+                st.italic = parent.italic;
+                st.font_family = parent.font_family.clone();
+            } else if let Some(p) = parse_font_shorthand(val, parent.font_weight, parent_ctx) {
                 st.italic = p.italic;
                 st.font_weight = p.font_weight;
                 st.font_size = p.font_size.clamp(0.0, 400.0);
@@ -1383,6 +1532,11 @@ fn apply_declaration(
                 if let Some(fam) = p.font_family {
                     st.font_family = fam;
                 }
+            }
+        }
+        "font-size" => {
+            if let Some(fs) = resolve_font_size(val, parent_ctx) {
+                st.font_size = fs.clamp(0.0, 400.0);
             }
         }
         "font-family" => {
@@ -1692,7 +1846,50 @@ fn apply_declaration(
             }
         }
         "cursor" => {
-            st.cursor_pointer = val.to_ascii_lowercase().contains("pointer");
+            let low = val.trim().to_ascii_lowercase();
+            let valid = matches!(
+                low.as_str(),
+                "auto"
+                    | "default"
+                    | "none"
+                    | "context-menu"
+                    | "help"
+                    | "pointer"
+                    | "progress"
+                    | "wait"
+                    | "cell"
+                    | "crosshair"
+                    | "text"
+                    | "vertical-text"
+                    | "alias"
+                    | "copy"
+                    | "move"
+                    | "no-drop"
+                    | "not-allowed"
+                    | "grab"
+                    | "grabbing"
+                    | "e-resize"
+                    | "n-resize"
+                    | "ne-resize"
+                    | "nw-resize"
+                    | "s-resize"
+                    | "se-resize"
+                    | "sw-resize"
+                    | "w-resize"
+                    | "ew-resize"
+                    | "ns-resize"
+                    | "nesw-resize"
+                    | "nwse-resize"
+                    | "col-resize"
+                    | "row-resize"
+                    | "all-scroll"
+                    | "zoom-in"
+                    | "zoom-out"
+            );
+            if valid {
+                st.cursor_pointer = low == "pointer";
+                st.cursor = low;
+            }
         }
         _ => {}
     }
@@ -1874,6 +2071,80 @@ fn parse_font_shorthand(
         line_height,
         font_family,
     })
+}
+
+fn parse_background_pos_tokens(
+    val: &str,
+    ctx: UnitContext,
+    out_x: &mut BgPos,
+    out_y: &mut BgPos,
+) {
+    let mut horiz: Option<BgPos> = None;
+    let mut vert: Option<BgPos> = None;
+    let mut positional: Vec<BgPos> = Vec::new();
+    for tok in split_top_level_spaces(val) {
+        let low = tok.to_ascii_lowercase();
+        match low.as_str() {
+            "left" => horiz = Some(BgPos::Ratio(0.0)),
+            "right" => horiz = Some(BgPos::Ratio(1.0)),
+            "top" => vert = Some(BgPos::Ratio(0.0)),
+            "bottom" => vert = Some(BgPos::Ratio(1.0)),
+            "center" => positional.push(BgPos::Ratio(0.5)),
+            _ if low.ends_with('%') => {
+                if let Ok(p) = low[..low.len() - 1].parse::<f32>() {
+                    positional.push(BgPos::Ratio(p / 100.0));
+                }
+            }
+            _ => {
+                if !low.starts_with("url(")
+                    && !low.contains("repeat")
+                    && !low.contains("gradient")
+                    && let Some(px) = parse_px(&low, ctx)
+                {
+                    positional.push(BgPos::Px(px));
+                }
+            }
+        }
+    }
+    if let Some(h) = horiz {
+        *out_x = h;
+    } else if let Some(&p) = positional.first() {
+        *out_x = p;
+    }
+    if let Some(v) = vert {
+        *out_y = v;
+    } else if horiz.is_some() {
+        if let Some(&p) = positional.first() {
+            *out_y = p;
+        }
+    } else if let Some(&p) = positional.get(1) {
+        *out_y = p;
+    }
+}
+
+fn parse_text_shadow(
+    val: &str,
+    ctx: UnitContext,
+    cc: CssColor,
+    dark: bool,
+) -> Option<(f32, f32, CssColor)> {
+    if val.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let mut color = cc;
+    let mut nums = Vec::new();
+    for tok in split_top_level_spaces(val) {
+        if let Some(c) = parse_color_themed(tok, cc, dark) {
+            color = c;
+        } else if let Some(px) = parse_px(tok, ctx) {
+            nums.push(px);
+        }
+    }
+    if nums.len() >= 2 {
+        Some((nums[0], nums[1], color))
+    } else {
+        None
+    }
 }
 
 fn parse_grid_template_areas(val: &str) -> Vec<Vec<String>> {

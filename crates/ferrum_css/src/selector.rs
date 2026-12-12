@@ -71,7 +71,12 @@ pub enum PseudoClass {
     OnlyChild,
     FirstOfType,
     LastOfType,
+    OnlyOfType,
     NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
+    Lang(String),
     Not(Vec<ComplexSelector>),
     Is(Vec<ComplexSelector>),
     Where(Vec<ComplexSelector>),
@@ -112,8 +117,27 @@ pub fn parse_selector_list(input: &str) -> Result<Vec<ComplexSelector>, String> 
     }
 }
 
+fn trim_selector_keep_escaped_ws(s: &str) -> &str {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        let mut bs = 0usize;
+        let mut j = end - 1;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            bs += 1;
+            j -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn parse_complex_selector(raw: &str) -> Result<ComplexSelector, String> {
-    let s = raw.trim();
+    let s = trim_selector_keep_escaped_ws(raw);
     if s.is_empty() {
         return Err(String::from("Empty selector"));
     }
@@ -307,9 +331,29 @@ fn parse_compound(
                     ("only-child", None) => PseudoClass::OnlyChild,
                     ("first-of-type", None) => PseudoClass::FirstOfType,
                     ("last-of-type", None) => PseudoClass::LastOfType,
+                    ("only-of-type", None) => PseudoClass::OnlyOfType,
                     ("nth-child", Some(expr)) => {
                         let (a, b) = parse_nth_expr(expr)?;
                         PseudoClass::NthChild(a, b)
+                    }
+                    ("nth-last-child", Some(expr)) => {
+                        let (a, b) = parse_nth_expr(expr)?;
+                        PseudoClass::NthLastChild(a, b)
+                    }
+                    ("nth-of-type", Some(expr)) => {
+                        let (a, b) = parse_nth_expr(expr)?;
+                        PseudoClass::NthOfType(a, b)
+                    }
+                    ("nth-last-of-type", Some(expr)) => {
+                        let (a, b) = parse_nth_expr(expr)?;
+                        PseudoClass::NthLastOfType(a, b)
+                    }
+                    ("lang", Some(expr)) => {
+                        let lang = expr
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .to_ascii_lowercase();
+                        PseudoClass::Lang(lang)
                     }
                     ("not", Some(inner)) => PseudoClass::Not(parse_selector_list(inner)?),
                     ("is" | "matches", Some(inner)) => PseudoClass::Is(parse_selector_list(inner)?),
@@ -329,11 +373,11 @@ fn parse_compound(
 }
 
 fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'-' || b >= 0x80
+    b.is_ascii_alphabetic() || b == b'_' || b == b'-' || b == b'\\' || b >= 0x80
 }
 
 fn is_ident_char(b: u8) -> bool {
-    is_ident_start(b) || b.is_ascii_digit() || b == b'\\'
+    is_ident_start(b) || b.is_ascii_digit()
 }
 
 fn read_ident(s: &str, mut i: usize) -> (String, usize) {
@@ -342,9 +386,33 @@ fn read_ident(s: &str, mut i: usize) -> (String, usize) {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            // CSS hex escape: 1..=6 hex digits + optional single trailing whitespace
+            let hex_start = i;
+            let mut hex_count = 0usize;
+            while i < bytes.len() && hex_count < 6 && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+                hex_count += 1;
+            }
+            if hex_count > 0 {
+                if let Ok(cp) = u32::from_str_radix(&s[hex_start..i], 16) {
+                    let ch = if cp == 0 {
+                        '\u{FFFD}'
+                    } else {
+                        char::from_u32(cp).unwrap_or('\u{FFFD}')
+                    };
+                    out.push(ch);
+                }
+                // Consume optional single trailing whitespace per CSS Syntax §4.3.7
+                if i < bytes.len() && bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else if i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0C') {
+                    i += 1;
+                }
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         } else if is_ident_char(bytes[i]) {
             let ch = s[i..].chars().next().unwrap();
             out.push(ch);
@@ -624,9 +692,17 @@ fn matches_pseudo(
                     .map(|h| state.visited_hrefs.contains(h))
                     .unwrap_or(false)
         }
-        PseudoClass::Checked => el.checked,
-        PseudoClass::Disabled => el.disabled,
-        PseudoClass::Enabled => !el.disabled,
+        PseudoClass::Checked => match el.tag_name.as_str() {
+            "input" => {
+                let t = el.get_attr("type").unwrap_or("text");
+                (t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"))
+                    && el.checked
+            }
+            "option" => el.selected,
+            _ => false,
+        },
+        PseudoClass::Disabled => is_form_enableable(el) && el.disabled,
+        PseudoClass::Enabled => is_form_enableable(el) && !el.disabled,
         PseudoClass::Empty => doc.children(node).into_iter().all(|c| match &doc.nodes[c.0].kind {
             NodeKind::Comment(_) => true,
             NodeKind::Text(t) => t.is_empty(),
@@ -665,6 +741,26 @@ fn matches_pseudo(
             }
             true
         }
+        PseudoClass::OnlyOfType => {
+            if !parent_is_el {
+                return false;
+            }
+            let mut cur = prev_element_sibling(doc, node);
+            while let Some(sib) = cur {
+                if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
+                    return false;
+                }
+                cur = prev_element_sibling(doc, sib);
+            }
+            let mut cur = next_element_sibling(doc, node);
+            while let Some(sib) = cur {
+                if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
+                    return false;
+                }
+                cur = next_element_sibling(doc, sib);
+            }
+            true
+        }
         PseudoClass::NthChild(a, b) => {
             if !parent_is_el {
                 return false;
@@ -675,12 +771,65 @@ fn matches_pseudo(
                 index += 1;
                 cur = prev_element_sibling(doc, sib);
             }
-            if *a == 0 {
-                index == *b
-            } else {
-                let diff = index - *b;
-                diff % *a == 0 && diff / *a >= 0
+            matches_an_plus_b(index, *a, *b)
+        }
+        PseudoClass::NthLastChild(a, b) => {
+            if !parent_is_el {
+                return false;
             }
+            let mut index = 1i32;
+            let mut cur = next_element_sibling(doc, node);
+            while let Some(sib) = cur {
+                index += 1;
+                cur = next_element_sibling(doc, sib);
+            }
+            matches_an_plus_b(index, *a, *b)
+        }
+        PseudoClass::NthOfType(a, b) => {
+            if !parent_is_el {
+                return false;
+            }
+            let mut index = 1i32;
+            let mut cur = prev_element_sibling(doc, node);
+            while let Some(sib) = cur {
+                if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
+                    index += 1;
+                }
+                cur = prev_element_sibling(doc, sib);
+            }
+            matches_an_plus_b(index, *a, *b)
+        }
+        PseudoClass::NthLastOfType(a, b) => {
+            if !parent_is_el {
+                return false;
+            }
+            let mut index = 1i32;
+            let mut cur = next_element_sibling(doc, node);
+            while let Some(sib) = cur {
+                if doc.as_element(sib).map(|e| &e.tag_name) == Some(&el.tag_name) {
+                    index += 1;
+                }
+                cur = next_element_sibling(doc, sib);
+            }
+            matches_an_plus_b(index, *a, *b)
+        }
+        PseudoClass::Lang(target) => {
+            if target.is_empty() {
+                return false;
+            }
+            let mut cur = Some(node);
+            while let Some(id) = cur {
+                if let Some(ce) = doc.as_element(id) {
+                    if let Some(raw_lang) = ce.get_attr("lang").or_else(|| ce.get_attr("xml:lang")) {
+                        let low = raw_lang.trim().to_ascii_lowercase();
+                        return low == *target
+                            || (low.starts_with(target.as_str())
+                                && low.as_bytes().get(target.len()) == Some(&b'-'));
+                    }
+                }
+                cur = doc.nodes[id.0].parent;
+            }
+            false
         }
         PseudoClass::Not(list) => !list
             .iter()
@@ -689,6 +838,25 @@ fn matches_pseudo(
             .iter()
             .any(|s| s.pseudo_element.is_none() && matches_complex(doc, node, s, state)),
         PseudoClass::Unknown(_) => false,
+    }
+}
+
+fn is_form_enableable(el: &ElementData) -> bool {
+    match el.tag_name.as_str() {
+        "button" | "select" | "textarea" | "optgroup" | "option" | "fieldset" => true,
+        "input" => !el
+            .get_attr("type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        _ => false,
+    }
+}
+
+fn matches_an_plus_b(index: i32, a: i32, b: i32) -> bool {
+    if a == 0 {
+        index == b
+    } else {
+        let diff = index - b;
+        diff % a == 0 && diff / a >= 0
     }
 }
 

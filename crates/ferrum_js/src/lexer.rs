@@ -450,7 +450,19 @@ fn decode_escape(src: &str, i: usize) -> Result<(String, usize), String> {
         b'b' => Ok((String::from("\u{0008}"), i + 1)),
         b'f' => Ok((String::from("\u{000C}"), i + 1)),
         b'v' => Ok((String::from("\u{000B}"), i + 1)),
-        b'0' => Ok((String::from("\0"), i + 1)),
+        b'0'..=b'7' => {
+            let mut val = (b - b'0') as u32;
+            let mut next = i + 1;
+            let max_digits = if b <= b'3' { 3 } else { 2 };
+            let mut count = 1;
+            while count < max_digits && next < bytes.len() && (b'0'..=b'7').contains(&bytes[next]) {
+                val = val * 8 + (bytes[next] - b'0') as u32;
+                next += 1;
+                count += 1;
+            }
+            let ch = char::from_u32(val).unwrap_or('\0');
+            Ok((ch.to_string(), next))
+        }
         b'\'' => Ok((String::from("'"), i + 1)),
         b'"' => Ok((String::from("\""), i + 1)),
         b'`' => Ok((String::from("`"), i + 1)),

@@ -2,8 +2,10 @@
 //! Promises / `async`-`await`, HTML5 Canvas 2D, WebGL 1/2, and WebAssembly APIs.
 
 pub mod ast;
+pub mod dom_traversal_range;
 pub mod lexer;
 pub mod parser;
+pub mod regexp;
 pub mod value;
 pub mod vm;
 pub mod web_apis;

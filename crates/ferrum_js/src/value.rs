@@ -273,6 +273,9 @@ pub enum ObjectKind {
     DomNode(NodeId),
     DomStyle(NodeId),
     DomClassList(NodeId),
+    TreeWalker(usize),
+    DomRange(usize),
+    CssRuleList(NodeId),
     Canvas2D(NodeId),
     CanvasGradient(PaintStyle),
     WebGL(NodeId),
@@ -315,6 +318,7 @@ pub struct JsObject {
     pub proto: Option<ObjId>,
     pub props: HashMap<String, PropSlot>,
     pub kind: ObjectKind,
+    pub array_holes: Vec<usize>,
 }
 
 impl JsObject {
@@ -323,6 +327,7 @@ impl JsObject {
             proto,
             props: HashMap::new(),
             kind,
+            array_holes: Vec::new(),
         }
     }
 }
@@ -331,6 +336,7 @@ impl JsObject {
 pub struct EnvEntry {
     pub val: JsVal,
     pub is_const: bool,
+    pub readonly_silent: bool,
 }
 
 #[derive(Debug, Clone)]

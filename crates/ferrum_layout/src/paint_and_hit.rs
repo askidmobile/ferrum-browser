@@ -224,12 +224,29 @@ fn paint_node_pass(
         }
         if let Some(bg_url) = &ln.style.background_image_url {
             if let Some(img) = params.images.get(bg_url) {
+                // CSS Backgrounds & Borders §3.7: default `background-origin` is `padding-box`
+                let bl = ln.style.border_left_width * z;
+                let bt = ln.style.border_top_width * z;
+                let br = ln.style.border_right_width * z;
+                let bb_w = ln.style.border_bottom_width * z;
+                let px = sx + bl;
+                let py = sy + bt;
+                let pw = (sw - bl - br).max(0.0);
+                let ph = (sh - bt - bb_w).max(0.0);
                 let (dw, dh) = if ln.style.background_no_repeat && !ln.style.background_size_fit {
                     ((img.width as f32) * z, (img.height as f32) * z)
                 } else {
-                    (sw, sh)
+                    (pw, ph)
                 };
-                painter.draw_image(sx, sy, dw, dh, radii, img, opacity);
+                let ix = match ln.style.background_pos_x {
+                    ferrum_css::BgPos::Ratio(r) => px + (pw - dw) * r,
+                    ferrum_css::BgPos::Px(p) => px + p * z,
+                };
+                let iy = match ln.style.background_pos_y {
+                    ferrum_css::BgPos::Ratio(r) => py + (ph - dh) * r,
+                    ferrum_css::BgPos::Px(p) => py + p * z,
+                };
+                painter.draw_image(ix, iy, dw, dh, radii, img, opacity);
             }
         }
 
@@ -337,6 +354,21 @@ fn paint_node_pass(
                 vp.y + run.baseline_y * z - params.scroll_y
             };
             let col = run.style.color.with_opacity(opacity).to_rgba_array();
+            if let Some((sdx, sdy, scol)) = run.style.text_shadow {
+                let sc = scol.with_opacity(opacity).to_rgba_array();
+                painter.draw_text(
+                    fonts,
+                    rx + sdx * z,
+                    base_y + sdy * z,
+                    &run.text,
+                    &run.style.font_family,
+                    run.style.font_size * z,
+                    run.style.font_weight,
+                    run.style.italic,
+                    run.style.letter_spacing * z,
+                    sc,
+                );
+            }
             let drawn_w = painter.draw_text(
                 fonts,
                 rx,

@@ -39,6 +39,7 @@ enum NetResourceKind {
     Stylesheet { order_idx: usize },
     ExternalScript,
     Image { raw_src: String },
+    WebFont { family: String },
     Favicon,
 }
 
@@ -82,6 +83,7 @@ pub struct Tab {
     pub styles: HashMap<NodeId, ComputedStyle>,
     pub images: HashMap<String, RgbaImage>,
     fetched_bg_urls: HashSet<String>,
+    pending_webfonts: Vec<(String, Vec<u8>)>,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
     pub layout: Option<LayoutTree>,
     pub js: Option<JsRuntime>,
@@ -150,6 +152,7 @@ impl Tab {
             styles: HashMap::new(),
             images: HashMap::new(),
             fetched_bg_urls: HashSet::new(),
+            pending_webfonts: Vec::new(),
             svg_cache: HashMap::new(),
             layout: None,
             js: None,
@@ -450,7 +453,7 @@ impl Tab {
 
         let mut style_order = 0usize;
         let mut external_css: Vec<(usize, Url)> = Vec::new();
-        let mut scripts: Vec<(Option<Url>, String)> = Vec::new();
+        let mut scripts: Vec<(NodeId, Option<Url>, String)> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut favicon_url: Option<Url> = None;
 
@@ -511,7 +514,7 @@ impl Tab {
                                     .map(|p| p.allows_url("script-src", &final_url, &u))
                                     .unwrap_or(true);
                                 if allowed {
-                                    scripts.push((Some(u), String::new()));
+                                    scripts.push((nid, Some(u), String::new()));
                                 }
                             }
                         } else {
@@ -521,7 +524,7 @@ impl Tab {
                                 .map(|p| p.allows_inline_script())
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
-                                scripts.push((None, code));
+                                scripts.push((nid, None, code));
                             }
                         }
                     }
@@ -551,14 +554,16 @@ impl Tab {
         rt.local_storage = storage.load_origin_local_storage(&final_url.origin());
 
         if self.js_enabled {
-            for (ext_opt, inline_code) in scripts {
+            for (script_nid, ext_opt, inline_code) in scripts {
                 if let Some(script_url) = ext_opt {
                     self.spawn_net_task(
                         HttpRequest::subresource_get(script_url, &final_url),
                         NetResourceKind::ExternalScript,
                     );
                 } else {
+                    rt.current_script = Some(script_nid);
                     let _ = rt.eval_script(&inline_code);
+                    rt.current_script = None;
                 }
             }
             let doc_root = rt.doc.root();
@@ -770,6 +775,14 @@ impl Tab {
                         self.needs_style_and_layout = true;
                     }
                 }
+                (NetResourceKind::WebFont { family }, Ok(resp)) => {
+                    self.record_net_log(&msg.req_method, &resp);
+                    if resp.status < 400 && !resp.body.is_empty() {
+                        self.pending_webfonts.push((family, resp.body));
+                        self.needs_style_and_layout = true;
+                        self.needs_repaint = true;
+                    }
+                }
                 (NetResourceKind::Favicon, Ok(resp)) => {
                     if resp.status < 400
                         && let Ok(img) = decode_image(&resp.body)
@@ -793,6 +806,12 @@ impl Tab {
 
             if js.tick_timers_and_raf() {
                 self.needs_repaint = true;
+            }
+            for (&fnid, full_url) in &js.loaded_frame_urls {
+                self.interaction.visited_hrefs.insert(full_url.clone());
+                if let Some(raw_src) = js.doc.get_attribute(fnid, "src") {
+                    self.interaction.visited_hrefs.insert(raw_src);
+                }
             }
             if js.local_storage_dirty {
                 let orig = js.base_url.origin();
@@ -896,6 +915,12 @@ impl Tab {
     }
 
     pub fn ensure_layout(&mut self, fonts: &mut FontSystem) {
+        if !self.pending_webfonts.is_empty() {
+            for (fam, bytes) in std::mem::take(&mut self.pending_webfonts) {
+                fonts.register_web_font(&fam, bytes);
+            }
+            self.needs_style_and_layout = true;
+        }
         if !self.needs_style_and_layout && self.layout.is_some() {
             return;
         }
@@ -932,6 +957,20 @@ impl Tab {
         };
 
         self.styles = compute_styles(&js.doc, &combined_sheets, css_vp, &self.interaction);
+
+        // Fetch CSS `@font-face` TrueType webfonts
+        let mut pending_font_fetches: Vec<(String, Url)> = Vec::new();
+        for sheet in &combined_sheets {
+            for (fam, raw_url) in &sheet.font_faces {
+                let key = format!("font:{fam}:{raw_url}");
+                if self.fetched_bg_urls.insert(key)
+                    && let Ok(u) = self.resolve_base_url.join(raw_url)
+                    && matches!(u.scheme.as_str(), "http" | "https")
+                {
+                    pending_font_fetches.push((fam.clone(), u));
+                }
+            }
+        }
 
         // Fetch CSS `background-image: url(...)` assets (e.g. HN `triangle.svg`, data: URIs)
         let mut pending_bg_fetches: Vec<(String, Url)> = Vec::new();
@@ -982,6 +1021,12 @@ impl Tab {
             self.scroll_to_fragment(&frag);
         }
         let referrer = self.url.clone();
+        for (family, font_url) in pending_font_fetches {
+            self.spawn_net_task(
+                HttpRequest::subresource_get(font_url, &referrer),
+                NetResourceKind::WebFont { family },
+            );
+        }
         for (raw_src, img_url) in pending_bg_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(img_url, &referrer),

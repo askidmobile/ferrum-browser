@@ -34,30 +34,71 @@ impl CanvasSurface {
 #[derive(Debug, Clone)]
 pub struct ElementData {
     pub tag_name: String,
+    pub qualified_name: String,
     pub namespace: Namespace,
+    pub namespace_uri: Option<String>,
     pub attributes: Vec<(String, String)>,
     pub id: Option<String>,
     pub classes: Vec<String>,
     pub input_value: String,
     pub checked: bool,
+    pub default_checked: bool,
+    pub dirty_checked: bool,
     pub disabled: bool,
+    pub selected: bool,
+    pub default_selected: bool,
 }
 
 impl ElementData {
     pub fn new(tag_name: &str, namespace: Namespace, attributes: Vec<(String, String)>) -> Self {
+        let ns_uri = match namespace {
+            Namespace::Html => Some(String::from("http://www.w3.org/1999/xhtml")),
+            Namespace::Svg => Some(String::from("http://www.w3.org/2000/svg")),
+        };
+        Self::new_with_ns(tag_name, namespace, ns_uri, attributes)
+    }
+
+    pub fn new_with_ns(
+        qualified_name: &str,
+        namespace: Namespace,
+        namespace_uri: Option<String>,
+        attributes: Vec<(String, String)>,
+    ) -> Self {
+        let local_lower = qualified_name
+            .split_once(':')
+            .map(|(_, l)| l)
+            .unwrap_or(qualified_name)
+            .to_ascii_lowercase();
         let mut elem = Self {
-            tag_name: tag_name.to_ascii_lowercase(),
+            tag_name: local_lower,
+            qualified_name: qualified_name.to_owned(),
             namespace,
+            namespace_uri,
             attributes: Vec::new(),
             id: None,
             classes: Vec::new(),
             input_value: String::new(),
             checked: false,
+            default_checked: false,
+            dirty_checked: false,
             disabled: false,
+            selected: false,
+            default_selected: false,
         };
         elem.attributes = attributes;
         elem.sync_fast_fields(true);
         elem
+    }
+
+    pub fn prefix(&self) -> Option<&str> {
+        self.qualified_name.split_once(':').map(|(p, _)| p)
+    }
+
+    pub fn local_name(&self) -> &str {
+        self.qualified_name
+            .split_once(':')
+            .map(|(_, l)| l)
+            .unwrap_or(&self.qualified_name)
     }
 
     pub fn get_attr(&self, name: &str) -> Option<&str> {
@@ -74,14 +115,13 @@ impl ElementData {
     pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
         self.id = self
             .get_attr("id")
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
         self.classes = self
             .get_attr("class")
             .map(|c| {
-                c.split_whitespace()
+                c.split(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C'))
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect()
@@ -89,11 +129,16 @@ impl ElementData {
             .unwrap_or_default();
 
         self.disabled = self.get_attr("disabled").is_some();
+        self.default_checked = self.get_attr("checked").is_some();
+        self.default_selected = self.get_attr("selected").is_some();
         if update_form_defaults {
             if let Some(val) = self.get_attr("value") {
                 self.input_value = val.to_owned();
             }
-            self.checked = self.get_attr("checked").is_some();
+            if !self.dirty_checked {
+                self.checked = self.default_checked;
+            }
+            self.selected = self.default_selected;
         }
     }
 }
@@ -102,16 +147,71 @@ impl ElementData {
 pub enum NodeKind {
     Document,
     DocumentFragment,
-    Doctype(String),
+    Doctype {
+        name: String,
+        public_id: String,
+        system_id: String,
+    },
     Element(ElementData),
     Text(String),
     Comment(String),
+}
+
+pub fn parse_doctype_raw(raw: &str) -> (String, String, String) {
+    let s = raw.trim();
+    let mut public_id = String::new();
+    let mut system_id = String::new();
+
+    // First token is the doctype name (e.g. "HTML" or "html")
+    let (name, rest) = if let Some(idx) = s.find(|c: char| c.is_ascii_whitespace()) {
+        (s[..idx].to_owned(), s[idx..].trim_start())
+    } else {
+        (s.to_owned(), "")
+    };
+
+    // Extract quoted strings after PUBLIC / SYSTEM
+    let mut quoted: Vec<String> = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            quoted.push(rest[start..i].to_owned());
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let upper = rest.to_ascii_uppercase();
+    if upper.starts_with("PUBLIC") {
+        if let Some(p) = quoted.first() {
+            public_id = p.clone();
+        }
+        if let Some(sy) = quoted.get(1) {
+            system_id = sy.clone();
+        }
+    } else if upper.starts_with("SYSTEM") {
+        if let Some(sy) = quoted.first() {
+            system_id = sy.clone();
+        }
+    }
+
+    (name, public_id, system_id)
 }
 
 #[derive(Debug, Clone)]
 pub struct Node {
     pub id: NodeId,
     pub kind: NodeKind,
+    pub owner_doc: NodeId,
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
     pub last_child: Option<NodeId>,
@@ -137,6 +237,7 @@ impl Document {
         let root = Node {
             id: NodeId(0),
             kind: NodeKind::Document,
+            owner_doc: NodeId(0),
             parent: None,
             first_child: None,
             last_child: None,
@@ -183,9 +284,15 @@ impl Document {
 
     pub fn alloc_node(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId(self.nodes.len());
+        let owner_doc = if matches!(kind, NodeKind::Document) {
+            id
+        } else {
+            NodeId(0)
+        };
         self.nodes.push(Node {
             id,
             kind,
+            owner_doc,
             parent: None,
             first_child: None,
             last_child: None,
@@ -193,6 +300,45 @@ impl Document {
             next_sibling: None,
         });
         self.mark_dirty();
+        id
+    }
+
+    pub fn set_subtree_owner_doc(&mut self, root: NodeId, owner: NodeId) {
+        if !matches!(self.nodes[root.0].kind, NodeKind::Document) {
+            self.nodes[root.0].owner_doc = owner;
+        }
+        for d in self.descendants(root) {
+            if !matches!(self.nodes[d.0].kind, NodeKind::Document) {
+                self.nodes[d.0].owner_doc = owner;
+            }
+        }
+    }
+
+    pub fn create_element_ns(
+        &mut self,
+        ns_uri: Option<&str>,
+        qualified_name: &str,
+        attrs: Vec<(String, String)>,
+    ) -> NodeId {
+        let ns = if ns_uri.is_some_and(|u| u.contains("svg")) {
+            Namespace::Svg
+        } else {
+            Namespace::Html
+        };
+        let el = ElementData::new_with_ns(qualified_name, ns, ns_uri.map(str::to_owned), attrs);
+        let is_canvas = el.tag_name == "canvas";
+        let cw = el
+            .get_attr("width")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(300);
+        let ch = el
+            .get_attr("height")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(150);
+        let id = self.alloc_node(NodeKind::Element(el));
+        if is_canvas {
+            self.canvas_surfaces.insert(id, CanvasSurface::new(cw, ch));
+        }
         id
     }
 
@@ -605,11 +751,32 @@ impl Document {
         let node = &other.nodes[other_id.0];
         let new_id = match &node.kind {
             NodeKind::Element(el) => {
-                self.create_element(&el.tag_name, el.namespace, el.attributes.clone())
+                let id = self.create_element_ns(
+                    el.namespace_uri.as_deref(),
+                    &el.qualified_name,
+                    el.attributes.clone(),
+                );
+                if let Some(dst) = self.as_element_mut(id) {
+                    dst.checked = el.checked;
+                    dst.dirty_checked = el.dirty_checked;
+                    dst.default_checked = el.default_checked;
+                    dst.selected = el.selected;
+                    dst.default_selected = el.default_selected;
+                    dst.input_value = el.input_value.clone();
+                }
+                id
             }
             NodeKind::Text(t) => self.create_text(t),
             NodeKind::Comment(c) => self.create_comment(c),
-            NodeKind::Doctype(d) => self.alloc_node(NodeKind::Doctype(d.clone())),
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => self.alloc_node(NodeKind::Doctype {
+                name: name.clone(),
+                public_id: public_id.clone(),
+                system_id: system_id.clone(),
+            }),
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         };
         for c in other.children(other_id) {
@@ -620,16 +787,39 @@ impl Document {
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let owner = self.nodes[id.0].owner_doc;
         let kind = self.nodes[id.0].kind.clone();
         let new_id = match kind {
             NodeKind::Element(el) => {
-                self.create_element(&el.tag_name, el.namespace, el.attributes)
+                let nid = self.create_element_ns(
+                    el.namespace_uri.as_deref(),
+                    &el.qualified_name,
+                    el.attributes,
+                );
+                if let Some(dst) = self.as_element_mut(nid) {
+                    dst.checked = el.checked;
+                    dst.dirty_checked = el.dirty_checked;
+                    dst.default_checked = el.default_checked;
+                    dst.selected = el.selected;
+                    dst.default_selected = el.default_selected;
+                    dst.input_value = el.input_value;
+                }
+                nid
             }
             NodeKind::Text(t) => self.create_text(&t),
             NodeKind::Comment(c) => self.create_comment(&c),
-            NodeKind::Doctype(d) => self.alloc_node(NodeKind::Doctype(d)),
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => self.alloc_node(NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            }),
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         };
+        self.nodes[new_id.0].owner_doc = owner;
         if deep {
             let kids = self.children(id);
             for k in kids {
@@ -657,9 +847,9 @@ impl Document {
                     self.serialize_node_depth(c, out, depth + 1);
                 }
             }
-            NodeKind::Doctype(d) => {
+            NodeKind::Doctype { name, .. } => {
                 out.push_str("<!DOCTYPE ");
-                out.push_str(d);
+                out.push_str(name);
                 out.push('>');
             }
             NodeKind::Comment(c) => {

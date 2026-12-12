@@ -219,8 +219,11 @@ fn parse_hsl_fn(inner: &str) -> Option<CssColor> {
         h *= 360.0;
     }
     h = h.rem_euclid(360.0) / 360.0;
-    let s = args[1].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
-    let l = args[2].trim_end_matches('%').parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+    // CSS Color 3: saturation and lightness in hsl()/hsla() MUST be percentages (`%`).
+    let s_raw = args[1].strip_suffix('%')?;
+    let l_raw = args[2].strip_suffix('%')?;
+    let s = s_raw.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+    let l = l_raw.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
     let a = if args.len() >= 4 {
         parse_alpha_u8(args[3])?
     } else {
@@ -681,6 +684,25 @@ fn parse_single_shadow(
     })
 }
 
+fn trim_keep_escaped_ws(s: &str) -> &str {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        let mut bs = 0usize;
+        let mut j = end - 1;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            bs += 1;
+            j -= 1;
+        }
+        if bs % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -697,14 +719,14 @@ pub fn split_top_level_commas(s: &str) -> Vec<&str> {
                 b'(' | b'[' => depth += 1,
                 b')' | b']' => depth -= 1,
                 b',' if depth == 0 => {
-                    out.push(s[start..i].trim());
+                    out.push(trim_keep_escaped_ws(&s[start..i]));
                     start = i + 1;
                 }
                 _ => {}
             }
         }
     }
-    let tail = s[start..].trim();
+    let tail = trim_keep_escaped_ws(&s[start..]);
     if !tail.is_empty() {
         out.push(tail);
     }

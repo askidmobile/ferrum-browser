@@ -256,7 +256,7 @@ fn is_replaced_or_atomic_inline(
     };
     if matches!(
         el.tag_name.as_str(),
-        "img" | "svg" | "canvas" | "input" | "button" | "textarea" | "select"
+        "img" | "svg" | "canvas" | "input" | "button" | "textarea" | "select" | "iframe" | "object"
     ) {
         return true;
     }
@@ -277,6 +277,14 @@ fn intrinsic_replaced_size(
     let tag = el.tag_name.as_str();
 
     let (nat_w, nat_h) = match tag {
+        "iframe" => (300.0, 150.0),
+        "object" => {
+            if el.get_attr("data").is_some_and(|d| !d.is_empty()) {
+                (0.0, 0.0)
+            } else {
+                return None;
+            }
+        }
         "canvas" => {
             if let Some(surf) = ctx.doc.canvas_surfaces.get(&node_id) {
                 (surf.width as f32, surf.height as f32)
@@ -688,12 +696,62 @@ fn layout_box_internal(
         pos_cb = ln.dims.padding_box();
     }
 
-    // Position out-of-flow (`absolute` / `fixed`) direct children
+    // Position out-of-flow (`absolute` / `fixed`) direct children & positioned `::after` pseudo-elements
     if let Some(dom_id) = ln.dom_node {
         for child_id in ctx.doc.element_children(dom_id) {
             let Some(cst) = ctx.styles.get(&child_id).cloned() else {
                 continue;
             };
+            if let Some(ref ap) = cst.after_positioned {
+                let mut pst = ComputedStyle::default();
+                pst.display = Display::Block;
+                pst.position = Position::Absolute;
+                pst.background_color = ap.background_color;
+                pst.color = ap.color;
+                pst.font_family = ap.font_family.clone();
+                pst.font_size = ap.font_size;
+                pst.line_height = ap.line_height;
+                let (asc, _) = ctx.fonts.font_vertical_metrics(
+                    &pst.font_family,
+                    pst.font_size,
+                    pst.font_weight,
+                    false,
+                );
+                let tw = ctx.fonts.measure_text(
+                    &ap.content,
+                    &pst.font_family,
+                    pst.font_size,
+                    pst.font_weight,
+                    false,
+                    0.0,
+                );
+                let px = pos_cb.x + ap.left.unwrap_or(0.0);
+                let py = pos_cb.y + ap.top.unwrap_or(0.0);
+                let pw = tw.max(pst.font_size);
+                let ph = pst.line_height.max(pst.font_size);
+                let mut pnode = LayoutNode::new(None, pst.clone());
+                pnode.dims.content = Rect {
+                    x: px,
+                    y: py,
+                    width: pw,
+                    height: ph,
+                };
+                pnode.text_runs.push(TextRun {
+                    text_node: child_id,
+                    style_node: child_id,
+                    style: pst,
+                    rect: Rect {
+                        x: px,
+                        y: py,
+                        width: pw,
+                        height: ph,
+                    },
+                    baseline_y: py + asc.min(ph),
+                    text: ap.content.clone(),
+                    inline_bg: None,
+                });
+                ln.children.push(pnode);
+            }
             if cst.display == Display::None || !is_out_of_flow(&cst) {
                 continue;
             }
@@ -825,6 +883,44 @@ fn layout_block_and_inline_children(
             continue;
         };
         if cst.display == Display::None || is_out_of_flow(&cst) {
+            continue;
+        }
+
+        // Handle inline-adjacent `float: left | right` (without breaking an open inline line
+        // when `clear: none`, per CSS2.1 §9.5 — e.g. Acid3 `#instructions span`)
+        if cst.float != FloatMode::None && cst.clear == ClearMode::None {
+            if cursor_y >= left_float_bottom {
+                left_float_x = 0.0;
+            }
+            if cursor_y >= right_float_bottom {
+                right_float_x = cw;
+            }
+            let fit_w = measure_intrinsic_width(ctx, child_id).min(cw);
+            let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
+            layout_box_internal(ctx, &mut fbox, cx, cy + cursor_y, cw, pos_cb, Some(fit_w));
+            let mb = fbox.dims.margin_box();
+            if cst.float == FloatMode::Left {
+                if left_float_x + mb.width > right_float_x && left_float_x > 0.0 {
+                    cursor_y = left_float_bottom;
+                    left_float_x = 0.0;
+                }
+                let dx = (cx + left_float_x) - mb.x;
+                let dy = (cy + cursor_y) - mb.y;
+                fbox.translate_subtree(dx, dy);
+                left_float_x += mb.width;
+                left_float_bottom = left_float_bottom.max(cursor_y + mb.height);
+            } else {
+                if right_float_x - mb.width < left_float_x && right_float_x < cw {
+                    cursor_y = right_float_bottom;
+                    right_float_x = cw;
+                }
+                right_float_x -= mb.width;
+                let dx = (cx + right_float_x) - mb.x;
+                let dy = (cy + cursor_y) - mb.y;
+                fbox.translate_subtree(dx, dy);
+                right_float_bottom = right_float_bottom.max(cursor_y + mb.height);
+            }
+            ln.children.push(fbox);
             continue;
         }
 
@@ -1082,7 +1178,10 @@ fn collect_inline_atoms(
                 let Some(cst) = ctx.styles.get(&nid).cloned() else {
                     continue;
                 };
-                if cst.display == Display::None {
+                if cst.display == Display::None
+                    || is_out_of_flow(&cst)
+                    || cst.float != FloatMode::None
+                {
                     continue;
                 }
 
@@ -1106,7 +1205,9 @@ fn collect_inline_atoms(
                     inline_bg
                 };
 
-                if let Some(before) = &cst.before_content {
+                if let Some(before) = &cst.before_content
+                    && !cst.before_out_of_flow
+                {
                     let (asc, _) = ctx.fonts.font_vertical_metrics(
                         &cst.font_family,
                         cst.font_size,
@@ -1157,7 +1258,9 @@ fn collect_inline_atoms(
                 let kids = ctx.doc.children(nid);
                 collect_inline_atoms(ctx, &kids, nid, &cst, child_bg, containing_w, pos_cb, out);
 
-                if let Some(after) = &cst.after_content {
+                if let Some(after) = &cst.after_content
+                    && !cst.after_out_of_flow
+                {
                     let (asc, _) = ctx.fonts.font_vertical_metrics(
                         &cst.font_family,
                         cst.font_size,
@@ -1471,8 +1574,14 @@ fn layout_inline_run_group(
                     pen_x += sp;
                 }
                 pending_space = 0.0;
-                max_ascent = max_ascent.max(mb.height * 0.85);
-                max_line_h = max_line_h.max(mb.height);
+                if b.style.vertical_align_px != 0.0 {
+                    let va_top = (mb.height + b.style.vertical_align_px).max(mb.height);
+                    max_ascent = max_ascent.max(va_top);
+                    max_line_h = max_line_h.max(va_top);
+                } else {
+                    max_ascent = max_ascent.max(mb.height * 0.85);
+                    max_line_h = max_line_h.max(mb.height);
+                }
                 let x_rel = pen_x;
                 pen_x += mb.width;
                 cur_line.push(PlacedItem {
@@ -1527,7 +1636,11 @@ fn layout_inline_run_group(
                 }
                 InlineAtom::AtomicBox(mut abox) => {
                     let mb = abox.dims.margin_box();
-                    let target_y = line_y + (line_h - mb.height) * 0.5;
+                    let target_y = if abox.style.vertical_align_px != 0.0 {
+                        baseline_y - abox.style.vertical_align_px - mb.height
+                    } else {
+                        line_y + (line_h - mb.height) * 0.5
+                    };
                     abox.translate_subtree(abs_x - mb.x, target_y - mb.y);
                     parent.children.push(abox);
                 }

@@ -32,7 +32,12 @@ pub fn parse_html(source: &str) -> Document {
     for tok in tokens {
         match tok {
             HtmlToken::Doctype(d) => {
-                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype(d));
+                let (name, public_id, system_id) = crate::dom::parse_doctype_raw(&d);
+                let dt = doc.alloc_node(crate::dom::NodeKind::Doctype {
+                    name,
+                    public_id,
+                    system_id,
+                });
                 doc.insert_before(doc.root(), dt, Some(html_id));
             }
             HtmlToken::Comment(c) => {

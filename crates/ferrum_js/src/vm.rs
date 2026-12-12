@@ -38,6 +38,15 @@ impl Drop for ActiveRuntimeGuard {
 }
 
 #[derive(Clone)]
+pub struct FrameLoadResult {
+    pub frame_nid: NodeId,
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone)]
 pub struct TimerTask {
     pub id: u32,
     pub callback: ObjId,
@@ -91,11 +100,20 @@ pub struct JsRuntime {
 
     pub dom_wrappers: HashMap<NodeId, ObjId>,
     pub iframe_docs: HashMap<NodeId, NodeId>,
+    pub frame_tx: std::sync::mpsc::Sender<FrameLoadResult>,
+    pub frame_rx: std::sync::mpsc::Receiver<FrameLoadResult>,
+    pub loaded_frame_urls: HashMap<NodeId, String>,
+    pub pending_frame_count: usize,
+    pub current_script: Option<NodeId>,
+    pub open_doc_buffers: HashMap<NodeId, String>,
+    pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
+    pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
+    pub ranges: Vec<crate::dom_traversal_range::RangeState>,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
     pub webgl_map: HashMap<NodeId, WebGlContext>,
-    pub node_listeners: HashMap<(NodeId, String), Vec<ObjId>>,
-    pub doc_listeners: HashMap<String, Vec<ObjId>>,
-    pub win_listeners: HashMap<String, Vec<ObjId>>,
+    pub node_listeners: HashMap<(NodeId, String), Vec<(ObjId, bool)>>,
+    pub doc_listeners: HashMap<String, Vec<(ObjId, bool)>>,
+    pub win_listeners: HashMap<String, Vec<(ObjId, bool)>>,
 
     pub microtasks: VecDeque<Microtask>,
     pub timers: Vec<TimerTask>,
@@ -125,6 +143,7 @@ pub struct JsRuntime {
 
 impl JsRuntime {
     pub fn new(doc: Document, base_url: Url, http_client: HttpClient) -> Self {
+        let (frame_tx, frame_rx) = std::sync::mpsc::channel();
         let mut rt = Self {
             heap: Vec::with_capacity(512),
             envs: Vec::with_capacity(128),
@@ -153,6 +172,15 @@ impl JsRuntime {
             scroll_pos: (0.0, 0.0),
             dom_wrappers: HashMap::new(),
             iframe_docs: HashMap::new(),
+            frame_tx,
+            frame_rx,
+            loaded_frame_urls: HashMap::new(),
+            pending_frame_count: 0,
+            current_script: None,
+            open_doc_buffers: HashMap::new(),
+            node_iterators: Vec::new(),
+            tree_walkers: Vec::new(),
+            ranges: Vec::new(),
             canvas2d_map: HashMap::new(),
             webgl_map: HashMap::new(),
             node_listeners: HashMap::new(),
@@ -324,18 +352,28 @@ impl JsRuntime {
             mark_obj(w, &mut obj_marked, &mut obj_work);
         }
         for list in self.node_listeners.values() {
-            for &cb in list {
+            for &(cb, _) in list {
                 mark_obj(cb, &mut obj_marked, &mut obj_work);
             }
         }
         for list in self.doc_listeners.values() {
-            for &cb in list {
+            for &(cb, _) in list {
                 mark_obj(cb, &mut obj_marked, &mut obj_work);
             }
         }
         for list in self.win_listeners.values() {
-            for &cb in list {
+            for &(cb, _) in list {
                 mark_obj(cb, &mut obj_marked, &mut obj_work);
+            }
+        }
+        for it in &self.node_iterators {
+            if let Some(f) = it.filter {
+                mark_obj(f, &mut obj_marked, &mut obj_work);
+            }
+        }
+        for tw in &self.tree_walkers {
+            if let Some(f) = tw.filter {
+                mark_obj(f, &mut obj_marked, &mut obj_work);
             }
         }
         for t in &self.timers {
@@ -498,6 +536,7 @@ impl JsRuntime {
             EnvEntry {
                 val,
                 is_const: false,
+                readonly_silent: false,
             },
         );
     }
@@ -641,7 +680,7 @@ impl JsRuntime {
     /// Returns `true` if any JS callback ran during this tick.
     pub fn tick_timers_and_raf(&mut self) -> bool {
         let now = self.now_ms();
-        let mut ran_any = false;
+        let mut ran_any = crate::web_apis::drain_completed_frame_loads(self);
 
         // 1. Due timers
         let mut due_callbacks = Vec::new();
@@ -698,7 +737,7 @@ impl JsRuntime {
     }
 
     pub fn has_active_animations(&self) -> bool {
-        !self.raf_queue.is_empty() || !self.timers.is_empty()
+        !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
     }
 
     pub fn drain_microtasks(&mut self) {
@@ -803,6 +842,7 @@ impl JsRuntime {
             EnvEntry {
                 val: val.clone(),
                 is_const: kind == VarKind::Const,
+                readonly_silent: false,
             },
         );
         if target == self.global_env && kind == VarKind::Var {
@@ -892,6 +932,10 @@ impl JsRuntime {
         let mut cur = Some(env);
         while let Some(eid) = cur {
             if let Some(entry) = self.envs[eid.0].bindings.get_mut(name) {
+                if entry.readonly_silent {
+                    // Per ECMA-262 §13, assigning to a named FunctionExpression identifier in sloppy mode is a silent no-op.
+                    return Ok(());
+                }
                 if entry.is_const {
                     return Err(self.throw_str(format!("TypeError: Assignment to constant '{name}'")));
                 }
@@ -1123,6 +1167,26 @@ impl JsRuntime {
                         let node_id = *nid;
                         return Ok(crate::web_apis::get_dom_style_prop(self, node_id, key));
                     }
+                    ObjectKind::TreeWalker(idx) => {
+                        let tw_idx = *idx;
+                        if let Some(res) =
+                            crate::dom_traversal_range::get_tree_walker_prop(self, tw_idx, key)
+                        {
+                            return res;
+                        }
+                    }
+                    ObjectKind::DomRange(idx) => {
+                        let r_idx = *idx;
+                        if let Some(res) =
+                            crate::dom_traversal_range::get_range_prop(self, r_idx, key)
+                        {
+                            return res;
+                        }
+                    }
+                    ObjectKind::CssRuleList(snid) => {
+                        let style_nid = *snid;
+                        return Ok(crate::web_apis::get_css_rule_list_prop(self, style_nid, key));
+                    }
                     ObjectKind::Canvas2D(nid) => {
                         let node_id = *nid;
                         if let Some(v) = crate::web_apis::get_canvas2d_prop(self, node_id, key) {
@@ -1221,13 +1285,20 @@ impl JsRuntime {
                 if key == "length" {
                     let new_len = (val.to_u32() as usize).min(1_000_000);
                     items.resize(new_len, JsVal::Undefined);
+                    self.heap[obj_id.0].array_holes.retain(|&h| h < new_len);
                     self.heap[obj_id.0].kind = ObjectKind::Array(items);
                     return Ok(());
                 }
                 if let Ok(idx) = key.parse::<usize>() {
                     if idx < 2_000_000 {
                         if idx >= items.len() {
+                            let old_len = items.len();
                             items.resize(idx + 1, JsVal::Undefined);
+                            for h in old_len..idx {
+                                self.heap[obj_id.0].array_holes.push(h);
+                            }
+                        } else {
+                            self.heap[obj_id.0].array_holes.retain(|&h| h != idx);
                         }
                         items[idx] = val;
                         self.heap[obj_id.0].kind = ObjectKind::Array(items);
@@ -1257,6 +1328,11 @@ impl JsRuntime {
             ObjectKind::DomStyle(nid) => {
                 crate::web_apis::set_dom_style_prop(self, nid, key, &val);
                 return Ok(());
+            }
+            ObjectKind::TreeWalker(idx) => {
+                if crate::dom_traversal_range::set_tree_walker_prop(self, idx, key, val.clone())? {
+                    return Ok(());
+                }
             }
             ObjectKind::Canvas2D(nid) => {
                 if crate::web_apis::set_canvas2d_prop(self, nid, key, &val) {
@@ -1301,6 +1377,7 @@ impl JsRuntime {
                 EnvEntry {
                     val,
                     is_const: false,
+                    readonly_silent: false,
                 },
             );
         }
@@ -1408,15 +1485,6 @@ impl JsRuntime {
                 let effective_this = lexical_this.unwrap_or(this_val);
                 let call_env = self.alloc_env(Some(closure), true);
 
-                if let Some(fname) = &ast.name {
-                    self.envs[call_env.0].bindings.insert(
-                        fname.clone(),
-                        EnvEntry {
-                            val: JsVal::Object(fn_obj),
-                            is_const: false,
-                        },
-                    );
-                }
                 if !ast.is_arrow {
                     let args_arr = self.alloc_array(args.to_vec());
                     self.define_var(call_env, "arguments", JsVal::Object(args_arr), VarKind::Var);
@@ -1785,9 +1853,13 @@ impl JsRuntime {
             }
             JsExpr::Array(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
+                let mut holes = Vec::new();
                 for el in elems {
                     match el {
-                        ArrayElem::Hole => out.push(JsVal::Undefined),
+                        ArrayElem::Hole => {
+                            holes.push(out.len());
+                            out.push(JsVal::Undefined);
+                        }
                         ArrayElem::Single(e) => out.push(self.eval_expr(e, env, this_val)?),
                         ArrayElem::Spread(e) => {
                             let v = self.eval_expr(e, env, this_val)?;
@@ -1795,7 +1867,9 @@ impl JsRuntime {
                         }
                     }
                 }
-                Ok(JsVal::Object(self.alloc_array(out)))
+                let arr_id = self.alloc_array(out);
+                self.heap[arr_id.0].array_holes = holes;
+                Ok(JsVal::Object(arr_id))
             }
             JsExpr::Object(props) => {
                 let obj = self.alloc_plain_obj();
@@ -1857,7 +1931,23 @@ impl JsRuntime {
                 } else {
                     None
                 };
-                Ok(self.instantiate_user_fn(Rc::clone(ast), env, lex_this, None))
+                if !ast.is_arrow
+                    && let Some(fname) = &ast.name
+                {
+                    let name_env = self.alloc_env(Some(env), false);
+                    let fn_val = self.instantiate_user_fn(Rc::clone(ast), name_env, lex_this, None);
+                    self.envs[name_env.0].bindings.insert(
+                        fname.clone(),
+                        EnvEntry {
+                            val: fn_val.clone(),
+                            is_const: true,
+                            readonly_silent: true,
+                        },
+                    );
+                    Ok(fn_val)
+                } else {
+                    Ok(self.instantiate_user_fn(Rc::clone(ast), env, lex_this, None))
+                }
             }
             JsExpr::Class {
                 name,
@@ -2261,7 +2351,7 @@ impl JsRuntime {
                         key == "length"
                             || key
                                 .parse::<usize>()
-                                .map(|i| i < items.len())
+                                .map(|i| i < items.len() && !self.heap[oid.0].array_holes.contains(&i))
                                 .unwrap_or(false)
                             || self.has_prop_on_chain(oid, &key)
                     }
@@ -2474,17 +2564,65 @@ impl JsRuntime {
         );
         self.set_prop_raw(obj, "source", JsVal::str(pattern));
         self.set_prop_raw(obj, "flags", JsVal::str(flags));
+        self.set_prop_raw(obj, "global", JsVal::Bool(flags.contains('g')));
+        self.set_prop_raw(obj, "ignoreCase", JsVal::Bool(flags.contains('i')));
+        self.set_prop_raw(obj, "multiline", JsVal::Bool(flags.contains('m')));
+        self.set_prop_raw(obj, "lastIndex", JsVal::Number(0.0));
         self.set_native_method(obj, "test", |rt, this, args| {
             let s = args
                 .first()
                 .map(|v| rt.val_to_string(v))
                 .unwrap_or_default();
             if let JsVal::Object(oid) = this
-                && let ObjectKind::Regex { pattern, flags } = &rt.heap[oid.0].kind
+                && let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone()
             {
-                return Ok(JsVal::Bool(simple_regex_match(pattern, flags, &s).is_some()));
+                let matched = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                    .ok()
+                    .and_then(|re| re.exec(&s, 0))
+                    .is_some();
+                return Ok(JsVal::Bool(matched));
             }
             Ok(JsVal::Bool(false))
+        });
+        self.set_native_method(obj, "exec", |rt, this, args| {
+            let s = args
+                .first()
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_default();
+            if let JsVal::Object(oid) = this
+                && let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone()
+            {
+                let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                    .map_err(|e| rt.throw_str(e))?;
+                let start_off = if flags.contains('g') {
+                    let li = rt.get_prop(&this, "lastIndex")?.to_u32() as usize;
+                    s.char_indices().nth(li).map(|(b, _)| b).unwrap_or(s.len() + 1)
+                } else {
+                    0
+                };
+                if start_off <= s.len()
+                    && let Some(m) = re.exec(&s, start_off)
+                {
+                    if flags.contains('g') {
+                        let end_chars = s[..m.end_byte].chars().count();
+                        rt.set_prop_raw(oid, "lastIndex", JsVal::Number(end_chars as f64));
+                    }
+                    let elems: Vec<JsVal> = m
+                        .captures
+                        .into_iter()
+                        .map(|c| c.map(JsVal::str).unwrap_or(JsVal::Undefined))
+                        .collect();
+                    let arr = rt.alloc_array(elems);
+                    let idx_chars = s[..m.start_byte].chars().count();
+                    rt.set_prop_raw(arr, "index", JsVal::Number(idx_chars as f64));
+                    rt.set_prop_raw(arr, "input", JsVal::str(&s));
+                    return Ok(JsVal::Object(arr));
+                }
+                if flags.contains('g') {
+                    rt.set_prop_raw(oid, "lastIndex", JsVal::Number(0.0));
+                }
+            }
+            Ok(JsVal::Null)
         });
         JsVal::Object(obj)
     }
@@ -2533,14 +2671,37 @@ impl JsRuntime {
         self.set_global("self", g);
 
         // Global functions
-        self.set_global_fn("isNaN", |_, _, args| {
-            let n = args.first().map(JsVal::to_number).unwrap_or(f64::NAN);
+        self.set_global_fn("isNaN", |rt, _, args| {
+            let n = args
+                .first()
+                .map(|v| rt.to_numeric(v))
+                .unwrap_or(f64::NAN);
             Ok(JsVal::Bool(n.is_nan()))
         });
-        self.set_global_fn("isFinite", |_, _, args| {
-            let n = args.first().map(JsVal::to_number).unwrap_or(f64::NAN);
+        self.set_global_fn("isFinite", |rt, _, args| {
+            let n = args
+                .first()
+                .map(|v| rt.to_numeric(v))
+                .unwrap_or(f64::NAN);
             Ok(JsVal::Bool(n.is_finite()))
         });
+        let regexp_ctor = self.alloc_native_fn("RegExp", |rt, _, args| {
+            let pat = match args.first() {
+                None | Some(JsVal::Undefined) => String::new(),
+                Some(JsVal::Object(oid)) => match &rt.heap[oid.0].kind {
+                    ObjectKind::Regex { pattern, .. } => pattern.clone(),
+                    _ => rt.val_to_string(&JsVal::Object(*oid)),
+                },
+                Some(v) => rt.val_to_string(v),
+            };
+            let flags = match args.get(1) {
+                None | Some(JsVal::Undefined) => String::new(),
+                Some(v) => rt.val_to_string(v),
+            };
+            crate::regexp::CompiledRegex::compile(&pat, &flags).map_err(|e| rt.throw_str(e))?;
+            Ok(rt.create_regex_obj(&pat, &flags))
+        });
+        self.set_global("RegExp", JsVal::Object(regexp_ctor));
         self.set_global_fn("parseFloat", |rt, _, args| {
             let s = args
                 .first()
@@ -2777,6 +2938,61 @@ impl JsRuntime {
             }
             let digits = args.first().map(JsVal::to_i32).unwrap_or(0).clamp(0, 20) as usize;
             Ok(JsVal::str(format!("{n:.digits$}")))
+        });
+        self.set_native_method(np, "toExponential", |_, this, args| {
+            let mut n = this.to_number();
+            if !n.is_finite() {
+                return Ok(JsVal::str(format_js_number(n)));
+            }
+            if n == 0.0 {
+                n = 0.0;
+            }
+            let raw = match args.first() {
+                None | Some(JsVal::Undefined) => format!("{n:e}"),
+                Some(v) => {
+                    let digits = v.to_i32().clamp(0, 20) as usize;
+                    format!("{n:.digits$e}")
+                }
+            };
+            let formatted = if let Some((mant, exp)) = raw.split_once('e') {
+                if exp.starts_with('-') || exp.starts_with('+') {
+                    format!("{mant}e{exp}")
+                } else {
+                    format!("{mant}e+{exp}")
+                }
+            } else {
+                raw
+            };
+            Ok(JsVal::str(formatted))
+        });
+        self.set_native_method(np, "toPrecision", |_, this, args| {
+            let n = this.to_number();
+            if !n.is_finite() {
+                return Ok(JsVal::str(format_js_number(n)));
+            }
+            match args.first() {
+                None | Some(JsVal::Undefined) => Ok(JsVal::str(format_js_number(n))),
+                Some(v) => {
+                    let p = v.to_i32().clamp(1, 21) as usize;
+                    let mut x = n;
+                    if x == 0.0 {
+                        x = 0.0;
+                    }
+                    let frac = p.saturating_sub(1);
+                    let raw = format!("{x:.frac$e}");
+                    if let Some((mant, exp_str)) = raw.split_once('e')
+                        && let Ok(e) = exp_str.parse::<i32>()
+                    {
+                        if e < -6 || e >= p as i32 {
+                            let sign = if e >= 0 { "+" } else { "" };
+                            return Ok(JsVal::str(format!("{mant}e{sign}{e}")));
+                        }
+                        let dec = ((p as i32) - 1 - e).max(0) as usize;
+                        return Ok(JsVal::str(format!("{x:.dec$}")));
+                    }
+                    Ok(JsVal::str(format_js_number(x)))
+                }
+            }
         });
         self.set_native_method(np, "toString", |_, this, args| {
             let n = this.to_number();
@@ -3277,28 +3493,28 @@ impl JsRuntime {
                 Some(v) if !matches!(v, JsVal::Undefined) => (rt.val_to_string(v), String::new()),
                 _ => (String::new(), String::new()),
             };
-            if flags.contains('g') && !pattern.is_empty() {
-                let mut matches = Vec::new();
-                let mut offset = 0usize;
-                while offset <= s.len() {
-                    if let Some((a, b)) = simple_regex_match(&pattern, &flags, &s[offset..]) {
-                        matches.push(JsVal::str(&s[offset + a..offset + b]));
-                        offset += b.max(a + 1);
-                        if matches.len() >= 1024 {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if matches.is_empty() {
+            let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                .map_err(|e| rt.throw_str(e))?;
+            if flags.contains('g') {
+                let all = re.find_all(&s);
+                if all.is_empty() {
                     Ok(JsVal::Null)
                 } else {
-                    Ok(JsVal::Object(rt.alloc_array(matches)))
+                    let vals = all
+                        .into_iter()
+                        .map(|m| JsVal::str(&s[m.start_byte..m.end_byte]))
+                        .collect();
+                    Ok(JsVal::Object(rt.alloc_array(vals)))
                 }
-            } else if let Some((a, b)) = simple_regex_match(&pattern, &flags, &s) {
-                let arr = rt.alloc_array(vec![JsVal::str(&s[a..b])]);
-                rt.set_prop_raw(arr, "index", JsVal::Number(a as f64));
+            } else if let Some(m) = re.exec(&s, 0) {
+                let elems: Vec<JsVal> = m
+                    .captures
+                    .into_iter()
+                    .map(|c| c.map(JsVal::str).unwrap_or(JsVal::Undefined))
+                    .collect();
+                let arr = rt.alloc_array(elems);
+                let idx_chars = s[..m.start_byte].chars().count();
+                rt.set_prop_raw(arr, "index", JsVal::Number(idx_chars as f64));
                 rt.set_prop_raw(arr, "input", JsVal::str(&s));
                 Ok(JsVal::Object(arr))
             } else {
@@ -3315,8 +3531,11 @@ impl JsRuntime {
                 Some(v) if !matches!(v, JsVal::Undefined) => (rt.val_to_string(v), String::new()),
                 _ => (String::new(), String::new()),
             };
-            let idx = simple_regex_match(&pattern, &flags, &s)
-                .map(|(a, _)| a as f64)
+            let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                .map_err(|e| rt.throw_str(e))?;
+            let idx = re
+                .exec(&s, 0)
+                .map(|m| s[..m.start_byte].chars().count() as f64)
                 .unwrap_or(-1.0);
             Ok(JsVal::Number(idx))
         });
@@ -3326,8 +3545,9 @@ impl JsRuntime {
             if let Some(JsVal::Object(oid)) = args.first()
                 && let ObjectKind::Regex { pattern, flags } = rt.heap[oid.0].kind.clone()
             {
-                let global = flags.contains('g');
-                return Ok(JsVal::str(simple_regex_replace(&pattern, &flags, &s, &rep, global)));
+                let re = crate::regexp::CompiledRegex::compile(&pattern, &flags)
+                    .map_err(|e| rt.throw_str(e))?;
+                return Ok(JsVal::str(re.replace(&s, &rep, flags.contains('g'))));
             }
             let pat = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
             Ok(JsVal::str(s.replacen(&pat, &rep, 1)))
@@ -3517,15 +3737,29 @@ impl JsRuntime {
 
         // `Date`
         let date_ctor = self.alloc_native_fn("Date", |rt, this, args| {
-            let ms = args.first().map(JsVal::to_number).unwrap_or_else(epoch_ms_now);
+            let ms = if args.is_empty() {
+                epoch_ms_now()
+            } else if args.len() == 1 {
+                rt.to_numeric(&args[0])
+            } else {
+                make_date_utc_ms(args)
+            };
             if let JsVal::Object(oid) = this {
                 rt.set_prop_raw(oid, "_ms", JsVal::Number(ms));
                 rt.set_native_method(oid, "getTime", |rt, t, _| rt.get_prop(&t, "_ms"));
                 rt.set_native_method(oid, "valueOf", |rt, t, _| rt.get_prop(&t, "_ms"));
                 rt.set_native_method(oid, "setMilliseconds", |rt, t, a| {
                     let cur = rt.get_prop(&t, "_ms")?.to_number();
-                    let new_ms = a.first().map(JsVal::to_number).unwrap_or(0.0);
-                    let updated = (cur / 1000.0).floor() * 1000.0 + new_ms;
+                    let updated = if a.is_empty() || matches!(a[0], JsVal::Undefined) || cur.is_nan() {
+                        f64::NAN
+                    } else {
+                        let new_ms = rt.to_numeric(&a[0]);
+                        if new_ms.is_nan() || !new_ms.is_finite() {
+                            f64::NAN
+                        } else {
+                            (cur / 1000.0).floor() * 1000.0 + new_ms.trunc()
+                        }
+                    };
                     if let JsVal::Object(id) = t {
                         rt.set_prop_raw(id, "_ms", JsVal::Number(updated));
                     }
@@ -3533,7 +3767,43 @@ impl JsRuntime {
                 });
                 rt.set_native_method(oid, "getMilliseconds", |rt, t, _| {
                     let cur = rt.get_prop(&t, "_ms")?.to_number();
-                    Ok(JsVal::Number(cur.rem_euclid(1000.0)))
+                    Ok(JsVal::Number(if cur.is_nan() { f64::NAN } else { cur.rem_euclid(1000.0) }))
+                });
+                rt.set_native_method(oid, "getUTCMilliseconds", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(if cur.is_nan() { f64::NAN } else { cur.rem_euclid(1000.0) }))
+                });
+                rt.set_native_method(oid, "getFullYear", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_year_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getUTCFullYear", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_year_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getMonth", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_month_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getUTCMonth", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_month_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getDate", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_day_of_month_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getUTCDate", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_day_of_month_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getDay", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_weekday_from_ms(cur)))
+                });
+                rt.set_native_method(oid, "getUTCDay", |rt, t, _| {
+                    let cur = rt.get_prop(&t, "_ms")?.to_number();
+                    Ok(JsVal::Number(date_weekday_from_ms(cur)))
                 });
                 rt.set_native_method(oid, "toISOString", |rt, t, _| {
                     let m = rt.get_prop(&t, "_ms")?.to_number();
@@ -3546,17 +3816,7 @@ impl JsRuntime {
         });
         self.set_native_method(date_ctor, "now", |_, _, _| Ok(JsVal::Number(epoch_ms_now())));
         self.set_native_method(date_ctor, "UTC", |_, _, args| {
-            let y = args.first().map(JsVal::to_i32).unwrap_or(1970) as i64;
-            let m = args.get(1).map(JsVal::to_i32).unwrap_or(0) as i64;
-            let d = args.get(2).map(JsVal::to_i32).unwrap_or(1) as i64;
-            let h = args.get(3).map(JsVal::to_i32).unwrap_or(0) as i64;
-            let min = args.get(4).map(JsVal::to_i32).unwrap_or(0) as i64;
-            let sec = args.get(5).map(JsVal::to_i32).unwrap_or(0) as i64;
-            let ms = args.get(6).map(JsVal::to_i32).unwrap_or(0) as i64;
-            let yr = if (0..=99).contains(&y) { 1900 + y } else { y };
-            let days = (yr - 1970) * 365 + (yr - 1969) / 4 + m * 30 + (d - 1);
-            let total_ms = (((days * 24 + h) * 60 + min) * 60 + sec) * 1000 + ms;
-            Ok(JsVal::Number(total_ms as f64))
+            Ok(JsVal::Number(make_date_utc_ms(args)))
         });
         self.set_global("Date", JsVal::Object(date_ctor));
 
@@ -4375,86 +4635,105 @@ fn epoch_ms_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn simple_regex_match(pattern: &str, flags: &str, text: &str) -> Option<(usize, usize)> {
-    if pattern == "[]" {
-        // Empty character class never matches anything per ECMA-262
-        return None;
-    }
-    let ci = flags.contains('i');
-    let hay = if ci {
-        text.to_lowercase()
-    } else {
-        text.to_owned()
-    };
-    let mut pat = if ci {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_owned()
-    };
-    let anchored_start = pat.starts_with('^');
-    if anchored_start {
-        pat.remove(0);
-    }
-    let anchored_end = pat.ends_with('$');
-    if anchored_end {
-        pat.pop();
-    }
-
-    if pat == "\\s+" {
-        let st = hay.find(char::is_whitespace)?;
-        let mut end = st;
-        for ch in hay[st..].chars() {
-            if ch.is_whitespace() {
-                end += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        return Some((st, end));
-    }
-
-    if anchored_start && anchored_end {
-        if hay == pat {
-            Some((0, hay.len()))
-        } else {
-            None
-        }
-    } else if anchored_start {
-        if hay.starts_with(&pat) {
-            Some((0, pat.len()))
-        } else {
-            None
-        }
-    } else if anchored_end {
-        if hay.ends_with(&pat) {
-            Some((hay.len() - pat.len(), hay.len()))
-        } else {
-            None
-        }
-    } else {
-        hay.find(&pat).map(|i| (i, i + pat.len()))
-    }
+/// Exact Howard Hinnant civil-to-days since Unix epoch (1970-01-01 = 0).
+fn days_from_civil(year: i64, month1: i64, day1: i64) -> i64 {
+    let y = year - i64::from(month1 <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month1 + if month1 > 2 { -3 } else { 9 }) + 2) / 5 + day1 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }
 
-fn simple_regex_replace(
-    pattern: &str,
-    flags: &str,
-    text: &str,
-    rep: &str,
-    global: bool,
-) -> String {
-    if pattern == "\\s+" && global {
-        return text.split_whitespace().collect::<Vec<_>>().join(rep);
-    }
-    if let Some((s, e)) = simple_regex_match(pattern, flags, text) {
-        if global && !pattern.is_empty() {
-            text.replace(&text[s..e], rep)
-        } else {
-            format!("{}{}{}", &text[..s], rep, &text[e..])
+/// Exact Howard Hinnant days-since-Unix-epoch to `(year, month1..=12, day1..=31)`.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn make_date_utc_ms(args: &[JsVal]) -> f64 {
+    let get_int = |idx: usize, default: f64| -> Option<i64> {
+        let v = match args.get(idx) {
+            Some(x) => x.to_number(),
+            None => default,
+        };
+        if !v.is_finite() {
+            return None;
         }
+        Some(v.trunc() as i64)
+    };
+    let Some(raw_y) = get_int(0, 1970.0) else {
+        return f64::NAN;
+    };
+    let Some(raw_m) = get_int(1, 0.0) else {
+        return f64::NAN;
+    };
+    let Some(d) = get_int(2, 1.0) else {
+        return f64::NAN;
+    };
+    let Some(h) = get_int(3, 0.0) else {
+        return f64::NAN;
+    };
+    let Some(min) = get_int(4, 0.0) else {
+        return f64::NAN;
+    };
+    let Some(sec) = get_int(5, 0.0) else {
+        return f64::NAN;
+    };
+    let Some(ms) = get_int(6, 0.0) else {
+        return f64::NAN;
+    };
+    let mut yr = if (0..=99).contains(&raw_y) {
+        1900 + raw_y
     } else {
-        text.to_owned()
+        raw_y
+    };
+    yr += raw_m.div_euclid(12);
+    let m1 = raw_m.rem_euclid(12) + 1;
+    let days = days_from_civil(yr, m1, 1) + (d - 1);
+    let total_ms = (((days * 24 + h) * 60 + min) * 60 + sec) * 1000 + ms;
+    total_ms as f64
+}
+
+fn date_year_from_ms(ms: f64) -> f64 {
+    if !ms.is_finite() {
+        return f64::NAN;
     }
+    let days = (ms / 86_400_000.0).floor() as i64;
+    civil_from_days(days).0 as f64
+}
+
+fn date_month_from_ms(ms: f64) -> f64 {
+    if !ms.is_finite() {
+        return f64::NAN;
+    }
+    let days = (ms / 86_400_000.0).floor() as i64;
+    (civil_from_days(days).1 - 1) as f64
+}
+
+fn date_day_of_month_from_ms(ms: f64) -> f64 {
+    if !ms.is_finite() {
+        return f64::NAN;
+    }
+    let days = (ms / 86_400_000.0).floor() as i64;
+    civil_from_days(days).2 as f64
+}
+
+fn date_weekday_from_ms(ms: f64) -> f64 {
+    if !ms.is_finite() {
+        return f64::NAN;
+    }
+    let days = (ms / 86_400_000.0).floor() as i64;
+    // 1970-01-01 was Thursday (4)
+    (days + 4).rem_euclid(7) as f64
 }
 
 fn json_stringify_val(rt: &mut JsRuntime, val: &JsVal, depth: usize) -> String {

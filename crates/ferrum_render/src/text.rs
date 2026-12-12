@@ -31,6 +31,7 @@ struct GlyphCacheKey {
 pub struct FontSystem {
     fonts: Vec<TrueTypeFont>,
     slot_map: HashMap<FontKey, Option<u16>>,
+    custom_fonts: HashMap<String, u16>,
     symbol_slot: Option<Option<u16>>,
     cjk_slot: Option<Option<u16>>,
     glyph_cache: HashMap<GlyphCacheKey, Arc<RasterizedGlyph>>,
@@ -47,6 +48,7 @@ impl FontSystem {
         Self {
             fonts: Vec::new(),
             slot_map: HashMap::new(),
+            custom_fonts: HashMap::new(),
             symbol_slot: None,
             cjk_slot: None,
             glyph_cache: HashMap::with_capacity(2048),
@@ -73,7 +75,25 @@ impl FontSystem {
         }
     }
 
+    pub fn register_web_font(&mut self, family: &str, ttf_bytes: Vec<u8>) -> bool {
+        let key = family.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        if key.is_empty() || self.custom_fonts.contains_key(&key) {
+            return false;
+        }
+        if let Ok(ttf) = TrueTypeFont::from_bytes(ttf_bytes) {
+            let slot = self.fonts.len() as u16;
+            self.fonts.push(ttf);
+            self.custom_fonts.insert(key, slot);
+            return true;
+        }
+        false
+    }
+
     fn resolve_slot(&mut self, family: &str, weight: u16, italic: bool) -> Option<u16> {
+        let clean_fam = family.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        if let Some(&slot) = self.custom_fonts.get(&clean_fam) {
+            return Some(slot);
+        }
         let generic = Self::classify_family(family);
         let bold = weight >= 600;
         let key = FontKey {

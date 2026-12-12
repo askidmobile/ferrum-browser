@@ -135,6 +135,27 @@ fn push_console(rt: &mut JsRuntime, level: LogLevel, args: &[JsVal]) {
 
 fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_global("devicePixelRatio", JsVal::Number(1.0));
+    let win_ref = JsVal::Object(rt.global_obj);
+    rt.set_global("parent", win_ref.clone());
+    rt.set_global("top", win_ref);
+
+    let svg_len = rt.alloc_plain_obj();
+    for (k, v) in [
+        ("SVG_LENGTHTYPE_UNKNOWN", 0.0),
+        ("SVG_LENGTHTYPE_NUMBER", 1.0),
+        ("SVG_LENGTHTYPE_PERCENTAGE", 2.0),
+        ("SVG_LENGTHTYPE_EMS", 3.0),
+        ("SVG_LENGTHTYPE_EXS", 4.0),
+        ("SVG_LENGTHTYPE_PX", 5.0),
+        ("SVG_LENGTHTYPE_CM", 6.0),
+        ("SVG_LENGTHTYPE_MM", 7.0),
+        ("SVG_LENGTHTYPE_IN", 8.0),
+        ("SVG_LENGTHTYPE_PT", 9.0),
+        ("SVG_LENGTHTYPE_PC", 10.0),
+    ] {
+        rt.set_prop_raw(svg_len, k, JsVal::Number(v));
+    }
+    rt.set_global("SVGLength", JsVal::Object(svg_len));
 
     let nav = rt.alloc_plain_obj();
     rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
@@ -281,17 +302,22 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     });
     rt.set_global_fn("addEventListener", |rt, _, args| {
         let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let cap = extract_capture_flag(rt, args.get(2));
         if let Some(&JsVal::Object(cb)) = args.get(1) {
-            rt.win_listeners.entry(ev).or_default().push(cb);
+            let list = rt.win_listeners.entry(ev).or_default();
+            if !list.contains(&(cb, cap)) {
+                list.push((cb, cap));
+            }
         }
         Ok(JsVal::Undefined)
     });
     rt.set_global_fn("removeEventListener", |rt, _, args| {
         let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let cap = extract_capture_flag(rt, args.get(2));
         if let Some(&JsVal::Object(cb)) = args.get(1)
             && let Some(list) = rt.win_listeners.get_mut(&ev)
         {
-            list.retain(|&x| x != cb);
+            list.retain(|&(x, c)| !(x == cb && c == cap));
         }
         Ok(JsVal::Undefined)
     });
@@ -300,36 +326,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         if let Some(JsVal::Object(oid)) = args.first()
             && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
         {
-            // Walk up to owning Document root (supports both main `document` and `iframe.contentDocument`!)
-            let mut owner_root = nid;
-            while let Some(p) = rt.doc.nodes[owner_root.0].parent {
-                owner_root = p;
-            }
-            // Compute real cascaded CSS3 styles from owning document `<style>` sheets + inline styles
-            let mut sheets = Vec::new();
-            for id in rt.doc.descendants(owner_root) {
-                if let Some(el) = rt.doc.as_element(id)
-                    && el.tag_name == "style"
-                {
-                    let css = rt.doc.text_content(id);
-                    if !css.trim().is_empty() {
-                        sheets.push(ferrum_css::parse_stylesheet(&css));
-                    }
-                }
-            }
-            let vp = ferrum_css::MediaViewport {
-                width: rt.viewport_size.0,
-                height: rt.viewport_size.1,
-                dark_mode: rt.dark_mode,
-            };
-            let styles = ferrum_css::style::compute_styles_from_root(
-                &rt.doc,
-                owner_root,
-                &sheets,
-                vp,
-                &ferrum_css::InteractionState::default(),
-            );
-            if let Some(st) = styles.get(&nid) {
+            if let Some(st) = compute_element_style_for_js(rt, nid) {
                 let disp = match st.display {
                     ferrum_css::Display::None => "none",
                     ferrum_css::Display::Block => "block",
@@ -369,7 +366,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
                     ferrum_css::TextTransform::Lowercase => "lowercase",
                     ferrum_css::TextTransform::Capitalize => "capitalize",
                 };
-                let cur = if st.cursor_pointer { "pointer" } else { "auto" };
+                let cur = st.cursor.as_str();
                 let col = format!("rgb({}, {}, {})", st.color.r, st.color.g, st.color.b);
                 let bg = format!(
                     "rgba({}, {}, {}, {})",
@@ -783,7 +780,7 @@ pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
     JsVal::Object(oid)
 }
 
-fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
+pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
     if let JsVal::Object(oid) = val
         && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
     {
@@ -814,6 +811,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             let val = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             rt.doc.set_attribute(nid, &name, &val);
             rt.dom_mutated = true;
+            if let Some(tag) = rt.doc.as_element(nid).map(|e| e.tag_name.as_str())
+                && ((tag == "iframe" && name.eq_ignore_ascii_case("src"))
+                    || (tag == "object" && name.eq_ignore_ascii_case("data")))
+                && is_connected_to_main_doc(&rt.doc, nid)
+            {
+                queue_frame_load(rt, nid, &val, true);
+            }
         }
         Ok(JsVal::Undefined)
     });
@@ -837,7 +841,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Null);
         };
         if let Some(child) = unwrap_dom_node(rt, child_val) {
+            validate_insert_hierarchy(rt, parent, child, None)?;
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, child);
+            let idx = rt.doc.children(parent).len();
             rt.doc.append_child(parent, child);
+            crate::dom_traversal_range::notify_dom_post_insert(rt, parent, idx);
+            maybe_queue_connected_frames(rt, child);
             rt.dom_mutated = true;
         }
         Ok(child_val.clone())
@@ -848,6 +857,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         for a in args {
             if let Some(cid) = unwrap_dom_node(rt, a) {
+                validate_insert_hierarchy(rt, parent, cid, None)?;
+                crate::dom_traversal_range::notify_dom_pre_remove(rt, cid);
                 rt.doc.append_child(parent, cid);
             } else {
                 let s = rt.val_to_string(a);
@@ -865,6 +876,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let first = rt.doc.nodes[parent.0].first_child;
         for a in args {
             let cid = if let Some(c) = unwrap_dom_node(rt, a) {
+                validate_insert_hierarchy(rt, parent, c, None)?;
+                crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
                 c
             } else {
                 let s = rt.val_to_string(a);
@@ -884,7 +897,10 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         if let Some(new_child) = unwrap_dom_node(rt, new_val) {
             let ref_child = args.get(1).and_then(|v| unwrap_dom_node(rt, v));
+            validate_insert_hierarchy(rt, parent, new_child, None)?;
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, new_child);
             rt.doc.insert_before(parent, new_child, ref_child);
+            maybe_queue_connected_frames(rt, new_child);
             rt.dom_mutated = true;
         }
         Ok(new_val.clone())
@@ -895,6 +911,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         if let (Some(_parent), Some(child)) = (unwrap_dom_node(rt, &this), unwrap_dom_node(rt, child_val))
         {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, child);
             rt.doc.detach(child);
             rt.dom_mutated = true;
         }
@@ -908,14 +925,21 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         };
         if let (Some(new_c), Some(old_c)) = (unwrap_dom_node(rt, new_v), unwrap_dom_node(rt, old_v))
         {
-            rt.doc.insert_before(parent, new_c, Some(old_c));
-            rt.doc.detach(old_c);
-            rt.dom_mutated = true;
+            validate_insert_hierarchy(rt, parent, new_c, Some(old_c))?;
+            if new_c != old_c {
+                crate::dom_traversal_range::notify_dom_pre_remove(rt, new_c);
+                rt.doc.insert_before(parent, new_c, Some(old_c));
+                crate::dom_traversal_range::notify_dom_pre_remove(rt, old_c);
+                rt.doc.detach(old_c);
+                maybe_queue_connected_frames(rt, new_c);
+                rt.dom_mutated = true;
+            }
         }
         Ok(old_v.clone())
     });
     rt.set_native_method(dp, "remove", |rt, this, _| {
         if let Some(nid) = unwrap_dom_node(rt, &this) {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, nid);
             rt.doc.detach(nid);
             rt.dom_mutated = true;
         }
@@ -1068,11 +1092,15 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Undefined);
         };
         let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let cap = extract_capture_flag(rt, args.get(2));
         if let Some(&JsVal::Object(cb)) = args.get(1) {
-            if nid == rt.doc.root() {
-                rt.doc_listeners.entry(ev).or_default().push(cb);
+            let list = if nid == rt.doc.root() {
+                rt.doc_listeners.entry(ev).or_default()
             } else {
-                rt.node_listeners.entry((nid, ev)).or_default().push(cb);
+                rt.node_listeners.entry((nid, ev)).or_default()
+            };
+            if !list.contains(&(cb, cap)) {
+                list.push((cb, cap));
             }
         }
         Ok(JsVal::Undefined)
@@ -1082,16 +1110,27 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Undefined);
         };
         let ev = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let cap = extract_capture_flag(rt, args.get(2));
         if let Some(&JsVal::Object(cb)) = args.get(1) {
             if nid == rt.doc.root() {
                 if let Some(list) = rt.doc_listeners.get_mut(&ev) {
-                    list.retain(|&x| x != cb);
+                    list.retain(|&(x, c)| !(x == cb && c == cap));
                 }
             } else if let Some(list) = rt.node_listeners.get_mut(&(nid, ev)) {
-                list.retain(|&x| x != cb);
+                list.retain(|&(x, c)| !(x == cb && c == cap));
             }
         }
         Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "dispatchEvent", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(true));
+        };
+        let Some(&JsVal::Object(ev_obj)) = args.first() else {
+            return Ok(JsVal::Bool(true));
+        };
+        let prevented = dispatch_existing_event(rt, Some(nid), ev_obj);
+        Ok(JsVal::Bool(!prevented))
     });
     rt.set_native_method(dp, "focus", |_, _, _| Ok(JsVal::Undefined));
     rt.set_native_method(dp, "blur", |_, _, _| Ok(JsVal::Undefined));
@@ -1105,24 +1144,342 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
-        if let Some(el) = rt.doc.as_element_mut(nid) {
-            let it = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
-            if el.tag_name == "input" && it == "checkbox" {
-                el.checked = !el.checked;
-            } else if el.tag_name == "input" && it == "radio" {
-                el.checked = true;
+        let (is_submit, input_kind) = match rt.doc.as_element(nid) {
+            Some(el) => {
+                let it = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
+                let sub = (el.tag_name == "input" && it == "submit")
+                    || (el.tag_name == "button" && (it.is_empty() || it == "submit"));
+                (sub, (el.tag_name.clone(), it))
             }
+            None => (false, (String::new(), String::new())),
+        };
+        if input_kind.0 == "input" && input_kind.1 == "checkbox" {
+            let cur = rt.doc.as_element(nid).map(|e| e.checked).unwrap_or(false);
+            set_input_checked_state(rt, nid, !cur);
+        } else if input_kind.0 == "input" && input_kind.1 == "radio" {
+            set_input_checked_state(rt, nid, true);
         }
-        let _ = dispatch_dom_event(
+        let prevented = dispatch_dom_event(
             rt,
             Some(nid),
             DomEventInit {
                 event_type: String::from("click"),
                 bubbles: true,
+                cancelable: true,
                 ..Default::default()
             },
         );
+        if !prevented && is_submit {
+            if let Some(form_id) = rt
+                .doc
+                .ancestors(nid)
+                .into_iter()
+                .find(|&a| rt.doc.as_element(a).map(|e| e.tag_name.as_str()) == Some("form"))
+            {
+                let _ = dispatch_dom_event(
+                    rt,
+                    Some(form_id),
+                    DomEventInit {
+                        event_type: String::from("submit"),
+                        bubbles: true,
+                        cancelable: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
         Ok(JsVal::Undefined)
+    });
+    // HTMLTableElement / HTMLTableSectionElement / HTMLTableRowElement methods
+    rt.set_native_method(dp, "createCaption", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(existing) = direct_child_with_tag(&rt.doc, nid, "caption") {
+            return Ok(wrap_dom_node(rt, existing));
+        }
+        let owner = rt.doc.nodes[nid.0].owner_doc;
+        let cap = rt.doc.create_element("caption", Namespace::Html, Vec::new());
+        rt.doc.nodes[cap.0].owner_doc = owner;
+        let first = rt.doc.nodes[nid.0].first_child;
+        rt.doc.insert_before(nid, cap, first);
+        rt.dom_mutated = true;
+        Ok(wrap_dom_node(rt, cap))
+    });
+    rt.set_native_method(dp, "deleteCaption", |rt, this, _| {
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && let Some(cap) = direct_child_with_tag(&rt.doc, nid, "caption")
+        {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, cap);
+            rt.doc.detach(cap);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "createTHead", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(existing) = direct_child_with_tag(&rt.doc, nid, "thead") {
+            return Ok(wrap_dom_node(rt, existing));
+        }
+        let owner = rt.doc.nodes[nid.0].owner_doc;
+        let th = rt.doc.create_element("thead", Namespace::Html, Vec::new());
+        rt.doc.nodes[th.0].owner_doc = owner;
+        let insert_ref = rt.doc.element_children(nid).into_iter().find(|&c| {
+            !matches!(
+                rt.doc.as_element(c).map(|e| e.tag_name.as_str()),
+                Some("caption" | "colgroup")
+            )
+        });
+        rt.doc.insert_before(nid, th, insert_ref);
+        rt.dom_mutated = true;
+        Ok(wrap_dom_node(rt, th))
+    });
+    rt.set_native_method(dp, "deleteTHead", |rt, this, _| {
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && let Some(th) = direct_child_with_tag(&rt.doc, nid, "thead")
+        {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, th);
+            rt.doc.detach(th);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "createTFoot", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(existing) = direct_child_with_tag(&rt.doc, nid, "tfoot") {
+            return Ok(wrap_dom_node(rt, existing));
+        }
+        let owner = rt.doc.nodes[nid.0].owner_doc;
+        let tf = rt.doc.create_element("tfoot", Namespace::Html, Vec::new());
+        rt.doc.nodes[tf.0].owner_doc = owner;
+        rt.doc.append_child(nid, tf);
+        rt.dom_mutated = true;
+        Ok(wrap_dom_node(rt, tf))
+    });
+    rt.set_native_method(dp, "deleteTFoot", |rt, this, _| {
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && let Some(tf) = direct_child_with_tag(&rt.doc, nid, "tfoot")
+        {
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, tf);
+            rt.doc.detach(tf);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "insertRow", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let idx = args.first().map(JsVal::to_i32).unwrap_or(-1) as i64;
+        let tag = rt
+            .doc
+            .as_element(nid)
+            .map(|e| e.tag_name.clone())
+            .unwrap_or_default();
+        let owner = rt.doc.nodes[nid.0].owner_doc;
+        if tag == "table" {
+            let rows = collect_table_rows(&rt.doc, nid);
+            if idx < -1 || idx > rows.len() as i64 {
+                return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+            }
+            let tr = rt.doc.create_element("tr", Namespace::Html, Vec::new());
+            rt.doc.nodes[tr.0].owner_doc = owner;
+            if rows.is_empty() {
+                let tbodies: Vec<NodeId> = rt
+                    .doc
+                    .element_children(nid)
+                    .into_iter()
+                    .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tbody"))
+                    .collect();
+                if let Some(&last_tb) = tbodies.last() {
+                    rt.doc.append_child(last_tb, tr);
+                } else {
+                    let tb = rt.doc.create_element("tbody", Namespace::Html, Vec::new());
+                    rt.doc.nodes[tb.0].owner_doc = owner;
+                    rt.doc.append_child(nid, tb);
+                    rt.doc.append_child(tb, tr);
+                }
+            } else if idx == -1 || idx as usize == rows.len() {
+                let last_row = *rows.last().unwrap();
+                let parent = rt.doc.nodes[last_row.0].parent.unwrap_or(nid);
+                rt.doc.append_child(parent, tr);
+            } else {
+                let ref_row = rows[idx as usize];
+                let parent = rt.doc.nodes[ref_row.0].parent.unwrap_or(nid);
+                rt.doc.insert_before(parent, tr, Some(ref_row));
+            }
+            rt.dom_mutated = true;
+            return Ok(wrap_dom_node(rt, tr));
+        }
+        // thead / tbody / tfoot
+        let rows: Vec<NodeId> = rt
+            .doc
+            .element_children(nid)
+            .into_iter()
+            .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tr"))
+            .collect();
+        if idx < -1 || idx > rows.len() as i64 {
+            return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+        }
+        let tr = rt.doc.create_element("tr", Namespace::Html, Vec::new());
+        rt.doc.nodes[tr.0].owner_doc = owner;
+        if idx == -1 || idx as usize == rows.len() {
+            rt.doc.append_child(nid, tr);
+        } else {
+            rt.doc.insert_before(nid, tr, Some(rows[idx as usize]));
+        }
+        rt.dom_mutated = true;
+        Ok(wrap_dom_node(rt, tr))
+    });
+    rt.set_native_method(dp, "deleteRow", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let idx = args.first().map(JsVal::to_i32).unwrap_or(-1) as i64;
+        let tag = rt
+            .doc
+            .as_element(nid)
+            .map(|e| e.tag_name.clone())
+            .unwrap_or_default();
+        let rows = if tag == "table" {
+            collect_table_rows(&rt.doc, nid)
+        } else {
+            rt.doc
+                .element_children(nid)
+                .into_iter()
+                .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tr"))
+                .collect()
+        };
+        let target_idx = if idx == -1 {
+            rows.len().checked_sub(1)
+        } else if idx >= 0 && (idx as usize) < rows.len() {
+            Some(idx as usize)
+        } else {
+            None
+        };
+        if let Some(ti) = target_idx {
+            let row = rows[ti];
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, row);
+            rt.doc.detach(row);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "insertCell", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        let idx = args.first().map(JsVal::to_i32).unwrap_or(-1) as i64;
+        let cells: Vec<NodeId> = rt
+            .doc
+            .element_children(nid)
+            .into_iter()
+            .filter(|&c| {
+                matches!(
+                    rt.doc.as_element(c).map(|e| e.tag_name.as_str()),
+                    Some("td" | "th")
+                )
+            })
+            .collect();
+        if idx < -1 || idx > cells.len() as i64 {
+            return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+        }
+        let owner = rt.doc.nodes[nid.0].owner_doc;
+        let td = rt.doc.create_element("td", Namespace::Html, Vec::new());
+        rt.doc.nodes[td.0].owner_doc = owner;
+        if idx == -1 || idx as usize == cells.len() {
+            rt.doc.append_child(nid, td);
+        } else {
+            rt.doc.insert_before(nid, td, Some(cells[idx as usize]));
+        }
+        rt.dom_mutated = true;
+        Ok(wrap_dom_node(rt, td))
+    });
+    rt.set_native_method(dp, "deleteCell", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let idx = args.first().map(JsVal::to_i32).unwrap_or(-1) as i64;
+        let cells: Vec<NodeId> = rt
+            .doc
+            .element_children(nid)
+            .into_iter()
+            .filter(|&c| {
+                matches!(
+                    rt.doc.as_element(c).map(|e| e.tag_name.as_str()),
+                    Some("td" | "th")
+                )
+            })
+            .collect();
+        let target_idx = if idx == -1 {
+            cells.len().checked_sub(1)
+        } else if idx >= 0 && (idx as usize) < cells.len() {
+            Some(idx as usize)
+        } else {
+            None
+        };
+        if let Some(ti) = target_idx {
+            let cell = cells[ti];
+            crate::dom_traversal_range::notify_dom_pre_remove(rt, cell);
+            rt.doc.detach(cell);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    // HTMLSelectElement.add(element, before)
+    rt.set_native_method(dp, "add", |rt, this, args| {
+        let Some(select_nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let Some(opt_nid) = args.first().and_then(|v| unwrap_dom_node(rt, v)) else {
+            return Ok(JsVal::Undefined);
+        };
+        let before_nid = match args.get(1) {
+            None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
+            Some(JsVal::Number(n)) => {
+                let opts = collect_select_options(&rt.doc, select_nid);
+                if *n >= 0.0 {
+                    opts.get(*n as usize).copied()
+                } else {
+                    None
+                }
+            }
+            Some(v) => unwrap_dom_node(rt, v),
+        };
+        crate::dom_traversal_range::notify_dom_pre_remove(rt, opt_nid);
+        rt.doc.insert_before(select_nid, opt_nid, before_nid);
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    // SVG DOM methods (`getSVGDocument`, `getNumberOfChars`)
+    rt.set_native_method(dp, "getSVGDocument", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Null);
+        };
+        if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
+            let is_svg = rt.doc.element_children(sub_id).into_iter().any(|c| {
+                rt.doc.as_element(c).is_some_and(|e| {
+                    e.tag_name == "svg"
+                        || e.namespace == Namespace::Svg
+                        || e.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg")
+                })
+            });
+            if is_svg {
+                return Ok(wrap_sub_document(rt, sub_id));
+            }
+        }
+        Ok(JsVal::Null)
+    });
+    rt.set_native_method(dp, "getNumberOfChars", |rt, this, _| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Number(0.0));
+        };
+        let n = rt.doc.text_content(nid).encode_utf16().count();
+        Ok(JsVal::Number(n as f64))
     });
     // Standard DOM `Node` type constants on prototype & global `Node`
     let node_consts = [
@@ -1144,27 +1501,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_global("Node", JsVal::Object(node_global));
 
     // Standard `DOMException` constants
-    let dom_exc = rt.alloc_plain_obj();
-    for (k, v) in [
-        ("INDEX_SIZE_ERR", 1.0),
-        ("DOMSTRING_SIZE_ERR", 2.0),
-        ("HIERARCHY_REQUEST_ERR", 3.0),
-        ("WRONG_DOCUMENT_ERR", 4.0),
-        ("INVALID_CHARACTER_ERR", 5.0),
-        ("NO_DATA_ALLOWED_ERR", 6.0),
-        ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
-        ("NOT_FOUND_ERR", 8.0),
-        ("NOT_SUPPORTED_ERR", 9.0),
-        ("INUSE_ATTRIBUTE_ERR", 10.0),
-        ("INVALID_STATE_ERR", 11.0),
-        ("SYNTAX_ERR", 12.0),
-        ("INVALID_MODIFICATION_ERR", 13.0),
-        ("NAMESPACE_ERR", 14.0),
-        ("INVALID_ACCESS_ERR", 15.0),
-    ] {
-        rt.set_prop_raw(dom_exc, k, JsVal::Number(v));
-    }
-    rt.set_global("DOMException", JsVal::Object(dom_exc));
+    let dom_ex_ctor = rt.alloc_plain_obj();
+    attach_dom_exception_constants(rt, dom_ex_ctor);
+    rt.set_global("DOMException", JsVal::Object(dom_ex_ctor));
 
     // `<canvas>.getContext('2d' | 'webgl' | 'webgl2')` & `<canvas>.toDataURL()`
     rt.set_native_method(dp, "getContext", |rt, this, args| {
@@ -1241,10 +1580,20 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         if !html.is_empty() {
             let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
-            let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+            let insert_target = rt.current_script.and_then(|sid| {
+                rt.doc
+                    .nodes
+                    .get(sid.0)
+                    .and_then(|n| n.parent.map(|p| (p, n.next_sibling)))
+            });
             for c in frag.children(frag.root()) {
                 let imp = rt.doc.import_subtree(&frag, c);
-                rt.doc.append_child(target, imp);
+                if let Some((parent, after_ref)) = insert_target {
+                    rt.doc.insert_before(parent, imp, after_ref);
+                } else {
+                    let target = rt.doc.body().unwrap_or_else(|| rt.doc.root());
+                    rt.doc.append_child(target, imp);
+                }
             }
             rt.dom_mutated = true;
         }
@@ -1294,17 +1643,16 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         Ok(wrap_dom_node(rt, nid))
     });
     rt.set_native_method(doc_obj, "createElementNS", |rt, _, args| {
-        let ns_uri = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
-        if !is_valid_dom_tag_name(&tag) {
-            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
-        }
-        let ns = if ns_uri.contains("svg") {
-            Namespace::Svg
-        } else {
-            Namespace::Html
+        let ns_opt = match args.first() {
+            None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
+            Some(v) => {
+                let s = rt.val_to_string(v);
+                if s.is_empty() { None } else { Some(s) }
+            }
         };
-        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        validate_qualified_name(rt, ns_opt.as_deref(), &tag, false)?;
+        let nid = rt.doc.create_element_ns(ns_opt.as_deref(), &tag, Vec::new());
         Ok(wrap_dom_node(rt, nid))
     });
     rt.set_native_method(doc_obj, "createTextNode", |rt, _, args| {
@@ -1316,47 +1664,81 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let nid = rt.doc.create_fragment();
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(doc_obj, "createEvent", |rt, _, args| {
-        let kind = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let ev = rt.alloc_plain_obj();
-        rt.set_prop_raw(ev, "type", JsVal::str(&kind));
-        rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
-        rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
-        rt.set_prop_raw(ev, "defaultPrevented", JsVal::Bool(false));
-        rt.set_native_method(ev, "initEvent", |rt, this, a| {
-            if let JsVal::Object(oid) = this {
-                let t = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-                let b = a.get(1).map(JsVal::to_bool).unwrap_or(false);
-                let c = a.get(2).map(JsVal::to_bool).unwrap_or(false);
-                rt.set_prop_raw(oid, "type", JsVal::str(t));
-                rt.set_prop_raw(oid, "bubbles", JsVal::Bool(b));
-                rt.set_prop_raw(oid, "cancelable", JsVal::Bool(c));
-            }
-            Ok(JsVal::Undefined)
-        });
-        rt.set_native_method(ev, "preventDefault", |rt, this, _| {
-            if let JsVal::Object(oid) = this {
-                rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
-            }
-            Ok(JsVal::Undefined)
-        });
-        rt.set_native_method(ev, "stopPropagation", |_, _, _| Ok(JsVal::Undefined));
-        Ok(JsVal::Object(ev))
+    rt.set_native_method(doc_obj, "createNodeIterator", |rt, _, args| {
+        crate::dom_traversal_range::create_node_iterator(rt, args)
     });
+    rt.set_native_method(doc_obj, "createTreeWalker", |rt, _, args| {
+        crate::dom_traversal_range::create_tree_walker(rt, args)
+    });
+    rt.set_native_method(doc_obj, "createRange", |rt, this, _| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        Ok(crate::dom_traversal_range::create_range(rt, root))
+    });
+    rt.set_native_method(doc_obj, "createEvent", |rt, _, args| {
+        Ok(create_dom_event_obj(rt, args))
+    });
+
+    // Global `NodeFilter` constants
+    let nf = rt.alloc_plain_obj();
+    for (k, v) in [
+        ("FILTER_ACCEPT", 1.0),
+        ("FILTER_REJECT", 2.0),
+        ("FILTER_SKIP", 3.0),
+        ("SHOW_ALL", 0xFFFF_FFFFu32 as f64),
+        ("SHOW_ELEMENT", 0x01 as f64),
+        ("SHOW_ATTRIBUTE", 0x02 as f64),
+        ("SHOW_TEXT", 0x04 as f64),
+        ("SHOW_CDATA_SECTION", 0x08 as f64),
+        ("SHOW_ENTITY_REFERENCE", 0x10 as f64),
+        ("SHOW_ENTITY", 0x20 as f64),
+        ("SHOW_PROCESSING_INSTRUCTION", 0x40 as f64),
+        ("SHOW_COMMENT", 0x80 as f64),
+        ("SHOW_DOCUMENT", 0x100 as f64),
+        ("SHOW_DOCUMENT_TYPE", 0x200 as f64),
+        ("SHOW_DOCUMENT_FRAGMENT", 0x400 as f64),
+    ] {
+        rt.set_prop_raw(nf, k, JsVal::Number(v));
+    }
+    rt.set_global("NodeFilter", JsVal::Object(nf));
 
     // `document.implementation` (`createDocument`, `createDocumentType`, `createHTMLDocument`)
     let impl_obj = rt.alloc_plain_obj();
     rt.set_native_method(impl_obj, "hasFeature", |_, _, _| Ok(JsVal::Bool(true)));
     rt.set_native_method(impl_obj, "createDocumentType", |rt, _, args| {
         let qname = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let nid = rt.doc.alloc_node(NodeKind::Doctype(qname));
+        let public_id = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let system_id = args.get(2).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        validate_qualified_name(rt, None, &qname, true)?;
+        let nid = rt.doc.alloc_node(NodeKind::Doctype {
+            name: qname,
+            public_id,
+            system_id,
+        });
         Ok(wrap_dom_node(rt, nid))
     });
     rt.set_native_method(impl_obj, "createDocument", |rt, _, args| {
-        let qname = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let ns_opt = match args.first() {
+            None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
+            Some(v) => {
+                let s = rt.val_to_string(v);
+                if s.is_empty() { None } else { Some(s) }
+            }
+        };
+        let qname = match args.get(1) {
+            None | Some(JsVal::Null) | Some(JsVal::Undefined) => String::new(),
+            Some(v) => rt.val_to_string(v),
+        };
         let sub_doc = rt.doc.alloc_node(NodeKind::Document);
-        if !qname.is_empty() && is_valid_dom_tag_name(&qname) {
-            let root_el = rt.doc.create_element(&qname, Namespace::Html, Vec::new());
+        if let Some(dt_val) = args.get(2)
+            && let Some(dt_nid) = unwrap_dom_node(rt, dt_val)
+        {
+            rt.doc.nodes[dt_nid.0].owner_doc = sub_doc;
+            rt.doc.append_child(sub_doc, dt_nid);
+        }
+        if !qname.is_empty() {
+            validate_qualified_name(rt, ns_opt.as_deref(), &qname, false)?;
+            let root_el = rt.doc.create_element_ns(ns_opt.as_deref(), &qname, Vec::new());
+            rt.doc.nodes[root_el.0].owner_doc = sub_doc;
             rt.doc.append_child(sub_doc, root_el);
         }
         Ok(wrap_sub_document(rt, sub_doc))
@@ -1385,12 +1767,642 @@ fn is_valid_dom_tag_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
-fn throw_dom_exception(rt: &mut JsRuntime, code: u16, name: &str) -> JsVal {
+fn is_valid_ncname(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn validate_qualified_name(
+    rt: &mut JsRuntime,
+    ns_uri: Option<&str>,
+    qname: &str,
+    is_doctype: bool,
+) -> Result<(), JsVal> {
+    if !is_valid_dom_tag_name(qname) {
+        return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
+    }
+    let parts: Vec<&str> = qname.split(':').collect();
+    if parts.len() > 2 {
+        return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+    }
+    if parts.len() == 2 {
+        let (prefix, local) = (parts[0], parts[1]);
+        if !is_valid_ncname(prefix) || !is_valid_ncname(local) {
+            return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+        }
+        if !is_doctype {
+            if ns_uri.is_none() {
+                return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+            }
+            if prefix == "xml" && ns_uri != Some("http://www.w3.org/XML/1998/namespace") {
+                return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+            }
+            if prefix == "xmlns" && ns_uri != Some("http://www.w3.org/2000/xmlns/") {
+                return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+            }
+            if ns_uri == Some("http://www.w3.org/2000/xmlns/") && prefix != "xmlns" {
+                return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+            }
+        }
+    } else if !is_doctype {
+        if qname == "xmlns" && ns_uri != Some("http://www.w3.org/2000/xmlns/") {
+            return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+        }
+        if ns_uri == Some("http://www.w3.org/2000/xmlns/") && qname != "xmlns" {
+            return Err(throw_dom_exception(rt, 14, "NAMESPACE_ERR"));
+        }
+    }
+    Ok(())
+}
+
+fn attach_dom_exception_constants(rt: &mut JsRuntime, obj: ObjId) {
+    for (cname, cval) in [
+        ("INDEX_SIZE_ERR", 1.0),
+        ("DOMSTRING_SIZE_ERR", 2.0),
+        ("HIERARCHY_REQUEST_ERR", 3.0),
+        ("WRONG_DOCUMENT_ERR", 4.0),
+        ("INVALID_CHARACTER_ERR", 5.0),
+        ("NO_DATA_ALLOWED_ERR", 6.0),
+        ("NO_MODIFICATION_ALLOWED_ERR", 7.0),
+        ("NOT_FOUND_ERR", 8.0),
+        ("NOT_SUPPORTED_ERR", 9.0),
+        ("INUSE_ATTRIBUTE_ERR", 10.0),
+        ("INVALID_STATE_ERR", 11.0),
+        ("SYNTAX_ERR", 12.0),
+        ("INVALID_MODIFICATION_ERR", 13.0),
+        ("NAMESPACE_ERR", 14.0),
+        ("INVALID_ACCESS_ERR", 15.0),
+        ("VALIDATION_ERR", 16.0),
+        ("TYPE_MISMATCH_ERR", 17.0),
+        ("BAD_BOUNDARYPOINTS_ERR", 1.0),
+        ("INVALID_NODE_TYPE_ERR", 24.0),
+    ] {
+        rt.set_prop_raw(obj, cname, JsVal::Number(cval));
+    }
+}
+
+pub(crate) fn throw_dom_exception(rt: &mut JsRuntime, code: u16, name: &str) -> JsVal {
     let obj = rt.alloc_plain_obj();
+    attach_dom_exception_constants(rt, obj);
     rt.set_prop_raw(obj, "code", JsVal::Number(code as f64));
     rt.set_prop_raw(obj, "name", JsVal::str(name));
     rt.set_prop_raw(obj, "message", JsVal::str(format!("DOMException: {name}")));
     JsVal::Object(obj)
+}
+
+fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: bool) {
+    let (is_radio, radio_name) = match rt.doc.as_element(nid) {
+        Some(el) => (
+            el.tag_name == "input"
+                && el
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("radio")),
+            el.get_attr("name").unwrap_or("").to_owned(),
+        ),
+        None => return,
+    };
+    if let Some(el) = rt.doc.as_element_mut(nid) {
+        el.checked = checked;
+        el.dirty_checked = true;
+    }
+    if is_radio && checked && !radio_name.is_empty() {
+        // Scope radio group to enclosing `<form>` or root of its tree (document/detached subtree)
+        let form_anc = rt
+            .doc
+            .ancestors(nid)
+            .into_iter()
+            .find(|&a| rt.doc.as_element(a).map(|e| e.tag_name.as_str()) == Some("form"));
+        let root_scope = form_anc.unwrap_or_else(|| {
+            rt.doc
+                .ancestors(nid)
+                .into_iter()
+                .last()
+                .unwrap_or(nid)
+        });
+        let peers: Vec<NodeId> = rt
+            .doc
+            .descendants(root_scope)
+            .into_iter()
+            .filter(|&other| {
+                if other == nid {
+                    return false;
+                }
+                let Some(oel) = rt.doc.as_element(other) else {
+                    return false;
+                };
+                if oel.tag_name != "input"
+                    || !oel
+                        .get_attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                    || oel.get_attr("name") != Some(radio_name.as_str())
+                {
+                    return false;
+                }
+                // If outside a form, ignore radios that belong to a form
+                if form_anc.is_none()
+                    && rt
+                        .doc
+                        .ancestors(other)
+                        .into_iter()
+                        .any(|a| rt.doc.as_element(a).map(|e| e.tag_name.as_str()) == Some("form"))
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        for peer in peers {
+            if let Some(pel) = rt.doc.as_element_mut(peer) {
+                pel.checked = false;
+                pel.dirty_checked = true;
+            }
+        }
+    }
+}
+
+fn compute_element_style_for_js(
+    rt: &JsRuntime,
+    nid: NodeId,
+) -> Option<ferrum_css::ComputedStyle> {
+    let mut owner_root = nid;
+    while let Some(p) = rt.doc.nodes[owner_root.0].parent {
+        owner_root = p;
+    }
+    let mut sheets = Vec::new();
+    for id in rt.doc.descendants(owner_root) {
+        if let Some(el) = rt.doc.as_element(id)
+            && el.tag_name == "style"
+        {
+            let css = rt.doc.text_content(id);
+            if !css.trim().is_empty() {
+                sheets.push(ferrum_css::parse_stylesheet(&css));
+            }
+        }
+    }
+    let (mut vp_w, mut vp_h) = (rt.viewport_size.0, rt.viewport_size.1);
+    if owner_root != rt.doc.root()
+        && let Some((&iframe_nid, _)) = rt
+            .iframe_docs
+            .iter()
+            .find(|&(_, &doc_id)| doc_id == owner_root)
+    {
+        let mut main_sheets = Vec::new();
+        for id in rt.doc.descendants(rt.doc.root()) {
+            if let Some(el) = rt.doc.as_element(id)
+                && el.tag_name == "style"
+            {
+                let css = rt.doc.text_content(id);
+                if !css.trim().is_empty() {
+                    main_sheets.push(ferrum_css::parse_stylesheet(&css));
+                }
+            }
+        }
+        let main_vp = ferrum_css::MediaViewport {
+            width: rt.viewport_size.0,
+            height: rt.viewport_size.1,
+            dark_mode: rt.dark_mode,
+        };
+        let main_styles = ferrum_css::style::compute_styles_from_root(
+            &rt.doc,
+            rt.doc.root(),
+            &main_sheets,
+            main_vp,
+            &ferrum_css::InteractionState::default(),
+        );
+        if let Some(ist) = main_styles.get(&iframe_nid) {
+            vp_w = ist.width.resolve(rt.viewport_size.0).unwrap_or(300.0);
+            vp_h = ist.height.resolve(rt.viewport_size.1).unwrap_or(150.0);
+        }
+    }
+    let vp = ferrum_css::MediaViewport {
+        width: vp_w,
+        height: vp_h,
+        dark_mode: rt.dark_mode,
+    };
+    let styles = ferrum_css::style::compute_styles_from_root(
+        &rt.doc,
+        owner_root,
+        &sheets,
+        vp,
+        &ferrum_css::InteractionState::default(),
+    );
+    styles.get(&nid).cloned()
+}
+
+fn create_svg_animated_length(rt: &mut JsRuntime, val: f64) -> JsVal {
+    let base = rt.alloc_plain_obj();
+    rt.set_prop_raw(base, "value", JsVal::Number(val));
+    rt.set_prop_raw(base, "valueInSpecifiedUnits", JsVal::Number(val));
+    rt.set_prop_raw(base, "unitType", JsVal::Number(1.0));
+    let anim = rt.alloc_plain_obj();
+    rt.set_prop_raw(anim, "value", JsVal::Number(val));
+    rt.set_prop_raw(anim, "valueInSpecifiedUnits", JsVal::Number(val));
+    rt.set_prop_raw(anim, "unitType", JsVal::Number(1.0));
+    let wrap = rt.alloc_plain_obj();
+    rt.set_prop_raw(wrap, "baseVal", JsVal::Object(base));
+    rt.set_prop_raw(wrap, "animVal", JsVal::Object(anim));
+    JsVal::Object(wrap)
+}
+
+fn split_css_rule_blocks(css: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_str = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        let seg = css[start..=i].trim();
+                        if !seg.is_empty() {
+                            blocks.push(seg.to_owned());
+                        }
+                        start = i + 1;
+                    }
+                }
+            }
+            b';' if depth == 0 => {
+                let seg = css[start..=i].trim();
+                if !seg.is_empty() {
+                    blocks.push(seg.to_owned());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    blocks
+}
+
+fn create_stylesheet_obj(rt: &mut JsRuntime, style_nid: NodeId) -> JsVal {
+    let sh = rt.alloc_plain_obj();
+    let owner_val = wrap_dom_node(rt, style_nid);
+    rt.set_prop_raw(sh, "ownerNode", owner_val);
+    let href_val = match rt.doc.as_element(style_nid) {
+        Some(el) if el.tag_name == "link" => el
+            .get_attr("href")
+            .map(JsVal::str)
+            .unwrap_or(JsVal::Null),
+        _ => JsVal::Null,
+    };
+    rt.set_prop_raw(sh, "href", href_val);
+    let rule_list = rt.alloc_obj(Some(rt.object_proto), ObjectKind::CssRuleList(style_nid));
+    rt.set_prop_raw(sh, "cssRules", JsVal::Object(rule_list));
+    rt.set_prop_raw(sh, "__style_nid", JsVal::Number(style_nid.0 as f64));
+    rt.set_native_method(sh, "insertRule", |rt, this, args| {
+        let snid = NodeId(rt.get_prop(&this, "__style_nid")?.to_u32() as usize);
+        let rule_txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let idx = args.get(1).map(JsVal::to_u32).unwrap_or(0) as usize;
+        let cur = rt.doc.text_content(snid);
+        let mut blocks = split_css_rule_blocks(&cur);
+        if idx > blocks.len() {
+            return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+        }
+        blocks.insert(idx, rule_txt);
+        rt.doc.set_text_content(snid, &blocks.join("\n"));
+        rt.dom_mutated = true;
+        Ok(JsVal::Number(idx as f64))
+    });
+    rt.set_native_method(sh, "deleteRule", |rt, this, args| {
+        let snid = NodeId(rt.get_prop(&this, "__style_nid")?.to_u32() as usize);
+        let idx = args.first().map(JsVal::to_u32).unwrap_or(0) as usize;
+        let cur = rt.doc.text_content(snid);
+        let mut blocks = split_css_rule_blocks(&cur);
+        if idx >= blocks.len() {
+            return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
+        }
+        blocks.remove(idx);
+        rt.doc.set_text_content(snid, &blocks.join("\n"));
+        rt.dom_mutated = true;
+        Ok(JsVal::Undefined)
+    });
+    JsVal::Object(sh)
+}
+
+pub fn get_css_rule_list_prop(rt: &mut JsRuntime, style_nid: NodeId, key: &str) -> JsVal {
+    let cur = rt.doc.text_content(style_nid);
+    let blocks = split_css_rule_blocks(&cur);
+    if key == "length" {
+        return JsVal::Number(blocks.len() as f64);
+    }
+    if let Ok(idx) = key.parse::<usize>() {
+        if let Some(txt) = blocks.get(idx) {
+            let rule_obj = rt.alloc_plain_obj();
+            rt.set_prop_raw(rule_obj, "cssText", JsVal::str(txt));
+            return JsVal::Object(rule_obj);
+        }
+        return JsVal::Undefined;
+    }
+    JsVal::Undefined
+}
+
+fn is_connected_to_main_doc(doc: &ferrum_html::Document, nid: NodeId) -> bool {
+    let root = doc.root();
+    let mut cur = Some(nid);
+    while let Some(id) = cur {
+        if id == root {
+            return true;
+        }
+        cur = doc.nodes[id.0].parent;
+    }
+    false
+}
+
+fn maybe_queue_connected_frames(rt: &mut JsRuntime, root_inserted: NodeId) {
+    if !is_connected_to_main_doc(&rt.doc, root_inserted) {
+        return;
+    }
+    let mut to_queue: Vec<(NodeId, String)> = Vec::new();
+    let mut all = vec![root_inserted];
+    all.extend(rt.doc.descendants(root_inserted));
+    for nid in all {
+        if let Some(el) = rt.doc.as_element(nid) {
+            if el.tag_name == "iframe"
+                && let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
+            {
+                to_queue.push((nid, src.to_owned()));
+            } else if el.tag_name == "object"
+                && let Some(data) = el.get_attr("data").filter(|s| !s.trim().is_empty())
+            {
+                to_queue.push((nid, data.to_owned()));
+            }
+        }
+    }
+    for (nid, raw_url) in to_queue {
+        queue_frame_load(rt, nid, &raw_url, false);
+    }
+}
+
+fn queue_frame_load(rt: &mut JsRuntime, frame_nid: NodeId, raw_url: &str, force: bool) {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("about:")
+        || trimmed.starts_with("javascript:")
+        || trimmed.starts_with("data:")
+    {
+        return;
+    }
+    let Ok(resolved) = rt.base_url.join(trimmed) else {
+        return;
+    };
+    if !matches!(resolved.scheme.as_str(), "http" | "https") {
+        return;
+    }
+    let url_str = resolved.to_string();
+    if !force && rt.loaded_frame_urls.get(&frame_nid) == Some(&url_str) {
+        return;
+    }
+    rt.loaded_frame_urls.insert(frame_nid, url_str.clone());
+    rt.pending_frame_count += 1;
+
+    let http = rt.http_client.clone();
+    let tx = rt.frame_tx.clone();
+    let base = rt.base_url.clone();
+    std::thread::spawn(move || {
+        let req = HttpRequest::subresource_get(resolved.clone(), &base);
+        let resp = http
+            .send(req)
+            .or_else(|_| http.send(HttpRequest::subresource_get(resolved, &base)));
+        let msg = match resp {
+            Ok(r) => {
+                let ct = r
+                    .header("content-type")
+                    .unwrap_or("")
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                crate::vm::FrameLoadResult {
+                    frame_nid,
+                    url: url_str,
+                    status: r.status,
+                    content_type: ct,
+                    body: r.body,
+                }
+            }
+            Err(_) => crate::vm::FrameLoadResult {
+                frame_nid,
+                url: url_str,
+                status: 0,
+                content_type: String::new(),
+                body: Vec::new(),
+            },
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+pub fn drain_completed_frame_loads(rt: &mut JsRuntime) -> bool {
+    let mut completed = Vec::new();
+    while let Ok(res) = rt.frame_rx.try_recv() {
+        rt.pending_frame_count = rt.pending_frame_count.saturating_sub(1);
+        completed.push(res);
+    }
+    if completed.is_empty() {
+        return false;
+    }
+    for res in completed {
+        let frame_nid = res.frame_nid;
+        if frame_nid.0 >= rt.doc.nodes.len() {
+            continue;
+        }
+        let is_object = rt
+            .doc
+            .as_element(frame_nid)
+            .map(|e| e.tag_name.as_str())
+            == Some("object");
+
+        let is_xml = matches!(
+            res.content_type.as_str(),
+            "image/svg+xml" | "application/xml" | "text/xml" | "application/xhtml+xml"
+        ) || res.content_type.ends_with("+xml");
+
+        let mut xhtml_scripts: Vec<String> = Vec::new();
+
+        if (200..300).contains(&res.status) {
+            if is_xml {
+                match ferrum_html::parse_xml_strict(&res.body) {
+                    Ok(parsed) => {
+                        let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+                        for child in parsed.children(parsed.root()) {
+                            let imp = rt.doc.import_subtree(&parsed, child);
+                            rt.doc.set_subtree_owner_doc(imp, sub_doc);
+                            rt.doc.append_child(sub_doc, imp);
+                        }
+                        // Collect scripts strictly in the XHTML namespace (`http://www.w3.org/1999/xhtml`)
+                        for nid in rt.doc.descendants(sub_doc) {
+                            if let Some(el) = rt.doc.as_element(nid)
+                                && el.tag_name == "script"
+                                && el.namespace_uri.as_deref()
+                                    == Some("http://www.w3.org/1999/xhtml")
+                            {
+                                let code = rt.doc.text_content(nid);
+                                if !code.trim().is_empty() {
+                                    xhtml_scripts.push(code);
+                                }
+                            }
+                        }
+                        rt.iframe_docs.insert(frame_nid, sub_doc);
+                    }
+                    Err(err_msg) => {
+                        // Well-formedness error: expose `<parsererror>` document (never `<root>` or `<script>`)
+                        let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+                        let pe = rt
+                            .doc
+                            .create_element_ns(None, "parsererror", Vec::new());
+                        let tn = rt.doc.create_text(&err_msg);
+                        rt.doc.append_child(pe, tn);
+                        rt.doc.append_child(sub_doc, pe);
+                        rt.doc.set_subtree_owner_doc(sub_doc, sub_doc);
+                        rt.iframe_docs.insert(frame_nid, sub_doc);
+                    }
+                }
+            } else if res.content_type == "text/html" {
+                let html = String::from_utf8_lossy(&res.body);
+                let parsed = ferrum_html::parse_html(&html);
+                let sub_doc = rt.doc.alloc_node(NodeKind::Document);
+                for child in parsed.children(parsed.root()) {
+                    let imp = rt.doc.import_subtree(&parsed, child);
+                    rt.doc.set_subtree_owner_doc(imp, sub_doc);
+                    rt.doc.append_child(sub_doc, imp);
+                }
+                rt.iframe_docs.insert(frame_nid, sub_doc);
+            }
+            // Note: `image/*` and `text/plain` MUST NOT be parsed as HTML or execute scripts (Acid3 tests 14 & 15)
+        }
+
+        // Execute well-formed XHTML `<script>` elements before firing frame `onload`
+        for code in xhtml_scripts {
+            let _ = rt.eval_script(&code);
+        }
+
+        // Fire `<iframe onload="...">` / `iframe.onload` / `<object>.onload`
+        let should_fire_load = !is_object || (200..300).contains(&res.status);
+        if should_fire_load {
+            if let Some(code) = rt.doc.get_attribute(frame_nid, "onload") {
+                let wrapped = format!("(function(event) {{ {code} }})");
+                if let Ok(JsVal::Object(fn_id)) = rt.eval_script(&wrapped) {
+                    let this_val = wrap_dom_node(rt, frame_nid);
+                    let _ = rt.call_function(fn_id, this_val, &[]);
+                }
+            }
+            let _ = dispatch_dom_event(
+                rt,
+                Some(frame_nid),
+                DomEventInit {
+                    event_type: String::from("load"),
+                    bubbles: false,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+        }
+        rt.dom_mutated = true;
+    }
+    true
+}
+
+fn direct_child_with_tag(doc: &ferrum_html::Document, parent: NodeId, tag: &str) -> Option<NodeId> {
+    doc.element_children(parent)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some(tag))
+}
+
+fn collect_table_rows(doc: &ferrum_html::Document, table: NodeId) -> Vec<NodeId> {
+    let mut rows = Vec::new();
+    let kids = doc.element_children(table);
+    for &c in &kids {
+        if doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("thead") {
+            for gc in doc.element_children(c) {
+                if doc.as_element(gc).map(|e| e.tag_name.as_str()) == Some("tr") {
+                    rows.push(gc);
+                }
+            }
+        }
+    }
+    for &c in &kids {
+        match doc.as_element(c).map(|e| e.tag_name.as_str()) {
+            Some("tr") => rows.push(c),
+            Some("tbody") => {
+                for gc in doc.element_children(c) {
+                    if doc.as_element(gc).map(|e| e.tag_name.as_str()) == Some("tr") {
+                        rows.push(gc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for &c in &kids {
+        if doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tfoot") {
+            for gc in doc.element_children(c) {
+                if doc.as_element(gc).map(|e| e.tag_name.as_str()) == Some("tr") {
+                    rows.push(gc);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn collect_form_controls(doc: &ferrum_html::Document, form: NodeId) -> Vec<NodeId> {
+    doc.descendants(form)
+        .into_iter()
+        .filter(|&c| {
+            doc.as_element(c).is_some_and(|e| {
+                matches!(
+                    e.tag_name.as_str(),
+                    "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+                ) && !(e.tag_name == "input"
+                    && e.get_attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("image")))
+            })
+        })
+        .collect()
+}
+
+fn collect_select_options(doc: &ferrum_html::Document, select: NodeId) -> Vec<NodeId> {
+    doc.descendants(select)
+        .into_iter()
+        .filter(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("option"))
+        .collect()
 }
 
 fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
@@ -1407,6 +2419,7 @@ fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
     rt.doc.append_child(html, head);
     rt.doc.append_child(html, body);
     rt.doc.append_child(sub_doc, html);
+    rt.doc.set_subtree_owner_doc(sub_doc, sub_doc);
     sub_doc
 }
 
@@ -1424,7 +2437,8 @@ fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         });
         Ok(found.map(|nid| wrap_dom_node(rt, nid)).unwrap_or(JsVal::Null))
     });
-    rt.set_native_method(obj, "createElement", |rt, _, args| {
+    rt.set_native_method(obj, "createElement", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         if !is_valid_dom_tag_name(&tag) {
             return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
@@ -1435,35 +2449,89 @@ fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
             Namespace::Html
         };
         let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(obj, "createElementNS", |rt, _, args| {
-        let ns_uri = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
-        if !is_valid_dom_tag_name(&tag) {
-            return Err(throw_dom_exception(rt, 5, "INVALID_CHARACTER_ERR"));
-        }
-        let ns = if ns_uri.contains("svg") {
-            Namespace::Svg
-        } else {
-            Namespace::Html
+    rt.set_native_method(obj, "createElementNS", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        let ns_opt = match args.first() {
+            None | Some(JsVal::Null) | Some(JsVal::Undefined) => None,
+            Some(v) => {
+                let s = rt.val_to_string(v);
+                if s.is_empty() { None } else { Some(s) }
+            }
         };
-        let nid = rt.doc.create_element(&tag, ns, Vec::new());
+        let tag = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        validate_qualified_name(rt, ns_opt.as_deref(), &tag, false)?;
+        let nid = rt.doc.create_element_ns(ns_opt.as_deref(), &tag, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(obj, "createTextNode", |rt, _, args| {
+    rt.set_native_method(obj, "createTextNode", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let nid = rt.doc.create_text(&txt);
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(obj, "createComment", |rt, _, args| {
+    rt.set_native_method(obj, "createComment", |rt, this, args| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let txt = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let nid = rt.doc.create_comment(&txt);
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
     });
-    rt.set_native_method(obj, "createDocumentFragment", |rt, _, _| {
+    rt.set_native_method(obj, "createDocumentFragment", |rt, this, _| {
+        let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let nid = rt.doc.create_fragment();
+        rt.doc.nodes[nid.0].owner_doc = owner;
         Ok(wrap_dom_node(rt, nid))
+    });
+    rt.set_native_method(obj, "createNodeIterator", |rt, _, args| {
+        crate::dom_traversal_range::create_node_iterator(rt, args)
+    });
+    rt.set_native_method(obj, "createTreeWalker", |rt, _, args| {
+        crate::dom_traversal_range::create_tree_walker(rt, args)
+    });
+    rt.set_native_method(obj, "createRange", |rt, this, _| {
+        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
+        Ok(crate::dom_traversal_range::create_range(rt, root))
+    });
+    rt.set_native_method(obj, "createEvent", |rt, _, args| {
+        Ok(create_dom_event_obj(rt, args))
+    });
+    rt.set_native_method(obj, "open", |rt, this, _| {
+        if let Some(doc_nid) = unwrap_dom_node(rt, &this) {
+            rt.open_doc_buffers.insert(doc_nid, String::new());
+            rt.doc.clear_children(doc_nid);
+            rt.dom_mutated = true;
+        }
+        Ok(this)
+    });
+    rt.set_native_method(obj, "write", |rt, this, args| {
+        if let Some(doc_nid) = unwrap_dom_node(rt, &this) {
+            let mut s = String::new();
+            for a in args {
+                s.push_str(&rt.val_to_string(a));
+            }
+            rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&s);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(obj, "close", |rt, this, _| {
+        if let Some(doc_nid) = unwrap_dom_node(rt, &this)
+            && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
+        {
+            let parsed = ferrum_html::parse_html(&buf);
+            rt.doc.clear_children(doc_nid);
+            for child in parsed.children(parsed.root()) {
+                let imp = rt.doc.import_subtree(&parsed, child);
+                rt.doc.set_subtree_owner_doc(imp, doc_nid);
+                rt.doc.append_child(doc_nid, imp);
+            }
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
     });
     JsVal::Object(obj)
 }
@@ -1508,7 +2576,88 @@ pub fn get_dom_node_prop(
                     .unwrap_or(JsVal::Null)));
             }
             "title" => {
-                return Some(Ok(JsVal::str(rt.doc.title().unwrap_or_default())));
+                let t = rt
+                    .doc
+                    .descendants(nid)
+                    .into_iter()
+                    .find(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("title"))
+                    .map(|c| rt.doc.text_content(c))
+                    .unwrap_or_default();
+                return Some(Ok(JsVal::str(t)));
+            }
+            "forms" => {
+                let forms: Vec<NodeId> = rt
+                    .doc
+                    .descendants(nid)
+                    .into_iter()
+                    .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("form"))
+                    .collect();
+                let mut vals = Vec::with_capacity(forms.len());
+                let mut named: Vec<(String, JsVal)> = Vec::new();
+                for f in forms {
+                    let v = wrap_dom_node(rt, f);
+                    if let Some(nm) = rt.doc.get_attribute(f, "name").filter(|s| !s.is_empty()) {
+                        named.push((nm, v.clone()));
+                    }
+                    if let Some(id) = rt.doc.get_attribute(f, "id").filter(|s| !s.is_empty()) {
+                        named.push((id, v.clone()));
+                    }
+                    vals.push(v);
+                }
+                let arr = rt.alloc_array(vals);
+                for (k, v) in named {
+                    rt.set_prop_raw(arr, &k, v);
+                }
+                return Some(Ok(JsVal::Object(arr)));
+            }
+            "links" => {
+                let links: Vec<JsVal> = rt
+                    .doc
+                    .descendants(nid)
+                    .into_iter()
+                    .filter(|&c| {
+                        rt.doc.as_element(c).is_some_and(|e| {
+                            (e.tag_name == "a" || e.tag_name == "area")
+                                && e.get_attr("href").is_some()
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|c| wrap_dom_node(rt, c))
+                    .collect();
+                return Some(Ok(JsVal::Object(rt.alloc_array(links))));
+            }
+            "images" => {
+                let imgs: Vec<JsVal> = rt
+                    .doc
+                    .descendants(nid)
+                    .into_iter()
+                    .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("img"))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|c| wrap_dom_node(rt, c))
+                    .collect();
+                return Some(Ok(JsVal::Object(rt.alloc_array(imgs))));
+            }
+            "styleSheets" => {
+                let style_nodes: Vec<NodeId> = rt
+                    .doc
+                    .descendants(nid)
+                    .into_iter()
+                    .filter(|&c| {
+                        rt.doc.as_element(c).is_some_and(|e| {
+                            e.tag_name == "style"
+                                || (e.tag_name == "link"
+                                    && e.get_attr("rel")
+                                        .is_some_and(|r| r.eq_ignore_ascii_case("stylesheet")))
+                        })
+                    })
+                    .collect();
+                let mut sheets = Vec::with_capacity(style_nodes.len());
+                for snid in style_nodes {
+                    sheets.push(create_stylesheet_obj(rt, snid));
+                }
+                return Some(Ok(JsVal::Object(rt.alloc_array(sheets))));
             }
             "cookie" => {
                 // RFC 6265: strictly hide `HttpOnly` cookies from JavaScript!
@@ -1520,6 +2669,18 @@ pub fn get_dom_node_prop(
     }
 
     match key {
+        "ownerDocument" => {
+            if matches!(rt.doc.nodes[nid.0].kind, NodeKind::Document) {
+                return Some(Ok(JsVal::Null));
+            }
+            let od = rt.doc.nodes[nid.0].owner_doc;
+            if od == rt.doc.root() {
+                let doc_global = rt.get_prop(&JsVal::Object(rt.global_obj), "document").ok()?;
+                Some(Ok(doc_global))
+            } else {
+                Some(Ok(wrap_sub_document(rt, od)))
+            }
+        }
         "nodeType" => {
             let nt = match &rt.doc.nodes[nid.0].kind {
                 NodeKind::Element(_) => 1.0,
@@ -1527,19 +2688,60 @@ pub fn get_dom_node_prop(
                 NodeKind::Comment(_) => 8.0,
                 NodeKind::Document => 9.0,
                 NodeKind::DocumentFragment => 11.0,
-                NodeKind::Doctype(_) => 10.0,
+                NodeKind::Doctype { .. } => 10.0,
             };
             Some(Ok(JsVal::Number(nt)))
         }
         "tagName" | "nodeName" => {
             let name = match &rt.doc.nodes[nid.0].kind {
-                NodeKind::Element(el) => el.tag_name.to_ascii_uppercase(),
+                NodeKind::Element(el) => {
+                    if el.namespace_uri.as_deref() == Some("http://www.w3.org/1999/xhtml")
+                        && el.prefix().is_none()
+                    {
+                        el.qualified_name.to_ascii_uppercase()
+                    } else {
+                        el.qualified_name.clone()
+                    }
+                }
                 NodeKind::Text(_) => String::from("#text"),
+                NodeKind::Comment(_) => String::from("#comment"),
                 NodeKind::Document => String::from("#document"),
-                _ => String::new(),
+                NodeKind::DocumentFragment => String::from("#document-fragment"),
+                NodeKind::Doctype { name, .. } => name.clone(),
             };
             Some(Ok(JsVal::str(name)))
         }
+        "prefix" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Element(el) => Some(Ok(el
+                .prefix()
+                .map(JsVal::str)
+                .unwrap_or(JsVal::Null))),
+            _ => Some(Ok(JsVal::Null)),
+        },
+        "localName" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Element(el) => Some(Ok(JsVal::str(el.local_name()))),
+            _ => Some(Ok(JsVal::Null)),
+        },
+        "namespaceURI" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Element(el) => Some(Ok(el
+                .namespace_uri
+                .as_ref()
+                .map(JsVal::str)
+                .unwrap_or(JsVal::Null))),
+            _ => Some(Ok(JsVal::Null)),
+        },
+        "publicId" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Doctype { public_id, .. } => Some(Ok(JsVal::str(public_id.clone()))),
+            _ => None,
+        },
+        "systemId" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Doctype { system_id, .. } => Some(Ok(JsVal::str(system_id.clone()))),
+            _ => None,
+        },
+        "internalSubset" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Doctype { .. } => Some(Ok(JsVal::Null)),
+            _ => None,
+        },
         "id" => Some(Ok(JsVal::str(
             rt.doc
                 .as_element(nid)
@@ -1552,12 +2754,238 @@ pub fn get_dom_node_prop(
         "textContent" | "innerText" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
         "data" | "nodeValue" => match &rt.doc.nodes[nid.0].kind {
             NodeKind::Text(t) | NodeKind::Comment(t) => Some(Ok(JsVal::str(t.clone()))),
+            NodeKind::Element(el) if key == "data" && el.tag_name == "object" => {
+                let raw = el.get_attr("data").unwrap_or("");
+                if raw.is_empty() {
+                    Some(Ok(JsVal::str("")))
+                } else {
+                    let resolved = rt
+                        .base_url
+                        .join(raw)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| raw.to_owned());
+                    Some(Ok(JsVal::str(resolved)))
+                }
+            }
             _ => Some(Ok(JsVal::Null)),
         },
         "length" => match &rt.doc.nodes[nid.0].kind {
-            NodeKind::Text(t) | NodeKind::Comment(t) => Some(Ok(JsVal::Number(t.encode_utf16().count() as f64))),
+            NodeKind::Text(t) | NodeKind::Comment(t) => {
+                Some(Ok(JsVal::Number(t.encode_utf16().count() as f64)))
+            }
+            NodeKind::Element(el) if el.tag_name == "form" => {
+                let n = collect_form_controls(&rt.doc, nid).len();
+                Some(Ok(JsVal::Number(n as f64)))
+            }
+            NodeKind::Element(el) if el.tag_name == "select" => {
+                let n = collect_select_options(&rt.doc, nid).len();
+                Some(Ok(JsVal::Number(n as f64)))
+            }
             _ => None,
         },
+        "caption" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                return Some(Ok(direct_child_with_tag(&rt.doc, nid, "caption")
+                    .map(|c| wrap_dom_node(rt, c))
+                    .unwrap_or(JsVal::Null)));
+            }
+            None
+        }
+        "tHead" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                return Some(Ok(direct_child_with_tag(&rt.doc, nid, "thead")
+                    .map(|c| wrap_dom_node(rt, c))
+                    .unwrap_or(JsVal::Null)));
+            }
+            None
+        }
+        "tFoot" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                return Some(Ok(direct_child_with_tag(&rt.doc, nid, "tfoot")
+                    .map(|c| wrap_dom_node(rt, c))
+                    .unwrap_or(JsVal::Null)));
+            }
+            None
+        }
+        "tBodies" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                let bodies: Vec<JsVal> = rt
+                    .doc
+                    .element_children(nid)
+                    .into_iter()
+                    .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tbody"))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|c| wrap_dom_node(rt, c))
+                    .collect();
+                return Some(Ok(JsVal::Object(rt.alloc_array(bodies))));
+            }
+            None
+        }
+        "rows" => {
+            let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
+            match tag {
+                Some("table") => {
+                    let rows: Vec<JsVal> = collect_table_rows(&rt.doc, nid)
+                        .into_iter()
+                        .map(|r| wrap_dom_node(rt, r))
+                        .collect();
+                    Some(Ok(JsVal::Object(rt.alloc_array(rows))))
+                }
+                Some("thead" | "tbody" | "tfoot") => {
+                    let rows: Vec<JsVal> = rt
+                        .doc
+                        .element_children(nid)
+                        .into_iter()
+                        .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tr"))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|r| wrap_dom_node(rt, r))
+                        .collect();
+                    Some(Ok(JsVal::Object(rt.alloc_array(rows))))
+                }
+                _ => None,
+            }
+        }
+        "cells" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("tr") {
+                let cells: Vec<JsVal> = rt
+                    .doc
+                    .element_children(nid)
+                    .into_iter()
+                    .filter(|&c| {
+                        matches!(
+                            rt.doc.as_element(c).map(|e| e.tag_name.as_str()),
+                            Some("td" | "th")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|c| wrap_dom_node(rt, c))
+                    .collect();
+                return Some(Ok(JsVal::Object(rt.alloc_array(cells))));
+            }
+            None
+        }
+        "rowIndex" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("tr") {
+                let parent = rt.doc.nodes[nid.0].parent;
+                let table_opt = parent.and_then(|p| {
+                    let ptag = rt.doc.as_element(p).map(|e| e.tag_name.as_str());
+                    if ptag == Some("table") {
+                        Some(p)
+                    } else if matches!(ptag, Some("thead" | "tbody" | "tfoot")) {
+                        rt.doc.nodes[p.0].parent.filter(|&gp| {
+                            rt.doc.as_element(gp).map(|e| e.tag_name.as_str()) == Some("table")
+                        })
+                    } else {
+                        None
+                    }
+                });
+                let idx = table_opt
+                    .and_then(|t| collect_table_rows(&rt.doc, t).iter().position(|&r| r == nid))
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                return Some(Ok(JsVal::Number(idx)));
+            }
+            None
+        }
+        "sectionRowIndex" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("tr") {
+                let idx = rt.doc.nodes[nid.0]
+                    .parent
+                    .and_then(|p| {
+                        rt.doc
+                            .element_children(p)
+                            .into_iter()
+                            .filter(|&c| rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("tr"))
+                            .position(|r| r == nid)
+                    })
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                return Some(Ok(JsVal::Number(idx)));
+            }
+            None
+        }
+        "elements" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("form") {
+                let ctrls = collect_form_controls(&rt.doc, nid);
+                let mut vals = Vec::with_capacity(ctrls.len());
+                let mut by_name: std::collections::HashMap<String, Vec<NodeId>> =
+                    std::collections::HashMap::new();
+                for &c in &ctrls {
+                    vals.push(wrap_dom_node(rt, c));
+                    if let Some(nm) = rt.doc.get_attribute(c, "name").filter(|s| !s.is_empty()) {
+                        by_name.entry(nm).or_default().push(c);
+                    }
+                    if let Some(id) = rt.doc.get_attribute(c, "id").filter(|s| !s.is_empty()) {
+                        let entry = by_name.entry(id).or_default();
+                        if !entry.contains(&c) {
+                            entry.push(c);
+                        }
+                    }
+                }
+                let arr = rt.alloc_array(vals);
+                for (name, nodes) in by_name {
+                    let prop_val = if nodes.len() == 1 {
+                        wrap_dom_node(rt, nodes[0])
+                    } else {
+                        let sub: Vec<JsVal> =
+                            nodes.into_iter().map(|n| wrap_dom_node(rt, n)).collect();
+                        JsVal::Object(rt.alloc_array(sub))
+                    };
+                    rt.set_prop_raw(arr, &name, prop_val);
+                }
+                return Some(Ok(JsVal::Object(arr)));
+            }
+            None
+        }
+        "options" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("select") {
+                let opts: Vec<JsVal> = collect_select_options(&rt.doc, nid)
+                    .into_iter()
+                    .map(|o| wrap_dom_node(rt, o))
+                    .collect();
+                return Some(Ok(JsVal::Object(rt.alloc_array(opts))));
+            }
+            None
+        }
+        "selectedIndex" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("select") {
+                let opts = collect_select_options(&rt.doc, nid);
+                if opts.is_empty() {
+                    return Some(Ok(JsVal::Number(-1.0)));
+                }
+                let sel = opts
+                    .iter()
+                    .rposition(|&o| {
+                        rt.doc
+                            .as_element(o)
+                            .is_some_and(|e| e.selected || e.default_selected)
+                    })
+                    .unwrap_or(0);
+                return Some(Ok(JsVal::Number(sel as f64)));
+            }
+            None
+        }
+        "defaultSelected" => {
+            if let Some(el) = rt.doc.as_element(nid)
+                && el.tag_name == "option"
+            {
+                return Some(Ok(JsVal::Bool(
+                    el.default_selected || el.get_attr("selected").is_some(),
+                )));
+            }
+            None
+        }
+        "selected" => {
+            if let Some(el) = rt.doc.as_element(nid)
+                && el.tag_name == "option"
+            {
+                return Some(Ok(JsVal::Bool(el.selected || el.default_selected)));
+            }
+            None
+        }
         "innerHTML" => Some(Ok(JsVal::str(rt.doc.inner_html(nid)))),
         "outerHTML" => Some(Ok(JsVal::str(rt.doc.outer_html(nid)))),
         "value" => Some(Ok(JsVal::str(
@@ -1573,12 +3001,18 @@ pub fn get_dom_node_prop(
             rt.doc.as_element(nid).map(|e| e.disabled).unwrap_or(false),
         ))),
         "contentDocument" => {
-            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("iframe") {
+            let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
+            if tag == Some("iframe") {
                 if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
                     return Some(Ok(wrap_sub_document(rt, sub_id)));
                 }
                 let sub_id = create_blank_html_subdoc(rt, "");
                 rt.iframe_docs.insert(nid, sub_id);
+                return Some(Ok(wrap_sub_document(rt, sub_id)));
+            }
+            if tag == Some("object")
+                && let Some(&sub_id) = rt.iframe_docs.get(&nid)
+            {
                 return Some(Ok(wrap_sub_document(rt, sub_id)));
             }
             Some(Ok(JsVal::Null))
@@ -1599,25 +3033,95 @@ pub fn get_dom_node_prop(
         "htmlFor" => Some(Ok(JsVal::str(
             rt.doc.get_attribute(nid, "for").unwrap_or_default(),
         ))),
-        "href" | "src" | "name" | "placeholder" | "lang" | "title" | "dir" | "alt" | "rel"
+        "httpEquiv" => Some(Ok(JsVal::str(
+            rt.doc.get_attribute(nid, "http-equiv").unwrap_or_default(),
+        ))),
+        "name" => match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Doctype { name, .. } => Some(Ok(JsVal::str(name.clone()))),
+            _ => Some(Ok(JsVal::str(
+                rt.doc.get_attribute(nid, "name").unwrap_or_default(),
+            ))),
+        },
+        "href" | "src" | "placeholder" | "lang" | "title" | "dir" | "alt" | "rel"
         | "action" | "method" => Some(Ok(JsVal::str(
             rt.doc.get_attribute(nid, key).unwrap_or_default(),
         ))),
         "width" => {
-            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("canvas") {
-                Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).0 as f64)))
-            } else {
-                let w = rt.node_bounds.get(&nid).map(|b| b.2).unwrap_or(0.0);
-                Some(Ok(JsVal::Number(w as f64)))
+            if let Some(el) = rt.doc.as_element(nid) {
+                if el.namespace == Namespace::Svg
+                    || el.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg")
+                {
+                    let val = el
+                        .get_attr("width")
+                        .and_then(|s| s.trim_end_matches("px").parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    return Some(Ok(create_svg_animated_length(rt, val)));
+                }
+                if el.tag_name == "canvas" {
+                    return Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).0 as f64)));
+                }
+                if el.tag_name == "img" {
+                    if let Some(st) = compute_element_style_for_js(rt, nid)
+                        && let Some(px) = st.width.resolve(rt.viewport_size.0)
+                    {
+                        return Some(Ok(JsVal::Number(px as f64)));
+                    }
+                    if let Some(attr_w) = rt
+                        .doc
+                        .get_attribute(nid, "width")
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        return Some(Ok(JsVal::Number(attr_w)));
+                    }
+                }
             }
+            let w = rt.node_bounds.get(&nid).map(|b| b.2).unwrap_or(0.0);
+            Some(Ok(JsVal::Number(w as f64)))
         }
         "height" => {
-            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("canvas") {
-                Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).1 as f64)))
-            } else {
-                let h = rt.node_bounds.get(&nid).map(|b| b.3).unwrap_or(0.0);
-                Some(Ok(JsVal::Number(h as f64)))
+            if let Some(el) = rt.doc.as_element(nid) {
+                if el.namespace == Namespace::Svg
+                    || el.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg")
+                {
+                    let val = el
+                        .get_attr("height")
+                        .and_then(|s| s.trim_end_matches("px").parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    return Some(Ok(create_svg_animated_length(rt, val)));
+                }
+                if el.tag_name == "canvas" {
+                    return Some(Ok(JsVal::Number(canvas_dimensions(rt, nid).1 as f64)));
+                }
+                if el.tag_name == "img" {
+                    if let Some(st) = compute_element_style_for_js(rt, nid)
+                        && let Some(px) = st.height.resolve(rt.viewport_size.1)
+                    {
+                        return Some(Ok(JsVal::Number(px as f64)));
+                    }
+                    if let Some(attr_h) = rt
+                        .doc
+                        .get_attribute(nid, "height")
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        return Some(Ok(JsVal::Number(attr_h)));
+                    }
+                }
             }
+            let h = rt.node_bounds.get(&nid).map(|b| b.3).unwrap_or(0.0);
+            Some(Ok(JsVal::Number(h as f64)))
+        }
+        "x" | "y" => {
+            if let Some(el) = rt.doc.as_element(nid)
+                && (el.namespace == Namespace::Svg
+                    || el.namespace_uri.as_deref() == Some("http://www.w3.org/2000/svg"))
+            {
+                let val = el
+                    .get_attr(key)
+                    .and_then(|s| s.trim_end_matches("px").parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                return Some(Ok(create_svg_animated_length(rt, val)));
+            }
+            None
         }
         "clientWidth" | "offsetWidth" => {
             let w = rt
@@ -1731,9 +3235,9 @@ pub fn set_dom_node_prop(
             && matches!(rt.heap[fn_id.0].kind, ObjectKind::Function(_))
         {
             if nid == rt.doc.root() {
-                rt.doc_listeners.insert(ev, vec![fn_id]);
+                rt.doc_listeners.insert(ev, vec![(fn_id, false)]);
             } else {
-                rt.node_listeners.insert((nid, ev), vec![fn_id]);
+                rt.node_listeners.insert((nid, ev), vec![(fn_id, false)]);
             }
             return Ok(true);
         } else if val.is_nullish() {
@@ -1768,6 +3272,13 @@ pub fn set_dom_node_prop(
                     *t = s;
                     rt.dom_mutated = true;
                 }
+                NodeKind::Element(el) if key == "data" && el.tag_name == "object" => {
+                    rt.doc.set_attribute(nid, "data", &s);
+                    rt.dom_mutated = true;
+                    if is_connected_to_main_doc(&rt.doc, nid) {
+                        queue_frame_load(rt, nid, &s, true);
+                    }
+                }
                 _ => {}
             }
             Ok(true)
@@ -1788,9 +3299,7 @@ pub fn set_dom_node_prop(
         }
         "checked" => {
             let b = val.to_bool();
-            if let Some(el) = rt.doc.as_element_mut(nid) {
-                el.checked = b;
-            }
+            set_input_checked_state(rt, nid, b);
             rt.dom_mutated = true;
             Ok(true)
         }
@@ -1809,6 +3318,12 @@ pub fn set_dom_node_prop(
             let s = rt.val_to_string(&val);
             rt.doc.set_attribute(nid, key, &s);
             rt.dom_mutated = true;
+            if key == "src"
+                && rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("iframe")
+                && is_connected_to_main_doc(&rt.doc, nid)
+            {
+                queue_frame_load(rt, nid, &s, true);
+            }
             Ok(true)
         }
         "htmlFor" => {
@@ -1816,6 +3331,124 @@ pub fn set_dom_node_prop(
             rt.doc.set_attribute(nid, "for", &s);
             rt.dom_mutated = true;
             Ok(true)
+        }
+        "httpEquiv" => {
+            let s = rt.val_to_string(&val);
+            rt.doc.set_attribute(nid, "http-equiv", &s);
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "caption" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                let cur = direct_child_with_tag(&rt.doc, nid, "caption");
+                if val.is_nullish() {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                } else if let Some(new_cap) = unwrap_dom_node(rt, &val)
+                    && cur != Some(new_cap)
+                {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                    crate::dom_traversal_range::notify_dom_pre_remove(rt, new_cap);
+                    let first = rt.doc.nodes[nid.0].first_child;
+                    rt.doc.insert_before(nid, new_cap, first);
+                }
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        "tHead" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                let cur = direct_child_with_tag(&rt.doc, nid, "thead");
+                if val.is_nullish() {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                } else if let Some(new_th) = unwrap_dom_node(rt, &val)
+                    && cur != Some(new_th)
+                {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                    crate::dom_traversal_range::notify_dom_pre_remove(rt, new_th);
+                    let insert_ref = rt.doc.element_children(nid).into_iter().find(|&c| {
+                        !matches!(
+                            rt.doc.as_element(c).map(|e| e.tag_name.as_str()),
+                            Some("caption" | "colgroup")
+                        )
+                    });
+                    rt.doc.insert_before(nid, new_th, insert_ref);
+                }
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        "tFoot" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("table") {
+                let cur = direct_child_with_tag(&rt.doc, nid, "tfoot");
+                if val.is_nullish() {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                } else if let Some(new_tf) = unwrap_dom_node(rt, &val)
+                    && cur != Some(new_tf)
+                {
+                    if let Some(c) = cur {
+                        crate::dom_traversal_range::notify_dom_pre_remove(rt, c);
+                        rt.doc.detach(c);
+                    }
+                    crate::dom_traversal_range::notify_dom_pre_remove(rt, new_tf);
+                    rt.doc.append_child(nid, new_tf);
+                }
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        "defaultSelected" => {
+            let b = val.to_bool();
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                el.default_selected = b;
+                el.selected = b;
+            }
+            if b {
+                rt.doc.set_attribute(nid, "selected", "");
+            } else {
+                rt.doc.remove_attribute(nid, "selected");
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "selected" => {
+            let b = val.to_bool();
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                el.selected = b;
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "selectedIndex" => {
+            if rt.doc.as_element(nid).map(|e| e.tag_name.as_str()) == Some("select") {
+                let target = val.to_i32();
+                let opts = collect_select_options(&rt.doc, nid);
+                for (i, o) in opts.into_iter().enumerate() {
+                    if let Some(el) = rt.doc.as_element_mut(o) {
+                        el.selected = target >= 0 && i == target as usize;
+                    }
+                }
+                rt.dom_mutated = true;
+                return Ok(true);
+            }
+            Ok(false)
         }
         "width" | "height" => {
             let num = val.to_u32().clamp(1, 4096);
@@ -1988,67 +3621,138 @@ pub struct DomEventInit {
     pub shift_key: bool,
     pub alt_key: bool,
     pub bubbles: bool,
+    pub cancelable: bool,
 }
 
 /// Dispatches a DOM event at `target` (or `window` if `target == None`), bubbling up
 /// through ancestors -> `document` -> `window`. Returns `true` if `preventDefault()` was called.
-pub fn dispatch_dom_event(
-    rt: &mut JsRuntime,
-    target: Option<NodeId>,
-    init: DomEventInit,
-) -> bool {
-    rt.step_budget = 1_500_000;
-    let ev_obj = rt.alloc_plain_obj();
-    rt.set_prop_raw(ev_obj, "type", JsVal::str(&init.event_type));
-    rt.set_prop_raw(ev_obj, "clientX", JsVal::Number(init.client_x as f64));
-    rt.set_prop_raw(ev_obj, "clientY", JsVal::Number(init.client_y as f64));
-    rt.set_prop_raw(ev_obj, "offsetX", JsVal::Number(init.offset_x as f64));
-    rt.set_prop_raw(ev_obj, "offsetY", JsVal::Number(init.offset_y as f64));
-    rt.set_prop_raw(ev_obj, "button", JsVal::Number(init.button as f64));
-    rt.set_prop_raw(ev_obj, "buttons", JsVal::Number(init.buttons as f64));
-    rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
-    rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
-    rt.set_prop_raw(ev_obj, "code", JsVal::str(&init.code));
-    rt.set_prop_raw(ev_obj, "keyCode", JsVal::Number(init.key_code as f64));
-    rt.set_prop_raw(ev_obj, "ctrlKey", JsVal::Bool(init.ctrl_key));
-    rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
-    rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
-    rt.set_prop_raw(ev_obj, "defaultPrevented", JsVal::Bool(false));
-    rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+fn extract_capture_flag(rt: &mut JsRuntime, arg: Option<&JsVal>) -> bool {
+    match arg {
+        Some(JsVal::Object(_)) => arg
+            .and_then(|v| rt.get_prop(v, "capture").ok())
+            .map(|v| v.to_bool())
+            .unwrap_or(false),
+        Some(v) => v.to_bool(),
+        None => false,
+    }
+}
 
+fn validate_insert_hierarchy(
+    rt: &mut JsRuntime,
+    parent: NodeId,
+    child: NodeId,
+    replacing: Option<NodeId>,
+) -> Result<(), JsVal> {
+    if parent == child {
+        return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
+    }
+    let mut anc = rt.doc.nodes[parent.0].parent;
+    while let Some(a) = anc {
+        if a == child {
+            return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
+        }
+        anc = rt.doc.nodes[a.0].parent;
+    }
+    if matches!(rt.doc.nodes[parent.0].kind, NodeKind::Document)
+        && matches!(rt.doc.nodes[child.0].kind, NodeKind::Element(_))
+        && rt
+            .doc
+            .element_children(parent)
+            .iter()
+            .any(|&c| c != child && Some(c) != replacing)
+    {
+        return Err(throw_dom_exception(rt, 3, "HIERARCHY_REQUEST_ERR"));
+    }
+    Ok(())
+}
+
+fn create_dom_event_obj(rt: &mut JsRuntime, args: &[JsVal]) -> JsVal {
+    let kind = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let ev = rt.alloc_plain_obj();
+    rt.set_prop_raw(ev, "type", JsVal::str(&kind));
+    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "defaultPrevented", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "_stopped", JsVal::Bool(false));
+    rt.set_prop_raw(ev, "eventPhase", JsVal::Number(0.0));
+    rt.set_prop_raw(ev, "detail", JsVal::Number(0.0));
+    rt.set_prop_raw(ev, "CAPTURING_PHASE", JsVal::Number(1.0));
+    rt.set_prop_raw(ev, "AT_TARGET", JsVal::Number(2.0));
+    rt.set_prop_raw(ev, "BUBBLING_PHASE", JsVal::Number(3.0));
+    rt.set_native_method(ev, "initEvent", |rt, this, a| {
+        if let JsVal::Object(oid) = this {
+            let t = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let b = a.get(1).map(JsVal::to_bool).unwrap_or(false);
+            let c = a.get(2).map(JsVal::to_bool).unwrap_or(false);
+            rt.set_prop_raw(oid, "type", JsVal::str(t));
+            rt.set_prop_raw(oid, "bubbles", JsVal::Bool(b));
+            rt.set_prop_raw(oid, "cancelable", JsVal::Bool(c));
+            rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(false));
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(false));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ev, "initUIEvent", |rt, this, a| {
+        if let JsVal::Object(oid) = this {
+            let t = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+            let b = a.get(1).map(JsVal::to_bool).unwrap_or(false);
+            let c = a.get(2).map(JsVal::to_bool).unwrap_or(false);
+            let view = a.get(3).cloned().unwrap_or(JsVal::Null);
+            let detail = a.get(4).map(JsVal::to_number).unwrap_or(0.0);
+            rt.set_prop_raw(oid, "type", JsVal::str(t));
+            rt.set_prop_raw(oid, "bubbles", JsVal::Bool(b));
+            rt.set_prop_raw(oid, "cancelable", JsVal::Bool(c));
+            rt.set_prop_raw(oid, "view", view);
+            rt.set_prop_raw(oid, "detail", JsVal::Number(detail));
+            rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(false));
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(false));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ev, "preventDefault", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            let cancelable = rt
+                .get_prop(&this, "cancelable")
+                .map(|v| v.to_bool())
+                .unwrap_or(true);
+            if cancelable {
+                rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
+            }
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ev, "stopPropagation", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+    JsVal::Object(ev)
+}
+
+fn dispatch_existing_event(rt: &mut JsRuntime, target: Option<NodeId>, ev_obj: ObjId) -> bool {
+    rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+    let ev_val = JsVal::Object(ev_obj);
+    let event_type = rt
+        .get_prop(&ev_val, "type")
+        .map(|v| rt.val_to_string(&v))
+        .unwrap_or_default();
+    let bubbles = rt
+        .get_prop(&ev_val, "bubbles")
+        .map(|v| v.to_bool())
+        .unwrap_or(false);
     let target_js = match target {
         Some(nid) => wrap_dom_node(rt, nid),
         None => JsVal::Object(rt.global_obj),
     };
     rt.set_prop_raw(ev_obj, "target", target_js);
 
-    rt.set_native_method(ev_obj, "preventDefault", |rt, this, _| {
-        if let JsVal::Object(oid) = this {
-            rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
-        }
-        Ok(JsVal::Undefined)
-    });
-    rt.set_native_method(ev_obj, "stopPropagation", |rt, this, _| {
-        if let JsVal::Object(oid) = this {
-            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(true));
-        }
-        Ok(JsVal::Undefined)
-    });
-
-    let ev_val = JsVal::Object(ev_obj);
-
-    if let Some(start_node) = target {
-        let mut path = vec![start_node];
-        if init.bubbles {
-            path.extend(rt.doc.ancestors(start_node));
-        }
-
-        for nid in path {
-            let cur_js = wrap_dom_node(rt, nid);
-            rt.set_prop_raw(ev_obj, "currentTarget", cur_js.clone());
-
-            // Inline HTML handler attribute e.g. `onclick="doSomething()"`
-            let inline_attr = format!("on{}", init.event_type);
+    let invoke_listeners = |rt: &mut JsRuntime, nid: NodeId, want_capture: Option<bool>| {
+        let cur_js = wrap_dom_node(rt, nid);
+        rt.set_prop_raw(ev_obj, "currentTarget", cur_js.clone());
+        // Inline `on<type>` attribute runs during AT_TARGET or BUBBLE (not capture)
+        if want_capture != Some(true) {
+            let inline_attr = format!("on{event_type}");
             if let Some(code) = rt.doc.get_attribute(nid, &inline_attr) {
                 let wrapped = format!("(function(event) {{ {code} }})");
                 if let Ok(fn_val) = rt.eval_script(&wrapped)
@@ -2057,28 +3761,50 @@ pub fn dispatch_dom_event(
                     let _ = rt.call_function(fn_id, cur_js.clone(), &[ev_val.clone()]);
                 }
             }
+        }
+        let cbs = if nid == rt.doc.root() {
+            rt.doc_listeners
+                .get(&event_type)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            rt.node_listeners
+                .get(&(nid, event_type.clone()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        for (cb, is_cap) in cbs {
+            if let Some(want) = want_capture
+                && is_cap != want
+            {
+                continue;
+            }
+            if let Err(err) = rt.call_function(cb, cur_js.clone(), &[ev_val.clone()]) {
+                let msg = rt.format_console_val(&err, 0);
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: format!("Event Error: {msg}"),
+                });
+            }
+        }
+    };
 
-            let cbs = if nid == rt.doc.root() {
-                rt.doc_listeners
-                    .get(&init.event_type)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                rt.node_listeners
-                    .get(&(nid, init.event_type.clone()))
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            for cb in cbs {
-                if let Err(err) = rt.call_function(cb, cur_js.clone(), &[ev_val.clone()]) {
-                    let msg = rt.format_console_val(&err, 0);
-                    rt.console.push(ConsoleEntry {
-                        level: LogLevel::Error,
-                        text: format!("Event Error: {msg}"),
-                    });
+    if let Some(start_node) = target {
+        let ancestors = rt.doc.ancestors(start_node); // [parent, ..., doc]
+
+        // Phase 1: CAPTURING_PHASE (1) — top-down from root to parent
+        rt.set_prop_raw(ev_obj, "eventPhase", JsVal::Number(1.0));
+        // Window capture listeners
+        let win_val = JsVal::Object(rt.global_obj);
+        if let Some(wcbs) = rt.win_listeners.get(&event_type).cloned() {
+            rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
+            for (cb, is_cap) in wcbs {
+                if is_cap {
+                    let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
                 }
             }
-
+        }
+        for &anc in ancestors.iter().rev() {
             if rt
                 .get_prop(&ev_val, "_stopped")
                 .map(|v| v.to_bool())
@@ -2086,17 +3812,43 @@ pub fn dispatch_dom_event(
             {
                 break;
             }
+            invoke_listeners(rt, anc, Some(true));
+        }
+
+        // Phase 2: AT_TARGET (2)
+        if !rt
+            .get_prop(&ev_val, "_stopped")
+            .map(|v| v.to_bool())
+            .unwrap_or(false)
+        {
+            rt.set_prop_raw(ev_obj, "eventPhase", JsVal::Number(2.0));
+            invoke_listeners(rt, start_node, None);
+        }
+
+        // Phase 3: BUBBLING_PHASE (3) — bottom-up from parent to document
+        if bubbles {
+            rt.set_prop_raw(ev_obj, "eventPhase", JsVal::Number(3.0));
+            for &anc in &ancestors {
+                if rt
+                    .get_prop(&ev_val, "_stopped")
+                    .map(|v| v.to_bool())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                invoke_listeners(rt, anc, Some(false));
+            }
         }
     }
 
-    // Window-level listeners (plus HTML `<body onload="...">` handler on window load!)
+    // Window bubble / target listeners (plus `<body onload>` on window load)
     let stopped = rt
         .get_prop(&ev_val, "_stopped")
         .map(|v| v.to_bool())
         .unwrap_or(false);
-    if !stopped && (target.is_none() || init.bubbles) {
+    if !stopped && (target.is_none() || bubbles) {
         if target.is_none()
-            && init.event_type == "load"
+            && event_type == "load"
             && let Some(body_id) = rt.doc.body()
             && let Some(code) = rt.doc.get_attribute(body_id, "onload")
         {
@@ -2116,9 +3868,16 @@ pub fn dispatch_dom_event(
         }
         let win_val = JsVal::Object(rt.global_obj);
         rt.set_prop_raw(ev_obj, "currentTarget", win_val.clone());
-        if let Some(cbs) = rt.win_listeners.get(&init.event_type).cloned() {
-            for cb in cbs {
-                let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
+        rt.set_prop_raw(
+            ev_obj,
+            "eventPhase",
+            JsVal::Number(if target.is_none() { 2.0 } else { 3.0 }),
+        );
+        if let Some(cbs) = rt.win_listeners.get(&event_type).cloned() {
+            for (cb, is_cap) in cbs {
+                if target.is_none() || !is_cap {
+                    let _ = rt.call_function(cb, win_val.clone(), &[ev_val.clone()]);
+                }
             }
         }
     }
@@ -2127,6 +3886,52 @@ pub fn dispatch_dom_event(
     rt.get_prop(&ev_val, "defaultPrevented")
         .map(|v| v.to_bool())
         .unwrap_or(false)
+}
+
+pub fn dispatch_dom_event(
+    rt: &mut JsRuntime,
+    target: Option<NodeId>,
+    init: DomEventInit,
+) -> bool {
+    rt.step_budget = 1_500_000;
+    let ev_obj = rt.alloc_plain_obj();
+    rt.set_prop_raw(ev_obj, "type", JsVal::str(&init.event_type));
+    rt.set_prop_raw(ev_obj, "bubbles", JsVal::Bool(init.bubbles));
+    rt.set_prop_raw(ev_obj, "cancelable", JsVal::Bool(init.cancelable));
+    rt.set_prop_raw(ev_obj, "eventPhase", JsVal::Number(0.0));
+    rt.set_prop_raw(ev_obj, "CAPTURING_PHASE", JsVal::Number(1.0));
+    rt.set_prop_raw(ev_obj, "AT_TARGET", JsVal::Number(2.0));
+    rt.set_prop_raw(ev_obj, "BUBBLING_PHASE", JsVal::Number(3.0));
+    rt.set_prop_raw(ev_obj, "clientX", JsVal::Number(init.client_x as f64));
+    rt.set_prop_raw(ev_obj, "clientY", JsVal::Number(init.client_y as f64));
+    rt.set_prop_raw(ev_obj, "offsetX", JsVal::Number(init.offset_x as f64));
+    rt.set_prop_raw(ev_obj, "offsetY", JsVal::Number(init.offset_y as f64));
+    rt.set_prop_raw(ev_obj, "button", JsVal::Number(init.button as f64));
+    rt.set_prop_raw(ev_obj, "buttons", JsVal::Number(init.buttons as f64));
+    rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
+    rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
+    rt.set_prop_raw(ev_obj, "code", JsVal::str(&init.code));
+    rt.set_prop_raw(ev_obj, "keyCode", JsVal::Number(init.key_code as f64));
+    rt.set_prop_raw(ev_obj, "ctrlKey", JsVal::Bool(init.ctrl_key));
+    rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
+    rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
+    rt.set_prop_raw(ev_obj, "defaultPrevented", JsVal::Bool(false));
+    rt.set_prop_raw(ev_obj, "_stopped", JsVal::Bool(false));
+
+    rt.set_native_method(ev_obj, "preventDefault", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "defaultPrevented", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ev_obj, "stopPropagation", |rt, this, _| {
+        if let JsVal::Object(oid) = this {
+            rt.set_prop_raw(oid, "_stopped", JsVal::Bool(true));
+        }
+        Ok(JsVal::Undefined)
+    });
+
+    dispatch_existing_event(rt, target, ev_obj)
 }
 
 // ============================================================================

@@ -138,6 +138,33 @@ fn load_and_settle(
 
 #[test]
 #[ignore]
+fn run_acid3_only() {
+    let t0 = Instant::now();
+    let (title, pending, css_cnt, img_cnt, logs, errs, extra) = load_and_settle(
+        "http://acid3.acidtests.org/",
+        "09_acid3.png",
+        1280,
+        840,
+        45,
+        120,
+        false,
+    );
+    println!(
+        "Title: '{title}' | elapsed={:.2}s | pending={pending} | ext_css={css_cnt} | imgs={img_cnt} | js_errs={}",
+        t0.elapsed().as_secs_f32(),
+        errs.len()
+    );
+    println!("Acid3 markers: {extra}");
+    for e in errs.iter().take(20) {
+        println!("  [JS ERR] {e}");
+    }
+    for l in logs.iter().take(12) {
+        println!("  [JS LOG] {l}");
+    }
+}
+
+#[test]
+#[ignore]
 fn run_visual_and_standards_audit() {
     println!("=== VISUAL & STANDARDS AUDIT (Real BrowserApp Full Pipeline) ===\n");
 
