@@ -113,10 +113,14 @@ struct Key {
     created: Instant,
     name: String,
     url: String,
+    partition: String,
     range: Option<String>,
     if_range: Option<String>,
     sensitive: bool,
     history: bool,
+    /// Request headers `Cache-Control` / `Pragma` control the exchange but
+    /// are not part of the cache identity unless the response varies on them.
+    controls: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -159,14 +163,22 @@ impl Key {
         add(url);
         add(site);
         // Key by the complete set of effective request headers. This is
-        // conservative for Vary, including repeated header fields.
+        // conservative for Vary, including repeated header fields. Cache
+        // controls (`Cache-Control`, `Pragma`) are handled separately: they
+        // must be able to validate or reload an existing entry without
+        // creating a disjoint cache identity.
         let mut range = None;
         let mut if_range = None;
         let mut sensitive = false;
+        let mut controls = false;
         for (name, value) in fields {
             let name = name.to_ascii_lowercase();
             if name == "if-range" {
                 if_range = Some(value.trim().to_owned());
+                continue;
+            }
+            if matches!(name.as_str(), "cache-control" | "pragma") {
+                controls = true;
                 continue;
             }
             if name == "range" {
@@ -182,20 +194,23 @@ impl Key {
             add(value);
         }
         let group = if range.is_some() { "r" } else { "o" };
+        let partition = partition_hash(site, url);
         let name = format!(
             "{group}-{}-{}-{}.frc",
             fingerprint(url),
-            partition_hash(site, url),
+            partition,
             hex(&Sha2::Sha256.hash(&bytes))
         );
         Self {
             created: Instant::now(),
             name,
             url: url.to_owned(),
+            partition,
             range,
             if_range,
             sensitive,
             history: false,
+            controls,
         }
     }
 }
@@ -212,6 +227,22 @@ fn values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<I
         .iter()
         .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+fn cacheable_status(status: u16) -> bool {
+    matches!(
+        status,
+        200 | 203 | 204 | 300 | 301 | 302 | 303 | 307 | 308 | 404 | 410
+    )
+}
+fn varies_on_controls(headers: &[(String, String)]) -> bool {
+    values(headers, "vary").any(|v| {
+        v.split(',').any(|token| {
+            matches!(
+                token.trim().to_ascii_lowercase().as_str(),
+                "cache-control" | "pragma"
+            )
+        })
+    })
 }
 fn directives(fields: &[(String, String)]) -> Directives {
     let mut d = Directives::default();
@@ -326,13 +357,14 @@ impl CacheEntry {
             {
                 return None;
             }
-        } else if !matches!(resp.status, 200 | 301 | 302 | 303 | 307 | 308)
-            || resp.header("content-range").is_some()
-        {
+        } else if !cacheable_status(resp.status) || resp.header("content-range").is_some() {
             return None;
-        } else if resp.status != 200
+        } else if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
             && (resp.header("location").is_none()
-                || (cc.max_age.is_none() && resp.header("expires").is_none()))
+                || (cc.max_age.is_none()
+                    && resp.header("expires").is_none()
+                    && etag.is_none()
+                    && last_modified.is_none()))
         {
             return None;
         }
@@ -399,6 +431,22 @@ fn nosniff(headers: &HeaderList) -> bool {
 }
 
 impl CacheInner {
+    fn invalidate_url(&mut self, url: &str, partition: Option<&str>) {
+        let victims = self
+            .entries
+            .iter()
+            .filter(|(name, e)| {
+                e.url == url && partition.is_none_or(|hash| in_scope(name, Some(hash)))
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in victims {
+            self.forget(&name);
+        }
+        if let Some(disk) = &mut self.disk {
+            disk.invalidate(&fingerprint(url), partition);
+        }
+    }
     fn forget(&mut self, name: &str) {
         if let Some(previous) = self.entries.remove(name) {
             self.sizes[(previous.status == 206) as usize] -= previous.size();
@@ -565,24 +613,54 @@ impl HttpCache {
     pub fn invalidate(&self, url: &str) {
         let url = cache_url(url);
         if let Ok(mut g) = self.inner.lock() {
-            let victims = g
-                .entries
-                .iter()
-                .filter(|(_, e)| e.url == url)
-                .map(|(k, _)| k.clone())
-                .collect::<Vec<_>>();
-            for k in victims {
-                g.forget(&k);
+            g.invalidate_url(url, None);
+        }
+    }
+    fn invalidate_key(&self, key: &Key) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.invalidate_url(&key.url, Some(&key.partition));
+        }
+    }
+    fn discard_key(&self, key: &Key) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.forget(&key.name);
+            if let Some(disk) = &mut g.disk {
+                disk.forget(&key.name);
             }
-            if let Some(d) = &mut g.disk {
-                d.invalidate(&fingerprint(url));
+        }
+    }
+    fn invalidate_partition(&self, url: &str, partition: &str) {
+        let url = cache_url(url);
+        if let Ok(mut g) = self.inner.lock() {
+            g.invalidate_url(url, Some(partition));
+        }
+    }
+    fn record_hit(&self, range: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            if range {
+                g.range_hits += 1;
             }
+            g.hits += 1;
+        }
+    }
+    fn record_miss(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.misses += 1;
         }
     }
     pub fn lookup(&self, url: &str) -> CacheLookup {
         self.find(&Key::new(url, "", &[]), false)
     }
     fn find(&self, key: &Key, refresh: bool) -> CacheLookup {
+        self.find_constrained(key, refresh, None, false)
+    }
+    fn find_constrained(
+        &self,
+        key: &Key,
+        refresh: bool,
+        max_age: Option<u64>,
+        allow_stale: bool,
+    ) -> CacheLookup {
         let Ok(mut g) = self.inner.lock() else {
             return CacheLookup::Miss;
         };
@@ -609,7 +687,16 @@ impl HttpCache {
                     }
                 }
             };
-            if !refresh && entry.fresh() && if_range_ok {
+            // A response that varies on a cache control was stored from a
+            // request without one; it cannot answer a request carrying one.
+            let controls_ok = !(key.controls && varies_on_controls(&entry.headers));
+            let age_ok = max_age.is_none_or(|limit| {
+                let now = now_epoch_secs();
+                let current = age(&entry.headers, entry.stored_epoch)
+                    .saturating_add(now.saturating_sub(entry.stored_epoch));
+                current < limit
+            });
+            if controls_ok && !refresh && if_range_ok && age_ok && entry.fresh() {
                 let entry = entry.clone();
                 if key.range.is_some() {
                     g.range_hits += 1;
@@ -618,13 +705,15 @@ impl HttpCache {
                 drop(g);
                 return CacheLookup::Fresh(entry.into_response());
             }
-            if key.if_range.is_none()
+            let validate = key.if_range.is_none()
                 && entry.status != 206
-                && (entry.etag.is_some() || entry.last_modified.is_some())
-            {
+                && (entry.etag.is_some() || entry.last_modified.is_some());
+            if controls_ok && if_range_ok && (allow_stale || validate) {
                 return CacheLookup::Stale {
-                    if_none_match: entry.etag.clone(),
-                    if_modified_since: entry.last_modified.clone(),
+                    if_none_match: validate.then(|| entry.etag.clone()).flatten(),
+                    if_modified_since: validate
+                        .then(|| entry.last_modified.clone())
+                        .flatten(),
                     entry: entry.clone(),
                 };
             }
@@ -633,13 +722,13 @@ impl HttpCache {
         CacheLookup::Miss
     }
     pub fn store(&self, url: &str, resp: &HttpResponse) {
-        self.save(&Key::new(url, "", &[]), resp)
+        let _ = self.save(&Key::new(url, "", &[]), resp);
     }
-    fn save(&self, key: &Key, resp: &HttpResponse) {
+    fn save(&self, key: &Key, resp: &HttpResponse) -> bool {
         let cc = directives(&resp.headers);
         if cc.no_store {
-            self.invalidate(&key.url);
-            return;
+            self.invalidate_key(key);
+            return false;
         }
         let entry = CacheEntry::from_response(key, resp, &cc);
         let durable =
@@ -649,13 +738,14 @@ impl HttpCache {
             .filter(|_| durable)
             .and_then(|e| disk::encode(key, e));
         let Ok(mut g) = self.inner.lock() else {
-            return;
+            return false;
         };
         if g.removals.removed(key.created, |s| {
             in_scope(&key.name, scope_hash(s).as_deref())
         }) {
-            return;
+            return false;
         }
+        let stored = entry.is_some();
         if let Some(e) = entry {
             g.remember(key.name.clone(), e);
         } else {
@@ -668,6 +758,7 @@ impl HttpCache {
                 disk.forget(&key.name);
             }
         }
+        stored
     }
     pub fn revalidate_304(
         &self,
@@ -693,8 +784,15 @@ impl HttpCache {
             })
             .cloned()
             .collect::<Vec<_>>();
+        let has_date = replacements
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("date"));
         result.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("age")
+                // A 304 without Date must not inherit the Date of the old
+                // representation, or its freshly granted max-age would be
+                // consumed by the old apparent age.
+                && !(!has_date && k.eq_ignore_ascii_case("date"))
                 && !replacements
                     .iter()
                     .any(|(other, _)| other.eq_ignore_ascii_case(k))
@@ -710,15 +808,48 @@ impl HttpCache {
             g.revalidations += 1;
         }
         if resp.header("set-cookie").is_some() {
-            self.invalidate(&key.url);
+            self.invalidate_key(key);
         } else {
-            self.save(key, &result);
+            let _ = self.save(key, &result);
         }
         result
     }
 }
 
 impl HttpClient {
+    fn cached_head(&self, req: &HttpRequest, mode: CacheMode) -> Option<HttpResponse> {
+        if req.bypass_cache
+            || matches!(
+                mode,
+                CacheMode::Reload | CacheMode::NoStore | CacheMode::NoCache
+            )
+        {
+            return None;
+        }
+        let fields = self.request_fields(req).ok()?;
+        let cc = directives(&fields);
+        if cc.no_store || cc.no_cache || cc.max_age == Some(0) {
+            return None;
+        }
+        if fields.iter().any(|(k, _)| {
+            let k = k.to_ascii_lowercase();
+            k == "range"
+                || (k.starts_with("if-") && k != "if-range")
+                || matches!(k.as_str(), "authorization" | "proxy-authorization")
+        }) {
+            return None;
+        }
+        let site = self.cookies.for_request(req).partition_key(&req.url);
+        let key = Key::new(&req.url.to_string(), &site, &fields);
+        match self.cache.find_constrained(&key, false, cc.max_age, false) {
+            CacheLookup::Fresh(mut resp) => {
+                resp.body.clear();
+                resp.final_url = req.url.clone();
+                Some(resp)
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn send_single(
         &self,
         req: &HttpRequest,
@@ -734,6 +865,13 @@ impl HttpClient {
             return Err(miss());
         }
         if req.method != "GET" || req.body.is_some() || self.force_version.is_some() {
+            if req.method == "HEAD"
+                && req.body.is_none()
+                && self.force_version.is_none()
+                && let Some(resp) = self.cached_head(req, mode)
+            {
+                return Ok(resp);
+            }
             if only {
                 return Err(miss());
             }
@@ -741,7 +879,19 @@ impl HttpClient {
             if !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
                 && (200..400).contains(&resp.status)
             {
-                self.cache.invalidate(&req.url.to_string());
+                let url = req.url.to_string();
+                let site = self.cookies.for_request(req).partition_key(&req.url);
+                let partition = Key::new(&url, &site, &[]).partition;
+                self.cache.invalidate_partition(&url, &partition);
+                for header in ["location", "content-location"] {
+                    if let Some(value) = resp.header(header)
+                        && let Ok(next) = Url::parse_web(value, Some(&req.url))
+                        && next.same_origin(&req.url)
+                    {
+                        self.cache
+                            .invalidate_partition(&next.to_string(), &partition);
+                    }
+                }
             }
             return Ok(resp);
         }
@@ -803,19 +953,26 @@ impl HttpClient {
         };
         if req.history_entry.is_some_and(|(_, _, back)| back)
             && !req.bypass_cache
+            && !matches!(
+                mode,
+                CacheMode::Reload | CacheMode::NoStore | CacheMode::NoCache
+            )
             && !cc.no_cache
             && cc.max_age != Some(0)
             && let Some(k) = history(&fields)
-            && let CacheLookup::Fresh(mut resp) = self.cache.find(&k, false)
+            && let CacheLookup::Fresh(mut resp) =
+                self.cache.find_constrained(&k, false, cc.max_age, false)
         {
             resp.final_url = req.url.clone();
             return Ok(resp);
         }
         let mut candidate = None;
         if !req.bypass_cache && mode != CacheMode::Reload {
-            match self.cache.find(
+            match self.cache.find_constrained(
                 &key,
                 mode == CacheMode::NoCache || cc.no_cache || cc.max_age == Some(0),
+                cc.max_age,
+                true,
             ) {
                 CacheLookup::Fresh(mut resp) => {
                     resp.final_url = req.url.clone();
@@ -837,8 +994,10 @@ impl HttpClient {
                     {
                         let mut resp = entry.into_response();
                         resp.final_url = req.url.clone();
+                        self.cache.record_hit(key.range.is_some());
                         return Ok(resp);
                     }
+                    let mut conditional = false;
                     for (k, v) in [
                         ("If-None-Match", if_none_match),
                         ("If-Modified-Since", if_modified_since),
@@ -847,9 +1006,14 @@ impl HttpClient {
                             && crate::is_valid_header_value(&value)
                         {
                             headers.push((k.into(), value));
+                            conditional = true;
                         }
                     }
-                    candidate = Some(entry);
+                    if conditional {
+                        candidate = Some(entry);
+                    } else {
+                        self.cache.record_miss();
+                    }
                 }
                 CacheLookup::Miss => {}
             }
@@ -865,33 +1029,30 @@ impl HttpClient {
             if let (Some(old), Some(new)) = (&entry.etag, resp.header("etag"))
                 && old.trim_start_matches("W/") != new.trim_start_matches("W/")
             {
-                self.cache.invalidate(&key.url);
+                self.cache.invalidate_key(&key);
                 return Err("Revalidation ETag changed without a body".into());
             }
             return Ok(self.cache.refresh(&key, entry, &resp));
         }
-        if generated
-            && values(&resp.headers, "vary").any(|v| {
-                v.split(',').any(|n| {
-                    matches!(
-                        n.trim().to_ascii_lowercase().as_str(),
-                        "cache-control" | "pragma"
-                    )
-                })
-            })
-        {
-            self.cache.invalidate(&key.url);
+        if varies_on_controls(&resp.headers) && (generated || key.controls) {
+            self.cache.invalidate_key(&key);
             return Ok(resp);
         }
         if key.range.is_some() && resp.status == 200 {
-            self.cache.invalidate(&key.url);
+            self.cache.invalidate_key(&key);
             return Ok(resp);
         }
-        if matches!(resp.status, 200 | 206 | 301 | 302 | 303 | 307 | 308)
-            && !actual.progress.as_ref().is_some_and(|p| p.skip_cache())
-            && crate::verify_integrity(&req.integrity, &resp.body)
-        {
-            self.cache.save(&key, &resp);
+        let cacheable = matches!(
+            resp.status,
+            200 | 203 | 204 | 206 | 300 | 301 | 302 | 303 | 307 | 308 | 404 | 410
+        );
+        let skip = actual.progress.as_ref().is_some_and(|p| p.skip_cache());
+        let verified = crate::verify_integrity(&req.integrity, &resp.body);
+        if cacheable && !skip && verified {
+            let stored = self.cache.save(&key, &resp);
+            if !stored && matches!(resp.status, 404 | 410) {
+                self.cache.invalidate_key(&key);
+            }
             if req.history_entry.is_some()
                 && resp.status == 200
                 && resp.header("set-cookie").is_some()
@@ -901,12 +1062,14 @@ impl HttpClient {
                 })
                 && let Some(k) = history(&self.request_fields(req)?)
             {
-                self.cache.save(&k, &resp);
+                let _ = self.cache.save(&k, &resp);
             }
         } else if matches!(resp.status, 301 | 302 | 303 | 307 | 308 | 404 | 410)
             || directives(&resp.headers).no_store
         {
-            self.cache.invalidate(&key.url);
+            self.cache.invalidate_key(&key);
+        } else if skip && verified {
+            self.cache.discard_key(&key);
         }
         Ok(resp)
     }

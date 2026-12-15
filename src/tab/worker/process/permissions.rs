@@ -132,6 +132,9 @@ impl Permissions {
         }
         // Reconstruct the only two top-level request shapes supported by
         // this engine. A renderer cannot invent request or profile metadata.
+        let cache_mode = r.cache_mode;
+        let bypass_cache = r.bypass_cache;
+        let referrer_policy = r.referrer_policy;
         let mut request = match r.method.as_str() {
             "GET" if r.headers.is_empty() && r.body.is_none() => HttpRequest::get(r.url),
             "POST" if matches!(to.scheme.as_str(), "http" | "https") && net.permits_form(to) => {
@@ -156,7 +159,9 @@ impl Permissions {
         if matches!(current.scheme.as_str(), "http" | "https") {
             request.initiator_url = Some(current.clone());
         }
-        request.referrer_policy = r.referrer_policy;
+        request.cache_mode = cache_mode;
+        request.bypass_cache = bypass_cache;
+        request.referrer_policy = referrer_policy;
         Some(Navigation {
             request,
             push: begin.push,
@@ -186,7 +191,11 @@ impl Permissions {
                 return false;
             }
             let transport = net.transport();
-            if s.url != *requested || s.version.is_some() || s.tls.is_some() {
+            if s.url != *requested
+                || s.version.is_some()
+                || s.tls.is_some()
+                || transport.from_cache
+            {
                 s.tls = transport.tls;
                 s.version = transport.version;
                 s.from_cache = transport.from_cache;

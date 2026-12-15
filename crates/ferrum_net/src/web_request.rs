@@ -1,5 +1,5 @@
 //! Network policy shared by fetch and XMLHttpRequest. Checked at each redirect.
-use crate::{CookieJar, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url};
+use crate::{CspPolicy, HttpClient, HttpRequest, HttpResponse, Url};
 use std::time::Instant;
 pub(crate) mod preflight;
 
@@ -249,9 +249,10 @@ impl Policy<'_> {
         start: Instant,
     ) -> Result<HttpResponse, String> {
         let cross = self.cross_origin(&req.url);
-        let anonymous = || HttpClient {
-            cookies: CookieJar::new(),
-            ..client.clone()
+        let anonymous = || {
+            let mut client = client.clone();
+            client.cookies = client.cookies.without_cookies();
+            client
         };
         let mut actual = req.clone();
         if (cross && !req.no_cors) || !matches!(req.method.as_str(), "GET" | "HEAD") {

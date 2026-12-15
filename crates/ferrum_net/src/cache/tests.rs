@@ -201,3 +201,95 @@ fn cookie_scope_includes_httponly_and_only_its_own_partition() {
     assert!(reloaded.for_top_level(&b).cookie_header_for(&cdn).is_some());
     assert!(reloaded.for_top_level(&a).cookie_header_for(&cdn).is_none());
 }
+
+#[test]
+fn no_store_invalidates_only_the_matching_partition() {
+    let tmp = Temp::new("no-store-partition");
+    let url = "https://cdn.example.test/a";
+    let a = Key::new(url, "https://site-a.test", &[]);
+    let b = Key::new(url, "https://site-b.test", &[]);
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let fresh = response(url, "max-age=120");
+    assert!(cache.save(&a, &fresh));
+    assert!(cache.save(&b, &fresh));
+    assert_eq!(cache.stats().disk_entries, 2);
+
+    let no_store = response(url, "no-store");
+    assert!(!cache.save(&a, &no_store));
+    assert!(matches!(cache.find(&a, false), CacheLookup::Miss));
+    assert!(matches!(cache.find(&b, false), CacheLookup::Fresh(_)));
+    assert_eq!(cache.stats().disk_entries, 1);
+
+    drop(cache);
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    assert!(matches!(cache.find(&a, false), CacheLookup::Miss));
+    assert!(matches!(cache.find(&b, false), CacheLookup::Fresh(_)));
+}
+
+#[test]
+fn revalidation_without_date_refreshes_freshness() {
+    let cache = HttpCache::new();
+    let url = "https://example.test/page";
+    let mut stale = response(url, "max-age=0");
+    stale.headers.push(("ETag".into(), "\"v1\"".into()));
+    stale
+        .headers
+        .push(("Date".into(), "Mon, 01 Jan 2000 00:00:00 GMT".into()));
+    cache.store(url, &stale);
+    let CacheLookup::Stale { entry, .. } = cache.lookup(url) else {
+        panic!("expected stale entry");
+    };
+    let mut refresh = response(url, "max-age=60");
+    refresh.status = 304;
+    refresh.body.clear();
+    refresh.headers.push(("ETag".into(), "\"v1\"".into()));
+    let updated = cache.revalidate_304(url, entry, &refresh);
+    assert_eq!(updated.body, b"test");
+    let CacheLookup::Fresh(copy) = cache.lookup(url) else {
+        panic!("revalidated entry must be fresh");
+    };
+    assert_eq!(copy.body, b"test");
+}
+
+#[test]
+fn expires_age_s_maxage_and_public_control_storage() {
+    let tmp = Temp::new("directives");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+
+    let expires = "https://example.test/expires";
+    let mut resp = response(expires, "");
+    resp.headers.extend([
+        ("Date".into(), "Wed, 01 Jan 2031 00:00:00 GMT".into()),
+        ("Expires".into(), "Thu, 02 Jan 2031 00:00:00 GMT".into()),
+    ]);
+    cache.store(expires, &resp);
+    let CacheLookup::Fresh(_) = cache.lookup(expires) else {
+        panic!("valid Expires must make a response fresh");
+    };
+
+    let age = "https://example.test/age";
+    let mut resp = response(age, "max-age=600");
+    resp.headers.push(("Age".into(), "300".into()));
+    cache.store(age, &resp);
+    let CacheLookup::Fresh(hit) = cache.lookup(age) else {
+        panic!("remaining max-age after Age must be fresh");
+    };
+    let age_value: u64 = hit.header("Age").unwrap().parse().unwrap();
+    assert!((300..=302).contains(&age_value));
+
+    let stale_age = "https://example.test/stale-age";
+    let mut resp = response(stale_age, "max-age=600");
+    resp.headers.push(("Age".into(), "700".into()));
+    cache.store(stale_age, &resp);
+    assert!(matches!(cache.lookup(stale_age), CacheLookup::Miss));
+
+    // A private cache must ignore s-maxage and not invent freshness from it.
+    let smax = "https://example.test/s-maxage";
+    cache.store(smax, &response(smax, "s-maxage=600"));
+    assert!(matches!(cache.lookup(smax), CacheLookup::Miss));
+
+    let public = "https://example.test/public";
+    cache.store(public, &response(public, "public, max-age=120"));
+    assert!(matches!(cache.lookup(public), CacheLookup::Fresh(_)));
+    assert_eq!(cache.stats().disk_entries, 3);
+}

@@ -31,10 +31,10 @@ use ferrum_wasm::{decode_module, validate_wasm};
 use ferrum_webgl::WebGlContext;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // 1. Network Security & Sandbox Tests
@@ -428,6 +428,76 @@ fn behavior_http_cache_fresh_nostore_etag_304_and_hard_reload() {
     assert_eq!(n2.text(), "nostore-body-2");
     assert_eq!(hits_nostore.load(Ordering::SeqCst), 2);
 
+    let _ = srv.join();
+}
+
+#[test]
+fn behavior_browser_reload_revalidates_fresh_cached_page() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let counter = hits.clone();
+    let flag = stop.clone();
+    let srv = thread::spawn(move || {
+        let start = Instant::now();
+        while !flag.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(1));
+                if start.elapsed() > Duration::from_secs(8) {
+                    break;
+                }
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let path = String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .and_then(|line| line.split_ascii_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            if path != "/page" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!(
+                "<!doctype html><html><head><title>Page {n}</title></head><body>v{n}</body></html>"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    let url = format!("http://127.0.0.1:{port}/page");
+    let mut win = PlatformWindow::new_headless(WindowConfig::default());
+    let mut app = BrowserApp::new_isolated(800, 600, Some(&url));
+    let wait_loaded = |app: &mut BrowserApp, win: &mut PlatformWindow| {
+        for _ in 0..100 {
+            app.tick(win);
+            if !app.cur_tab().is_loading() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        app.render_and_present(win);
+    };
+    wait_loaded(&mut app, &mut win);
+    assert_eq!(app.cur_tab().title, "Page 1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // Reload must revalidate the stored response, not reuse a fresh copy.
+    app.tabs[app.active_tab].reload(&mut app.storage);
+    wait_loaded(&mut app, &mut win);
+    assert_eq!(app.cur_tab().title, "Page 2");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    stop.store(true, Ordering::Release);
     let _ = srv.join();
 }
 

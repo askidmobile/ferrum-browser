@@ -535,12 +535,16 @@ impl Tab {
     }
 
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
-        let u = self.url.clone();
-        self.navigate(u, false, storage);
+        let mut req = HttpRequest::get(self.url.clone());
+        // An ordinary reload must revalidate a stored response instead of
+        // showing a fresh cache copy without asking the server.
+        req.cache_mode = ferrum_net::CacheMode::NoCache;
+        self.send_request(req, false, storage);
     }
 
     pub fn reload_bypass_cache(&mut self, storage: &mut BrowserStorage) {
         let mut req = HttpRequest::get(self.url.clone());
+        req.cache_mode = ferrum_net::CacheMode::Reload;
         req.bypass_cache = true;
         self.send_request(req, false, storage);
     }
