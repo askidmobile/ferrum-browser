@@ -102,8 +102,49 @@ impl Reader<'_> {
             Ok(())
         }
     }
+    fn fast_integer(&mut self, start: usize) -> Option<f64> {
+        let bytes = self.src.as_bytes();
+        let mut i = start;
+        let negative = bytes.get(i) == Some(&b'-');
+        if negative {
+            i += 1;
+        }
+        let first = *bytes.get(i)?;
+        let mut acc = 0u64;
+        if first == b'0' {
+            i += 1;
+            if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        } else if first.is_ascii_digit() {
+            while let Some(&b) = bytes.get(i) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+                i += 1;
+            }
+        } else {
+            return None;
+        }
+        // Only commit the fast path when the token ends exactly here; a
+        // fractional/exponent suffix or any other character falls back to the
+        // general scanner so error messages and rounding stay identical.
+        if bytes.get(i).is_some_and(|b| {
+            !matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+        }) {
+            return None;
+        }
+        self.pos = i;
+        let value = acc as f64;
+        Some(if negative { -value } else { value })
+    }
     fn number(&mut self) -> Result<JsVal, &'static str> {
         let start = self.pos;
+        if let Some(value) = self.fast_integer(start) {
+            return Ok(JsVal::Number(value));
+        }
+        self.pos = start;
         self.take(b'-');
         if !self.take(b'0') {
             self.digits()?;
@@ -135,10 +176,26 @@ impl Reader<'_> {
         Ok(value)
     }
     fn string(&mut self) -> Result<JsString, &'static str> {
-        let mut units = Vec::new();
-        if !self.take(b'"') {
+        if self.peek() != Some(b'"') {
             return Err("Expected a JSON string");
         }
+        // Unescaped string fast path: copy straight from the source slice so
+        // short keys/values never allocate a temporary String.
+        let start = self.pos + 1;
+        let bytes = self.src.as_bytes();
+        let mut i = start;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                self.pos = i + 1;
+                return Ok(self.wide.slice(self.src, start, i));
+            }
+            if b == b'\\' || b < 32 {
+                break;
+            }
+            i += 1;
+        }
+        let mut units = Vec::new();
+        self.pos = start;
         let mut text = String::new();
         loop {
             let begin = self.pos;

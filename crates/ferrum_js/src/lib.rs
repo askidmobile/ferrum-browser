@@ -1070,6 +1070,35 @@ mod tests {
     }
 
     #[test]
+    fn test_json_fast_integer_and_string_paths() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            out.push(Object.is(JSON.parse("-0"), -0));
+            out.push(JSON.parse("18446744073709551615") === 18446744073709552000);
+            out.push(JSON.parse("9007199254740993") === 9007199254740992);
+            out.push(JSON.parse("1.5e3"));
+            var bs = String.fromCharCode(92);
+            out.push(JSON.parse('"plain' + bs + 'u0041"') === "plainA");
+            out.push(JSON.parse('"a' + bs + 'tb"').charCodeAt(1) === 9);
+            var bad1 = false;
+            try { JSON.parse("01"); } catch (e) { bad1 = true; }
+            var bad2 = false;
+            try { JSON.parse("1e"); } catch (e) { bad2 = true; }
+            var bad3 = false;
+            try { JSON.parse('"bad' + String.fromCharCode(10) + 'line"'); } catch (e) { bad3 = true; }
+            out.push(bad1, bad2, bad3);
+            out.push(JSON.stringify(JSON.parse('{"a":[1,2,3],"b":"x"}')));
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("JSON fast paths");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "true|true|true|1500|true|true|true|true|true|{\"a\":[1,2,3],\"b\":\"x\"}"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"
