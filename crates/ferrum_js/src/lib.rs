@@ -1205,6 +1205,63 @@ mod tests {
     }
 
     #[test]
+    fn test_loop_header_hot_paths_with_closures_and_mutations() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var fns = [];
+            for (let i = 0; i < 40; i++) {
+                let q = i * 2;
+                fns.push(function() { return q; });
+            }
+            out.push(fns[0]() + "," + fns[20]() + "," + fns[39]());
+
+            var shared = [];
+            for (var k = 0; k < 40; k++) shared.push(function() { return k; });
+            out.push(shared[0]() + "," + shared[39]());
+
+            var count = 0;
+            for (var i = 0; i < 100; i++) { if (i === 50) i = "x"; count++; }
+            out.push(count);
+
+            var arr = [];
+            for (var j = 0; j < 20; j++) arr.push(j);
+            var sum = 0;
+            for (var t = 0; t < arr.length; t++) {
+                sum += arr[t];
+                if (t === 5) arr.length = 10;
+            }
+            out.push(sum);
+
+            var total = 0;
+            for (let z = 0; z < 40; z++) {
+                if (z === 20) continue;
+                total += z;
+            }
+            out.push(total);
+
+            var g = 0;
+            for (g = 0; g < 30; g++) {
+                if (g === 15) {
+                    Object.defineProperty(window, "g", { value: 100, writable: true });
+                }
+            }
+            out.push(g, window.g);
+
+            var text = "abcdefghij".repeat(5);
+            var bits = 0;
+            for (var b = 0; b < text.length; b++) bits += text.charCodeAt(b) & 1;
+            out.push(bits, text.length);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("hot loop header paths");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "0,40,78|40,40|51|45|760|101|101|25|50"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"
