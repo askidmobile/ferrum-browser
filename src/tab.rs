@@ -1999,7 +1999,10 @@ impl Tab {
             // scroll gesture is active, so scroll input never queues behind a
             // saturated JS loop.
             let heavy_js = self.last_js_tick_cost >= std::time::Duration::from_millis(4);
-            let js_gap = if heavy_js {
+            // Only space out heavy JS ticks while a wheel scroll gesture is
+            // active; during page load/hydration tasks must run back-to-back
+            // (otherwise React hydration races lazy chunks and mismatches).
+            let js_gap = if heavy_js && recent_scroll {
                 (self.last_js_tick_cost * 3).clamp(
                     std::time::Duration::from_millis(16),
                     std::time::Duration::from_millis(400),
@@ -2009,7 +2012,7 @@ impl Tab {
             };
             let media_only = self.deferred_tick_work && playing_media && self.layout.is_some();
             let js_due = media_only
-                || ((!recent_scroll || !heavy_js)
+                || (!(recent_scroll && heavy_js)
                     && self
                         .last_js_tick_at
                         .is_none_or(|t| js_start.duration_since(t) >= js_gap));
