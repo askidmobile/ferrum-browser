@@ -997,6 +997,42 @@ mod tests {
     }
 
     #[test]
+    fn test_global_cache_redefinition_and_slot_index_stability() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var gx = 1;
+            function rgx() { return gx; }
+            out.push(rgx());
+            Object.defineProperty(window, "gx", { value: 7, writable: true });
+            out.push(rgx());
+            gx = 8;
+            out.push(rgx());
+
+            ig1 = 1; ig2 = 2; ig3 = 3;
+            function rig() { return ig2 + "," + ig3; }
+            out.push(rig());
+            delete window.ig1;
+            out.push(rig());
+            out.push(typeof ig1);
+
+            var big = { };
+            for (var n = 0; n < 64; n++) big["k" + n] = n;
+            var sum = 0;
+            for (var k in big) sum += big[k];
+            out.push(sum);
+            delete big.k10;
+            out.push(big.k63);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("global cache + promoted slots");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "1|7|8|2,3|2,3|undefined|2016|63"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

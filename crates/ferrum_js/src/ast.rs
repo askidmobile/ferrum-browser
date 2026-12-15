@@ -84,6 +84,8 @@ pub(crate) struct LoopStep {
     pub target: LoopBinding,
     pub name: Box<str>,
     pub delta: f64,
+    /// Cached global-object property slot for a global var step target.
+    pub prop_idx: u16,
 }
 
 #[derive(Debug)]

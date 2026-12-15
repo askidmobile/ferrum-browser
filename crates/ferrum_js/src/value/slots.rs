@@ -1,11 +1,12 @@
 //! Most lexical scopes and objects have only a handful of names.
 //! Store those in contiguous memory with a bounded linear search and an
 //! embedded zero-overhead `shape: u32` for monomorphic inline caching.
-//! Promote once to an `FxHashMap` when a script adds many properties.
+//! Promote once to an indexed `FxHashMap` + contiguous slot vector when a
+//! script adds many properties. The vector keeps slot indices stable across
+//! updates so inline caches remain usable.
 
 use crate::value::fxhash::{FxHashMap, fx_hash_map_with_capacity};
 use std::borrow::Borrow;
-use std::collections::hash_map;
 use std::hash::Hash;
 use std::ops::Index;
 
@@ -15,11 +16,64 @@ pub(crate) const SMALL: usize = 40;
 pub struct Slots<V, K = String>(Store<V, K>);
 
 #[derive(Clone, Debug)]
+struct LargeStore<V, K> {
+    entries: Vec<(K, V)>,
+    index: FxHashMap<K, usize>,
+}
+
+impl<V, K: Borrow<str> + Eq + Hash> LargeStore<V, K> {
+    #[inline]
+    fn get(&self, k: &str) -> Option<&V> {
+        let &i = self.index.get(k)?;
+        self.entries.get(i).map(|(_, v)| v)
+    }
+    #[inline]
+    fn get_mut(&mut self, k: &str) -> Option<&mut V> {
+        let &i = self.index.get(k)?;
+        self.entries.get_mut(i).map(|(_, v)| v)
+    }
+    #[inline]
+    fn index_of(&self, k: &str) -> Option<usize> {
+        self.index.get(k).copied()
+    }
+    fn capacity(&self) -> usize {
+        self.entries.capacity().max(self.index.capacity())
+    }
+}
+impl<V, K: Borrow<str> + Eq + Hash + Clone> LargeStore<V, K> {
+    fn from_vec(entries: Vec<(K, V)>) -> Self {
+        let mut index = fx_hash_map_with_capacity(entries.len() * 2);
+        for (i, (k, _)) in entries.iter().enumerate() {
+            index.insert(k.clone(), i);
+        }
+        Self { entries, index }
+    }
+    fn insert(&mut self, k: K, value: V) -> Option<V> {
+        if let Some(&i) = self.index.get(k.borrow()) {
+            return Some(std::mem::replace(&mut self.entries[i].1, value));
+        }
+        let i = self.entries.len();
+        self.index.insert(k.clone(), i);
+        self.entries.push((k, value));
+        None
+    }
+    fn remove(&mut self, k: &str) -> Option<V> {
+        let i = self.index.remove(k)?;
+        let (_, value) = self.entries.swap_remove(i);
+        if i < self.entries.len() {
+            let moved = self.entries[i].0.clone();
+            self.index.insert(moved, i);
+        }
+        Some(value)
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Store<V, K> {
     /// Embedded `u32` shape fits inside existing enum padding (zero size growth!).
     /// `0` means unshaped/uncacheable; non-zero identifies exact key sequence & order.
     Small(u32, Vec<(K, V)>),
-    Large(Box<FxHashMap<K, V>>),
+    Large(Box<LargeStore<V, K>>),
 }
 
 impl<V, K> Default for Slots<V, K> {
@@ -31,21 +85,19 @@ impl<V, K> Default for Slots<V, K> {
 
 pub enum Iter<'a, V, K> {
     Small(std::slice::Iter<'a, (K, V)>),
-    Large(hash_map::Iter<'a, K, V>),
+    Large(std::slice::Iter<'a, (K, V)>),
 }
 impl<'a, V, K> Iterator for Iter<'a, V, K> {
     type Item = (&'a K, &'a V);
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Small(v) => v.next().map(|(k, v)| (k, v)),
-            Self::Large(h) => h.next(),
+            Self::Small(v) | Self::Large(v) => v.next().map(|(k, v)| (k, v)),
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
-            Self::Small(v) => v.size_hint(),
-            Self::Large(h) => h.size_hint(),
+            Self::Small(v) | Self::Large(v) => v.size_hint(),
         }
     }
 }
@@ -92,7 +144,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub(crate) fn small_at(&self, idx: usize) -> Option<&(K, V)> {
         match &self.0 {
             Store::Small(_, v) => v.get(idx),
-            Store::Large(_) => None,
+            Store::Large(h) => h.entries.get(idx),
         }
     }
 
@@ -100,7 +152,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub(crate) fn small_at_mut(&mut self, idx: usize) -> Option<&mut (K, V)> {
         match &mut self.0 {
             Store::Small(_, v) => v.get_mut(idx),
-            Store::Large(_) => None,
+            Store::Large(h) => h.entries.get_mut(idx),
         }
     }
 
@@ -108,7 +160,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub(crate) fn small_index(&self, k: &str) -> Option<usize> {
         match &self.0 {
             Store::Small(_, v) => v.iter().position(|(key, _)| key.borrow() == k),
-            Store::Large(_) => None,
+            Store::Large(h) => h.index_of(k),
         }
     }
 
@@ -134,7 +186,10 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub fn get_with_index(&self, k: &str) -> Option<(Option<usize>, &V)> {
         match &self.0 {
             Store::Small(_, v) => v.iter().enumerate().find(|(_, (key, _))| key.borrow() == k).map(|(i, (_, v))| (Some(i), v)),
-            Store::Large(h) => h.get(k).map(|v| (None, v)),
+            Store::Large(h) => {
+                let &i = h.index.get(k)?;
+                h.entries.get(i).map(|(_, v)| (Some(i), v))
+            }
         }
     }
 
@@ -154,7 +209,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
         self.get(k).is_some()
     }
 
-    pub fn insert(&mut self, k: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, k: K, value: V) -> Option<V> where K: Clone {
         match &mut self.0 {
             Store::Small(shape, v) => {
                 if let Some((_, prior)) = v.iter_mut().find(|(key, _)| key == &k) {
@@ -168,10 +223,9 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
                     }
                     v.push((k, value));
                 } else {
-                    let mut h = fx_hash_map_with_capacity(SMALL * 2);
-                    h.extend(std::mem::take(v));
-                    h.insert(k, value);
-                    self.0 = Store::Large(Box::new(h));
+                    let mut large = LargeStore::from_vec(std::mem::take(v));
+                    large.insert(k, value);
+                    self.0 = Store::Large(Box::new(large));
                 }
                 None
             }
@@ -180,13 +234,13 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     }
 
     /// Insert a key already known to be absent (avoids a second linear scan).
-    pub fn insert_unique(&mut self, k: K, value: V) {
+    pub fn insert_unique(&mut self, k: K, value: V) where K: Clone {
         self.insert_unique_shaped(k, value, 0);
     }
 
     /// Insert an absent key and transition the embedded shape atomically.
     #[inline]
-    pub(crate) fn insert_unique_shaped(&mut self, k: K, value: V, next_shape: u32) {
+    pub(crate) fn insert_unique_shaped(&mut self, k: K, value: V, next_shape: u32) where K: Clone {
         match &mut self.0 {
             Store::Small(shape, v) => {
                 if v.len() < SMALL {
@@ -197,10 +251,9 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
                     v.push((k, value));
                     *shape = next_shape;
                 } else {
-                    let mut h = fx_hash_map_with_capacity(SMALL * 2);
-                    h.extend(std::mem::take(v));
-                    h.insert(k, value);
-                    self.0 = Store::Large(Box::new(h));
+                    let mut large = LargeStore::from_vec(std::mem::take(v));
+                    large.insert(k, value);
+                    self.0 = Store::Large(Box::new(large));
                 }
             }
             Store::Large(h) => {
@@ -209,7 +262,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
         }
     }
 
-    pub fn remove(&mut self, k: &str) -> Option<V> {
+    pub fn remove(&mut self, k: &str) -> Option<V> where K: Clone {
         match &mut self.0 {
             Store::Small(shape, v) => {
                 let pos = v.iter().position(|(key, _)| key.borrow() == k)?;
@@ -223,7 +276,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub fn iter(&self) -> Iter<'_, V, K> {
         match &self.0 {
             Store::Small(_, v) => Iter::Small(v.iter()),
-            Store::Large(h) => Iter::Large(h.iter()),
+            Store::Large(h) => Iter::Large(h.entries.iter()),
         }
     }
 
@@ -245,7 +298,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
                 }
             }
             Store::Large(h) => {
-                for val in h.values() {
+                for (_, val) in &h.entries {
                     f(val);
                 }
             }
@@ -255,7 +308,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub(crate) fn for_each_mut(&mut self, f: impl FnMut(&mut V)) {
         match &mut self.0 {
             Store::Small(_, v) => v.iter_mut().map(|(_, v)| v).for_each(f),
-            Store::Large(h) => h.values_mut().for_each(f),
+            Store::Large(h) => h.entries.iter_mut().map(|(_, v)| v).for_each(f),
         }
     }
 
@@ -263,7 +316,7 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
     pub fn len(&self) -> usize {
         match &self.0 {
             Store::Small(_, v) => v.len(),
-            Store::Large(h) => h.len(),
+            Store::Large(h) => h.entries.len(),
         }
     }
 
@@ -287,11 +340,14 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
                 *shape = 0;
                 v.clear();
             }
-            Store::Large(h) => h.clear(),
+            Store::Large(h) => {
+                h.entries.clear();
+                h.index.clear();
+            }
         }
     }
 
-    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) where K: Clone {
         match &mut self.0 {
             Store::Small(shape, v) => {
                 let before = v.len();
@@ -300,7 +356,13 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
                     *shape = 0;
                 }
             }
-            Store::Large(h) => h.retain(f),
+            Store::Large(h) => {
+                h.entries.retain_mut(|(k, v)| f(k, v));
+                h.index.clear();
+                for (i, (k, _)) in h.entries.iter().enumerate() {
+                    h.index.insert(k.clone(), i);
+                }
+            }
         }
     }
 }
@@ -353,5 +415,38 @@ mod tests {
         entries.for_each_mut(|v| *v += 1);
         assert_eq!(entries["k22"], 23);
         assert_eq!(entries.len(), 12);
+    }
+
+    #[test]
+    fn promoted_store_keeps_indices_and_values_consistent() {
+        use crate::value::JsString;
+        let mut entries = Slots::default();
+        for n in 0..96 {
+            entries.insert(JsString::from(format!("k{n}")), n);
+        }
+        assert!(!entries.is_small());
+        for n in 0..96 {
+            let key = format!("k{n}");
+            let (idx, value) = entries.get_with_index(&key).unwrap();
+            let idx = idx.expect("promoted slots expose stable indices");
+            assert_eq!(*value, n);
+            assert_eq!(&*entries.small_at(idx).unwrap().0, key);
+            assert_eq!(*entries.get(&key).unwrap(), n);
+        }
+        assert_eq!(entries.small_index("k42"), Some(42));
+        assert_eq!(entries.remove("k10"), Some(10));
+        assert_eq!(entries.get("k10"), None);
+        // Swap-removal moved the last slot into position 10 and reindexed it.
+        assert_eq!(entries.small_index("k95"), Some(10));
+        assert_eq!(&*entries.small_at(10).unwrap().0, "k95");
+        assert_eq!(*entries.get("k95").unwrap(), 95);
+        *entries.get_mut("k95").unwrap() = 100;
+        assert_eq!(entries.small_at(10).unwrap().1, 100);
+        entries.retain(|k, _| &**k != "k20");
+        assert_eq!(entries.get("k20"), None);
+        assert_eq!(entries.len(), 94);
+        for (i, (k, _)) in entries.iter().enumerate() {
+            assert_eq!(entries.small_index(k), Some(i));
+        }
     }
 }
