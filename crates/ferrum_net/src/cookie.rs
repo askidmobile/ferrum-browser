@@ -103,6 +103,15 @@ impl CookieJar {
         jar
     }
 
+    /// An empty jar for an anonymous request that keeps the network
+    /// partition of the original document, so cache entries never leak
+    /// across top-level sites.
+    pub(crate) fn without_cookies(&self) -> Self {
+        let mut jar = Self::new();
+        jar.top_site = self.top_site.clone();
+        jar
+    }
+
     pub(crate) fn for_request(&self, req: &crate::HttpRequest) -> Self {
         if !req.is_top_level_nav
             && let Some(top) = &req.initiator_url

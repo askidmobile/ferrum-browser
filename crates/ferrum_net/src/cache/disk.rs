@@ -133,11 +133,14 @@ impl Disk {
             let _ = fs::remove_file(self.dir.join(name));
         }
     }
-    pub fn invalidate(&mut self, prefix: &str) {
+    pub fn invalidate(&mut self, prefix: &str, partition: Option<&str>) {
         let names = self
             .files
             .keys()
-            .filter(|k| k[2..].starts_with(prefix))
+            .filter(|k| {
+                k[2..].starts_with(prefix)
+                    && partition.is_none_or(|hash| super::in_scope(k, Some(hash)))
+            })
             .cloned()
             .collect::<Vec<_>>();
         for name in names {
@@ -211,9 +214,18 @@ impl Disk {
         result
     }
     pub fn write(&mut self, key: &Key, record: &[u8]) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let name = &key.name;
         let path = self.dir.join(name);
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!(
+            "{}.{unique}.{seq}.tmp",
+            std::process::id()
+        ));
         let result = (|| -> io::Result<()> {
             let mut f = fs::File::create_new(&tmp)?;
             f.write_all(record)?;
@@ -288,7 +300,10 @@ fn decode(key: &Key, mut bytes: Vec<u8>) -> Option<CacheEntry> {
     if if key.range.is_some() {
         status != 206
     } else {
-        !matches!(status, 200 | 301 | 302 | 303 | 307 | 308)
+        !matches!(
+            status,
+            200 | 203 | 204 | 300 | 301 | 302 | 303 | 307 | 308 | 404 | 410
+        )
     } {
         return None;
     }

@@ -439,7 +439,7 @@ impl HttpClient {
             let client = if omit {
                 req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization")
                     && !k.eq_ignore_ascii_case("cookie"));
-                let jar = CookieJar::new();
+                let jar = self.cookies.without_cookies();
                 anonymous = Self {
                     cookies: req.initiator_url.as_ref().map_or_else(|| jar.clone(), |u| jar.for_top_level(u)),
                     ..self.clone()

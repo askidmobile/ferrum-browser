@@ -9,8 +9,8 @@ pub use realtime::Sockets;
 
 use crate::web_request::{Destination, Policy};
 use crate::{
-    CookieJar, Credentials, CspPolicy, HttpCache, HttpClient, HttpRequest, HttpResponse,
-    HttpVersion, Url, extract_attachment_filename,
+    Credentials, CspPolicy, HttpCache, HttpClient, HttpRequest, HttpResponse, HttpVersion, Url,
+    extract_attachment_filename,
 };
 use ferrum_platform::ipc::{self, Peer, Service, Wire};
 use ferrum_platform::{wire_enum, wire_fields};
@@ -160,6 +160,11 @@ pub struct Network {
     tab: u32,
     pub document: u64,
     client: HttpClient,
+    /// RAM-only cache for opaque/anonymous documents in this top-level
+    /// document. Isolated from the persistent site cache, but still shared
+    /// between repeated requests of the same document instead of being
+    /// discarded after every fetch.
+    anonymous_cache: HttpCache,
     ctx: Arc<Mutex<Context>>,
 }
 impl Network {
@@ -181,6 +186,7 @@ impl Network {
             tab,
             document,
             client,
+            anonymous_cache: HttpCache::new(),
             ctx: Arc::new(Mutex::new(Context {
                 top,
                 main,
@@ -221,8 +227,12 @@ impl Network {
     fn client_for(&self, anonymous: bool) -> HttpClient {
         let mut client = self.client.clone();
         if anonymous {
-            client.cookies = CookieJar::new();
-            client.cache = HttpCache::new();
+            client.cookies = self
+                .client
+                .cookies
+                .without_cookies()
+                .for_top_level(&self.top());
+            client.cache = self.anonymous_cache.clone();
         } else {
             client.cookies = client.cookies.for_top_level(&self.top());
         }
@@ -627,6 +637,34 @@ mod tests {
         assert!(matches!(poll(&c), Event::Open { .. }));
         assert!(matches!(poll(&c),Event::Message{data,id,..} if data=="привет"&&id=="3"));
         drop(c);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn opaque_renderer_requests_reuse_isolated_broker_cache() {
+        let (url, server) = server(1, |_, _, mut s| {
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        });
+        let (_, mut client) = pair(&url, false);
+        // An opaque sandboxed frame loses the cookie bridge. Its requests
+        // must still hit one document-scoped isolated cache, not bypass the
+        // cache completely on every fetch.
+        client.cookies = crate::CookieJar::new();
+        let request = HttpRequest::subresource_get(url.clone(), &url);
+        let first = client
+            .send_for_script(request.clone(), &url, None, Credentials::SameOrigin)
+            .unwrap();
+        assert_eq!(first.body, b"ok");
+        assert!(!first.from_cache);
+        let second = client
+            .send_for_script(request, &url, None, Credentials::SameOrigin)
+            .unwrap();
+        assert_eq!(second.body, b"ok");
+        assert!(second.from_cache);
         server.join().unwrap();
     }
 }

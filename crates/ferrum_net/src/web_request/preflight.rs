@@ -177,10 +177,8 @@ impl Policy<'_> {
                 .headers
                 .push(("Access-Control-Request-Headers".into(), names.join(", ")))
         }
-        let anonymous = HttpClient {
-            cookies: CookieJar::new(),
-            ..client.clone()
-        };
+        let mut anonymous = client.clone();
+        anonymous.cookies = client.cookies.without_cookies();
         let r = anonymous.send_single(&check, start)?;
         self.check_cors(&r)?;
         let methods = "access-control-allow-methods";

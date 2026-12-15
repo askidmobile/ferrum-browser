@@ -1,13 +1,18 @@
 //! Real HTTP and disk, with a loopback server. Requests are counted on
 //! the server so a response falsely marked as a cache hit cannot pass.
-use ferrum_net::{HttpCache, HttpClient, HttpRequest, Url, cache::ByteRange};
+use ferrum_net::{CacheMode, HttpCache, HttpClient, HttpRequest, Url, cache::ByteRange};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[test]
@@ -381,4 +386,613 @@ fn large_96mib_ranges_if_range_eviction_restart_and_416() {
     server.join().unwrap();
     client.cache.clear();
     let _ = fs::remove_dir_all(path);
+}
+
+fn raw_response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut gz = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0xFF];
+    gz.push(0x01);
+    gz.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    gz.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+    gz.extend_from_slice(data);
+    gz.extend_from_slice(&ferrum_net::deflate::crc32(0, data).to_le_bytes());
+    gz.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    gz
+}
+
+struct Live {
+    base: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+impl Live {
+    fn new(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_server = seen.clone();
+        let stop_server = stop.clone();
+        let handler = Arc::new(handler);
+        let join = thread::spawn(move || {
+            while !stop_server.load(Ordering::Acquire) {
+                let (mut conn, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match conn.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 128 * 1024 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                seen_server.lock().unwrap().push(head.clone());
+                let response = handler(&head);
+                let _ = conn.write_all(&response);
+                let _ = conn.flush();
+            }
+        });
+        Self {
+            base: format!("http://{addr}"),
+            seen,
+            stop,
+            join: Some(join),
+        }
+    }
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+    fn count_path(&self, path: &str) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| {
+                req.lines()
+                    .next()
+                    .and_then(|l| l.split_ascii_whitespace().nth(1))
+                    == Some(path)
+            })
+            .count()
+    }
+    fn last(&self) -> String {
+        self.seen.lock().unwrap().last().cloned().unwrap_or_default()
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn request_cache_control_and_pragma_revalidate_shared_entry() {
+    let live = Live::new(|head| {
+        let lower = head.to_ascii_lowercase();
+        if lower.contains("if-none-match: \"v1\"") {
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            raw_response(
+                "200 OK",
+                "ETag: \"v1\"\r\nCache-Control: max-age=600\r\n",
+                b"v1",
+            )
+        }
+    });
+    let client = HttpClient::new();
+    let url = Url::parse(&format!("{}/r", live.base)).unwrap();
+    let first = client.send(HttpRequest::get(url.clone())).unwrap();
+    assert!(!first.from_cache);
+    assert_eq!(first.text(), "v1");
+    let second = client.send(HttpRequest::get(url.clone())).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(live.count(), 1);
+
+    let mut req = HttpRequest::get(url.clone());
+    req.headers
+        .push(("Cache-Control".into(), "no-cache".into()));
+    let revalidated = client.send(req).unwrap();
+    assert!(revalidated.from_cache);
+    assert_eq!(revalidated.text(), "v1");
+    assert_eq!(live.count(), 2);
+    assert!(
+        live.last()
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"v1\"")
+    );
+
+    let mut req = HttpRequest::get(url.clone());
+    req.headers.push(("Pragma".into(), "no-cache".into()));
+    let pragma = client.send(req).unwrap();
+    assert!(pragma.from_cache);
+    assert_eq!(pragma.text(), "v1");
+    assert_eq!(live.count(), 3);
+    assert!(
+        live.last()
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"v1\"")
+    );
+
+    let ordinary = client.send(HttpRequest::get(url)).unwrap();
+    assert!(ordinary.from_cache);
+    assert_eq!(live.count(), 3);
+    assert_eq!(client.cache.stats().revalidations, 2);
+}
+
+#[test]
+fn expired_entries_without_validator_honor_force_cache_and_only_if_cached() {
+    let live = Live::new(|_| {
+        raw_response("200 OK", "Cache-Control: max-age=1\r\n", b"stable")
+    });
+    let client = HttpClient::new();
+    let url = Url::parse(&format!("{}/stale", live.base)).unwrap();
+    let get = || HttpRequest::subresource_get(url.clone(), &url);
+    let first = client.send(get()).unwrap();
+    assert!(!first.from_cache);
+    assert_eq!(first.text(), "stable");
+    assert_eq!(live.count(), 1);
+    thread::sleep(Duration::from_millis(1200));
+
+    let mut force = get();
+    force.cache_mode = CacheMode::ForceCache;
+    let cached = client.send(force).unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached.text(), "stable");
+    assert_eq!(live.count(), 1);
+
+    let mut only = get();
+    only.cache_mode = CacheMode::OnlyIfCached;
+    only.same_origin_only = true;
+    let offline = client.send(only).unwrap();
+    assert!(offline.from_cache);
+    assert_eq!(offline.text(), "stable");
+    assert_eq!(live.count(), 1);
+}
+
+#[test]
+fn status_codes_with_explicit_freshness_redirects_and_head_use_cache() {
+    let live = Live::new(|head| {
+        let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .unwrap_or("/");
+        match path {
+            "/203" => raw_response(
+                "203 Non-Authoritative Information",
+                "Cache-Control: max-age=600\r\n",
+                b"b203",
+            ),
+            "/204" => raw_response("204 No Content", "Cache-Control: max-age=600\r\n", b""),
+            "/300" => raw_response(
+                "300 Multiple Choices",
+                "Cache-Control: max-age=600\r\n",
+                b"b300",
+            ),
+            "/404" => raw_response("404 Not Found", "Cache-Control: max-age=600\r\n", b"missing"),
+            "/410" => raw_response("410 Gone", "Cache-Control: max-age=600\r\n", b"gone"),
+            "/redir" => raw_response(
+                "301 Moved Permanently",
+                "Location: /target\r\nCache-Control: max-age=600\r\n",
+                b"",
+            ),
+            "/target" => raw_response("200 OK", "Cache-Control: max-age=600\r\n", b"final"),
+            "/head-get" => raw_response("200 OK", "Cache-Control: max-age=600\r\n", b"head-body"),
+            "/head-only" => raw_response("200 OK", "Cache-Control: max-age=600\r\n", b"only"),
+            _ => raw_response("404 Not Found", "", b"unknown"),
+        }
+    });
+    let client = HttpClient::new();
+    for (path, status, body) in [
+        ("/203", 203u16, &b"b203"[..]),
+        ("/204", 204, b""),
+        ("/300", 300, b"b300"),
+        ("/404", 404, b"missing"),
+        ("/410", 410, b"gone"),
+    ] {
+        let url = Url::parse(&format!("{}{path}", live.base)).unwrap();
+        let first = client.fetch_url(&url).unwrap();
+        assert_eq!(first.status, status, "{path}");
+        assert!(!first.from_cache, "{path}");
+        assert_eq!(first.body, body, "{path}");
+        let second = client.fetch_url(&url).unwrap();
+        assert!(second.from_cache, "{path} must be reused from cache");
+        assert_eq!(second.status, status, "{path}");
+        assert_eq!(second.body, body, "{path}");
+        assert_eq!(live.count_path(path), 1, "{path}");
+    }
+
+    let redir = Url::parse(&format!("{}/redir", live.base)).unwrap();
+    let first = client.fetch_url(&redir).unwrap();
+    assert!(!first.from_cache);
+    assert_eq!(first.status, 200);
+    assert_eq!(first.text(), "final");
+    let second = client.fetch_url(&redir).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "final");
+    assert_eq!(live.count_path("/redir"), 1);
+    assert_eq!(live.count_path("/target"), 1);
+
+    let head_get = Url::parse(&format!("{}/head-get", live.base)).unwrap();
+    let get = client.fetch_url(&head_get).unwrap();
+    assert_eq!(get.body, b"head-body");
+    let mut head = HttpRequest::get(head_get);
+    head.method = "HEAD".into();
+    let from_cache = client.send(head).unwrap();
+    assert!(from_cache.from_cache);
+    assert_eq!(from_cache.status, 200);
+    assert!(from_cache.body.is_empty());
+    assert_eq!(from_cache.header("content-length"), Some("9"));
+    assert_eq!(live.count_path("/head-get"), 1);
+
+    let head_only = Url::parse(&format!("{}/head-only", live.base)).unwrap();
+    let mut head = HttpRequest::get(head_only.clone());
+    head.method = "HEAD".into();
+    let head_response = client.send(head).unwrap();
+    assert_eq!(head_response.status, 200);
+    assert!(!head_response.from_cache);
+    assert!(head_response.body.is_empty());
+    let get_response = client.send(HttpRequest::get(head_only)).unwrap();
+    assert_eq!(get_response.status, 200);
+    assert!(!get_response.from_cache);
+    assert_eq!(live.count_path("/head-only"), 2);
+}
+
+#[test]
+fn compressed_vary_accept_encoding_cache_reuses_decoded_body() {
+    let gz = gzip_stored(b"hello gzip");
+    let br: &[u8] = &[
+        13, 5, 128, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 3,
+    ];
+    let live = Live::new(move |head| {
+        let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .unwrap_or("/");
+        match path {
+            "/gz" if head.to_ascii_lowercase().contains("accept-encoding: identity") => {
+                raw_response(
+                    "200 OK",
+                    "Vary: Accept-Encoding\r\nCache-Control: max-age=600\r\n",
+                    b"plain",
+                )
+            }
+            "/gz" => raw_response(
+                "200 OK",
+                "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\nCache-Control: max-age=600\r\n",
+                &gz,
+            ),
+            "/br" => raw_response(
+                "200 OK",
+                "Content-Encoding: br\r\nVary: Accept-Encoding\r\nCache-Control: max-age=600\r\n",
+                br,
+            ),
+            _ => raw_response("404 Not Found", "", b"unknown"),
+        }
+    });
+    let client = HttpClient::new();
+    let gz_url = Url::parse(&format!("{}/gz", live.base)).unwrap();
+    let first = client.fetch_url(&gz_url).unwrap();
+    assert_eq!(first.text(), "hello gzip");
+    assert!(!first.from_cache);
+    let second = client.fetch_url(&gz_url).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "hello gzip");
+
+    let identity = || {
+        let mut req = HttpRequest::get(gz_url.clone());
+        req.headers
+            .push(("Accept-Encoding".into(), "identity".into()));
+        req
+    };
+    let first = client.send(identity()).unwrap();
+    assert_eq!(first.text(), "plain");
+    assert!(!first.from_cache);
+    let second = client.send(identity()).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "plain");
+    assert_eq!(live.count_path("/gz"), 2);
+
+    let br_url = Url::parse(&format!("{}/br", live.base)).unwrap();
+    let first = client.fetch_url(&br_url).unwrap();
+    assert_eq!(first.text(), "hello world");
+    assert!(!first.from_cache);
+    let second = client.fetch_url(&br_url).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "hello world");
+    assert_eq!(live.count_path("/br"), 1);
+}
+
+#[test]
+fn set_cookie_and_authorization_responses_are_not_reused() {
+    let live = Live::new(|head| {
+        let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .unwrap_or("/");
+        match path {
+            "/cookie" => raw_response(
+                "200 OK",
+                "Cache-Control: max-age=600\r\nSet-Cookie: sid=1; Path=/\r\n",
+                b"cookie",
+            ),
+            "/auth" => raw_response("200 OK", "Cache-Control: max-age=600\r\n", b"auth"),
+            _ => raw_response("404 Not Found", "", b"unknown"),
+        }
+    });
+    let client = HttpClient::new();
+    let cookie_url = Url::parse(&format!("{}/cookie", live.base)).unwrap();
+    for _ in 0..2 {
+        let response = client.fetch_url(&cookie_url).unwrap();
+        assert_eq!(response.text(), "cookie");
+        assert!(!response.from_cache);
+    }
+    assert_eq!(live.count_path("/cookie"), 2);
+
+    let auth_url = Url::parse(&format!("{}/auth", live.base)).unwrap();
+    for _ in 0..2 {
+        let mut req = HttpRequest::get(auth_url.clone());
+        req.headers
+            .push(("Authorization".into(), "Bearer token".into()));
+        let response = client.send(req).unwrap();
+        assert_eq!(response.text(), "auth");
+        assert!(!response.from_cache);
+    }
+    assert_eq!(live.count_path("/auth"), 2);
+    assert_eq!(client.cache.stats().entries, 0);
+}
+
+#[test]
+fn last_modified_and_response_pragma_revalidate() {
+    let live = Live::new(|head| {
+        let lower = head.to_ascii_lowercase();
+        let path = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_ascii_whitespace().nth(1))
+            .unwrap_or("/");
+        match path {
+            "/lm" if lower.contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt") => {
+                b"HTTP/1.1 304 Not Modified\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec()
+            }
+            "/lm" => raw_response(
+                "200 OK",
+                "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nCache-Control: max-age=0\r\n",
+                b"lm",
+            ),
+            "/pragma" if lower.contains("if-none-match: \"p1\"") => {
+                b"HTTP/1.1 304 Not Modified\r\nETag: \"p1\"\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec()
+            }
+            "/pragma" => raw_response(
+                "200 OK",
+                "Pragma: no-cache\r\nETag: \"p1\"\r\n",
+                b"p",
+            ),
+            _ => raw_response("404 Not Found", "", b"unknown"),
+        }
+    });
+    let client = HttpClient::new();
+    let lm_url = Url::parse(&format!("{}/lm", live.base)).unwrap();
+    let first = client.fetch_url(&lm_url).unwrap();
+    assert_eq!(first.text(), "lm");
+    assert!(!first.from_cache);
+    let second = client.fetch_url(&lm_url).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "lm");
+    assert_eq!(live.count_path("/lm"), 2);
+    assert!(
+        live.last()
+            .to_ascii_lowercase()
+            .contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt")
+    );
+    let third = client.fetch_url(&lm_url).unwrap();
+    assert!(third.from_cache);
+    assert_eq!(live.count_path("/lm"), 2);
+
+    let pragma_url = Url::parse(&format!("{}/pragma", live.base)).unwrap();
+    let first = client.fetch_url(&pragma_url).unwrap();
+    assert_eq!(first.text(), "p");
+    let second = client.fetch_url(&pragma_url).unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.text(), "p");
+    assert_eq!(live.count_path("/pragma"), 2);
+    assert!(
+        live.last()
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"p1\"")
+    );
+    let third = client.fetch_url(&pragma_url).unwrap();
+    assert!(third.from_cache);
+    assert_eq!(live.count_path("/pragma"), 2);
+}
+
+#[test]
+fn disk_cache_survives_a_fresh_process() {
+    const DIR: &str = "FERRUM_CACHE_CHILD_DIR";
+    const URL: &str = "FERRUM_CACHE_CHILD_URL";
+    if let (Ok(dir), Ok(raw)) = (std::env::var(DIR), std::env::var(URL)) {
+        let url = Url::parse(&raw).unwrap();
+        let client = HttpClient {
+            cache: HttpCache::new_persistent(PathBuf::from(dir)),
+            ..Default::default()
+        };
+        let response = client.fetch_url(&url).unwrap();
+        assert!(response.from_cache, "child process must read disk cache");
+        assert_eq!(response.text(), "persisted");
+        return;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "ferrum-process-cache-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let live = Live::new(|_| {
+        raw_response(
+            "200 OK",
+            "Cache-Control: max-age=600\r\n",
+            b"persisted",
+        )
+    });
+    let url = Url::parse(&format!("{}/disk", live.base)).unwrap();
+    let client = HttpClient {
+        cache: HttpCache::new_persistent(path.clone()),
+        ..Default::default()
+    };
+    let first = client.fetch_url(&url).unwrap();
+    assert!(!first.from_cache);
+    assert_eq!(first.text(), "persisted");
+    assert_eq!(live.count(), 1);
+    drop(client);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "disk_cache_survives_a_fresh_process",
+            "--nocapture",
+        ])
+        .env(DIR, &path)
+        .env(URL, url.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    assert_eq!(live.count(), 1);
+    drop(live);
+    let _ = fs::remove_dir_all(path);
+}
+
+#[test]
+fn unsafe_method_invalidates_target_and_same_origin_location() {
+    let seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = seq.clone();
+    let live = Live::new(move |head| {
+        let first = head.lines().next().unwrap_or("");
+        let path = first.split_ascii_whitespace().nth(1).unwrap_or("/");
+        if path == "/item" && first.starts_with("POST ") {
+            return raw_response(
+                "303 See Other",
+                "Location: /other\r\nCache-Control: max-age=600\r\n",
+                b"",
+            );
+        }
+        if path == "/item" || path == "/other" {
+            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let body = format!("resp-{n}");
+            return raw_response("200 OK", "Cache-Control: max-age=600\r\n", body.as_bytes());
+        }
+        raw_response("404 Not Found", "", b"unknown")
+    });
+    let client = HttpClient::new();
+    let item = Url::parse(&format!("{}/item", live.base)).unwrap();
+    let other = Url::parse(&format!("{}/other", live.base)).unwrap();
+    let other_first = client.fetch_url(&other).unwrap().text();
+    assert_eq!(client.fetch_url(&other).unwrap().text(), other_first);
+    assert_eq!(live.count_path("/other"), 1);
+    let item_first = client.fetch_url(&item).unwrap().text();
+    assert_eq!(client.fetch_url(&item).unwrap().text(), item_first);
+    assert_eq!(live.count_path("/item"), 1);
+
+    let posted = client
+        .send(HttpRequest::post(
+            item.clone(),
+            "text/plain",
+            b"x".to_vec(),
+        ))
+        .unwrap();
+    assert_eq!(posted.status, 200);
+    assert!(!posted.from_cache);
+    let other_after = posted.text();
+    assert_ne!(other_after, other_first);
+    assert_eq!(live.count_path("/item"), 2);
+    assert_eq!(live.count_path("/other"), 2);
+
+    let item_second = client.fetch_url(&item).unwrap();
+    assert!(!item_second.from_cache);
+    assert_ne!(item_second.text(), item_first);
+    assert_eq!(live.count_path("/item"), 3);
+
+    let other_cached = client.fetch_url(&other).unwrap();
+    assert!(other_cached.from_cache);
+    assert_eq!(other_cached.text(), other_after);
+    assert_eq!(live.count_path("/other"), 2);
+}
+
+#[test]
+fn must_revalidate_blocks_stale_force_cache_and_only_if_cached() {
+    let live = Live::new(|head| {
+        let lower = head.to_ascii_lowercase();
+        if lower.contains("if-none-match: \"m1\"") {
+            b"HTTP/1.1 304 Not Modified\r\nETag: \"m1\"\r\nCache-Control: max-age=1, must-revalidate\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            raw_response(
+                "200 OK",
+                "ETag: \"m1\"\r\nCache-Control: max-age=1, must-revalidate\r\n",
+                b"mr",
+            )
+        }
+    });
+    let client = HttpClient::new();
+    let url = Url::parse(&format!("{}/mr", live.base)).unwrap();
+    let get = || HttpRequest::subresource_get(url.clone(), &url);
+    let first = client.send(get()).unwrap();
+    assert_eq!(first.text(), "mr");
+    assert!(!first.from_cache);
+    assert_eq!(live.count(), 1);
+    thread::sleep(Duration::from_millis(1200));
+
+    let mut force = get();
+    force.cache_mode = CacheMode::ForceCache;
+    let revalidated = client.send(force).unwrap();
+    assert!(revalidated.from_cache);
+    assert_eq!(revalidated.text(), "mr");
+    assert_eq!(live.count(), 2);
+    assert!(
+        live.last()
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"m1\"")
+    );
+
+    thread::sleep(Duration::from_millis(1200));
+    let mut only = get();
+    only.cache_mode = CacheMode::OnlyIfCached;
+    only.same_origin_only = true;
+    assert!(client.send(only).is_err());
+    assert_eq!(live.count(), 2);
 }
