@@ -410,7 +410,8 @@ impl FontSystem {
         }
 
         let candidates: &[&str] = match generic {
-            GenericFamily::SansSerif => &["Segoe UI", "Arial", "Tahoma"],
+            // Chrome on Windows resolves generic `sans-serif` to Arial.
+            GenericFamily::SansSerif => &["Arial", "Segoe UI", "Tahoma"],
             GenericFamily::Serif => &["Times New Roman", "Georgia"],
             GenericFamily::Monospace => &["Consolas", "Courier New"],
         };

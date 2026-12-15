@@ -1472,7 +1472,7 @@ fn paint_replaced_element(
                     }
                 }
                 "submit" | "button" | "reset" => {
-                    let label = if !el.input_value.is_empty() {
+                    let label = if el.get_attr("value").is_some() || !el.input_value.is_empty() {
                         el.input_value.as_str()
                     } else {
                         "Submit"

@@ -998,7 +998,7 @@ fn intrinsic_replaced_size(
                     }
                 }
                 "submit" | "button" | "reset" => {
-                    let label = if !el.input_value.is_empty() {
+                    let label = if el.get_attr("value").is_some() || !el.input_value.is_empty() {
                         el.input_value.as_str()
                     } else {
                         "Submit"
@@ -1038,7 +1038,10 @@ fn intrinsic_replaced_size(
                 style.italic,
                 0.0,
             );
-            (tw.clamp(80.0, 240.0) + 28.0, style.font_size + 12.0)
+            (
+                tw.clamp(80.0, 240.0) + 28.0,
+                style.line_height.max(style.font_size + 12.0),
+            )
         }
         _ => return None,
     };
@@ -1107,6 +1110,7 @@ fn intrinsic_replaced_size(
         }
     };
 
+    let is_media_box = matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input;
     if let Some(max_w) = style.max_width.resolve(containing_w) {
         let mw = if style.box_sizing == BoxSizing::BorderBox {
             (max_w - horiz_pb).max(0.0)
@@ -1114,10 +1118,7 @@ fn intrinsic_replaced_size(
             max_w.max(0.0)
         };
         if w > mw && mw > 0.0 {
-            if (matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input)
-                && exp_h.is_none()
-                && w > 0.01
-            {
+            if is_media_box && exp_h.is_none() && w > 0.01 {
                 h *= mw / w;
             }
             w = mw;
@@ -1130,10 +1131,33 @@ fn intrinsic_replaced_size(
             max_h.max(0.0)
         };
         if h > mh && mh > 0.0 {
-            if (matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input)
-                && exp_w.is_none()
-                && h > 0.01
-            {
+            if is_media_box && exp_w.is_none() && h > 0.01 {
+                w *= mh / h;
+            }
+            h = mh;
+        }
+    }
+    if let Some(min_w) = style.min_width.resolve(containing_w) {
+        let mw = if style.box_sizing == BoxSizing::BorderBox {
+            (min_w - horiz_pb).max(0.0)
+        } else {
+            min_w.max(0.0)
+        };
+        if w < mw {
+            if is_media_box && exp_h.is_none() && w > 0.01 {
+                h *= mw / w;
+            }
+            w = mw;
+        }
+    }
+    if let Some(min_h) = resolve_height_len(&style.min_height, containing_h) {
+        let mh = if style.box_sizing == BoxSizing::BorderBox {
+            (min_h - vert_pb).max(0.0)
+        } else {
+            min_h.max(0.0)
+        };
+        if h < mh {
+            if is_media_box && exp_w.is_none() && h > 0.01 {
                 w *= mh / h;
             }
             h = mh;
@@ -2071,11 +2095,16 @@ fn place_absolute(
     if abs_style.margin_right.is_auto() {
         abs_style.margin_right = LengthVal::zero();
     }
+    // Blink stretches abspos form controls (input/button/select/textarea) between
+    // `top` and `bottom` even though they are replaced elements for intrinsic sizing.
+    let stretchable_form_control = child_id
+        .and_then(|id| ctx.doc.as_element(id))
+        .is_some_and(|el| matches!(el.tag_name.as_str(), "input" | "button" | "select" | "textarea"));
     // CSS2.1 §10.6.4: non-replaced abspos/fixed element with `height: auto` (and not
     // `height: fit-content`) and both `top` and `bottom` specified stretches between them.
     let stretched_inset_h = if cst.height.is_auto()
         && !cst.height_fit_content
-        && !is_replaced
+        && (!is_replaced || stretchable_form_control)
         && let (Some(t), Some(b)) = (top_opt, bottom_opt)
     {
         let (apad, abdr, amar) = resolve_edges(cst, cb.width);
@@ -2275,6 +2304,103 @@ fn place_flow_children(ctx:&LayoutSession<'_,'_>,parent:&mut LayoutNode) {
     }
 }
 
+/// Floats nested inside an inline box (e.g. `<a><img style="float:right"></a>`)
+/// are hoisted into the nearest block formatting context: they participate in
+/// line wrapping and are laid out as ordinary child floats of that block.
+fn collect_nested_floats(
+    ctx: &LayoutSession<'_, '_>,
+    node_id: NodeId,
+    out: &mut Vec<NodeId>,
+) {
+    let Some(st) = ctx.styles.get(&node_id) else {
+        return;
+    };
+    if st.display == Display::None || is_out_of_flow(st) {
+        return;
+    }
+    if st.float != FloatMode::None {
+        out.push(node_id);
+        return;
+    }
+    if !matches!(st.display, Display::Inline | Display::Contents)
+        || is_replaced_or_atomic_inline(ctx, node_id)
+    {
+        return;
+    }
+    for cid in ctx.doc.flat_children(node_id) {
+        if matches!(ctx.doc.nodes[cid.0].kind, NodeKind::Element(_)) {
+            collect_nested_floats(ctx, cid, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_float_box(
+    ctx: &mut LayoutSession<'_, '_>,
+    ln: &mut LayoutNode,
+    child_id: NodeId,
+    cst: &ComputedStyle,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    pos_cb: Rect,
+    cursor_y: &mut f32,
+    left_float_bottom: &mut f32,
+    right_float_bottom: &mut f32,
+    left_float_x: &mut f32,
+    right_float_x: &mut f32,
+) {
+    if cst.clear != ClearMode::None {
+        let target = match cst.clear {
+            ClearMode::Left => *left_float_bottom,
+            ClearMode::Right => *right_float_bottom,
+            ClearMode::Both => left_float_bottom.max(*right_float_bottom),
+            ClearMode::None => 0.0,
+        };
+        if target > *cursor_y {
+            *cursor_y = target;
+        }
+    }
+    if *cursor_y >= *left_float_bottom {
+        *left_float_x = 0.0;
+    }
+    if *cursor_y >= *right_float_bottom {
+        *right_float_x = cw;
+    }
+    let fit_w = measure_intrinsic_width(ctx, child_id).min(cw);
+    let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
+    layout_box_internal(ctx, &mut fbox, cx, cy + *cursor_y, cw, pos_cb, Some(fit_w));
+    let mb = fbox.dims.margin_box();
+    if cst.float == FloatMode::Left {
+        if *left_float_x + mb.width > *right_float_x && *left_float_x > 0.0 {
+            *cursor_y = *left_float_bottom;
+            *left_float_x = 0.0;
+            if *cursor_y >= *right_float_bottom {
+                *right_float_x = cw;
+            }
+        }
+        let dx = (cx + *left_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        fbox.translate_subtree(dx, dy);
+        *left_float_x += mb.width;
+        *left_float_bottom = (*left_float_bottom).max(*cursor_y + mb.height);
+    } else {
+        if *right_float_x - mb.width < *left_float_x && *right_float_x < cw {
+            *cursor_y = *right_float_bottom;
+            *right_float_x = cw;
+            if *cursor_y >= *left_float_bottom {
+                *left_float_x = 0.0;
+            }
+        }
+        *right_float_x -= mb.width;
+        let dx = (cx + *right_float_x) - mb.x;
+        let dy = (cy + *cursor_y) - mb.y;
+        fbox.translate_subtree(dx, dy);
+        *right_float_bottom = (*right_float_bottom).max(*cursor_y + mb.height);
+    }
+    ln.children.push(fbox);
+}
+
 fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
@@ -2385,6 +2511,27 @@ fn layout_block_and_inline_children(
 
     for child_id in raw_kids {
         if is_inline_level_child(ctx.doc, ctx.styles, child_id) {
+            let mut nested_floats = Vec::new();
+            collect_nested_floats(ctx, child_id, &mut nested_floats);
+            for fid in nested_floats {
+                if let Some(fst) = ctx.styles.get(&fid).cloned() {
+                    place_float_box(
+                        ctx,
+                        ln,
+                        fid,
+                        &fst,
+                        cx,
+                        cy,
+                        cw,
+                        pos_cb,
+                        &mut cursor_y,
+                        &mut left_float_bottom,
+                        &mut right_float_bottom,
+                        &mut left_float_x,
+                        &mut right_float_x,
+                    );
+                }
+            }
             inline_batch.push(child_id);
             continue;
         }
@@ -2405,44 +2552,21 @@ fn layout_block_and_inline_children(
         // Handle inline-adjacent `float: left | right` (without breaking an open inline line
         // when `clear: none`, per CSS2.1 §9.5 — e.g. Acid3 `#instructions span`)
         if cst.float != FloatMode::None && cst.clear == ClearMode::None {
-            if cursor_y >= left_float_bottom {
-                left_float_x = 0.0;
-            }
-            if cursor_y >= right_float_bottom {
-                right_float_x = cw;
-            }
-            let fit_w = measure_intrinsic_width(ctx, child_id).min(cw);
-            let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
-            layout_box_internal(ctx, &mut fbox, cx, cy + cursor_y, cw, pos_cb, Some(fit_w));
-            let mb = fbox.dims.margin_box();
-            if cst.float == FloatMode::Left {
-                if left_float_x + mb.width > right_float_x && left_float_x > 0.0 {
-                    cursor_y = left_float_bottom;
-                    left_float_x = 0.0;
-                    if cursor_y >= right_float_bottom {
-                        right_float_x = cw;
-                    }
-                }
-                let dx = (cx + left_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                fbox.translate_subtree(dx, dy);
-                left_float_x += mb.width;
-                left_float_bottom = left_float_bottom.max(cursor_y + mb.height);
-            } else {
-                if right_float_x - mb.width < left_float_x && right_float_x < cw {
-                    cursor_y = right_float_bottom;
-                    right_float_x = cw;
-                    if cursor_y >= left_float_bottom {
-                        left_float_x = 0.0;
-                    }
-                }
-                right_float_x -= mb.width;
-                let dx = (cx + right_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                fbox.translate_subtree(dx, dy);
-                right_float_bottom = right_float_bottom.max(cursor_y + mb.height);
-            }
-            ln.children.push(fbox);
+            place_float_box(
+                ctx,
+                ln,
+                child_id,
+                &cst,
+                cx,
+                cy,
+                cw,
+                pos_cb,
+                &mut cursor_y,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
+            );
             continue;
         }
 
@@ -2479,38 +2603,21 @@ fn layout_block_and_inline_children(
 
         // Handle `float: left | right`
         if cst.float != FloatMode::None {
-            let fit_w = measure_intrinsic_width(ctx, child_id).min(cw);
-            let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
-            layout_box_internal(ctx, &mut fbox, cx, cy + cursor_y, cw, pos_cb, Some(fit_w));
-            let mb = fbox.dims.margin_box();
-            if cst.float == FloatMode::Left {
-                if left_float_x + mb.width > right_float_x && left_float_x > 0.0 {
-                    cursor_y = left_float_bottom;
-                    left_float_x = 0.0;
-                    if cursor_y >= right_float_bottom {
-                        right_float_x = cw;
-                    }
-                }
-                let dx = (cx + left_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                fbox.translate_subtree(dx, dy);
-                left_float_x += mb.width;
-                left_float_bottom = left_float_bottom.max(cursor_y + mb.height);
-            } else {
-                if right_float_x - mb.width < left_float_x && right_float_x < cw {
-                    cursor_y = right_float_bottom;
-                    right_float_x = cw;
-                    if cursor_y >= left_float_bottom {
-                        left_float_x = 0.0;
-                    }
-                }
-                right_float_x -= mb.width;
-                let dx = (cx + right_float_x) - mb.x;
-                let dy = (cy + cursor_y) - mb.y;
-                fbox.translate_subtree(dx, dy);
-                right_float_bottom = right_float_bottom.max(cursor_y + mb.height);
-            }
-            ln.children.push(fbox);
+            place_float_box(
+                ctx,
+                ln,
+                child_id,
+                &cst,
+                cx,
+                cy,
+                cw,
+                pos_cb,
+                &mut cursor_y,
+                &mut left_float_bottom,
+                &mut right_float_bottom,
+                &mut left_float_x,
+                &mut right_float_x,
+            );
             continue;
         }
 
@@ -2701,6 +2808,19 @@ fn layout_block_and_inline_children(
             }
         } else {
             cursor_y
+        };
+        // Clearfix `::after { content:""; display:block; clear:both }` must be
+        // placed below preceding floats and grow the parent's auto height.
+        let clear_target = match a_st.clear {
+            ClearMode::Left => left_float_bottom,
+            ClearMode::Right => right_float_bottom,
+            ClearMode::Both => left_float_bottom.max(right_float_bottom),
+            ClearMode::None => 0.0,
+        };
+        let start_y = if a_st.clear != ClearMode::None && clear_target > start_y {
+            (clear_target - child_mt).max(start_y)
+        } else {
+            start_y
         };
         layout_block(ctx, &mut pbox, cx, cy + start_y, cw, pos_cb);
         let pmb = pbox.dims.margin_box();
@@ -3111,7 +3231,12 @@ fn layout_inline_fragments(
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
     let strut = Strut::new(ctx.fonts, &parent.style);
-    let mut metrics = strut.metrics();
+    // Blink/Chrome do not expand a line box with the block's strut when the line
+    // contains only inline boxes with a different line-height (e.g. a snippet
+    // link with `line-height:1.45` inside a block with `line-height:1.6`).
+    // Direct text atoms carry the parent line-height themselves; an empty line
+    // produced by `<br>` still uses the parent strut.
+    let mut metrics = line_box::Metrics::empty();
 
     let finish_line = |lines: &mut Vec<Line>,
                        area: &mut (f32, f32, f32),
@@ -3126,12 +3251,13 @@ fn layout_inline_fragments(
         *area = band(area.0 + height, 1.);
         *pen_x = 0.0;
         *pending_sp = 0.0;
-        *metrics = strut.metrics();
+        *metrics = line_box::Metrics::empty();
     };
 
     for atom in atoms {
         match atom {
             InlineAtom::LineBreak => {
+                strut.include_metrics(&mut metrics);
                 finish_line(
                     &mut lines,
                     &mut area,
@@ -3613,5 +3739,74 @@ mod overlay_and_scroll_tests {
                 "video #{bad} must reject GPU overlay and fall back to CPU RGBA"
             );
         }
+    }
+
+    #[test]
+    fn clearfix_after_pseudo_grows_parent_and_clears_float() {
+        let (doc, tree) = layout_for(
+            "<div id='header' class='cw'><form id='form'></form></div><div id='after'></div>",
+            "body{margin:0}.cw:after{content:'';display:block;clear:both}\
+             #form{float:left;width:100px;height:80px}#after{height:10px}",
+            400.0,
+            300.0,
+        );
+        let header = tree.node_bounds[&doc.get_element_by_id("header").unwrap()];
+        let after = tree.node_bounds[&doc.get_element_by_id("after").unwrap()];
+        assert!(header.height >= 79.5, "clearfix parent must contain float: {header:?}");
+        assert!(after.y >= 79.5, "following block must clear the float: {after:?}");
+    }
+
+    #[test]
+    fn float_inside_inline_element_wraps_text_and_is_laid_out() {
+        let (doc, tree) = layout_for(
+            "<div id='parent'><a href='#'><img id='img' src='x' width='400' height='100'></a>\
+             word word word word word word word word word word</div>",
+            "body{margin:0}#parent{width:300px;line-height:20px}\
+             #img{float:right;max-width:100px;max-height:50px;padding-left:10px;padding-bottom:4px}",
+            400.0,
+            300.0,
+        );
+        let parent = tree.node_bounds[&doc.get_element_by_id("parent").unwrap()];
+        let img = tree.node_bounds[&doc.get_element_by_id("img").unwrap()];
+        assert!(img.width >= 100.0 && img.width <= 111.0, "max-width image size: {img:?}");
+        assert!(img.height > 20.0 && img.height <= 60.0, "image must have layout height: {img:?}");
+        assert!(img.x > parent.x + 100.0, "floated image must be at right edge: {img:?}");
+        assert!(parent.height > 40.0, "text must wrap around the floated image: {parent:?}");
+    }
+
+    #[test]
+    fn inline_child_line_height_does_not_inherit_block_strut() {
+        let (doc, tree) = layout_for(
+            "<div id='p'><span id='s'>Hello</span></div><div id='q'>Hello</div>",
+            "body{margin:0}#p{line-height:50px;font-size:20px;width:200px}\
+             #s{line-height:20px}#q{line-height:50px;font-size:20px;width:200px}",
+            400.0,
+            300.0,
+        );
+        let p = tree.node_bounds[&doc.get_element_by_id("p").unwrap()];
+        let q = tree.node_bounds[&doc.get_element_by_id("q").unwrap()];
+        assert!(p.height < 25.0, "inline span line-height must size the line: {p:?}");
+        assert!(q.height > 45.0, "direct text uses the block line-height: {q:?}");
+    }
+
+    #[test]
+    fn form_controls_use_min_width_and_abs_stretch_height() {
+        let (doc, tree) = layout_for(
+            "<div id='wrap'><input id='btn' type='submit' value=''></div>\
+             <select id='sel'><option>All Regions</option></select>",
+            "body{margin:0}\
+             #wrap{position:relative;width:590px;height:44px;border:1px solid #000;box-sizing:border-box}\
+             #btn{position:absolute;top:0;bottom:0;right:2px;height:auto;min-height:1.8em;\
+                  width:1em;min-width:26px;padding:0 .64em;border:none;font-size:18px;box-sizing:content-box;\
+                  margin-top:-1px;margin-bottom:-1px}\
+             #sel{display:block;height:auto;line-height:31.68px;font-size:14.4px;width:203px;border:none}",
+            800.0,
+            600.0,
+        );
+        let btn = tree.node_bounds[&doc.get_element_by_id("btn").unwrap()];
+        let sel = tree.node_bounds[&doc.get_element_by_id("sel").unwrap()];
+        assert!((btn.width - 49.04).abs() < 1.0, "min-width must size submit input: {btn:?}");
+        assert!((btn.height - 44.0).abs() < 1.0, "abs top/bottom must stretch input: {btn:?}");
+        assert!((sel.height - 31.68).abs() < 1.0, "tall line-height must size select: {sel:?}");
     }
 }
