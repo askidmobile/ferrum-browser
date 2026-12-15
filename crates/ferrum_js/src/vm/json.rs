@@ -58,6 +58,61 @@ impl Wide {
     }
 }
 
+/// Scan forward from `start` until a JSON string terminator (`"`), escape
+/// (`\`) or control byte (< 0x20). AVX2 processes 32 bytes per iteration with
+/// a scalar fallback for tail bytes and non-x86_64 targets.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_json_string_avx2(bytes: &[u8], start: usize) -> usize {
+    use core::arch::x86_64::*;
+    let ptr = bytes.as_ptr();
+    let quote = _mm256_set1_epi8(b'"' as i8);
+    let slash = _mm256_set1_epi8(b'\\' as i8);
+    let max_ctrl = _mm256_set1_epi8(31);
+    let zero = _mm256_setzero_si256();
+    let mut i = start;
+    while i + 32 <= bytes.len() {
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let q = _mm256_cmpeq_epi8(v, quote);
+        let s = _mm256_cmpeq_epi8(v, slash);
+        let c = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, max_ctrl), zero);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(q, s), c)) as u32;
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 32 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn scan_json_string(bytes: &[u8], start: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len().saturating_sub(start) >= 32
+            && crate::lexer::asm_x64::has_avx2()
+        {
+            // SAFETY: AVX2 verified; the kernel stays within `bytes[start..]`.
+            return unsafe { scan_json_string_avx2(bytes, start) };
+        }
+    }
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' || b == b'\\' || b < 32 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 // Capture offsets only if a reviver is present. The same primitive at a
 // different key need not have the same spelling (1e1, 10.00, 10).
 struct Record {
@@ -183,16 +238,10 @@ impl Reader<'_> {
         // short keys/values never allocate a temporary String.
         let start = self.pos + 1;
         let bytes = self.src.as_bytes();
-        let mut i = start;
-        while let Some(&b) = bytes.get(i) {
-            if b == b'"' {
-                self.pos = i + 1;
-                return Ok(self.wide.slice(self.src, start, i));
-            }
-            if b == b'\\' || b < 32 {
-                break;
-            }
-            i += 1;
+        let i = scan_json_string(bytes, start);
+        if bytes.get(i) == Some(&b'"') {
+            self.pos = i + 1;
+            return Ok(self.wide.slice(self.src, start, i));
         }
         let mut units = Vec::new();
         self.pos = start;

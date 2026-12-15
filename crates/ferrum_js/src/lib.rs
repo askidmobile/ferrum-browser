@@ -1140,6 +1140,38 @@ mod tests {
     }
 
     #[test]
+    fn test_json_simd_string_scan_paths() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var long = "x".repeat(200);
+            var parsed = JSON.parse('"' + long + '"');
+            out.push(parsed.length, parsed === long);
+            var bs = String.fromCharCode(92);
+            var text = "a".repeat(100) + bs + "u0042" + "b".repeat(100);
+            var escaped = JSON.parse('"' + text + '"');
+            out.push(escaped.length, escaped.charCodeAt(100), escaped.length === 201);
+            var badControl = false;
+            try {
+                JSON.parse('"' + "a".repeat(100) + String.fromCharCode(1) + "b".repeat(100) + '"');
+            } catch (e) { badControl = true; }
+            out.push(badControl);
+            var badQuote = false;
+            try {
+                JSON.parse('"' + "a".repeat(100) + '"' + 'tail"');
+            } catch (e) { badQuote = true; }
+            out.push(badQuote);
+            // Long string with a trailing escape after the 32-byte vector loop.
+            var tail = "z".repeat(97) + bs + "n";
+            var tailParsed = JSON.parse('"' + tail + '"');
+            out.push(tailParsed.length, tailParsed.charCodeAt(97));
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("JSON SIMD string scanning");
+        assert_eq!(rt.val_to_string(&res), "200|true|201|66|true|true|true|98|10");
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"
