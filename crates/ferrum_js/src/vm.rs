@@ -299,7 +299,7 @@ pub struct JsRuntime {
     // Lexical scopes created under a call may be recycled immediately
     // once it returns, except for scopes referenced by closures, modules
     // and suspended execution contexts.
-    call_scopes: Vec<EnvId>,
+    call_scopes: Vec<(EnvId, u32)>,
     retained_scopes: Vec<bool>,
     allocs_since_gc: usize,
     runtime_id: u16,
@@ -660,6 +660,13 @@ impl JsRuntime {
     }
 
     pub fn alloc_env(&mut self, parent: Option<EnvId>, is_function_scope: bool) -> EnvId {
+        self.alloc_env_inner(parent, is_function_scope, true)
+    }
+    #[inline]
+    fn alloc_temp_env(&mut self, parent: Option<EnvId>) -> EnvId {
+        self.alloc_env_inner(parent, false, false)
+    }
+    fn alloc_env_inner(&mut self, parent: Option<EnvId>, is_function_scope: bool, track: bool) -> EnvId {
         self.allocs_since_gc += 1;
         let strict=parent.is_some_and(|id|self.envs[id.0].strict);
         let tail_calls=!is_function_scope && parent.is_some_and(|id|self.envs[id.0].tail_calls);
@@ -675,6 +682,8 @@ impl JsRuntime {
             env.catch_parameter=false;
             env.resources=None;
             env.tail_calls=tail_calls;
+            env.generation=env.generation.wrapping_add(1);
+            env.live=true;
             debug_assert!(env.bindings.is_empty());
             slot
         }else{
@@ -682,12 +691,12 @@ impl JsRuntime {
             if slot>=65536 && slot==self.envs.capacity() {
                 self.envs.reserve_exact(slot/4);
             }
-            self.envs.push(LexEnv{parent,is_function_scope,bindings:Slots::default(),strict,with_object:false,with_active,parameters:false,catch_parameter:false,resources:None,tail_calls});
+            self.envs.push(LexEnv{parent,is_function_scope,bindings:Slots::default(),strict,with_object:false,with_active,parameters:false,catch_parameter:false,resources:None,tail_calls,generation:0,live:true});
             self.retained_scopes.push(false);
             slot
         };
         self.retained_scopes[slot]=self.call_depth==0;
-        if self.call_depth>0 {self.call_scopes.push(EnvId(slot));}
+        if track && self.call_depth>0 {self.call_scopes.push((EnvId(slot), self.envs[slot].generation));}
         EnvId(slot)
     }
 
@@ -698,19 +707,32 @@ impl JsRuntime {
             id=parent;
         }
     }
+    fn release_env_slot(&mut self, id:usize){
+        let scope=&mut self.envs[id];
+        scope.parent=None;
+        scope.resources=None;
+        scope.generation=scope.generation.wrapping_add(1);
+        scope.live=false;
+        if scope.bindings.capacity()>64{
+            scope.bindings=Slots::default();
+        }else{
+            scope.bindings.clear();
+        }
+        self.free_envs.push(id);
+        self.allocs_since_gc=self.allocs_since_gc.saturating_sub(1);
+    }
+    #[inline]
+    fn release_temp_env(&mut self, id:EnvId){
+        let slot=id.0;
+        if self.retained_scopes[slot] || !self.envs[slot].live { return; }
+        self.release_env_slot(slot);
+    }
     fn release_call_scopes(&mut self, first:usize){
         while self.call_scopes.len()>first{
-            let id=self.call_scopes.pop().unwrap().0;
-            if self.retained_scopes[id]{continue}
-            let scope=&mut self.envs[id];
-            scope.parent=None;
-            if scope.bindings.capacity()>64{
-                scope.bindings=Slots::default();
-            }else{
-                scope.bindings.clear();
-            }
-            self.free_envs.push(id);
-            self.allocs_since_gc=self.allocs_since_gc.saturating_sub(1);
+            let (id, cached_generation)=self.call_scopes.pop().unwrap();
+            if self.envs[id.0].generation != cached_generation || !self.envs[id.0].live { continue; }
+            if self.retained_scopes[id.0]{continue}
+            self.release_env_slot(id.0);
         }
     }
 
@@ -1176,6 +1198,7 @@ impl JsRuntime {
         for (i, &marked) in env_marked.iter().enumerate().rev() {
             if !marked {
                 let env = &mut self.envs[i];
+                env.live = false;
                 if env.parent.is_some() || !env.bindings.is_empty() {
                     env.parent = None;
                     if env.bindings.is_small() && env.bindings.capacity() <= 8 {
@@ -3422,6 +3445,250 @@ impl JsRuntime {
         Ok(StmtFlow::Empty)
     }
 
+    #[inline]
+    fn resolve_loop_binding(&self, env: EnvId, name: &str) -> Option<LoopBinding> {
+        if self.envs[env.0].with_active {
+            return None;
+        }
+        let mut eid = env;
+        let mut hops: u8 = 0;
+        loop {
+            let e = &self.envs[eid.0];
+            if e.with_object || self.modules.alias(eid, name) {
+                return None;
+            }
+            if let Some((idx, entry)) = e.bindings.get_with_index(name) {
+                if entry.uninitialized || eid == self.global_env {
+                    return None;
+                }
+                let idx = idx?;
+                return Some(LoopBinding {
+                    hops,
+                    idx: u16::try_from(idx).ok()?,
+                });
+            }
+            if eid == self.global_env {
+                return None;
+            }
+            let parent = e.parent?;
+            if hops == u8::MAX {
+                return None;
+            }
+            eid = parent;
+            hops += 1;
+        }
+    }
+
+    #[inline]
+    fn cached_loop_slot(&self, env: EnvId, b: LoopBinding, name: &str) -> Option<EnvId> {
+        if self.envs[env.0].with_active {
+            return None;
+        }
+        let mut eid = env;
+        for _ in 0..b.hops {
+            let e = &self.envs[eid.0];
+            if e.with_object
+                || self.modules.alias(eid, name)
+                || e.bindings.get(name).is_some()
+            {
+                return None;
+            }
+            eid = e.parent?;
+        }
+        let e = &self.envs[eid.0];
+        if e.with_object || self.modules.alias(eid, name) {
+            return None;
+        }
+        let (key, entry) = e.bindings.small_at(b.idx as usize)?;
+        if &**key != name || entry.uninitialized {
+            return None;
+        }
+        Some(eid)
+    }
+
+    fn compile_loop_step(&self, env: EnvId, expr: &JsExpr) -> Option<LoopStep> {
+        match expr {
+            JsExpr::Update { target, delta, .. } => {
+                let JsExpr::Ident(name) = &**target else {
+                    return None;
+                };
+                let target = self.resolve_loop_binding(env, name)?;
+                Some(LoopStep {
+                    target,
+                    name: name.as_str().into(),
+                    delta: *delta,
+                })
+            }
+            JsExpr::Assign {
+                op, target, value, ..
+            } => {
+                let JsExpr::Ident(name) = &**target else {
+                    return None;
+                };
+                let JsExpr::Number(delta) = &**value else {
+                    return None;
+                };
+                let delta = match op {
+                    JsAssignOp::Add => *delta,
+                    JsAssignOp::Sub => -*delta,
+                    _ => return None,
+                };
+                let target = self.resolve_loop_binding(env, name)?;
+                Some(LoopStep {
+                    target,
+                    name: name.as_str().into(),
+                    delta,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn compile_for_header(
+        &self,
+        env: EnvId,
+        cond: &JsExpr,
+        step: Option<&JsExpr>,
+    ) -> Option<Box<LoopHeader>> {
+        let JsExpr::Binary(op, lhs, rhs) = cond else {
+            return None;
+        };
+        if !matches!(
+            op,
+            JsBinOp::Lt
+                | JsBinOp::Le
+                | JsBinOp::Gt
+                | JsBinOp::Ge
+                | JsBinOp::Eq
+                | JsBinOp::StrictEq
+                | JsBinOp::Ne
+                | JsBinOp::StrictNe
+        ) {
+            return None;
+        }
+        let JsExpr::Ident(lhs_name) = &**lhs else {
+            return None;
+        };
+        let lhs = self.resolve_loop_binding(env, lhs_name)?;
+        let rhs = match &**rhs {
+            JsExpr::Number(n) => LoopRhs::Const(*n),
+            JsExpr::Ident(name) => {
+                let binding = self.resolve_loop_binding(env, name)?;
+                LoopRhs::Binding(binding, name.as_str().into())
+            }
+            JsExpr::Member {
+                object,
+                prop,
+                optional: false,
+                ..
+            } if prop == "length" => {
+                let JsExpr::Ident(name) = &**object else {
+                    return None;
+                };
+                let binding = self.resolve_loop_binding(env, name)?;
+                LoopRhs::Length(binding, name.as_str().into())
+            }
+            _ => return None,
+        };
+        let step = match step {
+            Some(expr) => Some(self.compile_loop_step(env, expr)?),
+            None => None,
+        };
+        Some(Box::new(LoopHeader {
+            runtime_id: self.runtime_id,
+            lhs,
+            lhs_name: lhs_name.as_str().into(),
+            op: *op,
+            rhs,
+            step,
+        }))
+    }
+
+    #[inline]
+    fn header_cond(&self, env: EnvId, h: &LoopHeader) -> Option<bool> {
+        let le = self.cached_loop_slot(env, h.lhs, &h.lhs_name)?;
+        let lv = match &self.envs[le.0]
+            .bindings
+            .small_at(h.lhs.idx as usize)?
+            .1
+            .val
+        {
+            JsVal::Number(n) => *n,
+            _ => return None,
+        };
+        let rv = match &h.rhs {
+            LoopRhs::Const(v) => *v,
+            LoopRhs::Binding(b, name) => {
+                let re = self.cached_loop_slot(env, *b, name)?;
+                match &self.envs[re.0].bindings.small_at(b.idx as usize)?.1.val {
+                    JsVal::Number(n) => *n,
+                    _ => return None,
+                }
+            }
+            LoopRhs::Length(b, name) => {
+                let re = self.cached_loop_slot(env, *b, name)?;
+                match &self.envs[re.0].bindings.small_at(b.idx as usize)?.1.val {
+                    JsVal::Object(id) => {
+                        let o = &self.heap[id.0];
+                        match &o.kind {
+                            ObjectKind::Array(items) => {
+                                items.len().max(o.sparse_len as usize) as f64
+                            }
+                            _ => return None,
+                        }
+                    }
+                    JsVal::Str(s) => s.utf16_len() as f64,
+                    _ => return None,
+                }
+            }
+        };
+        Some(match h.op {
+            JsBinOp::Lt => lv < rv,
+            JsBinOp::Le => lv <= rv,
+            JsBinOp::Gt => lv > rv,
+            JsBinOp::Ge => lv >= rv,
+            JsBinOp::Eq | JsBinOp::StrictEq => lv == rv,
+            JsBinOp::Ne | JsBinOp::StrictNe => lv != rv,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    fn header_step(&mut self, env: EnvId, h: &LoopHeader) -> bool {
+        let Some(st) = &h.step else {
+            return true;
+        };
+        let Some(eid) = self.cached_loop_slot(env, st.target, &st.name) else {
+            return false;
+        };
+        let next = {
+            let Some((key, entry)) = self.envs[eid.0].bindings.small_at(st.target.idx as usize)
+            else {
+                return false;
+            };
+            if &**key != &*st.name
+                || entry.uninitialized
+                || entry.is_const
+                || entry.readonly_silent
+            {
+                return false;
+            }
+            let JsVal::Number(n) = &entry.val else {
+                return false;
+            };
+            JsVal::Number(*n + st.delta)
+        };
+        if let Some((_, entry)) = self.envs[eid.0]
+            .bindings
+            .small_at_mut(st.target.idx as usize)
+        {
+            entry.val = next;
+            true
+        } else {
+            false
+        }
+    }
+
     #[inline(never)]
     fn exec_for_stmt(
         &mut self,
@@ -3430,6 +3697,7 @@ impl JsRuntime {
         cond: &Option<JsExpr>,
         step: &Option<Box<JsExpr>>,
         body: &JsStmt,
+        ic: &LoopIc,
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<StmtFlow, JsVal> {
@@ -3446,12 +3714,23 @@ impl JsRuntime {
                 ..
             })
         );
+        let reuse_env = per_iteration
+            && !*ic
+                .capture
+                .get_or_init(|| for_parts_may_capture(cond.as_ref(), step.as_deref(), body));
         let result = (|| {
             if let Some(st) = init {
                 if init_lexical {
                     self.lexical_declarations(std::slice::from_ref(st), scope);
                 }
                 self.exec_stmt(st, scope, this_val)?;
+            }
+            if reuse_env {
+                // No closure or direct eval can observe per-iteration binding
+                // identity, so one environment can serve all iterations.
+                let next = self.alloc_env(Some(env), false);
+                self.envs[next.0].bindings = self.envs[scope.0].bindings.clone();
+                scope = next;
             }
             let mut first = true;
             let loop_key = cond
@@ -3467,26 +3746,51 @@ impl JsRuntime {
             loop {
                 // Closures created by the initializer see the original
                 // environment. Increment and test share the next iteration's.
-                if per_iteration {
+                if per_iteration && !reuse_env {
                     let next = self.alloc_env(Some(env), false);
                     self.envs[next.0].bindings = self.envs[scope.0].bindings.clone();
                     scope = next;
                 }
-                if !first
-                    && let Some(st) = step
-                {
-                    self.eval_expr(st, scope, this_val)?;
+                let header = ic
+                    .header
+                    .get()
+                    .map(|h| h.as_ref())
+                    .filter(|h| h.runtime_id == self.runtime_id);
+                if !first && let Some(st) = step {
+                    let fast = header.is_some_and(|h| self.header_step(scope, h));
+                    if !fast {
+                        self.eval_expr(st, scope, this_val)?;
+                    }
                 }
                 first = false;
-                if numeric_loop::hot(&mut warm)
+                let fired = numeric_loop::hot(&mut warm);
+                if fired
                     && let Some(c) = cond
                     && self.numeric_loop(scope, c, body, step.as_deref(), this_val, loop_key, &mut last, &mut warm)?
                 {
                     break;
                 }
-                if let Some(c) = cond
-                    && !self.eval_expr(c, scope, this_val)?.to_bool()
+                if fired
+                    && let Some(c) = cond
+                    && ic.header.get().is_none()
+                    && let Some(h) = self.compile_for_header(scope, c, step.as_deref())
                 {
+                    let _ = ic.header.set(h);
+                }
+                let header = ic
+                    .header
+                    .get()
+                    .map(|h| h.as_ref())
+                    .filter(|h| h.runtime_id == self.runtime_id);
+                let cond_ok = if let Some(c) = cond {
+                    match header.and_then(|h| self.header_cond(scope, h)) {
+                        Some(v) => v,
+                        None => self.eval_expr(c, scope, this_val)?.to_bool(),
+                    }
+                } else {
+                    true
+                };
+                if !cond_ok {
                     break;
                 }
                 match self
@@ -3512,6 +3816,7 @@ impl JsRuntime {
         pattern: &BindingPattern,
         iterable: &JsExpr,
         body: &JsStmt,
+        ic: &LoopIc,
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<StmtFlow, JsVal> {
@@ -3520,7 +3825,7 @@ impl JsRuntime {
             Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
         );
         let head = if lexical {
-            let scope = self.alloc_env(Some(env), false);
+            let scope = self.alloc_temp_env(Some(env));
             self.predeclare(pattern, scope);
             scope
         } else {
@@ -3537,6 +3842,21 @@ impl JsRuntime {
         } else {
             Some(iteration::Properties::open(self, &target)?)
         };
+        let reusable = lexical
+            && matches!(var_kind, Some(VarKind::Let | VarKind::Const))
+            && matches!(pattern, BindingPattern::Ident(_))
+            && !*ic
+                .capture
+                .get_or_init(|| for_parts_may_capture(None, Some(iterable), body));
+        let mut shared_env = if reusable {
+            let e = self.alloc_temp_env(Some(env));
+            if is_of {
+                self.envs[e.0].tail_calls = false;
+            }
+            Some(e)
+        } else {
+            None
+        };
         let mut last = JsVal::Undefined;
         loop {
             let item = if let Some(it) = &mut iter {
@@ -3550,8 +3870,11 @@ impl JsRuntime {
                 };
                 key
             };
-            let iter_env = if lexical {
-                let e = self.alloc_env(Some(env), false);
+            let iter_env = if let Some(e) = shared_env {
+                self.predeclare(pattern, e);
+                e
+            } else if lexical {
+                let e = self.alloc_temp_env(Some(env));
                 if is_of {
                     self.envs[e.0].tail_calls = false;
                 }
@@ -3565,6 +3888,9 @@ impl JsRuntime {
                 .bind_pattern(iter_env, pattern, item, binding, this_val)
                 .and_then(|()| self.exec_stmt(body, iter_env, this_val));
             let step = if lexical { disposal::close(self, iter_env, step) } else { step };
+            if shared_env.is_none() && lexical {
+                self.release_temp_env(iter_env);
+            }
             let next = match step {
                 Ok(StmtFlow::Normal(v)) => {
                     last = v;
@@ -3591,6 +3917,12 @@ impl JsRuntime {
                 Ok(true) => break,
                 Err(outer) => return Ok(outer),
             }
+        }
+        if let Some(e) = shared_env.take() {
+            self.release_temp_env(e);
+        }
+        if lexical && head.0 != env.0 {
+            self.release_temp_env(head);
         }
         Ok(StmtFlow::Normal(last))
     }
@@ -3708,9 +4040,11 @@ impl JsRuntime {
             }
             JsStmt::Block(list) => {
                 if list.iter().any(Self::stmt_needs_block_scope) {
-                    let block_env = self.alloc_env(Some(env), false);
+                    let block_env = self.alloc_temp_env(Some(env));
                     self.block_declarations(list, block_env);
-                    self.exec_stmt_list(list, block_env, this_val.clone())
+                    let result = self.exec_stmt_list(list, block_env, this_val.clone());
+                    self.release_temp_env(block_env);
+                    result
                 } else {
                     // Plain `{ ... }` blocks without lexical declarations need
                     // no environment; avoiding allocation dominates hot loops.
@@ -3820,7 +4154,8 @@ impl JsRuntime {
                 cond,
                 step,
                 body,
-            } => self.exec_for_stmt(label, init, cond, step, body, env, this_val),
+                ic,
+            } => self.exec_for_stmt(label, init, cond, step, body, ic, env, this_val),
             JsStmt::ForInOf {
                 label,
                 is_of,
@@ -3829,7 +4164,8 @@ impl JsRuntime {
                 pattern,
                 iterable,
                 body,
-            } => self.exec_for_in_of(label, *is_of, *var_kind, pattern, iterable, body, env, this_val),
+                ic,
+            } => self.exec_for_in_of(label, *is_of, *var_kind, pattern, iterable, body, ic, env, this_val),
             JsStmt::Switch {
                 discriminant,
                 cases,

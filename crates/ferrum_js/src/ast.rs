@@ -62,6 +62,74 @@ impl std::fmt::Debug for MemberIc {
     }
 }
 
+/// Per-loop inline cache for the generic interpreter tier. Compiled lazily
+/// when a loop becomes hot and guarded on every use by binding identity and
+/// value-kind checks; an incompatible loop simply falls back to AST evaluation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopBinding {
+    pub hops: u8,
+    pub idx: u16,
+}
+
+#[derive(Debug)]
+pub(crate) enum LoopRhs {
+    Const(f64),
+    Binding(LoopBinding, Box<str>),
+    Length(LoopBinding, Box<str>),
+}
+
+#[derive(Debug)]
+pub(crate) struct LoopStep {
+    pub target: LoopBinding,
+    pub name: Box<str>,
+    pub delta: f64,
+}
+
+#[derive(Debug)]
+pub(crate) struct LoopHeader {
+    pub runtime_id: u16,
+    pub lhs: LoopBinding,
+    pub lhs_name: Box<str>,
+    pub op: JsBinOp,
+    pub rhs: LoopRhs,
+    pub step: Option<LoopStep>,
+}
+
+pub struct LoopIc {
+    pub(crate) header: std::sync::OnceLock<Box<LoopHeader>>,
+    pub(crate) capture: std::sync::OnceLock<bool>,
+}
+
+impl LoopIc {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            header: std::sync::OnceLock::new(),
+            capture: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Default for LoopIc {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for LoopIc {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for LoopIc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LoopIc")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarKind {
     Var,
@@ -509,6 +577,7 @@ pub enum JsStmt {
         cond: Option<JsExpr>,
         step: Option<Box<JsExpr>>,
         body: Box<JsStmt>,
+        ic: LoopIc,
     },
     ForInOf {
         label: Option<String>,
@@ -518,6 +587,7 @@ pub enum JsStmt {
         pattern: Box<BindingPattern>,
         iterable: JsExpr,
         body: Box<JsStmt>,
+        ic: LoopIc,
     },
     Switch {
         discriminant: JsExpr,
@@ -533,6 +603,279 @@ pub enum JsStmt {
         catch_block: Option<Vec<JsStmt>>,
         finally_block: Option<Vec<JsStmt>>,
     },
+}
+
+/// Conservative lexical check: whether evaluating these loop parts can create
+/// a closure (or a direct eval) that observes per-iteration `let` bindings.
+/// When false, a loop can safely reuse one lexical environment across
+/// iterations because fresh-binding identity is unobservable.
+pub(crate) fn for_parts_may_capture<'a>(
+    cond: Option<&'a JsExpr>,
+    step: Option<&'a JsExpr>,
+    body: &'a JsStmt,
+) -> bool {
+    enum Work<'a> {
+        Stmt(&'a JsStmt),
+        Expr(&'a JsExpr),
+        Pat(&'a BindingPattern),
+    }
+    let mut work = Vec::new();
+    work.push(Work::Stmt(body));
+    if let Some(c) = cond {
+        work.push(Work::Expr(c));
+    }
+    if let Some(s) = step {
+        work.push(Work::Expr(s));
+    }
+    let push_prop_key = |key: &'a PropKey, work: &mut Vec<Work<'a>>| {
+        if let PropKey::Computed(e) = key {
+            work.push(Work::Expr(e));
+        }
+    };
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Stmt(st) => match st {
+                JsStmt::With(..) | JsStmt::FuncDecl(_) | JsStmt::ClassDecl { .. } => return true,
+                JsStmt::Empty | JsStmt::Strict | JsStmt::Break(_) | JsStmt::Continue(_) => {}
+                JsStmt::Block(list) => {
+                    for st in list {
+                        work.push(Work::Stmt(st));
+                    }
+                }
+                JsStmt::Labeled(_, inner) => work.push(Work::Stmt(inner)),
+                JsStmt::VarDecl { decls, .. } => {
+                    for (pat, init) in decls {
+                        work.push(Work::Pat(pat));
+                        if let Some(e) = init {
+                            work.push(Work::Expr(e));
+                        }
+                    }
+                }
+                JsStmt::Expr(e) | JsStmt::Throw(e) => work.push(Work::Expr(e)),
+                JsStmt::Return(e) => {
+                    if let Some(e) = e {
+                        work.push(Work::Expr(e));
+                    }
+                }
+                JsStmt::If {
+                    cond,
+                    then_branch,
+                    else_branch,
+                } => {
+                    work.push(Work::Expr(cond));
+                    work.push(Work::Stmt(then_branch));
+                    if let Some(e) = else_branch {
+                        work.push(Work::Stmt(e));
+                    }
+                }
+                JsStmt::While { cond, body, .. } => {
+                    work.push(Work::Expr(cond));
+                    work.push(Work::Stmt(body));
+                }
+                JsStmt::DoWhile { cond, body, .. } => {
+                    work.push(Work::Expr(cond));
+                    work.push(Work::Stmt(body));
+                }
+                JsStmt::For {
+                    init,
+                    cond,
+                    step,
+                    body,
+                    ..
+                } => {
+                    if let Some(i) = init {
+                        work.push(Work::Stmt(i));
+                    }
+                    if let Some(c) = cond {
+                        work.push(Work::Expr(c));
+                    }
+                    if let Some(s) = step {
+                        work.push(Work::Expr(s));
+                    }
+                    work.push(Work::Stmt(body));
+                }
+                JsStmt::ForInOf {
+                    pattern,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    work.push(Work::Pat(pattern));
+                    work.push(Work::Expr(iterable));
+                    work.push(Work::Stmt(body));
+                }
+                JsStmt::Switch {
+                    discriminant,
+                    cases,
+                } => {
+                    work.push(Work::Expr(discriminant));
+                    for (test, list) in cases {
+                        if let Some(t) = test {
+                            work.push(Work::Expr(t));
+                        }
+                        for st in list {
+                            work.push(Work::Stmt(st));
+                        }
+                    }
+                }
+                JsStmt::Try {
+                    try_block,
+                    catch_param,
+                    catch_block,
+                    finally_block,
+                } => {
+                    for st in try_block {
+                        work.push(Work::Stmt(st));
+                    }
+                    if let Some(p) = catch_param {
+                        work.push(Work::Pat(p));
+                    }
+                    if let Some(list) = catch_block {
+                        for st in list {
+                            work.push(Work::Stmt(st));
+                        }
+                    }
+                    if let Some(list) = finally_block {
+                        for st in list {
+                            work.push(Work::Stmt(st));
+                        }
+                    }
+                }
+            },
+            Work::Expr(e) => match e {
+                JsExpr::Function(_) | JsExpr::Class(_) => return true,
+                JsExpr::Call { callee, args, .. } => {
+                    if matches!(&**callee, JsExpr::Ident(n) if n == "eval") {
+                        return true;
+                    }
+                    work.push(Work::Expr(callee));
+                    for a in args {
+                        match a {
+                            ArrayElem::Single(x) | ArrayElem::Spread(x) => work.push(Work::Expr(x)),
+                            ArrayElem::Hole => {}
+                        }
+                    }
+                }
+                JsExpr::TaggedTemplate { tag, exprs, .. } => {
+                    if matches!(&**tag, JsExpr::Ident(n) if n == "eval") {
+                        return true;
+                    }
+                    work.push(Work::Expr(tag));
+                    for x in exprs {
+                        work.push(Work::Expr(x));
+                    }
+                }
+                JsExpr::Undefined
+                | JsExpr::Null
+                | JsExpr::Bool(_)
+                | JsExpr::Number(_)
+                | JsExpr::BigInt(_)
+                | JsExpr::Str(_)
+                | JsExpr::Regex(_)
+                | JsExpr::This
+                | JsExpr::NewTarget
+                | JsExpr::Super
+                | JsExpr::Ident(_) => {}
+                JsExpr::PrivateIn(_, inner)
+                | JsExpr::Unary(_, inner)
+                | JsExpr::Delete(inner)
+                | JsExpr::OptionalChain(inner)
+                | JsExpr::Await(inner)
+                | JsExpr::Yield(inner, _)
+                | JsExpr::Update { target: inner, .. } => work.push(Work::Expr(inner)),
+                JsExpr::Template { exprs, .. } => {
+                    for x in &**exprs {
+                        work.push(Work::Expr(x));
+                    }
+                }
+                JsExpr::Array(elems) => {
+                    for a in elems {
+                        match a {
+                            ArrayElem::Single(x) | ArrayElem::Spread(x) => work.push(Work::Expr(x)),
+                            ArrayElem::Hole => {}
+                        }
+                    }
+                }
+                JsExpr::Object(props) => {
+                    for p in props {
+                        match p {
+                            PropDef::Prototype(e) | PropDef::Spread(e) => work.push(Work::Expr(e)),
+                            PropDef::KeyVal { key, val, .. } => {
+                                push_prop_key(key, &mut work);
+                                work.push(Work::Expr(val));
+                            }
+                        }
+                    }
+                }
+                JsExpr::Member { object, .. } => work.push(Work::Expr(object)),
+                JsExpr::Index { object, index, .. } => {
+                    work.push(Work::Expr(object));
+                    work.push(Work::Expr(index));
+                }
+                JsExpr::New { callee, args } => {
+                    work.push(Work::Expr(callee));
+                    for a in args {
+                        match a {
+                            ArrayElem::Single(x) | ArrayElem::Spread(x) => work.push(Work::Expr(x)),
+                            ArrayElem::Hole => {}
+                        }
+                    }
+                }
+                JsExpr::Binary(_, l, r) => {
+                    work.push(Work::Expr(l));
+                    work.push(Work::Expr(r));
+                }
+                JsExpr::Ternary(c, t, f) => {
+                    work.push(Work::Expr(c));
+                    work.push(Work::Expr(t));
+                    work.push(Work::Expr(f));
+                }
+                JsExpr::Assign { target, value, .. } => {
+                    work.push(Work::Expr(target));
+                    work.push(Work::Expr(value));
+                }
+                JsExpr::DestructureAssign { pattern, value } => {
+                    work.push(Work::Pat(pattern));
+                    work.push(Work::Expr(value));
+                }
+                JsExpr::Sequence(list) => {
+                    for x in list {
+                        work.push(Work::Expr(x));
+                    }
+                }
+            },
+            Work::Pat(p) => match p {
+                BindingPattern::Ident(_) => {}
+                BindingPattern::Target(e) => work.push(Work::Expr(e)),
+                BindingPattern::Array(elems, rest) => {
+                    for item in elems {
+                        if let Some((pat, def)) = item {
+                            work.push(Work::Pat(pat));
+                            if let Some(e) = def {
+                                work.push(Work::Expr(e));
+                            }
+                        }
+                    }
+                    if let Some(r) = rest {
+                        work.push(Work::Pat(r));
+                    }
+                }
+                BindingPattern::Object(fields, rest) => {
+                    for (key, pat, def) in fields {
+                        push_prop_key(key, &mut work);
+                        work.push(Work::Pat(pat));
+                        if let Some(e) = def {
+                            work.push(Work::Expr(e));
+                        }
+                    }
+                    if let Some(r) = rest {
+                        work.push(Work::Pat(r));
+                    }
+                }
+            },
+        }
+    }
+    false
 }
 
 // --- Iterative Drop to prevent stack overflows on 10,000+ chained AST nodes ---

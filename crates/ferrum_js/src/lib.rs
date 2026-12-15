@@ -799,6 +799,87 @@ mod tests {
     }
 
     #[test]
+    fn test_loop_header_and_lexical_env_reuse() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var closures = [];
+            for (let i = 0; i < 3; i++) closures.push(function() { return i; });
+            out.push(closures.map(function(f) { return f(); }).join(","));
+
+            var evalClosures = [];
+            for (let i = 0; i < 3; i++) evalClosures.push(eval("(function(){return i})"));
+            out.push(evalClosures.map(function(f) { return f(); }).join(","));
+
+            var ofClosures = [];
+            for (const x of [1, 2, 3]) ofClosures.push(function() { return x; });
+            out.push(ofClosures.map(function(f) { return f(); }).join(","));
+
+            var sum = 0;
+            for (const x of [4, 5, 6]) sum += x;
+            out.push(sum);
+
+            var blockClosures = [];
+            for (var b = 0; b < 3; b++) {
+                let q = b * 2;
+                blockClosures.push(function() { return q; });
+            }
+            out.push(blockClosures.map(function(f) { return f(); }).join(","));
+
+            var count = 0;
+            for (var i = 0; i < 5; i++) { if (i === 2) i = "x"; count++; }
+            out.push(count);
+
+            var arr = [1, 2, 3], total = 0;
+            for (var i = 0; i < arr.length; i++) {
+                total += arr[i];
+                if (i === 1) arr = [1, 2, 3, 4, 5];
+            }
+            out.push(total);
+
+            var down = 0;
+            for (var i = 3; i !== 0; i--) down += i;
+            out.push(down);
+
+            var up = 0;
+            for (var i = 0; i <= 3; i += 1) up += i;
+            out.push(up);
+
+            var step = 0;
+            for (var i = 5; i > 0; i -= 2) step += i;
+            out.push(step);
+
+            var varClosures = [];
+            for (var i = 0; i < 3; i++) varClosures.push(function() { return i; });
+            out.push(varClosures.map(function(f) { return f(); }).join(","));
+
+            function outer() {
+                var n = 3;
+                function inner() {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) {
+                        if (i === 0) n = 1;
+                        s++;
+                    }
+                    return s;
+                }
+                return inner();
+            }
+            out.push(outer());
+
+            var codes = 0;
+            for (var i = 0; i < "abc".length; i++) codes += "abc".charCodeAt(i);
+            out.push(codes);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("loop semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "0,1,2|0,1,2|1,2,3|15|0,2,4|3|15|6|6|9|3,3,3|1|294"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

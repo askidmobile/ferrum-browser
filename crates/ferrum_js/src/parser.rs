@@ -733,6 +733,7 @@ impl Parser {
                 cond,
                 step: step.map(Box::new),
                 body,
+                ic: LoopIc::new(),
             });
         }
 
@@ -761,6 +762,7 @@ impl Parser {
                         pattern: Box::new(pat),
                         iterable,
                         body,
+                        ic: LoopIc::new(),
                     });
                 }
             }
@@ -787,6 +789,7 @@ impl Parser {
                 cond,
                 step: step.map(Box::new),
                 body,
+                ic: LoopIc::new(),
             });
         }
 
@@ -833,7 +836,7 @@ impl Parser {
             let iterable=if is_of {self.parse_assign_expr()?} else{self.parse_expr()?};
             self.expect(&JsTok::RParen)?;
             let body=Box::new(self.single_statement(false)?);
-            return Ok(JsStmt::ForInOf{label,is_of,is_await,var_kind:None,pattern:Box::new(pattern),iterable,body});
+            return Ok(JsStmt::ForInOf{label,is_of,is_await,var_kind:None,pattern:Box::new(pattern),iterable,body,ic:LoopIc::new()});
         }
 
         if is_await{return Err("SyntaxError: expected of".into())}
@@ -862,6 +865,7 @@ impl Parser {
             cond,
             step: step.map(Box::new),
             body,
+            ic: LoopIc::new(),
         })
     }
 

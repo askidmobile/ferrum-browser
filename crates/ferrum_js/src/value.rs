@@ -787,6 +787,8 @@ pub struct LexEnv {
     pub(crate) catch_parameter: bool,
     pub(crate) resources: Option<ObjId>,
     pub(crate) tail_calls: bool,
+    pub(crate) generation: u32,
+    pub(crate) live: bool,
     pub bindings: Slots<EnvEntry,JsString>,
 }
 
