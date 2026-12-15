@@ -298,12 +298,52 @@ impl LayoutTree {
         }
     }
 
+    /// True when a layout node can paint visible pixels in its own box (background,
+    /// border, shadow, mask, replaced content, text, marker, filter). Used to skip
+    /// transparent fixed/sticky layout wrappers in dirty-rect tracking.
+    fn node_paints_itself(ln: &LayoutNode) -> bool {
+        let st = &ln.style;
+        if st.visibility_hidden {
+            return false;
+        }
+        if st.filters.is_some() {
+            return true;
+        }
+        if st.box_shadows.iter().any(|sh| !sh.inset) {
+            return true;
+        }
+        if st.background_color.a > 0
+            || st.background_image_url.is_some()
+            || st.background_gradient.is_some()
+            || st
+                .background_layers
+                .iter()
+                .any(|l| !matches!(l.image, ferrum_css::BackgroundLayerImage::None))
+            || st.mask_image_url.is_some()
+            || st.content_url.is_some()
+        {
+            return true;
+        }
+        if st.border_top_width > 0.05
+            || st.border_right_width > 0.05
+            || st.border_bottom_width > 0.05
+            || st.border_left_width > 0.05
+        {
+            return true;
+        }
+        if ln.list_marker.is_some() || !ln.text_runs.is_empty() {
+            return true;
+        }
+        // Leaf DOM elements may be replaced content (<img>/<svg>/<canvas>/<video>/controls)
+        // whose pixels don't show up in ComputedStyle backgrounds.
+        ln.children.is_empty() && ln.dom_node.is_some()
+    }
+
     /// Collects conservative viewport CSS-pixel bounding rects of every
-    /// `position: fixed` or `position: sticky` subtree (expanded for box-shadows
-    /// and markers) at `(scroll_x, scroll_y)` so scroll-blit can repaint their
-    /// old shifted ghosts and new positions cleanly.
-    /// Returns `None` if an unsafe fixed/sticky condition (e.g. a CSS `filter`
-    /// layer on a fixed/sticky subtree) requires a full repaint instead.
+    /// `position: fixed` or `position: sticky` subtree (expanded for box-shadows,
+    /// CSS filter halos and markers) at `(scroll_x, scroll_y)` so scroll-blit can
+    /// repaint their old shifted ghosts and new positions cleanly.
+    /// Returns `None` only if an unsafe fixed/sticky condition requires a full repaint.
     pub fn fixed_and_sticky_viewport_rects(
         &self,
         scroll_x: f32,
@@ -322,13 +362,19 @@ impl LayoutTree {
             let sticky = parent_sticky || is_active_sticky;
             in_sticky[idx] = sticky;
             let item = placed.item(idx);
-            if !item.fixed && !sticky && item.extra_y.abs() <= 0.01 {
+            // `extra_y` also carries ancestor inner element-scroll offsets; only
+            // position:fixed/sticky subtrees need ghost repainting during scroll-blit.
+            if !item.fixed && !sticky {
                 continue;
             }
-            if sn.has_filter {
-                return None;
-            }
             if item.opacity <= 0.002 || item.clip.width <= 0.0 || item.clip.height <= 0.0 {
+                continue;
+            }
+            // Transparent fixed/sticky layout wrappers (e.g. a full-viewport modal
+            // overlay) don't paint any pixels themselves; including their giant border
+            // box would turn every scroll-blit into a full-viewport repaint. Their
+            // descendants are visited independently and contribute their own tight rects.
+            if !Self::node_paints_itself(ln) && item.opacity >= 0.999 && !sn.has_filter {
                 continue;
             }
             let mut box_r = sn.border_box;
@@ -364,6 +410,28 @@ impl LayoutTree {
                     mr = mr.max(p + sh.offset_x);
                     mt = mt.max(p - sh.offset_y);
                     mb = mb.max(p + sh.offset_y);
+                }
+            }
+            // CSS filter blur/drop-shadow halos bleed outside the element's box; expand
+            // the dirty rect by the filter kernel extent so a clipped scroll-blit repaint
+            // reproduces the full-paint halo exactly.
+            if let Some(filters) = &ln.style.filters {
+                use ferrum_css::effects::Effect;
+                let halo: f32 = filters
+                    .iter()
+                    .map(|f| match *f {
+                        Effect::Shadow { x, y, sigma, .. } => {
+                            x.abs().max(y.abs()) + 3.0 * sigma + 2.0
+                        }
+                        Effect::Blur(sigma) => 3.0 * sigma + 2.0,
+                        _ => 0.0,
+                    })
+                    .sum();
+                if halo > 0.0 {
+                    ml += halo;
+                    mr += halo;
+                    mt += halo;
+                    mb += halo;
                 }
             }
             let x0 = (r.x - ml).max(item.clip.x).max(0.0);
@@ -3632,7 +3700,7 @@ mod overlay_and_scroll_tests {
     }
 
     #[test]
-    fn fixed_and_sticky_viewport_rects_tracks_overlays_and_bails_on_filter() {
+    fn fixed_and_sticky_viewport_rects_tracks_overlays_and_expands_filter_halo() {
         let (_, tree) = layout_for(
             "<div class='hdr'></div><div class='wrap'><div class='stk'></div><div class='body'></div></div>",
             "body{margin:0}\
@@ -3658,11 +3726,35 @@ mod overlay_and_scroll_tests {
             400.0,
             300.0,
         );
+        let filtered_rects = filtered_tree
+            .fixed_and_sticky_viewport_rects(0.0, 60.0, None)
+            .expect("fixed element with CSS filter must expand its dirty rect, not bail out");
         assert!(
-            filtered_tree
-                .fixed_and_sticky_viewport_rects(0.0, 60.0, None)
-                .is_none(),
-            "fixed element with CSS filter must bail out of scroll-blit overlay fast path"
+            filtered_rects
+                .iter()
+                .any(|r| r.x <= 0.0 && r.right() >= 400.0 && r.y <= 0.0 && r.bottom() >= 50.0),
+            "blur(4px) halo must expand the fixed header rect beyond 40px, got {filtered_rects:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_sticky_rects_skip_transparent_full_viewport_wrapper() {
+        let (_, tree) = layout_for(
+            "<div class='overlay'><div class='dlg'>dialog</div></div><div style='height:900px'></div>",
+            "body{margin:0}             .overlay{position:fixed;left:0;top:0;width:400px;height:300px}             .dlg{position:absolute;left:110px;top:90px;width:140px;height:80px;background:#fff}",
+            400.0,
+            300.0,
+        );
+        let rects = tree
+            .fixed_and_sticky_viewport_rects(0.0, 0.0, None)
+            .expect("rects");
+        assert!(
+            !rects.iter().any(|r| r.x <= 1.0 && r.y <= 1.0 && r.right() >= 399.0 && r.bottom() >= 299.0),
+            "transparent full-viewport wrapper must not become a full-viewport dirty rect: {rects:?}"
+        );
+        assert!(
+            rects.iter().any(|r| r.x <= 112.0 && r.right() >= 248.0 && r.y <= 92.0 && r.bottom() >= 168.0),
+            "painted dialog descendant must still be included: {rects:?}"
         );
     }
 

@@ -134,7 +134,14 @@ struct RetainedScrollBuf {
     caret_visible: bool,
     scroll_x_bits: u32,
     scroll_y: f32,
+    elem_scroll: Vec<(NodeId, f32)>,
     fixed_sticky_rects: Vec<Rect>,
+}
+
+fn elem_scroll_snapshot(map: &HashMap<NodeId, f32>) -> Vec<(NodeId, f32)> {
+    let mut out: Vec<(NodeId, f32)> = map.iter().map(|(&id, &y)| (id, y)).collect();
+    out.sort_by_key(|(id, _)| id.0);
+    out
 }
 
 pub struct Tab {
@@ -233,8 +240,11 @@ pub struct Tab {
     promoted_video_node: Option<NodeId>,
     paint_epoch: u64,
     retained_scroll_bufs: Vec<RetainedScrollBuf>,
+    scroll_blit_hits: u64,
     last_full_layout_at: Option<std::time::Instant>,
     last_full_js_tick_at: Option<std::time::Instant>,
+    last_js_tick_at: Option<std::time::Instant>,
+    last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
 }
 
@@ -348,8 +358,11 @@ impl Tab {
             promoted_video_node: None,
             paint_epoch: 1,
             retained_scroll_bufs: Vec::new(),
+            scroll_blit_hits: 0,
             last_full_layout_at: None,
             last_full_js_tick_at: None,
+            last_js_tick_at: None,
+            last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
         }
     }
@@ -722,6 +735,8 @@ impl Tab {
         self.promoted_video_node = None;
         self.last_full_layout_at = None;
         self.last_full_js_tick_at = None;
+        self.last_js_tick_at = None;
+        self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.bump_paint_epoch();
         self.styles = Rc::default();
@@ -1068,6 +1083,8 @@ impl Tab {
         self.promoted_video_node = None;
         self.last_full_layout_at = None;
         self.last_full_js_tick_at = None;
+        self.last_js_tick_at = None;
+        self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
         self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
@@ -1973,13 +1990,44 @@ impl Tab {
                 || !js.view.pending_elements.is_empty();
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.dirty_generation;
-            let js_ran = if self.deferred_tick_work && playing_media && self.layout.is_some() {
+            let js_start = std::time::Instant::now();
+            // Light pages tick JS on every frame loop. Pages whose timer/RAF
+            // callbacks themselves take milliseconds get a frame-proportional
+            // backoff (up to 400 ms), and skip JS ticks entirely while a wheel
+            // scroll gesture is active, so scroll input never queues behind a
+            // saturated JS loop.
+            let heavy_js = self.last_js_tick_cost >= std::time::Duration::from_millis(4);
+            let js_gap = if heavy_js {
+                (self.last_js_tick_cost * 3).clamp(
+                    std::time::Duration::from_millis(16),
+                    std::time::Duration::from_millis(400),
+                )
+            } else {
+                std::time::Duration::ZERO
+            };
+            let media_only = self.deferred_tick_work && playing_media && self.layout.is_some();
+            let js_due = media_only
+                || ((!recent_scroll || !heavy_js)
+                    && self
+                        .last_js_tick_at
+                        .is_none_or(|t| js_start.duration_since(t) >= js_gap));
+            let js_ran = if !js_due {
+                false
+            } else if media_only {
                 // Network/script budget already hit while video is playing: only tick media
                 // on this slice so the next video frame presents on time; timers resume next tick.
-                js.tick_media_only()
+                let ran = js.tick_media_only();
+                let cost = js_start.elapsed();
+                self.last_js_tick_at = Some(std::time::Instant::now());
+                self.last_js_tick_cost = cost;
+                ran
             } else {
                 self.last_full_js_tick_at = Some(tick_start);
-                js.tick_timers_and_raf()
+                let ran = js.tick_timers_and_raf();
+                let cost = js_start.elapsed();
+                self.last_js_tick_at = Some(std::time::Instant::now());
+                self.last_js_tick_cost = cost;
+                ran
             };
             let anim_changed = js.animation_changed();
             let dirty_media = js.take_dirty_media_nodes();
@@ -2071,7 +2119,6 @@ impl Tab {
                     self.elem_scroll_y.insert(id, next);
                     self.pointer.defer_retest(std::time::Duration::from_millis(200));
                     self.video_only_nodes.clear();
-                    bump_epoch = true;
                     self.needs_repaint = true;
                     view::notify(js, Some(id));
                 }
@@ -2128,6 +2175,108 @@ impl Tab {
             action = TabAction::TitleOrUrlChanged;
         }
 
+        action
+    }
+
+    /// Lightweight tick for frames produced while a scroll gesture is active:
+    /// applies state changed synchronously by `scroll` listeners (without running
+    /// page timers/rAF/network tasks) and keeps media presentation alive, so
+    /// wheel input is never queued behind heavy page JavaScript.
+    pub(super) fn tick_input(&mut self, _storage: &mut BrowserStorage) -> TabAction {
+        if self.worker.is_some() {
+            return TabAction::None;
+        }
+        self.deferred_tick_work = false;
+        let mut action = TabAction::None;
+        let playing_media = self.has_playing_media();
+        let mut bump_epoch = false;
+        let mut title_changed = false;
+        let mut js_scroll = None;
+        let mut bump_epoch_media = false;
+        if let Some(js) = &mut self.js {
+            if playing_media {
+                let _ = js.tick_media_only();
+                let dirty_media = js.take_dirty_media_nodes();
+                if !dirty_media.is_empty() {
+                    let overlay_only = self.promoted_video_node.is_some()
+                        && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node)
+                        && !js.dom_mutated
+                        && !js.focus_changed
+                        && js.pending_scroll.is_none()
+                        && js.view.pending_elements.is_empty()
+                        && !self.needs_style_and_layout
+                        && !self.hover_style_dirty;
+                    if overlay_only {
+                        for nid in dirty_media {
+                            if !self.video_only_nodes.contains(&nid) {
+                                self.video_only_nodes.push(nid);
+                            }
+                        }
+                    } else {
+                        self.video_only_nodes.clear();
+                        bump_epoch_media = true;
+                    }
+                    self.needs_repaint = true;
+                }
+            }
+            if js.focus_changed {
+                js.focus_changed = false;
+                if self.interaction.focused != js.focused_node {
+                    self.interaction.focused = js.focused_node;
+                    self.layout_deferrable = false;
+                    self.needs_style_and_layout = true;
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
+                    self.needs_repaint = true;
+                }
+            }
+            if std::mem::take(&mut js.dom_mutated) {
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+                self.video_only_nodes.clear();
+                bump_epoch = true;
+                self.needs_repaint = true;
+                if let Some(new_t) = js.doc.title()
+                    && new_t != self.title
+                {
+                    self.title = new_t;
+                    title_changed = true;
+                }
+            }
+            for id in std::mem::take(&mut js.view.pending_elements) {
+                let next = js.view.offsets.get(&id).copied().unwrap_or_default();
+                if (self.elem_scroll_y.get(&id).copied().unwrap_or_default() - next).abs() > 0.01 {
+                    self.elem_scroll_y.insert(id, next);
+                    self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
+                    self.needs_repaint = true;
+                    view::notify(js, Some(id));
+                }
+            }
+            js_scroll = js.pending_scroll.take();
+        }
+        if let Some((sx, sy)) = js_scroll {
+            let old = (self.scroll_x, self.scroll_y);
+            self.scroll_x = sx * self.zoom;
+            self.scroll_y = sy * self.zoom;
+            self.clamp_scroll();
+            if old != (self.scroll_x, self.scroll_y) {
+                self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                self.video_only_nodes.clear();
+                self.needs_repaint = true;
+                if let Some(js) = &mut self.js {
+                    js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                    view::notify(js, None);
+                }
+            }
+        }
+        if bump_epoch || bump_epoch_media {
+            self.bump_paint_epoch();
+        }
+        if title_changed {
+            action = TabAction::TitleOrUrlChanged;
+        }
         action
     }
 
@@ -3246,7 +3395,6 @@ impl Tab {
                     view::notify(js, Some(cid));
                 }
                 self.video_only_nodes.clear();
-                self.bump_paint_epoch();
                 self.needs_repaint = true;
                 return;
             }
@@ -3529,14 +3677,12 @@ impl Tab {
                 && prev_layout_ptr.is_some()
                 && prev_layout_ptr == cur_layout_ptr
                 && !self.has_fixed_bg
-                && self.elem_scroll_y.is_empty()
                 && self.frames.surfaces.is_empty()
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
                 && self.inspected_node.is_none();
-
-            if scroll_blit_eligible
-                && let Some(slot_idx) = self.retained_scroll_bufs.iter().position(|e| {
+            let slot = if scroll_blit_eligible {
+                self.retained_scroll_bufs.iter().position(|e| {
                     e.buf_ptr == buf_ptr
                         && e.painter_w == painter.width
                         && e.painter_h == painter.height
@@ -3555,9 +3701,14 @@ impl Tab {
                         && e.caret_visible == eff_caret
                         && e.scroll_x_bits == self.scroll_x.to_bits()
                 })
-            {
+            } else {
+                None
+            };
+            if let Some(slot_idx) = slot {
                 let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
                 let raw_dy = self.scroll_y - old_scroll_y;
+                let cur_elem = elem_scroll_snapshot(&self.elem_scroll_y);
+                let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
                 let dy = raw_dy.round() as i32;
                 let max_shift = (vp_h * 3) / 4;
                 // A GPU-promoted video punches a transparent hole into the CPU frame;
@@ -3593,7 +3744,7 @@ impl Tab {
                     };
                 let vp_area = (vp_w as u64) * (vp_h as u64);
 
-                if dy == 0 && !hover_dirty_nodes.is_empty() && raw_dy.abs() < 1e-3 {
+                if dy == 0 && !hover_dirty_nodes.is_empty() && raw_dy.abs() < 1e-3 && !elem_changed {
                     // Localized pure-hover clipped repaint (<2 ms on Wikipedia) without
                     // disturbing `retained_scroll_bufs`.
                     let mut dirty_rects: Vec<Rect> = Vec::with_capacity(hover_dirty_nodes.len());
@@ -3650,17 +3801,120 @@ impl Tab {
                                 );
                             }
                             js.record_paint();
+                            self.scroll_blit_hits += 1;
                             return false;
                         }
                     }
+                } else if dy == 0 && raw_dy.abs() < 1e-3 && elem_changed {
+                    // Inner (overflow:auto/scroll) container scrolled without moving
+                    // the document: repaint only the container's scrollport rect
+                    // clipped into the clean retained buffer (no full-page repaint
+                    // and no layout recomputation).
+                    let sx = self.scroll_x / scale;
+                    let sy = self.scroll_y / scale;
+                    let mut dirty_rects: Vec<Rect> = Vec::new();
+                    let mut all_resolved = true;
+                    let mut changed_ids: Vec<NodeId> = Vec::new();
+                    for &(id, new_y) in &cur_elem {
+                        let old_y = self
+                            .retained_scroll_bufs[slot_idx]
+                            .elem_scroll
+                            .iter()
+                            .find(|(i, _)| *i == id)
+                            .map(|(_, v)| *v)
+                            .unwrap_or(0.0);
+                        if (new_y - old_y).abs() > 0.01 {
+                            changed_ids.push(id);
+                        }
+                    }
+                    for &(id, old_y) in &self.retained_scroll_bufs[slot_idx].elem_scroll {
+                        if old_y.abs() > 0.01 && !cur_elem.iter().any(|(i, _)| *i == id) {
+                            changed_ids.push(id);
+                        }
+                    }
+                    for &id in &changed_ids {
+                        match layout.scrollport_viewport_rect(id, sx, sy, Some(&self.elem_scroll_y)) {
+                            Some(r) if r.width > 0.0 && r.height > 0.0 => push_clamped(
+                                &mut dirty_rects,
+                                vp_rect.x + r.x * scale,
+                                vp_rect.y + r.y * scale,
+                                vp_rect.x + r.right() * scale,
+                                vp_rect.y + r.bottom() * scale,
+                            ),
+                            Some(_) => {}
+                            None => {
+                                all_resolved = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_resolved {
+                        for &nid in &hover_dirty_nodes {
+                            match layout.node_viewport_rect(nid, sx, sy, Some(&self.elem_scroll_y)) {
+                                Some(vr) if vr.width > 0.0 && vr.height > 0.0 => push_clamped(
+                                    &mut dirty_rects,
+                                    vp_rect.x + vr.x * scale - 6.0,
+                                    vp_rect.y + vr.y * scale - 6.0,
+                                    vp_rect.x + vr.right() * scale + 6.0,
+                                    vp_rect.y + vr.bottom() * scale + 6.0,
+                                ),
+                                Some(_) => {}
+                                None => {
+                                    all_resolved = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_resolved {
+                        let merged = merge_dirty_rects(dirty_rects);
+                        for dr in merged {
+                            paint_webpage_clipped(
+                                painter,
+                                &mut js.fonts,
+                                PaintWebpageParams {
+                                    doc: &js.doc,
+                                    layout,
+                                    styles: &self.styles,
+                                    images: &self.images,
+                                    svg_cache: &mut self.svg_cache,
+                                    frame_surfaces: Some(&self.frames.surfaces),
+                                    viewport_rect: vp_rect,
+                                    scroll_x: self.scroll_x,
+                                    scroll_y: self.scroll_y,
+                                    zoom: self.zoom,
+                                    focused_node: self.interaction.focused,
+                                    caret_visible: eff_caret,
+                                    search_matches: &self.search_matches,
+                                    active_match_idx: self.active_match,
+                                    selection_rects: &self.sel_rects,
+                                    inspected_node: self.inspected_node,
+                                    elem_scroll_y: Some(&self.elem_scroll_y),
+                                },
+                                Some(dr),
+                            );
+                        }
+                        self.retained_scroll_bufs[slot_idx].elem_scroll = cur_elem.clone();
+                        if let Some(fs) = layout.fixed_and_sticky_viewport_rects(
+                            self.scroll_x / scale,
+                            self.scroll_y / scale,
+                            Some(&self.elem_scroll_y),
+                        ) {
+                            self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = fs;
+                        }
+                        js.record_paint();
+                        self.scroll_blit_hits += 1;
+                        return false;
+                    }
                 } else if dy != 0
+                    && !elem_changed
                     && video_matches_scroll
                     && dy.abs() <= max_shift
                     && (raw_dy - dy as f32).abs() < 1e-3
                     && let Some(new_fs) = layout.fixed_and_sticky_viewport_rects(
                         self.scroll_x / scale,
                         self.scroll_y / scale,
-                        None,
+                        Some(&self.elem_scroll_y),
                     )
                 {
                     let mut dirty_rects: Vec<Rect> = Vec::with_capacity(
@@ -3784,6 +4038,7 @@ impl Tab {
                             self.retained_scroll_bufs[slot_idx].scroll_y = self.scroll_y;
                             self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = new_fs;
                             js.record_paint();
+                            self.scroll_blit_hits += 1;
                             return false;
                         }
                     }
@@ -3820,7 +4075,6 @@ impl Tab {
             if effective_dirty.is_none()
                 && exact_vp
                 && !self.has_fixed_bg
-                && self.elem_scroll_y.is_empty()
                 && self.frames.surfaces.is_empty()
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
@@ -3828,7 +4082,7 @@ impl Tab {
                 && let Some(fs_rects) = layout.fixed_and_sticky_viewport_rects(
                     self.scroll_x / scale,
                     self.scroll_y / scale,
-                    None,
+                    Some(&self.elem_scroll_y),
                 )
             {
                 let entry = RetainedScrollBuf {
@@ -3853,6 +4107,7 @@ impl Tab {
                     caret_visible: eff_caret,
                     scroll_x_bits: self.scroll_x.to_bits(),
                     scroll_y: self.scroll_y,
+                    elem_scroll: elem_scroll_snapshot(&self.elem_scroll_y),
                     fixed_sticky_rects: fs_rects,
                 };
                 if let Some(pos) = self
@@ -4868,4 +5123,113 @@ mod scroll_blit_tests {
         ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
         assert_eq!(fast_p.pixels, ref_p.pixels, "localized hover repaint must pixel-match full paint");
     }
+    #[test]
+    fn scroll_blit_with_filtered_fixed_header_matches_full_paint() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>            html,body{margin:0;padding:0;background:#eef2f7;}            .hdr{position:fixed;top:0;left:0;right:0;height:42px;background:#1e3a8a;color:#fff;z-index:10;                 filter:blur(1.5px) drop-shadow(0 3px 4px rgba(0,0,0,0.5));}            .sec{padding:70px 14px 14px 14px;}            .card{height:52px;margin:9px 0;background:#fff;border:1px solid #cbd5e1;border-radius:7px;}            </style></head><body>            <div class='hdr'>Filtered Header</div>
+<div class='sec'>",
+        );
+        for i in 0..28 {
+            html.push_str(&format!("<div class='card'>Filtered row {i}</div>"));
+        }
+        html.push_str("</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/filter-scroll").unwrap();
+        let mut fast = Tab::empty(20, url.clone(), http.clone(), &storage, 420.0, 320.0);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut reference = Tab::empty(21, url.clone(), http, &storage, 420.0, 320.0);
+        reference.install_html_document(url, html, None, None, &mut storage);
+        let vp = Rect { x: 0.0, y: 0.0, width: 420.0, height: 320.0 };
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(420, 320);
+        let mut ref_p = Painter::new(420, 320);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        reference.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+        let epoch0 = fast.paint_epoch;
+        let hits0 = fast.scroll_blit_hits;
+        for (step, dy) in [64.0f32, 96.0, 80.0, -72.0, -110.0].into_iter().enumerate() {
+            fast.scroll_by(0.0, dy);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_by(0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(fast.paint_epoch, epoch0, "filter bailout must not force full repaint at step {step}");
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits0 + step as u64 + 1,
+                "expected retained scroll-blit hit at step {step}"
+            );
+            assert_eq!(fast_p.pixels, ref_p.pixels, "filtered fixed header scroll-blit mismatch at step {step}");
+        }
+    }
+
+    #[test]
+    fn inner_scroll_fast_path_matches_full_paint_and_preserves_doc_blit() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>            html,body{margin:0;padding:0;background:#f8fafc;}            .hdr{position:fixed;top:0;left:0;right:0;height:38px;background:#0f766e;color:#fff;z-index:20;}            #sc{position:relative;margin:56px 0 0 30px;width:250px;height:170px;overflow-y:auto;                padding:8px;border:2px solid #334155;border-radius:12px;background:linear-gradient(180deg,#f1f5f9,#e2e8f0);}            .row{height:34px;margin:4px 0;background:#fff;border:1px solid #94a3b8;}            .tall{height:1200px;}            .overlay{position:fixed;right:8px;top:70px;width:90px;height:60px;background:#f59e0b;z-index:30;}            </style></head><body>            <div class='hdr'>Header</div><div class='overlay'>Overlay</div>            <div id='sc'>",
+        );
+        for i in 0..30 {
+            html.push_str(&format!("<div class='row'>Inner <b>row {i}</b></div>"));
+        }
+        html.push_str("</div><div class='tall'>Page tail</div></body></html>");
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/inner-scroll").unwrap();
+        let mut fast = Tab::empty(30, url.clone(), http.clone(), &storage, 420.0, 320.0);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut reference = Tab::empty(31, url.clone(), http, &storage, 420.0, 320.0);
+        reference.install_html_document(url, html, None, None, &mut storage);
+        let vp = Rect { x: 0.0, y: 0.0, width: 420.0, height: 320.0 };
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(420, 320);
+        let mut ref_p = Painter::new(420, 320);
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        reference.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+        let epoch0 = fast.paint_epoch;
+        let hits = fast.scroll_blit_hits;
+        let sc_id = fast.doc().unwrap().get_element_by_id("sc").unwrap();
+        assert_eq!(
+            fast.layout.as_ref().unwrap().node_bounds.get(&sc_id).map(|r| (r.x, r.y, r.width, r.height)),
+            Some((30.0, 56.0, 270.0, 190.0)),
+            "test fixture scroller geometry changed"
+        );
+        // Scroll the inner container with the wheel at a point inside its scrollport.
+        for (step, dy) in [70.0f32, 95.0, -60.0].into_iter().enumerate() {
+            fast.scroll_at(vp, 120.0, 140.0, 0.0, dy);
+            assert!(fast.elem_scroll_y.contains_key(&sc_id), "wheel must target the inner scroller at step {step}");
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_at(vp, 120.0, 140.0, 0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(fast.elem_scroll_y, reference.elem_scroll_y);
+            assert_eq!(fast.paint_epoch, epoch0, "inner scroll must not invalidate retained buffer at step {step}");
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits + step as u64 + 1,
+                "inner scroll should use clipped retained repaint at step {step}"
+            );
+            assert_eq!(fast_p.pixels, ref_p.pixels, "inner scroll clipped repaint mismatch at step {step}");
+        }
+        // Document scroll while an inner scroll offset is active must still use the
+        // retained viewport blit with the correct fixed/sticky rects.
+        for (step, dy) in [110.0f32, 90.0, -80.0].into_iter().enumerate() {
+            fast.scroll_by(0.0, dy);
+            fast.paint(&mut fast_p, &mut fonts, vp, false);
+            reference.scroll_by(0.0, dy);
+            reference.bump_paint_epoch();
+            reference.paint(&mut ref_p, &mut fonts, vp, false);
+            assert_eq!(fast.scroll_y, reference.scroll_y);
+            assert_eq!(fast.paint_epoch, epoch0, "doc scroll with inner offset must stay on retained buffer at step {step}");
+            assert_eq!(
+                fast.scroll_blit_hits,
+                hits + 3 + step as u64 + 1,
+                "doc scroll should use retained blit with active inner offset at step {step}"
+            );
+            assert_eq!(fast_p.pixels, ref_p.pixels, "doc scroll with inner offset mismatch at step {step}");
+        }
+    }
+
 }

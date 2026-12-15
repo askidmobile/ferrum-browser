@@ -894,14 +894,16 @@ impl Client {
             let mut state = self.pipe.lock();
             if !state.closed {
                 let now = Instant::now();
-                let need_tick = if tab.is_loading() {
-                    true
+                let interval = if tab.is_loading() {
+                    12
                 } else if self.busy {
-                    now.duration_since(self.last_tick) >= Duration::from_millis(4)
+                    16
+                } else if state.view.visible {
+                    100
                 } else {
-                    let interval = if state.view.visible { 100 } else { 250 };
-                    now.duration_since(self.last_tick) >= Duration::from_millis(interval)
+                    250
                 };
+                let need_tick = now.duration_since(self.last_tick) >= Duration::from_millis(interval);
                 if need_tick {
                     state.tick = true;
                     self.last_tick = now;
@@ -1099,6 +1101,7 @@ struct Renderer {
     /// `(player_id, dst_rect, clip_rect, serial)` for the decoupled GPU video pump.
     #[cfg(windows)]
     video_target: Option<(u64, Rect, Rect, u64)>,
+    last_scroll_input: Option<Instant>,
 }
 impl Renderer {
     fn new(
@@ -1130,6 +1133,7 @@ impl Renderer {
             had_video_overlay: false,
             #[cfg(windows)]
             video_target: None,
+            last_scroll_input: None,
         }
     }
     fn attach_media_waker(&mut self) {
@@ -1170,6 +1174,10 @@ impl Renderer {
             version,
             serial,
         } = work;
+        let has_scroll_input = input
+            .iter()
+            .any(|ev| matches!(ev, Input::Wheel(..) | Input::Scroll(..)));
+        let has_task_input = input.iter().any(|ev| matches!(ev, Input::Task(..)));
         let changed = self.last.is_none_or(|prev| {
             let mut a = prev;
             let mut b = view;
@@ -1235,6 +1243,17 @@ impl Renderer {
         if version != self.pipe.interrupt.version() {
             return;
         }
+        if has_scroll_input {
+            self.last_scroll_input = Some(std::time::Instant::now());
+        }
+        // While a wheel/scroll gesture is active, skip the heavy page JS tick so
+        // scroll frames are produced immediately; non-transient input commands
+        // (clicks, keys, navigation) still run the full tick.
+        let scroll_gesture = !has_task_input
+            && (has_scroll_input
+                || self
+                    .last_scroll_input
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(300)));
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -1244,7 +1263,12 @@ impl Renderer {
         }
         self.attach_media_waker();
         let tab = &mut self.tab;
-        match tab.tick(&mut self.store) {
+        let tick_action = if scroll_gesture {
+            tab.tick_input(&mut self.store)
+        } else {
+            tab.tick(&mut self.store)
+        };
+        match tick_action {
             TabAction::OpenNewTab(url) => opened.push_back((url, false)),
             TabAction::TitleOrUrlChanged => report = true,
             _ => {}
