@@ -448,9 +448,25 @@ impl HttpClient {
             } else {
                 self
             };
-            let mut resp = match &script {
-                Some(policy) => policy.send_hop(client, &req, start)?,
-                None => client.send_single(&req, start)?,
+            let mut refused_retries = 0u8;
+            let mut resp = loop {
+                let result = match &script {
+                    Some(policy) => policy.send_hop(client, &req, start),
+                    None => client.send_single(&req, start),
+                };
+                match result {
+                    Ok(resp) => break resp,
+                    // RFC 9113 §8.7: REFUSED_STREAM means the request was not
+                    // processed and may be safely retried, even for POST.
+                    Err(err)
+                        if refused_retries < 2
+                            && !req.stream_body
+                            && err.contains("HTTP/2 stream reset (7)") =>
+                    {
+                        refused_retries += 1;
+                    }
+                    Err(err) => return Err(err),
+                }
             };
 
             // Handle HTTP Redirects (`301`, `302`, `303`, `307`, `308`) with strict security checks

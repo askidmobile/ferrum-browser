@@ -432,6 +432,27 @@ fn beacon_shares_post_and_csp_policy_and_observes_keepalive_limit() {
 }
 
 #[test]
+fn keepalive_requests_queue_when_all_concurrency_slots_are_busy() {
+    let (base, handle) = server(8, |req| {
+        assert!(req.starts_with("POST /ka?"));
+        thread::sleep(Duration::from_millis(120));
+        response("200 OK", "Content-Type: text/plain\r\n", "ok")
+    });
+    let mut rt = runtime(&base);
+    rt.eval_script(r#"
+        var ok = 0, errors = [];
+        for (let i = 0; i < 8; i++) {
+            fetch('/ka?i=' + i, {method: 'POST', keepalive: true, body: 'x'})
+                .then(r => { if (r.status === 200) ok++; }, e => errors.push(String(e)));
+        }
+    "#).unwrap();
+    wait(&mut rt);
+    handle.join().unwrap();
+    assert_eq!(eval(&mut rt, "ok"), "8");
+    assert_eq!(eval(&mut rt, "errors.join('|')"), "");
+}
+
+#[test]
 fn empty_post_and_put_send_a_single_zero_length_and_get_omits_it() {
     let (base, task) = server(4, |req| {
         let headers = req

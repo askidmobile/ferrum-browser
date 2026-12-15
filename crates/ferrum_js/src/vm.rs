@@ -1780,6 +1780,7 @@ impl JsRuntime {
         ran_any |= crate::performance::tick(self);
         ran_any |= self.run_cleanups();
         ran_any |= self.run_idle(now);
+        ran_any |= timers::pump_ready_tasks(self);
         if ran_any {
             self.drain_microtasks();
             self.maybe_collect_garbage();

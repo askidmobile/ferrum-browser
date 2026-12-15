@@ -192,6 +192,8 @@ pub(crate) fn enqueue(
     let start = Instant::now();
     // Keepalive jobs handed to the global worker queue may survive the page.
     // Refuse excess jobs instead of losing them in a departing page's queue.
+    // The keepalive limit is a 64 KiB *body* quota: concurrency slots are
+    // handled by the queue, not a reason to reject the request.
     let keepalive_bytes = req.keepalive.then(|| req.body.as_ref().map_or(0, Vec::len));
     if let Some(n) = keepalive_bytes {
         let queued: usize = rt
@@ -200,7 +202,7 @@ pub(crate) fn enqueue(
             .values()
             .filter_map(|p| p.keepalive_bytes)
             .sum();
-        if n.saturating_add(queued) > 65536 || rt.requests.active >= MAX_RUNNING {
+        if n.saturating_add(queued) > 65536 {
             return Err("TypeError: Keepalive quota exceeded".into());
         }
     }

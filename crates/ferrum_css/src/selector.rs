@@ -1136,6 +1136,28 @@ fn query_matches(
     })
 }
 
+/// Fast path for `:scope > ...` selector lists: only direct children can
+/// match, so avoid walking every descendant of a large subtree. Site
+/// hydration code queries `:scope > [data-apiary]` once per widget.
+fn scope_direct_children(list: &[ComplexSelector]) -> bool {
+    !list.is_empty()
+        && list.iter().all(|selector| {
+            selector.pseudo_element.is_none()
+                && selector.parts.len() == 2
+                && selector.combinators.as_slice() == [Combinator::Child]
+                && {
+                    let first = &selector.parts[0];
+                    first.tag.is_none()
+                        && first.id.is_none()
+                        && !first.universal
+                        && first.classes.is_empty()
+                        && first.attrs.is_empty()
+                        && first.pseudos.len() == 1
+                        && matches!(first.pseudos[0], PseudoClass::Scope)
+                }
+        })
+}
+
 pub fn query_selector(
     doc: &Document,
     root: NodeId,
@@ -1173,6 +1195,14 @@ impl InteractionState {
     ) -> Result<Option<NodeId>, String> {
         let list = parse_selector_list(selector_str)?;
         let scope = query_scope(doc, root);
+        if scope_direct_children(&list) {
+            for id in doc.child_ids(root) {
+                if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
+                    return Ok(Some(id));
+                }
+            }
+            return Ok(None);
+        }
         for id in doc.descendant_ids(root) {
             if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
                 return Ok(Some(id));
@@ -1190,6 +1220,14 @@ impl InteractionState {
         let list = parse_selector_list(selector_str)?;
         let mut out = Vec::new();
         let scope = query_scope(doc, root);
+        if scope_direct_children(&list) {
+            for id in doc.child_ids(root) {
+                if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
+                    out.push(id);
+                }
+            }
+            return Ok(out);
+        }
         for id in doc.descendant_ids(root) {
             if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
                 out.push(id);

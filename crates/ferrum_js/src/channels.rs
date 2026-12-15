@@ -286,15 +286,11 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     }
     let mut ran = false;
     let start = rt.now_ms();
-    let initial = rt
-        .channels
-        .inbox
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .queue
-        .len();
     let mut offset = 0;
-    for _ in 0..initial.min(MAX_TASKS) {
+    // A message handler can post the next task for its scheduler (React and
+    // site schedulers do this). Drain newly queued messages too while the
+    // 16 ms turn budget allows instead of deferring each hop to the next frame.
+    for _ in 0..MAX_TASKS {
         let m = {
             let mut inbox = rt.channels.inbox.lock().unwrap_or_else(|e| e.into_inner());
             let Some(item) = inbox.queue.get(offset) else {
