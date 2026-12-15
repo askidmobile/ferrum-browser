@@ -49,8 +49,15 @@ impl IndexCache {
         if let Some(u) = s.raw_units() {
             return u.get(i).copied();
         }
-        if i >= s.len() {
+        let len = s.len();
+        if i >= len {
             return None;
+        }
+        // UTF-8 and UTF-16 lengths are equal only for ASCII. Long strings
+        // store their UTF-16 length, so this check is O(1) and avoids both
+        // the unit cache lookup and re-scanning bytes on every charCodeAt.
+        if s.utf16_len() == len {
+            return Some(s.as_bytes()[i] as u16);
         }
         if !Self::cacheable(s) {
             return s.encode_utf16().nth(i);
@@ -63,6 +70,9 @@ impl IndexCache {
     pub(super) fn substring(&mut self, s: &JsString, start: usize, end: usize) -> JsString {
         if let Some(u) = s.raw_units() {
             return JsString::from_units(&u[start..end]);
+        }
+        if s.utf16_len() == s.len() {
+            return JsString::from(&s[start..end]);
         }
         if let Some(units) = self.units(s) {
             return JsString::from_units(&units[start..end]);

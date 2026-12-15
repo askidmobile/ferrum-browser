@@ -731,6 +731,74 @@ mod tests {
     }
 
     #[test]
+    fn test_join_dense_fast_path_semantics() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            out.push([1, "a", true, null, undefined, 2.5, ""].join("-"));
+            out.push([1, 2, 3].join());
+            out.push([].join("|"));
+            out.push(new Array(3).join("x"));
+            out.push([1, , 3].join(","));
+            out.push(["😀", "é", "x"].join("|"));
+
+            var extra = [1, 2, 3];
+            extra.note = "kept";
+            out.push(extra.join("|"));
+
+            var mutated = [1, 2];
+            mutated[0] = { toString() { mutated[1] = "changed"; return "first"; } };
+            out.push(mutated.join("-"));
+
+            var getter = ["a"];
+            Object.defineProperty(getter, "1", {
+                get() { getter.push("pushed"); return "b"; },
+                enumerable: true,
+                configurable: true
+            });
+            getter.push("c");
+            out.push(getter.join(","));
+            out.push(getter.length);
+
+            var cyclic = [1];
+            cyclic.push(cyclic);
+            out.push(cyclic.join(","));
+
+            var nested = [1, [2, 3], 4];
+            out.push(nested.join(","));
+
+            out.push("ok");
+            out.join(";");
+        "#;
+        let res = rt.eval_script(script).expect("join semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "1-a-true---2.5-;1,2,3;;xx;1,,3;😀|é|x;1|2|3;first-changed;a,b,c;4;1,;1,2,3,4;ok"
+        );
+    }
+
+    #[test]
+    fn test_map_set_order_and_fxhash_table() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var m = new Map([["a", 1], ["b", 2]]);
+            m.set("a", 3);
+            var keys1 = Array.from(m.keys()).join(",");
+            var vals1 = Array.from(m.values()).join(",");
+            m.delete("b");
+            m.set("c", 4);
+            var entries = Array.from(m.entries()).map(function(e) { return e[0] + ":" + e[1]; }).join(",");
+            var s = new Set([1, 2, 3]);
+            s.delete(2);
+            s.add(2);
+            var order = Array.from(s.values()).join(",");
+            [keys1, vals1, entries, order].join("|");
+        "#;
+        let res = rt.eval_script(script).expect("Map/Set table semantics");
+        assert_eq!(rt.val_to_string(&res), "a,b|3,2|a:3,c:4|1,3,2");
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

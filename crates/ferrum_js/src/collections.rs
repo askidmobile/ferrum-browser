@@ -134,12 +134,16 @@ impl Collection {
         Some(wrap_dom_node(rt, *id))
     }
 
+    pub(crate) fn at(&self, rt: &mut JsRuntime, i: usize) -> Option<JsVal> {
+        self.list(&rt.doc).get(i).map(|&id| wrap_dom_node(rt, id))
+    }
+
     pub(crate) fn get(&self, rt: &mut JsRuntime, key: &str) -> Option<JsVal> {
         if key == "length" {
             return Some(JsVal::Number(self.list(&rt.doc).len() as f64));
         }
         if let Some(i) = crate::vm::array::index(key) {
-            return self.list(&rt.doc).get(i).map(|&id| wrap_dom_node(rt, id));
+            return self.at(rt, i);
         }
         if key == "value" && matches!(&self.source, Source::NamedControls(_)) {
             let ids = self.list(&rt.doc);

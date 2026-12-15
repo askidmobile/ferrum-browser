@@ -202,7 +202,7 @@ pub struct JsRuntime {
     pub visual_viewport: Option<ObjId>,
     pub scroll_pos: (f32, f32),
 
-    pub dom_wrappers: HashMap<NodeId, ObjId>,
+    pub dom_wrappers: FxHashMap<NodeId, ObjId>,
     pub(crate) style_sheets: FxHashMap<NodeId, ObjId>,
     pub(crate) attribute_maps: FxHashMap<NodeId, ObjId>,
     pub(crate) dom_collections: FxHashMap<(NodeId, &'static str), ObjId>,
@@ -233,9 +233,9 @@ pub struct JsRuntime {
     pub(crate) queries:crate::media_query::Queries,
     pub(crate) animations: crate::animations::State,
     pub(crate) reads: VecDeque<crate::file_reader::Read>,
-    pub node_listeners: HashMap<(NodeId, String), Vec<crate::events::Listener>>,
-    pub doc_listeners: HashMap<String, Vec<crate::events::Listener>>,
-    pub win_listeners: HashMap<String, Vec<crate::events::Listener>>,
+    pub node_listeners: FxHashMap<(NodeId, String), Vec<crate::events::Listener>>,
+    pub doc_listeners: FxHashMap<String, Vec<crate::events::Listener>>,
+    pub win_listeners: FxHashMap<String, Vec<crate::events::Listener>>,
 
     microtasks: VecDeque<Job>,
     draining: bool,
@@ -452,7 +452,7 @@ impl JsRuntime {
                 .unwrap_or((1920.0, 1080.0, 1920.0, 1040.0)),
             visual_viewport: None,
             scroll_pos: (0.0, 0.0),
-            dom_wrappers: HashMap::new(),
+            dom_wrappers: fx_hash_map(),
             style_sheets: fx_hash_map(),
             attribute_maps: fx_hash_map(),
             dom_collections: fx_hash_map(),
@@ -483,9 +483,9 @@ impl JsRuntime {
             reads: Default::default(),
             events: crate::events::State::default(),
             trusted: crate::trusted::State::default(),
-            node_listeners: HashMap::new(),
-            doc_listeners: HashMap::new(),
-            win_listeners: HashMap::new(),
+            node_listeners: fx_hash_map(),
+            doc_listeners: fx_hash_map(),
+            win_listeners: fx_hash_map(),
             microtasks: VecDeque::new(),
             draining: false,
             cleanups: VecDeque::new(),
@@ -1378,6 +1378,10 @@ impl JsRuntime {
                                     return Ok(items[i].clone()),
                             ObjectKind::TypedArray {kind,view} => {
                                 return Ok(view.buffer.indexed(*kind,view.byte_offset,view.byte_length,i));
+                            }
+                            ObjectKind::NodeCollection(c) if o.props.is_empty() => {
+                                let c=c.clone();
+                                if let Some(v)=c.at(self,i) { return Ok(v); }
                             }
                             _=>{}
                         }

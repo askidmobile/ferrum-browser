@@ -35,8 +35,12 @@ impl Hash for Key {
 
 #[derive(Default, Clone)]
 pub struct Table {
-    entries: HashMap<Key, (u64, JsVal)>,
-    order: BTreeMap<u64, JsVal>,
+    // FxHash avoids SipHash overhead for the very common string-keyed
+    // Map/Set lookups. `order` mirrors `entries` in insertion order so
+    // iteration never hashes keys; it stores the same (key, value) pair
+    // as `entries` to keep updates in both indexes consistent.
+    entries: FxHashMap<Key, (u64, JsVal)>,
+    order: BTreeMap<u64, (JsVal, JsVal)>,
     next: u64,
 }
 impl Table {
@@ -44,16 +48,14 @@ impl Table {
         self.entries.len()
     }
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&JsVal, &JsVal)> {
-        self.order
-            .values()
-            .map(|k| (k, &self.entries[&Key(k.clone())].1))
+        self.order.values().map(|(k, v)| (k, v))
     }
     fn get(&self, key: &JsVal) -> Option<JsVal> {
         self.entries.get(&Key(key.clone())).map(|(_, v)| v.clone())
     }
     fn advance(&self, cursor: u64) -> Option<(u64, JsVal, JsVal)> {
-        let (&seq, k) = self.order.range(cursor..).next()?;
-        Some((seq + 1, k.clone(), self.get(k)?))
+        let (&seq, (k, v)) = self.order.range(cursor..).next()?;
+        Some((seq + 1, k.clone(), v.clone()))
     }
     fn remove(&mut self, k: JsVal) -> bool {
         if let Some((seq, _)) = self.entries.remove(&Key(k)) {
@@ -65,13 +67,18 @@ impl Table {
     }
     fn insert(&mut self, key: JsVal, value: JsVal) {
         let key = canonical(key);
-        let entry = self.entries.entry(Key(key.clone())).or_insert_with(|| {
-            let seq = self.next;
-            self.next += 1;
-            self.order.insert(seq, key);
-            (seq, JsVal::Undefined)
-        });
-        entry.1 = value;
+        let map_key = Key(key.clone());
+        if let Some((seq, old)) = self.entries.get_mut(&map_key) {
+            *old = value.clone();
+            if let Some(entry) = self.order.get_mut(&*seq) {
+                entry.1 = value;
+            }
+            return;
+        }
+        let seq = self.next;
+        self.next += 1;
+        self.entries.insert(map_key, (seq, value.clone()));
+        self.order.insert(seq, (key, value));
     }
     pub(super) fn prune(&mut self, live: &[bool]) {
         self.entries.retain(|key, (idx, _)| {
