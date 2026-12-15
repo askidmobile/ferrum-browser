@@ -883,6 +883,48 @@ impl LayoutTree {
         })
     }
 
+    /// Returns the viewport CSS-pixel padding-box rect of an overflow-clipped
+    /// scroll container at `(scroll_x, scroll_y, elem_scroll_y)`. This is the
+    /// region whose pixels change when that container's own scroll offset moves.
+    pub fn scrollport_viewport_rect(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+    ) -> Option<Rect> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let sn = self.static_nodes.get(index)?;
+        if !sn.has_overflow_hidden {
+            return None;
+        }
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let it = placed.item(index);
+        if it.opacity <= 0.002 || it.clip.width <= 0.0 || it.clip.height <= 0.0 {
+            return None;
+        }
+        let mut r = sn.padding_box;
+        r.x -= it.x_scroll;
+        r.y -= it.y_scroll;
+        let r = mapped(r, it.world);
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return None;
+        }
+        let x0 = (r.x - 2.0).max(0.0);
+        let y0 = (r.y - 2.0).max(0.0);
+        let x1 = (r.x + r.width + 2.0).min(self.viewport_width);
+        let y1 = (r.y + r.height + 2.0).min(self.viewport_height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
     /// Returns `true` when any node in the layout tree uses `background-attachment: fixed`,
     /// which cannot be shifted with a pure vertical scroll-blit.
     pub fn has_fixed_background(&self) -> bool {
