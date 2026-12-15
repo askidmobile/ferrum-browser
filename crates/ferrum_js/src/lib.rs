@@ -1033,6 +1033,43 @@ mod tests {
     }
 
     #[test]
+    fn test_tiny_functions_native_fast_path_and_ascii_join() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            function noop() {}
+            out.push(String(noop()));
+            function side(x) { sideResult = x + 1; }
+            var sideReturn = side(4);
+            out.push(String(sideReturn));
+            out.push(sideResult);
+            function mk(y) { return function() { return y; }; }
+            var getter = mk(7);
+            out.push(getter());
+            var calls = 0;
+            function touch(x) { calls += x; }
+            touch(3);
+            out.push(calls);
+            var ev = eval;
+            out.push(ev("2+3"));
+            out.push(parseInt("42"));
+            var threw = false;
+            try { Map(); } catch (e) { threw = /requires new/.test(String(e)); }
+            out.push(threw);
+            out.push(["a", "b", "c"].join("|"));
+            out.push(["", "", ""].join("-"));
+            out.push(["a", "b"].join(""));
+            out.push(["é", "b"].join("-"));
+            out.join(";");
+        "#;
+        let res = rt.eval_script(script).expect("tiny functions and native dispatch");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "undefined;undefined;5;7;3;5;42;true;a|b|c;--;ab;é-b"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

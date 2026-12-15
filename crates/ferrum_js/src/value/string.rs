@@ -139,6 +139,27 @@ impl JsString {
         }
     }
 }
+impl JsString {
+    /// If this string is valid ASCII (UTF-16 length equals byte length),
+    /// return its length without rescanning long shared buffers.
+    #[inline]
+    pub(crate) fn ascii_len(&self) -> Option<usize> {
+        match &self.0 {
+            Storage::Short(..) => self.is_ascii().then(|| self.len()),
+            Storage::Long(n, _) => (*n as usize == self.len()).then(|| self.len()),
+            Storage::Wide(_) => None,
+        }
+    }
+    /// Build from a String already known to contain only ASCII bytes.
+    pub(crate) fn from_ascii_owned(s: String) -> Self {
+        if s.len() <= INLINE {
+            Self::short(&s)
+        } else {
+            Self(Storage::Long(s.len() as u32, Arc::new(s)))
+        }
+    }
+}
+
 impl From<String> for JsString {
     fn from(s: String) -> Self {
         if s.len() <= INLINE {
@@ -161,9 +182,13 @@ impl Deref for JsString {
     type Target = str;
     fn deref(&self) -> &str {
         match &self.0 {
-            Storage::Short(n, b) => {
-                std::str::from_utf8(&b[..*n as usize]).expect("short string starts as UTF-8")
-            }
+            // `short` and every mutating path only write bytes sourced from
+            // valid `&str`/`String` values, so the inline slice is always
+            // valid UTF-8. Skipping re-validation matters because every
+            // short string deref otherwise scans its bytes.
+            Storage::Short(n, b) => unsafe {
+                std::str::from_utf8_unchecked(&b[..*n as usize])
+            },
             Storage::Long(_, s) => s,
             Storage::Wide(s) => &s.0,
         }

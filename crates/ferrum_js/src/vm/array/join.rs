@@ -77,6 +77,72 @@ fn dense_join(
             return Ok(None);
         }
     }
+    // Fast path for the common case of a dense array of ASCII strings with
+    // an ASCII separator: compute the exact output size in one validation
+    // pass, then copy into a single pre-sized string.
+    if separator.ascii_len().is_some() {
+        enum AsciiStep {
+            Done(JsVal),
+            Fallback,
+            Overflow,
+        }
+        let step = {
+            let o = &rt.heap[id.0];
+            let ObjectKind::Array(items) = &o.kind else {
+                return Ok(None);
+            };
+            let sep_bytes = separator.len();
+            let mut total = sep_bytes.saturating_mul(len.saturating_sub(1));
+            let mut all_ascii = true;
+            for slot in items {
+                match slot {
+                    JsVal::Str(s) => {
+                        if let Some(n) = s.ascii_len() {
+                            total = match total.checked_add(n) {
+                                Some(v) => v,
+                                None => {
+                                    all_ascii = false;
+                                    break;
+                                }
+                            };
+                        } else {
+                            all_ascii = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        all_ascii = false;
+                        break;
+                    }
+                }
+            }
+            if all_ascii {
+                if total > MAX_CONCAT {
+                    AsciiStep::Overflow
+                } else {
+                    let mut text = String::with_capacity(total);
+                    for (i, slot) in items.iter().enumerate() {
+                        if i > 0 {
+                            text.push_str(separator);
+                        }
+                        if let JsVal::Str(s) = slot {
+                            text.push_str(s);
+                        }
+                    }
+                    AsciiStep::Done(JsVal::Str(JsString::from_ascii_owned(text)))
+                }
+            } else {
+                AsciiStep::Fallback
+            }
+        };
+        match step {
+            AsciiStep::Done(value) => return Ok(Some(value)),
+            AsciiStep::Fallback => {}
+            AsciiStep::Overflow => {
+                return Err(rt.throw_str("RangeError: invalid string length"));
+            }
+        }
+    }
     let mut out = Builder::default();
     let mut first = true;
     let mut i = 0usize;
