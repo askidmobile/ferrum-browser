@@ -1172,6 +1172,39 @@ mod tests {
     }
 
     #[test]
+    fn test_for_of_bindings_and_deep_postfix_chains() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var total = 0;
+            for (var v of [1, 2, 3, 4]) total += v;
+            out.push(total, v);
+            var fns = [];
+            for (let x of [5, 6, 7]) fns.push(function() { return x; });
+            out.push(fns.map(function(f) { return f(); }).join(","));
+            var pairs = 0;
+            for (const [a, b] of [[1, 2], [3, 4]]) pairs += a * 10 + b;
+            out.push(pairs);
+            var obj = { f: function() { return obj; } };
+            var cur = obj;
+            var chain = obj;
+            for (var i = 0; i < 120; i++) chain = chain.f();
+            out.push(chain === obj);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("for-of bindings");
+        assert_eq!(rt.val_to_string(&res), "10|4|5,6,7|46|true");
+
+        let mut deep = String::from("var o={}; o.x=o; var r=o");
+        for _ in 0..1200 {
+            deep.push_str(".x");
+        }
+        deep.push_str("; r=o===r; r;");
+        let res = rt.eval_script(&deep).expect("deep member chain");
+        assert_eq!(rt.val_to_string(&res), "true");
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

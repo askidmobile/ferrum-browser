@@ -4249,23 +4249,42 @@ impl JsRuntime {
                 };
                 key
             };
+            let binding = var_kind.filter(|k| *k != VarKind::Var);
+            let simple = if let BindingPattern::Ident(name) = pattern
+                && matches!(binding, None | Some(VarKind::Let | VarKind::Const))
+            {
+                Some(name.as_str())
+            } else {
+                None
+            };
             let iter_env = if let Some(e) = shared_env {
-                self.predeclare(pattern, e);
+                if simple.is_none() {
+                    self.predeclare(pattern, e);
+                }
                 e
             } else if lexical {
                 let e = self.alloc_temp_env(Some(env));
                 if is_of {
                     self.envs[e.0].tail_calls = false;
                 }
-                self.predeclare(pattern, e);
+                if simple.is_none() {
+                    self.predeclare(pattern, e);
+                }
                 e
             } else {
                 env
             };
-            let binding = var_kind.filter(|k| *k != VarKind::Var);
-            let step = self
-                .bind_pattern(iter_env, pattern, item, binding, this_val)
-                .and_then(|()| self.exec_stmt(body, iter_env, this_val));
+            let bound = if let Some(name) = simple {
+                if let Some(kind) = binding {
+                    self.define_var(iter_env, name, item, kind);
+                    Ok(())
+                } else {
+                    self.assign_ident_cached(pattern as *const BindingPattern as usize, iter_env, name, item)
+                }
+            } else {
+                self.bind_pattern(iter_env, pattern, item, binding, this_val)
+            };
+            let step = bound.and_then(|()| self.exec_stmt(body, iter_env, this_val));
             let step = if lexical { disposal::close(self, iter_env, step) } else { step };
             if shared_env.is_none() && lexical {
                 self.release_temp_env(iter_env);
@@ -4869,10 +4888,18 @@ impl JsRuntime {
                 _ => None,
             }
         }
-        inner(expr)
-            .and_then(inner)
-            .and_then(inner)
-            .is_some()
+        // Iterative evaluation only exists to bound Rust stack growth on
+        // absurdly deep chains. Ordinary member/call chains of a few levels
+        // are much faster and allocation-free on the recursive path.
+        const LIMIT: usize = 20;
+        let mut cur = expr;
+        for _ in 0..LIMIT {
+            match inner(cur) {
+                Some(next) => cur = next,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Iteratively evaluates arbitrarily long left-leaning member/index/call chains
