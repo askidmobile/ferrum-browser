@@ -1099,6 +1099,47 @@ mod tests {
     }
 
     #[test]
+    fn test_dom_member_ic_invalidation() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var el = document.createElement("div");
+            el.className = "item 1";
+            document.body.appendChild(el);
+            function read() { return el.className; }
+            function readMethod() { return el.getAttribute("class"); }
+            for (var i = 0; i < 50; i++) { read(); readMethod(); }
+            out.push(read(), readMethod());
+
+            Object.defineProperty(Element.prototype, "className", {
+                get: function() { return "patched"; },
+                configurable: true
+            });
+            out.push(read());
+
+            Element.prototype.getAttribute = function() { return "custom"; };
+            out.push(readMethod());
+
+            Object.defineProperty(el, "className", { value: "own", configurable: true });
+            out.push(el.className);
+
+            var el2 = document.createElement("div");
+            el2.className = "orig";
+            document.body.appendChild(el2);
+            function read2() { return el2.className; }
+            for (i = 0; i < 50; i++) read2();
+            Object.setPrototypeOf(el2, { get className() { return "changed"; } });
+            out.push(read2());
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("DOM member cache invalidation");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "item 1|item 1|patched|custom|own|changed"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

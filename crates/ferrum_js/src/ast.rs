@@ -42,6 +42,35 @@ impl MemberIc {
     }
 }
 
+impl MemberIc {
+    /// DOM getter/data cache stored in the first word. High tag bits never
+    /// collide with shape ids (bounded by `shape_transitions` 65536).
+    #[inline]
+    pub fn load_dom(&self) -> Option<(u16, u8, u32)> {
+        let packed = self.load();
+        let tag = ((packed >> 48) & 0xFF) as u8;
+        if tag != 0xFE && tag != 0xFD {
+            return None;
+        }
+        Some(((packed >> 32) as u16, tag, packed as u32))
+    }
+    #[inline]
+    pub fn store_dom(&self, runtime_id: u16, tag: u8, obj_index: u32) {
+        let packed = ((tag as u64) << 48) | ((runtime_id as u64) << 32) | obj_index as u64;
+        self.0.store(packed, Ordering::Relaxed);
+    }
+    /// Version word shared with the prototype cache; a DOM cache hit only
+    /// uses it for the owning runtime's DOM prototype revision.
+    #[inline]
+    pub fn load_version(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
+    }
+    #[inline]
+    pub fn store_version(&self, version: u64) {
+        self.1.store(version, Ordering::Relaxed);
+    }
+}
+
 impl Default for MemberIc {
     #[inline]
     fn default() -> Self {

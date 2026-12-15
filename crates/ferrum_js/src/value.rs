@@ -594,6 +594,7 @@ pub struct JsObject {
     pub(crate) constructible: bool,
     pub(crate) native_length: u8,
     pub(crate) alive: bool,
+    pub(crate) dom_proto: bool,
     next_order: u64,
 }
 
@@ -700,6 +701,7 @@ impl JsObject {
         self.constructible = false;
         self.native_length = 0;
         self.alive = false;
+        self.dom_proto = false;
         self.next_order = 0;
     }
 
@@ -730,6 +732,7 @@ impl JsObject {
         self.constructible = constructible;
         self.native_length = 0;
         self.alive = true;
+        self.dom_proto = false;
         self.next_order = if function { 2 } else { 0 };
     }
 
@@ -760,6 +763,7 @@ impl JsObject {
             constructible,
             native_length: 0,
             alive: true,
+            dom_proto: false,
             next_order: if function {2} else {0},
         }
     }

@@ -589,6 +589,9 @@ impl JsRuntime {
         let _ = self.edit_item(persistent, key.map(str::to_owned), None);
     }
     pub(crate) fn delete_property(&mut self, id: ObjId, key: &str) -> bool {
+        if self.heap[id.0].dom_proto {
+            self.dom_version = self.dom_version.wrapping_add(1);
+        }
         if self
             .own_slot(id, key)
             .is_some_and(|slot| !slot.configurable)

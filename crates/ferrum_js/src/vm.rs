@@ -314,6 +314,7 @@ pub struct JsRuntime {
     gc_last_live: usize,
     rng_state: u64,
     ident_cache: IdentCache,
+    pub(crate) dom_version: u64,
 }
 
 const NO_CACHE_INDEX: u16 = u16::MAX;
@@ -599,6 +600,7 @@ impl JsRuntime {
             gc_last_time: None,
             gc_last_live: 0,
             ident_cache: IdentCache::new(),
+            dom_version: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1297,6 +1299,9 @@ impl JsRuntime {
     // is an ordinary property. Only predefined function prototypes have
     // the special non-configurable descriptor.
     fn write_data(&mut self, obj:ObjId, key:&str, val:JsVal, builtin:bool){
+        if self.heap[obj.0].dom_proto {
+            self.dom_version = self.dom_version.wrapping_add(1);
+        }
         let o = &mut self.heap[obj.0];
         if let Some(slot) = o.props.get_mut(key).filter(|slot| !slot.accessor) {
             slot.value = val;
@@ -2722,6 +2727,44 @@ impl JsRuntime {
                         }
                         return self.get_prop(target, key);
                     }
+                    if matches!(o.kind, ObjectKind::DomNode(_)) && o.props.is_empty() {
+                        if let Some((rid, tag, obj_index)) = ic.load_dom()
+                            && rid == self.runtime_id
+                            && ic.load_version() == self.dom_version
+                            && let Some(obj) = self.heap.get(obj_index as usize)
+                        {
+                            if tag == 0xFE
+                                && matches!(obj.kind, ObjectKind::Function(_))
+                            {
+                                return self.call_getter(
+                                    ObjId::new(obj_index as usize),
+                                    target.clone(),
+                                );
+                            }
+                            if tag == 0xFD {
+                                return Ok(JsVal::Object(ObjId::new(obj_index as usize)));
+                            }
+                        }
+                        if let Some(slot) = self.dom_descriptor(oid, key) {
+                            if let Some(getter) = slot.getter() {
+                                if let Ok(index) = u32::try_from(getter.0) {
+                                    ic.store_dom(self.runtime_id, 0xFE, index);
+                                    ic.store_version(self.dom_version);
+                                }
+                                return self.call_getter(getter, target.clone());
+                            }
+                            if !slot.accessor
+                                && let JsVal::Object(value) = slot.value
+                                && !value.is_html_dda()
+                                && matches!(self.heap[value.0].kind, ObjectKind::Function(_))
+                                && let Ok(index) = u32::try_from(value.0)
+                            {
+                                ic.store_dom(self.runtime_id, 0xFD, index);
+                                ic.store_version(self.dom_version);
+                                return Ok(slot.value.clone());
+                            }
+                        }
+                    }
                     if matches!(o.kind, ObjectKind::Ordinary) {
                         let shape = o.shape_id();
                         if shape != 0 {
@@ -2767,6 +2810,9 @@ impl JsRuntime {
             && self.history.object != Some(oid)
             && !crate::events::is_event(self, oid)
         {
+            if self.heap[oid.0].dom_proto {
+                self.dom_version = self.dom_version.wrapping_add(1);
+            }
             let o = &mut self.heap[oid.0];
             let shape = o.shape_id();
             if shape != 0 {
