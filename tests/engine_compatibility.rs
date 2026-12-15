@@ -1897,3 +1897,45 @@ fn cancel_uses_the_numeric_primitive_and_wraps_the_handle() {
     rt.tick_timers_and_raf();
     assert_eq!(eval(&mut rt, "seen.join()"), "cross,raf,timer,paint,idle");
 }
+
+#[test]
+fn scheduler_message_and_timer_chain_progresses_within_one_tick() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        var out = [];
+        const {port1, port2} = new MessageChannel();
+        port1.onmessage = e => {
+            out.push(e.data);
+            if (e.data < 3) port2.postMessage(e.data + 1);
+            else setTimeout(() => out.push('timer'), 0);
+        };
+        port2.postMessage(1);
+        "#,
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "out.join(',')"), "1,2,3,timer");
+}
+
+#[test]
+fn scope_direct_child_query_skips_descendants() {
+    let doc = parse_html(
+        r#"<!doctype html><div id="x"><script data-apiary="chunks"></script><div id="inner"><noframes data-apiary="patch"></noframes></div><noframes data-apiary="patch"></noframes><script data-apiary="marker"></script></div>"#,
+    );
+    let mut rt = JsRuntime::new(
+        doc,
+        Url::parse("https://example.test/").unwrap(),
+        HttpClient::new(),
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var list = document.getElementById('x').querySelectorAll(':scope > [data-apiary]');
+            Array.from(list).map(n => n.tagName + ':' + n.dataset.apiary).join(',')
+            "#
+        ),
+        "SCRIPT:chunks,NOFRAMES:patch,SCRIPT:marker"
+    );
+}

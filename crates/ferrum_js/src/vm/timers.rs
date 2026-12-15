@@ -376,3 +376,30 @@ impl JsRuntime {
         Ok(())
     }
 }
+
+/// Drain ready event-loop work after the frame's first pass. Browsers run
+/// ready posted-message, timer and network tasks back-to-back; running only
+/// one turn per animation frame made task chains (React Scheduler, site
+/// schedulers) wait a frame per hop and let timers or lazy loads race ahead
+/// of hydration. The host loop already sleeps between frames, so continue
+/// draining ready work within a bounded budget and stop as soon as no task
+/// is runnable.
+pub(crate) fn pump_ready_tasks(rt: &mut JsRuntime) -> bool {
+    let start = rt.now_ms();
+    let mut ran = false;
+    for _ in 0..64 {
+        let now = rt.now_ms();
+        let mut did = crate::channels::tick(rt);
+        did |= rt.run_timers(now);
+        did |= crate::events::tick(rt, now);
+        did |= crate::requests::drain(rt);
+        if did {
+            rt.drain_microtasks();
+            ran = true;
+        }
+        if !did || rt.now_ms() - start >= 100. {
+            break;
+        }
+    }
+    ran
+}

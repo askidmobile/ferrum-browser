@@ -487,7 +487,12 @@ impl Session {
             for id in expired {
                 self.reject(id, "HTTP/2 stream timed out", Some(8));
             }
-            while !self.draining
+            // Wait for the server's initial SETTINGS before opening streams:
+            // its SETTINGS_MAX_CONCURRENT_STREAMS may be below our default,
+            // and starting a burst early makes the peer reset excess streams
+            // with REFUSED_STREAM.
+            while self.settings
+                && !self.draining
                 && self.streams.len() < self.max_streams
                 && self.out.len() < MAX_HEADER_BYTES
             {

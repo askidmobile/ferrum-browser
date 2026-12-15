@@ -1880,7 +1880,9 @@ impl Tab {
                     match img_res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);
-                            if (resp.status >= 400 || msg.decoded.is_none())
+                            // 204/205/304 image probes have no body by design.
+                            let bodyless = matches!(resp.status, 204 | 205 | 304);
+                            if (resp.status >= 400 || (msg.decoded.is_none() && !bodyless))
                                 && let Some(js) = &mut self.js
                                 && js.console.len() < 512
                             {
