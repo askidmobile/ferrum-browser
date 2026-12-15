@@ -351,9 +351,6 @@ impl JsRuntime {
             // Never discard an independent global let/const binding.
             self.envs[self.global_env.0].bindings.remove(k);
         }
-        if id == self.global_obj {
-            self.global_epoch = self.global_epoch.wrapping_add(1);
-        }
         self.heap[id.0].put(k, slot);
         Ok(true)
     }

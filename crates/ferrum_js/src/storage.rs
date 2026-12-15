@@ -620,9 +620,6 @@ impl JsRuntime {
             }
             self.update_mapping(id, key, None, true);
             self.heap[id.0].props.remove(key);
-            if id == self.global_obj {
-                self.global_epoch = self.global_epoch.wrapping_add(1);
-            }
             if id == self.global_obj
                 && self.envs[self.global_env.0]
                     .bindings

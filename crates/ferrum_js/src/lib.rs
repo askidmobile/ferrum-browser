@@ -880,6 +880,66 @@ mod tests {
     }
 
     #[test]
+    fn test_ident_cache_leaf_functions_and_global_bindings() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var gv = 1;
+            function readGv() { return gv; }
+            gv = 2;
+            window.gv = 3;
+            out.push(readGv());
+            window.gv = 4;
+            out.push(readGv());
+
+            implicitGlobal = 5;
+            function readImplicit() { return implicitGlobal; }
+            out.push(readImplicit());
+            Object.defineProperty(window, "implicitGlobal", {
+                get: function() { return 9; },
+                configurable: true
+            });
+            out.push(readImplicit());
+            delete window.implicitGlobal;
+            out.push(typeof implicitGlobal);
+
+            function leaf(x) { return x * 2; }
+            out.push(leaf(21));
+
+            function mkAdder(x) { return function(y) { return x + y; }; }
+            var add5 = mkAdder(5);
+            out.push(add5(3));
+
+            function retThis() { return this; }
+            var obj = { f: retThis, x: 42 };
+            out.push(obj.f() === obj);
+            out.push(retThis() === globalThis);
+
+            var arrow = (v) => v + 1;
+            out.push(arrow(41));
+
+            function withArgs() { return arguments.length; }
+            out.push(withArgs(1, 2, 3));
+
+            function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+            out.push(fact(6));
+
+            function withLocal(a) { var z = (a + 1) | 0; return z; }
+            out.push(withLocal(10));
+
+            var loopSum = 0;
+            for (var li = 0; li < 5; li++) loopSum += li;
+            out.push(loopSum);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("ident/leaf/global semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "3|4|5|9|undefined|42|8|true|true|42|3|720|11|10"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

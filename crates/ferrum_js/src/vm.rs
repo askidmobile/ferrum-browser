@@ -313,15 +313,61 @@ pub struct JsRuntime {
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
     rng_state: u64,
-    ident_cache: FxHashMap<usize, IdentCacheEntry>,
-    pub(crate) global_epoch: u64,
+    ident_cache: IdentCache,
 }
 
 enum IdentCacheEntry {
     Local(u8, u16),
     // Pointer keys may outlive a dynamically evaluated script's AST, so a
-    // global entry must verify the identifier text before reusing the value.
-    Global(u64, JsString, JsVal),
+    // global entry must verify the identifier text and re-read the live
+    // global binding. Global bindings stay mirrored with the global object
+    // on every plain property write/delete/define, so a cached name is
+    // enough and avoiding per-write epoch invalidation keeps global loops
+    // as fast as local ones.
+    Global(JsString),
+}
+
+// Direct-mapped pointer cache keyed by AST node address. Linear probing or
+// hashing a general HashMap dominated the cost of a cached local variable
+// read; a single multiply and slot comparison keeps resolution cheap while a
+// collision simply evicts the slot and triggers a full lookup.
+const IDENT_CACHE_SLOTS: usize = 1024;
+struct IdentCache {
+    slots: Vec<Option<(usize, IdentCacheEntry)>>,
+}
+impl IdentCache {
+    #[inline]
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+    #[inline]
+    fn index(&self, key: usize) -> usize {
+        let h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h >> 32) as usize) & (self.slots.len() - 1)
+    }
+    #[inline]
+    fn get(&self, key: usize) -> Option<&IdentCacheEntry> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let slot = &self.slots[self.index(key)];
+        match slot {
+            Some((k, entry)) if *k == key => Some(entry),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn insert(&mut self, key: usize, entry: IdentCacheEntry) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(IDENT_CACHE_SLOTS, || None);
+        }
+        let idx = self.index(key);
+        self.slots[idx] = Some((key, entry));
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.slots.clear();
+    }
 }
 
 fn collect_simple_hoists(stmts: &[JsStmt], top: bool, out: &mut Vec<JsString>) -> bool {
@@ -552,8 +598,7 @@ impl JsRuntime {
             gc_env_work: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
-            ident_cache: fx_hash_map(),
-            global_epoch: 0,
+            ident_cache: IdentCache::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1252,7 +1297,6 @@ impl JsRuntime {
     // is an ordinary property. Only predefined function prototypes have
     // the special non-configurable descriptor.
     fn write_data(&mut self, obj:ObjId, key:&str, val:JsVal, builtin:bool){
-        if obj == self.global_obj { self.global_epoch = self.global_epoch.wrapping_add(1); }
         let o = &mut self.heap[obj.0];
         if let Some(slot) = o.props.get_mut(key).filter(|slot| !slot.accessor) {
             slot.value = val;
@@ -1921,16 +1965,27 @@ impl JsRuntime {
                 slot.configurable=false;
             }
         }
-        if target == self.global_env { self.global_epoch = self.global_epoch.wrapping_add(1); }
-        self.envs[target.0].bindings.insert(
-            JsString::from(name),
-            EnvEntry {
-                val,
-                is_const: kind == VarKind::Const || kind.resource(),
-                uninitialized:false, lexical:kind!=VarKind::Var,
-                readonly_silent: false,
-            },
-        );
+        let is_const = kind == VarKind::Const || kind.resource();
+        let lexical = kind != VarKind::Var;
+        let bindings = &mut self.envs[target.0].bindings;
+        if let Some(entry) = bindings.get_mut(name) {
+            entry.val = val;
+            entry.is_const = is_const;
+            entry.uninitialized = false;
+            entry.lexical = lexical;
+            entry.readonly_silent = false;
+        } else {
+            bindings.insert(
+                JsString::from(name),
+                EnvEntry {
+                    val,
+                    is_const,
+                    uninitialized: false,
+                    lexical,
+                    readonly_silent: false,
+                },
+            );
+        }
     }
 
     fn bind_pattern(
@@ -2005,12 +2060,15 @@ impl JsRuntime {
     #[inline]
     fn lookup_ident_cached(&mut self, key: usize, env: EnvId, name: &str) -> Result<JsVal, JsVal> {
         if !self.envs[env.0].with_active
-            && let Some(entry) = self.ident_cache.get(&key)
+            && let Some(entry) = self.ident_cache.get(key)
         {
             match entry {
-                IdentCacheEntry::Global(ep, cached_name, val) => {
-                    if *ep == self.global_epoch && &**cached_name == name {
-                        return Ok(val.clone());
+                IdentCacheEntry::Global(cached_name) => {
+                    if &**cached_name == name
+                        && let Some(entry) = self.envs[self.global_env.0].bindings.get(name)
+                        && !entry.uninitialized
+                    {
+                        return Ok(entry.val.clone());
                     }
                 }
                 IdentCacheEntry::Local(hops, idx) => {
@@ -2059,12 +2117,10 @@ impl JsRuntime {
                 let val = entry.val.clone();
                 if let Some(key)=cache_key && !saw_with {
                     if eid == self.global_env {
-                        if self.ident_cache.len() >= 65_536 { self.ident_cache.clear(); }
-                        self.ident_cache.insert(key, IdentCacheEntry::Global(self.global_epoch, JsString::from(name), val.clone()));
+                        self.ident_cache.insert(key, IdentCacheEntry::Global(JsString::from(name)));
                     } else if let Some(idx)=idx
                         && hops <= u8::MAX as u16 && idx <= u16::MAX as usize
                     {
-                        if self.ident_cache.len() >= 65_536 { self.ident_cache.clear(); }
                         self.ident_cache.insert(key, IdentCacheEntry::Local(hops as u8, idx as u16));
                     }
                 }
@@ -2102,7 +2158,40 @@ impl JsRuntime {
     fn assign_resolved_cached(&mut self,env:EnvId,name:&str,val:JsVal,strict:bool,cache_key:Option<usize>)->Result<(),JsVal>{
         if !self.envs[env.0].with_active
             && let Some(key)=cache_key
-            && let Some(IdentCacheEntry::Local(hops, idx)) = self.ident_cache.get(&key)
+            && let Some(IdentCacheEntry::Global(cached_name)) = self.ident_cache.get(key)
+            && &**cached_name == name
+            && let Some(entry) = self.envs[self.global_env.0].bindings.get_mut(name)
+        {
+            if entry.uninitialized {
+                return Err(self.throw_str("ReferenceError: binding is not initialized"));
+            }
+            if entry.lexical {
+                if entry.readonly_silent && !strict { return Ok(()); }
+                if entry.is_const {
+                    return Err(self.throw_str(format!("TypeError: Assignment to constant '{name}'")));
+                }
+                entry.val = val;
+                return Ok(());
+            }
+            // A plain global var binding exists only while the paired global
+            // object property is an ordinary writable data property.
+            let writable = self.heap[self.global_obj.0]
+                .props
+                .get(name)
+                .is_some_and(|slot| !slot.accessor && slot.writable);
+            if writable {
+                if let Some(slot) = self.heap[self.global_obj.0].props.get_mut(name) {
+                    slot.value = val.clone();
+                }
+                if let Some(entry) = self.envs[self.global_env.0].bindings.get_mut(name) {
+                    entry.val = val;
+                }
+                return Ok(());
+            }
+        }
+        if !self.envs[env.0].with_active
+            && let Some(key)=cache_key
+            && let Some(IdentCacheEntry::Local(hops, idx)) = self.ident_cache.get(key)
         {
             let (hops, idx) = (*hops, *idx);
             let mut eid = env;
@@ -2140,7 +2229,11 @@ impl JsRuntime {
             if let Some((idx, entry)) = self.envs[eid.0].bindings.get_with_index(name) {
                 if entry.uninitialized{return Err(self.throw_str("ReferenceError: binding is not initialized"));}
                 if eid == self.global_env && !entry.lexical {
-                    return self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict);
+                    let result = self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict);
+                    if result.is_ok() && let Some(key)=cache_key && !saw_with {
+                        self.ident_cache.insert(key, IdentCacheEntry::Global(JsString::from(name)));
+                    }
+                    return result;
                 }
                 if entry.readonly_silent && !strict {
                     // Per ECMA-262 §13, assigning to a named FunctionExpression identifier in sloppy mode is a silent no-op.
@@ -2154,14 +2247,12 @@ impl JsRuntime {
                 } else if let Some(e) = self.envs[eid.0].bindings.get_mut(name) {
                     e.val = val;
                 }
-                if eid == self.global_env {
-                    self.global_epoch = self.global_epoch.wrapping_add(1);
-                }
-                if let Some(key)=cache_key && !saw_with && let Some(i)=idx
-                    && eid != self.global_env && hops <= u8::MAX as u16 && i <= u16::MAX as usize
-                {
-                    if self.ident_cache.len() >= 65_536 { self.ident_cache.clear(); }
-                    self.ident_cache.insert(key, IdentCacheEntry::Local(hops as u8, i as u16));
+                if let Some(key)=cache_key && !saw_with {
+                    if eid == self.global_env {
+                        self.ident_cache.insert(key, IdentCacheEntry::Global(JsString::from(name)));
+                    } else if let Some(i)=idx && hops <= u8::MAX as u16 && i <= u16::MAX as usize {
+                        self.ident_cache.insert(key, IdentCacheEntry::Local(hops as u8, i as u16));
+                    }
                 }
                 return Ok(());
             }
@@ -2624,9 +2715,6 @@ impl JsRuntime {
                         && slot.writable
                     {
                         slot.value = val;
-                        if oid == self.global_obj {
-                            self.global_epoch = self.global_epoch.wrapping_add(1);
-                        }
                         return Ok(());
                     }
                 }
@@ -2637,9 +2725,6 @@ impl JsRuntime {
                 {
                     ic.store(shape, self.runtime_id, idx as u16);
                     slot.value = val;
-                    if oid == self.global_obj {
-                        self.global_epoch = self.global_epoch.wrapping_add(1);
-                    }
                     return Ok(());
                 }
             }
@@ -3244,6 +3329,61 @@ impl JsRuntime {
                 {
                     return Ok(JsVal::Number(value));
                 }
+                // Small single-expression functions (getters, callbacks, tiny
+                // helpers) avoid environment setup and statement machinery when
+                // they cannot observe or mutate local bindings.
+                if new_target.is_none()
+                    && ast.constructor.is_none()
+                    && !ast.is_async
+                    && !ast.is_generator
+                    && ast.simple_params
+                    && !ast.has_declarations
+                    && home.is_none()
+                    && let Some(source) = &ast.source
+                    && !source.needs_arguments
+                    && !source.needs_target
+                    && ast.body.len() == 1
+                    && let JsStmt::Return(Some(expr)) = &ast.body[0]
+                    && !(ast.strict && matches!(expr, JsExpr::Call { .. }))
+                {
+                    let effective_this = if let Some(lt) = lexical_this {
+                        lt
+                    } else if !ast.strict && this_val.is_nullish() {
+                        JsVal::Object(self.global_obj)
+                    } else if !ast.strict && !matches!(this_val, JsVal::Object(_)) {
+                        JsVal::Object(self.box_primitive(this_val))
+                    } else {
+                        this_val
+                    };
+                    if ast.params.is_empty() {
+                        return self.eval_expr(expr, closure, &effective_this);
+                    }
+                    let call_env = self.alloc_temp_env(Some(closure));
+                    self.envs[call_env.0].strict = ast.strict;
+                    {
+                        let bindings = &mut self.envs[call_env.0].bindings;
+                        bindings.reserve_small(ast.params.len());
+                        for (i, param) in ast.params.iter().enumerate() {
+                            if let BindingPattern::Ident(name) = &param.pattern {
+                                let val = args.get(i).cloned().unwrap_or(JsVal::Undefined);
+                                bindings.insert_unique_shaped(
+                                    JsString::from(name.as_str()),
+                                    EnvEntry {
+                                        val,
+                                        is_const: false,
+                                        readonly_silent: false,
+                                        uninitialized: false,
+                                        lexical: false,
+                                    },
+                                    0,
+                                );
+                            }
+                        }
+                    }
+                    let result = self.eval_expr(expr, call_env, &effective_this);
+                    self.release_temp_env(call_env);
+                    return result;
+                }
                 let derived=ast.constructor==Some(ClassConstructor::Derived);
                 let is_strict = ast.strict;
                 let effective_this = if derived {
@@ -3439,6 +3579,28 @@ impl JsRuntime {
                 Some(e) => self.binding_init(e, pat, env, this_val)?,
                 None => JsVal::Undefined,
             };
+            if let BindingPattern::Ident(name) = pat {
+                if kind == VarKind::Var {
+                    let mut target = env;
+                    while !self.envs[target.0].is_function_scope {
+                        if let Some(p) = self.envs[target.0].parent {
+                            target = p;
+                        } else {
+                            break;
+                        }
+                    }
+                    if target != self.global_env
+                        && let Some(entry) = self.envs[target.0].bindings.get_mut(name)
+                    {
+                        entry.val = val;
+                        continue;
+                    }
+                    self.assign_ident(env, name, val)?;
+                } else {
+                    self.define_var(env, name, val, kind);
+                }
+                continue;
+            }
             let binding = (kind != VarKind::Var).then_some(kind);
             self.bind_pattern(env, pat, val, binding, this_val)?;
         }
@@ -3458,13 +3620,21 @@ impl JsRuntime {
                 return None;
             }
             if let Some((idx, entry)) = e.bindings.get_with_index(name) {
-                if entry.uninitialized || eid == self.global_env {
+                if entry.uninitialized {
                     return None;
+                }
+                if eid == self.global_env {
+                    return Some(LoopBinding {
+                        hops,
+                        idx: 0,
+                        global: true,
+                    });
                 }
                 let idx = idx?;
                 return Some(LoopBinding {
                     hops,
                     idx: u16::try_from(idx).ok()?,
+                    global: false,
                 });
             }
             if eid == self.global_env {
@@ -3499,11 +3669,25 @@ impl JsRuntime {
         if e.with_object || self.modules.alias(eid, name) {
             return None;
         }
+        if b.global {
+            return (eid == self.global_env
+                && e.bindings.get(name).is_some_and(|entry| !entry.uninitialized))
+                .then_some(eid);
+        }
         let (key, entry) = e.bindings.small_at(b.idx as usize)?;
         if &**key != name || entry.uninitialized {
             return None;
         }
         Some(eid)
+    }
+
+    #[inline]
+    fn loop_entry<'a>(&'a self, eid: EnvId, b: LoopBinding, name: &str) -> Option<&'a EnvEntry> {
+        if b.global {
+            self.envs[eid.0].bindings.get(name)
+        } else {
+            Some(&self.envs[eid.0].bindings.small_at(b.idx as usize)?.1)
+        }
     }
 
     fn compile_loop_step(&self, env: EnvId, expr: &JsExpr) -> Option<LoopStep> {
@@ -3607,12 +3791,7 @@ impl JsRuntime {
     #[inline]
     fn header_cond(&self, env: EnvId, h: &LoopHeader) -> Option<bool> {
         let le = self.cached_loop_slot(env, h.lhs, &h.lhs_name)?;
-        let lv = match &self.envs[le.0]
-            .bindings
-            .small_at(h.lhs.idx as usize)?
-            .1
-            .val
-        {
+        let lv = match &self.loop_entry(le, h.lhs, &h.lhs_name)?.val {
             JsVal::Number(n) => *n,
             _ => return None,
         };
@@ -3620,14 +3799,14 @@ impl JsRuntime {
             LoopRhs::Const(v) => *v,
             LoopRhs::Binding(b, name) => {
                 let re = self.cached_loop_slot(env, *b, name)?;
-                match &self.envs[re.0].bindings.small_at(b.idx as usize)?.1.val {
+                match &self.loop_entry(re, *b, name)?.val {
                     JsVal::Number(n) => *n,
                     _ => return None,
                 }
             }
             LoopRhs::Length(b, name) => {
                 let re = self.cached_loop_slot(env, *b, name)?;
-                match &self.envs[re.0].bindings.small_at(b.idx as usize)?.1.val {
+                match &self.loop_entry(re, *b, name)?.val {
                     JsVal::Object(id) => {
                         let o = &self.heap[id.0];
                         match &o.kind {
@@ -3661,24 +3840,38 @@ impl JsRuntime {
         let Some(eid) = self.cached_loop_slot(env, st.target, &st.name) else {
             return false;
         };
-        let next = {
-            let Some((key, entry)) = self.envs[eid.0].bindings.small_at(st.target.idx as usize)
-            else {
+        let (next, lexical) = {
+            let Some(entry) = self.loop_entry(eid, st.target, &st.name) else {
                 return false;
             };
-            if &**key != &*st.name
-                || entry.uninitialized
-                || entry.is_const
-                || entry.readonly_silent
-            {
+            if entry.uninitialized || entry.is_const || entry.readonly_silent {
                 return false;
             }
             let JsVal::Number(n) = &entry.val else {
                 return false;
             };
-            JsVal::Number(*n + st.delta)
+            (JsVal::Number(*n + st.delta), entry.lexical)
         };
-        if let Some((_, entry)) = self.envs[eid.0]
+        if st.target.global && !lexical {
+            let writable = self.heap[self.global_obj.0]
+                .props
+                .get(&*st.name)
+                .is_some_and(|slot| !slot.accessor && slot.writable);
+            if !writable {
+                return false;
+            }
+            if let Some(slot) = self.heap[self.global_obj.0].props.get_mut(&*st.name) {
+                slot.value = next.clone();
+            }
+        }
+        if st.target.global {
+            if let Some(entry) = self.envs[eid.0].bindings.get_mut(&*st.name) {
+                entry.val = next;
+                true
+            } else {
+                false
+            }
+        } else if let Some((_, entry)) = self.envs[eid.0]
             .bindings
             .small_at_mut(st.target.idx as usize)
         {

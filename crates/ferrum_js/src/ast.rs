@@ -69,6 +69,7 @@ impl std::fmt::Debug for MemberIc {
 pub(crate) struct LoopBinding {
     pub hops: u8,
     pub idx: u16,
+    pub global: bool,
 }
 
 #[derive(Debug)]
