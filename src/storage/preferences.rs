@@ -135,6 +135,19 @@ mod tests {
         assert!(!saved.select_engine(usize::MAX));
     }
 
+
+    #[test]
+    fn theme_and_toolbar_preferences_round_trip() {
+        let mut s = BrowserSettings::default();
+        s.dark_mode = false;
+        s.show_bookmark_bar = false;
+        s.default_zoom = 1.25;
+        let saved = parse(&s.serialize());
+        assert!(!saved.dark_mode);
+        assert!(!saved.show_bookmark_bar);
+        assert!((saved.default_zoom - 1.25).abs() < f32::EPSILON);
+        assert!(saved.js_enabled);
+    }
     #[test]
     fn no_implicit_provider_switch() {
         let mut s =

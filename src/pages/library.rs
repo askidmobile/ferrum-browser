@@ -1,6 +1,7 @@
 //! Locally generated library and profile views. User and server supplied
 //! values never enter scripts or styles, and cannot select action handlers.
-use super::{BrowserStorage, HttpClient, escape_html as esc, start};
+use super::{BrowserStorage, HttpClient, escape_html as esc};
+use crate::assets::{icon_svg, short_logo_data_url};
 use crate::storage::links::{destination, display_address, text};
 use ferrum_net::{SiteDataScope, Url};
 use std::fmt::Write;
@@ -36,15 +37,15 @@ pub(super) fn view(
         _ => listing(name, storage),
     };
     let theme = if dark { "dark" } else { "light" };
+    let logo = short_logo_data_url(dark);
     let html = format!(
         r#"<!doctype html><html lang="ru"><head><meta charset="utf-8">
     <title>{title}</title><style>{css}</style></head>
     <body class="{theme}"><header><div class="bar">
-    <a class="brand" href="about:home" title="Новая вкладка">{mark}<span>Ferrum</span></a>
-    <nav>{nav}</nav></div></header>
+    <a class="brand" href="about:home" title="Новая вкладка"><img class="logo" src="{logo}" alt="Ferrum" width="146" height="34"></a>
+    <nav aria-label="Разделы">{nav}</nav></div></header>
     <main><h1>{title}</h1>{content}</main></body></html>"#,
         css = include_str!("library.css"),
-        mark = start::mark()
     );
     (title.to_owned(), html)
 }
@@ -64,7 +65,7 @@ fn link(label: &str, slug: &str, action: &str) -> String {
 fn preferences(storage: &BrowserStorage, dark: bool) -> String {
     let s = &storage.settings;
     let mut result = String::from(
-        r#"<p>Чтобы изменить параметры, нажмите <kbd>Ctrl+,</kbd> или откройте меню справа и выберите «Настройки».</p>
+        r#"<p class="lead">Чтобы изменить параметры, нажмите <kbd>Ctrl+,</kbd> или откройте меню справа и выберите «Настройки».</p>
     <h2>Браузер</h2><section class="panel">"#,
     );
     let provider = Url::parse_search_template(&s.search_template)
@@ -122,7 +123,7 @@ fn preferences(storage: &BrowserStorage, dark: bool) -> String {
     result.push_str(&link("История посещений", "history", "Открыть"));
     result.push_str(&link("Загруженные файлы", "downloads", "Открыть"));
     result.push_str("</section>");
-    result.push_str(r#"<p>Чтобы очистить данные одного сайта, откройте его и нажмите значок слева от адреса. Здесь и на странице «Данные сайтов» этот значок управляет всем профилем.</p>"#);
+    result.push_str(r#"<p class="lead">Чтобы очистить данные одного сайта, откройте его и нажмите значок слева от адреса. Здесь и на странице «Данные сайтов» этот значок управляет всем профилем.</p>"#);
     result
 }
 
@@ -133,6 +134,65 @@ fn bytes(n: u64) -> String {
         _ => format!("{:.2} МиБ", n as f64 / 1048576.),
     }
 }
+
+/// Размер загруженного файла в десятичных единицах, как в макете.
+fn download_size(n: usize) -> String {
+    if n < 1024 {
+        format!("{n} Б")
+    } else if n < 1024 * 1024 {
+        format!("{} КБ", (n as f64 / 1024.0).round() as u64)
+    } else {
+        format!("{:.1} МБ", n as f64 / 1048576.0).replace('.', ",")
+    }
+}
+
+/// Сокращает длинное имя файла посередине, сохраняя расширение.
+fn middle_shorten(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_owned();
+    }
+    let ext = match name.rfind('.') {
+        Some(pos)
+            if pos > 0
+                && pos + 1 < name.len()
+                && name[pos + 1..].chars().count() <= 12
+                && !name[pos + 1..].contains(['/', '\\']) =>
+        {
+            &name[pos..]
+        }
+        _ => "",
+    };
+    let ext_len = ext.chars().count();
+    let keep = max_chars.saturating_sub(ext_len + 1);
+    if keep < 4 {
+        return format!(
+            "{}…",
+            name.chars().take(max_chars.saturating_sub(1)).collect::<String>()
+        );
+    }
+    let stem = &name[..name.len() - ext.len()];
+    let stem_count = stem.chars().count();
+    let left = keep.div_ceil(2);
+    let right = keep - left;
+    let prefix: String = stem.chars().take(left).collect();
+    let suffix: String = stem.chars().skip(stem_count.saturating_sub(right)).collect();
+    format!("{prefix}…{suffix}{ext}")
+}
+
+fn file_icon(name: &str) -> &'static str {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" => "photo",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => "archive",
+        _ => "file",
+    }
+}
+
 fn meter(label: &str, n: usize, limit: usize, count: usize) -> String {
     let percent = if limit == 0 {
         0.
@@ -151,7 +211,7 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     let stats = http.cache.stats();
     let local = storage.origin_storage.scope_bytes(&SiteDataScope::all());
     let mut out = String::from(
-        r#"<p>Значения на момент открытия страницы. Для обновления нажмите <kbd>F5</kbd>.</p>
+        r#"<p class="lead">Значения на момент открытия страницы. Для обновления нажмите <kbd>F5</kbd>.</p>
     <div class="meters">"#,
     );
     out.push_str(&meter(
@@ -173,7 +233,7 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
         &http.cookies.total_count().to_string(),
     ));
     out.push_str(&value("localStorage во всём профиле", &bytes(local as u64)));
-    out.push_str(r#"</section><p>Лимит 5 МиБ относится к строкам localStorage в отдельной области хранения. Кэш страниц и видеобуферы учитываются отдельно.</p>
+    out.push_str(r#"</section><p class="lead">Лимит 5 МиБ относится к строкам localStorage в отдельной области хранения. Кэш страниц и видеобуферы учитываются отдельно.</p>
     <h2>Видео и аудио</h2><section class="panel">"#);
     for (label, display) in [
         (
@@ -193,7 +253,7 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     ] {
         out.push_str(&value(label, &display));
     }
-    out.push_str(r#"</section><p>Фрагменты входят в объём HTTP-кэша. Буферы плеера освобождаются при закрытии страницы. При повторном открытии сайт может запросить видео заново.</p>
+    out.push_str(r#"</section><p class="lead">Фрагменты входят в объём HTTP-кэша. Буферы плеера освобождаются при закрытии страницы. При повторном открытии сайт может запросить видео заново.</p>
     <h2>Запросы</h2><section class="panel">"#);
     for (label, n) in [
         ("Из кэша", stats.hits),
@@ -202,7 +262,7 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     ] {
         out.push_str(&value(label, &n.to_string()));
     }
-    out.push_str(r#"</section><h2>Ресурсы в памяти</h2><p>До 60 записей без параметров запроса и фрагментов адресов.</p><section class="panel resources">"#);
+    out.push_str(r#"</section><h2>Ресурсы в памяти</h2><p class="lead">До 60 записей без параметров запроса и фрагментов адресов.</p><section class="panel resources">"#);
     let items = http.cache.list_entries();
     if items.is_empty() {
         out.push_str(r#"<div class="empty">Кэш в памяти пока пуст</div>"#);
@@ -217,8 +277,9 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
         let validator = if tag.is_some() { " · ETag" } else { "" };
         let _ = write!(
             out,
-            r#"<div class="entry"><div class="info"><div class="title">{address}</div>
+            r#"<div class="entry"><div class="badge">{}</div><div class="info"><div class="title">{address}</div>
           <div class="sub">{status}{validator}</div></div><div class="minor">{}</div></div>"#,
+            icon_svg("file", 20),
             bytes(size as u64)
         );
     }
@@ -226,32 +287,55 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     out
 }
 
-fn entry(out: &mut String, raw: &str, name: &str, download: Option<(&str, usize)>) {
+/// Короткий адрес источника для списка загрузок: `хост / каталог`.
+fn source_label(raw: &str) -> String {
+    if let Ok(url) = Url::parse_web(raw, None) {
+        let host = url.host_header();
+        let path = url.path.trim_matches('/');
+        let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        if dir.is_empty() {
+            format!("{host} /")
+        } else {
+            format!("{host} / {dir}")
+        }
+    } else {
+        display_address(raw)
+    }
+}
+
+fn entry(out: &mut String, raw: &str, name: &str, download: Option<usize>, kind: &str) {
     let link = if download.is_none() {
         destination(raw)
     } else {
         None
     };
     let address = display_address(raw);
-    let title = if name.is_empty() || raw == name {
+    let title = if download.is_some() {
+        let base = if name.is_empty() || raw == name {
+            text(&address, 128)
+        } else {
+            text(name, 220)
+        };
+        middle_shorten(&base, 60)
+    } else if name.is_empty() || raw == name {
         text(&address, 128)
     } else {
         text(name, 220)
     };
-    let badge = esc(&title
-        .trim_start()
-        .chars()
-        .next()
-        .unwrap_or('•')
-        .to_uppercase()
-        .to_string());
-    let mut sub = address;
-    let mut minor = String::new();
-    if let Some((path, size)) = download {
-        sub.push_str("  ·  ");
-        sub.push_str(&text(path, 160));
-        minor = bytes(size as u64);
-    }
+    let sub = if download.is_some() {
+        source_label(raw)
+    } else {
+        address
+    };
+    let minor = download.map(download_size).unwrap_or_default();
+    let icon_name = if download.is_some() {
+        file_icon(&title)
+    } else if kind == "bookmarks" {
+        "bookmark"
+    } else {
+        "history"
+    };
+    let badge = icon_svg(icon_name, 22);
     if let Some(url) = &link {
         let _ = write!(
             out,
@@ -275,66 +359,70 @@ fn listing(name: &str, storage: &BrowserStorage) -> String {
     let (count, desc, empty) = match name {
         "bookmarks" => (
             storage.bookmarks.len(),
-            "Чтобы добавить или убрать закладку на открытой странице, нажмите Ctrl + D.",
+            "Чтобы добавить или убрать закладку на открытой странице, нажмите Ctrl + D.".to_owned(),
             "Пока нет закладок",
         ),
         "history" => (
             storage.history.len(),
-            "Последние посещения в этом профиле. Новые записи вверху.",
+            "Последние посещения в этом профиле. Новые записи вверху.".to_owned(),
             "История посещений пуста",
         ),
         _ => (
             storage.downloads.len(),
-            "Файлы сохраняются в папку browser_data/downloads.",
+            r#"Папка для файлов <span class="mono">browser_data/downloads</span>"#.to_owned(),
             "Загруженных файлов пока нет",
         ),
     };
-    let mut out = format!("<p>{desc}</p>");
+    let mut out = format!(r#"<p class="lead">{desc}</p>"#);
     if count == 0 {
         let _ = write!(out, r#"<div class="panel empty">{empty}</div>"#);
         return out;
     }
     let filter = storage.settings.js_enabled;
     if filter {
-        out.push_str(r#"<input type="search" id="filter" placeholder="Поиск по названию или адресу" aria-label="Поиск в списке" autocomplete="off">"#);
+        let _ = write!(
+            out,
+            r#"<div class="search">{}<input type="search" id="filter" placeholder="Поиск по названию или адресу" aria-label="Поиск в списке" autocomplete="off"></div>"#,
+            icon_svg("search", 18)
+        );
     } else {
         out.push_str("<p>Для поиска по странице нажмите Ctrl + F.</p>");
     }
     out.push_str(r#"<section id="items" class="panel">"#);
     let mut n = 0;
     // Bound the generated document even for a manually imported profile.
-    let mut add = |url: &str, title: &str, details: Option<(&str, usize)>| {
+    let mut add = |url: &str, title: &str, size: Option<usize>, kind: &str| {
         if out.len() > 4 * 1024 * 1024 || n >= 1000 {
             return false;
         }
-        entry(&mut out, url, title, details);
+        entry(&mut out, url, title, size, kind);
         n += 1;
         true
     };
     match name {
         "bookmarks" => {
             for b in &storage.bookmarks {
-                if !add(&b.url, &b.title, None) {
+                if !add(&b.url, &b.title, None, "bookmarks") {
                     break;
                 }
             }
         }
         "history" => {
             for h in storage.history.iter().rev() {
-                if !add(&h.url, &h.title, None) {
+                if !add(&h.url, &h.title, None, "history") {
                     break;
                 }
             }
         }
         _ => {
             for d in storage.downloads.iter().rev() {
-                if !add(&d.url, &d.filename, Some((&d.saved_rel_path, d.size_bytes))) {
+                if !add(&d.url, &d.filename, Some(d.size_bytes), "downloads") {
                     break;
                 }
             }
         }
     }
-    out.push_str(r#"<div id="no-results" class="empty" hidden>Ничего не найдено</div></section>"#);
+    out.push_str(r#"<div id="no-results" class="empty" hidden>Ничего не найдено. Попробуйте другой запрос</div></section>"#);
     if n < count {
         let _ = write!(out, "<p>Показано {n} из {count}</p>");
     }
@@ -360,4 +448,29 @@ fn listing(name: &str, storage: &BrowserStorage) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_names_keep_extension_when_shortened() {
+        let name = "very-long-report-name-with-many-parts-2026-final.pdf";
+        let short = middle_shorten(name, 24);
+        assert!(short.ends_with(".pdf"));
+        assert!(short.contains('…'));
+        assert!(short.chars().count() <= 24);
+        assert_eq!(middle_shorten("short.txt", 24), "short.txt");
+    }
+
+    #[test]
+    fn download_size_and_icons_match_design() {
+        assert_eq!(download_size(390), "390 Б");
+        assert_eq!(download_size(486 * 1024), "486 КБ");
+        assert_eq!(download_size(7_760_000), "7,4 МБ");
+        assert_eq!(file_icon("summits.png"), "photo");
+        assert_eq!(file_icon("icons.zip"), "archive");
+        assert_eq!(file_icon("brandbook.pdf"), "file");
+    }
 }

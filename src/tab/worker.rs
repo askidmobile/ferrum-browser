@@ -760,9 +760,9 @@ impl Client {
                 b.x,
                 b.y - 55.,
                 "Вкладка остановлена",
-                "Segoe UI",
+                crate::assets::FONT_HEADING,
                 26.,
-                650,
+                700,
                 false,
                 0.,
                 palette.text,
@@ -772,25 +772,25 @@ impl Client {
                 b.x,
                 b.y - 23.,
                 "Попробуйте открыть страницу снова.",
-                "Segoe UI",
+                crate::assets::FONT_UI,
                 16.,
                 400,
                 false,
                 0.,
                 palette.muted,
             );
-            dst.fill_rounded_rect(b.x, b.y, b.width, b.height, [9.; 4], [30, 89, 205, 255]);
+            dst.fill_rounded_rect(b.x, b.y, b.width, b.height, [9.; 4], palette.primary);
             dst.draw_text(
                 fonts,
                 b.x + 18.,
                 b.y + 25.,
                 "Обновить   Ctrl+R",
-                "Segoe UI",
+                crate::assets::FONT_UI,
                 15.,
                 600,
                 false,
                 0.,
-                [255; 4],
+                palette.on_primary,
             );
             dst.pop_clip();
             return full_span;
@@ -813,7 +813,7 @@ impl Client {
                 vp.y,
                 vp.width,
                 vp.height,
-                if dark { [15, 17, 23, 255] } else { [255; 4] },
+                if dark { [16, 17, 20, 255] } else { [241, 242, 245, 255] },
             );
             full_span
         }

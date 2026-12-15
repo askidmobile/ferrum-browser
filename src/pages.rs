@@ -26,8 +26,9 @@ pub fn generate_internal_page(
             format!(r#"<!doctype html><html lang="ru"><meta charset="utf-8">
                 <title>Проверьте адрес</title><style>{}
                 body {{ margin: 12% auto; padding: 32px; max-width: 560px; background: var(--bg);
-                        color: var(--text); font: 16px/1.6 "Segoe UI", sans-serif }}
-                a {{ color: var(--accent) }}</style>
+                        color: var(--text); font: 16px/1.6 var(--font-ui); }}
+                h1 {{ font: 700 36px/44px var(--font-heading); }}
+                a {{ color: var(--link) }}</style>
                 <h1>Проверьте адрес</h1>
                 <p>Адрес может содержать код, недопустимые символы, логин или пароль.
                 Исправьте его в адресной строке. Ferrum не отправил введённый текст в поисковую систему.</p>
@@ -45,29 +46,53 @@ fn theme_vars(dark: bool) -> &'static str {
     if dark {
         r#"
         :root {
-            --bg: #0f1117;
-            --surface: #181b24;
-            --surface-2: #212634;
-            --border: #2c3347;
-            --text: #f1f5f9;
-            --muted: #94a3b8;
-            --accent: #3b82f6;
-            --accent-2: #8b5cf6;
-            --ok: #10b981;
+            --bg: #101114;
+            --surface: #1d1f24;
+            --surface-2: #2b2f36;
+            --border: #41444d;
+            --line: #2f3139;
+            --text: #f5f6f8;
+            --muted: #aeb3bd;
+            --accent: #de103e;
+            --accent-2: #ff7890;
+            --link: #ff7890;
+            --focus: #ff526f;
+            --selection: #620b20;
+            --hover: #2b2f36;
+            --ok: #3fbf8a;
+            --warning: #ffaa5a;
+            --danger: #ff6e78;
+            --primary: #de103e;
+            --on-primary: #ffffff;
+            --font-ui: "Roboto","Segoe UI",Arial,sans-serif;
+            --font-heading: "Montserrat","Roboto","Segoe UI",Arial,sans-serif;
+            --font-mono: "JetBrains Mono",Consolas,"Courier New",monospace;
         }
         "#
     } else {
         r#"
         :root {
-            --bg: #f8fafc;
+            --bg: #f1f2f5;
             --surface: #ffffff;
-            --surface-2: #f1f5f9;
-            --border: #e2e8f0;
-            --text: #0f172a;
-            --muted: #64748b;
-            --accent: #2563eb;
-            --accent-2: #7c3aed;
-            --ok: #059669;
+            --surface-2: #e5e7ec;
+            --border: #ccd0d8;
+            --line: #e5e7ec;
+            --text: #202227;
+            --muted: #565d68;
+            --accent: #de103e;
+            --accent-2: #ad0d34;
+            --link: #ad0d34;
+            --focus: #ad0d34;
+            --selection: #fadbe1;
+            --hover: #e5e7ec;
+            --ok: #167f57;
+            --warning: #b45f0a;
+            --danger: #c4222a;
+            --primary: #de103e;
+            --on-primary: #ffffff;
+            --font-ui: "Roboto","Segoe UI",Arial,sans-serif;
+            --font-heading: "Montserrat","Roboto","Segoe UI",Arial,sans-serif;
+            --font-mono: "JetBrains Mono",Consolas,"Courier New",monospace;
         }
         "#
     }
@@ -88,7 +113,7 @@ body {
     padding: 24px;
     background-color: var(--bg);
     color: var(--text);
-    font-family: "Segoe UI", Arial, sans-serif;
+    font-family: var(--font-ui);
 }
 .wrap { max-width: 920px; margin: 0 auto; }
 .topbar {
@@ -97,7 +122,7 @@ body {
     align-items: center;
     margin-bottom: 14px;
 }
-.topbar a { color: var(--accent); text-decoration: none; font-size: 14px; }
+.topbar a { color: var(--link); text-decoration: none; font-size: 14px; }
 .panel {
     background-color: var(--surface);
     border: 1px solid var(--border);
@@ -120,13 +145,13 @@ body {
     cursor: pointer;
 }
 .btn-primary {
-    background-color: var(--accent);
-    color: #ffffff;
+    background-color: var(--primary);
+    color: var(--on-primary);
     border: none;
 }
 .stats {
     margin-left: auto;
-    font-family: Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 13px;
     color: var(--ok);
     padding: 7px 10px;
@@ -449,7 +474,7 @@ body {
     padding: 24px;
     background-color: var(--bg);
     color: var(--text);
-    font-family: "Segoe UI", Arial, sans-serif;
+    font-family: var(--font-ui);
 }
 .wrap { max-width: 920px; margin: 0 auto; }
 .topbar {
@@ -458,7 +483,7 @@ body {
     align-items: center;
     margin-bottom: 14px;
 }
-.topbar a { color: var(--accent); text-decoration: none; font-size: 14px; }
+.topbar a { color: var(--link); text-decoration: none; font-size: 14px; }
 .panel {
     background-color: var(--surface);
     border: 1px solid var(--border);
@@ -480,13 +505,13 @@ body {
     font-weight: 600;
     cursor: pointer;
 }
-.btn-primary { background-color: var(--accent); color: #ffffff; border: none; }
+.btn-primary { background-color: var(--primary); color: var(--on-primary); border: none; }
 .metrics {
     margin-top: 12px;
     padding: 12px 14px;
     border-radius: 10px;
     background-color: var(--surface-2);
-    font-family: Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 13px;
     color: var(--ok);
 }
@@ -606,7 +631,7 @@ body {
     padding: 24px;
     background-color: var(--bg);
     color: var(--text);
-    font-family: "Segoe UI", Arial, sans-serif;
+    font-family: var(--font-ui);
 }
 .wrap { max-width: 940px; margin: 0 auto; }
 .topbar {
@@ -615,7 +640,7 @@ body {
     align-items: center;
     margin-bottom: 16px;
 }
-.topbar a { color: var(--accent); text-decoration: none; }
+.topbar a { color: var(--link); text-decoration: none; }
 .grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
@@ -627,7 +652,7 @@ body {
     border-radius: 14px;
     padding: 18px;
 }
-.card h3 { margin: 0 0 10px 0; }
+.card h3 { margin: 0 0 10px 0; font-family: var(--font-heading); }
 .todo-row { display: flex; gap: 8px; margin-bottom: 10px; }
 .todo-input {
     flex: 1;
@@ -641,8 +666,8 @@ body {
     padding: 7px 14px;
     border-radius: 8px;
     border: none;
-    background-color: var(--accent);
-    color: #ffffff;
+    background-color: var(--primary);
+    color: var(--on-primary);
     font-weight: 600;
     cursor: pointer;
 }
@@ -767,7 +792,7 @@ pub fn generate_view_source_page(target_url: &str, raw_html: &str, dark: bool) -
 <html><head><meta charset="utf-8"><title>view-source:{url}</title>
 <style>
 {vars}
-body {{ margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:Consolas,monospace; font-size:13px; }}
+body {{ margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:var(--font-mono); font-size:13px; }}
 .hdr {{ padding:10px 14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); margin-bottom:12px; }}
 .code {{ padding:14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); white-space:pre-wrap; }}
 .ln {{ color:var(--muted); margin-right:12px; }}
@@ -790,18 +815,19 @@ pub fn generate_error_page(url: &str, error_msg: &str, dark: bool) -> String {
 <html><head><meta charset="utf-8"><title>Ошибка загрузки страницы</title>
 <style>
 {vars}
-body {{ margin:0; padding:48px 24px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
+body {{ margin:0; padding:48px 24px; background:var(--bg); color:var(--text); font-family:var(--font-ui); }}
 .card {{ max-width:620px; margin:0 auto; padding:28px; border-radius:16px; background:var(--surface); border:1px solid var(--border); }}
-.err {{ padding:12px; border-radius:8px; background:var(--surface-2); font-family:Consolas,monospace; font-size:13px; color:#ef4444; margin:14px 0; }}
-.btn {{ display:inline-block; padding:8px 18px; border-radius:8px; background:var(--accent); color:#fff; text-decoration:none; font-weight:600; margin-right:10px; }}
+.err {{ padding:12px; border-radius:8px; background:var(--surface-2); font-family:var(--font-mono); font-size:13px; color:var(--danger); margin:14px 0; }}
+.btn {{ display:inline-block; padding:8px 18px; border-radius:8px; background:var(--primary); color:var(--on-primary); text-decoration:none; font-weight:600; margin-right:10px; }}
 </style></head>
 <body>
     <div class="card">
         <h2 style="margin-top:0;">Не удалось открыть страницу</h2>
+        <p>Проверьте адрес и попробуйте снова.</p>
         <p>Адрес: <b>{u}</b></p>
         <div class="err">{e}</div>
         {retry}
-        <a href="about:home" style="color:var(--accent);">На главную</a>
+        <a href="about:home" style="color:var(--link);">На главную</a>
     </div>
 </body></html>"##,
         u = escape_html(&crate::storage::links::display_address(url)),
@@ -1040,4 +1066,115 @@ pub fn build_mandelbrot_wasm_bytes() -> Vec<u8> {
 
 pub fn build_mandelbrot_wasm_base64() -> String {
     base64::encode(&build_mandelbrot_wasm_bytes())
+}
+
+#[cfg(test)]
+mod design_tests {
+    use super::*;
+    use crate::storage::{Bookmark, DownloadItem};
+
+    #[test]
+    fn start_page_uses_brand_assets_guide_metrics_and_limits_shortcuts() {
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let (title, light) =
+            generate_internal_page("about:home", "home", &storage, &http, false);
+        assert_eq!(title, "Новая вкладка — Ferrum Browser");
+        assert!(light.contains("body class=\"day\""));
+        assert!(light.contains(".background{background-image:url('data:image/png;base64,"));
+        assert!(light.matches("data:image/png;base64,").count() >= 2);
+        assert!(light.contains("alt=\"Ferrum\""));
+        assert!(light.contains("width=\"340\" height=\"78\""));
+        assert!(light.contains("height:56px"));
+        assert!(light.contains("width:107px;height:44px"));
+        assert!(light.contains("width:48px;height:48px"));
+        assert!(light.contains("#f1f2f5"));
+        assert!(light.contains("#202227"));
+        assert!(light.contains("#de103e"));
+        assert!(light.contains(">Найти</button>"));
+
+        let dark = start::home(&storage, true);
+        assert!(dark.contains("body class=\"night\""));
+        assert!(dark.contains("#101114"));
+        assert!(dark.contains("#1d1f24"));
+        assert!(dark.contains("#f5f6f8"));
+        assert_ne!(light, dark);
+
+        storage.bookmarks = (0..8)
+            .map(|i| Bookmark {
+                title: format!("Site {i}"),
+                url: format!("https://site{i}.example/"),
+            })
+            .collect();
+        let many = start::home(&storage, false);
+        assert_eq!(many.matches("class=\"shortcut\"").count(), 6);
+        assert!(many.contains("Site 4"));
+        assert!(!many.contains("Site 5"));
+        assert!(many.contains("about:bookmarks"));
+    }
+
+    #[test]
+    fn downloads_page_matches_guide_layout_copy_and_source_label() {
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let empty = generate_internal_page("about:downloads", "downloads", &storage, &http, false).1;
+        assert!(empty.contains("Загруженных файлов пока нет"));
+        assert!(empty.contains("Папка для файлов"));
+        assert!(empty.contains("browser_data/downloads"));
+
+        storage.downloads.push(DownloadItem {
+            filename: String::from("Ferrum-Brandbook.pdf"),
+            url: String::from("https://design.example/ferrum/Ferrum-Brandbook.pdf"),
+            size_bytes: 7_760_000,
+            saved_rel_path: String::from("browser_data/downloads/Ferrum-Brandbook.pdf"),
+        });
+        let long_name = "very-long-report-name-with-many-parts-and-an-extra-long-suffix-2026-final.pdf";
+        storage.downloads.push(DownloadItem {
+            filename: long_name.to_owned(),
+            url: String::from("https://design.example/art/report.pdf"),
+            size_bytes: 390,
+            saved_rel_path: format!("browser_data/downloads/{long_name}"),
+        });
+        let (title, light) =
+            generate_internal_page("about:downloads", "downloads", &storage, &http, false);
+        assert_eq!(title, "Загрузки");
+        assert!(light.contains("aria-current=\"page\""));
+        assert!(light.contains("class=\"search\""));
+        assert!(light.contains("id=\"filter\""));
+        assert!(light.contains("class=\"entry\""));
+        assert!(light.contains("design.example / ferrum"));
+        assert!(light.contains("design.example / art"));
+        assert!(light.contains("7,4 МБ"));
+        assert!(light.contains("390 Б"));
+        assert!(light.contains("&hellip;") || light.contains('…'));
+        assert!(!light.contains(long_name));
+        assert!(light.contains("max-width:928px"));
+        assert!(light.contains("min-height:84px"));
+        assert!(light.contains("width:42px;height:42px"));
+        assert!(light.contains("var(--font-heading)"));
+        assert!(light.contains("Ничего не найдено. Попробуйте другой запрос"));
+        assert!(light.contains("browser_data/downloads"));
+
+        let dark = generate_internal_page("about:downloads", "downloads", &storage, &http, true).1;
+        assert!(dark.contains("body class=\"dark\""));
+        assert!(dark.contains("#101114"));
+    }
+
+    #[test]
+    fn error_and_invalid_pages_use_guide_copy_and_palette() {
+        let err = generate_error_page("https://example.com/", "timeout", true);
+        assert!(err.contains("Не удалось открыть страницу"));
+        assert!(err.contains("Проверьте адрес и попробуйте снова"));
+        assert!(err.contains("#101114"));
+        assert!(err.contains("#de103e"));
+        let storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let (_, invalid) =
+            generate_internal_page("about:invalid-url", "invalid-url", &storage, &http, false);
+        assert!(invalid.contains("Проверьте адрес"));
+        assert!(invalid.contains("#f1f2f5"));
+        assert!(invalid.contains("var(--link)"));
+        let (_, view) = generate_internal_page("about:home", "home", &storage, &http, true);
+        assert!(view.contains("Новая вкладка"));
+    }
 }

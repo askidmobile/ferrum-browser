@@ -39,7 +39,8 @@ fn main() {
     while !app.should_quit {
         // Adaptive wait: 14ms (~60-70 FPS) when animations/WebGL/network tasks are active,
         // or 100ms low-power sleep woken immediately on OS input events when idle!
-        let timeout_ms = if app.has_active_animations_or_loading() {
+        let ui_active = ferrum_browser::ui::has_active_ui_animation();
+        let timeout_ms = if app.has_active_animations_or_loading() || ui_active {
             14
         } else {
             100
@@ -53,7 +54,7 @@ fn main() {
 
         app.tick(&mut window);
 
-        if app.needs_redraw {
+        if app.needs_redraw || ferrum_browser::ui::has_active_ui_animation() {
             app.render_and_present(&mut window);
         } else if app.has_pending_video_only() {
             app.present_video_only(&mut window);

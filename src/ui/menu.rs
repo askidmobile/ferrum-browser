@@ -1,5 +1,6 @@
 //! Popup menus are painted by the window, outside the document surface.
 use super::*;
+use crate::assets::FONT_UI;
 use crate::storage::ENGINES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,9 +170,9 @@ pub(super) fn paint(
 ) {
     let panel = layout.context_menu_rect;
     let (x, y, w, h) = (panel.x, panel.y, panel.width, panel.height);
-    painter.draw_box_shadow(x, y, w, h, [13.; 4], 0., 8., 24., 0., [0, 12, 32, 56]);
-    painter.fill_rounded_rect(x, y, w, h, [13.; 4], pal.toolbar_bg);
-    painter.stroke_rounded_border(x, y, w, h, [13.; 4], [1.; 4], [pal.border; 4]);
+    painter.draw_box_shadow(x, y, w, h, [12.; 4], 0., 8., 24., 0., [0, 12, 32, 56]);
+    painter.fill_rounded_rect(x, y, w, h, [12.; 4], pal.panel_bg);
+    painter.stroke_rounded_border(x, y, w, h, [12.; 4], [1.; 4], [pal.border; 4]);
     for (i, (r, action)) in layout.context_menu_rows.iter().enumerate() {
         let Some((label, _)) = menu.items.get(i) else {
             continue;
@@ -198,13 +199,13 @@ pub(super) fn paint(
         let left = r.x + if back { 30. } else { 13. };
         if let Some(hint) = menu.hints.get(i).filter(|v| !v.is_empty()) {
             let accent = matches!(hint.as_str(), "Вкл" | "Выбран");
-            let width = fonts.measure_text(hint, "Segoe UI", 12.5, 500, false, 0.);
+            let width = fonts.measure_text(hint, FONT_UI, 12.5, 500, false, 0.);
             painter.draw_text(
                 fonts,
                 right - width,
                 mid + 4.3,
                 hint,
-                "Segoe UI",
+                FONT_UI,
                 12.5,
                 500,
                 false,
@@ -219,9 +220,9 @@ pub(super) fn paint(
             left,
             mid + 4.7,
             label,
-            "Segoe UI",
+            FONT_UI,
             13.5,
-            if back { 600 } else { 400 },
+            if back || highlight { 600 } else { 400 },
             false,
             0.,
             pal.text,

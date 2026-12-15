@@ -1,120 +1,125 @@
 * {box-sizing:border-box}
-html,body {margin:0;padding:0;font-family:"Segoe UI",Arial,sans-serif}
-body {min-height:100vh;color:var(--text);background:var(--plain)}
+html,body {margin:0;padding:0;font-family:var(--font-ui)}
+body {min-height:100vh;color:var(--text);background:var(--sky)}
 .night {
-  --plain:#0c172f; --text:#f5f8ff; --muted:#bfcee6; --ink:#f5f8ff;
-  --top:#0a1324; --mid:#162b54; --bottom:#41669b;
-  --field:#172746; --edge:#41557a; --hover:#263e63; --button:#3275ed;
-  --badge:#223857; --edge2:#ffffff19;
+  --sky:#101114; --text:#f5f6f8; --muted:#aeb3bd; --ink:#f5f6f8;
+  --field:#1d1f24; --edge:#41444d; --hover:#2b2f36; --button:#de103e; --button-hover:#c40e36;
+  --badge:#1d1f24; --edge2:#41444d; --focus:#ff526f; --focus-ring:rgba(255,82,111,.28);
+  --shadow:rgba(0,0,0,.35);
+  --font-ui:"Roboto","Segoe UI",Arial,sans-serif;
+  --font-heading:"Montserrat","Roboto","Segoe UI",Arial,sans-serif;
+  --font-mono:"JetBrains Mono",Consolas,"Courier New",monospace;
 }
 .day {
-  --plain:#e0edfd; --text:#14284b; --muted:#41597e; --ink:#0f2445;
-  --top:#cfe3fd; --mid:#ebf5ff; --bottom:#f3e0d7;
-  --field:#ffffff; --edge:#c3d7ee; --hover:#ffffffbb; --button:#2462d9;
-  --badge:#ffffffca; --edge2:#ffffffbc;
+  --sky:#f1f2f5; --text:#202227; --muted:#565d68; --ink:#202227;
+  --field:#ffffff; --edge:#ccd0d8; --hover:#e5e7ec; --button:#de103e; --button-hover:#c40e36;
+  --badge:#ffffff; --edge2:#ccd0d8; --focus:#ad0d34; --focus-ring:rgba(173,13,52,.20);
+  --shadow:rgba(32,34,39,.12);
+  --font-ui:"Roboto","Segoe UI",Arial,sans-serif;
+  --font-heading:"Montserrat","Roboto","Segoe UI",Arial,sans-serif;
+  --font-mono:"JetBrains Mono",Consolas,"Courier New",monospace;
 }
 .background {
   position:fixed;top:0;left:0;width:100vw;height:100vh;
   overflow:hidden;pointer-events:none;
-  background:linear-gradient(168deg, var(--top) 4%,var(--mid) 58%,var(--bottom) 100%);
+  background-color:var(--sky);
+  background-repeat:no-repeat;background-position:center bottom;background-size:cover;
 }
-.ridge {position:absolute; bottom:0; left:0; width:100%; height:54%; display:block}
-.sun {position:absolute;left:65.83%;top:7.78%;width:20%;height:40%;display:block}
-.hills {position:absolute;left:0;top:0;width:100%;height:100%;display:block}
-nav {position:absolute;z-index:1;right:24px;top:21px;display:flex;align-items:center;gap:8px}
+nav {position:absolute;z-index:2;right:24px;top:22px;display:flex;align-items:center;gap:2px}
 a {text-decoration:none;color:var(--text)}
 nav a {
-  display:flex;align-items:center;gap:8px;font-size:14px;
-  padding:9px 13px;border-radius:12px;color:var(--muted);font-weight:500
+  display:flex;align-items:center;gap:8px;font:500 14px/20px var(--font-ui);
+  padding:8px 10px;border-radius:8px;color:var(--muted)
 }
 nav a:hover {color:var(--text);background:var(--hover)}
-nav svg,.glass svg,.badge svg,h1 svg {display:block;flex-shrink:0}
-main {
-  position:relative;max-width:692px;margin:0 auto; padding:0 22px;
-  padding-top:22vh;
-}
-h1 {display:flex;gap:12px;align-items:center;justify-content:center;font-size:54px;
-    line-height:68px;font-weight:700;letter-spacing:-2px;margin:0 0 36px;color:var(--ink)}
+nav a,.shortcut,.go {transition:background-color 120ms ease,color 120ms ease}
+nav svg,.glass svg,.badge svg {display:block;flex-shrink:0}
+main {position:relative;z-index:1;max-width:720px;margin:0 auto;padding:22vh 22px 40px}
+h1 {margin:0 0 36px;text-align:center}
+.logo {display:block;width:340px;height:78px;margin:0 auto}
 form,.hint {
-  display:flex;width:100%;height:62px;align-items:center;
-  padding:7px 8px 7px 20px;gap:13px;
+  display:flex;width:100%;height:56px;align-items:center;
+  padding:6px 6px 6px 18px;gap:12px;
   background:var(--field);border:1px solid var(--edge);
-  box-shadow:0 9px 24px rgba(8,21,46,.12);
-  border-radius:32px;
+  box-shadow:0 8px 24px var(--shadow);
+  border-radius:16px;
 }
-.hint {justify-content:center}
-form:focus-within {border-color:#6eaaff;box-shadow:0 0 0 3px rgba(87,155,255,.22)}
-.glass {flex-shrink:0;color:var(--muted);width:22px;height:22px}
+.hint {justify-content:center;color:var(--muted);font-size:15px;padding:0 18px}
+form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ring)}
+.glass {flex-shrink:0;width:20px;height:20px;color:var(--muted);display:flex;align-items:center}
+.glass svg {width:20px;height:20px}
 .query {
   flex:1;min-width:0;height:40px;padding:0 2px;
-  font:16px/40px "Segoe UI",Arial,sans-serif;
+  font:400 16px/24px var(--font-ui);
   border:none;color:var(--ink);background:transparent;outline:none;
 }
 .query::placeholder {color:var(--muted);opacity:1}
 .go {
-  flex-shrink:0;border:none;border-radius:25px;padding:0;width:99px;height:44px;
-  color:white;background:var(--button);font:600 15px/44px "Segoe UI",Arial,sans-serif;
+  flex-shrink:0;border:none;border-radius:12px;padding:0;width:107px;height:44px;
+  color:#ffffff;background:var(--button);font:500 16px/44px var(--font-ui);
   cursor:pointer;text-align:center
 }
-.go:hover {background:#1754c9}
-.shortcuts {margin:32px auto 0;display:flex;justify-content:center;gap:6px;flex-wrap:wrap}
+.go:hover {background:var(--button-hover)}
+.go:focus {outline:2px solid var(--focus)}
+.shortcuts {margin:32px auto 0;display:flex;justify-content:center;gap:8px;flex-wrap:wrap}
 .shortcut {
-  display:block;width:102px;padding:12px 1px 11px;
-  border-radius:16px;text-align:center;color:var(--text)
+  display:block;width:96px;padding:8px 2px 10px;
+  border-radius:12px;text-align:center;color:var(--text)
 }
 .shortcut:hover {background:var(--hover)}
 .badge {
   display:flex;align-items:center;justify-content:center;
-  width:54px;height:54px;line-height:52px;
-  margin:0 auto 10px;border-radius:18px;
-  font-size:22px;font-weight:700;background:var(--badge);
+  width:48px;height:48px;line-height:48px;
+  margin:0 auto 10px;border-radius:12px;
+  font:700 18px/48px var(--font-heading);background:var(--badge);
   border:1px solid var(--edge2);color:var(--ink)
 }
-.c0 {background:#d0e1ff;color:#1d4eab}
-.c1 {background:#ffdfc7;color:#9c4311}
-.c2 {background:#c7f0e7;color:#17675e}
-.c3 {background:#e6d8ff;color:#6241ab}
-.c4 {background:#ffdae4;color:#992349}
-.caption {font:500 13px/19px "Segoe UI",Arial,sans-serif;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.badge svg {width:22px;height:22px;color:var(--muted)}
+.caption {font:500 14px/20px var(--font-ui);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 @media (max-height:630px) {
-  main {padding-top:17vh}
-  .ridge {height:38%}
+  .background {background-size:auto 58%}
+  main {padding-top:16vh}
   h1 {margin-bottom:22px}
-  .shortcuts {margin-top:15px}
+  .shortcuts {margin-top:18px}
 }
 @media (max-width:680px) {
-  nav {top:12px;right:12px;gap:2px}
+  nav {top:12px;right:10px;gap:2px}
   nav a {padding:8px}
-  h1 {font-size:44px;line-height:58px}
-  h1 svg {width:48px;height:48px}
-  .shortcuts {gap:2px}
-  .shortcut {width:88px}
-  form {padding-left:15px;gap:8px}
-  .query {font-size:14px}
-  .go {font-size:14px;width:82px}
+  main {padding-left:16px;padding-right:16px}
+  .logo {width:260px;height:60px}
+  .shortcuts {gap:4px}
+  .shortcut {width:84px}
+  form,.hint {padding-left:14px;gap:8px}
+  .query {font-size:15px}
+  .go {font-size:15px;width:88px}
 }
 @media (max-width:450px) {
   nav span {display:none}
   main {padding-left:10px;padding-right:10px}
   .shortcuts {max-width:320px}
+  .logo {width:220px;height:51px}
 }
 @media (max-height:500px) {
-  .ridge {height:25%}
-  main {padding-top:65px}
+  .background {background-size:auto 42%}
+  main {padding-top:64px}
+  .logo {width:230px;height:53px}
 }
 @media (max-width:600px) {
-  .ridge {height:28%}
+  .background {background-size:auto 48%}
+}
+@media (max-height:360px) {
+  main {padding-top:46px}
+  nav {top:5px}
+  h1 {margin-bottom:10px}
+  .logo {width:170px;height:39px}
+  form,.hint {height:48px;padding-top:3px;padding-bottom:3px}
+  .go {height:38px;line-height:38px;font-size:14px;width:82px}
+  .shortcuts {margin-top:8px}
+  .shortcut {padding-top:4px;padding-bottom:4px}
+  .badge {width:38px;height:38px;border-radius:10px;line-height:36px;font-size:16px;margin-bottom:4px}
+  .background {background-size:auto 36%}
 }
 
-@media (max-height:360px) {
-  main {padding-top:50px}
-  nav {top:5px}
-  h1 {font-size:31px;line-height:38px;margin-bottom:10px;gap:6px}
-  h1 svg {width:32px;height:32px}
-  form {height:48px;padding-top:3px;padding-bottom:3px}
-  .go {height:38px;line-height:38px}
-  .shortcuts {margin-top:6px}
-  .shortcut {padding-top:6px;padding-bottom:3px}
-  .badge {width:38px;height:38px;border-radius:12px;line-height:36px;font-size:18px;margin-bottom:4px}
-  .ridge {height:13%}
+@media (prefers-reduced-motion:reduce) {
+  nav a,.shortcut,.go {transition:none}
 }

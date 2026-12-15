@@ -3,6 +3,7 @@
 //! leftmost subdomain labels, then scheme, in that order. Editing and
 //! copying still operate on the complete URL.
 use super::*;
+use crate::assets::FONT_UI;
 use ferrum_net::Url;
 
 #[derive(Debug)]
@@ -61,7 +62,7 @@ pub(crate) fn suffix(
     available: f32,
 ) -> String {
     elide(s, true, |text| {
-        fonts.measure_text(text, "Segoe UI", size, weight, false, 0.) <= available
+        fonts.measure_text(text, FONT_UI, size, weight, false, 0.) <= available
     })
 }
 
@@ -127,30 +128,30 @@ pub(super) fn display(
     full: &str,
     pal: &UiPalette,
 ) {
-    const SIZE: f32 = 13.5;
+    const SIZE: f32 = 14.0;
     let Parts {
         prefix,
         domain,
         path,
     } = parts(url, full, (rect.width - 1.).max(0.), |s, bold| {
-        fonts.measure_text(s, "Segoe UI", SIZE, if bold { 600 } else { 400 }, false, 0.)
+        fonts.measure_text(s, FONT_UI, SIZE, if bold { 500 } else { 400 }, false, 0.)
     });
-    let (asc, _) = fonts.font_vertical_metrics("Segoe UI", SIZE, 400, false);
+    let (asc, _) = fonts.font_vertical_metrics(FONT_UI, SIZE, 400, false);
     let y = rect.y + ((rect.height - SIZE) * 0.5).max(0.) + asc;
     painter.push_clip(rect.x, rect.y, rect.width, rect.height);
     let mut x = rect.x;
     for (s, w, c) in [
         (&prefix, 400, pal.muted),
-        (&domain, 600, pal.text),
+        (&domain, 500, pal.text),
         (&path, 400, pal.muted),
     ] {
-        x += painter.draw_text(fonts, x, y, s, "Segoe UI", SIZE, w, false, 0., c);
+        x += painter.draw_text(fonts, x, y, s, FONT_UI, SIZE, w, false, 0., c);
     }
     painter.pop_clip();
 }
 
 pub(super) fn preview(raw: &str, fonts: &mut FontSystem, width: f32) -> String {
-    let measure = |s: &str, _: bool| fonts.measure_text(s, "Segoe UI", 12., 400, false, 0.);
+    let measure = |s: &str, _: bool| fonts.measure_text(s, FONT_UI, 12., 400, false, 0.);
     if raw.len() <= 64 * 1024
         && let Ok(url) = Url::parse_web(raw, None)
         && matches!(url.scheme.as_str(), "http" | "https")
@@ -167,7 +168,7 @@ pub(super) fn preview(raw: &str, fonts: &mut FontSystem, width: f32) -> String {
     }
     let clean = crate::storage::links::text(raw, 512);
     elide(&clean, false, |s| {
-        fonts.measure_text(s, "Segoe UI", 12., 400, false, 0.) <= width
+        fonts.measure_text(s, FONT_UI, 12., 400, false, 0.) <= width
     })
 }
 

@@ -227,31 +227,33 @@ impl BrowserApp {
         let hot = self.over_exit(self.mouse_pos.0, self.mouse_pos.1);
         let painter = &mut self.painter;
         let fonts = &mut self.fonts;
-        painter.fill_rect(0., 0., vp.width, STRIP, [17, 22, 31, 255]);
+        let pal = crate::ui::UiPalette::for_theme(self.storage.settings.dark_mode);
+        painter.fill_rect(0., 0., vp.width, STRIP, pal.page_bg);
+        painter.fill_rect(0., STRIP - 1., vp.width, 1., pal.border);
         painter.draw_text(
             fonts,
             15.,
             21.,
             "Ferrum",
-            "Segoe UI",
+            crate::assets::FONT_HEADING,
             14.,
             700,
             false,
             0.,
-            [158, 200, 255, 255],
+            pal.text,
         );
-        painter.fill_rect(80., 9., 1., 14., [60, 70, 84, 255]);
+        painter.fill_rect(80., 9., 1., 14., pal.border);
         painter.draw_text(
             fonts,
             94.,
             21.,
             &origin,
-            "Segoe UI",
+            crate::assets::FONT_UI,
             13.,
             500,
             false,
             0.,
-            [221, 228, 236, 255],
+            pal.text,
         );
         let x = vp.width - EXIT_WIDTH;
         painter.fill_rounded_rect(
@@ -260,23 +262,19 @@ impl BrowserApp {
             EXIT_WIDTH - 6.,
             24.,
             [6.; 4],
-            if hot {
-                [66, 82, 103, 255]
-            } else {
-                [39, 48, 64, 255]
-            },
+            if hot { pal.btn_hover } else { pal.primary },
         );
         painter.draw_text(
             fonts,
             x + 14.,
             21.,
             "Выйти   Esc",
-            "Segoe UI",
+            crate::assets::FONT_UI,
             13.,
             600,
             false,
             0.,
-            [248, 250, 255, 255],
+            if hot { pal.text } else { pal.on_primary },
         );
         window.present(&painter.pixels, painter.width, painter.height);
         self.needs_redraw = false;

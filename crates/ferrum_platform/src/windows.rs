@@ -63,6 +63,12 @@ const WM_SETCURSOR: UINT = 0x0020;
 const WM_GETMINMAXINFO: UINT = 0x0024;
 const WM_NCCALCSIZE: UINT = 0x0083;
 const WM_NCHITTEST: UINT = 0x0084;
+const WM_SETICON: UINT = 0x0080;
+const ICON_SMALL: WPARAM = 0;
+const ICON_BIG: WPARAM = 1;
+const APP_ICON_VERSION: DWORD = 0x0003_0000;
+/// Фирменная иконка Ferrum Browser, вшитая в exe (10 кадров PNG в ICO).
+const APP_ICON_ICO: &[u8] = include_bytes!("../../../assets/brand/ferrum.ico");
 const WM_NCMOUSEMOVE: UINT = 0x00A0;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_KEYUP: UINT = 0x0101;
@@ -360,6 +366,16 @@ unsafe extern "system" {
     fn MonitorFromWindow(hWnd: HWND, dwFlags: DWORD) -> *mut c_void;
     fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> BOOL;
     fn SetWindowTextW(hWnd: HWND, lpString: *const u16) -> BOOL;
+    fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn CreateIconFromResourceEx(
+        presbits: *const u8,
+        dwResSize: DWORD,
+        fIcon: BOOL,
+        dwVer: DWORD,
+        cxDesired: i32,
+        cyDesired: i32,
+        flags: UINT,
+    ) -> HICON;
     fn SetWindowPos(
         hWnd: HWND,
         hWndInsertAfter: HWND,
@@ -491,6 +507,54 @@ fn query_window_dpi(hwnd: HWND) -> f32 {
         }
     }
     1.0
+}
+
+/// Выбирает кадр ICO, ближайший к желаемому размеру (предпочитая не меньший).
+fn app_icon_frame(want: u32) -> Option<(usize, usize, u32, u32)> {
+    let ico = APP_ICON_ICO;
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    let mut best: Option<(usize, usize, u32, u32)> = None;
+    let mut best_score = u64::MAX;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        if base + 16 > ico.len() {
+            break;
+        }
+        let w = if ico[base] == 0 { 256u32 } else { ico[base] as u32 };
+        let h = if ico[base + 1] == 0 { 256u32 } else { ico[base + 1] as u32 };
+        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
+        let offset = u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]]) as usize;
+        if offset.checked_add(size).is_none_or(|end| end > ico.len()) || size == 0 {
+            continue;
+        }
+        let score = w.abs_diff(want) as u64 + h.abs_diff(want) as u64 + if w < want { 1000 } else { 0 };
+        if score < best_score {
+            best_score = score;
+            best = Some((offset, size, w, h));
+        }
+    }
+    best
+}
+
+fn create_app_icon(want: u32) -> HICON {
+    let Some((offset, size, w, h)) = app_icon_frame(want) else {
+        return null_mut();
+    };
+    // SAFETY: offset/size проверены в app_icon_frame; буфер статический.
+    unsafe {
+        CreateIconFromResourceEx(
+            APP_ICON_ICO.as_ptr().add(offset),
+            size as DWORD,
+            1,
+            APP_ICON_VERSION,
+            w as i32,
+            h as i32,
+            0,
+        )
+    }
 }
 
 fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
@@ -844,6 +908,8 @@ impl Win32Window {
 
         unsafe {
             let hinstance = GetModuleHandleW(null());
+            let hicon_big = create_app_icon(128);
+            let hicon_small = create_app_icon(32);
             REGISTER_CLASS.call_once(|| {
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as UINT,
@@ -852,12 +918,12 @@ impl Win32Window {
                     cbClsExtra: 0,
                     cbWndExtra: 0,
                     hInstance: hinstance,
-                    hIcon: null_mut(),
+                    hIcon: hicon_big,
                     hCursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
                     hbrBackground: null_mut(),
                     lpszMenuName: null(),
                     lpszClassName: class_name.as_ptr(),
-                    hIconSm: null_mut(),
+                    hIconSm: hicon_small,
                 };
                 let _ = RegisterClassExW(&wc);
             });
@@ -884,6 +950,13 @@ impl Win32Window {
 
             if hwnd.is_null() {
                 return Err(String::from("CreateWindowExW failed to create x64 window"));
+            }
+
+            if !hicon_big.is_null() {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, hicon_big as isize);
+            }
+            if !hicon_small.is_null() {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, hicon_small as isize);
             }
 
             apply_dwm_dark_mode(hwnd, config.dark_mode);
@@ -1893,6 +1966,14 @@ pub fn load_system_font_ttf(family: &str, bold: bool, italic: bool) -> Option<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_brand_icon_creates_valid_hicons() {
+        let small = create_app_icon(32);
+        let big = create_app_icon(128);
+        assert!(!small.is_null(), "CreateIconFromResourceEx(32) failed");
+        assert!(!big.is_null(), "CreateIconFromResourceEx(128) failed");
+    }
 
     #[test]
     fn verify_win32_x64_abi_struct_sizes() {

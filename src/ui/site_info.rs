@@ -1,6 +1,7 @@
 //! Native browser surface. The page cannot supply button labels, a site
 //! name, a confirmation action or a target for data removal.
 use super::*;
+use crate::assets::{FONT_HEADING, FONT_UI};
 use ferrum_net::{HttpClient, SiteDataScope, Url};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,12 +152,13 @@ type Color = [u8; 4];
 impl Surface<'_> {
     fn text(&mut self, y: f32, text: &str, size: f32, weight: u16, color: Color) {
         let r = self.rect;
+        let family = if weight >= 700 { FONT_HEADING } else { FONT_UI };
         self.painter.draw_text(
             self.fonts,
             r.x + 17.,
             r.y + y,
             text,
-            "Segoe UI",
+            family,
             size,
             weight,
             false,
@@ -177,16 +179,16 @@ impl Surface<'_> {
         let p = self.pal;
         let hover = r.contains(self.mouse.0, self.mouse.1);
         let bg = match (confirm, hover) {
-            (true, true) => [168, 32, 55, 255],
-            (true, false) => [192, 39, 66, 255],
-            (false, true) => p.selection_bg,
-            _ => p.btn_hover,
+            (true, true) => [196, 14, 54, 255],
+            (true, false) => p.primary,
+            (false, true) => p.btn_hover,
+            _ => p.omnibox_bg,
         };
         self.painter
             .fill_rounded_rect(r.x, r.y, r.width, r.height, [8.; 4], bg);
         let w = self
             .fonts
-            .measure_text(label, "Segoe UI", 13., 600, false, 0.);
+            .measure_text(label, FONT_UI, 13., 600, false, 0.);
         self.painter
             .push_clip(r.x + 6., r.y, r.width - 12., r.height);
         self.painter.draw_text(
@@ -194,12 +196,12 @@ impl Surface<'_> {
             r.x + (r.width - w) * 0.5,
             r.y + 21.,
             label,
-            "Segoe UI",
+            FONT_UI,
             13.,
             600,
             false,
             0.,
-            if confirm { [255; 4] } else { p.text },
+            if confirm { p.on_primary } else { p.text },
         );
         self.painter.pop_clip();
     }
@@ -229,13 +231,13 @@ pub(super) fn paint(
         0.,
         [0, 0, 0, 110],
     );
-    painter.fill_rounded_rect(r.x, r.y, r.width, r.height, [14.; 4], p.toolbar_bg);
+    painter.fill_rounded_rect(r.x, r.y, r.width, r.height, [12.; 4], p.panel_bg);
     painter.stroke_rounded_border(
         r.x,
         r.y,
         r.width,
         r.height,
-        [14.; 4],
+        [12.; 4],
         [1.; 4],
         [p.border; 4],
     );
