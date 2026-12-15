@@ -61,6 +61,7 @@ pub(crate) fn parse_eval(source:&str,inherited_strict:bool,context:EvalContext)-
         cover_inits:0,
         allow_target:context.allow_target,
         home:context.home,private_refs:Vec::new(),allow_return:false,
+        speculative:0,
     };
     p.strict=inherited_strict||p.use_strict(0);
     p.parse_stmt_list(&JsTok::Eof).and_then(|mut s|{
@@ -142,6 +143,7 @@ struct Parser {
     home:Home,
     private_refs:Vec<String>,
     allow_return:bool,
+    speculative:usize,
 }
 
 impl Parser {
@@ -159,6 +161,7 @@ impl Parser {
             no_suspend:false,
             cover_inits:0,
             allow_target:false,home:Home::None,private_refs:Vec::new(),allow_return:false,
+            speculative:0,
         })
     }
     fn function_source(&self, start: usize) -> Option<FunctionSource> {
@@ -202,11 +205,32 @@ impl Parser {
     }
 
     fn bump(&mut self) -> JsTok {
-        let tok = self.peek().clone();
-        if self.pos + 1 < self.tokens.len() {
+        let idx = self.pos;
+        if idx + 1 < self.tokens.len() {
             self.pos += 1;
+            if self.speculative > 0 {
+                return self.tokens[idx].tok.clone();
+            }
+            let slot = &mut self.tokens[idx].tok;
+            // Move owned payloads out of the token vector instead of cloning
+            // every identifier/string. Unit tokens stay in place: parser
+            // backtracking checks (parenthesized patterns/commas) inspect
+            // consumed punctuation kinds.
+            match slot {
+                JsTok::Ident(_)
+                | JsTok::Private(_)
+                | JsTok::BigInt(_)
+                | JsTok::Str(_)
+                | JsTok::Regex(_)
+                | JsTok::Template(_) => std::mem::replace(slot, JsTok::Eof),
+                _ => slot.clone(),
+            }
+        } else {
+            self.tokens
+                .get(idx)
+                .map(|t| t.tok.clone())
+                .unwrap_or(JsTok::Eof)
         }
-        tok
     }
 
     fn eat(&mut self, expected: &JsTok) -> bool {
@@ -265,7 +289,6 @@ impl Parser {
         while self.peek() != end_tok && self.peek() != &JsTok::Eof {
             stmts.push(self.parse_stmt(None)?);
         }
-        stmts.shrink_to_fit();
         Ok(stmts)
     }
 
@@ -328,14 +351,13 @@ impl Parser {
         }
 
         // Labeled statement `label: stmt` (supports labeled blocks `e: { ... break e; }`, loops, nested labels)
-        if let JsTok::Ident(lbl) = self.peek().clone()
-            && self.peek_at(1) == &JsTok::Colon
-            && !matches!(
-                lbl.as_str(),
-                "case" | "default"
-            )
+        if self.peek_at(1) == &JsTok::Colon
+            && matches!(self.peek(), JsTok::Ident(n) if !matches!(n.as_str(), "case" | "default"))
         {
-            self.bump();
+            let lbl = match self.bump() {
+                JsTok::Ident(name) => name,
+                _ => unreachable!(),
+            };
             self.bump();
             if (lbl=="await"&&(self.in_async||self.module_goal)) || (lbl=="yield"&&(self.strict||self.in_generator)){
                 return Err("SyntaxError: invalid label name".into())
@@ -378,9 +400,37 @@ impl Parser {
 
     fn parse_stmt_body(&mut self, pending_label: Option<String>) -> Result<JsStmt, String> {
 
-        if let JsTok::Ident(kw) = self.peek().clone() {
-            match kw.as_str() {
-                "with"=>{
+        let kw_kind = match self.peek() {
+            JsTok::Ident(kw) => match kw.as_str() {
+                "with" => 0u8,
+                "debugger" => 1,
+                "let" if self.let_reference() => 2,
+                "let" if self.let_before_block() => 3,
+                "using" | "await" if self.using_head(false).is_some() => 4,
+                "var" | "let" | "const" => 5,
+                "function" => 6,
+                "async" if self.plain_keyword("async")
+                    && matches!(self.peek_at(1), JsTok::Ident(s) if s == "function")
+                    && !self.tokens.get(self.pos + 1).map(|t| t.had_newline_before).unwrap_or(false) => 7,
+                "class" => 8,
+                "if" => 9,
+                "while" => 10,
+                "do" => 11,
+                "for" => 12,
+                "switch" => 13,
+                "return" => 14,
+                "break" => 15,
+                "continue" => 16,
+                "throw" => 17,
+                "try" => 18,
+                "export" => 19,
+                _ => 20,
+            },
+            _ => 20,
+        };
+        if kw_kind != 20 {
+            match kw_kind {
+                0 => {
                     if self.strict{return Err("SyntaxError: with is forbidden in strict mode".into());}
                     self.bump();
                     self.expect(&JsTok::LParen)?;
@@ -388,47 +438,47 @@ impl Parser {
                     self.expect(&JsTok::RParen)?;
                     return Ok(JsStmt::With(expr,Box::new(self.single_statement(false)?)));
                 }
-                "debugger" => {
+                1 => {
                     self.bump();
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Empty);
                 }
-                "let" if self.let_reference() => {
+                2 => {
                     let expr=self.parse_expr()?;
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Expr(expr));
                 }
-                "let" if self.let_before_block()=>{
+                3 => {
                     self.bump();
-                    return Ok(JsStmt::Expr(JsExpr::Ident(kw)))
+                    return Ok(JsStmt::Expr(JsExpr::Ident(String::from("let"))))
                 }
-                "using" | "await" if self.using_head(false).is_some() => {
+                4 => {
                     let decl = self.parse_var_decl_no_semi()?;
                     self.consume_semicolon_asi()?;
                     return Ok(decl);
                 }
-                "var" | "let" | "const" => {
+                5 => {
                     let decl = self.parse_var_decl_no_semi()?;
                     self.consume_semicolon_asi()?;
                     return Ok(decl);
                 }
-                "function" => {
+                6 => {
                     let f = self.parse_function(false, true)?;
                     return Ok(JsStmt::FuncDecl(Arc::new(f)));
                 }
-                "async" if self.plain_keyword("async") && matches!(self.peek_at(1), JsTok::Ident(s) if s == "function") && !self.tokens.get(self.pos + 1).map(|t| t.had_newline_before).unwrap_or(false) => {
+                7 => {
                     self.bump();
                     let f = self.parse_function(true, true)?;
                     return Ok(JsStmt::FuncDecl(Arc::new(f)));
                 }
-                "class" => {
+                8 => {
                     let (opt_name, cls_expr) = self.parse_class(true)?;
                     return Ok(JsStmt::ClassDecl {
                         name: opt_name.unwrap_or_default(),
                         expr: cls_expr,
                     });
                 }
-                "if" => {
+                9 => {
                     // Iterative parsing for arbitrarily long `if (...) ... else if (...) ... else ...`
                     // chains (zero recursion growth even for 10,000+ chained branches).
                     self.bump();
@@ -478,7 +528,7 @@ impl Parser {
                     }
                     return Ok(*acc.unwrap());
                 }
-                "while" => {
+                10 => {
                     self.bump();
                     self.expect(&JsTok::LParen)?;
                     let cond = self.parse_expr()?;
@@ -490,7 +540,7 @@ impl Parser {
                         body,
                     });
                 }
-                "do" => {
+                11 => {
                     self.bump();
                     let body = Box::new(self.single_statement(false)?);
                     if !self.eat_kw("while") {
@@ -506,10 +556,10 @@ impl Parser {
                         cond,
                     });
                 }
-                "for" => {
+                12 => {
                     return self.parse_for_stmt(pending_label);
                 }
-                "switch" => {
+                13 => {
                     self.bump();
                     self.expect(&JsTok::LParen)?;
                     let discriminant = self.parse_expr()?;
@@ -547,7 +597,7 @@ impl Parser {
                         cases,
                     });
                 }
-                "return" => {
+                14 => {
                     if !self.allow_return {
                         return Err("SyntaxError: return outside function".into());
                     }
@@ -562,7 +612,7 @@ impl Parser {
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Return(Some(expr)));
                 }
-                "break" => {
+                15 => {
                     self.bump();
                     let lbl = if !self.had_newline()
                         && let JsTok::Ident(s) = self.peek().clone()
@@ -575,7 +625,7 @@ impl Parser {
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Break(lbl));
                 }
-                "continue" => {
+                16 => {
                     self.bump();
                     let lbl = if !self.had_newline()
                         && let JsTok::Ident(s) = self.peek().clone()
@@ -588,14 +638,14 @@ impl Parser {
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Continue(lbl));
                 }
-                "throw" => {
+                17 => {
                     self.bump();
                     if self.had_newline(){return Err("SyntaxError: newline after throw".into())}
                     let expr = self.parse_expr()?;
                     self.consume_semicolon_asi()?;
                     return Ok(JsStmt::Throw(expr));
                 }
-                "try" => {
+                18 => {
                     self.bump();
                     let try_block = self.parse_block()?;
                     let mut catch_param = None;
@@ -620,8 +670,8 @@ impl Parser {
                         finally_block,
                     });
                 }
-                "export" => return Err("SyntaxError: export outside the top level of a module".into()),
-                _ => {}
+                19 => return Err("SyntaxError: export outside the top level of a module".into()),
+                _ => unreachable!(),
             }
         }
 
@@ -703,7 +753,6 @@ impl Parser {
                 break;
             }
         }
-        decls.shrink_to_fit();
         Ok(JsStmt::VarDecl { kind, decls })
     }
 
@@ -741,10 +790,18 @@ impl Parser {
         let let_reference=self.let_reference();
         if self.using_head(true).is_some() || (!let_reference &&
             matches!(self.peek(), JsTok::Ident(s) if matches!(s.as_str(), "var" | "let" | "const"))) {
+            self.speculative += 1;
             let saved = self.pos;
-            let vk = self.declaration_kind(true)?;
+            let vk = match self.declaration_kind(true) {
+                Ok(v) => v,
+                Err(error) => {
+                    self.speculative -= 1;
+                    return Err(error);
+                }
+            };
             if let Ok(pat) = self.declarator(vk) {
                 if self.plain_keyword("of") || self.plain_keyword("in") {
+                    self.speculative -= 1;
                     let is_of = self.expect_ident()? == "of";
                     if (is_await || vk.resource()) && !is_of{return Err("SyntaxError: expected of".into())}
                     let iterable = if is_of {
@@ -766,6 +823,7 @@ impl Parser {
                     });
                 }
             }
+            self.speculative -= 1;
             if is_await{return Err("SyntaxError: expected of".into())}
             self.pos = saved;
             let init_decl = self.parse_var_decl_no_semi()?;
@@ -964,7 +1022,6 @@ impl Parser {
             }
         }
         self.expect(&JsTok::RParen)?;
-        params.shrink_to_fit();
         Ok(params)
     }
 
@@ -1060,37 +1117,46 @@ impl Parser {
     fn try_parse_arrow_fn(&mut self, is_async: bool) -> Option<Result<JsExpr, String>> {
         let saved = self.pos;
         let start = saved.saturating_sub(usize::from(is_async));
-        if let JsTok::Ident(param_name) = self.peek().clone() {
-            if self.peek_at(1) == &JsTok::Arrow {
-                if self.bad_name(&param_name) || is_async && param_name == "await" {
-                    return Some(Err("SyntaxError: restricted arrow parameter".into()));
-                }
-                self.bump();
-                if self.had_newline() {
-                    return Some(Err("SyntaxError: newline before =>".into()));
-                }
-                self.bump();
-                return Some(self.finish_arrow_body(
-                    start,
-                    vec![ParamSpec {
-                        pattern: BindingPattern::Ident(param_name),
-                        default: None,
-                        is_rest: false,
-                    }],
-                    is_async,
-                ));
+        // `ident =>` is unambiguous, so this path never needs a token clone
+        // or speculative mode for the overwhelmingly common arrow form.
+        if matches!(self.peek(), JsTok::Ident(_))
+            && self.peek_at(1) == &JsTok::Arrow
+        {
+            if matches!(self.peek(), JsTok::Ident(n) if self.bad_name(n) || is_async && n == "await") {
+                return Some(Err("SyntaxError: restricted arrow parameter".into()));
             }
+            let param_name = match self.bump() {
+                JsTok::Ident(name) => name,
+                _ => unreachable!(),
+            };
+            if self.had_newline() {
+                return Some(Err("SyntaxError: newline before =>".into()));
+            }
+            self.bump();
+            return Some(self.finish_arrow_body(
+                start,
+                vec![ParamSpec {
+                    pattern: BindingPattern::Ident(param_name),
+                    default: None,
+                    is_rest: false,
+                }],
+                is_async,
+            ));
         }
         if self.peek() == &JsTok::LParen && self.arrow_after_params() {
-            let cover=self.cover_inits;
-            if let Ok(params) = self.parameters(is_async||self.in_async,self.in_generator,true) {
-                if !self.had_newline() && self.eat(&JsTok::Arrow) {
-                    return Some(self.finish_arrow_body(start, params, is_async));
-                }
+            let cover = self.cover_inits;
+            self.speculative += 1;
+            let parsed = self.parameters(is_async || self.in_async, self.in_generator, true);
+            let arrow = parsed
+                .ok()
+                .filter(|_| !self.had_newline() && self.eat(&JsTok::Arrow));
+            self.speculative -= 1;
+            if let Some(params) = arrow {
+                return Some(self.finish_arrow_body(start, params, is_async));
             }
-            self.cover_inits=cover;
+            self.cover_inits = cover;
+            self.pos = saved;
         }
-        self.pos = saved;
         None
     }
 
@@ -1244,11 +1310,14 @@ impl Parser {
                     .map(|t| t.had_newline_before)
                     .unwrap_or(true)
             {
+                self.speculative += 1;
                 let saved = self.pos;
                 self.bump();
                 if let Some(res) = self.try_parse_arrow_fn(true) {
+                    self.speculative -= 1;
                     break res?;
                 }
+                self.speculative -= 1;
                 self.pos = saved;
             }
             if let Some(res) = self.try_parse_arrow_fn(false) {
@@ -1700,7 +1769,6 @@ impl Parser {
             }
         }
         self.expect(&JsTok::RParen)?;
-        args.shrink_to_fit();
         Ok(args)
     }
 
@@ -1723,7 +1791,6 @@ impl Parser {
             }
         }
         self.expect(&JsTok::RBracket)?;
-        elems.shrink_to_fit();
         Ok(JsExpr::Array(elems))
     }
 
@@ -1974,7 +2041,6 @@ impl Parser {
         }
 
         self.expect(&JsTok::RBrace)?;
-        props.shrink_to_fit();
         Ok(JsExpr::Object(props))
     }
 }

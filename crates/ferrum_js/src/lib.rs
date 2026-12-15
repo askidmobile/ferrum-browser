@@ -940,6 +940,63 @@ mod tests {
     }
 
     #[test]
+    fn test_parser_backtracking_arrows_and_destructuring() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            const add = (a, b = 1) => a + b;
+            out.push(add(2));
+            out.push(add(2, 3));
+            const dbl = x => x * 2;
+            out.push(dbl(4));
+            var mk = (a) => (b) => a + b;
+            out.push(mk(1)(2));
+            out.push(((1 + 2) * 3));
+
+            var obj = { a: 1, b: 2 }, a = 0, b = 0;
+            ({ a, b } = obj);
+            out.push(a + b);
+            var arr = [1, 2, 3], first = 0, rest = [];
+            [first, ...rest] = arr;
+            out.push(first + ":" + rest.join(","));
+
+            var sum = 0;
+            for (const [x, y] of [[1, 2], [3, 4]]) sum += x * y;
+            out.push(sum);
+            var k = 0;
+            for (var i = 0; i < 3; i++) {}
+            out.push(i);
+            var t = 0;
+            for (let i2 = 0; i2 < 3; i2++) { let q = i2 * 2; t += q; }
+            out.push(t);
+            function destruct({ a = 5, b }, [c, d]) { return a + b + c + d; }
+            out.push(destruct({ b: 2 }, [1, 1]));
+            function* gen() { yield 1; yield* [2, 3]; }
+            out.push(Array.from(gen()).join(""));
+            class C { static x = 2; y = 3; m() { return this.y; } }
+            out.push(C.x + new C().m());
+            var outer = 0;
+            loop: for (var i3 = 0; i3 < 3; i3++) {
+                for (var j3 = 0; j3 < 3; j3++) {
+                    if (j3 === 1) continue loop;
+                    outer++;
+                }
+            }
+            out.push(outer);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("parser backtracking semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "3|5|8|3|9|3|1:2,3|14|3|6|9|123|5|3"
+        );
+        assert!(super::parser::parse_script("var f = x
+=> x;").is_err());
+        assert!(super::parser::parse_script("[...a, b] = [1, 2];").is_err());
+        assert!(super::parser::parse_script("({ a }) = 1;").is_err());
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

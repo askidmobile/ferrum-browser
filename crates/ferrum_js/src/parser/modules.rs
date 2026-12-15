@@ -392,6 +392,7 @@ pub(crate) fn parse(source: &str) -> Result<Module, String> {
         private_refs: Vec::new(),
         allow_return: false,
         strict: true,
+        speculative: 0,
     };
     parser
         .module()

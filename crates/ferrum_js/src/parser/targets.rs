@@ -43,6 +43,7 @@ impl Parser {
             cover_inits: 0,
             allow_target: self.allow_target,
             home:self.home, private_refs:Vec::new(),allow_return:false,
+            speculative:0,
         };
         let expr = p.parse_expr()?;
         p.expect(&JsTok::Eof)?;
