@@ -21,12 +21,12 @@ pub struct CanvasSurface {
 
 impl CanvasSurface {
     pub fn new(width: u32, height: u32) -> Self {
-        let w = width.clamp(1, 4096);
-        let h = height.clamp(1, 4096);
         Self {
-            width: w,
-            height: h,
-            rgba: vec![0; (w as usize) * (h as usize) * 4],
+            width: width.min(4096),
+            height: height.min(4096),
+            // A blank bitmap is implicit until the first draw. Parsing
+            // markup alone must not allocate the entire backing surface.
+            rgba: Vec::new(),
         }
     }
 }
@@ -35,12 +35,18 @@ impl CanvasSurface {
 pub struct ElementData {
     pub tag_name: String,
     pub qualified_name: String,
+    pub attribute_generation: u64,
     pub namespace: Namespace,
     pub namespace_uri: Option<String>,
     pub attributes: Vec<(String, String)>,
     pub id: Option<String>,
     pub classes: Vec<String>,
     pub input_value: String,
+    pub dirty_value: bool,
+    pub user_edited: bool,
+    pub custom_validity: String,
+    /// Anchor and active end in UTF-8 bytes. DOM accessors convert UTF-16 offsets.
+    pub selection: Option<(usize, usize)>,
     pub checked: bool,
     pub default_checked: bool,
     pub dirty_checked: bool,
@@ -72,12 +78,17 @@ impl ElementData {
         let mut elem = Self {
             tag_name: local_lower,
             qualified_name: qualified_name.to_owned(),
+            attribute_generation: 0,
             namespace,
             namespace_uri,
             attributes: Vec::new(),
             id: None,
             classes: Vec::new(),
             input_value: String::new(),
+            dirty_value: false,
+            user_edited: false,
+            custom_validity: String::new(),
+            selection: None,
             checked: false,
             default_checked: false,
             dirty_checked: false,
@@ -121,8 +132,9 @@ impl ElementData {
         self.classes = self
             .get_attr("class")
             .map(|c| {
+                let mut seen = std::collections::HashSet::new();
                 c.split(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C'))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && seen.insert(*s))
                     .map(str::to_owned)
                     .collect()
             })
@@ -132,8 +144,9 @@ impl ElementData {
         self.default_checked = self.get_attr("checked").is_some();
         self.default_selected = self.get_attr("selected").is_some();
         if update_form_defaults {
-            if let Some(val) = self.get_attr("value") {
+            if !self.dirty_value && let Some(val) = self.get_attr("value") {
                 self.input_value = val.to_owned();
+                self.selection = None;
             }
             if !self.dirty_checked {
                 self.checked = self.default_checked;
@@ -219,11 +232,62 @@ pub struct Node {
     pub next_sibling: Option<NodeId>,
 }
 
+/// Read-only snapshot used by layout and hit-testing. Clones share the
+/// immutable video pixels. The clock and decoder stay out of the DOM.
+#[derive(Debug, Clone, Default)]
+pub struct MediaSurface {
+    pub width:u32,
+    pub height:u32,
+    pub rgba:Option<std::sync::Arc<[u8]>>,
+    pub gpu_overlay:bool,
+    pub duration:f64,
+    pub time:f64,
+    pub buffered:f64,
+    pub playing:bool,
+    pub muted:bool,
+    pub failed:bool,
+    pub tainted:bool,
+}
+
+/// Keep CORS modes separate even for identical URLs. The decoded image
+/// map is also used by CSS backgrounds, which normally have no CORS mode.
+#[derive(Debug,Clone)]
+pub struct SelectedImage {
+    pub source:String,
+    pub density:f32,
+    mode:Option<bool>,
+    cors_key:Option<String>,
+}
+impl SelectedImage {
+    pub fn new(url:&str,density:f32,mode:Option<bool>)->Self{
+        let cors_key=mode.map(|credentials|Self::encoded_key(url,credentials));
+        Self{source:url.into(),density,mode,cors_key}
+    }
+    pub fn matches(&self,url:&str,mode:Option<bool>)->bool{self.source==url && self.mode==mode}
+    fn encoded_key(url:&str,credentials:bool)->String{
+        format!("\0cors:{}:{}",u8::from(credentials),url)
+    }
+    pub fn key(&self)->&str{self.cors_key.as_deref().unwrap_or(&self.source)}
+    pub fn absolute_key(&self,absolute:String)->String{
+        if let Some(credentials)=self.mode {Self::encoded_key(&absolute,credentials)}else{absolute}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    pub(crate) components:crate::component::Components,
     pub canvas_surfaces: HashMap<NodeId, CanvasSurface>,
+    pub fullscreen: Vec<NodeId>,
+    pub modal_dialogs: Vec<NodeId>,
+    pub canvas_resets: std::collections::HashSet<NodeId>,
+    pub canvas_tainted: std::collections::HashSet<NodeId>,
+    pub media_elements: Vec<NodeId>,
+    pub media_surfaces: HashMap<NodeId, MediaSurface>,
+    /// Current selected resource and its density, independent of the src attribute.
+    pub image_sources: HashMap<NodeId, SelectedImage>,
     pub dirty_generation: u64,
+    pub mutations: crate::mutation::Observers,
 }
 
 impl Default for Document {
@@ -246,8 +310,17 @@ impl Document {
         };
         Self {
             nodes: vec![root],
+            components:Default::default(),
             canvas_surfaces: HashMap::new(),
+            fullscreen: Vec::new(),
+            modal_dialogs: Vec::new(),
+            canvas_resets: Default::default(),
+            canvas_tainted: Default::default(),
+            media_elements: Vec::new(),
+            media_surfaces: HashMap::new(),
+            image_sources: HashMap::new(),
             dirty_generation: 1,
+            mutations: Default::default(),
         }
     }
 
@@ -258,6 +331,27 @@ impl Document {
 
     pub fn mark_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
+    pub fn show_modal_dialog(&mut self, id: NodeId) {
+        if self.as_element(id).is_some_and(|e| e.tag_name == "dialog") {
+            self.set_attribute(id, "open", "");
+            self.modal_dialogs.retain(|&n| n != id);
+            self.modal_dialogs.push(id);
+            self.mark_dirty();
+        }
+    }
+
+    pub fn close_modal_dialog(&mut self, id: NodeId) {
+        let before = self.modal_dialogs.len();
+        self.modal_dialogs.retain(|&n| n != id);
+        if self.modal_dialogs.len() != before {
+            self.mark_dirty();
+        }
+    }
+
+    pub fn is_modal_dialog(&self, id: NodeId) -> bool {
+        self.modal_dialogs.contains(&id)
     }
 
     pub fn get(&self, id: NodeId) -> Option<&Node> {
@@ -284,6 +378,10 @@ impl Document {
 
     pub fn alloc_node(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId(self.nodes.len());
+        let template = matches!(&kind, NodeKind::Element(el) if el.tag_name=="template" && el.namespace==Namespace::Html);
+        if matches!(&kind,NodeKind::Element(el) if el.namespace == Namespace::Html && matches!(el.tag_name.as_str(),"audio"|"video")) {
+            self.media_elements.push(id);
+        }
         let owner_doc = if matches!(kind, NodeKind::Document) {
             id
         } else {
@@ -299,15 +397,18 @@ impl Document {
             prev_sibling: None,
             next_sibling: None,
         });
+        if template {self.create_template_contents(id);}
+        if self.is_slot(id){self.add_slot(id);}
         self.mark_dirty();
         id
     }
 
     pub fn set_subtree_owner_doc(&mut self, root: NodeId, owner: NodeId) {
+        self.component_adopted(root,owner);
         if !matches!(self.nodes[root.0].kind, NodeKind::Document) {
             self.nodes[root.0].owner_doc = owner;
         }
-        for d in self.descendants(root) {
+        for d in self.including_shadow(root).into_iter().skip(1) {
             if !matches!(self.nodes[d.0].kind, NodeKind::Document) {
                 self.nodes[d.0].owner_doc = owner;
             }
@@ -378,33 +479,32 @@ impl Document {
     }
 
     pub fn detach(&mut self, child: NodeId) {
-        let Some(node) = self.nodes.get(child.0).cloned() else {
-            return;
-        };
-        let Some(parent_id) = node.parent else {
-            return;
-        };
-
-        if let Some(prev) = node.prev_sibling {
-            self.nodes[prev.0].next_sibling = node.next_sibling;
+        let Some(node) = self.nodes.get(child.0) else { return; };
+        let Some(parent_id) = node.parent else { return; };
+        let (prev, next) = (node.prev_sibling, node.next_sibling);
+        self.child_record(parent_id, child, false);
+        if let Some(prev) = prev {
+            self.nodes[prev.0].next_sibling = next;
         } else {
-            self.nodes[parent_id.0].first_child = node.next_sibling;
+            self.nodes[parent_id.0].first_child = next;
         }
-
-        if let Some(next) = node.next_sibling {
-            self.nodes[next.0].prev_sibling = node.prev_sibling;
+        if let Some(next) = next {
+            self.nodes[next.0].prev_sibling = prev;
         } else {
-            self.nodes[parent_id.0].last_child = node.prev_sibling;
+            self.nodes[parent_id.0].last_child = prev;
         }
-
         self.nodes[child.0].parent = None;
         self.nodes[child.0].prev_sibling = None;
         self.nodes[child.0].next_sibling = None;
+        if !self.modal_dialogs.is_empty() {
+            let subtree = self.including_shadow(child);
+            self.modal_dialogs.retain(|id| !subtree.contains(id));
+        }
         self.mark_dirty();
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        if parent == child || self.ancestors(parent).contains(&child) {
+        if self.would_cycle(parent, child) {
             return;
         }
         // Handle DocumentFragment by moving all fragment children
@@ -412,14 +512,21 @@ impl Document {
             self.nodes.get(child.0).map(|n| &n.kind),
             Some(NodeKind::DocumentFragment)
         ) {
+            self.mutations.begin_children(parent);
+            self.mutations.begin_children(child);
             let frag_children = self.children(child);
             for fc in frag_children {
                 self.append_child(parent, fc);
             }
+            self.end_children(child);
+            self.end_children(parent);
             return;
         }
 
         self.detach(child);
+        if self.nodes[child.0].owner_doc != self.nodes[parent.0].owner_doc {
+            self.set_subtree_owner_doc(child, self.nodes[parent.0].owner_doc);
+        }
         let last = self.nodes[parent.0].last_child;
         self.nodes[child.0].parent = Some(parent);
         self.nodes[child.0].prev_sibling = last;
@@ -431,11 +538,12 @@ impl Document {
             self.nodes[parent.0].first_child = Some(child);
         }
         self.nodes[parent.0].last_child = Some(child);
+        self.child_record(parent, child, true);
         self.mark_dirty();
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
-        if parent == new_child || self.ancestors(parent).contains(&new_child) {
+        if self.would_cycle(parent, new_child) {
             return;
         }
         let Some(ref_id) = ref_child else {
@@ -453,13 +561,20 @@ impl Document {
             self.nodes.get(new_child.0).map(|n| &n.kind),
             Some(NodeKind::DocumentFragment)
         ) {
+            self.mutations.begin_children(parent);
+            self.mutations.begin_children(new_child);
             for fc in self.children(new_child) {
                 self.insert_before(parent, fc, Some(ref_id));
             }
+            self.end_children(new_child);
+            self.end_children(parent);
             return;
         }
 
         self.detach(new_child);
+        if self.nodes[new_child.0].owner_doc != self.nodes[parent.0].owner_doc {
+            self.set_subtree_owner_doc(new_child, self.nodes[parent.0].owner_doc);
+        }
         let prev = self.nodes[ref_id.0].prev_sibling;
         self.nodes[new_child.0].parent = Some(parent);
         self.nodes[new_child.0].prev_sibling = prev;
@@ -471,14 +586,17 @@ impl Document {
         } else {
             self.nodes[parent.0].first_child = Some(new_child);
         }
+        self.child_record(parent, new_child, true);
         self.mark_dirty();
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
+        self.mutations.begin_children(parent);
         let kids = self.children(parent);
         for k in kids {
             self.detach(k);
         }
+        self.end_children(parent);
     }
 
     pub fn children(&self, parent: NodeId) -> Vec<NodeId> {
@@ -496,6 +614,30 @@ impl Document {
             .into_iter()
             .filter(|&id| self.as_element(id).is_some())
             .collect()
+    }
+
+    /// Walk in tree order without materializing the entire subtree when
+    /// callers only need its first match.
+    pub fn descendant_ids(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let first = self.nodes.get(root.0).and_then(|n| n.first_child);
+        std::iter::successors(first, move |&id| {
+            if let Some(child) = self.nodes[id.0].first_child {
+                return Some(child);
+            }
+            let mut cursor = id;
+            while cursor != root {
+                if let Some(sibling) = self.nodes[cursor.0].next_sibling {
+                    return Some(sibling);
+                }
+                cursor = self.nodes[cursor.0].parent?;
+            }
+            None
+        })
+    }
+
+    pub fn child_ids(&self, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let first = self.nodes.get(parent.0).and_then(|n| n.first_child);
+        std::iter::successors(first, |&id| self.nodes[id.0].next_sibling)
     }
 
     pub fn descendants(&self, root: NodeId) -> Vec<NodeId> {
@@ -540,60 +682,77 @@ impl Document {
     }
 
     pub fn document_element(&self) -> Option<NodeId> {
-        self.element_children(self.root())
-            .into_iter()
-            .find(|&id| self.as_element(id).map(|e| e.tag_name.as_str()) == Some("html"))
-            .or_else(|| self.element_children(self.root()).into_iter().next())
+        self.child_ids(self.root()).find(|&id| self.as_element(id).is_some())
     }
 
     pub fn head(&self) -> Option<NodeId> {
         let html = self.document_element()?;
-        self.element_children(html)
-            .into_iter()
-            .find(|&id| self.as_element(id).map(|e| e.tag_name.as_str()) == Some("head"))
+        self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "head"))
     }
 
     pub fn body(&self) -> Option<NodeId> {
         let html = self.document_element()?;
-        self.element_children(html)
-            .into_iter()
-            .find(|&id| self.as_element(id).map(|e| e.tag_name.as_str()) == Some("body"))
+        self.child_ids(html).find(|&id| self.as_element(id).is_some_and(|e| e.tag_name == "body"))
     }
 
-    pub fn title(&self) -> Option<String> {
-        for id in self.descendants(self.root()) {
-            if let Some(el) = self.as_element(id) {
-                if el.tag_name == "title" {
-                    let t = self.text_content(id).trim().to_owned();
-                    if !t.is_empty() {
-                        return Some(t);
+    fn title_node(&self, root: NodeId, doc_element: NodeId) -> Option<NodeId> {
+        let element = self.as_element(doc_element)?;
+        if element.namespace == Namespace::Svg && element.tag_name == "svg" {
+            self.child_ids(doc_element).find(|&id| self.as_element(id)
+                .is_some_and(|e| e.namespace == Namespace::Svg && e.tag_name == "title"))
+        } else {
+            self.descendant_ids(root).find(|&id| self.as_element(id)
+                .is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == "title"))
+        }
+    }
+
+    pub fn document_title(&self, root: NodeId) -> Option<String> {
+        let element = self.child_ids(root).find(|&id| self.as_element(id).is_some())?;
+        let title = self.title_node(root, element)?;
+        let mut value = String::new();
+        let mut space = false;
+        for child in self.child_ids(title) {
+            if let NodeKind::Text(t) = &self.nodes[child.0].kind {
+                for ch in t.chars() {
+                    if ch.is_ascii_whitespace() {
+                        space = !value.is_empty();
+                    } else {
+                        if space { value.push(' '); space = false; }
+                        value.push(ch);
                     }
                 }
             }
         }
-        None
+        Some(value)
+    }
+
+    pub fn title(&self) -> Option<String> {
+        self.document_title(self.root()).filter(|s| !s.is_empty())
     }
 
     pub fn set_title(&mut self, new_title: &str) {
-        for id in self.descendants(self.root()) {
-            if self.as_element(id).map(|e| e.tag_name.as_str()) == Some("title") {
-                self.set_text_content(id, new_title);
-                return;
-            }
-        }
-        if let Some(head) = self.head() {
-            let title_el = self.create_element("title", Namespace::Html, Vec::new());
-            let txt = self.create_text(new_title);
-            self.append_child(title_el, txt);
-            self.append_child(head, title_el);
-        }
+        let Some(root) = self.document_element() else {return};
+        let id = if let Some(id) = self.title_node(self.root(),root) {
+            id
+        } else if self.as_element(root).is_some_and(|e|e.namespace == Namespace::Svg && e.tag_name == "svg") {
+            let title = self.create_element("title",Namespace::Svg, Vec::new());
+            self.insert_before(root, title, self.nodes[root.0].first_child);
+            title
+        } else if let Some(head) = self.head() {
+            let title = self.create_element("title",Namespace::Html,Vec::new());
+            self.append_child(head, title);
+            title
+        } else {
+            return;
+        };
+        self.set_text_content(id,new_title);
     }
 
     pub fn get_element_by_id(&self, target_id: &str) -> Option<NodeId> {
         if target_id.is_empty() {
             return None;
         }
-        for id in self.descendants(self.root()) {
+        for id in self.descendant_ids(self.root()) {
             if let Some(el) = self.as_element(id) {
                 if el.id.as_deref() == Some(target_id) {
                     return Some(id);
@@ -636,46 +795,63 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
-        let mut resize_canvas: Option<(u32, u32)> = None;
+        self.component_attribute(node,name,Some(value));
+        self.attribute_record(node,name,false);
+        let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
             if let Some(pair) = el
                 .attributes
                 .iter_mut()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
             {
+                // Identical writes still enqueue mutation records and custom
+                // element reactions. Canvas dimensions reset even if unchanged.
+                if pair.1 == value && !(el.tag_name == "canvas"
+                    && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))) {
+                    return;
+                }
                 pair.1 = value.to_owned();
             } else {
                 el.attributes.push((name.to_owned(), value.to_owned()));
             }
+            el.attribute_generation = change;
             let update_val = name.eq_ignore_ascii_case("value") || name.eq_ignore_ascii_case("checked");
             el.sync_fast_fields(update_val);
-
-            if el.tag_name == "canvas"
-                && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
-            {
-                let cw = el
-                    .get_attr("width")
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .unwrap_or(300);
-                let ch = el
-                    .get_attr("height")
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .unwrap_or(150);
-                resize_canvas = Some((cw, ch));
-            }
         }
-        if let Some((cw, ch)) = resize_canvas {
-            self.canvas_surfaces.insert(node, CanvasSurface::new(cw, ch));
-        }
+        self.reset_canvas_attribute(node, name);
         self.mark_dirty();
     }
 
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
+        self.component_attribute(node,name,None);
+        self.attribute_record(node,name,true);
+        let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
+            if el.get_attr(name).is_none() { return; }
+            el.attribute_generation = change;
             el.attributes.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
             el.sync_fast_fields(false);
         }
+        if name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {
+            self.modal_dialogs.retain(|&n| n != node);
+        }
+        self.reset_canvas_attribute(node, name);
         self.mark_dirty();
+    }
+
+    fn reset_canvas_attribute(&mut self, node: NodeId, name: &str) {
+        if !(name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))
+            || !self.canvas_surfaces.contains_key(&node) {
+            return;
+        }
+        let Some(el) = self.as_element(node) else { return };
+        let size = |key: &str, default| {
+            el.get_attr(key).and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(default)
+        };
+        let surface = CanvasSurface::new(size("width", 300), size("height", 150));
+        self.canvas_surfaces.insert(node, surface);
+        self.canvas_tainted.remove(&node);
+        self.canvas_resets.insert(node);
     }
 
     pub fn text_content(&self, node: NodeId) -> String {
@@ -706,24 +882,37 @@ impl Document {
     }
 
     pub fn set_text_content(&mut self, node: NodeId, text: &str) {
+        if matches!(self.nodes[node.0].kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+            self.set_character_data(node, text.to_owned());
+            return;
+        }
+        self.mutations.begin_children(node);
         self.clear_children(node);
         if !text.is_empty() {
             let tid = self.create_text(text);
             self.append_child(node, tid);
         }
+        self.end_children(node);
         if let Some(el) = self.as_element_mut(node) {
-            if el.tag_name == "textarea" {
+            if el.tag_name == "textarea" && !el.dirty_value {
                 el.input_value = text.to_owned();
+                el.selection = None;
             }
         }
         self.mark_dirty();
     }
 
     pub fn inner_html(&self, node: NodeId) -> String {
-        let mut out = String::new();
-        for c in self.children(node) {
-            self.serialize_node(c, &mut out);
+        self.get_html(node,false,&[])
+    }
+
+    pub fn get_html(&self,node:NodeId,serializable:bool,roots:&[NodeId])->String{
+        let node=self.content_target(node);
+        if self.as_element(node).is_some_and(|e| crate::tokenizer::raw_text_element(&e.tag_name)) {
+            return self.text_content(node);
         }
+        let mut out = String::new();
+        self.serialize_children(node,&mut out,0,serializable,roots);
         out
     }
 
@@ -734,16 +923,28 @@ impl Document {
     }
 
     pub fn set_inner_html(&mut self, node: NodeId, html: &str) {
+        let node=self.content_target(node);
+        if let Some(e) = self.as_element(node) {
+            if crate::tokenizer::raw_text_element(&e.tag_name) {
+                self.set_text_content(node, html);
+                return;
+            } else if matches!(e.tag_name.as_str(), "title" | "textarea") {
+                self.set_text_content(node, &crate::entities::decode_entities(html));
+                return;
+            }
+        }
         let ns = self
             .as_element(node)
             .map(|e| e.namespace)
             .unwrap_or(Namespace::Html);
+        self.mutations.begin_children(node);
         self.clear_children(node);
         let parsed = crate::parser::parse_fragment(html, ns);
         for root_child in parsed.children(parsed.root()) {
             let imported = self.import_subtree(&parsed, root_child);
             self.append_child(node, imported);
         }
+        self.end_children(node);
         self.mark_dirty();
     }
 
@@ -763,6 +964,7 @@ impl Document {
                     dst.selected = el.selected;
                     dst.default_selected = el.default_selected;
                     dst.input_value = el.input_value.clone();
+                    dst.dirty_value = el.dirty_value;
                 }
                 id
             }
@@ -779,14 +981,102 @@ impl Document {
             }),
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         };
-        for c in other.children(other_id) {
+        if let Some(root)=other.shadow_root(other_id) && let Some(config)=other.shadow(root)
+            && let Some(target)=self.attach_shadow(crate::ShadowRoot{host:new_id,..*config}) {
+            for c in other.children(root) {
+                let imported=self.import_subtree(other,c);
+                self.append_child(target,imported);
+            }
+        }
+        for c in other.children(other.content_target(other_id)) {
             let ic = self.import_subtree(other, c);
-            self.append_child(new_id, ic);
+            self.append_from_parser(new_id, ic);
         }
         new_id
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let copy=self.clone_shallow(id);
+        if deep {
+            let mut stack=vec![(id,copy)];
+            while let Some((source,target))=stack.pop() {
+                if let Some(shadow)=self.shadow_root(source)
+                    && let Some(config)=self.shadow(shadow).copied().filter(|s|s.clonable)
+                    && let Some(cloned)=self.attach_shadow(crate::ShadowRoot{host:target,..config}){
+                    stack.push((shadow,cloned));
+                }
+                for child in self.children(self.content_target(source)){
+                    let cloned=self.clone_shallow(child);
+                    self.append_from_parser(target,cloned);
+                    stack.push((child,cloned));
+                }
+            }
+        }
+        copy
+    }
+
+    /// WHATWG DOM §4.4 `Node.prototype.isEqualNode(otherNode)`.
+    pub fn is_equal_node(&self, a: NodeId, b: NodeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let mut stack = vec![(a, b)];
+        while let Some((na, nb)) = stack.pop() {
+            if na == nb {
+                continue;
+            }
+            let same_kind = match (&self.nodes[na.0].kind, &self.nodes[nb.0].kind) {
+                (NodeKind::Document, NodeKind::Document) => true,
+                (NodeKind::DocumentFragment, NodeKind::DocumentFragment) => {
+                    self.shadow(na).is_some() == self.shadow(nb).is_some()
+                }
+                (
+                    NodeKind::Doctype {
+                        name: n1,
+                        public_id: p1,
+                        system_id: s1,
+                    },
+                    NodeKind::Doctype {
+                        name: n2,
+                        public_id: p2,
+                        system_id: s2,
+                    },
+                ) => n1 == n2 && p1 == p2 && s1 == s2,
+                (NodeKind::Text(t1), NodeKind::Text(t2)) => t1 == t2,
+                (NodeKind::Comment(c1), NodeKind::Comment(c2)) => c1 == c2,
+                (NodeKind::Element(e1), NodeKind::Element(e2)) => {
+                    e1.namespace == e2.namespace
+                        && e1.namespace_uri == e2.namespace_uri
+                        && e1.prefix() == e2.prefix()
+                        && e1.local_name() == e2.local_name()
+                        && e1.attributes.len() == e2.attributes.len()
+                        && e1
+                            .attributes
+                            .iter()
+                            .all(|(k1, v1)| e2.attributes.iter().any(|(k2, v2)| k1 == k2 && v1 == v2))
+                        && e2
+                            .attributes
+                            .iter()
+                            .all(|(k2, v2)| e1.attributes.iter().any(|(k1, v1)| k1 == k2 && v1 == v2))
+                }
+                _ => false,
+            };
+            if !same_kind {
+                return false;
+            }
+            let ca = self.children(na);
+            let cb = self.children(nb);
+            if ca.len() != cb.len() {
+                return false;
+            }
+            for (c1, c2) in ca.into_iter().zip(cb) {
+                stack.push((c1, c2));
+            }
+        }
+        true
+    }
+
+    fn clone_shallow(&mut self, id: NodeId) -> NodeId {
         let owner = self.nodes[id.0].owner_doc;
         let kind = self.nodes[id.0].kind.clone();
         let new_id = match kind {
@@ -803,6 +1093,7 @@ impl Document {
                     dst.selected = el.selected;
                     dst.default_selected = el.default_selected;
                     dst.input_value = el.input_value;
+                    dst.dirty_value = el.dirty_value;
                 }
                 nid
             }
@@ -820,21 +1111,32 @@ impl Document {
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         };
         self.nodes[new_id.0].owner_doc = owner;
-        if deep {
-            let kids = self.children(id);
-            for k in kids {
-                let ck = self.clone_node(k, true);
-                self.append_child(new_id, ck);
-            }
-        }
         new_id
     }
 
     fn serialize_node(&self, node: NodeId, out: &mut String) {
-        self.serialize_node_depth(node, out, 0);
+        self.serialize_node_depth(node, out, 0,false,&[]);
     }
-
-    fn serialize_node_depth(&self, node: NodeId, out: &mut String, depth: usize) {
+    fn serialize_children(&self,node:NodeId,out:&mut String,depth:usize,serializable:bool,roots:&[NodeId]) {
+        if depth>512 {return}
+        if (serializable || !roots.is_empty()) && let Some(root)=self.shadow_root(node)
+            && let Some(info)=self.shadow(root) && (info.serializable && serializable || roots.contains(&root)) {
+            out.push_str("<template shadowrootmode=\"");
+            out.push_str(if info.closed {"closed"}else{"open"});
+            out.push('"');
+            for (flag,name) in [(info.delegates_focus,"shadowrootdelegatesfocus"),(info.serializable,"shadowrootserializable"),(info.clonable,"shadowrootclonable")] {
+                if flag {out.push(' ');out.push_str(name);out.push_str("=\"\"");}
+            }
+            if info.manual {out.push_str(" shadowrootslotassignment=\"manual\"");}
+            out.push('>');
+            self.serialize_children(root,out,depth+1,serializable,roots);
+            out.push_str("</template>");
+        }
+        for child in self.children(self.content_target(node)) {
+            self.serialize_node_depth(child,out,depth+1,serializable,roots)
+        }
+    }
+    fn serialize_node_depth(&self, node: NodeId, out: &mut String, depth: usize,serializable:bool,roots:&[NodeId]) {
         if depth > 512 {
             return;
         }
@@ -843,9 +1145,7 @@ impl Document {
         };
         match &n.kind {
             NodeKind::Document | NodeKind::DocumentFragment => {
-                for c in self.children(node) {
-                    self.serialize_node_depth(c, out, depth + 1);
-                }
+                self.serialize_children(node,out,depth,serializable,roots);
             }
             NodeKind::Doctype { name, .. } => {
                 out.push_str("<!DOCTYPE ");
@@ -888,12 +1188,10 @@ impl Document {
                     return;
                 }
                 out.push('>');
-                if matches!(el.tag_name.as_str(), "script" | "style") {
+                if crate::tokenizer::raw_text_element(&el.tag_name) {
                     out.push_str(&self.text_content(node));
                 } else {
-                    for c in self.children(node) {
-                        self.serialize_node_depth(c, out, depth + 1);
-                    }
+                    self.serialize_children(node,out,depth,serializable,roots);
                 }
                 out.push_str("</");
                 out.push_str(&el.tag_name);

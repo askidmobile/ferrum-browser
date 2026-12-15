@@ -1,0 +1,660 @@
+//! Trees attached to a host but not included in its DOM child list.
+//! Template contents have an inert owner document until adopted.
+use crate::{Document, NodeId, NodeKind};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Components {
+    templates: HashMap<NodeId, NodeId>,
+    shadows: HashMap<NodeId, ShadowRoot>,
+    attached: HashMap<NodeId, NodeId>,
+    manual: HashMap<NodeId, Vec<NodeId>>,
+    slots: Vec<NodeId>,
+    hosts: HashMap<NodeId, NodeId>,
+    inert: Option<NodeId>,
+    registered: std::collections::HashSet<String>,
+    changes: Vec<Reaction>,
+    observed: HashMap<NodeId, std::collections::HashSet<String>>,
+    adopted_sheets: HashMap<NodeId, Vec<NodeId>>,
+}
+impl Document {
+    pub fn inert_owner(&self, id: NodeId) -> bool {
+        self.components.inert == Some(id)
+    }
+    pub(crate) fn create_template_contents(&mut self, id: NodeId) {
+        let owner = match self.components.inert {
+            Some(d) => d,
+            None => {
+                let d = self.alloc_node(NodeKind::Document);
+                self.components.inert = Some(d);
+                d
+            }
+        };
+        let content = self.create_fragment();
+        self.nodes[content.0].owner_doc = owner;
+        self.components.templates.insert(id, content);
+        self.components.hosts.insert(content, id);
+    }
+    pub fn template_contents(&self, id: NodeId) -> Option<NodeId> {
+        self.components.templates.get(&id).copied()
+    }
+    pub(crate) fn content_target(&self, id: NodeId) -> NodeId {
+        self.template_contents(id).unwrap_or(id)
+    }
+    /// Validity of insertions additionally accounts for host links (DOM
+    /// 'host-including inclusive ancestor'). A normal parent walk must not
+    /// expose template contents or a shadow root as children of a host.
+    pub fn would_cycle(&self, parent: NodeId, child: NodeId) -> bool {
+        let mut node = Some(parent);
+        while let Some(n) = node {
+            if n == child {
+                return true;
+            }
+            node = self.nodes[n.0]
+                .parent
+                .or_else(|| self.components.hosts.get(&n).copied());
+        }
+        false
+    }
+    pub(crate) fn append_from_parser(&mut self, parent: NodeId, child: NodeId) {
+        self.append_child(self.content_target(parent), child);
+    }
+}
+
+/// DOM mutations can also originate in the editor or the HTML parser.
+/// Collect reactions without calling into a JS realm during tree surgery.
+#[derive(Clone, Debug)]
+pub enum Reaction {
+    Connection(NodeId, bool),
+    Attribute(NodeId, String, Option<String>, Option<String>),
+    Adopted(NodeId, NodeId, NodeId),
+}
+impl Document {
+    pub fn register_custom(&mut self, name: String) {
+        self.components.registered.insert(name);
+    }
+    pub fn observe_custom(&mut self, node: NodeId, names: &[String]) {
+        self.components
+            .observed
+            .insert(node, names.iter().cloned().collect());
+    }
+    pub fn pending_reactions(&self) -> bool {
+        !self.components.changes.is_empty()
+    }
+    pub fn take_reactions(&mut self) -> Vec<Reaction> {
+        std::mem::take(&mut self.components.changes)
+    }
+    /// Preserve unstarted reactions, including the order between a nested
+    /// reaction queue and the caller that triggered it.
+    pub fn defer_reactions(&mut self, changes: impl Iterator<Item = Reaction>) {
+        self.components.changes.extend(changes);
+    }
+    pub fn including_shadow(&self, root: NodeId) -> Vec<NodeId> {
+        if self.components.shadows.is_empty() {
+            let mut nodes = vec![root];
+            nodes.extend(self.descendants(root));
+            return nodes;
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            let mut sibling = self.nodes[id.0].last_child;
+            while let Some(child) = sibling {
+                stack.push(child);
+                sibling = self.nodes[child.0].prev_sibling;
+            }
+            if let Some(shadow) = self.shadow_root(id) {
+                stack.push(shadow);
+            }
+        }
+        out
+    }
+    pub fn tree_root(&self, mut node: NodeId) -> NodeId {
+        while let Some(parent) = self.nodes[node.0].parent {
+            node = parent;
+        }
+        node
+    }
+    pub fn composed_root(&self, node: NodeId) -> NodeId {
+        let mut root = self.tree_root(node);
+        while let Some(shadow) = self.shadow(root) {
+            root = self.tree_root(shadow.host);
+        }
+        root
+    }
+    pub fn custom_name(&self, id: NodeId) -> Option<&str> {
+        let el = self
+            .as_element(id)
+            .filter(|e| e.namespace == crate::Namespace::Html)?;
+        if el.tag_name.contains('-') {
+            Some(&el.tag_name)
+        } else {
+            el.get_attr("is")
+        }
+    }
+    pub(crate) fn component_connection(&mut self, parent: NodeId, child: NodeId, added: bool) {
+        if self.components.registered.is_empty() || self.composed_root(parent) != self.root() {
+            return;
+        }
+        if !matches!(self.nodes[child.0].kind, NodeKind::Element(_)) {
+            return;
+        }
+        for id in self.including_shadow(child) {
+            if self
+                .custom_name(id)
+                .is_some_and(|n| self.components.registered.contains(n))
+            {
+                self.components
+                    .changes
+                    .push(Reaction::Connection(id, added));
+            }
+        }
+    }
+    pub(crate) fn component_adopted(&mut self, root: NodeId, owner: NodeId) {
+        if self.components.observed.is_empty() {
+            return;
+        }
+        for id in self.including_shadow(root) {
+            let old = self.nodes[id.0].owner_doc;
+            if old != owner && self.components.observed.contains_key(&id) {
+                self.components
+                    .changes
+                    .push(Reaction::Adopted(id, old, owner));
+            }
+        }
+    }
+    pub(crate) fn component_attribute(&mut self, node: NodeId, name: &str, next: Option<&str>) {
+        let Some(watch) = self.components.observed.get(&node) else {
+            return;
+        };
+        if watch.is_empty() {
+            return;
+        }
+        let name = name.to_ascii_lowercase();
+        if !watch.contains(&name) {
+            return;
+        }
+        let old = self.get_attribute(node, &name);
+        if old.is_some() || next.is_some() {
+            self.components.changes.push(Reaction::Attribute(
+                node,
+                name,
+                old,
+                next.map(str::to_owned),
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowRoot {
+    pub host: NodeId,
+    pub closed: bool,
+    pub delegates_focus: bool,
+    pub manual: bool,
+    pub clonable: bool,
+    pub serializable: bool,
+    pub declarative: bool,
+}
+impl Document {
+    pub fn has_shadow_trees(&self) -> bool {
+        !self.components.shadows.is_empty()
+    }
+    pub fn shadow(&self, fragment: NodeId) -> Option<&ShadowRoot> {
+        self.components.shadows.get(&fragment)
+    }
+    pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        self.components.attached.get(&host).copied()
+    }
+    pub fn shadow_scope(&self, id: NodeId) -> Option<NodeId> {
+        if !self.has_shadow_trees() {
+            return None;
+        }
+        let root = self.tree_root(id);
+        self.shadow(root).map(|_| root)
+    }
+    pub fn set_adopted_stylesheets(&mut self, root: NodeId, style_nodes: Vec<NodeId>) {
+        if style_nodes.is_empty() {
+            if self.components.adopted_sheets.remove(&root).is_some() {
+                self.mark_dirty();
+            }
+        } else if self.components.adopted_sheets.get(&root) != Some(&style_nodes) {
+            self.components.adopted_sheets.insert(root, style_nodes);
+            self.mark_dirty();
+        }
+    }
+    pub fn adopted_stylesheets(&self, root: NodeId) -> &[NodeId] {
+        self.components
+            .adopted_sheets
+            .get(&root)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on the
+    /// document root (`scope = None`) and connected shadow roots (`scope = Some(root)`),
+    /// in shadow-including tree order.
+    pub fn all_adopted_stylesheets(&self) -> Vec<(NodeId, Option<NodeId>)> {
+        if self.components.adopted_sheets.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(doc_sheets) = self.components.adopted_sheets.get(&self.root()) {
+            out.extend(doc_sheets.iter().copied().map(|id| (id, None)));
+        }
+        if self.has_shadow_trees() {
+            let mut pending = vec![self.root()];
+            while let Some(id) = pending.pop() {
+                let node = &self.nodes[id.0];
+                if let Some(next) = node.next_sibling {
+                    pending.push(next);
+                }
+                if let NodeKind::Element(el) = &node.kind
+                    && el.tag_name == "template"
+                {
+                    continue;
+                }
+                if let Some(child) = node.first_child {
+                    pending.push(child);
+                }
+                if let Some(sr) = self.shadow_root(id) {
+                    if let Some(sheets) = self.components.adopted_sheets.get(&sr) {
+                        out.extend(sheets.iter().copied().map(|sid| (sid, Some(sr))));
+                    }
+                    pending.push(sr);
+                }
+            }
+        }
+        out
+    }
+    pub fn is_defined_element(&self, id: NodeId) -> bool {
+        let Some(el) = self.as_element(id) else {
+            return false;
+        };
+        if el.namespace != crate::Namespace::Html || !valid_custom_element_name(&el.tag_name) {
+            return true;
+        }
+        self.components.registered.contains(&el.tag_name)
+    }
+    pub fn attach_shadow(&mut self, config: ShadowRoot) -> Option<NodeId> {
+        let host = config.host;
+        self.as_element(host)?;
+        if let Some(existing) = self.shadow_root(host) {
+            let original = self.shadow(existing)?;
+            if !original.declarative || original.closed != config.closed {
+                return None;
+            }
+            self.clear_children(existing);
+            self.components.shadows.get_mut(&existing)?.declarative = false;
+            return Some(existing);
+        }
+        let root = self.create_fragment();
+        self.nodes[root.0].owner_doc = self.nodes[host.0].owner_doc;
+        self.components.hosts.insert(root, host);
+        self.components.shadows.insert(root, config);
+        self.components.attached.insert(host, root);
+        self.mark_dirty();
+        Some(root)
+    }
+    pub fn is_slot(&self, node: NodeId) -> bool {
+        self.as_element(node)
+            .is_some_and(|e| e.tag_name == "slot" && e.namespace == crate::Namespace::Html)
+    }
+    pub(crate) fn add_slot(&mut self, id: NodeId) {
+        self.components.slots.push(id);
+    }
+    pub fn slots(&self) -> &[NodeId] {
+        &self.components.slots
+    }
+    pub fn assign(&mut self, slot: NodeId, items: Vec<NodeId>) {
+        if !self.is_slot(slot) {
+            return;
+        }
+        let mut unique = std::collections::HashSet::new();
+        let nodes = items
+            .into_iter()
+            .filter(|&n| self.slottable(n) && unique.insert(n))
+            .collect();
+        for list in self.components.manual.values_mut() {
+            list.retain(|n| !unique.contains(n));
+        }
+        self.components.manual.insert(slot, nodes);
+        self.mark_dirty();
+    }
+    pub fn slottable(&self, node: NodeId) -> bool {
+        matches!(
+            self.nodes[node.0].kind,
+            NodeKind::Element(_) | NodeKind::Text(_)
+        )
+    }
+    fn name_or_empty(&self, node: NodeId, attr: &str) -> &str {
+        self.as_element(node)
+            .and_then(|e| e.get_attr(attr))
+            .unwrap_or_default()
+    }
+    pub fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
+        if !self.has_shadow_trees() || !self.slottable(id) {
+            return None;
+        }
+        let root = self.shadow_root(self.nodes[id.0].parent?)?;
+        let manual = self.shadow(root)?.manual;
+        let name = self.name_or_empty(id, "slot");
+        self.descendants(root).into_iter().find(|&n| {
+            self.is_slot(n)
+                && if manual {
+                    self.components
+                        .manual
+                        .get(&n)
+                        .is_some_and(|items| items.contains(&id))
+                } else {
+                    self.name_or_empty(n, "name") == name
+                }
+        })
+    }
+    pub fn assigned_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        if !self.is_slot(slot) {
+            return Vec::new();
+        }
+        let root = self.tree_root(slot);
+        let Some(shadow) = self.shadow(root) else {
+            return Vec::new();
+        };
+        if shadow.manual {
+            return self
+                .components
+                .manual
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|n| self.nodes[n.0].parent == Some(shadow.host))
+                .collect();
+        }
+        let name = self.name_or_empty(slot, "name");
+        if self
+            .descendants(root)
+            .into_iter()
+            .take_while(|&n| n != slot)
+            .any(|n| self.is_slot(n) && self.name_or_empty(n, "name") == name)
+        {
+            return Vec::new();
+        }
+        self.children(shadow.host)
+            .into_iter()
+            .filter(|&n| self.slottable(n) && self.name_or_empty(n, "slot") == name)
+            .collect()
+    }
+    pub fn flattened_nodes(&self, slot: NodeId) -> Vec<NodeId> {
+        if !self.is_slot(slot) || self.shadow_scope(slot).is_none() {
+            return Vec::new();
+        }
+        let mut flat = Vec::new();
+        let mut stack = vec![slot];
+        while let Some(n) = stack.pop() {
+            if self.is_slot(n) && self.shadow_scope(n).is_some() {
+                let mut list = self.assigned_nodes(n);
+                if list.is_empty() {
+                    list = self.children(n);
+                }
+                stack.extend(list.into_iter().rev());
+            } else if self.slottable(n) {
+                flat.push(n);
+            }
+        }
+        flat
+    }
+    /// Rendering sees a host's shadow tree and the nodes distributed into
+    /// slots. DOM traversal and querySelector continue to use children().
+    pub fn flat_children(&self, parent: NodeId) -> Vec<NodeId> {
+        if self.has_shadow_trees() {
+            if let Some(root) = self.shadow_root(parent) {
+                return self.children(root);
+            }
+            if self.is_slot(parent) {
+                let assigned = self.assigned_nodes(parent);
+                if !assigned.is_empty() {
+                    return assigned;
+                }
+            }
+        }
+        self.children(parent)
+    }
+    pub fn flat_elements(&self, parent: NodeId) -> Vec<NodeId> {
+        self.flat_children(parent)
+            .into_iter()
+            .filter(|&n| self.as_element(n).is_some())
+            .collect()
+    }
+}
+
+impl Document {
+    pub fn inside_tree(&self, mut node: NodeId, root: NodeId) -> bool {
+        loop {
+            let current = self.tree_root(node);
+            if current == root {
+                return true;
+            }
+            let Some(s) = self.shadow(current) else {
+                return false;
+            };
+            node = s.host;
+        }
+    }
+    pub fn retarget(&self, mut target: NodeId, against: Option<NodeId>) -> Option<NodeId> {
+        if !self.has_shadow_trees() {
+            return Some(target);
+        }
+        loop {
+            let root = self.tree_root(target);
+            let Some(shadow) = self.shadow(root) else {
+                return Some(target);
+            };
+            if against.is_some_and(|n| self.inside_tree(n, root)) {
+                return Some(target);
+            }
+            target = shadow.host;
+        }
+    }
+    pub fn visible_in_path(&self, mut target: NodeId, against: Option<NodeId>) -> bool {
+        if !self.has_shadow_trees() {
+            return true;
+        }
+        loop {
+            let root = self.tree_root(target);
+            let Some(shadow) = self.shadow(root) else {
+                return true;
+            };
+            if shadow.closed && !against.is_some_and(|n| self.inside_tree(n, root)) {
+                return false;
+            }
+            target = shadow.host;
+        }
+    }
+    pub fn event_path(&self, target: NodeId, composed: bool) -> Vec<NodeId> {
+        if !self.has_shadow_trees() {
+            return self.ancestors(target);
+        }
+        let start = self.tree_root(target);
+        let mut n = target;
+        let mut path = Vec::new();
+        loop {
+            if let Some(parent) = self.assigned_slot(n).or(self.nodes[n.0].parent) {
+                n = parent;
+            } else if (composed || n != start)
+                && let Some(root) = self.shadow(n)
+            {
+                n = root.host;
+            } else {
+                break;
+            }
+            path.push(n);
+        }
+        path
+    }
+}
+
+/// Walk elements that can provide resources, in shadow-including order.
+/// Template contents belong to a different document. Noscript is inert
+/// only while scripting is enabled. Carry the tree scope during traversal.
+impl Document {
+    pub fn active_elements(&self, scripting: bool) -> Vec<(NodeId, Option<NodeId>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![(self.root(), None)];
+        let shadow = self.has_shadow_trees();
+        while let Some((id, scope)) = pending.pop() {
+            let node = &self.nodes[id.0];
+            if let Some(next) = node.next_sibling {
+                pending.push((next, scope))
+            }
+            if let NodeKind::Element(el) = &node.kind {
+                out.push((id, scope));
+                if el.tag_name == "template" || scripting && el.tag_name == "noscript" {
+                    continue;
+                }
+            }
+            if let Some(child) = node.first_child {
+                pending.push((child, scope))
+            }
+            if shadow && let Some(root) = self.shadow_root(id) {
+                pending.push((root, Some(root)))
+            }
+        }
+        out
+    }
+}
+
+pub fn valid_custom_element_name(s: &str) -> bool {
+    s.starts_with(|c:char|c.is_ascii_lowercase()) && s.contains('-') &&
+    !matches!(s,"annotation-xml"|"color-profile"|"font-face"|"font-face-src"|"font-face-uri"|"font-face-format"|"font-face-name"|"missing-glyph") &&
+    s.chars().all(|ch|matches!(ch,'-'|'.'|'0'..='9'|'_'|'a'..='z'|'\u{b7}'|'\u{c0}'..='\u{d6}'|'\u{d8}'..='\u{f6}'|'\u{f8}'..='\u{37d}'|'\u{37f}'..='\u{1fff}'|'\u{200c}'..='\u{200d}'|'\u{203f}'..='\u{2040}'|'\u{2070}'..='\u{218f}'|'\u{2c00}'..='\u{2fef}'|'\u{3001}'..='\u{d7ff}'|'\u{f900}'..='\u{fdcf}'|'\u{fdf0}'..='\u{fffd}'|'\u{10000}'..='\u{effff}'))
+}
+
+impl Document {
+    pub fn shadow_host_allowed(&self, id: NodeId) -> bool {
+        self.as_element(id).is_some_and(|el| {
+            el.namespace == crate::Namespace::Html
+                && (valid_custom_element_name(&el.tag_name)
+                    || matches!(
+                        el.tag_name.as_str(),
+                        "article"
+                            | "aside"
+                            | "blockquote"
+                            | "body"
+                            | "div"
+                            | "footer"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "header"
+                            | "main"
+                            | "nav"
+                            | "p"
+                            | "section"
+                            | "span"
+                    ))
+        })
+    }
+
+    /// Convert parser-created templates only during document parsing or
+    /// setHTMLUnsafe. DOMParser and innerHTML keep templates inert.
+    pub fn materialize_declarative(&mut self, context: NodeId) {
+        if self.components.templates.is_empty() {
+            return;
+        }
+        let mut pending = self.children(context);
+        pending.reverse();
+        while let Some(id) = pending.pop() {
+            let contents = if let Some(fragment) = self.template_contents(id) {
+                let Some(host) = self.nodes[id.0].parent else {
+                    continue;
+                };
+                let Some(el) = self.as_element(id) else {
+                    continue;
+                };
+                let Some(mode) = el.get_attr("shadowrootmode") else {
+                    continue;
+                };
+                let closed = mode.eq_ignore_ascii_case("closed");
+                if !closed && !mode.eq_ignore_ascii_case("open")
+                    || self.shadow_root(host).is_some()
+                    || !self.shadow_host_allowed(host)
+                {
+                    continue;
+                }
+                let config = ShadowRoot {
+                    host,
+                    closed,
+                    declarative: true,
+                    delegates_focus: el.get_attr("shadowrootdelegatesfocus").is_some(),
+                    manual: el
+                        .get_attr("shadowrootslotassignment")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("manual")),
+                    clonable: el.get_attr("shadowrootclonable").is_some(),
+                    serializable: el.get_attr("shadowrootserializable").is_some(),
+                };
+                let Some(root) = self.attach_shadow(config) else {
+                    continue;
+                };
+                self.detach(id);
+                for n in self.children(fragment) {
+                    self.append_child(root, n)
+                }
+                root
+            } else {
+                id
+            };
+            let mut last = self.nodes[contents.0].last_child;
+            while let Some(child) = last {
+                pending.push(child);
+                last = self.nodes[child.0].prev_sibling;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod adopted_and_modal_tests {
+    use super::*;
+    use crate::parse_html;
+
+    #[test]
+    fn adopted_stylesheets_and_modal_dialogs_track_scopes_and_dirty_generation() {
+        let mut doc = parse_html(r#"<div id="host"></div><dialog id="dlg"></dialog>"#);
+        let host = doc.get_element_by_id("host").unwrap();
+        let sr = doc
+            .attach_shadow(ShadowRoot {
+                host,
+                closed: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+                declarative: false,
+            })
+            .unwrap();
+        let s_doc = doc.create_element("style", crate::Namespace::Html, Vec::new());
+        let s_sr = doc.create_element("style", crate::Namespace::Html, Vec::new());
+        let gen0 = doc.dirty_generation;
+        doc.set_adopted_stylesheets(doc.root(), vec![s_doc]);
+        doc.set_adopted_stylesheets(sr, vec![s_sr]);
+        assert!(doc.dirty_generation > gen0);
+        assert_eq!(doc.adopted_stylesheets(doc.root()), &[s_doc]);
+        assert_eq!(doc.adopted_stylesheets(sr), &[s_sr]);
+        assert_eq!(
+            doc.all_adopted_stylesheets(),
+            vec![(s_doc, None), (s_sr, Some(sr))]
+        );
+
+        let dlg = doc.get_element_by_id("dlg").unwrap();
+        assert!(!doc.is_modal_dialog(dlg));
+        doc.show_modal_dialog(dlg);
+        assert!(doc.is_modal_dialog(dlg));
+        assert!(doc.get_attribute(dlg, "open").is_some());
+        doc.remove_attribute(dlg, "open");
+        assert!(!doc.is_modal_dialog(dlg));
+        assert!(doc.is_defined_element(host));
+    }
+}

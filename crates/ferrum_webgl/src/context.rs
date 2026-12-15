@@ -235,15 +235,12 @@ impl WebGlContext {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.clamp(1, 4096);
         let h = height.clamp(1, 4096);
-        if self.width != w || self.height != h {
-            self.width = w;
-            self.height = h;
-            self.color_buffer
-                .resize((w as usize) * (h as usize) * 4, 0);
-            self.depth_buffer.resize((w as usize) * (h as usize), 1.0);
-            self.viewport = [0, 0, w as i32, h as i32];
-            self.scissor = [0, 0, w as i32, h as i32];
-        }
+        self.width = w;
+        self.height = h;
+        // The HTML attribute setter replaces the drawing buffer, even if
+        // the dimensions are unchanged. No old pixels may survive a reset.
+        self.color_buffer = vec![0; w as usize * h as usize * 4];
+        self.depth_buffer = vec![1.; w as usize * h as usize];
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -835,16 +832,19 @@ impl WebGlContext {
     }
 
     pub fn read_pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Vec<u8> {
+        if w as u64 * h as u64 > 4096 * 4096 || w == 0 || h == 0 {
+            return Vec::new();
+        }
         let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
         for ry in 0..(h as i32) {
             // WebGL `readPixels` uses bottom-left origin
-            let gl_y = y + ry;
-            let top_y = (self.height as i32) - 1 - gl_y;
+            let gl_y = y.saturating_add(ry);
+            let top_y = (self.height as i32 - 1).saturating_sub(gl_y);
             if top_y < 0 || top_y >= self.height as i32 {
                 continue;
             }
             for rx in 0..(w as i32) {
-                let px = x + rx;
+                let px = x.saturating_add(rx);
                 if px < 0 || px >= self.width as i32 {
                     continue;
                 }

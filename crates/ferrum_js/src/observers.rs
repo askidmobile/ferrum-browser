@@ -1,0 +1,593 @@
+//! ResizeObserver and IntersectionObserver read one shared layout snapshot
+//! per rendering update. Callbacks can change registration or invalidate
+//! layout without recursively entering the renderer.
+use crate::value::{JsVal, ObjId, ObjectKind};
+use crate::web_apis::{unwrap_dom_node, wrap_dom_node};
+use crate::{ConsoleEntry, JsRuntime, LogLevel};
+use ferrum_html::{Document, NodeId};
+use ferrum_layout::{ClientBox, Rect};
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(crate) struct Observations {
+    active: Vec<ObjId>,
+    pub dirty: bool,
+}
+impl Observations {
+    pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.active.iter().copied()
+    }
+    pub fn pending(&self) -> bool {
+        self.dirty && !self.active.is_empty()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Margin {
+    Px(f32),
+    Percent(f32),
+}
+impl Margin {
+    fn resolve(self, w: f32) -> f32 {
+        match self {
+            Self::Px(v) => v,
+            Self::Percent(v) => v * w / 100.,
+        }
+    }
+    fn css(self) -> String {
+        match self {
+            Self::Px(v) => format!("{v}px"),
+            Self::Percent(v) => format!("{v}%"),
+        }
+    }
+}
+fn margins(raw: &str) -> Option<[Margin; 4]> {
+    let mut values = Vec::new();
+    for piece in raw.split_ascii_whitespace() {
+        let lower = piece.to_ascii_lowercase();
+        let p = lower.strip_suffix('%');
+        let number = p
+            .or_else(|| lower.strip_suffix("px"))?
+            .parse::<f32>()
+            .ok()
+            .filter(|x| x.is_finite())?;
+        values.push(if p.is_some() {
+            Margin::Percent(number)
+        } else {
+            Margin::Px(number)
+        });
+        if values.len() > 4 {
+            return None;
+        }
+    }
+    match values.as_slice() {
+        [t] => Some([*t; 4]),
+        [t, r] => Some([*t, *r, *t, *r]),
+        [t, r, b] => Some([*t, *r, *b, *r]),
+        [t, r, b, l] => Some([*t, *r, *b, *l]),
+        _ => None,
+    }
+}
+#[derive(Clone)]
+struct Intersection {
+    root: Option<NodeId>,
+    margins: [Margin; 4],
+    thresholds: Vec<f64>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Measurement {
+    Content,
+    Border,
+    Device,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Previous {
+    None,
+    Size(f32, f32),
+    Ratio(usize, bool),
+}
+#[derive(Clone)]
+struct Target {
+    node: NodeId,
+    measure: Measurement,
+    previous: Previous,
+}
+#[derive(Clone)]
+enum Entry {
+    Resize(NodeId, Rect, Rect),
+    Intersection {
+        node: NodeId,
+        root: Rect,
+        bounds: Rect,
+        intersection: Rect,
+        visible: bool,
+        ratio: f64,
+    },
+}
+#[derive(Clone)]
+pub struct Observer {
+    pub callback: ObjId,
+    intersection: Option<Intersection>,
+    targets: Vec<Target>,
+    pending: Vec<Entry>,
+}
+fn receiver(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = this
+        && matches!(rt.heap[id.0].kind, ObjectKind::LayoutObserver(_))
+    {
+        return Ok(*id);
+    }
+    Err(rt.throw_str("TypeError: invalid observer receiver"))
+}
+
+fn target(rt: &mut JsRuntime, args: &[JsVal]) -> Result<NodeId, JsVal> {
+    if let Some(id) = args.first().and_then(|v| unwrap_dom_node(rt, v))
+        && rt.doc.as_element(id).is_some()
+    {
+        return Ok(id);
+    }
+    Err(rt.throw_str("TypeError: expected Element"))
+}
+
+fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let id = receiver(rt, &this)?;
+    let node = target(rt, args)?;
+    let mut measure = Measurement::Content;
+    if matches!(&rt.heap[id.0].kind,ObjectKind::LayoutObserver(o) if o.intersection.is_none())
+        && let Some(opts @ JsVal::Object(_)) = args.get(1)
+    {
+        let option = rt.get_prop(opts, "box")?;
+        if !matches!(option, JsVal::Undefined) {
+            measure = match rt.val_to_string(&option).as_str() {
+                "border-box" => Measurement::Border,
+                "content-box" => Measurement::Content,
+                "device-pixel-content-box" => Measurement::Device,
+                _ => return Err(rt.throw_str("TypeError: invalid box type")),
+            }
+        }
+    }
+    if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
+        if let Some(current) = o.targets.iter_mut().find(|v| v.node == node) {
+            if current.measure == measure {
+                return Ok(JsVal::Undefined);
+            }
+            current.measure = measure;
+            current.previous = Previous::None;
+        } else {
+            if o.targets.is_empty() {
+                rt.view.observers.active.push(id);
+            }
+            o.targets.push(Target {
+                node,
+                measure,
+                previous: Previous::None,
+            });
+        }
+        rt.view.observers.dirty = true;
+    }
+    Ok(JsVal::Undefined)
+}
+fn remove(rt: &mut JsRuntime, this: JsVal, target: Option<NodeId>) -> Result<JsVal, JsVal> {
+    let id = receiver(rt, &this)?;
+    if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind {
+        o.targets
+            .retain(|t| target.is_some() && Some(t.node) != target);
+        if o.targets.is_empty() {
+            rt.view.observers.active.retain(|&n| n != id);
+        }
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn create(rt: &mut JsRuntime, args: &[JsVal], intersections: bool) -> Result<JsVal, JsVal> {
+    let Some(&JsVal::Object(callback))=args.first().filter(|v|matches!(v,JsVal::Object(id) if matches!(rt.heap[id.0].kind,ObjectKind::Function(_)|ObjectKind::Proxy{..})))else{
+        return Err(rt.throw_str("TypeError: observer callback must be callable"));
+    };
+    let name = if intersections {
+        "IntersectionObserver"
+    } else {
+        "ResizeObserver"
+    };
+    let mut root_ref = JsVal::Null;
+    let mut margin = [Margin::Px(0.); 4];
+    let mut thresholds = Vec::new();
+    let intersection = if intersections {
+        if let Some(opts @ JsVal::Object(_)) = args.get(1) {
+            let r = rt.get_prop(opts, "root")?;
+            if !matches!(r, JsVal::Null | JsVal::Undefined) {
+                if !unwrap_dom_node(rt, &r)
+                    .is_some_and(|n| n == rt.doc.root() || rt.doc.as_element(n).is_some())
+                {
+                    return Err(rt.throw_str("TypeError: root must be a Document or Element"));
+                }
+                root_ref = r;
+            }
+            let m = rt.get_prop(opts, "rootMargin")?;
+            if !matches!(m, JsVal::Undefined) {
+                margin = margins(&rt.val_to_string(&m))
+                    .ok_or_else(|| rt.throw_str("SyntaxError: invalid root margin"))?;
+            }
+            let t = rt.get_prop(opts, "threshold")?;
+            if let JsVal::Object(_) = t {
+                thresholds = rt
+                    .iterable_to_vec(&t)?
+                    .iter()
+                    .map(JsVal::to_number)
+                    .collect();
+            } else if !matches!(t, JsVal::Undefined) {
+                thresholds.push(t.to_number());
+            }
+        }
+        if thresholds.iter().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err(rt.throw_str("RangeError: threshold must be between 0 and 1"));
+        }
+        thresholds.sort_by(f64::total_cmp);
+        if thresholds.is_empty() {
+            thresholds.push(0.);
+        }
+        Some(Intersection {
+            root: unwrap_dom_node(rt, &root_ref),
+            thresholds: thresholds.clone(),
+            margins: margin,
+        })
+    } else {
+        None
+    };
+    let observer = Observer {
+        callback,
+        intersection,
+        targets: Vec::new(),
+        pending: Vec::new(),
+    };
+    let proto = rt.dom_interfaces[name];
+    let o = rt.alloc_obj(Some(proto), ObjectKind::LayoutObserver(Box::new(observer)));
+    if intersections {
+        rt.set_prop_raw(o, "root", root_ref);
+        rt.set_prop_raw(
+            o,
+            "rootMargin",
+            JsVal::str(margin.map(Margin::css).join(" ")),
+        );
+        let array = rt.alloc_array(thresholds.into_iter().map(JsVal::Number).collect());
+        rt.set_prop_raw(o, "thresholds", JsVal::Object(array));
+    }
+    Ok(JsVal::Object(o))
+}
+
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let width = (a.x + a.width).min(b.x + b.width) - x;
+    let height = a.bottom().min(b.bottom()) - y;
+    if width < 0. || height < 0. {
+        return None;
+    }
+    Some(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+/// Depth is measured in the flattened tree. Reactions can resize other
+/// elements, but another delivery within a frame must move down the tree.
+fn depth(doc: &Document, mut node: NodeId) -> usize {
+    let mut depth = 1;
+    while let Some(parent) = doc.assigned_slot(node).or(doc.nodes[node.0].parent) {
+        node = doc.shadow(parent).map_or(parent, |s| s.host);
+        depth += 1;
+        if depth > doc.nodes.len() {
+            break;
+        }
+    }
+    depth
+}
+#[derive(Default)]
+struct ResizePass {
+    after: usize,
+    shallowest: Option<usize>,
+    skipped: bool,
+}
+
+impl Observer {
+    fn gather(
+        &mut self,
+        doc: &Document,
+        client: &HashMap<NodeId, ClientBox>,
+        viewport: Rect,
+        pass: &mut ResizePass,
+    ) {
+        let mut root = viewport;
+        let mut connected = true;
+        if let Some(info) = &self.intersection {
+            if let Some(node) = info.root.filter(|&n| n != doc.root()) {
+                if let Some(boxes) = client.get(&node) {
+                    root = boxes.bounds;
+                } else {
+                    connected = false;
+                }
+            }
+            let [t, r, b, l] = info.margins.map(|m| m.resolve(root.width));
+            root = Rect {
+                x: root.x - l,
+                y: root.y - t,
+                width: root.width + l + r,
+                height: root.height + t + b,
+            };
+        }
+        for target in &mut self.targets {
+            let node = target.node;
+            let pos = client.get(&node);
+            let bounds = pos.map(|p| p.bounds).unwrap_or_default();
+            if let Some(info) = &self.intersection {
+                let descendant = info
+                    .root
+                    .is_none_or(|r| r == doc.root() || doc.ancestors(node).contains(&r));
+                let intersection = if connected
+                    && descendant
+                    && let Some(pos) = pos
+                {
+                    let mut overlap_rect = overlap(root, bounds);
+                    if let Some(clip) = pos.clip {
+                        overlap_rect = overlap_rect.and_then(|r| overlap(r, clip));
+                    }
+                    overlap_rect
+                } else {
+                    None
+                };
+                let visible = intersection.is_some();
+                let rect = intersection.unwrap_or_default();
+                let area = bounds.width * bounds.height;
+                let ratio = if area > 0. {
+                    ((rect.width * rect.height / area) as f64).clamp(0., 1.)
+                } else if visible {
+                    1.
+                } else {
+                    0.
+                };
+                let threshold = info.thresholds.partition_point(|v| *v <= ratio);
+                let state = Previous::Ratio(threshold, visible);
+                if target.previous != state {
+                    target.previous = state;
+                    self.pending.push(Entry::Intersection {
+                        node,
+                        root,
+                        bounds,
+                        intersection: rect,
+                        visible,
+                        ratio,
+                    });
+                }
+            } else {
+                let bounds = pos.map(|p| p.border).unwrap_or_default();
+                let mut content = pos.map(|p| p.content).unwrap_or_default();
+                content.x -= bounds.x;
+                content.y -= bounds.y;
+                let measured = match target.measure {
+                    Measurement::Content => Previous::Size(content.width, content.height),
+                    Measurement::Border => Previous::Size(bounds.width, bounds.height),
+                    Measurement::Device => {
+                        Previous::Size(content.width.round(), content.height.round())
+                    }
+                };
+                if target.previous == Previous::None && measured == Previous::Size(0., 0.) {
+                    target.previous = measured;
+                } else if target.previous != measured {
+                    let d = depth(doc, node);
+                    if d <= pass.after {
+                        pass.skipped = true;
+                        continue;
+                    }
+                    pass.shallowest = Some(pass.shallowest.map_or(d, |old| old.min(d)));
+                    target.previous = measured;
+                    self.pending.push(Entry::Resize(node, bounds, content));
+                }
+            }
+        }
+    }
+}
+fn rect(rt: &mut JsRuntime, r: Rect) -> JsVal {
+    crate::geometry::readonly_rect(
+        rt,
+        [r.x as f64, r.y as f64, r.width as f64, r.height as f64],
+    )
+}
+fn object(rt: &mut JsRuntime, name: &str) -> ObjId {
+    rt.alloc_obj(Some(rt.dom_interfaces[name]), ObjectKind::Ordinary)
+}
+fn entry(rt: &mut JsRuntime, entry: Entry) -> JsVal {
+    let (id, node) = match entry {
+        Entry::Resize(node, bounds, content) => {
+            let id = object(rt, "ResizeObserverEntry");
+            let content_rect = rect(rt, content);
+            rt.set_prop_raw(id, "contentRect", content_rect);
+            for (key, mut r) in [
+                ("contentBoxSize", content),
+                ("borderBoxSize", bounds),
+                ("devicePixelContentBoxSize", content),
+            ] {
+                let size = object(rt, "ResizeObserverSize");
+                if key == "devicePixelContentBoxSize" {
+                    r.width = r.width.round();
+                    r.height = r.height.round();
+                }
+                rt.set_prop_raw(size, "inlineSize", JsVal::Number(r.width as f64));
+                rt.set_prop_raw(size, "blockSize", JsVal::Number(r.height as f64));
+                let items = rt.alloc_array(vec![JsVal::Object(size)]);
+                rt.set_prop_raw(id, key, JsVal::Object(items));
+            }
+            (id, node)
+        }
+        Entry::Intersection {
+            node,
+            root,
+            bounds,
+            intersection,
+            visible,
+            ratio,
+        } => {
+            let id = object(rt, "IntersectionObserverEntry");
+            for (name, r) in [
+                ("rootBounds", root),
+                ("boundingClientRect", bounds),
+                ("intersectionRect", intersection),
+            ] {
+                let value = rect(rt, r);
+                rt.set_prop_raw(id, name, value);
+            }
+            rt.set_prop_raw(id, "intersectionRatio", JsVal::Number(ratio));
+            rt.set_prop_raw(id, "isIntersecting", JsVal::Bool(visible));
+            rt.set_prop_raw(id, "time", JsVal::Number(rt.now_ms()));
+            (id, node)
+        }
+    };
+    let wrapped = wrap_dom_node(rt, node);
+    rt.set_prop_raw(id, "target", wrapped);
+    JsVal::Object(id)
+}
+fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
+    let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind else {
+        return JsVal::Undefined;
+    };
+    let entries = std::mem::take(&mut o.pending)
+        .into_iter()
+        .map(|e| entry(rt, e))
+        .collect();
+    JsVal::Object(rt.alloc_array(entries))
+}
+fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> bool {
+    if !rt.view.observers.active.iter().any(|id|matches!(&rt.heap[id.0].kind,ObjectKind::LayoutObserver(o) if o.intersection.is_some()==intersection)){return false}
+    let Some(tree) = rt.view.layout.as_ref() else {
+        return false;
+    };
+    let boxes = tree.client_boxes(rt.scroll_pos, &rt.view.offsets);
+    let viewport = Rect {
+        x: 0.,
+        y: 0.,
+        width: rt.viewport_size.0,
+        height: rt.viewport_size.1,
+    };
+    let mut callbacks = Vec::new();
+    for &id in &rt.view.observers.active {
+        if let ObjectKind::LayoutObserver(o) = &mut rt.heap[id.0].kind
+            && o.intersection.is_some() == intersection
+        {
+            o.gather(&rt.doc, &boxes, viewport, pass);
+            if !o.pending.is_empty() {
+                callbacks.push((id, o.callback));
+            }
+        }
+    }
+    let ran = !callbacks.is_empty();
+    for (id, callback) in callbacks {
+        if !matches!(&rt.heap[id.0].kind,ObjectKind::LayoutObserver(o) if !o.pending.is_empty()) {
+            continue;
+        }
+        let this = JsVal::Object(id);
+        let events = take(rt, id);
+        rt.step_budget = rt.task_budget();
+        if let Err(err) = rt.call_function(callback, this.clone(), &[events, this]) {
+            let msg = rt.format_console_val(&err, 0);
+            rt.console.push(ConsoleEntry {
+                level: LogLevel::Error,
+                text: format!("Observer: {msg}"),
+            });
+        }
+        rt.drain_microtasks();
+    }
+    ran
+}
+/// Run after animation callbacks, before presentation. A mutation in a
+/// callback invalidates the snapshot used to compute intersection entries.
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if rt.view.observers.active.is_empty() || (!rt.view.observers.dirty && !rt.pending_layout()) {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    let mut ran = false;
+    let mut after = 0;
+    // Also bound pathological trees and long callback chains. Deferred
+    // changes stay dirty and will be considered on the next frame.
+    for _ in 0..32 {
+        rt.flush_for_observers();
+        if rt.pending_layout() {
+            return ran;
+        }
+        rt.view.observers.dirty = false;
+        let mut pass = ResizePass {
+            after,
+            ..Default::default()
+        };
+        ran |= broadcast(rt, false, &mut pass);
+        if let Some(depth) = pass.shallowest {
+            after = depth;
+            if !rt.pending_layout() && !rt.view.observers.dirty {
+                return broadcast(rt, true, &mut pass) || ran;
+            }
+            if start.elapsed().as_millis() > 80 {
+                break;
+            }
+            continue;
+        }
+        if pass.skipped {
+            rt.view.observers.dirty = true;
+            let message = "ResizeObserver loop completed with undelivered notifications.";
+            rt.step_budget = rt.task_budget();
+            let ev = crate::events::create_as(rt, "ErrorEvent", "error", true);
+            rt.set_prop_raw(ev, "message", JsVal::str(message));
+            rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
+            if !crate::events::dispatch_dom(rt, None, ev) {
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: message.into(),
+                });
+            }
+            rt.drain_microtasks();
+            ran = true;
+            if rt.pending_layout() {
+                return ran;
+            }
+        }
+        return broadcast(rt, true, &mut pass) || ran;
+    }
+    rt.view.observers.dirty = true;
+    ran
+}
+pub(crate) fn install(rt: &mut JsRuntime) {
+    for name in [
+        "ResizeObserverEntry",
+        "ResizeObserverSize",
+        "IntersectionObserverEntry",
+        "ResizeObserver",
+        "IntersectionObserver",
+    ] {
+        let proto = rt.alloc_plain_obj();
+        let ctor = match name {
+            "ResizeObserver" => rt.alloc_native_fn(name, |rt, _, args| create(rt, args, false)),
+            "IntersectionObserver" => {
+                rt.alloc_native_fn(name, |rt, _, args| create(rt, args, true))
+            }
+            _ => rt.alloc_native_fn(name, |rt, _, _| {
+                Err(rt.throw_str("TypeError: illegal constructor"))
+            }),
+        };
+        rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
+        rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
+        rt.set_global(name, JsVal::Object(ctor));
+        rt.dom_interfaces.insert(name, proto);
+        if name.ends_with("Observer") {
+            rt.set_native_method(proto, "observe", observe);
+            rt.set_native_method(proto, "unobserve", |rt, this, args| {
+                let node = target(rt, args)?;
+                remove(rt, this, Some(node))
+            });
+            rt.set_native_method(proto, "disconnect", |rt, this, _| remove(rt, this, None));
+            if name == "IntersectionObserver" {
+                rt.set_native_method(proto, "takeRecords", |rt, this, _| {
+                    let id = receiver(rt, &this)?;
+                    Ok(take(rt, id))
+                });
+            }
+        }
+    }
+}

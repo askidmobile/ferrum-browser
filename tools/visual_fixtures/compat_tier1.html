@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum Tier-1 Compatibility Verification Suite</title>
+<link rel="stylesheet" href="/big_var.css">
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 10px 12px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: #f1f5f9;
+    color: #0f172a;
+  }
+  h1 { margin: 0 0 8px 0; font-size: 16px; }
+  .suite-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  .card {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 8px 10px;
+    min-height: 295px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  }
+  .card h2 {
+    margin: 0 0 4px 0;
+    font-size: 12.5px;
+    color: #1e293b;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 3px;
+  }
+  .sub { font-size: 10.5px; color: #475569; margin-bottom: 6px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+
+  /* Card 1: WebP */
+  .checker {
+    width: 112px;
+    height: 112px;
+    border: 2px solid #334155;
+    background: repeating-conic-gradient(#cbd5e1 0% 25%, #64748b 0% 50%) 50% / 16px 16px;
+    background-color: #334155;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .webp-bg-box {
+    width: 112px;
+    height: 112px;
+    border: 2px solid #334155;
+    background-color: #0f172a;
+    background-image: url('/webp/vp8x_alpha.webp');
+    background-size: contain;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+
+  /* Card 3: Iframes */
+  iframe.mini-ifr {
+    width: 132px;
+    height: 150px;
+    border: 2px solid #2563eb;
+    background: #fff;
+  }
+
+  /* Card 4: input image & appearance:none checkbox */
+  .chk-none {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 104px;
+    height: 104px;
+    margin: 0;
+    border: 2px solid #334155;
+    background-image: url('/tile/5.png');
+    background-size: cover;
+    background-position: center;
+    cursor: pointer;
+    display: block;
+  }
+
+  /* Card 5: Multi-layer bg & >64KiB CSS var(--sprite) */
+  .multi-bg {
+    width: 120px;
+    height: 120px;
+    border: 2px solid #334155;
+    background-image: url('/webp/vp8x_alpha.webp'), url('/tile/3.png');
+    background-size: 86px 86px, cover;
+    background-position: center, center;
+    background-repeat: no-repeat, no-repeat;
+  }
+  .big-var-box {
+    width: 120px;
+    height: 120px;
+    border: 2px solid #334155;
+    background-color: #fee2e2;
+    background-image: var(--sprite);
+    background-size: cover;
+    background-position: center;
+  }
+
+  /* Card 6: CSS Nesting & repeat(auto-fit, 80px) */
+  .nest-parent {
+    display: flex;
+    gap: 6px;
+    padding: 6px;
+    border: 1px dashed #64748b;
+    margin-bottom: 8px;
+    & > .tile {
+      width: 78px;
+      height: 54px;
+      background: #7c3aed;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: bold;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+    }
+  }
+  .autofit-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, 80px);
+    gap: 6px;
+    padding: 6px;
+    background: #e2e8f0;
+  }
+  .autofit-cell {
+    height: 58px;
+    background: #0284c7;
+    color: #fff;
+    font-size: 12px;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 4px;
+  }
+
+  /* Card 7: Centered width:auto CSS Grid intrinsic width */
+  .center-flex {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    background: #f8fafc;
+    border: 1px dashed #94a3b8;
+    padding: 8px;
+  }
+  .auto-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 68px);
+    grid-template-rows: repeat(2, 68px);
+    gap: 4px;
+    background: #cbd5e1;
+  }
+  .auto-tile {
+    background-size: cover;
+    background-position: center;
+    border: 1px solid #334155;
+  }
+</style>
+</head>
+<body>
+  <h1>Ferrum Tier-1 Compatibility Suite (WebP, Async Canvas, Sandbox Iframe, CSS Nesting, &gt;64KiB var, SVG Image)</h1>
+  <div class="suite-grid">
+    <!-- 1. WebP VP8L + VP8X Alpha -->
+    <div class="card">
+      <h2>1. WebP (VP8L &amp; VP8X Alpha)</h2>
+      <div class="sub">Left: VP8L &lt;img&gt; | Right: VP8X alpha bg-img</div>
+      <div class="row">
+        <div class="checker">
+          <img id="webp-vp8l" src="/webp/vp8l.webp" alt="VP8L" style="width:104px;height:104px;display:block;">
+        </div>
+        <div class="webp-bg-box" id="webp-vp8x-bg"></div>
+      </div>
+      <div class="sub" style="margin-top:6px;">Both must show vivid WebP patterns (VP8X circular alpha over dark box).</div>
+    </div>
+
+    <!-- 2. Async & Click Canvas (ZERO DOM mutation!) -->
+    <div class="card">
+      <h2>2. Async &amp; Click &lt;canvas&gt; (0 DOM edits)</h2>
+      <div class="sub">Top: img.onload draw | Bot: click red-&gt;green</div>
+      <canvas id="cv-onload" width="270" height="96" style="border:2px solid #334155;display:block;margin-bottom:8px;"></canvas>
+      <canvas id="cv-click" width="270" height="96" style="border:2px solid #334155;display:block;cursor:pointer;"></canvas>
+    </div>
+
+    <!-- 3. Sandboxed & about:blank Iframes -->
+    <div class="card">
+      <h2>3. Sandbox &amp; about:blank &lt;iframe&gt;</h2>
+      <div class="sub">L: sandbox=allow-scripts | R: doc.write</div>
+      <div class="row">
+        <iframe class="mini-ifr" id="ifr-sandbox" sandbox="allow-scripts" srcdoc="<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#dc2626;color:#fff;font-family:sans-serif;'><div id='box' style='font-weight:bold;font-size:12px;'>NO JS</div><script>console.log('[iframe-sandbox] JS OK');document.body.style.background='#15803d';document.getElementById('box').innerHTML='SANDBOX JS OK<div style=&quot;display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:8px;&quot;><div style=&quot;height:42px;background:#4ade80;&quot;></div><div style=&quot;height:42px;background:#facc15;&quot;></div><div style=&quot;height:42px;background:#38bdf8;&quot;></div><div style=&quot;height:42px;background:#f472b6;&quot;></div></div>';</script></body></html>"></iframe>
+        <iframe class="mini-ifr" id="ifr-blank" src="about:blank"></iframe>
+      </div>
+    </div>
+
+    <!-- 4. input type=image & appearance:none checkbox -->
+    <div class="card">
+      <h2>4. input[type=image] &amp; appearance:none</h2>
+      <div class="sub">L: input image #8 | R: checkbox bg #5</div>
+      <div class="row">
+        <input type="image" id="inp-img" src="/tile/8.png" alt="Tile 8" style="width:104px;height:104px;border:2px solid #334155;display:block;">
+        <input type="checkbox" id="chk-none" class="chk-none">
+      </div>
+      <div class="sub" style="margin-top:6px;">Neither box may be blank white.</div>
+    </div>
+
+    <!-- 5. Multi-layer bg & >64KiB CSS var(--sprite) -->
+    <div class="card">
+      <h2>5. Multi-Layer BG &amp; &gt;64KiB var()</h2>
+      <div class="sub">L: VP8X over #3 | R: 72KiB var(--sprite)</div>
+      <div class="row">
+        <div class="multi-bg" id="multi-bg"></div>
+        <div class="big-var-box" id="big-var-box"></div>
+      </div>
+      <div class="sub" style="margin-top:6px;">Right box must show purple/gold sprite (not pink fallback).</div>
+    </div>
+
+    <!-- 6. CSS Nesting & repeat(auto-fit, 80px) -->
+    <div class="card">
+      <h2>6. CSS Nesting &amp; repeat(auto-fit, 80px)</h2>
+      <div class="sub">Top: &amp; &gt; .tile purple | Bot: 3 blue cells</div>
+      <div class="nest-parent">
+        <div class="tile">NEST 1</div>
+        <div class="tile">NEST 2</div>
+        <div class="tile">NEST 3</div>
+      </div>
+      <div class="autofit-grid">
+        <div class="autofit-cell">AF 1</div>
+        <div class="autofit-cell">AF 2</div>
+        <div class="autofit-cell">AF 3</div>
+      </div>
+    </div>
+
+    <!-- 7. Centered width:auto CSS Grid intrinsic width -->
+    <div class="card">
+      <h2>7. Centered width:auto Grid</h2>
+      <div class="sub">Empty bg-img tiles inside align-items:center</div>
+      <div class="center-flex">
+        <div class="auto-grid">
+          <div class="auto-tile" style="background-image:url('/tile/0.png')"></div>
+          <div class="auto-tile" style="background-image:url('/tile/1.png')"></div>
+          <div class="auto-tile" style="background-image:url('/tile/2.png')"></div>
+          <div class="auto-tile" style="background-image:url('/tile/3.png')"></div>
+          <div class="auto-tile" style="background-image:url('/tile/4.png')"></div>
+          <div class="auto-tile" style="background-image:url('/tile/5.png')"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 8. data:SVG <text> + <image href="data:..."> & BOM/comment SVG -->
+    <div class="card">
+      <h2>8. SVG &lt;text&gt; + &lt;image href&gt; + Comment</h2>
+      <div class="sub">L: data:svg text+img | R: comment+DOCTYPE</div>
+      <div class="row">
+        <img id="svg-data-img" style="width:124px;height:124px;border:2px solid #334155;" alt="svg-data"
+          src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' fill='%231e3a8a'/%3E%3Cimage href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOklEQVR42mN44zETK2LbdgUrIlU9w6gFoxYMAQuoZRAu9aMWjFowFCwYLSpGLRi1YLQ+GLVg1AIgAgAZ57pbpuP4UAAAAABJRU5ErkJggg==' x='28' y='10' width='64' height='64'/%3E%3Ctext x='60' y='102' font-size='20' font-weight='bold' text-anchor='middle' fill='%23facc15'%3ESVG OK%3C/text%3E%3C/svg%3E">
+        <img id="svg-comment-img" src="/svg_comment_test.svg" style="width:124px;height:124px;border:2px solid #334155;" alt="svg-comment">
+      </div>
+    </div>
+  </div>
+
+<script>
+  // Card 2A: Async blob img.onload -> canvas drawImage with ZERO DOM mutations
+  setTimeout(function() {
+    fetch('/tile/3.png').then(function(r) { return r.blob(); }).then(function(b) {
+      var u = URL.createObjectURL(b);
+      var img = new Image();
+      img.onload = function() {
+        var cv = document.getElementById('cv-onload');
+        var ctx = cv.getContext('2d');
+        ctx.fillStyle = '#15803d';
+        ctx.fillRect(0, 0, 270, 96);
+        ctx.drawImage(img, 10, 8, 80, 80);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '16px sans-serif';
+        ctx.fillText('ASYNC CANVAS OK', 102, 54);
+      };
+      img.src = u;
+    });
+  }, 400);
+
+  // Card 2B: Click canvas -> repaint red to bright green with ZERO DOM mutations
+  (function() {
+    var cv = document.getElementById('cv-click');
+    var ctx = cv.getContext('2d');
+    ctx.fillStyle = '#dc2626';
+    ctx.fillRect(0, 0, 270, 96);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '16px sans-serif';
+    ctx.fillText('CLICK CANVAS (RED)', 48, 54);
+
+    cv.addEventListener('click', function() {
+      ctx.fillStyle = '#16a34a';
+      ctx.fillRect(0, 0, 270, 96);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '16px sans-serif';
+      ctx.fillText('CLICK REPAINT OK!', 52, 54);
+    });
+  })();
+
+  // Card 3B: Script-populated about:blank iframe via contentDocument.open/write/close
+  try {
+    var ifr = document.getElementById('ifr-blank');
+    var d = ifr.contentDocument || (ifr.contentWindow && ifr.contentWindow.document);
+    if (d) {
+      d.open();
+      d.write(
+        '<!DOCTYPE html><html><body style="margin:0;padding:8px;background:#b45309;color:#fff;font-family:sans-serif;">' +
+        '<div id="msg" style="font-weight:bold;font-size:12px;">WRITE ONLY</div>' +
+        '<script>console.log("[iframe-blank] write+JS OK");document.body.style.background="#1d4ed8";document.getElementById("msg").textContent="BLANK WRITE+JS OK";</' + 'script>' +
+        '</body></html>'
+      );
+      d.close();
+    }
+  } catch (e) {
+    console.error('about:blank iframe write err:', e);
+  }
+</script>
+</body>
+</html>

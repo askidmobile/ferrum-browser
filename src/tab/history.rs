@@ -1,0 +1,277 @@
+//! Browser navigation and same-document History API entries share a cursor.
+//! A document group is assigned only on a real navigation. URL equality alone
+//! cannot establish that two entries may reuse the same JavaScript realm.
+#[cfg(windows)]
+use super::worker::process::History;
+use super::{BrowserStorage, HttpRequest, JsRuntime, Rc, Tab, Url, view};
+use ferrum_js::{history::MAX_ENTRIES, structured::Snapshot};
+#[cfg(windows)]
+use ferrum_platform::ipc::{Peer, Service};
+
+pub(super) struct Entry {
+    document: u64,
+    state: Option<Rc<Snapshot>>,
+    scroll: Option<(f32, f32)>,
+}
+impl Tab {
+    #[cfg(windows)]
+    pub(super) fn seed_document(
+        &mut self,
+        generation: u64,
+        group: u64,
+        count: usize,
+        cursor: usize,
+    ) {
+        self.nav_generation = generation - 1;
+        let placeholder = Url::parse("about:blank").unwrap();
+        self.history.resize(count, placeholder);
+        self.entries.resize_with(count, || Entry {
+            document: 0,
+            state: None,
+            scroll: None,
+        });
+        self.history_idx = cursor;
+        self.history[cursor] = self.url.clone();
+        self.entries[cursor].document = group;
+    }
+    #[cfg(windows)]
+    fn history_broker(&self) -> Option<&Peer> {
+        if self.frames.context.is_some() {
+            return None;
+        }
+        self.http.renderer.as_ref().map(|r| &r.peer)
+    }
+    #[cfg(windows)]
+    fn restore_group(&mut self, url: &Url) {
+        type Saved = (usize, u64, Url, Option<Vec<u8>>, Option<(f32, f32)>);
+        let Some(peer) = self.history_broker() else {
+            return;
+        };
+        let Ok(saved) = peer.request::<Vec<Saved>>(Service::History, &History::Commit(url.clone()))
+        else {
+            return;
+        };
+        for (i, document, address, raw, scroll) in saved {
+            if i >= self.entries.len() || !address.same_origin(url) {
+                continue;
+            }
+            let state = raw
+                .and_then(|b| Snapshot::from_packet(&b, 4 * 1024 * 1024).ok())
+                .map(Rc::new);
+            self.history[i] = address;
+            self.entries[i] = Entry {
+                document,
+                state,
+                scroll,
+            };
+            if i == self.history_idx {
+                self.restore_scroll = scroll;
+            }
+        }
+    }
+
+    pub(super) fn bind_history_request(&self, req: &mut HttpRequest, traversal: bool) {
+        if self.frames.context.is_none()
+            && let Some(e) = self.entries.get(self.history_idx)
+        {
+            req.bind_history(self.id, e.document, traversal);
+        }
+    }
+    pub(super) fn save_history_scroll(&mut self) {
+        #[cfg(windows)]
+        if self.js.is_some()
+            && let Some(peer) = self.history_broker()
+        {
+            let _ = peer.request::<bool>(
+                Service::History,
+                &History::Scroll(self.scroll_x / self.zoom, self.scroll_y / self.zoom),
+            );
+        }
+        if let Some(entry) = self.entries.get_mut(self.history_idx) {
+            entry.scroll = Some((self.scroll_x / self.zoom, self.scroll_y / self.zoom));
+        }
+    }
+    fn write_entry(&mut self, url: Url, entry: Entry, replace: bool) {
+        #[cfg(windows)]
+        if self.js.is_some()
+            && let Some(peer) = self.history_broker()
+        {
+            let packet = entry.state.as_ref().and_then(|s| s.to_packet().ok());
+            let _ = peer.request::<bool>(
+                Service::History,
+                &History::Write(url.clone(), packet, replace),
+            );
+        }
+        if replace && !self.history.is_empty() {
+            self.history[self.history_idx] = url;
+            self.entries[self.history_idx] = entry;
+        } else {
+            self.history.truncate(self.history_idx + 1);
+            self.entries.truncate(self.history_idx + 1);
+            self.history.push(url);
+            self.entries.push(entry);
+            if self.history.len() > MAX_ENTRIES {
+                self.history.remove(0);
+                self.entries.remove(0);
+            }
+            self.history_idx = self.history.len() - 1;
+        }
+        debug_assert_eq!(self.history.len(), self.entries.len());
+    }
+    pub(super) fn navigation_entry(&mut self, url: &Url, push: bool, from_history: bool) {
+        let same = self.history.get(self.history_idx) == Some(url);
+        if from_history || (!push && same) {
+            self.restore_scroll = self.entries.get(self.history_idx).and_then(|e| e.scroll);
+            return;
+        }
+        let entry = Entry {
+            document: self.nav_generation,
+            state: None,
+            scroll: None,
+        };
+        self.restore_scroll = None;
+        self.write_entry(url.clone(), entry, !push || same)
+    }
+    pub(super) fn redirect_entry(&mut self, url: &Url) {
+        if let Some(old) = self.history.get_mut(self.history_idx)
+            && old != url
+        {
+            // Never carry state into a different origin on reload or traversal.
+            if !old.same_origin(url) {
+                self.entries[self.history_idx] = Entry {
+                    document: self.nav_generation,
+                    state: None,
+                    scroll: None,
+                };
+                self.restore_scroll = None;
+            }
+            *old = url.clone();
+        }
+        #[cfg(windows)]
+        self.restore_group(url);
+    }
+    pub(super) fn initialize_history(&self, rt: &mut JsRuntime) {
+        let state = self
+            .entries
+            .get(self.history_idx)
+            .and_then(|e| e.state.as_deref());
+        rt.init_history(self.entries.len(), self.history_idx, state);
+    }
+    pub(super) fn apply_history_changes(&mut self) -> bool {
+        let Some(js) = &mut self.js else { return false };
+        let changes = js.take_history_changes();
+        if changes.is_empty() {
+            return false;
+        }
+        self.resolve_base_url = js.document_base_url.clone();
+        for change in changes {
+            self.save_history_scroll();
+            let document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(self.nav_generation, |e| e.document);
+            let entry = Entry {
+                document,
+                state: Some(change.state),
+                scroll: None,
+            };
+            self.url = change.url.clone();
+            self.write_entry(change.url, entry, change.replace);
+        }
+        self.needs_repaint = true;
+        true
+    }
+    pub(super) fn step_history(&mut self, delta: i32, storage: &mut BrowserStorage) -> bool {
+        self.apply_history_changes();
+        if delta == 0 {
+            self.reload(storage);
+            return true;
+        }
+        let Some(idx) = self
+            .history_idx
+            .checked_add_signed(delta as isize)
+            .filter(|&i| i < self.entries.len())
+        else {
+            return false;
+        };
+        self.save_history_scroll();
+        let same = self.entries[idx].document == self.entries[self.history_idx].document
+            && self.url.same_origin(&self.history[idx])
+            && self.js.is_some();
+        #[cfg(windows)]
+        if let Some(peer) = self.history_broker() {
+            let _ = peer.request::<bool>(Service::History, &History::Move(idx));
+            // The outer broker navigates across documents. Never treat
+            // the about:blank placeholders as actual target addresses.
+            if !same {
+                return true;
+            }
+        }
+        self.history_idx = idx;
+        let target = self.history[idx].clone();
+        if same {
+            self.restore_entry(target, true);
+        } else {
+            self.send_navigation(HttpRequest::get(target), false, storage, true);
+        }
+        true
+    }
+    pub(super) fn fragment_entry(&mut self, url: Url, push: bool) {
+        if self.url != url {
+            self.save_history_scroll();
+            let document = self
+                .entries
+                .get(self.history_idx)
+                .map_or(self.nav_generation, |e| e.document);
+            self.write_entry(
+                url.clone(),
+                Entry {
+                    document,
+                    state: None,
+                    scroll: None,
+                },
+                !push,
+            );
+            self.restore_entry(url, false);
+        } else if let Some(frag) = url.fragment {
+            self.scroll_to_fragment(&frag);
+        }
+    }
+    fn restore_entry(&mut self, url: Url, pop: bool) {
+        self.url = url.clone();
+        let entry = &self.entries[self.history_idx];
+        let scroll = entry.scroll;
+        let manual = self
+            .js
+            .as_ref()
+            .is_some_and(JsRuntime::manual_scroll_restoration);
+        if let Some(js) = &mut self.js {
+            js.traverse_history(
+                url.clone(),
+                self.history.len(),
+                self.history_idx,
+                entry.state.as_deref(),
+                pop,
+            );
+            self.resolve_base_url = js.document_base_url.clone();
+        }
+        if !pop || !manual {
+            if let Some((x, y)) = scroll {
+                self.scroll_x = x * self.zoom;
+                self.scroll_y = y * self.zoom;
+                self.clamp_scroll();
+            } else if let Some(frag) = url.fragment {
+                self.scroll_to_fragment(&frag);
+            }
+        }
+        if let Some(js) = &mut self.js {
+            let pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            if js.scroll_pos != pos {
+                js.scroll_pos = pos;
+                view::notify(js, None);
+            }
+        }
+        self.needs_style_and_layout = true;
+        self.needs_repaint = true;
+    }
+}

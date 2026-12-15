@@ -1,0 +1,150 @@
+//! Only the window changes preferences. Old profiles keep their exact
+//! search template and can return to it after trying a built-in provider.
+use super::{BrowserSettings, sanitize_tsv};
+use ferrum_net::Url;
+
+pub(crate) const ENGINES: [(&str, &str); 4] = [
+    ("DuckDuckGo", "https://html.duckduckgo.com/html/?q={query}"),
+    ("Google", "https://www.google.com/search?q={query}"),
+    ("Яндекс", "https://yandex.ru/search/?text={query}"),
+    ("Bing", "https://www.bing.com/search?q={query}"),
+];
+
+fn custom(pattern: &str) -> bool {
+    !ENGINES.iter().any(|(_, template)| *template == pattern)
+        && Url::parse_search_template(pattern).is_some()
+}
+
+impl BrowserSettings {
+    pub(super) fn from_rows(rows: Vec<Vec<String>>) -> Self {
+        let mut settings = Self::default();
+        for row in rows {
+            let [key, value, ..] = row.as_slice() else {
+                continue;
+            };
+            match key.as_str() {
+                "dark_mode" => settings.dark_mode = value == "true",
+                "home_url" => settings.home_url.clone_from(value),
+                "search_template" => settings.search_template.clone_from(value),
+                "custom_search_template" if custom(value) => {
+                    settings.custom_search_template = Some(value.clone())
+                }
+                "js_enabled" => settings.js_enabled = value == "true",
+                "show_bookmark_bar" => settings.show_bookmark_bar = value != "false",
+                "default_zoom" => {
+                    if let Ok(z) = value.parse::<f32>()
+                        && z.is_finite()
+                    {
+                        settings.default_zoom = z.clamp(0.5, 3.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if custom(&settings.search_template) {
+            settings.custom_search_template = Some(settings.search_template.clone());
+        }
+        settings
+    }
+
+    pub(super) fn serialize(&self) -> String {
+        let mut rows = format!(
+            "dark_mode\t{}\nhome_url\t{}\nsearch_template\t{}\njs_enabled\t{}\ndefault_zoom\t{}\nshow_bookmark_bar\t{}\n",
+            self.dark_mode,
+            sanitize_tsv(&self.home_url),
+            sanitize_tsv(&self.search_template),
+            self.js_enabled,
+            self.default_zoom,
+            self.show_bookmark_bar,
+        );
+        if let Some(other) = &self.custom_search_template {
+            rows.push_str(&format!(
+                "custom_search_template\t{}\n",
+                sanitize_tsv(other)
+            ));
+        }
+        rows
+    }
+
+    pub(crate) fn custom_engine(&self) -> Option<&str> {
+        if custom(&self.search_template) {
+            Some(&self.search_template)
+        } else {
+            self.custom_search_template.as_deref()
+        }
+    }
+
+    pub(crate) fn engine_name(&self) -> &str {
+        ENGINES
+            .iter()
+            .find(|(_, t)| *t == self.search_template)
+            .map(|(name, _)| *name)
+            .unwrap_or_else(|| {
+                if custom(&self.search_template) {
+                    "Свой поиск"
+                } else {
+                    "Не задан"
+                }
+            })
+    }
+
+    pub(crate) fn select_engine(&mut self, index: usize) -> bool {
+        let choice = if index == ENGINES.len() {
+            self.custom_engine()
+        } else {
+            ENGINES.get(index).map(|(_, t)| *t)
+        };
+        let Some(pattern) = choice.filter(|t| *t != self.search_template) else {
+            return false;
+        };
+        let new = pattern.to_owned();
+        if custom(&self.search_template) {
+            self.custom_search_template = Some(self.search_template.clone());
+        }
+        self.search_template = new;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(raw: &str) -> BrowserSettings {
+        BrowserSettings::from_rows(
+            raw.lines()
+                .map(|line| line.split('\t').map(str::to_owned).collect())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn legacy_profiles_keep_provider_and_reject_invalid_zoom() {
+        let before = "https://search.example/?mode=web&q={query}&mode=docs";
+        let mut old = parse(&format!(
+            "search_template\t{before}\ndefault_zoom\tNaN\njs_enabled\tfalse\n"
+        ));
+        assert_eq!(old.default_zoom, 1.);
+        assert!(old.show_bookmark_bar && !old.js_enabled);
+        old.show_bookmark_bar = false;
+        assert!(old.select_engine(1));
+        let mut saved = parse(&old.serialize());
+        assert!(!saved.show_bookmark_bar);
+        assert_eq!(saved.engine_name(), "Google");
+        assert!(saved.select_engine(ENGINES.len()));
+        assert_eq!(saved.search_template, before);
+        assert!(!saved.select_engine(usize::MAX));
+    }
+
+    #[test]
+    fn no_implicit_provider_switch() {
+        let mut s =
+            parse("search_template\tinvalid\ncustom_search_template\tdata:text/html,{query}\n");
+        assert_eq!(s.engine_name(), "Не задан");
+        assert!(s.custom_engine().is_none());
+        assert_eq!(s.search_template, "invalid");
+        for (index, (_, template)) in ENGINES.iter().enumerate() {
+            assert!(s.select_engine(index));
+            assert!(Url::parse_search_template(template).is_some());
+        }
+    }
+}

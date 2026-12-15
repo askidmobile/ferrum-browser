@@ -1,0 +1,1429 @@
+//! Paint order (CSS 2.2 Appendix E). Keep the layout tree in document order.
+//! The same display list drives drawing, picking and wheel targeting.
+use crate::box_model::{LayoutNode, LayoutTree, Rect};
+use ferrum_css::{Display, FloatMode, Position, matrix::Affine};
+use ferrum_html::NodeId;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Box,
+    Replaced,
+    Text,
+    Scrollbar,
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Step {
+    pub index: usize,
+    pub phase: Phase,
+    /// Exclusive end of this stacking group, only set on its first step.
+    pub group_end: u32,
+    /// Conservative page-space Y range `[cull_y_min, cull_y_max]` covering all
+    /// steps in `first..group_end` when `cull_y_min <= cull_y_max`.
+    pub cull_y_min: f32,
+    pub cull_y_max: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StaticNode {
+    pub parent: Option<usize>,
+    pub clip_parent: Option<usize>,
+    pub abs_cb: Option<usize>,
+    pub fixed_cb: Option<usize>,
+    pub opacity: f32,
+    pub position: Position,
+    pub node_is_fixed: bool,
+    pub is_sticky_or_fixed_subtree: bool,
+    pub has_transform: bool,
+    pub has_filter: bool,
+    pub has_deferred_replaced: bool,
+    pub has_overflow_hidden: bool,
+    pub has_curved_overflow: bool,
+    pub has_self_clip: bool,
+    pub is_top_layer: bool,
+    pub has_children: bool,
+    pub dom_node: Option<NodeId>,
+    pub border_box: Rect,
+    pub padding_box: Rect,
+    pub content_box: Rect,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+}
+
+pub(crate) struct PreparedPlan {
+    pub steps: Vec<Step>,
+    pub static_nodes: Vec<StaticNode>,
+    pub dom_to_index: HashMap<NodeId, usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StepCullInfo {
+    /// `Some((y_min, y_max))` when this node's box + shadows + marker can be
+    /// page-Y culled in normal document scroll (not fixed, sticky, transformed,
+    /// or inside an inner scrollable ancestor).
+    box_y: Option<(f32, f32)>,
+    text_y: Option<(f32, f32)>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Layer {
+    Background,
+    Negative(i32),
+    Block,
+    Float,
+    Inline,
+    Positioned,
+    Positive(i32),
+    Scrollbar,
+    TopLayer(usize),
+}
+#[derive(Clone, Copy)]
+enum Item {
+    Paint(Step),
+    Group(usize),
+}
+
+#[derive(Default)]
+struct Planner<'a> {
+    count: usize,
+    groups: Vec<Vec<(Layer, Item)>>,
+    static_nodes: Vec<StaticNode>,
+    dom_to_index: HashMap<NodeId, usize>,
+    cull_info: Vec<StepCullInfo>,
+    modal_dialogs: &'a [NodeId],
+}
+impl Planner<'_> {
+    fn group(&mut self) -> usize {
+        let n = self.groups.len();
+        self.groups.push(Vec::new());
+        n
+    }
+    fn paint(&mut self, group: usize, index: usize, phase: Phase, layer: Layer) {
+        self.groups[group].push((
+            layer,
+            Item::Paint(Step {
+                index,
+                phase,
+                group_end: 0,
+                cull_y_min: f32::INFINITY,
+                cull_y_max: f32::NEG_INFINITY,
+            }),
+        ));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        &mut self,
+        node: &LayoutNode,
+        parent: Option<usize>,
+        outer: usize,
+        flow: usize,
+        item: bool,
+        inherited_opacity: f32,
+        abs_cb: Option<usize>,
+        fixed_cb: Option<usize>,
+        non_cullable_ancestor: bool,
+        sticky_or_fixed_ancestor: bool,
+    ) {
+        let index = self.count;
+        self.count += 1;
+        let style = &node.style;
+        let opacity = (inherited_opacity * style.opacity).clamp(0., 1.);
+        let has_transform = style.transforms.active();
+        let has_filter = style.filters.is_some();
+        let has_overflow_hidden = style.overflow_hidden;
+        let has_curved_overflow =
+            has_overflow_hidden && style.border_radius.iter().any(|&r| r > 0.);
+        let has_self_clip = style.clip_inset.is_some()
+            || (style.clip_rect.is_some()
+                && matches!(style.position, Position::Absolute | Position::Fixed));
+        let top_layer_order = node
+            .dom_node
+            .and_then(|id| self.modal_dialogs.iter().position(|&m| m == id));
+        let is_top_layer = top_layer_order.is_some();
+        let clip_parent = if is_top_layer {
+            None
+        } else {
+            match style.position {
+                Position::Fixed => fixed_cb,
+                Position::Absolute => abs_cb,
+                _ => parent,
+            }
+        };
+        let border_box = node.dims.border_box();
+        let padding_box = node.dims.padding_box();
+        let content_box = node.dims.content;
+        if let Some(id) = node.dom_node {
+            self.dom_to_index.entry(id).or_insert(index);
+        }
+        let is_sticky_or_fixed_subtree = sticky_or_fixed_ancestor
+            || node.is_fixed
+            || style.position == Position::Sticky;
+
+        let positioned = style.position != Position::Static;
+        let has_z = style.has_z_index && (positioned || item);
+        let stacking = is_top_layer || style.creates_stacking_context(item);
+        let establishes_cb = style.establishes_containing_block();
+        let group_layer = if index == 0 {
+            None
+        } else if let Some(ord) = top_layer_order {
+            // HTML / CSS Position 4 Top Layer: modal `<dialog>` always paints in
+            // the root stacking context above every non-top-layer z-index/fixed element.
+            Some((0, Layer::TopLayer(ord)))
+        } else if positioned || stacking {
+            let z = if has_z { style.z_index } else { 0 };
+            let layer = match z.cmp(&0) {
+                std::cmp::Ordering::Less => Layer::Negative(z),
+                std::cmp::Ordering::Equal => Layer::Positioned,
+                std::cmp::Ordering::Greater => Layer::Positive(z),
+            };
+            Some((outer, layer))
+        } else if !item && style.float != FloatMode::None {
+            Some((flow, Layer::Float))
+        } else if item
+            || matches!(
+                style.display,
+                Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+            )
+        {
+            Some((flow, Layer::Inline))
+        } else {
+            None
+        };
+        // CSS 2.2 Appendix E §E.2 Steps 4 & 7: for an in-flow, non-positioned,
+        // non-floated block-level replaced element (`img { display: block }`),
+        // its own background/border paints in Step 4 (`Layer::Block`), while its
+        // replaced foreground content paints atomically in Step 7 (`Layer::Inline`),
+        // above overlapping sibling block backgrounds.
+        let has_deferred_replaced = group_layer.is_none()
+            && index != 0
+            && node.dom_node.is_some()
+            && node.children.is_empty()
+            && node.natural_height.is_none()
+            && matches!(style.display, Display::Block | Display::ListItem);
+
+        self.static_nodes.push(StaticNode {
+            parent,
+            clip_parent,
+            abs_cb,
+            fixed_cb,
+            opacity,
+            position: style.position,
+            node_is_fixed: node.is_fixed,
+            is_sticky_or_fixed_subtree,
+            has_transform,
+            has_filter,
+            has_deferred_replaced,
+            has_overflow_hidden,
+            has_curved_overflow,
+            has_self_clip,
+            is_top_layer,
+            has_children: !node.children.is_empty(),
+            dom_node: node.dom_node,
+            border_box,
+            padding_box,
+            content_box,
+            margin_top: node.dims.margin.top,
+            margin_bottom: node.dims.margin.bottom,
+        });
+
+        let non_cullable = non_cullable_ancestor
+            || is_top_layer
+            || node.is_fixed
+            || matches!(style.position, Position::Fixed | Position::Sticky)
+            || has_transform
+            || has_filter
+            || style.overflow_y_scrollable;
+        let step_cull = if non_cullable {
+            StepCullInfo {
+                box_y: None,
+                text_y: None,
+            }
+        } else {
+            let mut mt = 4.0f32;
+            let mut mb = 4.0f32;
+            if node.list_marker.is_some() {
+                mt = mt.max(32.0);
+                mb = mb.max(32.0);
+            }
+            for sh_spec in &style.box_shadows {
+                if !sh_spec.inset {
+                    let p = sh_spec.blur.max(0.5) * 1.6 + sh_spec.spread.max(0.0) + 2.0;
+                    mt = mt.max(p - sh_spec.offset_y);
+                    mb = mb.max(p + sh_spec.offset_y);
+                }
+            }
+            let box_y = Some((border_box.y - mt, border_box.y + border_box.height + mb));
+            let text_y = node
+                .text_bounds
+                .map(|tb| (tb.y - 48.0, tb.y + tb.height + 48.0))
+                .or(box_y);
+            StepCullInfo { box_y, text_y }
+        };
+        self.cull_info.push(step_cull);
+
+        // An auto-z positioned box, float or inline-block keeps its own normal
+        // flow together. Its positioned descendants still belong to 'outer'.
+        let flow = if let Some((parent_g, layer)) = group_layer {
+            let group = self.group();
+            self.groups[parent_g].push((layer, Item::Group(group)));
+            group
+        } else {
+            flow
+        };
+        let outer = if stacking { flow } else { outer };
+        let bg = if index == 0 || group_layer.is_some() {
+            Layer::Background
+        } else {
+            Layer::Block
+        };
+        self.paint(flow, index, Phase::Box, bg);
+        if has_deferred_replaced {
+            self.paint(flow, index, Phase::Replaced, Layer::Inline);
+        }
+        if !node.text_runs.is_empty() {
+            self.paint(flow, index, Phase::Text, Layer::Inline);
+        }
+        let child_abs_cb = if positioned || establishes_cb {
+            Some(index)
+        } else {
+            abs_cb
+        };
+        let child_fixed_cb = if establishes_cb {
+            Some(index)
+        } else {
+            fixed_cb
+        };
+        let items = matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        );
+        for child in &node.children {
+            self.visit(
+                child,
+                Some(index),
+                outer,
+                flow,
+                items,
+                opacity,
+                child_abs_cb,
+                child_fixed_cb,
+                non_cullable,
+                is_sticky_or_fixed_subtree,
+            );
+        }
+        if node.style.overflow_y_scrollable {
+            self.paint(flow, index, Phase::Scrollbar, Layer::Scrollbar);
+        }
+    }
+    fn emit(&self, group: usize, output: &mut Vec<Step>) -> Option<(f32, f32)> {
+        let first = output.len();
+        let mut all_cullable = true;
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        for &(_, item) in &self.groups[group] {
+            match item {
+                Item::Paint(step) => {
+                    let info = self.cull_info[step.index];
+                    let bounds = if step.phase == Phase::Text {
+                        info.text_y
+                    } else {
+                        info.box_y
+                    };
+                    if let Some((mn, mx)) = bounds {
+                        y_min = y_min.min(mn);
+                        y_max = y_max.max(mx);
+                    } else {
+                        all_cullable = false;
+                    }
+                    output.push(step);
+                }
+                Item::Group(child) => {
+                    if let Some((mn, mx)) = self.emit(child, output) {
+                        y_min = y_min.min(mn);
+                        y_max = y_max.max(mx);
+                    } else {
+                        all_cullable = false;
+                    }
+                }
+            }
+        }
+        let end = output.len();
+        if first < end {
+            output[first].group_end = end as u32;
+            if all_cullable && end - first >= 4 && y_min <= y_max {
+                output[first].cull_y_min = y_min;
+                output[first].cull_y_max = y_max;
+            }
+        }
+        (all_cullable && y_min <= y_max).then_some((y_min, y_max))
+    }
+}
+
+pub(crate) fn prepare(root: &LayoutNode, modal_dialogs: &[NodeId]) -> PreparedPlan {
+    let mut planner = Planner {
+        modal_dialogs,
+        ..Planner::default()
+    };
+    let root_group = planner.group();
+    planner.visit(root, None, root_group, root_group, false, 1.0, None, None, false, false);
+    for group in &mut planner.groups {
+        group.sort_by_key(|&(layer, _)| layer);
+    }
+    let mut steps = Vec::with_capacity(planner.count);
+    let _ = planner.emit(root_group, &mut steps);
+    PreparedPlan {
+        steps,
+        static_nodes: planner.static_nodes,
+        dom_to_index: planner.dom_to_index,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Placement<'a> {
+    pub node: &'a LayoutNode,
+    clip_parent: Option<usize>,
+    pub fixed: bool,
+    pub extra_y: f32,
+    pub local_y: f32,
+    pub opacity: f32,
+    /// Ancestor clip, in CSS pixels relative to the viewport.
+    pub clip: Rect,
+    /// Nearest ancestor with a curved overflow clip. Each link points back
+    /// into the same flat placement array, avoiding a per-node allocation.
+    pub curved_parent: Option<usize>,
+    /// Local plane -> parent plane, then local plane -> viewport.
+    /// Translation has already shifted layout coordinates.
+    pub local: Affine,
+    pub world: Affine,
+    pub x_scroll: f32,
+    pub y_scroll: f32,
+}
+pub(crate) fn mapped(r: Rect, m: Affine) -> Rect {
+    if m == Affine::IDENTITY {
+        return r;
+    }
+    let (x, y) = m.point(r.x, r.y);
+    let (a, b) = (m.a * r.width, m.b * r.width);
+    let (c, d) = (m.c * r.height, m.d * r.height);
+    Rect {
+        x: x + a.min(0.) + c.min(0.),
+        y: y + b.min(0.) + d.min(0.),
+        width: a.abs() + c.abs(),
+        height: b.abs() + d.abs(),
+    }
+}
+impl Placement<'_> {
+    pub fn source_clip(&self) -> Rect {
+        self.local
+            .inverse()
+            .map(|m| mapped(self.clip, m))
+            .unwrap_or_default()
+    }
+    pub fn overflow_curve(&self) -> (Rect, [f32; 4]) {
+        let dims = &self.node.dims;
+        let b = dims.border;
+        let inset = [
+            b.left.max(b.top),
+            b.right.max(b.top),
+            b.right.max(b.bottom),
+            b.left.max(b.bottom),
+        ];
+        let outer = dims.border_box();
+        let limit = (outer.width.min(outer.height) * 0.5).max(0.);
+        let mut radii = self.node.style.border_radius;
+        for (r, edge) in radii.iter_mut().zip(inset) {
+            *r = (r.min(limit) - edge).max(0.);
+        }
+        (self.client_rect(dims.padding_box()), radii)
+    }
+
+    pub fn client_rect(&self, mut rect: Rect) -> Rect {
+        rect.x -= self.x_scroll;
+        rect.y -= self.y_scroll;
+        rect
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlacedItem {
+    pub parent: Option<usize>,
+    pub clip_parent: Option<usize>,
+    pub fixed: bool,
+    pub extra_y: f32,
+    pub local_y: f32,
+    pub opacity: f32,
+    pub clip: Rect,
+    pub curved_parent: Option<usize>,
+    pub local: Affine,
+    pub world: Affine,
+    pub plane_parent: Option<usize>,
+    pub x_scroll: f32,
+    pub y_scroll: f32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PlacementCache {
+    pub valid: bool,
+    scroll_x_bits: u32,
+    scroll_y_bits: u32,
+    scroll_entries: Vec<(NodeId, u32)>,
+    pub items: Vec<PlacedItem>,
+    views: Vec<View>,
+}
+
+impl Clone for PlacementCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+pub(crate) struct PlacedView<'a> {
+    nodes: Vec<&'a LayoutNode>,
+    items: std::cell::Ref<'a, [PlacedItem]>,
+}
+
+impl<'a> PlacedView<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn node(&self, index: usize) -> &'a LayoutNode {
+        self.nodes[index]
+    }
+
+    #[inline]
+    pub fn item(&self, index: usize) -> PlacedItem {
+        self.items[index]
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Placement<'a> {
+        let it = self.items[index];
+        Placement {
+            node: self.nodes[index],
+            clip_parent: it.clip_parent,
+            fixed: it.fixed,
+            extra_y: it.extra_y,
+            local_y: it.local_y,
+            opacity: it.opacity,
+            clip: it.clip,
+            curved_parent: it.curved_parent,
+            local: it.local,
+            world: it.world,
+            x_scroll: it.x_scroll,
+            y_scroll: it.y_scroll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct View {
+    plane_parent: Option<usize>,
+    clip: Rect,
+    curved_parent: Option<usize>,
+    scrollport: Rect,
+    fixed: bool,
+    extra_y: f32,
+    opacity: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect {
+        x,
+        y,
+        width: ((a.x + a.width).min(b.x + b.width) - x).max(0.),
+        height: (a.bottom().min(b.bottom()) - y).max(0.),
+    }
+}
+
+fn collect_node_refs<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
+    out.push(node);
+    for child in &node.children {
+        collect_node_refs(child, out);
+    }
+}
+
+fn scroll_matches(cached: &[(NodeId, u32)], scroll: Option<&HashMap<NodeId, f32>>) -> bool {
+    match scroll {
+        None => cached.is_empty(),
+        Some(map) if map.is_empty() => cached.is_empty(),
+        Some(map) => {
+            if cached.len() != map.len() {
+                return false;
+            }
+            cached
+                .iter()
+                .all(|&(id, bits)| map.get(&id).is_some_and(|v| v.to_bits() == bits))
+        }
+    }
+}
+
+impl LayoutTree {
+    pub(crate) fn invalidate_placements(&self) {
+        self.placement_cache.borrow_mut().valid = false;
+    }
+
+    /// Computes or reuses cached `PlacedItem`s for `(x, y, scroll)` using a
+    /// cache-friendly linear scan over `self.static_nodes` (zero recursive
+    /// tree walk or heap allocation on scroll; 0ms hit when scroll is unchanged).
+    pub(crate) fn placements(
+        &self,
+        x: f32,
+        y: f32,
+        scroll: Option<&HashMap<NodeId, f32>>,
+    ) -> PlacedView<'_> {
+        let n = self.static_nodes.len();
+        let mut nodes = Vec::with_capacity(n);
+        collect_node_refs(&self.root, &mut nodes);
+
+        let xb = x.to_bits();
+        let yb = y.to_bits();
+        {
+            let mut cache = self.placement_cache.borrow_mut();
+            let hit = cache.valid
+                && cache.items.len() == n
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(&cache.scroll_entries, scroll);
+            if !hit {
+                let viewport = Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: self.viewport_width,
+                    height: self.viewport_height,
+                };
+                let root_view = View {
+                    plane_parent: None,
+                    clip: viewport,
+                    curved_parent: None,
+                    scrollport: viewport,
+                    fixed: false,
+                    extra_y: 0.,
+                    opacity: 1.,
+                    scroll_x: x,
+                    scroll_y: y,
+                };
+                let has_elem_scroll = scroll.is_some_and(|m| !m.is_empty());
+
+                cache.items.clear();
+                cache.items.reserve(n);
+                cache.views.clear();
+                cache.views.resize(n, root_view);
+
+                for (index, sn) in self.static_nodes.iter().enumerate() {
+                    let mut view = if matches!(sn.position, Position::Absolute | Position::Fixed) {
+                        let cb = if sn.position == Position::Fixed {
+                            sn.fixed_cb
+                        } else {
+                            sn.abs_cb
+                        };
+                        if let Some(outer_idx) = cb {
+                            View {
+                                opacity: sn.opacity,
+                                ..cache.views[outer_idx]
+                            }
+                        } else {
+                            let mut v = match sn.parent {
+                                Some(p) => cache.views[p],
+                                None => root_view,
+                            };
+                            v.opacity = sn.opacity;
+                            v.clip = viewport;
+                            v.curved_parent = None;
+                            v.extra_y = 0.;
+                            v.scrollport = viewport;
+                            v
+                        }
+                    } else {
+                        match sn.parent {
+                            Some(p) => {
+                                let mut v = cache.views[p];
+                                v.opacity = sn.opacity;
+                                v
+                            }
+                            None => View {
+                                opacity: sn.opacity,
+                                ..root_view
+                            },
+                        }
+                    };
+                    if sn.is_top_layer {
+                        view.plane_parent = None;
+                        view.fixed = true;
+                        view.clip = viewport;
+                        view.curved_parent = None;
+                        view.extra_y = 0.;
+                        view.scrollport = viewport;
+                    } else if sn.node_is_fixed {
+                        view.fixed = true;
+                        view.clip = viewport;
+                        view.curved_parent = None;
+                        view.extra_y = 0.;
+                        view.scrollport = viewport;
+                    }
+                    let x_scroll = if view.fixed { 0. } else { view.scroll_x };
+                    let root_y = if view.fixed { 0. } else { view.scroll_y };
+                    if sn.position == Position::Sticky
+                        && let Some(idx) = sn.parent
+                    {
+                        let node = nodes[index];
+                        let bb = sn.border_box;
+                        let parent_box = self.static_nodes[idx].content_box;
+                        let current_top = bb.y - root_y - view.extra_y;
+                        let port = view.scrollport;
+                        if let Some(top) = node.style.top.resolve(port.height) {
+                            let delta = (port.y + top - current_top).max(0.);
+                            let room = (parent_box.bottom() - bb.bottom() - sn.margin_bottom).max(0.);
+                            view.extra_y -= delta.min(room);
+                        } else if let Some(bottom) = node.style.bottom.resolve(port.height) {
+                            let delta = (current_top + bb.height - port.bottom() + bottom).max(0.);
+                            view.extra_y +=
+                                delta.min((bb.y - parent_box.y - sn.margin_top).max(0.));
+                        }
+                    }
+                    let local_y = if has_elem_scroll {
+                        sn.dom_node
+                            .and_then(|id| scroll.unwrap().get(&id).copied())
+                            .unwrap_or(0.)
+                    } else {
+                        0.
+                    };
+                    let y_scroll = root_y + view.extra_y;
+                    let local = if sn.has_transform {
+                        let node = nodes[index];
+                        let bb = sn.border_box;
+                        let (ox, oy) = node.style.transforms.pivot(bb.width, bb.height);
+                        let m = node.style.transforms.resolve(bb.width, bb.height);
+                        Affine { e: 0., f: 0., ..m }
+                            .in_space(bb.x + ox - x_scroll, bb.y + oy - y_scroll, 1.)
+                    } else {
+                        Affine::IDENTITY
+                    };
+                    let world = if let Some(i) = view.plane_parent {
+                        cache.items[i].world * local
+                    } else {
+                        local
+                    };
+                    let self_clip = if sn.has_self_clip {
+                        let node = nodes[index];
+                        let bb = sn.border_box;
+                        let mut box_clip = Rect {
+                            x: bb.x - x_scroll,
+                            y: bb.y - y_scroll,
+                            width: bb.width,
+                            height: bb.height,
+                        };
+                        if let Some(cr) = &node.style.clip_rect
+                            && matches!(sn.position, Position::Absolute | Position::Fixed)
+                        {
+                            let t = cr[0].resolve(bb.height).unwrap_or(0.0);
+                            let r = cr[1].resolve(bb.width).unwrap_or(bb.width);
+                            let b = cr[2].resolve(bb.height).unwrap_or(bb.height);
+                            let l = cr[3].resolve(bb.width).unwrap_or(0.0);
+                            box_clip = intersect(
+                                box_clip,
+                                Rect {
+                                    x: (bb.x - x_scroll) + l,
+                                    y: (bb.y - y_scroll) + t,
+                                    width: (r - l).max(0.0),
+                                    height: (b - t).max(0.0),
+                                },
+                            );
+                        }
+                        if let Some(ci) = &node.style.clip_inset {
+                            let t = ci[0].resolve_or(bb.height, 0.0);
+                            let r = ci[1].resolve_or(bb.width, 0.0);
+                            let b = ci[2].resolve_or(bb.height, 0.0);
+                            let l = ci[3].resolve_or(bb.width, 0.0);
+                            box_clip = intersect(
+                                box_clip,
+                                Rect {
+                                    x: (bb.x - x_scroll) + l,
+                                    y: (bb.y - y_scroll) + t,
+                                    width: (bb.width - l - r).max(0.0),
+                                    height: (bb.height - t - b).max(0.0),
+                                },
+                            );
+                        }
+                        Some(box_clip)
+                    } else {
+                        None
+                    };
+                    if let Some(sc) = self_clip {
+                        if sc.width <= 0.0 || sc.height <= 0.0 {
+                            view.clip = Rect::default();
+                        } else if local == Affine::IDENTITY {
+                            view.clip = intersect(view.clip, sc);
+                        }
+                    }
+                    let item = PlacedItem {
+                        local,
+                        world,
+                        plane_parent: view.plane_parent,
+                        parent: sn.parent,
+                        clip_parent: sn.clip_parent,
+                        fixed: view.fixed,
+                        extra_y: view.extra_y,
+                        local_y,
+                        opacity: view.opacity,
+                        clip: view.clip,
+                        curved_parent: view.curved_parent,
+                        x_scroll,
+                        y_scroll,
+                    };
+                    cache.items.push(item);
+
+                    if sn.has_children {
+                        if local != Affine::IDENTITY {
+                            view.clip = local
+                                .inverse()
+                                .map(|m| mapped(view.clip, m))
+                                .unwrap_or_default();
+                            if let Some(sc) = self_clip {
+                                view.clip = intersect(view.clip, sc);
+                            }
+                            view.plane_parent = Some(index);
+                            view.curved_parent = None;
+                        }
+                        if sn.has_overflow_hidden {
+                            let mut bb = sn.padding_box;
+                            bb.x -= x_scroll;
+                            bb.y -= y_scroll;
+                            view.clip = intersect(view.clip, bb);
+                            if sn.has_curved_overflow {
+                                view.curved_parent = Some(index);
+                            }
+                            view.scrollport = bb;
+                        }
+                        view.extra_y += local_y;
+                        cache.views[index] = view;
+                    }
+                }
+
+                cache.scroll_x_bits = xb;
+                cache.scroll_y_bits = yb;
+                cache.scroll_entries.clear();
+                if let Some(map) = scroll {
+                    cache
+                        .scroll_entries
+                        .extend(map.iter().map(|(&id, &v)| (id, v.to_bits())));
+                }
+                cache.valid = true;
+            }
+        }
+        let items = std::cell::Ref::map(self.placement_cache.borrow(), |c| c.items.as_slice());
+        PlacedView { nodes, items }
+    }
+
+    /// Returns the viewport CSS-pixel bounding rect of `node_id` (expanded by 4 px
+    /// for border/AA coverage) suitable for clipped partial repaints:
+    /// - `Some(empty_rect)` when the node is zero-sized or scrolled completely outside the viewport
+    /// - `None` when the node is absent from layout or inside a CSS `filter` layer where halos may bleed outside.
+    pub fn node_viewport_rect(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+    ) -> Option<Rect> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        // If any ancestor applies a CSS `filter`, blur/shadow halos can bleed outside the node box.
+        let mut cur = Some(index);
+        while let Some(i) = cur {
+            let sn = self.static_nodes.get(i)?;
+            if sn.has_filter {
+                return None;
+            }
+            cur = sn.parent;
+        }
+        let xb = scroll_x.to_bits();
+        let yb = scroll_y.to_bits();
+        let item = {
+            let cache = self.placement_cache.borrow();
+            let hit = cache.valid
+                && cache.items.len() == self.static_nodes.len()
+                && cache.scroll_x_bits == xb
+                && cache.scroll_y_bits == yb
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y);
+            if hit {
+                Some(cache.items[index])
+            } else {
+                None
+            }
+        };
+        let it = match item {
+            Some(it) => it,
+            None => self.placements(scroll_x, scroll_y, elem_scroll_y).item(index),
+        };
+        let mut border = self.static_nodes[index].border_box;
+        border.x -= it.x_scroll;
+        border.y -= it.y_scroll;
+        let r = mapped(border, it.world);
+        if r.width <= 0.0 || r.height <= 0.0 {
+            return Some(Rect::default());
+        }
+        let pad = 4.0f32;
+        let x0 = (r.x - pad).max(0.0);
+        let y0 = (r.y - pad).max(0.0);
+        let x1 = (r.x + r.width + pad).min(self.viewport_width);
+        let y1 = (r.y + r.height + pad).min(self.viewport_height);
+        if x1 <= x0 || y1 <= y0 {
+            return Some(Rect::default());
+        }
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+
+    /// Returns `true` when any node in the layout tree uses `background-attachment: fixed`,
+    /// which cannot be shifted with a pure vertical scroll-blit.
+    pub fn has_fixed_background(&self) -> bool {
+        fn visit(node: &LayoutNode) -> bool {
+            if node.style.background_fixed
+                || node.style.background_layers.iter().any(|l| l.fixed)
+            {
+                return true;
+            }
+            node.children.iter().any(visit)
+        }
+        visit(&self.root)
+    }
+
+    /// Returns viewport CSS-pixel rects (expanded for shadows/borders) covering
+    /// every `position: fixed` and `position: sticky` subtree at `(scroll_x, scroll_y)`,
+    /// suitable for dirty-rect overlays after a vertical scroll-blit.
+    pub fn fixed_or_sticky_rects(
+        &self,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+    ) -> Vec<Rect> {
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let mut rects = Vec::new();
+        for (index, sn) in self.static_nodes.iter().enumerate() {
+            if !sn.is_sticky_or_fixed_subtree {
+                continue;
+            }
+            let it = placed.item(index);
+            if it.opacity <= 0.002 || it.clip.width <= 0.0 || it.clip.height <= 0.0 {
+                continue;
+            }
+            let mut bb = sn.border_box;
+            bb.x -= it.x_scroll;
+            bb.y -= it.y_scroll;
+            let r = mapped(bb, it.world);
+            if r.width <= 0.0 || r.height <= 0.0 {
+                continue;
+            }
+            let node = placed.node(index);
+            let mut pad = 4.0f32;
+            for sh in &node.style.box_shadows {
+                if !sh.inset {
+                    pad = pad.max(
+                        sh.offset_x.abs().max(sh.offset_y.abs())
+                            + sh.blur.max(0.5) * 1.6
+                            + sh.spread.max(0.0)
+                            + 2.0,
+                    );
+                }
+            }
+            let x0 = (r.x - pad).max(0.0);
+            let y0 = (r.y - pad).max(0.0);
+            let x1 = (r.x + r.width + pad).min(self.viewport_width);
+            let y1 = (r.y + r.height + pad).min(self.viewport_height);
+            if x1 > x0 && y1 > y0 {
+                rects.push(Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                });
+            }
+        }
+        rects
+    }
+}
+
+/// Geometry after sticky and fixed offsets, in viewport CSS pixels. Clipping
+/// excludes the viewport so that IntersectionObserver rootMargin may enlarge it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClientBox {
+    /// Visual border bounds for CSSOM View and intersection queries.
+    pub bounds: Rect,
+    /// Untransformed dimensions used for ResizeObserver.
+    pub border: Rect,
+    pub clip: Option<Rect>,
+    pub content: Rect,
+}
+impl LayoutTree {
+    pub fn client_boxes(
+        &self,
+        scroll: (f32, f32),
+        offsets: &HashMap<NodeId, f32>,
+    ) -> HashMap<NodeId, ClientBox> {
+        let boxes = self.placements(scroll.0, scroll.1, Some(offsets));
+        let mut result = HashMap::with_capacity(self.node_bounds.len());
+        let mut clips: Vec<Option<Rect>> = Vec::with_capacity(boxes.len());
+        for idx in 0..boxes.len() {
+            let place = boxes.get(idx);
+            let ln = place.node;
+            let ancestor = if ln.is_fixed {
+                None
+            } else {
+                place.clip_parent.and_then(|i| clips[i])
+            };
+            let border = place.client_rect(ln.dims.border_box());
+            let bounds = mapped(border, place.world);
+            if let Some(id) = ln.dom_node {
+                result.insert(
+                    id,
+                    ClientBox {
+                        bounds,
+                        border,
+                        clip: ancestor,
+                        content: place.client_rect(ln.dims.content),
+                    },
+                );
+            }
+            let clip = if ln.style.overflow_hidden {
+                let padding = mapped(place.client_rect(ln.dims.padding_box()), place.world);
+                Some(ancestor.map_or(padding, |prev| intersect(padding, prev)))
+            } else {
+                ancestor
+            };
+            clips.push(clip);
+            for run in &ln.text_runs {
+                if run.style_node == NodeId(0) || Some(run.style_node) == ln.dom_node {
+                    continue;
+                }
+                if let Some(r) = self.node_bounds.get(&run.style_node) {
+                    result.entry(run.style_node).or_insert_with(|| {
+                        let mut rect = place.client_rect(*r);
+                        rect.y -= place.local_y;
+                        ClientBox {
+                            bounds: mapped(rect, place.world),
+                            border: rect,
+                            content: rect,
+                            clip,
+                        }
+                    });
+                }
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        LayoutContext, PaintWebpageParams, Rect, build_layout_tree, hit_test_webpage,
+        paint_webpage,
+    };
+    use ferrum_css::{InteractionState, MediaViewport, compute_styles, parse_stylesheet};
+    use ferrum_html::parse_html;
+    use ferrum_image::{ImageResource, RgbaImage};
+    use ferrum_render::{FontSystem, Painter};
+    use std::collections::HashMap;
+
+    fn solid_img(w: u32, h: u32, rgba: [u8; 4]) -> ImageResource {
+        let mut img = RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.set_pixel(x, y, rgba);
+            }
+        }
+        ImageResource::from(img)
+    }
+
+    fn render_scene(
+        html: &str,
+        css: &str,
+        images: &HashMap<String, ImageResource>,
+        w: u32,
+        h: u32,
+    ) -> (ferrum_html::Document, crate::LayoutTree, Painter) {
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: w as f32,
+                height: h as f32,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images,
+            viewport_w: w as f32,
+            viewport_h: h as f32,
+        });
+        let mut painter = Painter::new(w, h);
+        let mut svg_cache = HashMap::new();
+        paint_webpage(
+            &mut painter,
+            &mut fonts,
+            PaintWebpageParams {
+                doc: &doc,
+                styles: &styles,
+                layout: &tree,
+                images,
+                frame_surfaces: None,
+                svg_cache: &mut svg_cache,
+                viewport_rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w as f32,
+                    height: h as f32,
+                },
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                zoom: 1.0,
+                focused_node: None,
+                caret_visible: false,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+        );
+        (doc, tree, painter)
+    }
+
+    fn rgb_at(p: &Painter, x: usize, y: usize) -> (u8, u8, u8) {
+        let px = p.pixels[y * p.width as usize + x];
+        (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
+    }
+
+    #[test]
+    fn negative_z_image_inside_stacking_modal_stays_visible_behind_translucent_grid() {
+        let mut images = HashMap::new();
+        // Vivid orange-red photo representing the puzzle image layer
+        images.insert("/puzzle.png".into(), solid_img(150, 150, [240, 80, 30, 255]));
+
+        let triggers = [
+            "transform: translate3d(0,0,0)",
+            "will-change: transform",
+            "contain: layout paint",
+            "backdrop-filter: blur(4px)",
+            "clip-path: inset(0 round 8px)",
+            "mix-blend-mode: multiply",
+            "perspective: 500px",
+            "transform-style: preserve-3d",
+            "isolation: isolate",
+            "z-index: 0",
+        ];
+
+        for trigger in triggers {
+            let html = r#"<html><body style="margin:0;background:#888">
+                <div class="card">
+                    <div class="stage">
+                        <img class="photo" src="/puzzle.png">
+                        <div class="grid">
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                            <button class="tile selected"></button>
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                            <button class="tile"></button>
+                        </div>
+                    </div>
+                </div>
+            </body></html>"#;
+            let css = format!(
+                r#"
+                * {{ box-sizing: border-box; }}
+                .card {{
+                    position: relative;
+                    width: 170px;
+                    height: 170px;
+                    padding: 10px;
+                    background: #ffffff;
+                    border-radius: 8px;
+                    {trigger};
+                }}
+                .stage {{ position: relative; width: 150px; height: 150px; }}
+                .photo {{
+                    position: absolute;
+                    inset: 0;
+                    width: 100%;
+                    height: 100%;
+                    z-index: -1;
+                }}
+                .grid {{
+                    display: grid;
+                    grid-template-columns: repeat(3, 50px);
+                    grid-template-rows: repeat(3, 50px);
+                    width: 150px;
+                    height: 150px;
+                }}
+                .tile {{
+                    background: transparent;
+                    border: none;
+                    padding: 0;
+                    margin: 0;
+                }}
+                .tile.selected {{
+                    background: rgba(59, 130, 246, 0.4);
+                    border: 1px solid #2563eb;
+                }}
+                "#
+            );
+            let (_, _, painter) = render_scene(html, &css, &images, 200, 200);
+            // Tile (0,0) center at (10 + 25, 10 + 25) = (35, 35) must show vivid orange-red image, NOT white!
+            let unselected = rgb_at(&painter, 35, 35);
+            assert_eq!(
+                unselected,
+                (240, 80, 30),
+                "trigger `{trigger}`: unselected tile hid negative-z image behind white card (got {unselected:?})"
+            );
+            // Selected tile (row=1, col=2) center at (10 + 125, 10 + 75) = (135, 85) must blend blue over orange, NOT over white!
+            let selected = rgb_at(&painter, 135, 85);
+            assert!(
+                selected.0 > 130 && selected.0 < 190 && selected.2 > 100 && selected.2 < 140,
+                "trigger `{trigger}`: selected tile should blend blue over orange image, got {selected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn body_propagated_bg_paints_behind_negative_z_and_block_replaced_above_sibling_bg() {
+        let mut images = HashMap::new();
+        images.insert("/duck.png".into(), solid_img(60, 60, [20, 180, 90, 255]));
+
+        // 1. Body's opaque white background propagates to the root canvas behind z-index: -1
+        let html_neg = r#"<html><body style="margin:0;background:#ffffff">
+            <div style="position:absolute;top:10px;left:10px;width:50px;height:50px;z-index:-1;background:#ef4444"></div>
+        </body></html>"#;
+        let (_, _, painter) = render_scene(html_neg, "", &images, 120, 120);
+        assert_eq!(
+            rgb_at(&painter, 30, 30),
+            (0xEF, 0x44, 0x44),
+            "z-index: -1 child must paint in front of propagated body canvas background"
+        );
+
+        // 2. CSS 2.2 Appendix E Step 7 > Step 4: block-level replaced <img> paints above overlapping sibling block bg
+        let html_img = r#"<html><body style="margin:0">
+            <img id="pic" src="/duck.png" style="display:block;width:60px;height:60px">
+            <div id="cover" style="margin-top:-60px;width:60px;height:60px;background:#ffffff"></div>
+        </body></html>"#;
+        let (doc, tree, painter2) = render_scene(html_img, "", &images, 120, 120);
+        assert_eq!(
+            rgb_at(&painter2, 30, 30),
+            (20, 180, 90),
+            "display:block <img> replaced content must paint above overlapping sibling block background"
+        );
+        let hit = hit_test_webpage(
+            &doc,
+            &tree,
+            Rect { x: 0.0, y: 0.0, width: 120.0, height: 120.0 },
+            30.0,
+            30.0,
+            0.0,
+            0.0,
+            1.0,
+        )
+        .expect("should hit block-level replaced img");
+        assert_eq!(hit.node, doc.get_element_by_id("pic").unwrap());
+    }
+
+    #[test]
+    fn appearance_none_checkbox_grid_stays_transparent_over_image() {
+        let mut images = HashMap::new();
+        images.insert("/img.png".into(), solid_img(90, 90, [220, 40, 120, 255]));
+        let html = r#"<html><body style="margin:0;background:#fff">
+            <div style="position:relative;width:90px;height:90px">
+                <img src="/img.png" style="position:absolute;inset:0;width:100%;height:100%">
+                <div style="position:relative;display:grid;grid-template-columns:repeat(3,30px);grid-template-rows:repeat(3,30px)">
+                    <input type="checkbox" style="appearance:none;width:30px;height:30px;margin:0">
+                    <input type="checkbox" style="appearance:none;width:30px;height:30px;margin:0;background:rgba(59,130,246,0.5)">
+                </div>
+            </div>
+        </body></html>"#;
+        let (_, _, painter) = render_scene(html, "", &images, 120, 120);
+        // Unchecked appearance:none checkbox without explicit background must show magenta image underneath
+        assert_eq!(rgb_at(&painter, 15, 15), (220, 40, 120));
+        // Semi-transparent blue checkbox blends over magenta image (R ~ 140, B ~ 183)
+        let blended = rgb_at(&painter, 45, 15);
+        assert!(blended.0 > 120 && blended.0 < 160 && blended.2 > 160 && blended.2 < 205);
+    }
+
+    #[test]
+    fn mask_gradient_preserves_bg_before_pseudo_negative_z_and_fixed_sticky_rects() {
+        let mut images = HashMap::new();
+        images.insert("/tile.png".into(), solid_img(40, 40, [16, 185, 129, 255]));
+        let html = r#"<html><body style="margin:0;background:#fff">
+            <div id="hdr" style="position:fixed;top:0;left:0;width:200px;height:20px;background:#111"></div>
+            <div id="mg" style="margin-top:25px;width:40px;height:40px;background:#10b981;mask-image:linear-gradient(black,transparent)"></div>
+            <div id="card" class="card"></div>
+            <div style="height:200px"><div id="stk" style="position:sticky;top:20px;height:15px;background:#333"></div></div>
+        </body></html>"#;
+        let css = r#"
+            .card {
+                position: relative;
+                width: 40px;
+                height: 40px;
+                background: #ffffff;
+                will-change: transform;
+            }
+            .card::before {
+                content: "";
+                position: absolute;
+                inset: 0;
+                z-index: -1;
+                background-image: url('/tile.png');
+                background-size: cover;
+            }
+        "#;
+        let (_, tree, painter) = render_scene(html, css, &images, 200, 200);
+        // mask-image: linear-gradient must not hide solid background-color
+        assert_eq!(rgb_at(&painter, 20, 45), (0x10, 0xB9, 0x81));
+        // ::before with z-index: -1 inside will-change: transform white card stays visible
+        assert_eq!(rgb_at(&painter, 20, 85), (16, 185, 129));
+        // fixed_or_sticky_rects returns both fixed and sticky overlays
+        let rects = tree.fixed_or_sticky_rects(0.0, 0.0, None);
+        assert!(rects.len() >= 2, "expected fixed and sticky rects, got {}", rects.len());
+        assert!(!tree.has_fixed_background());
+    }
+
+    #[test]
+    fn wave3_inset_centering_button_stretch_top_layer_clip_and_accent_color() {
+        let images = HashMap::new();
+        let mut doc = parse_html(
+            r#"<html><body style="margin:0;background:#fff">
+                <div id="stage" style="position:relative;width:200px;height:120px">
+                    <div id="centered" style="position:absolute;inset:0;margin:auto;width:80px;height:40px;background:#1d4ed8"></div>
+                    <button id="pe_btn" style="position:absolute;inset:30px 20px;margin:0;border:0;background:#dc2626">OK</button>
+                    <div id="shield" style="position:absolute;inset:0;pointer-events:none;z-index:5"></div>
+                </div>
+                <div id="fit_wrap" style="width:200px">
+                    <div id="fit_box" style="width:fit-content;margin:0 auto;height:20px"><div style="width:60px;height:20px"></div></div>
+                </div>
+                <div style="position:relative;width:48px;height:48px;background:#111111">
+                    <input id="clipped_cb" type="checkbox" style="position:absolute;inset:0;width:48px;height:48px;margin:0;clip:rect(0,0,0,0);clip-path:inset(50%)">
+                </div>
+                <input id="green_cb" type="checkbox" checked style="width:20px;height:20px;margin:0;accent-color:#16a34a">
+                <aside id="sidebar" style="position:fixed;top:80px;left:55px;width:45px;height:60px;z-index:99999;background:#202124"></aside>
+                <div style="transform:translateX(10px);overflow:hidden;width:10px;height:10px">
+                    <dialog id="modal" style="width:120px;height:60px;padding:0;border:0;background:#00ff00"></dialog>
+                </div>
+                <div style="position:fixed;top:0;right:0;width:20px;height:20px;overflow-y:auto">
+                    <div style="height:2000px"></div>
+                </div>
+            </body></html>"#,
+        );
+        let modal_id = doc.get_element_by_id("modal").unwrap();
+        doc.show_modal_dialog(modal_id);
+
+        let styles = compute_styles(
+            &doc,
+            &[parse_stylesheet("")],
+            MediaViewport { width: 240.0, height: 220.0, dark_mode: false, reduced_motion: false },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 240.0,
+            viewport_h: 220.0,
+        });
+
+        // 1. `inset: 0; margin: auto` centers both horizontally AND vertically
+        let c = tree.node_bounds[&doc.get_element_by_id("centered").unwrap()];
+        assert!((c.x - 60.0).abs() <= 1.0 && (c.y - 40.0).abs() <= 1.0, "centered={c:?}");
+
+        // 2. `<button style="position:absolute; inset:30px 20px">` stretches to 160x60 AND receives click through pointer-events:none shield
+        let pb = tree.node_bounds[&doc.get_element_by_id("pe_btn").unwrap()];
+        assert!((pb.x - 20.0).abs() <= 1.0 && (pb.y - 30.0).abs() <= 1.0 && (pb.width - 160.0).abs() <= 1.0 && (pb.height - 60.0).abs() <= 1.0, "pe_btn={pb:?}");
+        let hit = hit_test_webpage(
+            &doc,
+            &tree,
+            Rect { x: 0.0, y: 0.0, width: 240.0, height: 220.0 },
+            150.0,
+            60.0,
+            0.0,
+            0.0,
+            1.0,
+        )
+        .expect("click should pass through pointer-events:none shield");
+        assert_eq!(hit.node, doc.get_element_by_id("pe_btn").unwrap());
+
+        // 3. Normal-flow `width: fit-content; margin: 0 auto` centers horizontally
+        let fb = tree.node_bounds[&doc.get_element_by_id("fit_box").unwrap()];
+        assert!((fb.x - 70.0).abs() <= 1.0 && (fb.width - 60.0).abs() <= 1.0, "fit_box={fb:?}");
+
+        // 4. `position: fixed` modal subtree with 2000px child must NOT inflate document content_height!
+        assert!(tree.content_height <= 240.0, "fixed modal inflated content_height to {}", tree.content_height);
+
+        // 5. Modal `<dialog>` centers in viewport (240x220 -> x=60, y=80) and paints ABOVE z:99999 fixed sidebar
+        let mb = tree.node_bounds[&modal_id];
+        assert!((mb.x - 60.0).abs() <= 1.0 && (mb.y - 80.0).abs() <= 1.0, "modal={mb:?}");
+
+        let mut painter = Painter::new(240, 220);
+        let mut svg_cache = HashMap::new();
+        paint_webpage(
+            &mut painter,
+            &mut fonts,
+            PaintWebpageParams {
+                doc: &doc,
+                styles: &styles,
+                layout: &tree,
+                images: &images,
+                frame_surfaces: None,
+                svg_cache: &mut svg_cache,
+                viewport_rect: Rect { x: 0.0, y: 0.0, width: 240.0, height: 220.0 },
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                zoom: 1.0,
+                focused_node: None,
+                caret_visible: false,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+        );
+
+        // Modal green (#00ff00) at (70, 90) directly over z:99999 fixed sidebar (x=55..100, y=80..140)
+        assert_eq!(rgb_at(&painter, 70, 90), (0, 255, 0));
+
+        // 6. Clipped 48x48 checkbox (`clip: rect(0,0,0,0); clip-path: inset(50%)`) paints NOTHING over #111111 box!
+        let cb_rect = tree.node_bounds[&doc.get_element_by_id("clipped_cb").unwrap()];
+        assert_eq!(
+            rgb_at(&painter, (cb_rect.x + 24.0) as usize, (cb_rect.y + 24.0) as usize),
+            (0x11, 0x11, 0x11),
+            "clipped checkbox must not paint white square"
+        );
+
+        // 7. Checked checkbox with `accent-color: #16a34a` paints green!
+        let gcb = tree.node_bounds[&doc.get_element_by_id("green_cb").unwrap()];
+        assert_eq!(
+            rgb_at(&painter, (gcb.x + 2.0) as usize, (gcb.y + 2.0) as usize),
+            (0x16, 0xa3, 0x4a),
+            "accent-color checkbox must paint green"
+        );
+    }
+}

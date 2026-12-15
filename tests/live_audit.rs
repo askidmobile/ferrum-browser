@@ -95,6 +95,7 @@ fn probe_live_sites_and_badssl() {
                         width: 1280.0,
                         height: 820.0,
                         dark_mode: false,
+                        reduced_motion: false,
                     },
                     &InteractionState::default(),
                 );
@@ -118,6 +119,7 @@ fn probe_live_sites_and_badssl() {
                     &mut painter,
                     &mut fonts,
                     PaintWebpageParams {
+                        frame_surfaces: None,
                         doc: &doc,
                         layout: &tree,
                         styles: &styles,

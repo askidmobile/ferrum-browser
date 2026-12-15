@@ -1,0 +1,341 @@
+//! WebAssembly boundaries, Promise integration and imported closures.
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_net::{CspPolicy, HttpClient, Url};
+
+fn runtime() -> JsRuntime {
+    let mut rt = JsRuntime::new(
+        parse_html("<body>"),
+        Url::parse("https://account.example/").unwrap(),
+        HttpClient::new(),
+    );
+    eval(
+        &mut rt,
+        r#"
+        const W=WebAssembly,log=[];
+        const bytes=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,
+            7,7,1,3,105,110,99,0,0,10,9,1,7,0,32,0,65,1,106,11]);
+        function response(mime='application/wasm',status=200){
+            return new Response(bytes,{headers:{'Content-Type':mime},status});
+        }
+    "#,
+    );
+    rt
+}
+fn eval(rt: &mut JsRuntime, code: &str) -> String {
+    let v = rt.eval_script(code).unwrap_or_else(|e| panic!("{e}"));
+    rt.val_to_string(&v)
+}
+
+#[test]
+fn wasm_csp_intersects_policies_and_does_not_authorize_javascript_eval() {
+    let mut rt = runtime();
+    rt.csp = Some(CspPolicy::parse("script-src 'self' 'WASM-UNSAFE-EVAL'"));
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        const m=new W.Module(bytes);
+        let e;try{eval("1")}catch(err){e=err.name}
+        [new W.Instance(m).exports.inc(9),e].join(':')
+    "#
+        ),
+        "10:EvalError"
+    );
+    rt.csp = Some(CspPolicy::parse(
+        "default-src 'none', script-src 'unsafe-eval'",
+    ));
+    eval(
+        &mut rt,
+        r#"
+        function bad(e){log.push(e instanceof W.CompileError&&e instanceof Error)}
+        try{new W.Module(bytes)}catch(e){bad(e)}
+        W.compile(bytes).catch(bad);
+        W.instantiate(bytes).catch(bad);
+        W.compileStreaming(response()).catch(bad);
+        W.instantiateStreaming(Promise.resolve(response())).catch(bad);
+    "#,
+    );
+    assert_eq!(eval(&mut rt, "log.join(',')"), "true,true,true,true,true");
+    rt.csp = Some(CspPolicy::parse("script-src 'unsafe-eval'"));
+    assert_eq!(
+        eval(&mut rt, "new W.Module(bytes) instanceof W.Module"),
+        "true"
+    );
+}
+
+#[test]
+fn streaming_waits_for_real_response_and_observes_body_use() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const gate=Promise.withResolvers();
+        const r=response("Application/Wasm");
+        W.instantiateStreaming(gate.promise).then(({module,instance})=>{
+            log.push(module instanceof W.Module,instance instanceof W.Instance,instance.exports.inc(41),
+                W.Module.exports(module)[0].name,W.Module.imports(module).length,r.bodyUsed);
+        },e=>log.push(e.name));
+        log.push(r.bodyUsed);
+    "#,
+    );
+    rt.collect_garbage();
+    eval(&mut rt, "gate.resolve(r)");
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "false/true/true/42/inc/0/true"
+    );
+    eval(
+        &mut rt,
+        r#"
+        const fake={ok:true,_ab:bytes.buffer,headers:{get(){throw 0}}};
+        const busy=response();busy.body.getReader();
+        const inputs=[r,fake,busy,response('application/wasm; charset=utf-8'),response('application/wasm',400)];
+        Promise.all(inputs.map(x=>W.compileStreaming(x).then(()=>0,e=>e.name))).then(rows=>log.push(...rows));
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.slice(7).join('/')"),
+        "TypeError/TypeError/TypeError/TypeError/TypeError"
+    );
+}
+
+#[test]
+fn an_export_retains_its_javascript_import_after_gc() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const forwarding=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,
+            2,7,1,1,109,1,102,0,0,7,5,1,1,102,0,0]);
+        function setup(){
+            const offset=17, module=new W.Module(forwarding);
+            let desc=W.Module.imports(module)[0];
+            log.push(desc.module,desc.name,desc.kind);
+            return new W.Instance(module,{m:{f:n=>n+offset}}).exports.f;
+        }
+        const saved=setup();
+    "#,
+    );
+    rt.collect_garbage();
+    eval(
+        &mut rt,
+        "for(let n=0;n<200;n++)({tmp:n});log.push(saved(25))",
+    );
+    assert_eq!(eval(&mut rt, "log.join('/')"), "m/f/function/42");
+}
+
+#[test]
+fn growing_memory_detaches_fixed_views_and_preserves_bytes() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const mem=new W.Memory({initial:1,maximum:2}),a=mem.buffer;
+        const view=new Uint8Array(a),d=new DataView(a);
+        view[3]=71;
+        log.push(a===mem.buffer,mem.grow(0),a.byteLength,a.detached,view.length);
+        try{d.getUint8(3)}catch(e){log.push(e.name)}
+        const b=mem.buffer;
+        log.push(b!==a,b.byteLength,new Uint8Array(b)[3],mem.grow(1),b.detached);
+        try{mem.grow(1)}catch(e){log.push(e.name)}
+        log.push(new Uint8Array(mem.buffer)[3],mem.buffer.byteLength);
+        try{mem.buffer.transfer()}catch(e){log.push(e.name)}
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "true/1/0/true/0/TypeError/true/65536/71/1/true/RangeError/71/131072/TypeError"
+    );
+}
+
+#[test]
+fn imports_are_checked_and_module_memory_is_live_and_shared() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const buf=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,
+        2,9,1,1,109,1,97,2,1,1,2,3,2,1,0,7,9,2,1,97,2,0,1,102,0,0,10,8,1,6,0,32,0,64,0,11]);
+        const mod=new W.Module(buf);
+        for (const args of [[],[{}],[{m:{}}],[{m:{a:new W.Memory({initial:0,maximum:2})}}],
+            [{m:{a:new W.Memory({initial:1})}}]]){
+            try{new W.Instance(mod,...args)}catch(e){log.push(e.name)}
+        }
+        const a=new W.Memory({initial:1,maximum:2}),old=a.buffer;
+        const exports=new W.Instance(mod,{m:{a}}).exports;
+        log.push(Object.isFrozen(exports),Object.getPrototypeOf(exports)===null,
+                    exports.a===a,exports.f(1),old.detached,a.buffer.byteLength,exports.f(1));
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "TypeError/TypeError/LinkError/LinkError/LinkError/true/true/true/1/true/131072/-1"
+    );
+}
+
+#[test]
+fn host_can_reenter_the_instance_and_throw_the_original_value() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const mod=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,126,1,126,
+            2,7,1,1,109,1,102,0,0,7,5,1,1,102,0,0]));
+        const reason={marker:1};
+        let f=new W.Instance(mod,{m:{f(v){if(v<0n)throw reason; return v<2n?f(v+2n):v+1n}}}).exports.f;
+        log.push(f(0n),f(9007199254740992n),f(9223372036854775807n));
+        try{f(1)}catch(e){log.push(e.name)}
+        try{f(-1n)}catch(e){log.push(e===reason)}
+        let g=new W.Global({value:'i64',mutable:true},9007199254740993n);
+        log.push(g.value);g.value+=2n;log.push(g.valueOf());
+        try{new W.Global({value:'i32'}).value=1}catch(e){log.push(e.name)}
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "3/9007199254740993/-9223372036854775808/TypeError/true/9007199254740993/9007199254740995/TypeError"
+    );
+}
+
+#[test]
+fn shared_table_uses_function_addresses_across_instances_after_gc() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const t=new W.Table({initial:1,maximum:3,element:'anyfunc'});
+        const refs=new W.Table({initial:2,element:'externref'});
+        const invoke=new W.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,
+            2,9,1,1,109,1,116,1,112,0,1,3,2,1,0,7,5,1,1,102,0,0,10,11,1,9,0,32,0,65,0,17,0,0,11]));
+        const run=new W.Instance(invoke,{m:{t}}).exports.f;
+        try{ run(3) }catch(e){log.push(e instanceof W.RuntimeError)}
+        function keep(){
+            let inc=new W.Instance(new W.Module(bytes)).exports.inc;
+            t.set(0,inc);
+            log.push(t.get(0)===inc,t.grow(1,inc),t.length,refs.get(0)===undefined);
+            refs.set(0,{n:17}); refs.set(1,123n);
+        }
+        keep();
+    "#,
+    );
+    rt.collect_garbage();
+    eval(
+        &mut rt,
+        r#"
+        log.push(run(40),t.get(1)(41),refs.get(0).n,refs.get(1));
+        try{t.set(0,()=>1)}catch(e){log.push(e.name)}
+        try{t.grow(3)}catch(e){log.push(e.name)}
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "true/true/1/2/true/41/42/17/123/TypeError/RangeError"
+    );
+}
+
+#[test]
+fn validates_before_link_and_copies_custom_sections() {
+    let mut rt = runtime();
+    eval(
+        &mut rt,
+        r#"
+        const bad=new Uint8Array(bytes);
+        bad[bad.length-2]=124;
+        log.push(W.validate(bad));
+        try{new W.Module(bad)}catch(e){log.push(e instanceof W.CompileError)}
+        const m=new W.Module(new Uint8Array([...bytes,0,3,1,120,7,0,4,1,120,9,2]));
+        const sections=W.Module.customSections(m,'x');
+        new Uint8Array(sections[0])[0]=4;
+        log.push(sections.length,new Uint8Array(W.Module.customSections(m,'x')[0])[0]);
+        for(const C of [W.Module,W.Memory,W.Table,W.Global,W.Instance]){
+            try{C()}catch(e){log.push(e.name)}
+        }
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "false/true/2/7/TypeError/TypeError/TypeError/TypeError/TypeError"
+    );
+}
+
+#[test]
+fn shared_wasm_memory_preserves_old_views_atomics_and_rejects_xhr() {
+    let mut rt = runtime();
+    // Module importing shared memory (flags=0x03, min=1, max=4) with:
+    //   add(addr, val) -> old (i32.atomic.rmw.add align=2 offset=0)
+    //   cas(addr, exp, rep) -> old (i32.atomic.rmw.cmpxchg align=2 offset=0)
+    //   notify(addr, cnt) -> woken (memory.atomic.notify align=2 offset=0)
+    let atomic_wasm: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type section (2 types): (i32,i32)->i32, (i32,i32,i32)->i32
+        0x01, 0x0E, 0x02,
+        0x60, 0x02, 0x7F, 0x7F, 0x01, 0x7F,
+        0x60, 0x03, 0x7F, 0x7F, 0x7F, 0x01, 0x7F,
+        // Import section: env.mem memory shared min=1 max=4
+        0x02, 0x0D, 0x01,
+        0x03, b'e', b'n', b'v',
+        0x03, b'm', b'e', b'm',
+        0x02, 0x03, 0x01, 0x04,
+        // Function section: 3 functions (types 0, 1, 0)
+        0x03, 0x04, 0x03, 0x00, 0x01, 0x00,
+        // Export section: add=0, cas=1, notify=2
+        0x07, 0x16, 0x03,
+        0x03, b'a', b'd', b'd', 0x00, 0x00,
+        0x03, b'c', b'a', b's', 0x00, 0x01,
+        0x06, b'n', b'o', b't', b'i', b'f', b'y', 0x00, 0x02,
+        // Code section: 3 bodies
+        0x0A, 0x24, 0x03,
+        // body 0: local.get 0, local.get 1, i32.atomic.rmw.add 2 0, end (10 bytes)
+        0x0A, 0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x1E, 0x02, 0x00, 0x0B,
+        // body 1: local.get 0, local.get 1, local.get 2, i32.atomic.rmw.cmpxchg 2 0, end (12 bytes)
+        0x0C, 0x00, 0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xFE, 0x48, 0x02, 0x00, 0x0B,
+        // body 2: local.get 0, local.get 1, memory.atomic.notify 2 0, end (10 bytes)
+        0x0A, 0x00, 0x20, 0x00, 0x20, 0x01, 0xFE, 0x00, 0x02, 0x00, 0x0B,
+    ];
+    let bytes_js = atomic_wasm
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        try {{ new W.Memory({{initial:1,shared:true}}) }} catch(e) {{ log.push(e.name) }}
+        var mem = new W.Memory({{initial:1,maximum:4,shared:true}});
+        var b1 = mem.buffer;
+        b1.tag = 'keep';
+        log.push(typeof SharedArrayBuffer === 'undefined', Object.prototype.toString.call(b1), b1 === mem.buffer, b1.growable, b1.byteLength);
+        var m = new W.Module(new Uint8Array([{bytes_js}]));
+        var unshared = new W.Memory({{initial:1,maximum:4}});
+        try {{ new W.Instance(m, {{env:{{mem:unshared}}}}) }} catch(e) {{ log.push(e instanceof W.LinkError) }}
+        var inst = new W.Instance(m, {{env:{{mem}}}});
+        log.push(inst.exports.add(0, 10), inst.exports.add(0, 5), inst.exports.cas(0, 15, 99), inst.exports.notify(0, 1));
+        try {{ inst.exports.add(1, 1) }} catch(e) {{ log.push(e instanceof W.RuntimeError) }}
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', 'https://wasm.test/x');
+        try {{ xhr.send(b1) }} catch(e) {{ log.push(e.name) }}
+        try {{ xhr.send(new Uint8Array(b1)) }} catch(e) {{ log.push(e.name) }}
+    "#
+        ),
+    );
+    rt.collect_garbage();
+    eval(
+        &mut rt,
+        r#"
+        log.push(mem.buffer === b1, mem.buffer.tag);
+        const oldPages = mem.grow(1);
+        const b2 = mem.buffer;
+        const v1 = new Int32Array(b1);
+        const v2 = new Int32Array(b2);
+        v1[1] = 777;
+        v2[16384] = 888;
+        log.push(oldPages, b1 !== b2, b1.byteLength, b2.byteLength, v2[0], v2[1], v2[16384]);
+    "#,
+    );
+    assert_eq!(
+        eval(&mut rt, "log.join('/')"),
+        "TypeError/true/[object SharedArrayBuffer]/true/false/65536/true/0/10/15/0/true/TypeError/TypeError/true/keep/1/true/65536/131072/99/777/888"
+    );
+}

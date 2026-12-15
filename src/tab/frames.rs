@@ -1,0 +1,501 @@
+//! Embedded documents have their own tab pipeline, interpreter and raster.
+//! Only the compositor sees the surface of a cross-origin frame.
+use super::*;
+use ferrum_js::frames::{self as bridge, Endpoint, Message};
+use ferrum_net::{EmbedPolicy, ReferrerPolicy};
+use std::rc::Rc;
+
+const MAX_DEPTH: usize = 3;
+const MAX_FRAMES: usize = 16;
+const MAX_SURFACE_PIXELS: u64 = 4_194_304;
+
+#[derive(Default)]
+pub(super) struct Host {
+    pub(super) context: Option<Context>,
+    pub(super) parent: bridge::Parent,
+    pub(super) denied: bool,
+    pub(super) surfaces: HashMap<NodeId, RgbaImage>,
+    children: HashMap<NodeId, Child>,
+    scanned: Option<u64>,
+    tree: Rc<()>,
+    pub(super) focus: Option<NodeId>,
+    pub(super) pressed: Option<NodeId>,
+}
+impl Host {
+    pub(super) fn reset(&mut self) {
+        self.surfaces.clear();
+        self.children.clear();
+        self.scanned = None;
+        self.focus = None;
+        self.pressed = None;
+        self.denied = false;
+    }
+    pub(super) fn has_child(&self, id: NodeId) -> bool {
+        self.children.contains_key(&id)
+    }
+    pub(super) fn keyboard_target(&mut self) -> Option<&mut Tab> {
+        let child = self.children.get_mut(&self.focus?)?;
+        (!child.tab.frames.denied).then_some(&mut child.tab)
+    }
+    pub(super) fn child_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.children.values().map(|c| c.tab.as_ref())
+    }
+}
+pub(super) struct Context {
+    pub policy: EmbedPolicy,
+    pub opaque: bool,
+    pub no_forms: bool,
+}
+struct Child {
+    spec: Spec,
+    tab: Box<Tab>,
+    loaded: Option<u64>,
+    caret: bool,
+}
+#[derive(PartialEq, Eq)]
+struct Spec {
+    source: Source,
+    sandbox: Option<String>,
+    referrer: Option<ReferrerPolicy>,
+}
+#[derive(PartialEq, Eq)]
+enum Source {
+    Inline(String),
+    Written(u64, String),
+    Remote(Url),
+    Blocked,
+}
+impl Spec {
+    fn read(
+        doc: &Document,
+        id: NodeId,
+        base: &Url,
+        written: Option<&(u64, String)>,
+    ) -> Option<Self> {
+        let e = doc.as_element(id)?;
+        if e.tag_name != "iframe" {
+            return None;
+        }
+        let source = if let Some(html) = e.get_attr("srcdoc") {
+            Source::Inline(html.to_string())
+        } else {
+            let src = e.get_attr("src").unwrap_or("").trim();
+            if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
+                // Render script-populated `iframe.contentDocument.open()/write()/close()`
+                // inside a real child Tab so its markup, styles, and `<script>` execute.
+                if let Some((seq, html)) = written {
+                    Source::Written(*seq, html.clone())
+                } else {
+                    return None;
+                }
+            } else {
+                base.join_subresource(src)
+                    .map(Source::Remote)
+                    .unwrap_or(Source::Blocked)
+            }
+        };
+        Some(Self {
+            source,
+            sandbox: e.get_attr("sandbox").map(str::to_owned),
+            referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
+        })
+    }
+    fn allows(&self, token: &str) -> bool {
+        self.sandbox.as_ref().is_none_or(|flags| {
+            flags
+                .split_ascii_whitespace()
+                .any(|v| v.eq_ignore_ascii_case(token))
+        })
+    }
+}
+
+impl Tab {
+    pub(super) fn with_parent<T>(
+        &mut self,
+        outer: &mut Option<JsRuntime>,
+        f: impl FnOnce(&mut Tab) -> T,
+    ) -> T {
+        if self.frames.context.as_ref().is_none_or(|c| c.opaque) {
+            return f(self);
+        }
+        let Some(vm) = outer.take() else {
+            return f(self);
+        };
+        let parent = Rc::new(std::cell::RefCell::new(vm));
+        self.frames.parent = Rc::downgrade(&parent);
+        if let Some(rt) = &mut self.js {
+            bridge::link_parent(rt, &self.frames.parent);
+        }
+        let result = f(self);
+        self.frames.parent = bridge::Parent::new();
+        *outer = Rc::into_inner(parent).map(|p| p.into_inner());
+        result
+    }
+
+    pub(super) fn in_frame<T>(&mut self, id: NodeId, f: impl FnOnce(&mut Tab) -> T) -> T {
+        self.frames
+            .children
+            .get_mut(&id)
+            .unwrap()
+            .tab
+            .with_parent(&mut self.js, f)
+    }
+
+    fn embed(&mut self, id: NodeId, spec: Spec, storage: &mut BrowserStorage) {
+        let mut ancestors = self
+            .frames
+            .context
+            .as_ref()
+            .map(|c| c.policy.ancestors.clone())
+            .unwrap_or_default();
+        ancestors.push(self.url.clone());
+        let policy = EmbedPolicy {
+            ancestors,
+            parent_policy: self.csp.clone(),
+            object: false,
+        };
+        let allowed = policy.ancestors.len() <= MAX_DEPTH
+            && Rc::strong_count(&self.frames.tree) <= MAX_FRAMES
+            && !ferrum_platform::stack_is_low();
+        if !allowed {
+            if let Some(js) = self.js.as_mut() {
+                bridge::set_document(js, id, None);
+            }
+            return;
+        }
+        let opaque = !spec.allows("allow-same-origin")
+            || self.frames.context.as_ref().is_some_and(|p| p.opaque);
+        let no_forms =
+            !spec.allows("allow-forms") || self.frames.context.as_ref().is_some_and(|p| p.no_forms);
+        let mut client = self.http.clone();
+        if opaque {
+            client.cookies = ferrum_net::CookieJar::new();
+            client.cache = ferrum_net::HttpCache::new();
+        } else {
+            client.cookies = client.cookies.for_top_level(&self.url);
+        }
+        let mut tab = Box::new(Tab::empty(
+            self.id,
+            self.url.clone(),
+            client,
+            storage,
+            300.,
+            150.,
+        ));
+        tab.session_storage = if opaque {
+            Default::default()
+        } else {
+            self.session_storage.clone()
+        };
+        tab.page_visible = self.page_visible;
+        tab.page_focused = self.page_focused && self.frames.focus == Some(id);
+        tab.frames.context = Some(Context {
+            policy,
+            opaque,
+            no_forms,
+        });
+        tab.frames.tree = self.frames.tree.clone();
+        // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
+        // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
+        // safely execute scripts inside the frame.
+        tab.js_enabled = self.js_enabled && spec.allows("allow-scripts");
+        tab.zoom = self.zoom;
+        tab.dark_mode = self.dark_mode;
+        if let Some(js) = self.js.as_mut() {
+            bridge::set_document(js, id, None);
+        }
+        match &spec.source {
+            Source::Inline(contents) | Source::Written(_, contents) => {
+                tab.with_parent(&mut self.js, |frame| {
+                    frame.install_html_document(
+                        self.url.clone(),
+                        contents.clone(),
+                        None,
+                        self.csp.clone(),
+                        storage,
+                    )
+                });
+            }
+            Source::Remote(url)
+                if tab.frames.context.as_ref().unwrap().policy.allows(url)
+                    && !tab
+                        .frames
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .policy
+                        .ancestors
+                        .iter()
+                        .any(|a| a == url) =>
+            {
+                let mut req = HttpRequest::subresource_get(url.clone(), &self.url);
+                req.referrer_policy = spec.referrer;
+                tab.send_request(req, false, storage);
+            }
+            _ => {
+                tab.frames.denied = true;
+                if let Some(js) = self.js.as_mut()
+                    && js.console.len() < 512
+                {
+                    let detail = match &spec.source {
+                        Source::Remote(url) => format!("Blocked iframe navigation: {url}"),
+                        _ => String::from("Blocked iframe with invalid or disallowed source"),
+                    };
+                    js.console.push(ConsoleEntry {
+                        level: LogLevel::Warn,
+                        text: detail,
+                    });
+                }
+            }
+        }
+        self.frames.children.insert(
+            id,
+            Child {
+                spec,
+                tab,
+                loaded: None,
+                caret: false,
+            },
+        );
+        if let Some(js) = self.js.as_mut() {
+            js.frames.waiting += 1;
+        }
+    }
+
+    pub(super) fn discover_frames(&mut self, storage: &mut BrowserStorage) {
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        if self.frames.scanned == Some(js.doc.dirty_generation) {
+            return;
+        }
+        let mut specs = Vec::new();
+        for (id,_) in js.doc.active_elements(self.js_enabled) {
+            if !js.doc.as_element(id).is_some_and(|el| el.tag_name=="iframe") {
+                continue;
+            }
+            if specs.len() >= MAX_FRAMES {
+                bridge::set_document(js, id, None);
+                continue;
+            }
+            if let Some(spec) = Spec::read(
+                &js.doc,
+                id,
+                &self.resolve_base_url,
+                js.frames.written_docs.get(&id),
+            ) {
+                specs.push((id, spec));
+            }
+        }
+        let stale = self
+            .frames
+            .children
+            .iter()
+            .filter(|(id, child)| !specs.iter().any(|(n, s)| n == *id && *s == child.spec))
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in stale {
+            self.frames.children.remove(&id);
+            self.frames.surfaces.remove(&id);
+            if self.frames.focus == Some(id) {
+                self.frames.focus = None;
+            }
+            if self.frames.pressed == Some(id) {
+                self.frames.pressed = None;
+            }
+            if !specs.iter().any(|(n, _)| *n == id) {
+                js.frames.written_docs.remove(&id);
+            }
+            bridge::detach(js, id);
+        }
+        self.frames.scanned = Some(js.doc.dirty_generation);
+        js.frames.waiting = self
+            .frames
+            .children
+            .values()
+            .filter(|f| f.loaded.is_none())
+            .count();
+        for (id, spec) in specs {
+            if !self.frames.children.contains_key(&id) {
+                self.embed(id, spec, storage);
+            }
+        }
+    }
+
+    pub(super) fn tick_frames(&mut self, storage: &mut BrowserStorage) {
+        self.discover_frames(storage);
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        // Drain only the current batch. Messages sent from listeners are tasks
+        // for a later turn and must not recursively invoke the receiver.
+        let mut inbox: Vec<(Endpoint, Message)> = Vec::new();
+        for message in std::mem::take(&mut js.frames.outbox) {
+            match message.to {
+                Endpoint::Local => inbox.push((Endpoint::Local, message)),
+                Endpoint::Parent | Endpoint::Top => {
+                    self.js.as_mut().unwrap().frames.outbox.push_back(message)
+                }
+                Endpoint::Child(id) => {
+                    if let Some(child) = self.frames.children.get_mut(&id) {
+                        child.tab.with_parent(&mut self.js, |tab| {
+                            if let Some(rt) = &mut tab.js {
+                                bridge::deliver(rt, Endpoint::Parent, message);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        let mut waiting = 0;
+        for (&id, child) in &mut self.frames.children {
+            let tab = &mut child.tab;
+            let focused = self.page_focused && self.frames.focus == Some(id);
+            tab.with_parent(&mut self.js, |child| {
+                child.set_page_activity(self.page_visible,focused);
+                child.tick(storage)
+            });
+            let js = self.js.as_mut().unwrap();
+            if !tab.frames.denied
+                && tab.js.is_some()
+                && (tab.needs_repaint
+                    || tab.needs_style_and_layout
+                    || !self.frames.surfaces.contains_key(&id))
+            {
+                self.needs_repaint = true;
+            }
+            if let Some(rt) = &mut tab.js {
+                let batch = std::mem::take(&mut rt.frames.outbox);
+                for m in batch {
+                    match m.to {
+                        Endpoint::Parent => inbox.push((Endpoint::Child(id), m)),
+                        Endpoint::Top if self.frames.context.is_none() => {
+                            inbox.push((Endpoint::Child(id), m))
+                        }
+                        Endpoint::Top => js.frames.outbox.push_back(m),
+                        _ => rt.frames.outbox.push_back(m),
+                    }
+                }
+            }
+            if child.loaded == Some(tab.nav_generation) {
+                continue;
+            }
+            let ready = tab.frames.denied
+                || (!tab.is_loading() && (tab.window_load_fired || !tab.js_enabled));
+            if !ready {
+                if child.loaded.take().is_some() {
+                    bridge::set_document(js, id, None);
+                }
+                waiting += 1;
+                continue;
+            }
+            child.loaded = Some(tab.nav_generation);
+            let same_origin = !tab.frames.denied
+                && !tab.frames.context.as_ref().unwrap().opaque
+                && self.url.same_origin(&tab.url);
+            bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "load".into(),
+                    ..Default::default()
+                },
+            );
+            self.needs_repaint = true;
+        }
+        let js = self.js.as_mut().unwrap();
+        js.frames.waiting = waiting;
+        for (source, msg) in inbox {
+            bridge::deliver(js, source, msg);
+        }
+    }
+
+    pub(super) fn render_frames(&mut self, fonts: &mut FontSystem, caret: bool) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        for (&id, child) in &mut self.frames.children {
+            let Some(rect) = layout.node_bounds.get(&id) else {
+                self.frames.surfaces.remove(&id);
+                continue;
+            };
+            if child.tab.frames.denied || child.tab.js.is_none() {
+                self.frames.surfaces.remove(&id);
+                child.tab.needs_repaint = false;
+                child.tab.needs_style_and_layout = false;
+                continue;
+            }
+            let width = (rect.width * self.zoom).round() as u32;
+            let height = (rect.height * self.zoom).round() as u32;
+            if width == 0
+                || height == 0
+                || width > 4096
+                || height > 4096
+                || u64::from(width) * u64::from(height) > MAX_SURFACE_PIXELS
+            {
+                self.frames.surfaces.remove(&id);
+                continue;
+            }
+            let visible_caret = caret && self.frames.focus == Some(id);
+            let tab = &mut child.tab;
+            if self
+                .frames
+                .surfaces
+                .get(&id)
+                .is_some_and(|img| img.width == width && img.height == height)
+                && !tab.needs_repaint
+                && !tab.needs_style_and_layout
+                && child.caret == visible_caret
+                && tab.zoom == self.zoom
+                && tab.dark_mode == self.dark_mode
+            {
+                continue;
+            }
+            child.caret = visible_caret;
+            tab.zoom = self.zoom;
+            tab.dark_mode = self.dark_mode;
+            let mut painter = Painter::new(width, height);
+            let vp = Rect {
+                x: 0.,
+                y: 0.,
+                width: width as f32,
+                height: height as f32,
+            };
+            tab.paint(&mut painter, fonts, vp, visible_caret);
+            let mut image = RgbaImage::new(width, height);
+            for (rgba, pixel) in image.data.chunks_exact_mut(4).zip(painter.pixels) {
+                rgba.copy_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8, 255]);
+            }
+            tab.needs_repaint = false;
+            self.frames.surfaces.insert(id, image);
+        }
+    }
+
+    pub(super) fn frame_at(&self, vp: Rect, x: f32, y: f32) -> Option<(NodeId, Rect, f32, f32)> {
+        if self.frames.children.is_empty() {
+            return None;
+        }
+        let hit = self.hit_test(vp, x, y)?;
+        let frame = self.frames.children.get(&hit.node)?;
+        let rect = self.layout.as_ref()?.node_bounds.get(&hit.node)?;
+        if frame.tab.frames.denied || !self.frames.surfaces.contains_key(&hit.node) {
+            return None;
+        }
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            width: rect.width * self.zoom,
+            height: rect.height * self.zoom,
+        };
+        Some((
+            hit.node,
+            viewport,
+            hit.offset_x * self.zoom,
+            hit.offset_y * self.zoom,
+        ))
+    }
+    pub(super) fn child(&mut self, id: NodeId) -> &mut Tab {
+        &mut self.frames.children.get_mut(&id).unwrap().tab
+    }
+}

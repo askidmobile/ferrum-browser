@@ -1,0 +1,714 @@
+//! Origin-scoped live storage shared across browsing contexts and tab threads.
+//! No JS heap object or callback crosses a realm boundary.
+use crate::{JsRuntime, JsVal, ObjId, events, value::ObjectKind, web_apis::throw_dom_exception};
+use crate::{
+    value::{JsString, integer_bits},
+    vm::symbols,
+};
+use ferrum_net::{SiteDataScope, Url};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Deref,
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+mod broker;
+pub use broker::StorageBroker;
+
+const QUOTA: usize = 5 * 1024 * 1024;
+const MAX_KEYS: usize = 65536;
+const QUEUE_BYTES: usize = 3 * QUOTA;
+const QUEUE_ITEMS: usize = 2048;
+// Stored fields use the same reversible DOMString encoding as property
+// keys. Rust UTF-8 strings alone would merge an unpaired surrogate with
+// the replacement character. Ordinary text needs no extra encoding.
+type Data = HashMap<String, String>;
+
+fn field(value: JsString) -> String {
+    symbols::encode_name(value).to_string()
+}
+fn text(field: &str) -> JsVal {
+    // A value supplied by a profile or IPC is always a string.
+    if field.starts_with('\0') {
+        symbols::key(field)
+    } else {
+        JsVal::str(field)
+    }
+}
+fn utf8(s: String) -> String {
+    if !s.starts_with('\0') {
+        return s;
+    }
+    match text(&s) {
+        JsVal::Str(v) => v.to_string(),
+        _ => s,
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct StorageNamespace {
+    pub(crate) databases: crate::indexed::broker::Profile,
+    areas: Arc<Mutex<HashMap<String, Area>>>,
+    writer: Arc<Mutex<()>>,
+    dirty: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    values: Data,
+    bytes: usize,
+    peers: Vec<Weak<Mutex<Inbox>>>,
+}
+#[derive(Clone, Default)]
+struct Area {
+    bucket: Arc<Mutex<Bucket>>,
+    dirty: Arc<AtomicBool>,
+}
+#[derive(Clone)]
+struct Change {
+    key: Option<String>,
+    old: Option<String>,
+    new: Option<String>,
+    url: String,
+    persistent: bool,
+}
+impl Change {
+    fn size(&self) -> usize {
+        [&self.key, &self.old, &self.new]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>()
+            + self.url.len()
+            + 128
+    }
+}
+#[derive(Default)]
+struct Inbox {
+    overflow: bool,
+    queue: VecDeque<Arc<Change>>,
+    bytes: usize,
+}
+impl Inbox {
+    fn push(&mut self, value: Arc<Change>) {
+        let n = value.size();
+        while self.queue.len() >= QUEUE_ITEMS || self.bytes + n > QUEUE_BYTES {
+            self.overflow = true;
+            if self.pop().is_none() {
+                return;
+            }
+        }
+        self.queue.push_back(value);
+        self.bytes += n;
+    }
+    fn pop(&mut self) -> Option<Arc<Change>> {
+        let change = self.queue.pop_front()?;
+        self.bytes -= change.size();
+        Some(change)
+    }
+}
+impl StorageNamespace {
+    pub fn with_indexed_db(mut self, directory: std::path::PathBuf) -> Self {
+        self.databases = crate::indexed::broker::Profile::disk(directory);
+        self
+    }
+    pub fn indexed_bytes(&self, scope: &SiteDataScope) -> usize {
+        self.storage_bytes(scope).0
+    }
+    /// Logical IndexedDB, Cache API and OPFS payload sizes. All categories
+    /// include named buckets, excluding the internal bucket directory.
+    pub fn storage_bytes(&self, scope: &SiteDataScope) -> (usize, usize, usize) {
+        self.databases.site_usage(scope)
+    }
+    pub fn initialized(map: HashMap<String, Data>) -> Self {
+        Self::from_serialized(
+            map.into_iter()
+                .map(|(k, v)| (k, Self::encode_area(v)))
+                .collect(),
+        )
+    }
+    pub fn from_serialized(map: HashMap<String, Data>) -> Self {
+        let namespace = Self::default();
+        for (k, v) in map {
+            namespace.replace_encoded(&k, v);
+        }
+        namespace.mark_saved();
+        namespace
+    }
+    fn area(&self, origin: &str) -> Area {
+        let mut areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+        areas
+            .entry(origin.to_string())
+            .or_insert_with(|| Area {
+                dirty: self.dirty.clone(),
+                ..Default::default()
+            })
+            .clone()
+    }
+    pub fn snapshot(&self, origin: &str) -> Data {
+        self.areas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(origin)
+            .map(|a| {
+                a.bucket
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values
+                    .clone()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (utf8(k), utf8(v)))
+            .collect()
+    }
+    pub fn encode_legacy_field(s: String) -> String {
+        if s.starts_with('\0') || s.starts_with("@@") {
+            format!("\0{s}")
+        } else {
+            s
+        }
+    }
+    fn encode_area(values: Data) -> Data {
+        values
+            .into_iter()
+            .map(|(k, v)| (Self::encode_legacy_field(k), Self::encode_legacy_field(v)))
+            .collect()
+    }
+    pub fn replace(&self, origin: &str, values: Data) {
+        self.replace_encoded(origin, Self::encode_area(values))
+    }
+    fn replace_encoded(&self, origin: &str, values: Data) {
+        let area = self.area(origin);
+        let mut store = area.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        store.bytes = values.iter().map(|(k, v)| k.len() + v.len()).sum();
+        store.values = values;
+        // A wholesale replacement (for example clearing data) has no
+        // per-key change log. Refresh attached renderer snapshots too.
+        for inbox in store.peers.iter().filter_map(Weak::upgrade) {
+            inbox.lock().unwrap_or_else(|e| e.into_inner()).overflow = true;
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+    pub fn scope_bytes(&self, scope: &SiteDataScope) -> usize {
+        let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+        areas
+            .iter()
+            .filter(|(k, _)| scope.matches_storage(k))
+            .map(|(_, a)| a.bucket.lock().unwrap_or_else(|e| e.into_inner()).bytes)
+            .sum()
+    }
+    /// Keep live areas attached to their renderers. Drop queued persistent
+    /// mutations, including their old values, before forcing a resnapshot.
+    /// The per-tab sessionStorage namespace remains independent.
+    pub fn clear_persistent_scope(&self, scope: &SiteDataScope) -> bool {
+        let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, area) in areas.iter() {
+            if !scope.matches_storage(key) {
+                continue;
+            }
+            let mut store = area.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            store.values.clear();
+            store.bytes = 0;
+            for inbox in store.peers.iter().filter_map(Weak::upgrade) {
+                let mut inbox = inbox.lock().unwrap_or_else(|e| e.into_inner());
+                inbox.queue.retain(|event| !event.persistent);
+                inbox.bytes = inbox.queue.iter().map(|event| event.size()).sum();
+                inbox.overflow = true;
+            }
+            self.dirty.store(true, Ordering::Release);
+        }
+        drop(areas);
+        self.databases.clear(scope)
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(Ordering::Acquire)
+    }
+    fn mark_saved(&self) {
+        self.dirty.store(false, Ordering::Release);
+    }
+    /// Serialize writers without blocking readers during file I/O.
+    /// Clearing the marker before the snapshot preserves concurrent writes.
+    pub fn flush(&self, save: impl FnOnce(&Self) -> bool) -> bool {
+        if !self.is_dirty() {
+            return true;
+        }
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.dirty.swap(false, Ordering::AcqRel) && !save(self) {
+            self.dirty.store(true, Ordering::Release);
+            return false;
+        }
+        true
+    }
+    /// Export the UTF-8 view used by Rust callers. Persistence must
+    /// use for_each_serialized to preserve unmatched UTF-16 code units.
+    pub fn for_each(&self, mut emit: impl FnMut(&str, &str, &str)) {
+        self.for_each_serialized(|origin, k, v| {
+            let plain = |s: &str| s.starts_with('\0').then(|| utf8(s.to_owned()));
+            let key = plain(k);
+            let value = plain(v);
+            emit(
+                origin,
+                key.as_deref().unwrap_or(k),
+                value.as_deref().unwrap_or(v),
+            );
+        })
+    }
+    pub fn for_each_serialized(&self, mut emit: impl FnMut(&str, &str, &str)) {
+        let areas = self.areas.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (origin, area) in areas {
+            let values = area
+                .bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values
+                .clone();
+            for (k, v) in values {
+                emit(&origin, &k, &v);
+            }
+        }
+    }
+}
+
+impl Area {
+    fn edit(
+        &self,
+        sender: &Arc<Mutex<Inbox>>,
+        url: &Url,
+        persistent: bool,
+        key: Option<String>,
+        new: Option<String>,
+    ) -> Result<(), ()> {
+        let mut store = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let old = match (&key, &new) {
+            (Some(key), Some(value)) => {
+                if store.values.get(key) == Some(value) {
+                    return Ok(());
+                }
+                let previous = store.values.get(key).map_or(0, |v| v.len() + key.len());
+                let size = store.bytes - previous + key.len() + value.len();
+                if size > QUOTA || store.values.len() >= MAX_KEYS && !store.values.contains_key(key)
+                {
+                    return Err(());
+                }
+                store.bytes = size;
+                store.values.insert(key.clone(), value.clone())
+            }
+            (Some(k), None) => {
+                let Some(old) = store.values.remove(k) else {
+                    return Ok(());
+                };
+                store.bytes -= old.len() + k.len();
+                Some(old)
+            }
+            (None, None) => {
+                if store.values.is_empty() {
+                    return Ok(());
+                }
+                store.values.clear();
+                store.bytes = 0;
+                None
+            }
+            (None, Some(_)) => return Err(()),
+        };
+        self.notify(
+            &mut store,
+            sender,
+            Change {
+                key,
+                old,
+                new,
+                url: url.to_string(),
+                persistent,
+            },
+        );
+        Ok(())
+    }
+    fn subscribe(&self, inbox: &Arc<Mutex<Inbox>>) {
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        bucket.peers.retain(|p| p.strong_count() > 0);
+        bucket.peers.push(Arc::downgrade(inbox));
+    }
+    fn notify(&self, store: &mut Bucket, sender: &Arc<Mutex<Inbox>>, change: Change) {
+        self.dirty.store(true, Ordering::Release);
+        let message = Arc::new(change);
+        store.peers.retain(|peer| {
+            let Some(inbox) = peer.upgrade() else {
+                return false;
+            };
+            if !Arc::ptr_eq(sender, &inbox) {
+                inbox
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(message.clone());
+            }
+            true
+        });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    remote: Option<broker::Replica>,
+    local: Area,
+    session: Area,
+    inbox: Arc<Mutex<Inbox>>,
+    objects: Option<[ObjId; 2]>,
+}
+impl State {
+    pub(crate) fn busy(&self) -> bool {
+        !self
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .is_empty()
+    }
+    pub(crate) fn usage(&self) -> usize {
+        self.local
+            .bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes
+    }
+    pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.objects.into_iter().flatten()
+    }
+    fn area(&self, persistent: bool) -> &Area {
+        if persistent {
+            &self.local
+        } else {
+            &self.session
+        }
+    }
+    fn get(&self, persistent: bool) -> JsVal {
+        JsVal::Object(self.objects.unwrap()[persistent as usize])
+    }
+}
+
+fn storage_global(rt: &mut JsRuntime, persistent: bool) -> Result<JsVal, JsVal> {
+    if rt.frames.opaque || !matches!(rt.base_url.scheme.as_str(), "http" | "https") {
+        return Err(throw_dom_exception(rt, 18, "SecurityError"));
+    }
+    Ok(rt.web_storage.get(persistent))
+}
+
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if let Some(link) = &rt.web_storage.remote {
+        link.poll(&rt.web_storage);
+    }
+    let count = rt
+        .web_storage
+        .inbox
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .queue
+        .len()
+        .min(128);
+    if count == 0 {
+        return false;
+    }
+    let start = rt.now_ms();
+    for _ in 0..count {
+        let Some(m) = rt
+            .web_storage
+            .inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        else {
+            break;
+        };
+        let ev = events::create_as(rt, "StorageEvent", "storage", true);
+        let value = |s: &Option<String>| s.as_deref().map(text).unwrap_or(JsVal::Null);
+        rt.events.storage.insert(
+            ev,
+            events::web_storage::Details {
+                key: value(&m.key),
+                old: value(&m.old),
+                new: value(&m.new),
+                url: JsVal::str(&m.url),
+                area: rt.web_storage.get(m.persistent),
+            },
+        );
+        rt.step_budget = rt.task_budget();
+        events::dispatch(rt, rt.global_obj, ev);
+        rt.drain_microtasks();
+        if rt.now_ms() - start >= 16. {
+            break;
+        }
+    }
+    true
+}
+pub(crate) fn partition_key(top: &Url, url: &Url) -> String {
+    if top.is_same_site(url) {
+        url.origin()
+    } else {
+        format!(
+            "{}://{}|{}",
+            top.scheme,
+            top.registrable_domain(),
+            url.origin()
+        )
+    }
+}
+
+impl JsRuntime {
+    /// The caller supplies a per-profile namespace for localStorage and a
+    /// per-tab namespace for sessionStorage. Sandboxed opaque origins never
+    /// connect, and cross-site embeds are partitioned by the top-level site.
+    pub fn connect_storage(
+        &mut self,
+        profile: &StorageNamespace,
+        tab: &StorageNamespace,
+        top: &Url,
+    ) {
+        if self.frames.opaque
+            || !matches!(self.base_url.scheme.as_str(), "http" | "https")
+            || !matches!(top.scheme.as_str(), "http" | "https")
+        {
+            return;
+        }
+        let key = partition_key(top, &self.base_url);
+        self.indexed.profile = profile.databases.clone();
+        self.indexed.partition = Some(key.clone());
+        let state = &mut self.web_storage;
+        state.inbox = Arc::default();
+        if let Some(remote) = &self.http_client.renderer {
+            state.local = Area::default();
+            state.session = Area::default();
+            state.remote = broker::Replica::open(remote, &self.base_url, state);
+            return;
+        }
+        state.remote = None;
+        state.local = profile.area(&key);
+        state.session = tab.area(&key);
+        state.local.subscribe(&state.inbox);
+        state.session.subscribe(&state.inbox);
+    }
+
+    pub(crate) fn storage(&self, persistent: bool) -> impl Deref<Target = Data> + '_ {
+        struct Values<'a>(MutexGuard<'a, Bucket>);
+        impl Deref for Values<'_> {
+            type Target = Data;
+            fn deref(&self) -> &Data {
+                &self.0.values
+            }
+        }
+        if let Some(replica) = &self.web_storage.remote {
+            replica.refresh_if_needed(&self.web_storage);
+        }
+        Values(
+            self.web_storage
+                .area(persistent)
+                .bucket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+    // Storage has named properties without [LegacyOverrideBuiltIns].
+    // Registered prototype members hide data of the same name only for
+    // property reads. Never run a getter just to test its presence.
+    pub(crate) fn storage_visible(&self, id: ObjId, key: &str) -> bool {
+        if key.starts_with("@@") {
+            return false;
+        }
+        let mut current = self.heap[id.0].proto;
+        for _ in 0..256 {
+            let Some(parent) = current else { return true };
+            let obj = &self.heap[parent.0];
+            if obj.props.contains_key(key)
+                || (!matches!(obj.kind, ObjectKind::Storage { .. } | ObjectKind::Ordinary)
+                    && self.own_slot(parent, key).is_some())
+            {
+                return false;
+            }
+            current = obj.proto;
+        }
+        false
+    }
+    pub(crate) fn named_storage_item(
+        &self,
+        id: ObjId,
+        persistent: bool,
+        key: &str,
+    ) -> Option<JsVal> {
+        if !self.storage_visible(id, key) {
+            return None;
+        }
+        self.storage(persistent).get(key).map(|s| text(s))
+    }
+    pub(crate) fn write_storage_item(
+        &mut self,
+        persistent: bool,
+        key: &str,
+        value: &JsVal,
+    ) -> Result<(), JsVal> {
+        let value = field(self.checked_text(value)?);
+        self.store_item(persistent, key.to_owned(), value)
+    }
+    pub(crate) fn storage_keys(&self, persistent: bool) -> Vec<String> {
+        let mut keys = self.storage(persistent).keys().cloned().collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+    fn store_item(&mut self, persistent: bool, key: String, value: String) -> Result<(), JsVal> {
+        if self.edit_item(persistent, Some(key), Some(value)).is_err() {
+            return Err(throw_dom_exception(self, 22, "QuotaExceededError"));
+        }
+        Ok(())
+    }
+    fn edit_item(
+        &self,
+        persistent: bool,
+        key: Option<String>,
+        value: Option<String>,
+    ) -> Result<(), ()> {
+        let state = &self.web_storage;
+        if let Some(link) = &state.remote {
+            link.edit(
+                state,
+                &self.base_url,
+                persistent,
+                key.as_ref(),
+                value.as_ref(),
+            )?;
+        } else if self.http_client.renderer.is_some()
+            && matches!(self.base_url.scheme.as_str(), "http" | "https")
+        {
+            return Err(());
+        }
+        state
+            .area(persistent)
+            .edit(&state.inbox, &self.base_url, persistent, key, value)
+    }
+    fn remove_item(&self, persistent: bool, key: Option<&str>) {
+        let _ = self.edit_item(persistent, key.map(str::to_owned), None);
+    }
+    pub(crate) fn delete_property(&mut self, id: ObjId, key: &str) -> bool {
+        if self
+            .own_slot(id, key)
+            .is_some_and(|slot| !slot.configurable)
+        {
+            return false;
+        }
+        if self
+            .typed_info(id)
+            .is_some_and(|v| crate::vm::array::index(key).is_some_and(|i| i < v.3))
+        {
+            return false;
+        }
+        if let ObjectKind::Dataset(n) = self.heap[id.0].kind
+            && !key.starts_with("@@")
+        {
+            crate::element_maps::delete(self, n, key);
+            return true;
+        }
+        crate::vm::array::delete(self, id, key);
+        if let ObjectKind::Storage { persistent } = self.heap[id.0].kind
+            && !key.starts_with("@@")
+        {
+            if self.storage_visible(id, key) {
+                self.remove_item(persistent, Some(key));
+            }
+        } else {
+            if let Some(index) = self.heap[id.0].deferred_key(key) {
+                self.heap[id.0].deferred_keys &= !(1 << index);
+            }
+            self.update_mapping(id, key, None, true);
+            self.heap[id.0].props.remove(key);
+            if id == self.global_obj
+                && self.envs[self.global_env.0]
+                    .bindings
+                    .get(key)
+                    .is_some_and(|b| !b.lexical)
+            {
+                self.envs[self.global_env.0].bindings.remove(key);
+            }
+        }
+        true
+    }
+}
+fn receiver(rt: &mut JsRuntime, this: JsVal) -> Result<bool, JsVal> {
+    if let JsVal::Object(id) = this
+        && let ObjectKind::Storage { persistent } = rt.heap[id.0].kind
+    {
+        return Ok(persistent);
+    }
+    Err(rt.throw_str("TypeError: invalid Storage receiver"))
+}
+pub(crate) fn install(rt: &mut JsRuntime) {
+    let (_, proto) = crate::channels::interface(
+        rt,
+        "Storage",
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+        false,
+    );
+    rt.native_getter(proto, "length", "get length", |rt, this, _| {
+        let persistent = receiver(rt, this)?;
+        Ok(JsVal::Number(rt.storage(persistent).len() as f64))
+    });
+    rt.set_native_method(proto, "getItem", |rt, this, args| {
+        let persistent = receiver(rt, this)?;
+        let Some(arg) = args.first() else {
+            return Err(rt.throw_str("TypeError: Storage key required"));
+        };
+        let key = field(rt.checked_text(arg)?);
+        Ok(rt
+            .storage(persistent)
+            .get(&key)
+            .map(|v| text(v))
+            .unwrap_or(JsVal::Null))
+    });
+    rt.set_native_method(proto, "setItem", |rt, this, args| {
+        let persistent = receiver(rt, this)?;
+        let [key, value, ..] = args else {
+            return Err(rt.throw_str("TypeError: setItem requires two arguments"));
+        };
+        let key = field(rt.checked_text(key)?);
+        rt.write_storage_item(persistent, &key, value)?;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(proto, "removeItem", |rt, this, args| {
+        let persistent = receiver(rt, this)?;
+        let Some(arg) = args.first() else {
+            return Err(rt.throw_str("TypeError: Storage key required"));
+        };
+        let key = field(rt.checked_text(arg)?);
+        rt.remove_item(persistent, Some(&key));
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(proto, "clear", |rt, this, _| {
+        let persistent = receiver(rt, this)?;
+        rt.remove_item(persistent, None);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(proto, "key", |rt, this, args| {
+        let persistent = receiver(rt, this)?;
+        let Some(index) = args.first() else {
+            return Err(rt.throw_str("TypeError: Storage index required"));
+        };
+        let n = integer_bits(rt.number_checked(index)?) as usize;
+        Ok(rt
+            .storage_keys(persistent)
+            .get(n)
+            .map(|v| text(v))
+            .unwrap_or(JsVal::Null))
+    });
+    crate::web_apis::idl::finish(rt, "Storage", None, 0, "getItem key removeItem", "setItem");
+    let mut objects = [proto; 2];
+    for (name, persistent) in [("sessionStorage", false), ("localStorage", true)] {
+        objects[persistent as usize] =
+            rt.alloc_obj(Some(proto), ObjectKind::Storage { persistent });
+        let getter = if persistent {
+            rt.alloc_native_fn("get localStorage", |rt, _, _| storage_global(rt, true))
+        } else {
+            rt.alloc_native_fn("get sessionStorage", |rt, _, _| storage_global(rt, false))
+        };
+        rt.heap[rt.global_obj.0].accessor(name, getter, true, true);
+    }
+    rt.web_storage.objects = Some(objects);
+}

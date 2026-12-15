@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "Scratch-built ES6+ JavaScript engine with TypedArrays, Promises/async-await, WebAssembly, WebGL 1/2, Canvas 2D, and DOM APIs"
 
+[features]
+conformance = []
+
 [dependencies]
+ferrum_layout = { path = "../ferrum_layout" }
+ferrum_platform = { path = "../ferrum_platform" }
 ferrum_html = { path = "../ferrum_html" }
 ferrum_css = { path = "../ferrum_css" }
 ferrum_net = { path = "../ferrum_net" }
@@ -12,3 +17,4 @@ ferrum_image = { path = "../ferrum_image" }
 ferrum_render = { path = "../ferrum_render" }
 ferrum_wasm = { path = "../ferrum_wasm" }
 ferrum_webgl = { path = "../ferrum_webgl" }
+ferrum_media = { path = "../ferrum_media" }

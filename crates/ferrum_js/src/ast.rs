@@ -1,52 +1,247 @@
 //! ES6+ JavaScript Abstract Syntax Tree (AST) definitions.
+//!
+//! All AST types are `Send + Sync + 'static` so scripts can be lexed & parsed
+//! on background worker threads and moved into `JsRuntime` in O(1), and use
+//! iterative `Drop` so arbitrarily deep/chained trees never overflow the stack.
 
-use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// Lock-free monomorphic inline cache slot embedded in `JsExpr::Member`.
+/// Packed layout: `(shape_id: u32) << 32 | (runtime_id: u16) << 16 | (slot_idx: u16)`.
+/// `0` means uncached / miss. Safe to read/write across cloned/shared ASTs.
+pub struct MemberIc(AtomicU64);
+
+impl MemberIc {
+    #[inline]
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    #[inline]
+    pub fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn store(&self, shape_id: u32, runtime_id: u16, slot_idx: u16) {
+        let packed =
+            ((shape_id as u64) << 32) | ((runtime_id as u64) << 16) | (slot_idx as u64);
+        self.0.store(packed, Ordering::Relaxed);
+    }
+}
+
+impl Default for MemberIc {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for MemberIc {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for MemberIc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MemberIc({:#x})", self.load())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarKind {
     Var,
     Let,
     Const,
+    Using,
+    AwaitUsing,
+}
+impl VarKind {
+    pub(crate) fn resource(self) -> bool {
+        matches!(self, Self::Using | Self::AwaitUsing)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum BindingPattern {
     Ident(String),
     Target(Box<JsExpr>),
-    Array(Vec<Option<(BindingPattern, Option<JsExpr>)>>, Option<String>),
-    Object(Vec<(PropKey, BindingPattern, Option<JsExpr>)>, Option<String>),
+    Array(Vec<Option<(BindingPattern, Option<JsExpr>)>>, Option<Box<BindingPattern>>),
+    Object(Vec<(PropKey, BindingPattern, Option<JsExpr>)>, Option<Box<BindingPattern>>),
 }
 
 #[derive(Debug, Clone)]
 pub struct ParamSpec {
     pub pattern: BindingPattern,
-    pub default: Option<JsExpr>,
+    pub default: Option<Box<JsExpr>>,
     pub is_rest: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct ClassField {
-    pub key: PropKey,
-    pub init: Option<JsExpr>,
-    pub is_static: bool,
+pub enum ClassKey {
+    Public(String),
+    Computed(JsExpr),
+    Private(String),
 }
 
 #[derive(Debug, Clone)]
+pub enum ClassElement {
+    Field {
+        key: ClassKey,
+        init: Option<JsExpr>,
+        is_static: bool,
+        auto: bool,
+    },
+    Method {
+        key: ClassKey,
+        func: Arc<FunctionAst>,
+        is_static: bool,
+        kind: MethodKind,
+    },
+    StaticBlock(Vec<JsStmt>),
+}
+
+/// Functions share the original source, even across nested declarations.
+/// Keeping spans avoids copying whole subtrees of source for every closure.
+#[derive(Clone)]
+pub struct FunctionSource {
+    pub text: Arc<str>,
+    /// Conservative lexical test performed once at parse time.
+    pub needs_arguments: bool,
+    pub needs_target: bool,
+    pub start: u32,
+    pub end: u32,
+}
+impl FunctionSource {
+    pub fn as_str(&self) -> &str {
+        &self.text[self.start as usize..self.end as usize]
+    }
+}
+impl std::fmt::Debug for FunctionSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}", self.start, self.end)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassConstructor {
+    Base,
+    Derived,
+}
+#[derive(Debug, Clone)]
 pub struct FunctionAst {
+    pub constructor: Option<ClassConstructor>,
+    pub implicit: bool,
+    pub strict: bool,
+    pub source: Option<FunctionSource>,
     pub name: Option<String>,
     pub params: Vec<ParamSpec>,
     pub body: Vec<JsStmt>,
     pub is_arrow: bool,
+    pub is_method: bool,
     pub is_async: bool,
-    pub class_fields: Vec<ClassField>,
+    pub is_generator: bool,
+    /// Precomputed parse-time flag: `true` if `body` contains any var/let/const/function/class
+    /// declaration that requires hoisting or lexical pre-declaration on call entry.
+    pub has_declarations: bool,
+    /// Precomputed parse-time flag: `true` if every parameter is a plain `Ident` without
+    /// default values or rest syntax (enables zero-overhead parameter binding).
+    pub simple_params: bool,
+    /// Parsed pure numeric expression body for allocation-free helper calls.
+    pub fast_num: Option<crate::fastnum::NumCode>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ClassMethod {
-    pub key: PropKey,
-    pub func: Rc<FunctionAst>,
-    pub is_static: bool,
-    pub kind: MethodKind,
+impl FunctionAst {
+    pub(crate) fn compute_simple_params(params: &[ParamSpec]) -> bool {
+        params.iter().all(|p| {
+            !p.is_rest && p.default.is_none() && matches!(p.pattern, BindingPattern::Ident(_))
+        })
+    }
+
+    /// Iterative check whether any statement in `body` requires declaration hoisting or
+    /// lexical pre-declaration at function-body entry.
+    pub(crate) fn compute_has_declarations(body: &[JsStmt]) -> bool {
+        let mut stack: Vec<&JsStmt> = Vec::new();
+        for st in body {
+            match st {
+                JsStmt::VarDecl { .. } | JsStmt::FuncDecl(_) | JsStmt::ClassDecl { .. } => {
+                    return true;
+                }
+                JsStmt::Block(_)
+                | JsStmt::Labeled(_, _)
+                | JsStmt::With(_, _)
+                | JsStmt::If { .. }
+                | JsStmt::While { .. }
+                | JsStmt::DoWhile { .. }
+                | JsStmt::For { .. }
+                | JsStmt::ForInOf { .. }
+                | JsStmt::Switch { .. }
+                | JsStmt::Try { .. } => stack.push(st),
+                _ => {}
+            }
+        }
+        while let Some(st) = stack.pop() {
+            match st {
+                JsStmt::VarDecl {
+                    kind: VarKind::Var, ..
+                }
+                | JsStmt::FuncDecl(_) => return true,
+                JsStmt::Block(list) => stack.extend(list.iter()),
+                JsStmt::Labeled(_, inner)
+                | JsStmt::With(_, inner)
+                | JsStmt::While { body: inner, .. }
+                | JsStmt::DoWhile { body: inner, .. } => stack.push(inner),
+                JsStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    stack.push(then_branch);
+                    if let Some(eb) = else_branch {
+                        stack.push(eb);
+                    }
+                }
+                JsStmt::For { init, body, .. } => {
+                    if let Some(i) = init {
+                        stack.push(i);
+                    }
+                    stack.push(body);
+                }
+                JsStmt::ForInOf {
+                    var_kind, body, ..
+                } => {
+                    if *var_kind == Some(VarKind::Var) {
+                        return true;
+                    }
+                    stack.push(body);
+                }
+                JsStmt::Switch { cases, .. } => {
+                    for (_, stmts) in cases {
+                        stack.extend(stmts.iter());
+                    }
+                }
+                JsStmt::Try {
+                    try_block,
+                    catch_block,
+                    finally_block,
+                    ..
+                } => {
+                    stack.extend(try_block.iter());
+                    if let Some(cb) = catch_block {
+                        stack.extend(cb.iter());
+                    }
+                    if let Some(fb) = finally_block {
+                        stack.extend(fb.iter());
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +253,7 @@ pub enum MethodKind {
 
 #[derive(Debug, Clone)]
 pub enum PropDef {
+    Prototype(JsExpr),
     KeyVal {
         key: PropKey,
         val: JsExpr,
@@ -138,45 +334,77 @@ pub enum JsAssignOp {
     Nullish,
 }
 
+impl JsAssignOp {
+    pub(crate) fn arithmetic(self) -> Option<JsBinOp> {
+        Some(match self {
+            JsAssignOp::Add => JsBinOp::Add,
+            JsAssignOp::Sub => JsBinOp::Sub,
+            JsAssignOp::Mul => JsBinOp::Mul,
+            JsAssignOp::Div => JsBinOp::Div,
+            JsAssignOp::Rem => JsBinOp::Rem,
+            JsAssignOp::Pow => JsBinOp::Pow,
+            JsAssignOp::BitAnd => JsBinOp::BitAnd,
+            JsAssignOp::BitOr => JsBinOp::BitOr,
+            JsAssignOp::BitXor => JsBinOp::BitXor,
+            JsAssignOp::Shl => JsBinOp::Shl,
+            JsAssignOp::Shr => JsBinOp::Shr,
+            JsAssignOp::UShr => JsBinOp::UShr,
+            _ => return None,
+        })
+    }
+}
+
+// Class bodies and tagged templates occur rarely. Keep their variable
+// data out of the enum: every identifier, operand and argument otherwise
+// reserves space for the largest declaration in the grammar.
+#[derive(Debug, Clone)]
+pub struct ClassExpr {
+    pub source: Option<FunctionSource>,
+    pub name: Option<String>,
+    pub super_class: Option<Box<JsExpr>>,
+    pub constructor: Option<Arc<FunctionAst>>,
+    pub elements: Vec<ClassElement>,
+    pub private_names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateParts {
+    pub cooked: Vec<Option<crate::value::JsString>>,
+    pub raw: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum JsExpr {
     Undefined,
     Null,
     Bool(bool),
     Number(f64),
-    Str(String),
-    Regex {
-        pattern: String,
-        flags: String,
-    },
+    BigInt(crate::value::BigInt),
+    Str(crate::value::JsString),
+    Regex(Arc<crate::regexp::Pattern>),
     This,
+    NewTarget,
     Super,
+    PrivateIn(String, Box<JsExpr>),
     Ident(String),
     Template {
-        parts: Vec<String>,
-        exprs: Vec<JsExpr>,
+        parts: Box<[crate::value::JsString]>,
+        exprs: Box<[JsExpr]>,
     },
     TaggedTemplate {
         tag: Box<JsExpr>,
-        parts: Vec<String>,
-        raw_parts: Vec<String>,
-        exprs: Vec<JsExpr>,
+        parts: Arc<TemplateParts>,
+        exprs: Box<[JsExpr]>,
     },
     Array(Vec<ArrayElem>),
     Object(Vec<PropDef>),
-    Function(Rc<FunctionAst>),
-    Class {
-        name: Option<String>,
-        super_class: Option<Box<JsExpr>>,
-        constructor: Option<Rc<FunctionAst>>,
-        methods: Vec<ClassMethod>,
-        fields: Vec<ClassField>,
-        static_blocks: Vec<Vec<JsStmt>>,
-    },
+    Function(Arc<FunctionAst>),
+    Class(Box<ClassExpr>),
     Member {
         object: Box<JsExpr>,
         prop: String,
         optional: bool,
+        ic: MemberIc,
     },
     Index {
         object: Box<JsExpr>,
@@ -194,7 +422,9 @@ pub enum JsExpr {
     },
     Unary(JsUnaryOp, Box<JsExpr>),
     Delete(Box<JsExpr>),
+    OptionalChain(Box<JsExpr>),
     Await(Box<JsExpr>),
+    Yield(Box<JsExpr>, bool),
     Update {
         target: Box<JsExpr>,
         delta: f64,
@@ -204,11 +434,12 @@ pub enum JsExpr {
     Ternary(Box<JsExpr>, Box<JsExpr>, Box<JsExpr>),
     Assign {
         op: JsAssignOp,
+        infer_name: bool,
         target: Box<JsExpr>,
         value: Box<JsExpr>,
     },
     DestructureAssign {
-        pattern: BindingPattern,
+        pattern: Box<BindingPattern>,
         value: Box<JsExpr>,
     },
     Sequence(Vec<JsExpr>),
@@ -217,13 +448,15 @@ pub enum JsExpr {
 #[derive(Debug, Clone)]
 pub enum JsStmt {
     Empty,
+    Strict,
+    With(JsExpr, Box<JsStmt>),
     Block(Vec<JsStmt>),
     Labeled(String, Box<JsStmt>),
     VarDecl {
         kind: VarKind,
         decls: Vec<(BindingPattern, Option<JsExpr>)>,
     },
-    FuncDecl(Rc<FunctionAst>),
+    FuncDecl(Arc<FunctionAst>),
     ClassDecl {
         name: String,
         expr: JsExpr,
@@ -248,14 +481,15 @@ pub enum JsStmt {
         label: Option<String>,
         init: Option<Box<JsStmt>>,
         cond: Option<JsExpr>,
-        step: Option<JsExpr>,
+        step: Option<Box<JsExpr>>,
         body: Box<JsStmt>,
     },
     ForInOf {
         label: Option<String>,
         is_of: bool,
+        is_await: bool,
         var_kind: Option<VarKind>,
-        pattern: BindingPattern,
+        pattern: Box<BindingPattern>,
         iterable: JsExpr,
         body: Box<JsStmt>,
     },
@@ -269,8 +503,464 @@ pub enum JsStmt {
     Throw(JsExpr),
     Try {
         try_block: Vec<JsStmt>,
-        catch_param: Option<BindingPattern>,
+        catch_param: Option<Box<BindingPattern>>,
         catch_block: Option<Vec<JsStmt>>,
         finally_block: Option<Vec<JsStmt>>,
     },
 }
+
+// --- Iterative Drop to prevent stack overflows on 10,000+ chained AST nodes ---
+
+enum DropNode {
+    Expr(JsExpr),
+    Stmt(JsStmt),
+    Pat(BindingPattern),
+}
+
+impl JsExpr {
+    #[inline]
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            JsExpr::Undefined
+                | JsExpr::Null
+                | JsExpr::Bool(_)
+                | JsExpr::Number(_)
+                | JsExpr::BigInt(_)
+                | JsExpr::Str(_)
+                | JsExpr::Regex(_)
+                | JsExpr::This
+                | JsExpr::NewTarget
+                | JsExpr::Super
+                | JsExpr::Ident(_)
+        )
+    }
+}
+
+impl JsStmt {
+    #[inline]
+    fn is_leaf(&self) -> bool {
+        matches!(
+            self,
+            JsStmt::Empty | JsStmt::Strict | JsStmt::Break(_) | JsStmt::Continue(_)
+        )
+    }
+}
+
+fn take_expr(e: &mut JsExpr) -> JsExpr {
+    std::mem::replace(e, JsExpr::Undefined)
+}
+
+fn take_stmt(s: &mut JsStmt) -> JsStmt {
+    std::mem::replace(s, JsStmt::Empty)
+}
+
+fn take_pat(p: &mut BindingPattern) -> BindingPattern {
+    std::mem::replace(p, BindingPattern::Ident(String::new()))
+}
+
+fn push_expr(stack: &mut Vec<DropNode>, e: JsExpr) {
+    if !e.is_leaf() {
+        stack.push(DropNode::Expr(e));
+    }
+}
+
+fn push_stmt(stack: &mut Vec<DropNode>, s: JsStmt) {
+    if !s.is_leaf() {
+        stack.push(DropNode::Stmt(s));
+    }
+}
+
+fn push_pat(stack: &mut Vec<DropNode>, p: BindingPattern) {
+    if !matches!(p, BindingPattern::Ident(_)) {
+        stack.push(DropNode::Pat(p));
+    }
+}
+
+fn drain_func_arc(stack: &mut Vec<DropNode>, func: &mut Arc<FunctionAst>) {
+    if let Some(f) = Arc::get_mut(func) {
+        for p in std::mem::take(&mut f.params) {
+            push_pat(stack, p.pattern);
+            if let Some(mut def) = p.default {
+                push_expr(stack, take_expr(&mut def));
+            }
+        }
+        for s in std::mem::take(&mut f.body) {
+            push_stmt(stack, s);
+        }
+    }
+}
+
+fn push_array_elems(stack: &mut Vec<DropNode>, elems: Vec<ArrayElem>) {
+    for el in elems {
+        match el {
+            ArrayElem::Single(e) | ArrayElem::Spread(e) => push_expr(stack, e),
+            ArrayElem::Hole => {}
+        }
+    }
+}
+
+fn drain_expr_fields(expr: &mut JsExpr, stack: &mut Vec<DropNode>) {
+    match expr {
+        JsExpr::Binary(_, l, r) => {
+            if !l.is_leaf() {
+                push_expr(stack, take_expr(l));
+            }
+            if !r.is_leaf() {
+                push_expr(stack, take_expr(r));
+            }
+        }
+        JsExpr::Ternary(c, t, f) => {
+            if !c.is_leaf() {
+                push_expr(stack, take_expr(c));
+            }
+            if !t.is_leaf() {
+                push_expr(stack, take_expr(t));
+            }
+            if !f.is_leaf() {
+                push_expr(stack, take_expr(f));
+            }
+        }
+        JsExpr::Member { object, .. }
+        | JsExpr::Unary(_, object)
+        | JsExpr::Delete(object)
+        | JsExpr::OptionalChain(object)
+        | JsExpr::Await(object)
+        | JsExpr::Yield(object, _)
+        | JsExpr::Update { target: object, .. }
+        | JsExpr::PrivateIn(_, object) => {
+            if !object.is_leaf() {
+                push_expr(stack, take_expr(object));
+            }
+        }
+        JsExpr::Index { object, index, .. } => {
+            if !object.is_leaf() {
+                push_expr(stack, take_expr(object));
+            }
+            if !index.is_leaf() {
+                push_expr(stack, take_expr(index));
+            }
+        }
+        JsExpr::Assign { target, value, .. } => {
+            if !target.is_leaf() {
+                push_expr(stack, take_expr(target));
+            }
+            if !value.is_leaf() {
+                push_expr(stack, take_expr(value));
+            }
+        }
+        JsExpr::DestructureAssign { pattern, value } => {
+            if !matches!(&**pattern, BindingPattern::Ident(_)) {
+                push_pat(stack, take_pat(pattern));
+            }
+            if !value.is_leaf() {
+                push_expr(stack, take_expr(value));
+            }
+        }
+        JsExpr::Call { callee, args, .. } | JsExpr::New { callee, args } => {
+            if !callee.is_leaf() {
+                push_expr(stack, take_expr(callee));
+            }
+            push_array_elems(stack, std::mem::take(args));
+        }
+        JsExpr::Sequence(list) => {
+            for e in std::mem::take(list) {
+                push_expr(stack, e);
+            }
+        }
+        JsExpr::Array(elems) => push_array_elems(stack, std::mem::take(elems)),
+        JsExpr::Object(props) => {
+            for p in std::mem::take(props) {
+                match p {
+                    PropDef::Prototype(e) | PropDef::Spread(e) => push_expr(stack, e),
+                    PropDef::KeyVal { key, val, .. } => {
+                        if let PropKey::Computed(ke) = key {
+                            push_expr(stack, ke);
+                        }
+                        push_expr(stack, val);
+                    }
+                }
+            }
+        }
+        JsExpr::Template { exprs, .. } => {
+            for e in exprs.iter_mut() {
+                if !e.is_leaf() {
+                    push_expr(stack, take_expr(e));
+                }
+            }
+        }
+        JsExpr::TaggedTemplate { tag, exprs, .. } => {
+            if !tag.is_leaf() {
+                push_expr(stack, take_expr(tag));
+            }
+            for e in exprs.iter_mut() {
+                if !e.is_leaf() {
+                    push_expr(stack, take_expr(e));
+                }
+            }
+        }
+        JsExpr::Function(f) => drain_func_arc(stack, f),
+        JsExpr::Class(cls) => {
+            if let Some(mut sc) = cls.super_class.take() {
+                push_expr(stack, take_expr(&mut sc));
+            }
+            if let Some(mut ctor) = cls.constructor.take() {
+                drain_func_arc(stack, &mut ctor);
+            }
+            for el in std::mem::take(&mut cls.elements) {
+                match el {
+                    ClassElement::Field { key, init, .. } => {
+                        if let ClassKey::Computed(ke) = key {
+                            push_expr(stack, ke);
+                        }
+                        if let Some(ie) = init {
+                            push_expr(stack, ie);
+                        }
+                    }
+                    ClassElement::Method { key, mut func, .. } => {
+                        if let ClassKey::Computed(ke) = key {
+                            push_expr(stack, ke);
+                        }
+                        drain_func_arc(stack, &mut func);
+                    }
+                    ClassElement::StaticBlock(stmts) => {
+                        for s in stmts {
+                            push_stmt(stack, s);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn drain_stmt_fields(stmt: &mut JsStmt, stack: &mut Vec<DropNode>) {
+    match stmt {
+        JsStmt::With(expr, body) => {
+            if !expr.is_leaf() {
+                push_expr(stack, take_expr(expr));
+            }
+            if !body.is_leaf() {
+                push_stmt(stack, take_stmt(body));
+            }
+        }
+        JsStmt::Block(list) => {
+            for s in std::mem::take(list) {
+                push_stmt(stack, s);
+            }
+        }
+        JsStmt::Labeled(_, body) => {
+            if !body.is_leaf() {
+                push_stmt(stack, take_stmt(body));
+            }
+        }
+        JsStmt::VarDecl { decls, .. } => {
+            for (pat, init) in std::mem::take(decls) {
+                push_pat(stack, pat);
+                if let Some(e) = init {
+                    push_expr(stack, e);
+                }
+            }
+        }
+        JsStmt::FuncDecl(f) => drain_func_arc(stack, f),
+        JsStmt::ClassDecl { expr, .. } | JsStmt::Expr(expr) | JsStmt::Throw(expr) => {
+            if !expr.is_leaf() {
+                push_expr(stack, take_expr(expr));
+            }
+        }
+        JsStmt::Return(Some(expr)) => {
+            if !expr.is_leaf() {
+                push_expr(stack, take_expr(expr));
+            }
+        }
+        JsStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            if !cond.is_leaf() {
+                push_expr(stack, take_expr(cond));
+            }
+            if !then_branch.is_leaf() {
+                push_stmt(stack, take_stmt(then_branch));
+            }
+            if let Some(eb) = else_branch.as_deref_mut()
+                && !eb.is_leaf()
+            {
+                push_stmt(stack, take_stmt(eb));
+            }
+        }
+        JsStmt::While { cond, body, .. } | JsStmt::DoWhile { body, cond, .. } => {
+            if !cond.is_leaf() {
+                push_expr(stack, take_expr(cond));
+            }
+            if !body.is_leaf() {
+                push_stmt(stack, take_stmt(body));
+            }
+        }
+        JsStmt::For {
+            init,
+            cond,
+            step,
+            body,
+            ..
+        } => {
+            if let Some(i) = init.as_deref_mut()
+                && !i.is_leaf()
+            {
+                push_stmt(stack, take_stmt(i));
+            }
+            if let Some(c) = cond.as_mut()
+                && !c.is_leaf()
+            {
+                push_expr(stack, take_expr(c));
+            }
+            if let Some(s) = step.as_deref_mut()
+                && !s.is_leaf()
+            {
+                push_expr(stack, take_expr(s));
+            }
+            if !body.is_leaf() {
+                push_stmt(stack, take_stmt(body));
+            }
+        }
+        JsStmt::ForInOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            if !matches!(&**pattern, BindingPattern::Ident(_)) {
+                push_pat(stack, take_pat(pattern));
+            }
+            if !iterable.is_leaf() {
+                push_expr(stack, take_expr(iterable));
+            }
+            if !body.is_leaf() {
+                push_stmt(stack, take_stmt(body));
+            }
+        }
+        JsStmt::Switch {
+            discriminant,
+            cases,
+        } => {
+            if !discriminant.is_leaf() {
+                push_expr(stack, take_expr(discriminant));
+            }
+            for (test, stmts) in std::mem::take(cases) {
+                if let Some(t) = test {
+                    push_expr(stack, t);
+                }
+                for s in stmts {
+                    push_stmt(stack, s);
+                }
+            }
+        }
+        JsStmt::Try {
+            try_block,
+            catch_param,
+            catch_block,
+            finally_block,
+        } => {
+            for s in std::mem::take(try_block) {
+                push_stmt(stack, s);
+            }
+            if let Some(p) = catch_param.as_deref_mut()
+                && !matches!(p, BindingPattern::Ident(_))
+            {
+                push_pat(stack, take_pat(p));
+            }
+            if let Some(cb) = catch_block.take() {
+                for s in cb {
+                    push_stmt(stack, s);
+                }
+            }
+            if let Some(fb) = finally_block.take() {
+                for s in fb {
+                    push_stmt(stack, s);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn drain_drop_worklist(mut stack: Vec<DropNode>) {
+    while let Some(mut node) = stack.pop() {
+        match &mut node {
+            DropNode::Expr(expr) => drain_expr_fields(expr, &mut stack),
+            DropNode::Stmt(stmt) => drain_stmt_fields(stmt, &mut stack),
+            DropNode::Pat(pat) => match pat {
+                BindingPattern::Ident(_) => {}
+                BindingPattern::Target(e) => {
+                    if !e.is_leaf() {
+                        push_expr(&mut stack, take_expr(e));
+                    }
+                }
+                BindingPattern::Array(elems, rest) => {
+                    for (p, def) in std::mem::take(elems).into_iter().flatten() {
+                        push_pat(&mut stack, p);
+                        if let Some(d) = def {
+                            push_expr(&mut stack, d);
+                        }
+                    }
+                    if let Some(r) = rest.as_deref_mut()
+                        && !matches!(r, BindingPattern::Ident(_))
+                    {
+                        push_pat(&mut stack, take_pat(r));
+                    }
+                }
+                BindingPattern::Object(fields, rest) => {
+                    for (k, p, def) in std::mem::take(fields) {
+                        if let PropKey::Computed(ke) = k {
+                            push_expr(&mut stack, ke);
+                        }
+                        push_pat(&mut stack, p);
+                        if let Some(d) = def {
+                            push_expr(&mut stack, d);
+                        }
+                    }
+                    if let Some(r) = rest.as_deref_mut()
+                        && !matches!(r, BindingPattern::Ident(_))
+                    {
+                        push_pat(&mut stack, take_pat(r));
+                    }
+                }
+            },
+        }
+    }
+}
+
+impl Drop for JsExpr {
+    fn drop(&mut self) {
+        if self.is_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        drain_expr_fields(self, &mut stack);
+        if !stack.is_empty() {
+            drain_drop_worklist(stack);
+        }
+    }
+}
+
+impl Drop for JsStmt {
+    fn drop(&mut self) {
+        if self.is_leaf() {
+            return;
+        }
+        let mut stack = Vec::new();
+        drain_stmt_fields(self, &mut stack);
+        if !stack.is_empty() {
+            drain_drop_worklist(stack);
+        }
+    }
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    let _ = assert_send_sync::<JsStmt>;
+    let _ = assert_send_sync::<JsExpr>;
+    let _ = assert_send_sync::<FunctionAst>;
+};

@@ -1,12 +1,13 @@
 [package]
 name = "ferrum-browser"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "Full-fledged x64 cross-platform web browser written completely from scratch in pure Rust (HTML5, CSS3, ES6+ JS, WebGL 1/2, WebAssembly)"
 
 [workspace]
 members = [
     "crates/ferrum_platform",
+    "crates/ferrum_media",
     "crates/ferrum_net",
     "crates/ferrum_image",
     "crates/ferrum_html",
@@ -30,6 +31,13 @@ ferrum_wasm = { path = "crates/ferrum_wasm" }
 ferrum_webgl = { path = "crates/ferrum_webgl" }
 ferrum_layout = { path = "crates/ferrum_layout" }
 ferrum_js = { path = "crates/ferrum_js" }
+
+[dev-dependencies]
+ferrum_js = { path = "crates/ferrum_js", features = ["conformance"] }
+
+[[test]]
+name = "tab_processes"
+harness = false
 
 [profile.release]
 opt-level = 3

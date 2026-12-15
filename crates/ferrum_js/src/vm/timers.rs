@@ -1,0 +1,378 @@
+//! Timer and frame callback queues. IDs are looked up at delivery time so
+//! one callback can cancel another even when both are already due.
+use super::*;
+use std::collections::BTreeMap;
+
+const CAPACITY: usize = 16_384;
+
+#[derive(Clone)]
+pub struct TimerTask {
+    pub callback: ObjId,
+    pub fire_at_ms: f64,
+    pub interval_ms: Option<f64>,
+    pub(super) nesting: u8,
+}
+
+#[derive(Default)]
+pub(super) struct Scheduling {
+    nesting: u8,
+    idle: BTreeMap<u32, (ObjId, f64)>,
+}
+impl Scheduling {
+    pub(super) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.idle.values().map(|v| v.0)
+    }
+    pub(super) fn busy(&self) -> bool {
+        !self.idle.is_empty()
+    }
+}
+
+fn callback(rt: &mut JsRuntime, a: &[JsVal]) -> Result<ObjId, JsVal> {
+    if let Some(&JsVal::Object(id)) = a.first()
+        && rt.is_callable(id)
+    {
+        return Ok(id);
+    }
+    Err(rt.throw_str("TypeError: expected a function"))
+}
+impl JsRuntime {
+    pub(crate) fn install_timers(&mut self) {
+        install(self);
+    }
+    fn task_id(&mut self) -> Result<u32, JsVal> {
+        if self.timers.len() + self.raf_queue.len() + self.scheduling.idle.len() >= CAPACITY {
+            return Err(self.throw_str("QuotaExceededError: too many scheduled callbacks"));
+        }
+        loop {
+            let id = self.next_timer_id;
+            self.next_timer_id = id.wrapping_add(1).max(1);
+            if id != 0
+                && !self.timers.contains_key(&id)
+                && !self.raf_queue.contains_key(&id)
+                && !self.scheduling.idle.contains_key(&id)
+            {
+                return Ok(id);
+            }
+        }
+    }
+
+    fn run_scheduled(&mut self, cb: ObjId, args: &[JsVal], label: &str) {
+        // An animation frame can materialize an entire component tree in
+        // one callback. Preserve a finite limit on all scheduled scripts.
+        self.step_budget = self.task_budget();
+        let this = if label == "Timer" {
+            JsVal::Object(self.global_obj)
+        } else {
+            JsVal::Undefined
+        };
+        if let Err(err) = self.call_function(cb, this, args) {
+            let msg = self.format_console_val(&err, 0);
+            self.console.push(ConsoleEntry {
+                level: LogLevel::Error,
+                text: format!("{label} Error: {msg}"),
+            });
+        }
+        self.drain_microtasks();
+    }
+    pub(super) fn run_timers(&mut self, now: f64) -> bool {
+        let mut batch: Vec<_> = self
+            .timers
+            .iter()
+            .filter(|(_, t)| t.fire_at_ms <= now)
+            .map(|(&id, t)| (t.fire_at_ms, id))
+            .collect();
+        batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let start = self.now_ms();
+        let mut ran = false;
+        for (_, id) in batch.into_iter().take(1024) {
+            if ran && self.now_ms() - start >= 24. {
+                break;
+            }
+            let Some(task) = self.timers.get(&id).cloned() else {
+                continue;
+            };
+            if task.interval_ms.is_none() {
+                self.timers.remove(&id);
+            }
+            let saved = std::mem::replace(&mut self.scheduling.nesting, task.nesting);
+            self.run_scheduled(task.callback, &[], "Timer");
+            self.scheduling.nesting = saved;
+            ran = true;
+            let fired = self.now_ms();
+            if let Some(delay) = task.interval_ms
+                && let Some(t) = self.timers.get_mut(&id)
+            {
+                t.fire_at_ms = fired + if t.nesting > 5 { delay.max(4.) } else { delay };
+                t.nesting = t.nesting.saturating_add(1);
+            }
+        }
+        ran
+    }
+    pub(super) fn run_frame(&mut self, now: f64) -> bool {
+        let batch: Vec<_> = self.raf_queue.keys().copied().collect();
+        let mut ran = false;
+        for id in batch {
+            if let Some(cb) = self.raf_queue.remove(&id) {
+                self.run_scheduled(cb, &[JsVal::Number(now)], "rAF");
+                ran = true;
+            }
+        }
+        ran
+    }
+    pub(super) fn run_idle(&mut self, now: f64) -> bool {
+        if self.scheduling.idle.is_empty() || self.suppress_idle {
+            return false;
+        }
+        // Snapshot this period. A callback may cancel another one (including
+        // from a microtask), but requests it posts wait until the next turn.
+        let start = self.now_ms();
+        let deadline = self
+            .timers
+            .values()
+            .map(|t| t.fire_at_ms)
+            .filter(|&t| t > start)
+            .fold(now + 12., f64::min);
+        // Expiry can fall *during* a previous callback or one of its
+        // microtasks. Recheck the earliest timeout between independent
+        // tasks rather than marking every handle at the start of the turn.
+        let mut due = Vec::new();
+        let mut ordinary = Vec::new();
+        for (&id, &(_, timeout)) in &self.scheduling.idle {
+            if timeout <= start + 12. {
+                due.push((timeout, id));
+            }
+            if timeout > start && ordinary.len() < 128 {
+                ordinary.push(id);
+            }
+        }
+        due.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut due = due.into_iter().peekable();
+        let mut ordinary = ordinary.into_iter();
+        let mut count = 0;
+        let mut starved = 0u8;
+        while count < 128 {
+            let time = self.now_ms();
+            if (count > 0 && time - start >= 12.) || crate::interrupt::requested() {
+                break;
+            }
+            let (id, late, end) = if let Some((_, id)) = due.next_if(|&(t, _)| t <= time) {
+                (id, true, 0.)
+            } else if time < deadline
+                && let Some(id) = ordinary.next()
+            {
+                (id, false, deadline)
+            } else if starved < 1
+                && time >= deadline
+                && let Some(id) = ordinary.next()
+            {
+                // A near timer shrinks this turn's idle window to zero.
+                // Still deliver one ordinary callback with a zero budget so
+                // continuous timer churn cannot starve idle work forever
+                // (YouTube WebPO/BotGuard initialization depends on it).
+                starved += 1;
+                (id, false, time)
+            } else {
+                break;
+            };
+            // Both snapshots may mention this handle. Delivery or
+            // cancellation removes it from the sole live registry.
+            let Some((cb, _)) = self.scheduling.idle.remove(&id) else {
+                continue;
+            };
+            let d = self.alloc_obj(
+                Some(self.dom_interfaces["IdleDeadline"]),
+                ObjectKind::IdleDeadline(if late { 0. } else { end.max(time) }),
+            );
+            self.run_scheduled(cb, &[JsVal::Object(d)], "Idle callback");
+            count += 1;
+        }
+        count > 0
+    }
+}
+fn schedule(rt: &mut JsRuntime, _: JsVal, args: &[JsVal], repeat: bool) -> Result<JsVal, JsVal> {
+    let Some(handler) = args.first() else {
+        return Err(rt.throw_str("TypeError: timer handler is required"));
+    };
+    // Convert the Web IDL arguments from left to right. A throwing
+    // valueOf on the delay cannot register a timer or run its policy.
+    let converted;
+    let handler = match handler {
+        JsVal::Object(f) if rt.is_callable(*f) => handler,
+        _ if rt
+            .trusted
+            .get(handler, crate::trusted::Type::Script)
+            .is_some() =>
+        {
+            handler
+        }
+        _ => {
+            converted = JsVal::Str(rt.checked_text(handler)?);
+            &converted
+        }
+    };
+    let mut delay = match args.get(1) {
+        Some(value) => (integer_bits(rt.number_checked(value)?) as i32).max(0) as f64,
+        None => 0.,
+    };
+    let (target, bound_args) = if let &JsVal::Object(f) = handler
+        && rt.is_callable(f)
+    {
+        (f, args.get(2..).unwrap_or_default().to_vec())
+    } else {
+        let sink = match (rt.workers.dedicated(), repeat) {
+            (true, false) => "WorkerGlobalScope setTimeout",
+            (true, true) => "WorkerGlobalScope setInterval",
+            (false, false) => "Window setTimeout",
+            (false, true) => "Window setInterval",
+        };
+        let code = crate::trusted::input(rt, handler, crate::trusted::Type::Script, sink)?;
+        if rt.csp.as_ref().is_some_and(|p| !p.allows_eval()) || !rt.scripting_enabled {
+            return Ok(JsVal::Number(0.));
+        }
+        let f = rt.alloc_native_fn("timer", |rt, _, a| {
+            if let Some(JsVal::Str(s)) = a.first()
+                && rt.scripting_enabled
+                && rt.csp.as_ref().is_none_or(|p| p.allows_eval())
+            {
+                rt.eval_script(s).map_err(|e| rt.throw_str(&e))?;
+            }
+            Ok(JsVal::Undefined)
+        });
+        (f, vec![JsVal::Str(code)])
+    };
+    if rt.scheduling.nesting > 5 {
+        delay = delay.max(4.)
+    }
+    let id = rt.task_id()?;
+    let cb = if bound_args.is_empty() {
+        target
+    } else {
+        rt.alloc_obj(
+            Some(rt.function_proto),
+            ObjectKind::Function(JsFunction::Bound {
+                target,
+                bound_this: JsVal::Object(rt.global_obj),
+                bound_args,
+            }),
+        )
+    };
+    rt.timers.insert(
+        id,
+        TimerTask {
+            callback: cb,
+            fire_at_ms: rt.now_ms() + delay,
+            interval_ms: repeat.then_some(delay),
+            nesting: rt.scheduling.nesting.saturating_add(1),
+        },
+    );
+    Ok(JsVal::Number(id as f64))
+}
+pub(super) fn install(rt: &mut JsRuntime) {
+    rt.set_global_fn("setTimeout", |rt, t, a| schedule(rt, t, a, false));
+    rt.set_global_fn("setInterval", |rt, t, a| schedule(rt, t, a, true));
+    for name in ["clearTimeout", "clearInterval"] {
+        rt.set_global_fn(name, |rt, _, args| {
+            if let Some(v) = args.first() {
+                let id = integer_bits(rt.number_checked(v)?);
+                rt.timers.remove(&id);
+            }
+            Ok(JsVal::Undefined)
+        })
+    }
+    rt.set_global_fn("requestAnimationFrame", |rt, _, args| {
+        let cb = callback(rt, args)?;
+        let id = rt.task_id()?;
+        rt.raf_queue.insert(id, cb);
+        Ok(JsVal::Number(id as f64))
+    });
+    rt.set_global_fn("cancelAnimationFrame", |rt, _, args| {
+        let Some(value) = args.first() else {
+            return Err(rt.throw_str("TypeError: expected a handle"));
+        };
+        let id = integer_bits(rt.number_checked(value)?);
+        rt.raf_queue.remove(&id);
+        Ok(JsVal::Undefined)
+    });
+    if rt.workers.dedicated() {
+        return;
+    }
+    let (_, proto) = crate::channels::interface(
+        rt,
+        "IdleDeadline",
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+        false,
+    );
+    rt.heap[proto.0]
+        .props
+        .get_mut("@@toStringTag")
+        .unwrap()
+        .writable = false;
+    rt.native_getter(proto, "didTimeout", "get didTimeout", |rt, t, _| {
+        if let JsVal::Object(o) = t
+            && let ObjectKind::IdleDeadline(end) = rt.heap[o.0].kind
+        {
+            return Ok(JsVal::Bool(end == 0.));
+        }
+        Err(rt.throw_str("TypeError: invalid IdleDeadline"))
+    });
+    rt.heap[proto.0]
+        .props
+        .get_mut("didTimeout")
+        .unwrap()
+        .enumerable = true;
+    rt.set_native_method(proto, "timeRemaining", |rt, t, _| {
+        if let JsVal::Object(o) = t
+            && let ObjectKind::IdleDeadline(end) = rt.heap[o.0].kind
+        {
+            return Ok(JsVal::Number(
+                ((end - rt.now_ms()).clamp(0., 50.) * 10.).floor() / 10.,
+            ));
+        }
+        Err(rt.throw_str("TypeError: invalid IdleDeadline"))
+    });
+    rt.heap[proto.0]
+        .props
+        .get_mut("timeRemaining")
+        .unwrap()
+        .enumerable = true;
+    rt.set_global_fn("requestIdleCallback", |rt, _, a| {
+        let cb = callback(rt, a)?;
+        let mut end = f64::INFINITY;
+        if let Some(options) = a.get(1).filter(|v| !v.is_nullish()) {
+            if !matches!(options, JsVal::Object(_)) {
+                return Err(rt.throw_str("TypeError: expected IdleRequestOptions"));
+            }
+            let timeout = rt.get_prop(options, "timeout")?;
+            let delay = integer_bits(rt.number_checked(&timeout)?);
+            if delay > 0 {
+                end = rt.now_ms() + f64::from(delay);
+            }
+        }
+        let id = rt.task_id()?;
+        rt.scheduling.idle.insert(id, (cb, end));
+        Ok(JsVal::Number(id as f64))
+    });
+    rt.set_global_fn("cancelIdleCallback", |rt, _, args| {
+        let Some(id) = args.first() else {
+            return Err(rt.throw_str("TypeError: expected a handle"));
+        };
+        let id = integer_bits(rt.number_checked(id)?);
+        rt.scheduling.idle.remove(&id);
+        Ok(JsVal::Undefined)
+    });
+}
+
+impl JsRuntime {
+    pub(crate) fn queue_callback(&mut self, cb: JsVal, value: JsVal) -> Result<(), JsVal> {
+        if !matches!(&cb, JsVal::Object(id) if self.is_callable(*id)) {
+            return Err(self.throw_str("TypeError: Expected a callback"));
+        }
+        schedule(
+            self,
+            JsVal::Undefined,
+            &[cb, JsVal::Number(0.), value],
+            false,
+        )?;
+        Ok(())
+    }
+}

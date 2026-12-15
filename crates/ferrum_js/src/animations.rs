@@ -1,0 +1,870 @@
+//! Web Animations. Keep effects separate from the inline style declaration:
+//! cancelling an effect exposes the current cascade, even if a script changed
+//! the style while it was playing.
+mod css;
+use crate::value::{ObjectKind, PromiseState};
+use crate::web_apis::{throw_dom_exception, unwrap_dom_node, wrap_dom_node};
+use crate::{JsRuntime, JsVal, ObjId, channels, declarations, events};
+use ferrum_css::motion::{Easing, Frame, Timing};
+use ferrum_css::{ComputedStyle, UnitContext};
+use ferrum_html::NodeId;
+use std::collections::{HashMap, VecDeque};
+
+type V = Result<JsVal, JsVal>;
+const MAX_FRAMES: usize = 4096;
+const MAX_ANIMATIONS: usize = 2048;
+
+#[derive(Clone, Default)]
+pub struct Effect {
+    target: Option<NodeId>,
+    frames: std::sync::Arc<[Frame]>,
+    transition: Option<(String, ferrum_css::motion::Value, ferrum_css::motion::Value)>,
+    interval_easing: Option<String>,
+    timing: Timing,
+    owner: Option<ObjId>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Idle,
+    Playing,
+    Paused,
+    Finished,
+}
+impl Status {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Playing => "running",
+            Self::Paused => "paused",
+            Self::Finished => "finished",
+        }
+    }
+}
+#[derive(Clone)]
+pub struct Playback {
+    effect: ObjId,
+    status: Status,
+    start: f64,
+    anchor: f64,
+    rate: f64,
+    finished: ObjId,
+    ready: ObjId,
+}
+impl Playback {
+    fn time(&self, now: f64) -> f64 {
+        if self.status == Status::Playing {
+            self.anchor + (now - self.start) * self.rate
+        } else {
+            self.anchor
+        }
+    }
+    pub(crate) fn roots(&self) -> [ObjId; 3] {
+        [self.effect, self.finished, self.ready]
+    }
+}
+impl Effect {
+    pub(crate) fn owner(&self) -> Option<ObjId> {
+        self.owner
+    }
+}
+#[derive(Default)]
+pub(crate) struct State {
+    css: css::Tracks,
+    dirty: bool,
+    underlying: HashMap<NodeId, ComputedStyle>,
+    compositable: bool,
+    timeline: Option<ObjId>,
+    active: Vec<ObjId>,
+    running: bool,
+    notices: VecDeque<(ObjId, &'static str)>,
+}
+impl State {
+    pub(crate) fn busy(&self) -> bool {
+        self.running || self.css.busy() || !self.notices.is_empty()
+    }
+    pub(crate) fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.timeline
+            .into_iter()
+            .chain(self.active.iter().copied())
+            .chain(self.notices.iter().map(|m| m.0))
+            .chain(self.css.roots())
+    }
+}
+fn animation(rt: &JsRuntime, id: ObjId) -> Option<&Playback> {
+    if let ObjectKind::Animation(p) = &rt.heap[id.0].kind {
+        Some(p)
+    } else {
+        None
+    }
+}
+fn effect(rt: &JsRuntime, id: ObjId) -> Option<&Effect> {
+    if let ObjectKind::Effect(e) = &rt.heap[id.0].kind {
+        Some(e)
+    } else {
+        None
+    }
+}
+fn effect_id(rt: &mut JsRuntime, t: JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = t
+        && effect(rt, id).is_some()
+    {
+        return Ok(id);
+    }
+    Err(rt.throw_str("TypeError: expected a KeyframeEffect"))
+}
+fn playback_id(rt: &mut JsRuntime, t: JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = t
+        && animation(rt, id).is_some()
+    {
+        return Ok(id);
+    }
+    Err(rt.throw_str("TypeError: expected an Animation"))
+}
+fn get(rt: &mut JsRuntime, v: &JsVal, key: &str) -> V {
+    if matches!(v, JsVal::Object(_)) {
+        rt.get_prop(v, key)
+    } else {
+        Ok(JsVal::Undefined)
+    }
+}
+fn option(rt: &mut JsRuntime, v: &JsVal, key: &str, base: &str) -> Result<String, JsVal> {
+    let value = get(rt, v, key)?;
+    Ok(if matches!(value, JsVal::Undefined) {
+        base.to_owned()
+    } else {
+        rt.val_to_string(&value)
+    })
+}
+fn number(rt: &mut JsRuntime, v: &JsVal, key: &str, base: f64) -> Result<f64, JsVal> {
+    let value = get(rt, v, key)?;
+    Ok(if matches!(value, JsVal::Undefined) {
+        base
+    } else if key == "duration" && matches!(&value,JsVal::Str(s)if &**s=="auto") {
+        0.
+    } else {
+        value.to_number()
+    })
+}
+fn timing(rt: &mut JsRuntime, v: &JsVal, mut t: Timing) -> Result<Timing, JsVal> {
+    if let JsVal::Number(n) = v {
+        t.duration = *n;
+    } else if !v.is_nullish() {
+        t.duration = number(rt, v, "duration", t.duration)?;
+        t.delay = number(rt, v, "delay", t.delay)?;
+        t.end_delay = number(rt, v, "endDelay", t.end_delay)?;
+        t.iterations = number(rt, v, "iterations", t.iterations)?;
+        t.iteration_start = number(rt, v, "iterationStart", t.iteration_start)?;
+        t.fill = option(rt, v, "fill", &t.fill)?;
+        t.direction = option(rt, v, "direction", &t.direction)?;
+        t.easing = option(rt, v, "easing", &t.easing)?;
+    }
+    if t.duration < 0.
+        || !t.duration.is_finite()
+        || !t.delay.is_finite()
+        || !t.end_delay.is_finite()
+        || t.iterations.is_nan()
+        || t.iterations < 0.
+        || !t.iteration_start.is_finite()
+        || t.iteration_start < 0.
+        || !matches!(
+            t.direction.as_str(),
+            "normal" | "reverse" | "alternate" | "alternate-reverse"
+        )
+        || !matches!(
+            t.fill.as_str(),
+            "none" | "both" | "forwards" | "backwards" | "auto"
+        )
+        || Easing::parse(&t.easing).is_none()
+    {
+        return Err(rt.throw_str("TypeError: invalid timing options"));
+    }
+    Ok(t)
+}
+fn values(rt: &mut JsRuntime, v: &JsVal) -> Result<Vec<JsVal>, JsVal> {
+    if let JsVal::Object(o) = v
+        && let ObjectKind::Array(a) = &rt.heap[o.0].kind
+    {
+        if a.len() > MAX_FRAMES {
+            return Err(rt.throw_str("RangeError: too many keyframes"));
+        }
+        rt.iterable_to_vec(v)
+    } else {
+        Ok(vec![v.clone()])
+    }
+}
+fn offsets(rt: &mut JsRuntime, frames: &mut [Frame]) -> Result<(), JsVal> {
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let last = frames.len() - 1;
+    if frames[last].offset.is_nan() {
+        frames[last].offset = 1.;
+    }
+    if frames[0].offset.is_nan() {
+        frames[0].offset = 0.;
+    }
+    let mut prev = 0;
+    for i in 0..frames.len() {
+        if Easing::parse(&frames[i].easing).is_none() {
+            return Err(rt.throw_str("TypeError: invalid keyframe easing"));
+        }
+        let x = frames[i].offset;
+        if x.is_nan() {
+            continue;
+        }
+        let p = frames[prev].offset;
+        if !(0.0..=1.0).contains(&x) || x < p {
+            return Err(rt.throw_str("TypeError: invalid keyframe offset"));
+        }
+        for k in prev + 1..i {
+            frames[k].offset = p + (x - p) * (k - prev) as f64 / (i - prev) as f64;
+        }
+        prev = i;
+    }
+    Ok(())
+}
+fn keyframes(rt: &mut JsRuntime, v: &JsVal) -> Result<Vec<Frame>, JsVal> {
+    if v.is_nullish() {
+        return Ok(Vec::new());
+    }
+    let JsVal::Object(id) = v else {
+        return Err(rt.throw_str("TypeError: expected keyframes"));
+    };
+    let mut list = Vec::new();
+    if matches!(rt.heap[id.0].kind, ObjectKind::Array(_)) {
+        for item in values(rt, v)? {
+            let mut f = Frame::new(f64::NAN);
+            for name in rt.enumerable_keys(&item) {
+                let val = rt.get_prop(&item, &name)?;
+                match name.as_str() {
+                    "offset" => {
+                        if !val.is_nullish() {
+                            f.offset = val.to_number();
+                            if !f.offset.is_finite() {
+                                return Err(rt.throw_str("TypeError: invalid keyframe offset"));
+                            }
+                        }
+                    }
+                    "easing" => f.easing = rt.val_to_string(&val),
+                    "composite" => {}
+                    _ => f
+                        .values
+                        .push((declarations::property(&name), rt.val_to_string(&val))),
+                }
+            }
+            list.push(f);
+        }
+    } else {
+        let mut at = Vec::new();
+        let mut easing = Vec::new();
+        let mut tracks = Vec::new();
+        for key in rt.enumerable_keys(v) {
+            let raw = rt.get_prop(v, &key)?;
+            let array = values(rt, &raw)?;
+            match key.as_str() {
+                "offset" => at = array,
+                "easing" => easing = array,
+                "composite" => {}
+                _ => {
+                    if tracks.len() + array.len() > MAX_FRAMES {
+                        return Err(rt.throw_str("RangeError: too many keyframes"));
+                    }
+                    let n = array.len();
+                    for (i, x) in array.into_iter().enumerate() {
+                        let offset = if n < 2 { 1. } else { i as f64 / (n - 1) as f64 };
+                        tracks.push((offset, declarations::property(&key), rt.val_to_string(&x)));
+                    }
+                }
+            }
+        }
+        tracks.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (x, k, v) in tracks {
+            if list.last().is_none_or(|f| f.offset != x) {
+                list.push(Frame::new(x));
+            }
+            list.last_mut().unwrap().values.push((k, v));
+        }
+        if at.len() > list.len() {
+            return Err(rt.throw_str("TypeError: too many offsets"));
+        }
+        for (i, f) in list.iter_mut().enumerate() {
+            if !at.is_empty() {
+                f.offset = at
+                    .get(i)
+                    .filter(|v| !v.is_nullish())
+                    .map_or(f64::NAN, JsVal::to_number);
+            }
+            if !easing.is_empty() {
+                f.easing = rt.val_to_string(&easing[i % easing.len()]);
+            }
+        }
+    }
+    offsets(rt, &mut list)?;
+    Ok(list)
+}
+fn invalidate(rt: &mut JsRuntime) {
+    rt.view.invalidate();
+    rt.animations.dirty = true;
+}
+fn make_effect(
+    rt: &mut JsRuntime,
+    target: Option<NodeId>,
+    keys: &JsVal,
+    options: &JsVal,
+) -> Result<ObjId, JsVal> {
+    let timing = timing(rt, options, Timing::default())?;
+    let frames = keyframes(rt, keys)?;
+    let e = Effect {
+        target,
+        frames: frames.into(),
+        timing,
+        ..Default::default()
+    };
+    Ok(attach_effect(rt, e))
+}
+fn attach_effect(rt: &mut JsRuntime, e: Effect) -> ObjId {
+    let target = e.target;
+    let id = rt.alloc_obj(
+        Some(rt.dom_interfaces["KeyframeEffect"]),
+        ObjectKind::Effect(Box::new(e)),
+    );
+    let node = target.map(|n| wrap_dom_node(rt, n)).unwrap_or(JsVal::Null);
+    rt.set_prop_raw(id, "target", node);
+    rt.set_prop_raw(id, "composite", JsVal::str("replace"));
+    rt.set_prop_raw(id, "iterationComposite", JsVal::str("replace"));
+    id
+}
+fn make_animation(rt: &mut JsRuntime, e: ObjId, id: &str, play: bool) -> Result<ObjId, JsVal> {
+    if rt.animations.active.len() >= MAX_ANIMATIONS {
+        return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
+    }
+    let finished = rt.create_promise(PromiseState::Pending);
+    let ready = rt.create_promise(PromiseState::Pending);
+    let a = Playback {
+        effect: e,
+        finished,
+        ready,
+        status: if play { Status::Playing } else { Status::Idle },
+        start: rt.now_ms(),
+        anchor: 0.,
+        rate: 1.,
+    };
+    let o = rt.alloc_obj(
+        Some(rt.dom_interfaces["Animation"]),
+        ObjectKind::Animation(Box::new(a)),
+    );
+    if let ObjectKind::Effect(effect) = &mut rt.heap[e.0].kind {
+        effect.owner = Some(o);
+    }
+    rt.set_prop_raw(o, "id", JsVal::str(id));
+    rt.set_prop_raw(o, "effect", JsVal::Object(e));
+    if let Some(t) = rt.animations.timeline {
+        rt.set_prop_raw(o, "timeline", JsVal::Object(t));
+    }
+    rt.settle_promise(ready, JsVal::Object(o), false);
+    if play {
+        rt.animations.active.push(o);
+        rt.animations.running = true;
+        invalidate(rt);
+    }
+    Ok(o)
+}
+pub(crate) fn property(rt: &JsRuntime, id: ObjId, key: &str) -> Option<JsVal> {
+    if rt.animations.timeline == Some(id) && key == "currentTime" {
+        return Some(JsVal::Number(rt.now_ms()));
+    }
+    let a = animation(rt, id)?;
+    Some(match key {
+        "playState" => JsVal::str(a.status.name()),
+        "pending" => JsVal::Bool(false),
+        "replaceState" => JsVal::str("active"),
+        "ready" => JsVal::Object(a.ready),
+        "finished" => JsVal::Object(a.finished),
+        "playbackRate" => JsVal::Number(a.rate),
+        "startTime" if a.status == Status::Playing && a.rate != 0. => {
+            JsVal::Number(a.start - a.anchor / a.rate)
+        }
+        "startTime" => JsVal::Null,
+        "currentTime" if a.status == Status::Idle => JsVal::Null,
+        "currentTime" => JsVal::Number(a.time(rt.now_ms())),
+        _ => return None,
+    })
+}
+
+fn set(rt: &mut JsRuntime, id: ObjId, a: Playback) {
+    let running = a.status == Status::Playing && a.rate != 0.;
+    if a.status == Status::Idle {
+        rt.animations.active.retain(|&n| n != id);
+    } else if !rt.animations.active.contains(&id) {
+        rt.animations.active.push(id);
+    }
+    rt.heap[id.0].kind = ObjectKind::Animation(Box::new(a));
+    rt.animations.running |= running;
+    invalidate(rt);
+}
+pub(crate) fn write(rt: &mut JsRuntime, id: ObjId, key: &str, v: &JsVal) -> Result<bool, JsVal> {
+    let Some(mut a) = animation(rt, id).cloned() else {
+        return Ok(false);
+    };
+    let now = rt.now_ms();
+    match key {
+        "playState" | "ready" | "finished" | "pending" | "replaceState" => return Ok(true),
+        "currentTime" | "startTime" | "playbackRate" => {
+            if matches!(v, JsVal::Null) && key == "currentTime" && a.status == Status::Idle {
+                return Ok(true);
+            }
+            let n = v.to_number();
+            if !n.is_finite() {
+                return Err(rt.throw_str("TypeError: invalid animation time"));
+            }
+            let time = a.time(now);
+            a.start = now;
+            if key == "currentTime" {
+                a.anchor = n;
+                if a.status == Status::Idle {
+                    a.status = Status::Paused;
+                }
+                if a.status == Status::Finished {
+                    a.finished = rt.create_promise(PromiseState::Pending);
+                    a.status = Status::Playing;
+                }
+            } else if key == "playbackRate" {
+                a.rate = n;
+                a.anchor = time;
+            } else if matches!(v, JsVal::Null) {
+                a.anchor = time;
+                a.status = Status::Paused;
+            } else {
+                a.start = n;
+                a.anchor = 0.;
+                a.status = Status::Playing;
+            }
+            set(rt, id, a);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+fn complete(rt: &mut JsRuntime, id: ObjId, mut a: Playback, time: f64) {
+    let pid = a.finished;
+    a.status = Status::Finished;
+    a.anchor = time;
+    set(rt, id, a);
+    rt.settle_promise(pid, JsVal::Object(id), false);
+    rt.animations.notices.push_back((id, "finish"));
+}
+fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
+    let id = playback_id(rt, t)?;
+    let mut a = animation(rt, id).unwrap().clone();
+    let e = effect(rt, a.effect).unwrap();
+    let end = e.timing.end();
+    let now = rt.now_ms();
+    let time = a.time(now);
+    match action {
+        "finish" => {
+            if a.rate == 0. || a.rate > 0. && !end.is_finite() {
+                return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+            }
+            if a.status != Status::Finished {
+                let boundary = if a.rate > 0. { end } else { 0. };
+                complete(rt, id, a, boundary);
+            }
+        }
+        "cancel" => {
+            if a.status != Status::Idle {
+                let error = throw_dom_exception(rt, 20, "AbortError");
+                rt.settle_promise(a.finished, error, true);
+                a.finished = rt.create_promise(PromiseState::Pending);
+                a.status = Status::Idle;
+                a.anchor = 0.;
+                set(rt, id, a);
+                rt.animations.notices.push_back((id, "cancel"));
+            }
+        }
+        "pause" => {
+            a.anchor = time;
+            if a.status == Status::Finished {
+                a.finished = rt.create_promise(PromiseState::Pending);
+            }
+            a.status = Status::Paused;
+            set(rt, id, a);
+        }
+        "play" | "reverse" => {
+            if action == "reverse" {
+                a.rate = -a.rate;
+            }
+            if a.status == Status::Finished {
+                a.finished = rt.create_promise(PromiseState::Pending);
+            }
+            a.anchor = if a.rate < 0. && (time <= 0. || time > end) {
+                end
+            } else if a.rate >= 0. && (time < 0. || time >= end) {
+                0.
+            } else {
+                time
+            };
+            if !a.anchor.is_finite() {
+                return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+            }
+            a.start = now;
+            a.status = Status::Playing;
+            set(rt, id, a);
+        }
+        "commit" => {
+            if let Some(target) = e.target {
+                let names = e
+                    .frames
+                    .iter()
+                    .flat_map(|f| f.values.iter().map(|p| p.0.clone()))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let values: Vec<_> = names
+                    .into_iter()
+                    .map(|k| {
+                        let v = declarations::resolved(rt, target, 0, &k);
+                        (k, v)
+                    })
+                    .collect();
+                for (name, v) in values {
+                    if !v.is_empty() {
+                        declarations::update(rt, target, &name, &v, "");
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(JsVal::Undefined)
+}
+fn get_timing(rt: &mut JsRuntime, this: JsVal, computed: bool) -> V {
+    let id = effect_id(rt, this)?;
+    let e = effect(rt, id).unwrap();
+    let t = e.timing.clone();
+    let time = e
+        .owner
+        .and_then(|id| animation(rt, id))
+        .filter(|a| a.status != Status::Idle)
+        .map(|a| a.time(rt.now_ms()));
+    let o = rt.alloc_plain_obj();
+    for (k, v) in [
+        ("duration", t.duration),
+        ("delay", t.delay),
+        ("endDelay", t.end_delay),
+        ("iterations", t.iterations),
+        ("iterationStart", t.iteration_start),
+    ] {
+        rt.set_prop_raw(o, k, JsVal::Number(v));
+    }
+    for (k, v) in [
+        ("easing", &t.easing),
+        ("direction", &t.direction),
+        ("fill", &t.fill),
+    ] {
+        rt.set_prop_raw(o, k, JsVal::str(v));
+    }
+    if computed {
+        let sample = time.and_then(|time| t.sample(time));
+        rt.set_prop_raw(o, "localTime", time.map_or(JsVal::Null, JsVal::Number));
+        rt.set_prop_raw(
+            o,
+            "progress",
+            sample.map_or(JsVal::Null, |s| JsVal::Number(s.0)),
+        );
+        rt.set_prop_raw(
+            o,
+            "currentIteration",
+            sample.map_or(JsVal::Null, |s| JsVal::Number(s.1)),
+        );
+        rt.set_prop_raw(o, "activeDuration", JsVal::Number(t.active()));
+        rt.set_prop_raw(o, "endTime", JsVal::Number(t.end()));
+    }
+    Ok(JsVal::Object(o))
+}
+fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
+    rt.flush_layout();
+    let Some(n) = unwrap_dom_node(rt, &t) else {
+        return Err(rt.throw_str("TypeError: invalid animation target"));
+    };
+    let sub = n == rt.doc.root()
+        || a.first()
+            .is_some_and(|x| get(rt, x, "subtree").is_ok_and(|v| v.to_bool()));
+    let mut result = Vec::new();
+    for &id in &rt.animations.active {
+        let Some(anim) = animation(rt, id) else {
+            continue;
+        };
+        let Some(e) = effect(rt, anim.effect) else {
+            continue;
+        };
+        let Some(target) = e.target else { continue };
+        if (target == n || sub && rt.doc.ancestors(target).contains(&n))
+            && anim.status != Status::Idle
+            && (anim.status != Status::Finished || e.timing.sample(anim.anchor).is_some())
+        {
+            result.push(JsVal::Object(id));
+        }
+    }
+    Ok(JsVal::Object(rt.alloc_array(result)))
+}
+impl JsRuntime {
+    pub fn sample_animations(
+        &mut self,
+        styles: &mut HashMap<NodeId, ComputedStyle>,
+        sheets: &[std::rc::Rc<ferrum_css::Stylesheet>],
+    ) {
+        css::sync(self, styles, sheets);
+        let mut underlying = HashMap::new();
+        for &id in &self.animations.active {
+            if let Some(n) = animation(self, id)
+                .and_then(|a| effect(self, a.effect))
+                .and_then(|e| e.target)
+                && let Some(style) = styles.get(&n)
+            {
+                underlying.entry(n).or_insert_with(|| style.clone());
+            }
+        }
+        self.animations.underlying = underlying;
+        self.animations.compositable = self.apply_effects(styles);
+    }
+    pub fn animation_changed(&self) -> bool {
+        self.animations.dirty
+    }
+    pub fn acknowledge_animation(&mut self) {
+        self.animations.dirty = false;
+    }
+    /// Resample properties which can reuse existing line breaks, containing
+    /// blocks and resources. Other effects need the full layout pipeline.
+    pub fn animation_sample(&self) -> Option<(HashMap<NodeId, ComputedStyle>,bool)> {
+        // If an effect was just added to a rendered node, the underlying
+        // values have not been captured yet. Recascade once in that case.
+        for &id in &self.animations.active {
+            if let Some(n)=animation(self,id).and_then(|a|effect(self,a.effect)).and_then(|e|e.target)
+                && self.view.styles.contains_key(&n) && !self.animations.underlying.contains_key(&n) {
+                return None;
+            }
+        }
+        let mut samples = self.animations.underlying.clone();
+        let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
+        if paint_only && samples.iter().any(|(id,st)|{
+            self.view.styles.get(id).is_none_or(|old|old.transforms.active()!=st.transforms.active())
+        }) {paint_only=false;}
+        Some((samples,paint_only))
+    }
+    fn apply_effects(&self, styles: &mut HashMap<NodeId, ComputedStyle>) -> bool {
+        let mut layers = true;
+        let simple = |name: &str| {
+            matches!(
+                name,
+                "opacity" | "transform" | "translate" | "rotate" | "scale" | "background-color" | "border-color"
+            )
+        };
+        let time = self.now_ms();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+                continue;
+            };
+            let Some(style) = e.target.and_then(|n| styles.get_mut(&n)) else {
+                // Detached and non-rendered targets have no layout to invalidate.
+                continue;
+            };
+            let ctx = UnitContext {
+                font_size: style.font_size,
+                viewport_w: self.viewport_size.0,
+                viewport_h: self.viewport_size.1,
+                ..Default::default()
+            };
+            if let Some((key, from, to)) = &e.transition {
+                layers &= simple(key);
+                from.clone().interpolate(to.clone(), progress as f32).apply(key, style);
+            } else {
+                for (key, val) in ferrum_css::motion::sample(
+                    &e.frames,
+                    progress,
+                    style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    layers &= simple(&key);
+                    val.apply(&key, style);
+                }
+            }
+        }
+        layers
+    }
+}
+pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
+    if !rt.animations.busy() {
+        return false;
+    }
+    rt.animations.running = false;
+    for id in rt.animations.active.clone() {
+        let Some(a) = animation(rt, id).cloned() else {
+            continue;
+        };
+        if a.status != Status::Playing || a.rate == 0. {
+            continue;
+        }
+        let t = a.time(now);
+        let e = effect(rt, a.effect).unwrap();
+        let end = e.timing.end();
+        if a.rate > 0. && t >= end || a.rate < 0. && t <= 0. {
+            let boundary = if a.rate > 0. { end } else { 0. };
+            let visible = e.timing.sample(boundary).is_some();
+            complete(rt, id, a, boundary);
+            if !visible {
+                rt.animations.active.retain(|&i| i != id);
+            }
+        } else {
+            if (!e.frames.is_empty() || e.transition.is_some()) && t >= e.timing.delay {
+                invalidate(rt);
+            }
+            rt.animations.running = true;
+        }
+    }
+    rt.drain_microtasks();
+    css::tick(rt, now);
+    let count = rt.animations.notices.len();
+    for _ in 0..count.min(1024) {
+        let Some((id, ty)) = rt.animations.notices.pop_front() else {
+            break;
+        };
+        let ev = events::create(rt, ty, true);
+        let time = property(rt, id, "currentTime").unwrap_or(JsVal::Null);
+        rt.set_prop_raw(ev, "currentTime", time);
+        rt.set_prop_raw(ev, "timelineTime", JsVal::Number(now));
+        events::dispatch(rt, id, ev);
+        rt.drain_microtasks();
+    }
+    true
+}
+
+pub(crate) fn install(rt: &mut JsRuntime) {
+    let (_, timeline) = channels::interface(
+        rt,
+        "DocumentTimeline",
+        |rt, _, _| {
+            let p = rt.dom_interfaces["DocumentTimeline"];
+            Ok(JsVal::Object(
+                rt.alloc_obj(Some(p), ObjectKind::DocumentTimeline),
+            ))
+        },
+        false,
+    );
+    let clock = rt.alloc_obj(Some(timeline), ObjectKind::DocumentTimeline);
+    rt.animations.timeline = Some(clock);
+    if let JsVal::Object(doc) = wrap_dom_node(rt, rt.doc.root()) {
+        rt.set_hidden(doc, "timeline", JsVal::Object(clock));
+    }
+    let (_, ep) = channels::interface(
+        rt,
+        "KeyframeEffect",
+        |rt, _, a| {
+            let target = a.first().and_then(|v| unwrap_dom_node(rt, v));
+            let e = make_effect(
+                rt,
+                target,
+                a.get(1).unwrap_or(&JsVal::Null),
+                a.get(2).unwrap_or(&JsVal::Undefined),
+            )?;
+            Ok(JsVal::Object(e))
+        },
+        false,
+    );
+    let (_, ap) = channels::interface(
+        rt,
+        "Animation",
+        |rt, _, a| {
+            let e = match a.first() {
+                Some(v) if !v.is_nullish() => effect_id(rt, v.clone())?,
+                _ => make_effect(rt, None, &JsVal::Null, &JsVal::Undefined)?,
+            };
+            Ok(JsVal::Object(make_animation(rt, e, "", false)?))
+        },
+        true,
+    );
+    rt.set_native_method(ep, "getTiming", |rt, t, _| get_timing(rt, t, false));
+    rt.set_native_method(ep, "getComputedTiming", |rt, t, _| get_timing(rt, t, true));
+    rt.set_native_method(ep, "updateTiming", |rt, t, a| {
+        let id = effect_id(rt, t)?;
+        let old = effect(rt, id).unwrap().timing.clone();
+        let new = timing(rt, a.first().unwrap_or(&JsVal::Undefined), old)?;
+        if let ObjectKind::Effect(e) = &mut rt.heap[id.0].kind {
+            e.timing = new;
+        }
+        invalidate(rt);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ep, "setKeyframes", |rt, t, a| {
+        let id = effect_id(rt, t)?;
+        let new = keyframes(rt, a.first().unwrap_or(&JsVal::Null))?;
+        if let ObjectKind::Effect(e) = &mut rt.heap[id.0].kind {
+            e.frames = new.into();
+        }
+        invalidate(rt);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(ep, "getKeyframes", |rt, t, _| {
+        let id = effect_id(rt, t)?;
+        let list = effect(rt, id).unwrap().frames.clone();
+        let mut objects = Vec::new();
+        for frame in list.iter().cloned() {
+            let f = rt.alloc_plain_obj();
+            rt.set_prop_raw(f, "offset", JsVal::Number(frame.offset));
+            rt.set_prop_raw(f, "computedOffset", JsVal::Number(frame.offset));
+            rt.set_prop_raw(f, "easing", JsVal::str(frame.easing));
+            rt.set_prop_raw(f, "composite", JsVal::str("auto"));
+            for (k, v) in frame.values {
+                let mut name = String::new();
+                let mut upper = false;
+                for c in k.chars() {
+                    if c == '-' {
+                        upper = true;
+                    } else if upper {
+                        name.push(c.to_ascii_uppercase());
+                        upper = false;
+                    } else {
+                        name.push(c);
+                    }
+                }
+                rt.set_prop_raw(f, &name, JsVal::str(v));
+            }
+            objects.push(JsVal::Object(f));
+        }
+        Ok(JsVal::Object(rt.alloc_array(objects)))
+    });
+    rt.set_native_method(ap, "play", |rt, t, _| control(rt, t, "play"));
+    rt.set_native_method(ap, "pause", |rt, t, _| control(rt, t, "pause"));
+    rt.set_native_method(ap, "reverse", |rt, t, _| control(rt, t, "reverse"));
+    rt.set_native_method(ap, "cancel", |rt, t, _| control(rt, t, "cancel"));
+    rt.set_native_method(ap, "finish", |rt, t, _| control(rt, t, "finish"));
+    rt.set_native_method(ap, "commitStyles", |rt, t, _| control(rt, t, "commit"));
+    rt.set_native_method(ap, "updatePlaybackRate", |rt, t, a| {
+        let id = playback_id(rt, t)?;
+        write(
+            rt,
+            id,
+            "playbackRate",
+            a.first().unwrap_or(&JsVal::Undefined),
+        )?;
+        Ok(JsVal::Undefined)
+    });
+    css::install(rt, ap);
+    let el = rt.dom_interfaces["Element"];
+    rt.set_native_method(el, "animate", |rt, t, a| {
+        let n =
+            unwrap_dom_node(rt, &t).ok_or_else(|| rt.throw_str("TypeError: expected Element"))?;
+        let options = a.get(1).unwrap_or(&JsVal::Undefined);
+        let e = make_effect(rt, Some(n), a.first().unwrap_or(&JsVal::Null), options)?;
+        let name = option(rt, options, "id", "")?;
+        Ok(JsVal::Object(make_animation(rt, e, &name, true)?))
+    });
+    rt.set_native_method(el, "getAnimations", all);
+    if let Some(&p) = rt.dom_interfaces.get("Document") {
+        rt.set_native_method(p, "getAnimations", all);
+    }
+}

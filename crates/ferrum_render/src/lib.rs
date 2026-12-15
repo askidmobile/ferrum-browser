@@ -5,6 +5,7 @@ pub mod canvas2d;
 pub mod fallback_font;
 pub mod text;
 pub mod ttf;
+mod woff;
 
 pub use canvas::{pack_bgra, ClipRect, Painter};
 pub use canvas2d::{Canvas2dContext, PaintStyle};

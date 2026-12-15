@@ -1,0 +1,74 @@
+//! The Windows UI owns a restricted AppContainer process and an isolated
+//! set of pipes for each desktop tab. Only opt in from a binary whose very
+//! first step is dispatching the dedicated renderer entry point.
+mod host;
+mod session;
+pub(in crate::tab) use session::History;
+pub(super) use session::{Navigation, Seed};
+mod permissions;
+mod renderer;
+
+use super::{wire::*, *};
+use ferrum_platform::{
+    ipc::{self, Packet, Peer, Service, Wire},
+    sandbox,
+};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+pub(in crate::tab) fn enter() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(sandbox::SWITCH)) {
+        // Do not touch the profile or initialize any GUI before this check.
+        let result = sandbox::verify_worker().and_then(|_| renderer::serve());
+        std::process::exit(if result.is_ok() { 0 } else { 71 });
+    }
+    ENABLED.store(true, Ordering::Release);
+}
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn write_packet(out: &Mutex<impl Write>, packet: Packet) -> io::Result<()> {
+    packet.send(&mut *lock(out))
+}
+pub(super) fn start(
+    pipe: Arc<Pipe>,
+    tab: u32,
+    url: Url,
+    http: HttpClient,
+    store: BrowserStorage,
+    view: View,
+) {
+    let init = Init {
+        tab,
+        url,
+        view,
+        js: store.settings.js_enabled,
+        zoom: store.settings.default_zoom,
+        seed: Seed::default(),
+        search_template: store.settings.search_template.clone(),
+        user_activated: false,
+    };
+    let result = host::launch(pipe.clone(), http, store, init);
+    if let Err(error) = result {
+        let mut state = pipe.lock();
+        if !state.closed {
+            state.failed = true;
+            state.closed = true;
+        }
+        drop(state);
+        #[cfg(debug_assertions)]
+        eprintln!("Renderer unavailable: {error}");
+        #[cfg(not(debug_assertions))]
+        let _ = error;
+    }
+}
+
+pub(in crate::tab) struct Begin {
+    pub request: HttpRequest,
+    pub push: bool,
+}
+ferrum_platform::wire_fields!(Begin { request, push });

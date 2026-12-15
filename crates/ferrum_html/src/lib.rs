@@ -1,6 +1,10 @@
 //! Scratch-built HTML5 parser, entity decoder, and arena DOM for Ferrum Browser.
 
+mod component;
+pub use component::{Reaction, ShadowRoot, valid_custom_element_name};
+mod control;
 pub mod dom;
+pub mod mutation;
 pub mod entities;
 pub mod parser;
 pub mod tokenizer;

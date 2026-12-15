@@ -338,13 +338,17 @@ fn named_color(name: &str) -> Option<CssColor> {
     Some(CssColor::rgb(r, g, b))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+mod math;
+pub use math::{Expression, number as parse_number};
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum LengthVal {
     Auto,
     None,
     Px(f32),
     Percent(f32),
     Calc { px: f32, percent: f32 },
+    Math(std::sync::Arc<Expression>),
 }
 
 impl LengthVal {
@@ -352,20 +356,21 @@ impl LengthVal {
         Self::Px(0.0)
     }
 
-    pub fn is_auto(self) -> bool {
+    pub fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
     }
 
-    pub fn resolve(self, containing: f32) -> Option<f32> {
+    pub fn resolve(&self, containing: f32) -> Option<f32> {
         match self {
             Self::Auto | Self::None => None,
-            Self::Px(px) => Some(px),
+            Self::Px(px) => Some(*px),
+            Self::Math(m) => m.resolve(containing),
             Self::Percent(p) => Some(containing * (p / 100.0)),
             Self::Calc { px, percent } => Some(px + containing * (percent / 100.0)),
         }
     }
 
-    pub fn resolve_or(self, containing: f32, default: f32) -> f32 {
+    pub fn resolve_or(&self, containing: f32, default: f32) -> f32 {
         self.resolve(containing).unwrap_or(default)
     }
 }
@@ -376,6 +381,8 @@ pub struct UnitContext {
     pub root_font_size: f32,
     pub viewport_w: f32,
     pub viewport_h: f32,
+    /// Nearest queryable content size, independently for the two axes.
+    pub container: Option<(f32, f32)>,
 }
 
 impl Default for UnitContext {
@@ -385,11 +392,23 @@ impl Default for UnitContext {
             root_font_size: 16.0,
             viewport_w: 1280.0,
             viewport_h: 800.0,
+            container: None,
         }
     }
 }
 
 pub fn parse_length(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
+    // Reject non-finite dimensions instead of propagating NaNs into the
+    // layout, clip and hit-test calculations.
+    let value = parse_length_inner(raw, ctx)?;
+    match value {
+        LengthVal::Px(n) | LengthVal::Percent(n) if !n.is_finite() => None,
+        LengthVal::Calc { px, percent } if !(px.is_finite() && percent.is_finite()) => None,
+        _ => Some(value),
+    }
+}
+
+fn parse_length_inner(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("auto") {
         return Some(LengthVal::Auto);
@@ -397,43 +416,14 @@ pub fn parse_length(raw: &str, ctx: UnitContext) -> Option<LengthVal> {
     if s.eq_ignore_ascii_case("none") {
         return Some(LengthVal::None);
     }
-    let lower = s.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
-        return parse_calc_expr(inner, ctx);
-    }
-    if let Some(inner) = lower.strip_prefix("min(").and_then(|x| x.strip_suffix(')')) {
-        let vals: Vec<f32> = split_top_level_commas(inner)
-            .into_iter()
-            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
-            .collect();
-        return vals.into_iter().reduce(f32::min).map(LengthVal::Px);
-    }
-    if let Some(inner) = lower.strip_prefix("max(").and_then(|x| x.strip_suffix(')')) {
-        let vals: Vec<f32> = split_top_level_commas(inner)
-            .into_iter()
-            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
-            .collect();
-        return vals.into_iter().reduce(f32::max).map(LengthVal::Px);
-    }
-    if let Some(inner) = lower.strip_prefix("clamp(").and_then(|x| x.strip_suffix(')')) {
-        let vals: Vec<f32> = split_top_level_commas(inner)
-            .into_iter()
-            .filter_map(|a| parse_calc_expr(a, ctx)?.resolve(ctx.viewport_w))
-            .collect();
-        if vals.len() == 3 {
-            return Some(LengthVal::Px(vals[1].clamp(vals[0], vals[2])));
-        }
+    if s.ends_with(')') && !s.starts_with('('){
+        return math::length(&s.to_ascii_lowercase(),ctx);
     }
     parse_single_dim(s, ctx)
 }
 
 pub fn parse_px(raw: &str, ctx: UnitContext) -> Option<f32> {
-    match parse_length(raw, ctx)? {
-        LengthVal::Px(p) => Some(p),
-        LengthVal::Percent(pct) => Some(ctx.font_size * (pct / 100.0)),
-        LengthVal::Calc { px, percent } => Some(px + ctx.font_size * (percent / 100.0)),
-        _ => None,
-    }
+    parse_length(raw, ctx)?.resolve(ctx.font_size)
 }
 
 fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
@@ -442,9 +432,18 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
         return Some(LengthVal::Px(0.0));
     }
     if let Some(v) = s.strip_suffix('%') {
-        return Some(LengthVal::Percent(v.trim().parse::<f32>().ok()?));
+        return v.trim().parse::<f32>().ok().filter(|n| n.is_finite()).map(LengthVal::Percent);
     }
     let lower = s.to_ascii_lowercase();
+    if lower.contains("cq") {
+        let (w,h) = ctx.container.unwrap_or((ctx.viewport_w,ctx.viewport_h));
+        for (unit,base) in [("cqw",w),("cqi",w),("cqh",h),("cqb",h),("cqmin",w.min(h)),("cqmax",w.max(h))] {
+            if let Some(num) = lower.strip_suffix(unit) {
+                let px = num.trim().parse::<f32>().ok()? * (base / 100.);
+                return px.is_finite().then_some(LengthVal::Px(px));
+            }
+        }
+    }
     for (unit, factor) in [
         ("rem", ctx.root_font_size),
         ("em", ctx.font_size),
@@ -468,147 +467,12 @@ fn parse_single_dim(s: &str, ctx: UnitContext) -> Option<LengthVal> {
         ("ch", ctx.font_size * 0.52),
     ] {
         if let Some(num) = lower.strip_suffix(unit) {
-            return Some(LengthVal::Px(num.trim().parse::<f32>().ok()? * factor));
+            let px = num.trim().parse::<f32>().ok()? * factor;
+            return px.is_finite().then_some(LengthVal::Px(px));
         }
     }
     // CSS2.1 §4.3.2: non-zero lengths require a unit (only `0` is valid unitless)
     None
-}
-
-fn parse_calc_expr(expr: &str, ctx: UnitContext) -> Option<LengthVal> {
-    // Tokenize simple linear `+` / `-` / `*` / `/` expressions of px and % terms
-    let mut px_total = 0.0f32;
-    let mut pct_total = 0.0f32;
-
-    // Normalize ` + ` and ` - ` tokens (CSS requires spaces around `+`/`-` in calc)
-    let mut terms: Vec<(f32, &str)> = Vec::new();
-    let bytes = expr.as_bytes();
-    let mut sign = 1.0f32;
-    let mut start = 0usize;
-    let mut depth = 0i32;
-    let mut i = 0usize;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'+' | b'-' if depth == 0 && i > start => {
-                let prev = bytes[i - 1];
-                if prev.is_ascii_whitespace() || prev == b')' || prev == b'%' || prev.is_ascii_alphabetic() {
-                    let part = expr[start..i].trim();
-                    if !part.is_empty() {
-                        terms.push((sign, part));
-                    }
-                    sign = if bytes[i] == b'-' { -1.0 } else { 1.0 };
-                    start = i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let last = expr[start..].trim();
-    if !last.is_empty() {
-        terms.push((sign, last));
-    }
-
-    for (sgn, term) in terms {
-        let mut t = term.trim();
-        while t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
-            // Only strip outer parens if they actually match each other
-            let mut d = 0i32;
-            let mut wraps_all = true;
-            for (idx, b) in t.bytes().enumerate() {
-                if b == b'(' {
-                    d += 1;
-                } else if b == b')' {
-                    d -= 1;
-                    if d == 0 && idx + 1 < t.len() {
-                        wraps_all = false;
-                        break;
-                    }
-                }
-            }
-            if wraps_all && d == 0 {
-                t = t[1..t.len() - 1].trim();
-            } else {
-                break;
-            }
-        }
-        if let Some((lhs, rhs)) = split_top_level_op(t, b'*') {
-            if let Ok(mult) = rhs.trim().parse::<f32>() {
-                add_dim_term(lhs, sgn * mult, ctx, &mut px_total, &mut pct_total)?;
-            } else if let Ok(mult) = lhs.trim().parse::<f32>() {
-                add_dim_term(rhs, sgn * mult, ctx, &mut px_total, &mut pct_total)?;
-            } else {
-                return None;
-            }
-        } else if let Some((lhs, rhs)) = split_top_level_op(t, b'/') {
-            let div = rhs.trim().parse::<f32>().ok()?;
-            if div.abs() > 1e-6 {
-                add_dim_term(lhs, sgn / div, ctx, &mut px_total, &mut pct_total)?;
-            } else {
-                return None;
-            }
-        } else {
-            add_dim_term(t, sgn, ctx, &mut px_total, &mut pct_total)?;
-        }
-    }
-
-    if pct_total.abs() < 1e-6 {
-        Some(LengthVal::Px(px_total))
-    } else {
-        Some(LengthVal::Calc {
-            px: px_total,
-            percent: pct_total,
-        })
-    }
-}
-
-fn split_top_level_op(s: &str, op: u8) -> Option<(&str, &str)> {
-    let mut depth = 0i32;
-    for (i, b) in s.bytes().enumerate() {
-        match b {
-            b'(' => depth += 1,
-            b')' => depth = (depth - 1).max(0),
-            c if c == op && depth == 0 => return Some((&s[..i], &s[i + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn add_dim_term(
-    s: &str,
-    scale: f32,
-    ctx: UnitContext,
-    px: &mut f32,
-    pct: &mut f32,
-) -> Option<()> {
-    let trimmed = s.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let parsed = if let Some(inner) = lower.strip_prefix("calc(").and_then(|x| x.strip_suffix(')')) {
-        parse_calc_expr(inner, ctx)?
-    } else if lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(") {
-        parse_length(trimmed, ctx)?
-    } else if let Some(inner) = trimmed
-        .strip_prefix('(')
-        .and_then(|x| x.strip_suffix(')'))
-    {
-        parse_calc_expr(inner, ctx)?
-    } else {
-        parse_single_dim(trimmed, ctx)?
-    };
-    match parsed {
-        LengthVal::Px(v) => *px += v * scale,
-        LengthVal::Percent(p) => *pct += p * scale,
-        LengthVal::Calc { px: a, percent: b } => {
-            *px += a * scale;
-            *pct += b * scale;
-        }
-        _ => return None,
-    }
-    Some(())
 }
 
 #[derive(Debug, Clone)]
@@ -859,4 +723,48 @@ pub fn split_top_level_spaces(s: &str) -> Vec<&str> {
         out.push(&s[st..]);
     }
     out
+}
+
+/// Consume one CSS string token and its escapes (CSS Syntax 3, 4.3).
+pub(crate) fn css_string(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.chars();
+    let quote = chars.next().filter(|c| matches!(c, '\'' | '"'))?;
+    let mut result = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c == quote => return Some((result, chars.as_str())),
+            '\r' | '\n' | '\x0c' => return None,
+            '\0' => result.push('\u{fffd}'),
+            '\\' => match chars.next()? {
+                '\r' => {if chars.as_str().starts_with('\n') {chars.next();}}
+                '\n' | '\x0c' => {}
+                c if c.is_ascii_hexdigit() => {
+                    let mut value = c.to_digit(16)?;
+                    for _ in 1..6 {
+                        let Some(next) = chars.clone().next().and_then(|c| c.to_digit(16)) else {break;};
+                        chars.next();
+                        value = value * 16 + next;
+                    }
+                    if chars.as_str().starts_with("\r\n") {
+                        chars.next();
+                        chars.next();
+                    } else if chars.as_str().starts_with([' ', '\t', '\r', '\n', '\x0c']) {
+                        chars.next();
+                    }
+                    result.push(char::from_u32(value).filter(|&c| c!='\0').unwrap_or('\u{fffd}'));
+                }
+                c => result.push(c),
+            }
+            c => result.push(c),
+        }
+    }
+    None
+}
+
+#[test]
+fn css_string_escapes_and_line_continuations() {
+    assert_eq!(css_string(r#""\a0 \2022 \0000A0\0 \d800 \"\\!" and"#),
+        Some(("\u{a0}\u{2022}\u{a0}\u{fffd}\u{fffd}\"\\!".into()," and")));
+    assert_eq!(css_string("'a\\\r\nb'"),Some(("ab".into(),"")));
+    assert!(css_string("'unterminated").is_none());
 }

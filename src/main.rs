@@ -4,12 +4,17 @@
 //! WebGL 1.0/2.0 (GLSL Shader Compiler & 3D Z-Buffer Pipeline), WebAssembly 1.0 VM,
 //! and HTTP/1.1 + HTTPS (TLS 1.2/1.3).
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use ferrum_browser::app::BrowserApp;
 use ferrum_platform::{PlatformWindow, WindowConfig};
 
 fn main() {
+    ferrum_browser::tab::initialize_desktop();
+    #[cfg(target_os = "windows")]
+    ferrum_platform::d3d11::prewarm();
     let initial_arg = std::env::args().nth(1);
-    let mut app = BrowserApp::new(1320, 860, initial_arg.as_deref());
+    let mut app = BrowserApp::new_desktop(1320, 860, initial_arg.as_deref());
 
     let config = WindowConfig {
         title: app.window_title(),
@@ -21,11 +26,14 @@ fn main() {
     let mut window = match PlatformWindow::new(config) {
         Ok(w) => w,
         Err(err) => {
-            eprintln!("Fatal error creating Ferrum Browser x64 window: {err}");
+            ferrum_platform::report_startup_error(&format!("Не удалось открыть окно Ferrum Browser.\n{err}"));
+            app.shutdown();
             std::process::exit(1);
         }
     };
 
+    app.attach_waker(window.waker());
+    app.set_gpu_video_overlay(window.supports_gpu_video_overlay());
     app.render_and_present(&mut window);
 
     while !app.should_quit {
@@ -40,12 +48,15 @@ fn main() {
         let events = window.wait_events_timeout(timeout_ms);
         for ev in events {
             app.handle_event(ev, &mut window);
+            if app.should_quit {return;}
         }
 
         app.tick(&mut window);
 
         if app.needs_redraw {
             app.render_and_present(&mut window);
+        } else if app.has_pending_video_only() {
+            app.present_video_only(&mut window);
         }
     }
 }
@@ -76,7 +87,7 @@ mod tests {
             "about:history",
             "about:settings",
         ] {
-            let mut app = BrowserApp::new(1024, 768, Some(page_url));
+            let mut app = BrowserApp::new_isolated(1024, 768, Some(page_url));
             app.tick(&mut win);
             app.render_and_present(&mut win);
 
@@ -128,7 +139,7 @@ mod tests {
         .expect("Win32 x64 window creation must succeed");
 
         let url = format!("http://127.0.0.1:{port}/");
-        let mut app = BrowserApp::new(800, 600, Some(&url));
+        let mut app = BrowserApp::new_isolated(800, 600, Some(&url));
 
         for _ in 0..40 {
             let _ = window.poll_events();

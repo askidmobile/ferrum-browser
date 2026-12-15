@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Iframe Child</title>
+<style>
+  body {
+    margin: 0;
+    padding: 8px;
+    background: #1e3a8a;
+    color: #fff;
+    font-family: "Segoe UI", Arial, sans-serif;
+  }
+  .mini-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 64px);
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .mini-grid img {
+    width: 64px;
+    height: 64px;
+    border: 2px solid #facc15;
+    display: block;
+  }
+</style>
+</head>
+<body>
+  <div style="font-size:13px;font-weight:bold;">HTTP IFRAME OK</div>
+  <div class="mini-grid">
+    <img src="/tile/0.png" alt="i0">
+    <img src="/tile/1.png" alt="i1">
+    <img src="/tile/2.png" alt="i2">
+    <img src="/tile/3.png" alt="i3">
+  </div>
+</body>
+</html>

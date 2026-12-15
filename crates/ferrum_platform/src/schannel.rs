@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::ptr::{null, null_mut};
 
+pub(crate) mod quic;
 type DWORD = u32;
 type SECURITY_STATUS = i32;
 
@@ -16,8 +17,6 @@ const SECPKG_CRED_OUTBOUND: DWORD = 0x0000_0002;
 const SCHANNEL_CRED_VERSION: DWORD = 4;
 const SCH_CRED_NO_DEFAULT_CREDS: DWORD = 0x0000_0010;
 const SCH_CRED_AUTO_CRED_VALIDATION: DWORD = 0x0000_0020;
-const SCH_CRED_IGNORE_NO_REVOCATION_CHECK: DWORD = 0x0000_0080;
-const SCH_CRED_IGNORE_REVOCATION_OFFLINE: DWORD = 0x0000_0100;
 const SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: DWORD = 0x0000_0400;
 const SCH_USE_STRONG_CRYPTO: DWORD = 0x0040_0000;
 
@@ -39,7 +38,40 @@ const SECBUFFER_EXTRA: DWORD = 5;
 const SECBUFFER_STREAM_TRAILER: DWORD = 6;
 const SECBUFFER_STREAM_HEADER: DWORD = 7;
 
+const SECBUFFER_APPLICATION_PROTOCOLS: DWORD = 18;
+const SECPKG_ATTR_APPLICATION_PROTOCOL: DWORD = 35;
+const SEC_NEGOTIATION_EXT_ALPN: DWORD = 2;
+const SEC_NEGOTIATION_SUCCESS: DWORD = 1;
 const SECPKG_ATTR_STREAM_SIZES: DWORD = 4;
+
+#[repr(C)]
+struct ApplicationProtocol {
+    status: DWORD,
+    extension: DWORD,
+    size: u8,
+    id: [u8; 255],
+}
+
+// SSPI uses native-endian byte counts followed by TLS opaque protocol IDs.
+// Pack the variable tail without the padding of a C structure with a single
+// placeholder element.
+fn application_protocols(ids: &[&[u8]]) -> io::Result<Vec<u8>> {
+    if ids.is_empty() {return Ok(Vec::new());}
+    let mut list=Vec::with_capacity(32);
+    for &id in ids {
+        if id.is_empty() || id.len()>255 || list.len()+1+id.len()>u16::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid ALPN list"));
+        }
+        list.push(id.len() as u8);
+        list.extend_from_slice(id);
+    }
+    let mut data=Vec::with_capacity(list.len()+10);
+    data.extend_from_slice(&(6+list.len() as u32).to_ne_bytes());
+    data.extend_from_slice(&SEC_NEGOTIATION_EXT_ALPN.to_ne_bytes());
+    data.extend_from_slice(&(list.len() as u16).to_ne_bytes());
+    data.extend_from_slice(&list);
+    Ok(data)
+}
 const SECPKG_ATTR_CONNECTION_INFO: DWORD = 90;
 
 const SEC_E_OK: SECURITY_STATUS = 0;
@@ -190,73 +222,86 @@ pub struct SchannelStream {
     dec_pos: usize,
     eof: bool,
     host_wide: Vec<u16>,
+    alpn: Vec<u8>,
+}
+
+const CLIENT_FLAGS: DWORD = SCH_CRED_NO_DEFAULT_CREDS
+    | SCH_CRED_AUTO_CRED_VALIDATION
+    | SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
+    | SCH_USE_STRONG_CRYPTO;
+
+#[repr(C)]
+struct TlsParameters {
+    alpn_count: DWORD,
+    alpn_ids:*mut c_void,
+    disabled_protocols: DWORD,
+    disabled_count:DWORD,
+    disabled_crypto:*mut c_void,
+    flags:DWORD,
+}
+
+#[repr(C)]
+struct SchCredentials {
+    version:DWORD,
+    format:DWORD,
+    count:DWORD,
+    certificates:*const *const c_void,
+    root_store:*mut c_void,
+    mappers:DWORD,
+    mapper_list:*mut *mut c_void,
+    lifespan:DWORD,
+    flags:DWORD,
+    parameter_count:DWORD,
+    parameters:*mut TlsParameters,
+}
+
+fn credentials(tls13_only:bool)->io::Result<SecHandle>{
+    let package:Vec<u16>="Microsoft Unified Security Protocol Provider\0".encode_utf16().collect();
+    let mut params=TlsParameters{
+        alpn_count:0,alpn_ids:null_mut(),
+        // SSL 2/3, TLS 1.0/1.1. TLS 1.3 recordless mode is QUIC-only.
+        disabled_protocols:0x0000_02aa | if tls13_only{SP_PROT_TLS1_2_CLIENT}else{0},
+        disabled_count:0,disabled_crypto:null_mut(),flags:0,
+    };
+    let modern=SchCredentials{
+        version:5,format:0,count:0,certificates:null(),root_store:null_mut(),
+        mappers:0,mapper_list:null_mut(),lifespan:0,flags:CLIENT_FLAGS,
+        parameter_count:1,parameters:&mut params,
+    };
+    let legacy=SchannelCred{
+        dw_version:SCHANNEL_CRED_VERSION,c_creds:0,pa_cred:null(),h_root_store:null_mut(),
+        c_mappers:0,aph_mappers:null_mut(),c_supported_algs:0,palg_supported_algs:null(),
+        grbit_enabled_protocols:SP_PROT_TLS1_2_CLIENT,dw_minimum_cipher_strength:128,
+        dw_maximum_cipher_strength:0,dw_session_lifespan:0,dw_flags:CLIENT_FLAGS,dw_cred_format:0,
+    };
+    let mut status=SEC_E_OK;
+    // Use SCH_CREDENTIALS for TLS 1.3 support. Legacy systems can still
+    // acquire TLS 1.2 credentials, with the same certificate policy.
+    for data in [(&modern as *const SchCredentials).cast::<c_void>(), (&legacy as *const SchannelCred).cast()]{
+        let mut cred=SecHandle::default();
+        let mut expiry=SecurityInteger::default();
+        // SAFETY: Each data pointer identifies its structure using dwVersion,
+        // and the credential and parameter storage outlives this call.
+        status=unsafe{AcquireCredentialsHandleW(null(),package.as_ptr(),SECPKG_CRED_OUTBOUND,
+            null(),data,null(),null(),&mut cred,&mut expiry)};
+        if status==SEC_E_OK{return Ok(cred);}
+        if tls13_only{break;}
+    }
+    Err(io::Error::other(format!("Schannel AcquireCredentialsHandleW failed: 0x{:08X}",status as u32)))
 }
 
 impl SchannelStream {
     pub fn connect(host: &str, tcp: TcpStream) -> io::Result<Self> {
-        let pkg_name: Vec<u16> = "Microsoft Unified Security Protocol Provider\0"
-            .encode_utf16()
-            .collect();
+        Self::connect_alpn(host, tcp, &[])
+    }
+
+    pub fn connect_alpn(host: &str, tcp: TcpStream, protocols: &[&[u8]]) -> io::Result<Self> {
+        let mut offer = application_protocols(protocols)?;
+        if host.is_empty() || host.contains('\0') {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid TLS host"));
+        }
         let host_wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let base_flags = SCH_CRED_NO_DEFAULT_CREDS
-            | SCH_CRED_AUTO_CRED_VALIDATION
-            | SCH_CRED_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT
-            | SCH_CRED_IGNORE_NO_REVOCATION_CHECK
-            | SCH_CRED_IGNORE_REVOCATION_OFFLINE
-            | SCH_USE_STRONG_CRYPTO;
-
-        // Prefer explicit TLS 1.2 + TLS 1.3; fallback to TLS 1.2 if OS build rejects TLS 1.3 bit
-        let proto_candidates = [
-            SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT,
-            SP_PROT_TLS1_2_CLIENT,
-        ];
-
-        let mut cred = SecHandle::default();
-        let mut last_status = SEC_E_OK;
-        for protos in proto_candidates {
-            let schannel_cred = SchannelCred {
-                dw_version: SCHANNEL_CRED_VERSION,
-                c_creds: 0,
-                pa_cred: null(),
-                h_root_store: null_mut(),
-                c_mappers: 0,
-                aph_mappers: null_mut(),
-                c_supported_algs: 0,
-                palg_supported_algs: null(),
-                grbit_enabled_protocols: protos,
-                dw_minimum_cipher_strength: 128,
-                dw_maximum_cipher_strength: 0,
-                dw_session_lifespan: 0,
-                dw_flags: base_flags,
-                dw_cred_format: 0,
-            };
-
-            let mut expiry = SecurityInteger::default();
-            last_status = unsafe {
-                AcquireCredentialsHandleW(
-                    null(),
-                    pkg_name.as_ptr(),
-                    SECPKG_CRED_OUTBOUND,
-                    null(),
-                    (&schannel_cred as *const SchannelCred).cast(),
-                    null(),
-                    null(),
-                    &mut cred,
-                    &mut expiry,
-                )
-            };
-            if last_status == SEC_E_OK {
-                break;
-            }
-        }
-
-        if last_status != SEC_E_OK {
-            return Err(io::Error::other(format!(
-                "Schannel AcquireCredentialsHandleW failed: 0x{:08X}",
-                last_status as u32
-            )));
-        }
+        let cred = credentials(false)?;
 
         let mut stream = Self {
             tcp,
@@ -274,17 +319,45 @@ impl SchannelStream {
             dec_pos: 0,
             eof: false,
             host_wide,
+            alpn: Vec::new(),
         };
 
-        stream.perform_handshake()?;
+        stream.perform_handshake(&mut offer)?;
+        if !offer.is_empty() {
+            let mut result = ApplicationProtocol {status:0, extension:0, size:0, id:[0;255]};
+            // SAFETY: SSPI writes the fixed SecPkgContext_ApplicationProtocol
+            // structure. The context remains owned by stream for the call.
+            let status = unsafe {
+                QueryContextAttributesW(&mut stream.ctx, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                    (&mut result as *mut ApplicationProtocol).cast())
+            };
+            if status != SEC_E_OK {
+                return Err(io::Error::other(format!("Cannot query ALPN: 0x{:08X}",status as u32)));
+            }
+            if result.status == SEC_NEGOTIATION_SUCCESS {
+                let selected=&result.id[..result.size as usize];
+                if result.extension != SEC_NEGOTIATION_EXT_ALPN || !protocols.contains(&selected) {
+                    return Err(io::Error::other("TLS selected an unadvertised protocol"));
+                }
+                stream.alpn.extend_from_slice(selected);
+            }
+        }
         Ok(stream)
+    }
+
+    pub fn negotiated_protocol(&self) -> &[u8] {
+        &self.alpn
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.tcp.set_read_timeout(timeout)
     }
 
     pub fn connection_info(&self) -> &TlsConnectionInfo {
         &self.conn_info
     }
 
-    fn perform_handshake(&mut self) -> io::Result<()> {
+    fn perform_handshake(&mut self, offer: &mut [u8]) -> io::Result<()> {
         let flags = ISC_REQ_SEQUENCE_DETECT
             | ISC_REQ_REPLAY_DETECT
             | ISC_REQ_CONFIDENTIALITY
@@ -329,6 +402,16 @@ impl SchannelStream {
                 p_buffers: in_bufs.as_mut_ptr(),
             };
 
+            let mut protocols = SecBuffer {
+                cb_buffer: offer.len() as DWORD,
+                buffer_type: SECBUFFER_APPLICATION_PROTOCOLS,
+                pv_buffer: offer.as_mut_ptr().cast(),
+            };
+            let mut protocol_desc = SecBufferDesc {
+                ul_version: SECBUFFER_VERSION,
+                c_buffers: 1,
+                p_buffers: &mut protocols,
+            };
             let mut attrs: DWORD = 0;
             let mut expiry = SecurityInteger::default();
 
@@ -340,7 +423,9 @@ impl SchannelStream {
                     flags,
                     0,
                     0,
-                    if first && self.enc_in.is_empty() {
+                    if first && !offer.is_empty() {
+                        &mut protocol_desc
+                    } else if first && self.enc_in.is_empty() {
                         null_mut()
                     } else {
                         &mut in_desc
@@ -429,7 +514,10 @@ impl SchannelStream {
                         (&mut ci as *mut SecPkgContextConnectionInfo).cast(),
                     )
                 };
-                if ci_status == SEC_E_OK {
+                if ci_status != SEC_E_OK {
+                    return Err(io::Error::other("No verified TLS connection information"));
+                }
+                {
                     // Reject deprecated protocols (< TLS 1.2) or weak ciphers (< 128-bit)
                     if (ci.dw_protocol & (SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT)) == 0 {
                         return Err(io::Error::other(format!(
@@ -589,7 +677,7 @@ impl Read for SchannelStream {
                     self.eof = true;
                 }
                 SEC_I_RENEGOTIATE => {
-                    self.perform_handshake()?;
+                    self.perform_handshake(&mut [])?;
                 }
                 err => {
                     return Err(io::Error::other(format!(
@@ -690,4 +778,37 @@ mod tests {
         assert_eq!(std::mem::size_of::<SecPkgContextStreamSizes>(), 20);
         assert_eq!(std::mem::size_of::<SchannelCred>(), 80);
     }
+}
+
+#[test]
+fn alpn_input_has_sspi_lengths_and_network_order_ids() {
+    assert_eq!(std::mem::size_of::<ApplicationProtocol>(),264);
+    let bytes=application_protocols(&[b"h2",b"http/1.1"]).unwrap();
+    assert_eq!(&bytes[10..],b"\x02h2\x08http/1.1");
+    assert_eq!(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as usize,bytes.len()-4);
+    assert!(application_protocols(&[b""]).is_err());
+    assert!(application_protocols(&[&[1;256]]).is_err());
+}
+
+#[test]
+#[ignore = "Requires live TLS sites with ALPN"]
+fn negotiate_live_application_protocol(){
+    use std::net::ToSocketAddrs;
+    use std::time::Duration;
+    let mut count=0;
+    let timeout=Duration::from_secs(6);
+    for host in ["example.com","www.google.com","www.cloudflare.com"]{
+        let Ok(addresses)=(host,443).to_socket_addrs()else{continue;};
+        let Some(tcp)=addresses.into_iter().find_map(|addr| TcpStream::connect_timeout(&addr,timeout).ok())else{continue;};
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        tcp.set_write_timeout(Some(timeout)).unwrap();
+        match SchannelStream::connect_alpn(host,tcp,&[b"h2",b"http/1.1"]){
+            Ok(tls)=>{
+                println!("{host} {} ALPN {:?}",tls.connection_info().protocol,String::from_utf8_lossy(tls.negotiated_protocol()));
+                if tls.negotiated_protocol()==b"h2"{count+=1;}
+            }
+            Err(e)=>println!("{host} {e}"),
+        }
+    }
+    assert!(count>0);
 }

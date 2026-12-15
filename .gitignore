@@ -15,3 +15,6 @@ Desktop.ini
 *.swo
 *.pdb
 *.log
+
+# Local zcode worktrees
+.zcode/

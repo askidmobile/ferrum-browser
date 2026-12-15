@@ -437,6 +437,14 @@ fn behavior_http_cache_fresh_nostore_etag_304_and_hard_reload() {
 
 #[test]
 fn security_js_sandbox_cors_csp_httponly_and_gc() {
+    fn wait_for_network(rt: &mut JsRuntime) {
+        let start = std::time::Instant::now();
+        while rt.has_pending_requests() {
+            assert!(start.elapsed() < Duration::from_secs(5), "network callback timeout");
+            rt.tick_timers_and_raf();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     // Local server with CORS denied endpoint + CORS allowed endpoint
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -487,6 +495,7 @@ fn security_js_sandbox_cors_csp_httponly_and_gc() {
     "#,
     )
     .unwrap();
+    wait_for_network(&mut rt);
     assert!(matches!(rt.eval_script("fileBlocked").unwrap(), JsVal::Bool(true)));
 
     // 3. Verify CORS blocks reading cross-origin without ACAO, and permits with ACAO: *
@@ -499,6 +508,7 @@ fn security_js_sandbox_cors_csp_httponly_and_gc() {
     "#
     ))
     .unwrap();
+    wait_for_network(&mut rt);
     assert!(matches!(rt.eval_script("corsBlocked").unwrap(), JsVal::Bool(true)));
     let cors_ok = rt.eval_script("corsOk").unwrap();
     assert_eq!(rt.val_to_string(&cors_ok), "allowed");
@@ -516,7 +526,7 @@ fn security_js_sandbox_cors_csp_httponly_and_gc() {
     assert!(loop_res.is_err(), "Infinite loop must trip step budget guard");
 
     // 6. Verify deeply nested parser input is safely rejected (no Rust stack overflow)
-    let deep_parens = format!("{}1{}", "(".repeat(400), ")".repeat(400));
+    let deep_parens = format!("{}1{}", "(".repeat(1200), ")".repeat(1200));
     assert!(rt.eval_script(&deep_parens).is_err());
 
     // 7. Verify Mark-and-Sweep GC reclaims temporary objects
@@ -689,7 +699,7 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
 
     let mut win = PlatformWindow::new_headless(WindowConfig::default());
     let p1_url = format!("http://127.0.0.1:{port}/page1");
-    let mut app = BrowserApp::new(1280, 820, Some(&p1_url));
+    let mut app = BrowserApp::new_isolated(1280, 820, Some(&p1_url));
 
     let wait_loaded = |app: &mut BrowserApp, win: &mut PlatformWindow| {
         for _ in 0..80 {
@@ -881,8 +891,16 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
     assert_eq!(app.storage.downloads.len(), dl_before + 1);
     let rec = app.storage.downloads.last().unwrap().clone();
     assert!(rec.filename.ends_with("test_ferrum_dl.txt"));
-    assert!(rec.saved_rel_path.starts_with("browser_data/downloads/"));
+    let saved = std::path::Path::new(&rec.saved_rel_path);
+    assert_eq!(saved.parent().unwrap(), std::env::temp_dir().join("ferrum-test-downloads"));
+    assert_eq!(std::fs::read(saved).unwrap(), b"ferrum-download-payload");
     assert_eq!(rec.size_bytes, b"ferrum-download-payload".len());
+    #[cfg(windows)]
+    {
+        let mut stream = saved.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        assert_eq!(std::fs::read_to_string(stream).unwrap(), "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
     // Clean up test download file so we leave workspace clean
     let _ = std::fs::remove_file(&rec.saved_rel_path);
 
@@ -953,7 +971,7 @@ fn behavior_text_input_blinking_caret_focus_within_and_dom_focus_events() {
         height: 640,
         dark_mode: false,
     });
-    let mut app = BrowserApp::new(900, 640, Some(&format!("http://127.0.0.1:{port}/")));
+    let mut app = BrowserApp::new_isolated(900, 640, Some(&format!("http://127.0.0.1:{port}/")));
     for _ in 0..80 {
         app.tick(&mut win);
         if !app.cur_tab().is_loading() {
@@ -1194,7 +1212,7 @@ fn behavior_dynamic_js_images_srcset_onload_and_dynamic_scripts() {
         height: 600,
         dark_mode: false,
     });
-    let mut app = BrowserApp::new(800, 600, Some(&format!("http://127.0.0.1:{port}/")));
+    let mut app = BrowserApp::new_isolated(800, 600, Some(&format!("http://127.0.0.1:{port}/")));
     for _ in 0..100 {
         app.tick(&mut win);
         app.render_and_present(&mut win);

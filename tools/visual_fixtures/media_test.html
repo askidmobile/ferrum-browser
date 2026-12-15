@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum Local HTML5 Audio &amp; Media Test</title>
+<style>
+  body {
+    margin: 0;
+    padding: 24px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: #0f172a;
+    color: #f8fafc;
+  }
+  .panel {
+    max-width: 720px;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    padding: 20px;
+  }
+  button {
+    background: #2563eb;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 10px 18px;
+    font-size: 14px;
+    cursor: pointer;
+    margin-right: 10px;
+  }
+  pre {
+    background: #020617;
+    color: #38bdf8;
+    padding: 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h1>Local HTML5 Audio &amp; WebAudio Test</h1>
+    <p>Tests local WAV &lt;audio&gt; element playback and AudioContext oscillator.</p>
+    <audio id="aud" controls autoplay src="/tone.wav" style="width:100%;margin:12px 0;"></audio>
+    <div>
+      <button id="btn-play" type="button">Play &lt;audio&gt;</button>
+      <button id="btn-webaudio" type="button">Start WebAudio 440Hz</button>
+    </div>
+    <pre id="log">Initializing...</pre>
+  </div>
+  <script>
+    var logEl = document.getElementById('log');
+    function log(msg) {
+      logEl.textContent += '\n' + msg;
+      console.log('[media-fixture]', msg);
+    }
+    var aud = document.getElementById('aud');
+    ['loadedmetadata', 'canplay', 'play', 'playing', 'pause', 'ended', 'error', 'timeupdate'].forEach(function(ev) {
+      aud.addEventListener(ev, function() {
+        if (ev === 'timeupdate' && Math.floor(aud.currentTime * 10) % 5 !== 0) return;
+        log('audio event: ' + ev + ' t=' + (aud.currentTime || 0).toFixed(2) + ' paused=' + aud.paused + ' err=' + (aud.error ? aud.error.code : 'none'));
+      });
+    });
+    document.getElementById('btn-play').addEventListener('click', function() {
+      var p = aud.play();
+      if (p && p.then) {
+        p.then(function() { log('aud.play() resolved'); }).catch(function(e) { log('aud.play() rejected: ' + e); });
+      }
+    });
+    document.getElementById('btn-webaudio').addEventListener('click', function() {
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) { log('WebAudio AudioContext NOT available'); return; }
+        var ctx = new AC();
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.frequency.value = 440;
+        gain.gain.value = 0.2;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        log('WebAudio oscillator started, state=' + ctx.state);
+      } catch (e) {
+        log('WebAudio error: ' + e);
+      }
+    });
+    setTimeout(function() {
+      try {
+        var p = aud.play();
+        if (p && p.catch) p.catch(function(e) { log('autoplay err: ' + e); });
+      } catch (e) {
+        log('autoplay throw: ' + e);
+      }
+    }, 300);
+  </script>
+</body>
+</html>

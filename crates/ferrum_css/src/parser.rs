@@ -15,13 +15,103 @@ pub struct StyleRule {
     pub selectors: Vec<ComplexSelector>,
     pub declarations: Vec<Declaration>,
     pub media_condition: Option<String>,
+    pub containers: Vec<std::sync::Arc<crate::container::Query>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFace {
+    pub family: String,
+    pub sources: Vec<String>,
+    pub weight: (u16, u16),
+    pub italic: bool,
+    pub ranges: Vec<(u32, u32)>,
+    pub media: Option<String>,
+}
+
+impl FontFace {
+    fn parse(block: &str, media: Option<&str>) -> Option<Self> {
+        let mut face = Self {
+            family: String::new(),
+            sources: Vec::new(),
+            weight: (400, 400),
+            italic: false,
+            ranges: Vec::new(),
+            media: media.map(str::to_owned),
+        };
+        for d in parse_declarations(block) {
+            let value = d.value.trim();
+            match d.property.as_str() {
+                "font-family" => face.family = value.trim_matches(['"', '\'']).to_owned(),
+                "src" => {
+                    let sources: Vec<_> = crate::values::split_top_level_commas(value)
+                        .into_iter().filter_map(extract_css_url_local).take(8).collect();
+                    if !sources.is_empty() {face.sources = sources;}
+                }
+                "font-style" => {
+                    face.italic = value.split_ascii_whitespace().next().is_some_and(|v| {
+                        v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique")
+                    });
+                }
+                "font-weight" => {
+                    let mut values = value.split_ascii_whitespace().filter_map(|v| {
+                        match v.to_ascii_lowercase().as_str() {
+                            "normal" => Some(400),
+                            "bold" => Some(700),
+                            _ => v.parse::<u16>().ok().filter(|n| (1..=1000).contains(n)),
+                        }
+                    });
+                    if let Some(a) = values.next() {
+                        let b = values.next().unwrap_or(a);
+                        face.weight = (a.min(b), a.max(b));
+                    }
+                }
+                "unicode-range" => {
+                    face.ranges = value.split(',').filter_map(|v| {
+                        let v = v.trim().strip_prefix(['u', 'U'])?.strip_prefix('+')?;
+                        let (a,b) = v.split_once('-').unwrap_or((v,v));
+                        if a.len()>6 || b.len()>6 {return None;}
+                        let lo = u32::from_str_radix(&a.replace('?', "0"),16).ok()?;
+                        let hi = u32::from_str_radix(&b.replace('?', "F"),16).ok()?.min(0x10ffff);
+                        (lo<=hi).then_some((lo,hi))
+                    }).take(512).collect();
+                }
+                _ => {}
+            }
+        }
+        (!face.family.is_empty() && !face.sources.is_empty()).then_some(face)
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+    #[test]
+    fn font_descriptors_include_src_order_and_ranges() {
+        let sheet=parse_stylesheet(r#"@media screen {
+            @font-face {font-family:"Example";font-style:oblique 0deg 16deg;
+                font-weight:100 900; src:local("Example"),url("data:font/woff2;base64,AA==") format("woff2"), url(example.ttf);
+                unicode-range:U+4??,u+20BD,U+0020-007F}
+        }"#);
+        let face=&sheet.font_faces[0];
+        assert_eq!(face.family,"Example");
+        assert_eq!(face.sources,["data:font/woff2;base64,AA==","example.ttf"]);
+        assert_eq!(face.weight,(100,900));
+        assert_eq!(face.ranges,[(1024,1279),(0x20bd,0x20bd),(32,127)]);
+        assert!(face.italic && face.media.is_some());
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
+    /// Tree in which the author sheet was inserted. None denotes the document.
+    pub scope: Option<ferrum_html::NodeId>,
+    /// Owner element and the original href or @import. An asynchronous
+    /// fetch must not apply to a detached, reparented or retargeted link.
+    pub owner: Option<(ferrum_html::NodeId, String)>,
     pub rules: Vec<StyleRule>,
     pub imports: Vec<String>,
-    pub font_faces: Vec<(String, String)>,
+    pub font_faces: Vec<FontFace>,
+    pub keyframes: Vec<crate::motion::Keyframes>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +119,7 @@ pub struct MediaViewport {
     pub width: f32,
     pub height: f32,
     pub dark_mode: bool,
+    pub reduced_motion: bool,
 }
 
 impl Default for MediaViewport {
@@ -37,6 +128,7 @@ impl Default for MediaViewport {
             width: 1280.0,
             height: 800.0,
             dark_mode: false,
+            reduced_motion: false,
         }
     }
 }
@@ -94,11 +186,12 @@ pub fn strip_css_comments(input: &str) -> String {
 pub fn parse_stylesheet(source: &str) -> Stylesheet {
     let clean = strip_css_comments(source);
     let mut sheet = Stylesheet::default();
-    parse_rules_into(&clean, None, &mut sheet);
+    parse_rules_into(&clean, None, &mut sheet, 0);
     sheet
 }
 
-fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
+fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, depth: u8) {
+    if depth >= 48 { return; }
     let bytes = src.as_bytes();
     let mut i = 0usize;
 
@@ -152,7 +245,17 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
                         Some(prev) => format!("{prev} and {cond_trimmed}"),
                         None => cond_trimmed.to_owned(),
                     };
-                    parse_rules_into(block_inner, Some(&combined), sheet);
+                    parse_rules_into(block_inner, Some(&combined), sheet, depth + 1);
+                } else if let Some(cond) = lower_hdr.strip_prefix("@container")
+                    && cond.starts_with(|c:char| c.is_ascii_whitespace() || c == '(') {
+                    // Preserve case in names and custom property values.
+                    if let Some(query) = crate::container::Query::parse(&header["@container".len()..]) {
+                        let first = sheet.rules.len();
+                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        for rule in &mut sheet.rules[first..] {
+                            rule.containers.push(query.clone());
+                        }
+                    }
                 } else if lower_hdr.starts_with("@supports") {
                     let cond = lower_hdr.trim_start_matches("@supports").trim();
                     // Skip `@supports not (...)` fallback blocks for features Ferrum supports
@@ -162,41 +265,57 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
                             || cond.contains("grid")
                             || cond.contains("flex")
                             || cond.contains("overflow")
-                            || cond.contains("gap"));
+                            || cond.contains("container-type")
+                            || cond.contains("gap")
+                            || cond.contains("inset")
+                            || cond.contains("sticky")
+                            || cond.contains("transform")
+                            || cond.contains("filter")
+                            || cond.contains("clip-path")
+                            || cond.contains("selector(:has"));
                     if !skip_not {
-                        parse_rules_into(block_inner, media, sheet);
+                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                    }
+                } else if lower_hdr.starts_with("@keyframes") || lower_hdr.starts_with("@-webkit-keyframes") {
+                    if let Some((_, name)) = header.split_once(char::is_whitespace)
+                        && let Some(frames) = parse_keyframes(name, block_inner, media)
+                    {
+                        sheet.keyframes.push(frames);
+                    }
+                } else if lower_hdr.starts_with("@layer") {
+                    parse_rules_into(block_inner, media, sheet, depth + 1);
+                } else if lower_hdr.starts_with("@scope") {
+                    let scope_parent = extract_scope_root(header);
+                    if let Some(root_sel) = scope_parent {
+                        let scoped_inner = if block_inner.contains(":scope") {
+                            Some(block_inner.replace(":scope", "&"))
+                        } else {
+                            None
+                        };
+                        let inner_ref = scoped_inner.as_deref().unwrap_or(block_inner);
+                        parse_style_block(inner_ref, &root_sel, media, sheet, depth + 1);
+                    } else {
+                        parse_rules_into(block_inner, media, sheet, depth + 1);
                     }
                 } else if lower_hdr.starts_with("@font-face") {
-                    let decls = parse_declarations(block_inner);
-                    let mut fam = None;
-                    let mut url = None;
-                    for d in decls {
-                        if d.property == "font-family" {
-                            let clean = d.value.trim().trim_matches(|c| c == '"' || c == '\'');
-                            if !clean.is_empty() {
-                                fam = Some(clean.to_owned());
-                            }
-                        } else if d.property == "src" {
-                            if let Some(u) = extract_css_url_local(&d.value) {
-                                url = Some(u);
-                            }
-                        }
-                    }
-                    if let (Some(f), Some(u)) = (fam, url) {
-                        sheet.font_faces.push((f, u));
+                    if let Some(face) = FontFace::parse(block_inner, media) {
+                        sheet.font_faces.push(face);
                     }
                 }
-                // `@keyframes`, `@page` cleanly skipped
                 continue;
             }
             break;
         }
 
-        // Regular `selector { declarations }` rule
+        // Regular `selector { declarations / nested rules }` rule
         let sel_start = i;
         let mut quote: Option<u8> = None;
         while i < bytes.len() {
             if let Some(q) = quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
                 if bytes[i] == q {
                     quote = None;
                 }
@@ -214,17 +333,308 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet) {
         let (decl_text, after_block) = read_balanced_braces(src, i);
         i = after_block;
 
-        if let Ok(selectors) = parse_selector_list(sel_text) {
-            let declarations = parse_declarations(decl_text);
-            if !declarations.is_empty() {
-                sheet.rules.push(StyleRule {
-                    selectors,
-                    declarations,
-                    media_condition: media.map(str::to_owned),
-                });
+        parse_style_block(decl_text, sel_text, media, sheet, depth + 1);
+    }
+}
+
+fn extract_scope_root(header: &str) -> Option<String> {
+    let rest = header.get("@scope".len()..)?.trim();
+    let after_open = rest.strip_prefix('(')?;
+    let bytes = after_open.as_bytes();
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let root = after_open[..i].trim();
+                        return (!root.is_empty()).then(|| root.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_selector_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = (depth - 1).max(0),
+                b',' if depth == 0 => {
+                    let part = trim_css_selector(&s[start..i]);
+                    if !part.is_empty() {
+                        out.push(part);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let tail = trim_css_selector(&s[start..]);
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn replace_unquoted_ampersand(child: &str, parent: &str) -> Option<String> {
+    let bytes = child.as_bytes();
+    let mut found = false;
+    let mut out = String::with_capacity(child.len() + parent.len());
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch1 = child[i..].chars().next().unwrap();
+                out.push(ch1);
+                i += ch1.len_utf8();
+                let ch2 = child[i..].chars().next().unwrap();
+                out.push(ch2);
+                i += ch2.len_utf8();
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            let ch = child[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+        } else if b == b'&' {
+            found = true;
+            out.push_str(parent);
+            i += 1;
+        } else {
+            let ch = child[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    found.then_some(out)
+}
+
+fn resolve_nested_selector(parent_sel: &str, child_sel: &str) -> String {
+    let parents = split_selector_commas(parent_sel);
+    let children = split_selector_commas(child_sel);
+    let mut combined = Vec::new();
+    for p in &parents {
+        for c in &children {
+            if combined.len() >= 64 {
+                break;
+            }
+            if let Some(replaced) = replace_unquoted_ampersand(c, p) {
+                combined.push(replaced);
+            } else {
+                combined.push(format!("{p} {c}"));
             }
         }
     }
+    combined.join(", ")
+}
+
+fn parse_style_block(
+    block: &str,
+    sel_text: &str,
+    media: Option<&str>,
+    sheet: &mut Stylesheet,
+    depth: u8,
+) {
+    if depth >= 48 {
+        return;
+    }
+    let parsed_sel = parse_selector_list(sel_text).ok();
+    let bytes = block.as_bytes();
+    let mut i = 0usize;
+    let mut decl_buf: Vec<Declaration> = Vec::new();
+
+    let flush_decls = |decls: &mut Vec<Declaration>, sheet: &mut Stylesheet| {
+        if decls.is_empty() {
+            return;
+        }
+        if let Some(selectors) = &parsed_sel {
+            sheet.rules.push(StyleRule {
+                selectors: selectors.clone(),
+                declarations: std::mem::take(decls),
+                media_condition: media.map(str::to_owned),
+                containers: Vec::new(),
+            });
+        } else {
+            decls.clear();
+        }
+    };
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut paren_depth = 0i32;
+        let mut quote: Option<u8> = None;
+        let mut hit_brace = false;
+        let mut hit_semi = false;
+        let is_custom_prop = block[start..].starts_with("--");
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 2;
+                }
+                b'(' | b'[' => {
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    paren_depth = (paren_depth - 1).max(0);
+                    i += 1;
+                }
+                b';' if paren_depth == 0 => {
+                    hit_semi = true;
+                    break;
+                }
+                b'{' if paren_depth == 0 => {
+                    if is_custom_prop {
+                        let (_, after) = read_balanced_braces(block, i);
+                        i = after;
+                    } else {
+                        hit_brace = true;
+                        break;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+
+        if hit_brace {
+            let header = trim_css_selector(&block[start..i]);
+            let (inner, after) = read_balanced_braces(block, i);
+            i = after;
+            flush_decls(&mut decl_buf, sheet);
+            if header.starts_with('@') {
+                let lower_hdr = header.to_ascii_lowercase();
+                if let Some(cond) = lower_hdr.strip_prefix("@media") {
+                    let cond_trimmed = cond.trim();
+                    let combined = match media {
+                        Some(prev) => format!("{prev} and {cond_trimmed}"),
+                        None => cond_trimmed.to_owned(),
+                    };
+                    parse_style_block(inner, sel_text, Some(&combined), sheet, depth + 1);
+                } else if let Some(cond) = lower_hdr.strip_prefix("@container")
+                    && cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+                {
+                    if let Some(query) =
+                        crate::container::Query::parse(&header["@container".len()..])
+                    {
+                        let first = sheet.rules.len();
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                        for rule in &mut sheet.rules[first..] {
+                            rule.containers.push(query.clone());
+                        }
+                    }
+                } else if lower_hdr.starts_with("@supports") {
+                    let cond = lower_hdr.trim_start_matches("@supports").trim();
+                    let skip_not = cond.starts_with("not")
+                        && (cond.contains("display")
+                            || cond.contains("aspect-ratio")
+                            || cond.contains("grid")
+                            || cond.contains("flex")
+                            || cond.contains("overflow")
+                            || cond.contains("container-type")
+                            || cond.contains("gap")
+                            || cond.contains("inset")
+                            || cond.contains("sticky")
+                            || cond.contains("transform")
+                            || cond.contains("filter")
+                            || cond.contains("clip-path")
+                            || cond.contains("selector(:has"));
+                    if !skip_not {
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                    }
+                } else if lower_hdr.starts_with("@layer") {
+                    parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                } else if lower_hdr.starts_with("@scope") {
+                    let scoped = extract_scope_root(header)
+                        .map(|root| resolve_nested_selector(sel_text, &root))
+                        .unwrap_or_else(|| sel_text.to_owned());
+                    parse_style_block(inner, &scoped, media, sheet, depth + 1);
+                }
+            } else if !header.is_empty() && !sel_text.is_empty() {
+                let combined_sel = resolve_nested_selector(sel_text, header);
+                parse_style_block(inner, &combined_sel, media, sheet, depth + 1);
+            }
+            continue;
+        }
+
+        let item = block[start..i].trim();
+        if hit_semi {
+            i += 1;
+        }
+        if let Some(decl) = parse_single_declaration(item) {
+            decl_buf.push(decl);
+        }
+    }
+
+    flush_decls(&mut decl_buf, sheet);
 }
 
 fn trim_css_selector(s: &str) -> &str {
@@ -248,16 +658,47 @@ fn trim_css_selector(s: &str) -> &str {
 }
 
 fn extract_css_url_local(val: &str) -> Option<String> {
-    let low = val.to_ascii_lowercase();
-    let idx = low.find("url(")?;
-    let rest = &val[idx + 4..];
-    let end = rest.find(')')?;
-    let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'');
-    if inner.is_empty() {
-        None
-    } else {
-        Some(inner.to_owned())
+    crate::style::extract_css_url(val)
+}
+
+fn parse_keyframes(name: &str, block: &str, media: Option<&str>) -> Option<crate::motion::Keyframes> {
+    use crate::motion::{Frame, Keyframes};
+    let name = name.trim().trim_matches(['\'', '"']);
+    if name.is_empty() || name == "none" { return None; }
+    let mut frames = Vec::new();
+    let mut rest = block;
+    let mut budget = 1_048_576usize;
+    while let Some(open) = rest.find('{') {
+        let header = &rest[..open];
+        let (body, end) = read_balanced_braces(rest, open);
+        let declarations = parse_declarations(body);
+        for selector in header.split(',').take(256) {
+            let offset = match selector.trim().to_ascii_lowercase().as_str() {
+                "from" => 0.,
+                "to" => 1.,
+                raw => {
+                    let Some(p) = raw.strip_suffix('%').and_then(|s| s.parse::<f64>().ok()) else { continue };
+                    if !(0.0..=100.).contains(&p) { continue; }
+                    p / 100.
+                }
+            };
+            budget = budget.checked_sub(body.len() + 128)?;
+            if frames.len() >= 4096 { return None; }
+            let mut frame = Frame::new(offset);
+            for d in &declarations {
+                if d.important { continue; }
+                if d.property == "animation-timing-function" {
+                    frame.easing.clone_from(&d.value);
+                } else {
+                    frame.values.push((d.property.clone(), d.value.clone()));
+                }
+            }
+            frames.push(frame);
+        }
+        rest = &rest[end..];
     }
+    frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    Some(Keyframes { name: name.into(), media: media.map(str::to_owned), frames: frames.into() })
 }
 
 fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
@@ -299,15 +740,12 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
 }
 
 fn extract_import_url(header: &str) -> Option<String> {
+    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("@import") {
+        return None;
+    }
     let rest = header.get(7..)?.trim();
-    if let Some(inner) = rest.strip_prefix("url(") {
-        let end = inner.find(')')?;
-        Some(
-            inner[..end]
-                .trim()
-                .trim_matches(|c| c == '"' || c == '\'')
-                .to_owned(),
-        )
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+        crate::style::extract_css_url(rest)
     } else if rest.starts_with('"') || rest.starts_with('\'') {
         let q = rest.chars().next()?;
         let end = rest[1..].find(q)?;
@@ -317,6 +755,43 @@ fn extract_import_url(header: &str) -> Option<String> {
     }
 }
 
+fn parse_single_declaration(item: &str) -> Option<Declaration> {
+    if item.is_empty() {
+        return None;
+    }
+    let (prop, raw_val) = item.split_once(':')?;
+    let prop_trimmed = prop.trim();
+    if prop_trimmed.is_empty() {
+        return None;
+    }
+    let property = if prop_trimmed.starts_with("--") {
+        prop_trimmed.to_owned() // Custom properties are case-sensitive!
+    } else {
+        prop_trimmed.to_ascii_lowercase()
+    };
+
+    let mut val = raw_val.trim();
+    let mut important = false;
+    if let Some(idx) = val.rfind('!') {
+        let after = val[idx + 1..].trim();
+        if after.eq_ignore_ascii_case("important") {
+            important = true;
+            val = val[..idx].trim();
+        } else if !val.contains("url(") && !val.contains('"') && !val.contains('\'') {
+            // CSS2.1: `!` followed by anything other than `important` invalidates the declaration
+            return None;
+        }
+    }
+    if val.is_empty() {
+        return None;
+    }
+    Some(Declaration {
+        property,
+        value: val.to_owned(),
+        important,
+    })
+}
+
 pub fn parse_declarations(input: &str) -> Vec<Declaration> {
     let clean = strip_css_comments(input);
     let mut out = Vec::new();
@@ -324,70 +799,56 @@ pub fn parse_declarations(input: &str) -> Vec<Declaration> {
     let mut start = 0usize;
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
+    let mut i = 0usize;
 
-    for i in 0..=bytes.len() {
+    while i <= bytes.len() {
         let at_end = i == bytes.len();
         if !at_end {
             let b = bytes[i];
             if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
                 if b == q {
                     quote = None;
                 }
+                i += 1;
                 continue;
             }
             match b {
                 b'"' | b'\'' => {
                     quote = Some(b);
+                    i += 1;
                     continue;
                 }
-                b'(' | b'[' => {
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 2;
+                    continue;
+                }
+                b'(' | b'[' | b'{' => {
                     depth += 1;
+                    i += 1;
                     continue;
                 }
-                b')' | b']' => {
+                b')' | b']' | b'}' => {
                     depth = (depth - 1).max(0);
+                    i += 1;
                     continue;
                 }
                 b';' if depth == 0 => {}
-                _ => continue,
+                _ => {
+                    i += 1;
+                    continue;
+                }
             }
         }
 
         let item = clean[start..i].trim();
-        start = i + 1;
-        if item.is_empty() {
-            continue;
-        }
-        if let Some((prop, raw_val)) = item.split_once(':') {
-            let prop_trimmed = prop.trim();
-            if prop_trimmed.is_empty() {
-                continue;
-            }
-            let property = if prop_trimmed.starts_with("--") {
-                prop_trimmed.to_owned() // Custom properties are case-sensitive!
-            } else {
-                prop_trimmed.to_ascii_lowercase()
-            };
-
-            let mut val = raw_val.trim();
-            let mut important = false;
-            if let Some(idx) = val.rfind('!') {
-                let after = val[idx + 1..].trim();
-                if after.eq_ignore_ascii_case("important") {
-                    important = true;
-                    val = val[..idx].trim();
-                } else if !val.contains("url(") && !val.contains('"') && !val.contains('\'') {
-                    // CSS2.1: `!` followed by anything other than `important` invalidates the declaration
-                    continue;
-                }
-            }
-            if !val.is_empty() {
-                out.push(Declaration {
-                    property,
-                    value: val.to_owned(),
-                    important,
-                });
-            }
+        i += 1;
+        start = i;
+        if let Some(decl) = parse_single_declaration(item) {
+            out.push(decl);
         }
     }
 
@@ -433,7 +894,7 @@ fn split_media_and_parts(s: &str) -> Vec<&str> {
         match bytes[i] {
             b'(' => depth += 1,
             b')' => depth = (depth - 1).max(0),
-            _ if depth == 0 && s[i..].starts_with("and") => {
+            _ if depth == 0 && bytes[i..].starts_with(b"and") => {
                 let before_ok = i == 0
                     || bytes[i - 1].is_ascii_whitespace()
                     || bytes[i - 1] == b')';
@@ -543,6 +1004,7 @@ fn eval_media_feature(p: &str, vp: MediaViewport) -> Option<bool> {
         root_font_size: 16.0,
         viewport_w: vp.width,
         viewport_h: vp.height,
+        container: None,
     };
 
     if let Some((k_raw, v_raw)) = inner.split_once(':') {
@@ -573,23 +1035,23 @@ fn eval_media_feature(p: &str, vp: MediaViewport) -> Option<bool> {
                 _ => Some(false),
             },
             "prefers-reduced-motion" => match v {
-                "reduce" => Some(false),
-                "no-preference" => Some(true),
+                "reduce" => Some(vp.reduced_motion),
+                "no-preference" => Some(!vp.reduced_motion),
                 _ => Some(false),
             },
-            "hover" => match v {
+            "any-hover" | "hover" => match v {
                 "hover" => Some(true),
                 "none" => Some(false),
                 _ => Some(false),
             },
-            "pointer" => match v {
+            "any-pointer" | "pointer" => match v {
                 "fine" => Some(true),
                 "coarse" | "none" => Some(false),
                 _ => Some(false),
             },
             "orientation" => match v {
-                "landscape" => Some(vp.width >= vp.height),
-                "portrait" => Some(vp.height > vp.width),
+                "landscape" => Some(vp.width > vp.height),
+                "portrait" => Some(vp.height >= vp.width),
                 _ => Some(false),
             },
             _ => None,
@@ -599,9 +1061,10 @@ fn eval_media_feature(p: &str, vp: MediaViewport) -> Option<bool> {
         match inner {
             "color" => Some(true),
             "monochrome" => Some(false),
+            "prefers-reduced-motion" => Some(vp.reduced_motion),
             "grid" => Some(false),
-            "hover" => Some(true),
-            "pointer" => Some(true),
+            "any-hover" | "hover" => Some(true),
+            "any-pointer" | "pointer" => Some(true),
             _ => None,
         }
     }

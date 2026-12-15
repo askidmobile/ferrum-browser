@@ -1,17 +1,42 @@
 //! Default HTML5 User-Agent Stylesheet for Ferrum Browser.
 
 pub const USER_AGENT_CSS: &str = r#"
+slot { display: contents; }
 head, title, meta, link, style, script, noscript, noframes, template, [hidden], input[type="hidden"] {
     display: none;
+}
+
+dialog:not([open]), [popover]:not(:popover-open) {
+    display: none;
+}
+dialog {
+    display: block;
+    position: absolute;
+    inset-inline-start: 0px;
+    inset-inline-end: 0px;
+    width: fit-content;
+    height: fit-content;
+    margin: auto;
+    border: 2px solid #cbd5e1;
+    padding: 1em;
+    background-color: light-dark(#ffffff, #202124);
+    color: light-dark(#18181b, #eeeeee);
+}
+dialog:modal {
+    position: fixed;
+    overflow: auto;
+    inset-block-start: 0px;
+    inset-block-end: 0px;
+    max-width: calc(100% - 6px - 2em);
+    max-height: calc(100% - 6px - 2em);
 }
 
 html {
     display: block;
     color: light-dark(#18181b, #eeeeee);
-    background-color: light-dark(#ffffff, #1e1e1e);
     font-family: "Segoe UI", Arial, sans-serif;
     font-size: 16px;
-    line-height: 1.5;
+    line-height: normal;
 }
 
 body {
@@ -101,10 +126,14 @@ table {
     border-spacing: 2px;
     text-align: left;
 }
-thead, tbody, tfoot { display: table-row-group; }
-tr { display: table-row; }
+thead, tbody, tfoot { display: table-row-group; vertical-align: middle; }
+caption { display: table-caption; text-align: center; }
+colgroup { display: table-column-group; }
+col { display: table-column; }
+tr { display: table-row; vertical-align: inherit; }
 th, td {
     display: table-cell;
+    vertical-align: inherit;
     padding: 1px;
 }
 th {
@@ -112,8 +141,17 @@ th {
     text-align: center;
 }
 
-img, svg, canvas {
+img, svg, canvas, video, audio[controls] {
     display: inline-block;
+}
+audio:not([controls]), source, track {
+    display: none;
+}
+video {
+    object-fit: contain;
+}
+video[controls], audio[controls] {
+    cursor: pointer;
 }
 
 button, input, select, textarea {
@@ -128,8 +166,16 @@ button, input, select, textarea {
     box-sizing: border-box;
 }
 
+input, textarea {
+  text-align: start;
+}
+input::placeholder, textarea::placeholder {
+  color: #757575;
+}
+
 button, input[type="submit"], input[type="button"], input[type="reset"] {
     background-color: #f1f5f9;
+    text-align: center;
     cursor: pointer;
 }
 
@@ -138,13 +184,20 @@ input[type="radio"], input[type="checkbox"] {
     height: 13px;
     padding: 0;
     margin: 3px;
-    border: 1px solid #64748b;
-    background-color: #ffffff;
+    border: none;
+    background-color: transparent;
 }
 input[type="radio"] {
     border-radius: 50%;
 }
 input[type="checkbox"] {
     border-radius: 3px;
+}
+input[type="image"] {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    cursor: pointer;
 }
 "#;

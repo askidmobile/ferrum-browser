@@ -5,5 +5,7 @@ edition = "2024"
 description = "Scratch-built 2D vector rasterizer, SDF shapes/shadows, gradients, and TrueType (.ttf) font engine"
 
 [dependencies]
+ferrum_css = { path = "../ferrum_css" }
 ferrum_platform = { path = "../ferrum_platform" }
 ferrum_image = { path = "../ferrum_image" }
+ferrum_net = { path = "../ferrum_net" }

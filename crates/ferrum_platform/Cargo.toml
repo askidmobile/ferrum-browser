@@ -3,3 +3,7 @@ name = "ferrum_platform"
 version = "0.1.0"
 edition = "2024"
 description = "Cross-platform x64 OS abstraction layer (Windowing, Clipboard, TLS, System Fonts)"
+
+[features]
+# Exercise portable rasterization and video conversion even on AVX2 hosts.
+portable-pixels = []

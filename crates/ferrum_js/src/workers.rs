@@ -1,0 +1,434 @@
+//! Dedicated workers run a separate JS heap on a separate Rust thread.
+//! The only connections to their owner are bounded queues of structured
+//! clones, partitioned channel subscriptions and a cancellation ticket.
+//! A document swap drops the tickets without waiting on network I/O.
+use crate::{
+    ConsoleEntry, Interrupt, JsRuntime, JsVal, LogLevel, ObjId, channels, events,
+    structured::{self, Snapshot},
+    value::ObjectKind,
+    web_apis::throw_dom_exception,
+};
+use ferrum_net::{Credentials, Url};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+mod loader;
+
+const MAX_WORKERS: usize = 16;
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
+const MAX_QUEUE: usize = 64 * 1024 * 1024;
+const MAX_TASKS: usize = 1024;
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+type ResultValue = Result<JsVal, JsVal>;
+
+struct Slot;
+impl Slot {
+    fn reserve() -> Option<Self> {
+        ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_WORKERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+enum Task {
+    Data(Snapshot),
+    Error(String, String),
+    Log(ConsoleEntry),
+}
+impl Task {
+    fn size(&self) -> usize {
+        match self {
+            Self::Data(data) => data.size,
+            Self::Error(msg, url) => msg.len() + url.len(),
+            Self::Log(entry) => entry.text.len(),
+        }
+    }
+}
+#[derive(Default)]
+struct Queue {
+    tasks: VecDeque<Task>,
+    bytes: usize,
+    closed: bool,
+}
+#[derive(Default)]
+struct Mailbox {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+}
+impl Mailbox {
+    fn send(&self, task: Task) -> bool {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return true;
+        }
+        if q.tasks.len() >= MAX_TASKS || task.size() > MAX_QUEUE - q.bytes {
+            return false;
+        }
+        q.bytes += task.size();
+        q.tasks.push_back(task);
+        self.wake.notify_one();
+        true
+    }
+    fn receive(&self) -> Option<Task> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let t = q.tasks.pop_front()?;
+        q.bytes -= t.size();
+        Some(t)
+    }
+    fn ready(&self) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed || !q.tasks.is_empty()
+    }
+    fn finished(&self) -> bool {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed && q.tasks.is_empty()
+    }
+    fn wait(&self, ms: u64) {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.wake
+                .wait_timeout_while(q, Duration::from_millis(ms), |q| {
+                    !q.closed && q.tasks.is_empty()
+                }),
+        );
+    }
+    fn close(&self, discard: bool) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        if discard {
+            q.tasks.clear();
+            q.bytes = 0;
+        }
+        self.wake.notify_one();
+    }
+}
+struct Pipe {
+    input: Arc<Mailbox>,
+    output: Arc<Mailbox>,
+    control: Interrupt,
+}
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        self.control.cancel();
+        self.input.close(true);
+        self.output.close(true);
+    }
+}
+struct Scope {
+    outgoing: Arc<Mailbox>,
+    incoming: Arc<Mailbox>,
+    module: bool,
+    closing: bool,
+}
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.incoming.close(true);
+        self.outgoing.close(false);
+    }
+}
+#[derive(Default)]
+pub(crate) struct State {
+    scope: Option<Scope>,
+    // Terminated handles still accept postMessage, but never deliver it.
+    children: HashMap<ObjId, Option<Pipe>>,
+    pub(crate) isolated: bool,
+}
+impl State {
+    pub(crate) fn document(isolated: bool) -> Self {
+        Self {
+            isolated,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn dedicated(&self) -> bool {
+        self.scope.is_some()
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.children.values().flatten().any(|p| p.output.ready())
+    }
+    pub(crate) fn trace(&self, rt: &JsRuntime, mut mark: impl FnMut(ObjId)) {
+        for (&id, child) in &self.children {
+            if child.is_some()
+                && (rt.events.observes_any(id) || child.as_ref().is_some_and(|p| p.output.ready()))
+            {
+                mark(id)
+            }
+        }
+    }
+    pub(crate) fn sweep(&mut self, live: &[bool]) {
+        self.children.retain(|id, _| live[id.0]);
+    }
+    pub(crate) fn closing(&self) -> bool {
+        crate::interrupt::requested() || self.scope.as_ref().is_some_and(|s| s.closing)
+    }
+}
+fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
+    let JsVal::Object(id) = this else {
+        return Err(rt.throw_str("TypeError: Worker requires new"));
+    };
+    let init = loader::Init::parse(rt, args)?;
+    let slot = Slot::reserve().ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
+    let pipe = Pipe {
+        input: Arc::default(),
+        output: Arc::default(),
+        control: Interrupt::default(),
+    };
+    let scope = Scope {
+        incoming: pipe.input.clone(),
+        outgoing: pipe.output.clone(),
+        module: init.module,
+        closing: false,
+    };
+    let control = pipe.control.clone();
+    std::thread::Builder::new()
+        .name("Ferrum dedicated worker".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _slot = slot;
+            control.run(0, || run(init, scope));
+        })
+        .map_err(|_| throw_dom_exception(rt, 0, "OperationError"))?;
+    rt.workers.children.insert(id, Some(pipe));
+    Ok(JsVal::Object(id))
+}
+fn post(rt: &mut JsRuntime, target: Option<Arc<Mailbox>>, args: &[JsVal]) -> ResultValue {
+    let Some(value) = args.first() else {
+        return Err(rt.throw_str("TypeError: missing message"));
+    };
+    let (snapshot, transfers) = structured::prepare(rt, value, args.get(1), true, MAX_MESSAGE)?;
+    if target.is_some_and(|target| !target.send(Task::Data(snapshot))) {
+        return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
+    }
+    structured::detach(rt, transfers);
+    Ok(JsVal::Undefined)
+}
+fn child(rt: &mut JsRuntime, this: JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = this
+        && rt.workers.children.contains_key(&id)
+    {
+        return Ok(id);
+    }
+    Err(rt.throw_str("TypeError: incompatible Worker receiver"))
+}
+fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
+    rt.begin_task();
+    match task {
+        Task::Data(snapshot) => {
+            channels::deliver_snapshot(rt, id, &snapshot, "");
+        }
+        Task::Error(message, filename) => {
+            let ev = events::create_as(rt, "ErrorEvent", "error", true);
+            rt.set_prop_raw(ev, "message", JsVal::str(&message));
+            rt.set_prop_raw(ev, "filename", JsVal::str(filename));
+            rt.set_prop_raw(ev, "lineno", JsVal::Number(0.0));
+            rt.set_prop_raw(ev, "colno", JsVal::Number(0.0));
+            rt.set_prop_raw(ev, "error", JsVal::Null);
+            rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
+            if events::dispatch(rt, id, ev) {
+                rt.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: format!("Worker: {message}"),
+                });
+            }
+            rt.drain_microtasks();
+        }
+        Task::Log(entry) => rt.console.push(entry),
+    }
+}
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if !rt.workers.busy() {
+        return false;
+    }
+    let handles: Vec<_> = rt
+        .workers
+        .children
+        .iter()
+        .filter_map(|(id, p)| p.as_ref().map(|p| (*id, p.output.clone())))
+        .collect();
+    let mut count = 0;
+    for (id, out) in handles {
+        for _ in 0..32 {
+            let Some(task) = out.receive() else { break };
+            deliver(rt, id, task);
+            count += 1;
+            if count >= 128 || crate::interrupt::requested() {
+                return true;
+            }
+        }
+        if out.finished() {
+            rt.workers.children.insert(id, None);
+        }
+    }
+    count != 0
+}
+fn run(init: loader::Init, scope: Scope) {
+    if crate::interrupt::requested() {
+        return;
+    }
+    let input = scope.incoming.clone();
+    let out = scope.outgoing.clone();
+    let module = init.module;
+    let filename = init.url.to_string();
+    let loaded = match init.load() {
+        Ok(script) => script,
+        Err(e) => {
+            out.send(Task::Error(e, filename));
+            return;
+        }
+    };
+    if crate::interrupt::requested() {
+        return;
+    }
+    let credentials = loaded.credentials;
+    let source = loaded.source;
+    let state = State {
+        scope: Some(scope),
+        isolated: loaded.isolated,
+        ..Default::default()
+    };
+    let mut rt = JsRuntime::new_realm(
+        ferrum_html::Document::new(),
+        loaded.origin,
+        loaded.http,
+        state,
+    );
+    rt.csp = loaded.policy;
+    rt.connect_channels(&loaded.bus, &loaded.partition);
+    // The worker gets the creator's storage key, including the top-level site.
+    // In an isolated renderer the host independently authorizes that origin.
+    rt.indexed.profile = loaded.databases;
+    rt.indexed.partition = loaded.database_partition;
+    rt.document_base_url = loaded.url;
+    install_scope(&mut rt, loaded.name);
+    let status = if module {
+        run_module(&mut rt, &source, credentials).map_err(|e| rt.format_console_val(&e, 0))
+    } else {
+        rt.eval_script(&source).map(|_| ())
+    };
+    drop(source);
+    if let Err(msg) = status {
+        out.send(Task::Error(msg, filename));
+        return;
+    }
+    while !rt.workers.closing() {
+        for _ in 0..32 {
+            let Some(task) = input.receive() else { break };
+            let global = rt.global_obj;
+            deliver(&mut rt, global, task);
+            if rt.workers.closing() {
+                break;
+            }
+        }
+        if !rt.workers.closing() {
+            rt.tick_timers_and_raf();
+        }
+        for entry in rt.console.drain(..).take(128) {
+            out.send(Task::Log(entry));
+        }
+        rt.transfers.clear();
+        if !rt.workers.closing() {
+            input.wait(if rt.has_active_animations() { 4 } else { 32 });
+        }
+    }
+}
+fn run_module(rt: &mut JsRuntime, text: &str, credentials: Credentials) -> Result<(), JsVal> {
+    let root = rt.worker_module(text, credentials)?;
+    while !rt.workers.closing() {
+        rt.begin_task();
+        if rt.poll_worker_module(root)? {
+            rt.drain_microtasks();
+            break;
+        }
+        rt.tick_timers_and_raf();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+pub(crate) fn install(rt: &mut JsRuntime) {
+    let (_, proto) = channels::interface(rt, "Worker", start, true);
+    for name in ["onmessage", "onmessageerror", "onerror"] {
+        rt.set_hidden(proto, name, JsVal::Null)
+    }
+    rt.set_native_method(proto, "postMessage", |rt, this, args| {
+        let id = child(rt, this)?;
+        let input = rt.workers.children[&id].as_ref().map(|p| p.input.clone());
+        post(rt, input, args)
+    });
+    rt.set_native_method(proto, "terminate", |rt, this, _| {
+        let id = child(rt, this)?;
+        rt.workers.children.insert(id, None);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global("crossOriginIsolated", JsVal::Bool(rt.workers.isolated));
+    rt.set_global(
+        "isSecureContext",
+        JsVal::Bool(rt.base_url.is_https() || rt.base_url.is_loopback()),
+    );
+}
+fn install_scope(rt: &mut JsRuntime, name: String) {
+    let illegal: crate::value::NativeFn =
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor"));
+    let (_, scope) = channels::interface(rt, "WorkerGlobalScope", illegal, true);
+    let (_, dedicated) = channels::interface(rt, "DedicatedWorkerGlobalScope", illegal, true);
+    rt.heap[dedicated.0].proto = Some(scope);
+    rt.heap[rt.global_obj.0].proto = Some(dedicated);
+    rt.set_global("name", JsVal::str(name));
+    rt.set_global("origin", JsVal::str(rt.base_url.web_origin()));
+    for name in ["onmessage", "onmessageerror", "onerror"] {
+        rt.set_global(name, JsVal::Null)
+    }
+    let (_, proto) = channels::interface(rt, "WorkerLocation", illegal, false);
+    let location = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+    let url = &rt.document_base_url;
+    let fields = [
+        ("href", url.to_string()),
+        ("protocol", format!("{}:", url.scheme)),
+        ("origin", url.web_origin()),
+        ("hostname", url.host.clone()),
+        ("host", url.host_header()),
+        ("pathname", url.path.clone()),
+        (
+            "search",
+            url.query
+                .as_ref()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default(),
+        ),
+        (
+            "hash",
+            url.fragment
+                .as_ref()
+                .map(|f| format!("#{f}"))
+                .unwrap_or_default(),
+        ),
+        ("port", url.port.map(|p| p.to_string()).unwrap_or_default()),
+    ];
+    for (key, text) in fields {
+        rt.set_prop_raw(location, key, JsVal::str(text));
+    }
+    rt.set_native_method(proto, "toString", |rt, this, _| rt.get_prop(&this, "href"));
+    rt.set_global("location", JsVal::Object(location));
+    rt.set_global_fn("postMessage", |rt, _, args| {
+        let output = rt.workers.scope.as_ref().map(|s| s.outgoing.clone());
+        post(rt, output, args)
+    });
+    rt.set_global_fn("close", |rt, _, _| {
+        if let Some(scope) = &mut rt.workers.scope {
+            scope.closing = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_global_fn("importScripts", loader::import_scripts);
+}

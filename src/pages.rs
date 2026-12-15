@@ -1,6 +1,8 @@
 //! Built-in internal `about:*` pages, `view-source:` syntax viewer, error pages,
 //! and live interactive WebGL 3D & compiled binary WebAssembly showcases.
 
+mod start;
+mod library;
 use crate::storage::BrowserStorage;
 use ferrum_net::{base64, HttpClient};
 
@@ -16,15 +18,25 @@ pub fn generate_internal_page(
         "webgl" => (String::from("WebGL 3D Shader Studio — Ferrum"), page_webgl(dark_mode)),
         "wasm" => (String::from("WebAssembly Binary VM Lab — Ferrum"), page_wasm(dark_mode)),
         "demo" => (String::from("HTML5 / CSS3 / ES6+ JS Showcase — Ferrum"), page_demo(dark_mode)),
-        "bookmarks" => (String::from("Закладки — Ferrum"), page_bookmarks(storage, dark_mode)),
-        "history" => (String::from("История — Ferrum"), page_history(storage, dark_mode)),
-        "downloads" => (String::from("Загрузки — Ferrum"), page_downloads(storage, dark_mode)),
-        "cache" => (String::from("HTTP Кэш и Куки — Ferrum"), page_cache(http, dark_mode)),
-        "settings" => (String::from("Настройки — Ferrum"), page_settings(storage, dark_mode)),
+        "bookmarks" | "history" | "downloads" | "cache" | "settings" => {
+            library::view(&page, storage, http, dark_mode)
+        }
+        "invalid-url" => (
+            "Проверьте адрес — Ferrum".into(),
+            format!(r#"<!doctype html><html lang="ru"><meta charset="utf-8">
+                <title>Проверьте адрес</title><style>{}
+                body {{ margin: 12% auto; padding: 32px; max-width: 560px; background: var(--bg);
+                        color: var(--text); font: 16px/1.6 "Segoe UI", sans-serif }}
+                a {{ color: var(--accent) }}</style>
+                <h1>Проверьте адрес</h1>
+                <p>Адрес может содержать код, недопустимые символы, логин или пароль.
+                Исправьте его в адресной строке. Ferrum не отправил введённый текст в поисковую систему.</p>
+                <a href="about:home">На главную</a></html>"#, theme_vars(dark_mode))
+        ),
         "blank" => (String::from("about:blank"), String::from("<html><body></body></html>")),
         _ => {
             let _ = url_str;
-            (String::from("Новая вкладка — Ferrum Browser"), page_home(storage, dark_mode))
+            (String::from("Новая вкладка — Ferrum Browser"), start::home(storage, dark_mode))
         }
     }
 }
@@ -59,222 +71,6 @@ fn theme_vars(dark: bool) -> &'static str {
         }
         "#
     }
-}
-
-fn page_home(storage: &BrowserStorage, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    let mut bookmark_cards = String::new();
-    for b in storage.bookmarks.iter().take(8) {
-        bookmark_cards.push_str(&format!(
-            r#"<a class="dial" href="{url}">
-                <div class="dial-title">{title}</div>
-                <div class="dial-url">{url}</div>
-            </a>"#,
-            title = escape_html(&b.title),
-            url = escape_html(&b.url),
-        ));
-    }
-
-    format!(
-        r##"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>Новая вкладка — Ferrum Browser</title>
-<style>
-{vars}
-* {{ box-sizing: border-box; }}
-html, body {{
-    margin: 0;
-    padding: 0;
-    background-color: var(--bg);
-    color: var(--text);
-    font-family: "Segoe UI", Arial, sans-serif;
-}}
-.container {{
-    max-width: 960px;
-    margin: 0 auto;
-    padding: 36px 24px 48px 24px;
-}}
-.hero {{
-    padding: 28px 32px;
-    border-radius: 18px;
-    background: linear-gradient(135deg, #1e3a8a, #4c1d95);
-    color: #ffffff;
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.25);
-    margin-bottom: 24px;
-}}
-.badge {{
-    display: inline-block;
-    padding: 4px 12px;
-    border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.16);
-    font-size: 12px;
-    font-weight: 700;
-    margin-bottom: 10px;
-}}
-.hero h1 {{
-    margin: 0 0 8px 0;
-    font-size: 32px;
-}}
-.hero p {{
-    margin: 0 0 18px 0;
-    color: #dbeafe;
-    font-size: 15px;
-}}
-.search-row {{
-    display: flex;
-    gap: 10px;
-}}
-.search-input {{
-    flex: 1;
-    height: 42px;
-    padding: 8px 14px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.28);
-    background-color: rgba(15, 23, 42, 0.55);
-    color: #ffffff;
-    font-size: 15px;
-}}
-.search-btn {{
-    height: 42px;
-    padding: 0 22px;
-    border-radius: 10px;
-    border: none;
-    background-color: #3b82f6;
-    color: #ffffff;
-    font-weight: 700;
-    font-size: 14px;
-    cursor: pointer;
-}}
-.section-title {{
-    font-size: 14px;
-    font-weight: 700;
-    text-transform: uppercase;
-    color: var(--muted);
-    margin: 22px 0 12px 0;
-    letter-spacing: 0.6px;
-}}
-.labs-grid {{
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 14px;
-}}
-.lab-card {{
-    display: block;
-    padding: 18px;
-    border-radius: 14px;
-    background-color: var(--surface);
-    border: 1px solid var(--border);
-    text-decoration: none;
-    color: var(--text);
-}}
-.lab-tag {{
-    display: inline-block;
-    padding: 3px 9px;
-    border-radius: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    background-color: var(--surface-2);
-    color: var(--accent);
-    margin-bottom: 8px;
-}}
-.lab-card h3 {{
-    margin: 0 0 6px 0;
-    font-size: 17px;
-}}
-.lab-card p {{
-    margin: 0;
-    font-size: 13px;
-    color: var(--muted);
-    line-height: 1.45;
-}}
-.dials-grid {{
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 12px;
-}}
-.dial {{
-    display: block;
-    padding: 14px;
-    border-radius: 12px;
-    background-color: var(--surface);
-    border: 1px solid var(--border);
-    text-decoration: none;
-    color: var(--text);
-}}
-.dial-title {{
-    font-weight: 700;
-    font-size: 14px;
-    margin-bottom: 4px;
-}}
-.dial-url {{
-    font-size: 12px;
-    color: var(--muted);
-}}
-.footer-links {{
-    margin-top: 26px;
-    display: flex;
-    gap: 18px;
-    font-size: 13px;
-}}
-.footer-links a {{
-    color: var(--accent);
-    text-decoration: none;
-}}
-</style>
-</head>
-<body>
-<div class="container">
-    <div class="hero">
-        <span class="badge">PURE RUST x64 • ZERO EXTERNAL CRATES</span>
-        <h1>Ferrum Browser</h1>
-        <p>Собственный движок с нуля: HTML5, CSS3, ES6+ JavaScript, WebGL 2.0 (GLSL), WebAssembly 1.0 и HTTPS/TLS.</p>
-        <form action="https://html.duckduckgo.com/html/" method="GET">
-            <div class="search-row">
-                <input class="search-input" type="text" name="q" placeholder="Поиск в интернете через DuckDuckGo или введите URL в адресной строке...">
-                <button class="search-btn" type="submit">Найти в сети</button>
-            </div>
-        </form>
-    </div>
-
-    <div class="section-title">Интерактивные демонстрации движка</div>
-    <div class="labs-grid">
-        <a class="lab-card" href="about:webgl">
-            <span class="lab-tag">WEBGL 2.0 + GLSL</span>
-            <h3>3D Shader Studio</h3>
-            <p>Живой 3D-рендеринг с вершинными и фрагментными шейдерами GLSL, Z-буфером, освещением Фонга и управлением мышью.</p>
-        </a>
-        <a class="lab-card" href="about:wasm">
-            <span class="lab-tag">WEBASSEMBLY 1.0</span>
-            <h3>Wasm Binary VM Lab</h3>
-            <p>Исполнение настоящего скомпилированного бинарного модуля .wasm в общей линейной памяти с отрисовкой на Canvas.</p>
-        </a>
-        <a class="lab-card" href="about:demo">
-            <span class="lab-tag">HTML5 + CSS3 + ES6+</span>
-            <h3>Web Platform Sandbox</h3>
-            <p>Flexbox, CSS Grid, таблицы, SVG-векторы, кириллица TrueType и живые приложения на JavaScript и DOM API.</p>
-        </a>
-    </div>
-
-    <div class="section-title">Быстрый доступ и закладки</div>
-    <div class="dials-grid">
-        {bookmark_cards}
-    </div>
-
-    <div class="footer-links">
-        <a href="about:bookmarks">Закладки</a>
-        <a href="about:history">История</a>
-        <a href="about:downloads">Загрузки</a>
-        <a href="about:cache">HTTP Кэш и Куки</a>
-        <a href="about:settings">Настройки</a>
-        <a href="https://example.com/">HTTPS (example.com)</a>
-        <a href="https://news.ycombinator.com/">Hacker News</a>
-    </div>
-</div>
-</body>
-</html>"##
-    )
 }
 
 fn page_webgl(dark: bool) -> String {
@@ -956,203 +752,6 @@ ctx.fillText('HTML5 Canvas 2D Context — Pure Rust', 18, 30);
     tpl.replace("__VARS__", vars)
 }
 
-fn page_bookmarks(storage: &BrowserStorage, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    let mut rows = String::new();
-    for b in &storage.bookmarks {
-        rows.push_str(&format!(
-            r#"<div class="item">
-                <a class="title" href="{url}">{title}</a>
-                <span class="url">{url}</span>
-            </div>"#,
-            title = escape_html(&b.title),
-            url = escape_html(&b.url),
-        ));
-    }
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Закладки</title>
-<style>
-{vars}
-body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
-.wrap {{ max-width:780px; margin:0 auto; }}
-.item {{ padding:14px 16px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:10px; }}
-.title {{ font-weight:700; color:var(--accent); text-decoration:none; display:block; margin-bottom:4px; }}
-.url {{ font-size:12px; color:var(--muted); }}
-</style></head>
-<body><div class="wrap">
-    <h2>Сохранённые закладки ({count})</h2>
-    <p style="color:var(--muted); font-size:13px;">Нажмите ★ в адресной строке или <code>Ctrl+D</code> на любой странице, чтобы добавить или удалить закладку.</p>
-    {rows}
-    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
-</div></body></html>"##,
-        count = storage.bookmarks.len()
-    )
-}
-
-fn page_history(storage: &BrowserStorage, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    let mut rows = String::new();
-    if storage.history.is_empty() {
-        rows.push_str("<p>История посещений пока пуста.</p>");
-    } else {
-        for h in storage.history.iter().rev().take(100) {
-            rows.push_str(&format!(
-                r#"<div class="item">
-                    <a class="title" href="{url}">#{idx} — {title}</a>
-                    <span class="url">{url}</span>
-                </div>"#,
-                idx = h.visit_index,
-                title = escape_html(&h.title),
-                url = escape_html(&h.url),
-            ));
-        }
-    }
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>История</title>
-<style>
-{vars}
-body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
-.wrap {{ max-width:780px; margin:0 auto; }}
-.item {{ padding:12px 16px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:8px; }}
-.title {{ font-weight:600; color:var(--accent); text-decoration:none; display:block; }}
-.url {{ font-size:12px; color:var(--muted); }}
-</style></head>
-<body><div class="wrap">
-    <h2>История посещений ({count})</h2>
-    {rows}
-    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
-</div></body></html>"##,
-        count = storage.history.len()
-    )
-}
-
-fn page_downloads(storage: &BrowserStorage, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    let mut rows = String::new();
-    if storage.downloads.is_empty() {
-        rows.push_str("<p>Загруженных файлов пока нет. Все загрузки сохраняются в локальную папку <code>./browser_data/downloads/</code>.</p>");
-    } else {
-        for d in storage.downloads.iter().rev() {
-            rows.push_str(&format!(
-                r#"<div class="item">
-                    <div class="title">{name} ({kb:.1} КБ)</div>
-                    <div class="url">Источник: {url}</div>
-                    <div class="url">Сохранено: <code>{path}</code></div>
-                </div>"#,
-                name = escape_html(&d.filename),
-                kb = d.size_bytes as f32 / 1024.0,
-                url = escape_html(&d.url),
-                path = escape_html(&d.saved_rel_path),
-            ));
-        }
-    }
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Загрузки — Ferrum</title>
-<style>
-{vars}
-body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
-.wrap {{ max-width:780px; margin:0 auto; }}
-.item {{ padding:12px 16px; border-radius:10px; background:var(--surface); border:1px solid var(--border); margin-bottom:8px; }}
-.title {{ font-weight:700; margin-bottom:4px; }}
-.url {{ font-size:12px; color:var(--muted); }}
-</style></head>
-<body><div class="wrap">
-    <h2>Менеджер загрузок ({count})</h2>
-    {rows}
-    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
-</div></body></html>"##,
-        count = storage.downloads.len()
-    )
-}
-
-fn page_cache(http: &HttpClient, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    let stats = http.cache.stats();
-    let cookie_count = http.cookies.total_count();
-    let mut rows = String::new();
-    for (url, size, etag, fresh) in http.cache.list_entries().into_iter().take(60) {
-        rows.push_str(&format!(
-            "<tr><td>{}</td><td>{:.1} КБ</td><td>{}</td><td>{}</td></tr>",
-            escape_html(&url),
-            size as f32 / 1024.0,
-            if fresh { "Свежий (Fresh)" } else { "Ревалидация (Stale)" },
-            escape_html(etag.as_deref().unwrap_or("—")),
-        ));
-    }
-    if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"4\">Кэш пока пуст — откройте любой веб-сайт.</td></tr>");
-    }
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>HTTP Кэш и Куки — Ferrum</title>
-<style>
-{vars}
-body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
-.wrap {{ max-width:900px; margin:0 auto; }}
-.cards {{ display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-bottom:18px; }}
-.card {{ padding:14px; border-radius:12px; background:var(--surface); border:1px solid var(--border); }}
-.num {{ font-size:22px; font-weight:700; color:var(--accent); }}
-.lbl {{ font-size:12px; color:var(--muted); }}
-table {{ width:100%; border-collapse:collapse; background:var(--surface); }}
-th, td {{ border:1px solid var(--border); padding:8px; font-size:12px; text-align:left; }}
-th {{ background:var(--surface-2); }}
-</style></head>
-<body><div class="wrap">
-    <h2>RFC 9111 HTTP Кэш и Хранилище Куки</h2>
-    <div class="cards">
-        <div class="card"><div class="num">{entries}</div><div class="lbl">Записей в кэше</div></div>
-        <div class="card"><div class="num">{kb:.1} КБ</div><div class="lbl">Размер кэша в ОЗУ</div></div>
-        <div class="card"><div class="num">{hits} / {reval}</div><div class="lbl">Попаданий / 304</div></div>
-        <div class="card"><div class="num">{cookies}</div><div class="lbl">Активных куки</div></div>
-    </div>
-    <table>
-        <thead><tr><th>URL</th><th>Размер</th><th>Статус</th><th>ETag</th></tr></thead>
-        <tbody>{rows}</tbody>
-    </table>
-    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
-</div></body></html>"##,
-        entries = stats.entries,
-        kb = stats.total_bytes as f32 / 1024.0,
-        hits = stats.hits,
-        reval = stats.revalidations,
-        cookies = cookie_count,
-    )
-}
-
-fn page_settings(storage: &BrowserStorage, dark: bool) -> String {
-    let vars = theme_vars(dark);
-    format!(
-        r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Настройки — Ferrum</title>
-<style>
-{vars}
-body {{ margin:0; padding:28px; background:var(--bg); color:var(--text); font-family:"Segoe UI",sans-serif; }}
-.wrap {{ max-width:760px; margin:0 auto; }}
-.card {{ padding:18px; border-radius:12px; background:var(--surface); border:1px solid var(--border); margin-bottom:14px; }}
-code {{ background:var(--surface-2); padding:2px 6px; border-radius:4px; }}
-</style></head>
-<body><div class="wrap">
-    <h2>Настройки и сведения о Ferrum Browser</h2>
-    <div class="card">
-        <h3>Текущая конфигурация</h3>
-        <p>Архитектура: <code>x86_64 (64-bit Native Rust)</code></p>
-        <p>Тема оформления: <code>{theme}</code> (переключается кнопкой ☀/☾ на панели инструментов)</p>
-        <p>Домашняя страница: <code>{home}</code></p>
-        <p>Поисковая система омнибокса: <code>{search}</code></p>
-        <p>JavaScript / WebGL / WebAssembly: <code>Включены</code></p>
-        <p>Локальная папка профиля: <code>./browser_data/</code></p>
-    </div>
-    <p><a href="about:home" style="color:var(--accent);">← Вернуться на главную</a></p>
-</div></body></html>"##,
-        theme = if dark { "Тёмная (Dark)" } else { "Светлая (Light)" },
-        home = escape_html(&storage.settings.home_url),
-        search = escape_html(&storage.settings.search_template),
-    )
-}
-
 pub fn generate_view_source_page(target_url: &str, raw_html: &str, dark: bool) -> String {
     let vars = theme_vars(dark);
     let mut lines_html = String::with_capacity(raw_html.len() * 2);
@@ -1183,6 +782,9 @@ body {{ margin:0; padding:16px; background:var(--bg); color:var(--text); font-fa
 
 pub fn generate_error_page(url: &str, error_msg: &str, dark: bool) -> String {
     let vars = theme_vars(dark);
+    let retry = crate::storage::links::destination(url)
+        .map(|u|format!(r#"<a class="btn" href="{}">Повторить попытку</a>"#,escape_html(&u.to_string())))
+        .unwrap_or_default();
     format!(
         r##"<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Ошибка загрузки страницы</title>
@@ -1198,12 +800,12 @@ body {{ margin:0; padding:48px 24px; background:var(--bg); color:var(--text); fo
         <h2 style="margin-top:0;">Не удалось открыть страницу</h2>
         <p>Адрес: <b>{u}</b></p>
         <div class="err">{e}</div>
-        <a class="btn" href="{u}">Повторить попытку</a>
+        {retry}
         <a href="about:home" style="color:var(--accent);">На главную</a>
     </div>
 </body></html>"##,
-        u = escape_html(url),
-        e = escape_html(error_msg),
+        u = escape_html(&crate::storage::links::display_address(url)),
+        e = escape_html(&crate::storage::links::text(error_msg,1024)),
     )
 }
 

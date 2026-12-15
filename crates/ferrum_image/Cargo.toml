@@ -5,4 +5,6 @@ edition = "2024"
 description = "Scratch-built pure-Rust PNG, JPEG, GIF, BMP, ICO, and SVG image decoders"
 
 [dependencies]
+ferrum_css = { path = "../ferrum_css" }
+ferrum_html = { path = "../ferrum_html" }
 ferrum_net = { path = "../ferrum_net" }

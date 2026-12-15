@@ -2,6 +2,55 @@
 //! Promises / `async`-`await`, HTML5 Canvas 2D, WebGL 1/2, and WebAssembly APIs.
 
 pub mod ast;
+mod fastnum;
+mod interrupt;
+mod workers;
+pub use interrupt::Interrupt;
+mod attributes;
+mod animations;
+mod blob;
+mod file_reader;
+mod body;
+use streams::byte_stream;
+mod streams;
+mod multipart;
+mod children;
+mod components;
+pub mod collections;
+mod date;
+mod errors;
+mod encoding;
+mod element_maps;
+mod declarations;
+mod events;
+pub mod channels;
+pub mod forms;
+mod validity;
+mod visibility;
+mod mutations;
+mod observers;
+mod performance;
+pub mod frames;
+pub mod fullscreen;
+mod geometry;
+mod interfaces;
+mod intl;
+mod images;
+mod media;
+mod media_query;
+mod storage;
+mod indexed;
+mod trusted;
+mod temporal;
+pub use storage::{StorageNamespace,StorageBroker};
+pub mod history;
+pub mod structured;
+mod requests;
+mod realtime;
+mod url_api;
+mod pairs;
+mod xhr;
+pub mod view;
 pub mod dom_traversal_range;
 pub mod lexer;
 pub mod parser;
@@ -10,6 +59,7 @@ pub mod value;
 pub mod vm;
 pub mod web_apis;
 
+pub use parser::{pre_parse_script, PreParsedScript};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::JsRuntime;
 pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
@@ -305,7 +355,7 @@ mod tests {
             textarea.setSelectionRange(0, 2);
             var audio = new Audio();
             var ac = new AudioContext();
-            var ws = new WebSocket("wss://example.com/ws");
+            var ws = new WebSocket("ws://127.0.0.1:9/ws");
             var sel = window.getSelection();
             var uuid = crypto.randomUUID();
             sessionStorage.setItem("k", "v");
@@ -326,7 +376,427 @@ mod tests {
         let res = rt.eval_script(script).expect("ES2022 + Web APIs test");
         assert_eq!(
             rt.val_to_string(&res),
-            "true | POP | sampleFn:2 | 1 | 7:base:ok | a|b|c | foo[24]bar[68] | true | 3,4,5 | true | true | #icon | 2 | function | suspended | 3 | true | true | true | true | true"
+            "true | POP | sampleFn:2 | 1 | 7:base:ok | a|b|c | foo[24]bar[68] | true | 3,4,5 | true | true | #icon | 2 | function | suspended | 0 | true | true | true | true | true"
+        );
+    }
+
+    fn new_test_rt(html: &str) -> JsRuntime {
+        let doc = parse_html(html);
+        let url = Url::parse("https://example.com/app").unwrap();
+        JsRuntime::new(doc, url, HttpClient::new())
+    }
+
+    #[test]
+    fn test_deep_chains_iterative_no_nesting_error() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+
+        // 1. 600-deep `if / else if / else` chain.
+        let mut ifelse = String::from("function pickIf(n) {\n");
+        for i in 0..600 {
+            if i == 0 {
+                ifelse.push_str(&format!("if (n === {i}) return {i};\n"));
+            } else {
+                ifelse.push_str(&format!("else if (n === {i}) return {i};\n"));
+            }
+        }
+        ifelse.push_str("else return -1;\n}\n[pickIf(0), pickIf(300), pickIf(599), pickIf(999)].join(',');");
+        let res = rt.eval_script(&ifelse).expect("600-deep else-if chain");
+        assert_eq!(rt.val_to_string(&res), "0,300,599,-1");
+
+        // 2. 600-deep right-recursive chained ternary (`a ? b : c ? d : ...`).
+        let mut tern = String::from("function pickTern(n) { return ");
+        for i in 0..600 {
+            tern.push_str(&format!("n === {i} ? {i} : "));
+        }
+        tern.push_str("-1; }\n[pickTern(0), pickTern(300), pickTern(599), pickTern(999)].join(',');");
+        let res = rt.eval_script(&tern).expect("600-deep ternary chain");
+        assert_eq!(rt.val_to_string(&res), "0,300,599,-1");
+
+        // 3. 1200-deep binary, logical (||, &&, ??), and comma chains.
+        let add_chain = format!("({});", vec!["1"; 1200].join("+"));
+        let res = rt.eval_script(&add_chain).expect("1200-deep addition chain");
+        assert_eq!(rt.val_to_string(&res), "1200");
+
+        let mut or_chain = vec!["0"; 1199];
+        or_chain.push("1200");
+        let res = rt
+            .eval_script(&format!("({});", or_chain.join("||")))
+            .expect("1200-deep || chain");
+        assert_eq!(rt.val_to_string(&res), "1200");
+
+        let mut and_chain = vec!["1"; 1199];
+        and_chain.push("1199");
+        let res = rt
+            .eval_script(&format!("({});", and_chain.join("&&")))
+            .expect("1200-deep && chain");
+        assert_eq!(rt.val_to_string(&res), "1199");
+
+        let mut nullish_chain = vec!["null"; 1199];
+        nullish_chain.push("77");
+        let res = rt
+            .eval_script(&format!("({});", nullish_chain.join("??")))
+            .expect("1200-deep ?? chain");
+        assert_eq!(rt.val_to_string(&res), "77");
+
+        let mut comma_chain = vec!["0"; 1199];
+        comma_chain.push("42");
+        let res = rt
+            .eval_script(&format!("({});", comma_chain.join(",")))
+            .expect("1200-deep comma chain");
+        assert_eq!(rt.val_to_string(&res), "42");
+
+        // 4. 1000-deep right-chained assignment (`v0 = v1 = ... = 77`).
+        let mut decls = String::from("var ");
+        let mut assign = String::new();
+        for i in 0..1000 {
+            if i > 0 {
+                decls.push(',');
+            }
+            decls.push_str(&format!("v{i}"));
+            assign.push_str(&format!("v{i} = "));
+        }
+        decls.push_str(";\n");
+        assign.push_str("77;\n[v0, v500, v999].join(',');");
+        let res = rt
+            .eval_script(&format!("{decls}{assign}"))
+            .expect("1000-deep assignment chain");
+        assert_eq!(rt.val_to_string(&res), "77,77,77");
+
+        // 5. 1000-deep postfix member chain (`o.a.a...v`) and optional chain (`o?.a?.a...?.v`).
+        let mut member = String::from("var o = { v: 123 }; o.a = o; o");
+        let mut opt = String::from("o");
+        for _ in 0..1000 {
+            member.push_str(".a");
+            opt.push_str("?.a");
+        }
+        member.push_str(".v");
+        opt.push_str("?.v");
+        let res = rt
+            .eval_script(&format!("{member} + ':' + ({opt});"))
+            .expect("1000-deep member + optional chain");
+        assert_eq!(rt.val_to_string(&res), "123:123");
+    }
+
+    #[test]
+    fn test_deep_genuine_nesting_up_to_300_and_clean_cap() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+
+        // 300 nested parens
+        let parens = format!("{}42{}", "(".repeat(300), ")".repeat(300));
+        let res = rt.eval_script(&parens).expect("300 nested parens");
+        assert_eq!(rt.val_to_string(&res), "42");
+
+        // 300 nested blocks
+        let blocks = format!("var out = 0; {}out = 99;{} out;", "{".repeat(300), "}".repeat(300));
+        let res = rt.eval_script(&blocks).expect("300 nested blocks");
+        assert_eq!(rt.val_to_string(&res), "99");
+
+        // 300 nested object literals
+        let mut obj = String::from("var deep = ");
+        for _ in 0..300 {
+            obj.push_str("{a:");
+        }
+        obj.push('7');
+        for _ in 0..300 {
+            obj.push('}');
+        }
+        obj.push_str("; var cur = deep; for (var i = 0; i < 300; i++) cur = cur.a; cur;");
+        let res = rt.eval_script(&obj).expect("300 nested object literals");
+        assert_eq!(rt.val_to_string(&res), "7");
+
+        // 300 nested arrow IIFEs
+        let mut iife = String::new();
+        for _ in 0..300 {
+            iife.push_str("(() => ");
+        }
+        iife.push_str("123");
+        for _ in 0..300 {
+            iife.push_str(")()");
+        }
+        let res = rt.eval_script(&iife).expect("300 nested arrow IIFEs");
+        assert_eq!(rt.val_to_string(&res), "123");
+
+        // Exceeding MAX_NESTING_DEPTH (1024) must fail cleanly without stack overflow.
+        let too_deep = format!("{}1{}", "(".repeat(1200), ")".repeat(1200));
+        let err = pre_parse_script(&too_deep).expect_err("1200 nested parens must fail cleanly");
+        assert!(
+            err.contains("Maximum JavaScript nesting depth exceeded"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_pre_parse_script_multithreaded_and_error_events() {
+        let sources = vec![
+            "var shared = 10; function bump(x) { return shared + x; }".to_string(),
+            "class Counter { constructor(n) { this.n = n; } inc() { return ++this.n; } } var c = new Counter(bump(5));".to_string(),
+            "c.inc() + c.inc();".to_string(),
+            "function broken( { return 1;".to_string(),
+        ];
+
+        let handles: Vec<_> = sources
+            .into_iter()
+            .map(|src| std::thread::spawn(move || pre_parse_script(&src)))
+            .collect();
+        let mut parsed: Vec<Result<PreParsedScript, String>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("pre_parse worker thread"))
+            .collect();
+
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        rt.eval_script(
+            r#"
+            window.__errs = [];
+            window.addEventListener("error", function(e) {
+                window.__errs.push(String(e.message || ""));
+            });
+            "#,
+        )
+        .expect("install error listener");
+
+        let p0 = parsed.remove(0).expect("script 0 parsed");
+        let p1 = parsed.remove(0).expect("script 1 parsed");
+        let p2 = parsed.remove(0);
+        let p3 = parsed.remove(0);
+
+        rt.eval_pre_parsed(p0).expect("eval script 0");
+        rt.eval_pre_parsed(p1).expect("eval script 1");
+        let sum = rt.eval_pre_parsed_result(p2).expect("eval script 2");
+        assert_eq!(rt.val_to_string(&sum), "33");
+
+        // Syntax error delivered through `eval_pre_parsed_result` must log once without double
+        // `SyntaxError: SyntaxError:` and dispatch a `window` `error` `ErrorEvent`.
+        let err = rt
+            .eval_pre_parsed_result(p3)
+            .expect_err("syntax error script must fail");
+        assert!(
+            err.contains("SyntaxError") || err.contains("syntax error"),
+            "expected syntax error, got {err}"
+        );
+        assert!(
+            rt.console
+                .iter()
+                .any(|m| m.text.starts_with("Uncaught SyntaxError:")),
+            "expected Uncaught SyntaxError console entry, got: {:?}",
+            rt.console
+        );
+        assert!(
+            !rt.console
+                .iter()
+                .any(|m| m.text.contains("SyntaxError: SyntaxError:")),
+            "duplicate SyntaxError prefix found in console: {:?}",
+            rt.console
+        );
+
+        // Runtime uncaught error must also dispatch `window` `error` `ErrorEvent`.
+        let _ = rt.eval_script("nonExistentGlobalVarForTest + 1;");
+        let errs = rt
+            .eval_script("window.__errs.length + '|' + window.__errs[0] + '|' + window.__errs[1]")
+            .expect("read error events");
+        let err_str = rt.val_to_string(&errs);
+        assert!(err_str.starts_with("2|"), "expected 2 error events, got {err_str}");
+        assert!(err_str.contains("SyntaxError"), "missing SyntaxError event: {err_str}");
+        assert!(
+            err_str.contains("ReferenceError"),
+            "missing ReferenceError event: {err_str}"
+        );
+    }
+
+    #[test]
+    fn test_shape_and_member_ic_invalidation_semantics() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            function make(i) {
+                return { a: i, b: i + 1, c: i + 2 };
+            }
+            // Warm monomorphic read & write ICs on shared shape.
+            var total = 0;
+            for (var i = 0; i < 64; i++) {
+                var o = make(i);
+                o.b = o.a * 2;
+                total += o.b + o.c - o.a;
+            }
+            // Expected per iter: 2i + (i+2) - i = 2i + 2; sum_{0..63} = 2*(63*64/2) + 128 = 4160.
+
+            // Property delete invalidates shape -> reads fall back to prototype.
+            var proto = { a: 777 };
+            var x = Object.create(proto);
+            x.a = 10;
+            function readA(obj) { return obj.a; }
+            var r1 = readA(x);
+            delete x.a;
+            var r2 = readA(x);
+
+            // Redefining own data slot as accessor must bypass stale data IC.
+            var acc = { v: 1 };
+            function readV(obj) { return obj.v; }
+            function writeV(obj, val) { obj.v = val; }
+            var v1 = readV(acc);
+            var backed = 10;
+            Object.defineProperty(acc, "v", {
+                get: function() { return backed * 3; },
+                set: function(n) { backed = n + 1; },
+                configurable: true
+            });
+            writeV(acc, 5);
+            var v2 = readV(acc);
+
+            // Non-writable property write must fail cleanly (strict throws TypeError, sloppy ignores).
+            var frozen = Object.freeze({ k: 42 });
+            function writeKSloppy(o, v) { o.k = v; }
+            function writeKStrict(o, v) { "use strict"; o.k = v; }
+            writeKSloppy(frozen, 99);
+            var strictThrew = false;
+            try { writeKStrict(frozen, 99); } catch (e) { strictThrew = e instanceof TypeError; }
+
+            // Dynamic host object (history.state) must never be mis-cached across mutations.
+            function readState(h) { return h.state ? h.state.step : -1; }
+            history.replaceState({ step: 1 }, "", "/s1");
+            var hs1 = readState(history);
+            history.replaceState({ step: 2 }, "", "/s2");
+            var hs2 = readState(history);
+
+            [total, r1, r2, v1, v2, frozen.k, strictThrew, hs1, hs2].join("|");
+        "#;
+        let res = rt.eval_script(script).expect("shape + IC invalidation test");
+        assert_eq!(rt.val_to_string(&res), "4160|10|777|1|18|42|true|1|2");
+    }
+
+    #[test]
+    fn test_constructable_stylesheet_adopted_stylesheets_and_dialog() {
+        let mut rt = new_test_rt(
+            r#"<!doctype html><html><body><div id="host"></div><dialog id="dlg">hi</dialog></body></html>"#,
+        );
+        let script = r#"
+            var s1 = new CSSStyleSheet();
+            s1.replaceSync("body { color: red; }");
+            var idx = s1.insertRule("p { margin: 0; }", 1);
+            document.adoptedStyleSheets = [s1];
+
+            var host = document.getElementById("host");
+            var sr = host.attachShadow({ mode: "open" });
+            var s2 = new CSSStyleSheet();
+            s2.replaceSync(":host { display: block; }");
+            sr.adoptedStyleSheets = [s2];
+
+            var asyncOk = false;
+            s2.replace(":host { padding: 4px; }").then(function(resolved) {
+                asyncOk = (resolved === s2);
+            });
+
+            var dlg = document.getElementById("dlg");
+            var closedFired = false;
+            dlg.addEventListener("close", function() { closedFired = true; });
+            dlg.showModal();
+            var openWhileModal = dlg.open;
+            dlg.close("saved");
+
+            [
+                idx,
+                document.adoptedStyleSheets.length,
+                document.adoptedStyleSheets[0] === s1,
+                sr.adoptedStyleSheets.length,
+                sr.adoptedStyleSheets[0] === s2,
+                openWhileModal,
+                dlg.open,
+                dlg.returnValue,
+                closedFired
+            ].join("|");
+        "#;
+        let res = rt.eval_script(script).expect("CSSStyleSheet + dialog test");
+        assert_eq!(rt.val_to_string(&res), "1|1|true|1|true|true|false|saved|true");
+
+        rt.drain_microtasks();
+        let async_ok = rt.eval_script("asyncOk").expect("check replace() promise");
+        assert_eq!(rt.val_to_string(&async_ok), "true");
+
+        let all_adopted = rt.doc.all_adopted_stylesheets();
+        assert_eq!(all_adopted.len(), 2, "expected doc + shadow adopted sheets");
+        let adopted_texts: Vec<String> = all_adopted
+            .iter()
+            .map(|(nid, _)| rt.doc.text_content(*nid))
+            .collect();
+        assert!(
+            adopted_texts
+                .iter()
+                .any(|css| css.contains("body { color: red; }") && css.contains("p { margin: 0; }")),
+            "document adopted stylesheet missing expected CSS: {adopted_texts:?}"
+        );
+        assert!(
+            adopted_texts
+                .iter()
+                .any(|css| css.contains(":host { padding: 4px; }")),
+            "shadow root adopted stylesheet did not update on replace(): {adopted_texts:?}"
+        );
+    }
+
+    #[test]
+    fn test_x64_threaded_vm_loops_and_deopt_correctness() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            // 1. Integer sum (for + while)
+            function sumFor(n) { let s = 0; for (let i = 1; i <= n; ++i) s += i; return s; }
+            function sumWhile(n) { let s = 0, i = 1; while (i <= n) { s += i; i++; } return s; }
+
+            // 2. TypedArray xorshift fill + sum
+            function byteStream(len, state) {
+                var out = new Uint8Array(len);
+                for (let i = 0; i < len; ++i) {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    out[i] = state & 255;
+                }
+                let s = 0;
+                for (let i = 0; i < len; ++i) s += out[i];
+                return s;
+            }
+
+            // 3. Dense Array reads + store-forwarding writes
+            var dense = [];
+            for (var j = 0; j < 1024; j++) dense.push(j);
+            var denseSum = 0;
+            for (var i = 0; i < 16384; i++) { denseSum += dense[i & 1023]; }
+
+            var rw = [];
+            for (var j = 0; j < 128; j++) rw.push(0);
+            var rwSum = 0;
+            for (var i = 0; i < 4096; i++) {
+                rw[i & 127] = i;
+                rwSum += rw[i & 127];
+            }
+
+            // 4. Deopt / bailout correctness: non-numeric element mid-array + out-of-bounds read + early break
+            var mixed = [1, 2, 3, "4", 5];
+            var mixedOut = 0;
+            for (var i = 0; i < mixed.length; i++) mixedOut = mixedOut + mixed[i];
+
+            var small = [10, 20];
+            var oob = 0;
+            for (var i = 0; i < 3; i++) oob += small[i];
+
+            var early = 0;
+            for (var i = 0; i < 100; i++) {
+                if (i === 10) break;
+                early += i;
+            }
+
+            [
+                sumFor(10000),
+                sumWhile(10000),
+                byteStream(2048, 372055) > 0,
+                denseSum,
+                rwSum,
+                rw[127],
+                mixedOut,
+                Number.isNaN(oob),
+                early
+            ].join("|");
+        "#;
+        let res = rt.eval_script(script).expect("threaded VM loops + deopt test");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "50005000|50005000|true|8380416|8386560|4095|645|true|45"
         );
     }
 }

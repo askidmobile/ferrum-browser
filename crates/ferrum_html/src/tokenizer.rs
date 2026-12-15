@@ -16,6 +16,10 @@ pub enum HtmlToken {
     Comment(String),
 }
 
+pub(crate) fn raw_text_element(name: &str) -> bool {
+    matches!(name, "script" | "style" | "xmp" | "noembed" | "noframes" | "iframe")
+}
+
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
     let bytes = input.as_bytes();
@@ -232,11 +236,8 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
                 attrs.push((attr_name, attr_val));
             }
 
-            let enters_raw = !self_closing
-                && matches!(
-                    name.as_str(),
-                    "script" | "style" | "textarea" | "title" | "xmp"
-                );
+            let enters_raw = !self_closing && (raw_text_element(&name)
+                || matches!(name.as_str(), "textarea" | "title"));
             if enters_raw {
                 raw_text_end_tag = Some(name.clone());
             }

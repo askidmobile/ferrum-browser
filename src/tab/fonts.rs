@@ -1,0 +1,168 @@
+//! Document-local @font-face loading. A URL is decoded at most once, even
+//! when several rules expose it under different names or weight ranges.
+
+use super::*;
+use ferrum_css::parser::matches_media_query;
+use ferrum_render::{TrueTypeFont, text::WebFace};
+use std::collections::BTreeSet;
+
+const MAX_RESOURCES: usize = 64;
+const MAX_BYTES: usize = 48 * 1024 * 1024;
+
+enum State {
+    Loading,
+    Ready(u16),
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct FontSet {
+    resources: HashMap<String, State>,
+    bytes: usize,
+}
+
+pub(super) fn decode(resp: &HttpResponse) -> Option<TrueTypeFont> {
+    if !(200..300).contains(&resp.status) || resp.body.len() > 12 * 1024 * 1024 {
+        return None;
+    }
+    TrueTypeFont::from_bytes(resp.body.clone()).ok()
+}
+
+impl FontSet {
+    pub(super) fn finish(&mut self, key: &str, font: Option<TrueTypeFont>, js: &mut JsRuntime) {
+        let Some(state) = self.resources.get_mut(key) else {
+            return;
+        };
+        let slot = font.and_then(|font| {
+            let used = self.bytes + font.storage_bytes();
+            if used > MAX_BYTES {
+                return None;
+            }
+            self.bytes = used;
+            js.fonts.add_font(font)
+        });
+        *state = slot.map_or(State::Failed, State::Ready);
+        js.view.invalidate();
+    }
+
+    pub(super) fn resolve(
+        &mut self,
+        js: &mut JsRuntime,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        sheets: &[Rc<Stylesheet>],
+        viewport: MediaViewport,
+        base: &Url,
+    ) -> Vec<Url> {
+        js.fonts.clear_web_faces();
+        let mut faces: HashMap<String, Vec<_>> = HashMap::new();
+        for face in sheets.iter().flat_map(|s| &s.font_faces).take(2048) {
+            if face
+                .media
+                .as_ref()
+                .is_none_or(|v| matches_media_query(v, viewport))
+            {
+                faces
+                    .entry(face.family.to_ascii_lowercase())
+                    .or_default()
+                    .push(face);
+            }
+        }
+        if faces.is_empty() {
+            return Vec::new();
+        }
+        let mut needed = HashMap::<String, BTreeSet<(u16, bool)>>::new();
+        let mut chars = BTreeSet::new();
+        let mut seen = HashSet::new();
+        for (&id, style) in styles {
+            if style.display == ferrum_css::Display::None {
+                continue;
+            }
+            let family = style.font_family.as_str();
+            if seen.insert((family, style.font_weight, style.italic)) {
+                for name in family.split(',').take(16) {
+                    let key = name.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if faces.contains_key(&key) {
+                        needed
+                            .entry(key)
+                            .or_default()
+                            .insert((style.font_weight, style.italic));
+                    }
+                }
+            }
+            if let Some(el) = js.doc.as_element(id) {
+                chars.extend(el.input_value.chars().take(4096).map(u32::from));
+                if let Some(hint) = el.get_attr("placeholder") {
+                    chars.extend(hint.chars().take(512).map(u32::from));
+                }
+            }
+        }
+        for node in &js.doc.nodes {
+            if let ferrum_html::NodeKind::Text(s) = &node.kind
+                && let Some(style) = node.parent.and_then(|id| styles.get(&id))
+                && style.display != ferrum_css::Display::None
+            {
+                chars.extend(s.chars().take(16384).map(u32::from));
+            }
+        }
+
+        let mut pending = Vec::new();
+        for (name, group) in faces {
+            let Some(wants) = needed.get(&name) else {
+                continue;
+            };
+            let mut active = vec![false; group.len()];
+            for &(weight, italic) in wants.iter().take(64) {
+                let best = group
+                    .iter()
+                    .map(|f| WebFace::score(weight, italic, f.weight, f.italic))
+                    .min();
+                for (face, used) in group.iter().zip(&mut active) {
+                    *used |= best == Some(WebFace::score(weight, italic, face.weight, face.italic));
+                }
+            }
+            for (face, used) in group.iter().zip(active) {
+                if !used
+                    || (!face.ranges.is_empty()
+                        && !face
+                            .ranges
+                            .iter()
+                            .any(|&(a, b)| chars.range(a..=b).next().is_some()))
+                {
+                    continue;
+                }
+                for src in &face.sources {
+                    if src.len() > 12 * 1024 * 1024 {
+                        continue;
+                    }
+                    let Ok(url) = base.join(src) else {
+                        continue;
+                    };
+                    if !matches!(url.scheme.as_str(), "http" | "https" | "data" | "file") {
+                        continue;
+                    }
+                    let key = url.to_string();
+                    match self.resources.get(&key) {
+                        Some(State::Failed) => continue,
+                        Some(State::Ready(slot)) => js.fonts.expose_face(
+                            &name,
+                            WebFace {
+                                slot: *slot,
+                                weights: face.weight,
+                                italic: face.italic,
+                                ranges: face.ranges.clone(),
+                            },
+                        ),
+                        Some(State::Loading) => {}
+                        None if self.resources.len() < MAX_RESOURCES && self.bytes < MAX_BYTES => {
+                            self.resources.insert(key, State::Loading);
+                            pending.push(url);
+                        }
+                        None => {}
+                    }
+                    break;
+                }
+            }
+        }
+        pending
+    }
+}

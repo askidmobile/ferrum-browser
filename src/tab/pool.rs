@@ -1,0 +1,306 @@
+//! Lightweight zero-dependency multi-threaded worker pool for tab subresource
+//! pipelines (parallel image decoding, CSS stylesheet parsing, JS script
+//! pre-parsing, WebFont decoding, and parallel pixel band processing).
+//!
+//! Spawns `min(available_parallelism, 4).max(2)` reusable worker threads lazily
+//! per renderer process (fully compatible with Windows AppContainer sandbox).
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+
+const MAX_QUEUED_JOBS: usize = 512;
+const WORKER_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+struct Queue {
+    jobs: VecDeque<Job>,
+}
+
+pub(crate) struct TabPool {
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    workers: usize,
+}
+
+impl TabPool {
+    /// Process-wide lazily initialized worker pool (`2..=4` threads).
+    pub(crate) fn global() -> &'static Self {
+        static POOL: OnceLock<TabPool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let target = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
+        let queue = Arc::new((
+            Mutex::new(Queue {
+                jobs: VecDeque::with_capacity(64),
+            }),
+            Condvar::new(),
+        ));
+        let mut spawned = 0usize;
+        for idx in 0..target {
+            let shared = Arc::clone(&queue);
+            let res = thread::Builder::new()
+                .name(format!("ferrum-worker-{idx}"))
+                .stack_size(WORKER_STACK_BYTES)
+                .spawn(move || worker_loop(shared));
+            if res.is_ok() {
+                spawned += 1;
+            }
+        }
+        Self {
+            queue,
+            workers: spawned,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers
+    }
+
+    /// Dispatches a background job to the worker pool. If the queue is saturated
+    /// or no worker threads could be created, executes the job inline safely.
+    pub(crate) fn spawn<F>(&self, job: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.workers == 0 {
+            let _ = catch_unwind(AssertUnwindSafe(job));
+            return;
+        }
+        let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.jobs.len() >= MAX_QUEUED_JOBS {
+            drop(guard);
+            let _ = catch_unwind(AssertUnwindSafe(job));
+            return;
+        }
+        guard.jobs.push_back(Box::new(job));
+        self.queue.1.notify_one();
+    }
+
+    /// Evaluates `f` across `items` in parallel using the persistent worker pool
+    /// while preserving exact input order. The calling thread also participates
+    /// in work-stealing so recursive or saturated calls never deadlock.
+    pub(crate) fn parallel_map<T, R, F>(&self, items: Vec<T>, f: F) -> Vec<R>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Fn(T) -> R + Send + Sync + 'static,
+    {
+        let len = items.len();
+        if len <= 1 || self.workers == 0 {
+            return items.into_iter().map(f).collect();
+        }
+
+        let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|it| Mutex::new(Some(it))).collect();
+        let results: Vec<Mutex<Option<R>>> = (0..len).map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let remaining = Arc::new((Mutex::new(len), Condvar::new()));
+
+        let state = Arc::new(MapState {
+            slots,
+            results,
+            next,
+            remaining: Arc::clone(&remaining),
+            f,
+        });
+
+        // Wake up to `min(workers, len - 1)` pool helpers; caller acts as worker 0.
+        let helpers = self.workers.min(len - 1);
+        for _ in 0..helpers {
+            let st = Arc::clone(&state);
+            let mut guard = self.queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.jobs.len() < MAX_QUEUED_JOBS {
+                guard.jobs.push_back(Box::new(move || st.drain()));
+                self.queue.1.notify_one();
+            }
+        }
+
+        // Calling thread steals work until queue is empty.
+        state.drain();
+
+        // Wait for any helper still finishing its last item.
+        {
+            let mut rem = remaining.0.lock().unwrap_or_else(|e| e.into_inner());
+            while *rem > 0 {
+                rem = remaining.1.wait(rem).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let mut out = Vec::with_capacity(len);
+        for slot in &state.results {
+            if let Some(val) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                out.push(val);
+            }
+        }
+        out
+    }
+
+    /// Splits a 2D pixel/row buffer (`data.len() == rows * row_len`) into `2..=workers`
+    /// disjoint horizontal row bands when `data.len() >= min_elems` and invokes
+    /// `f(start_row, band_slice)` in parallel via `std::thread::scope`.
+    pub(crate) fn parallel_bands_mut<T, F>(
+        &self,
+        data: &mut [T],
+        row_len: usize,
+        min_elems: usize,
+        f: F,
+    ) where
+        T: Send,
+        F: Fn(usize, &mut [T]) + Sync,
+    {
+        if row_len == 0 || data.is_empty() {
+            return;
+        }
+        let rows = data.len() / row_len;
+        let usable = rows * row_len;
+        if usable < min_elems || rows < 8 || self.workers < 2 {
+            f(0, &mut data[..usable]);
+            return;
+        }
+        let bands = self.workers.min(4).min(rows / 4).max(1);
+        if bands <= 1 {
+            f(0, &mut data[..usable]);
+            return;
+        }
+        let rows_per_band = rows.div_ceil(bands);
+        let elems_per_band = rows_per_band * row_len;
+        let f_ref = &f;
+        thread::scope(|s| {
+            let mut rest = &mut data[..usable];
+            let mut row_off = 0usize;
+            while !rest.is_empty() {
+                let take = elems_per_band.min(rest.len());
+                let (head, tail) = rest.split_at_mut(take);
+                let band_rows = take / row_len;
+                let start = row_off;
+                row_off += band_rows;
+                rest = tail;
+                if rest.is_empty() {
+                    // Run the last band on the calling thread to avoid spawning an extra thread.
+                    f_ref(start, head);
+                } else {
+                    s.spawn(move || f_ref(start, head));
+                }
+            }
+        });
+    }
+}
+
+struct MapState<T, R, F> {
+    slots: Vec<Mutex<Option<T>>>,
+    results: Vec<Mutex<Option<R>>>,
+    next: AtomicUsize,
+    remaining: Arc<(Mutex<usize>, Condvar)>,
+    f: F,
+}
+
+impl<T, R, F> MapState<T, R, F>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    fn drain(&self) {
+        let len = self.slots.len();
+        loop {
+            let idx = self.next.fetch_add(1, Ordering::Relaxed);
+            if idx >= len {
+                break;
+            }
+            let item = self.slots[idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(val) = item {
+                let res = catch_unwind(AssertUnwindSafe(|| (self.f)(val)));
+                if let Ok(mapped) = res {
+                    *self.results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped);
+                }
+            }
+            let mut rem = self.remaining.0.lock().unwrap_or_else(|e| e.into_inner());
+            *rem = rem.saturating_sub(1);
+            if *rem == 0 {
+                self.remaining.1.notify_all();
+            }
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<(Mutex<Queue>, Condvar)>) {
+    loop {
+        let job = {
+            let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.jobs.is_empty() {
+                guard = shared.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            guard.jobs.pop_front()
+        };
+        if let Some(task) = job {
+            let _ = catch_unwind(AssertUnwindSafe(task));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn spawn_runs_jobs_and_survives_panics() {
+        let pool = TabPool::global();
+        assert!(pool.worker_count() >= 2);
+        let (tx, rx) = mpsc::channel();
+        pool.spawn(|| panic!("intentional panic must not kill pool worker"));
+        for i in 0..16u32 {
+            let tx = tx.clone();
+            pool.spawn(move || {
+                let _ = tx.send(i * i);
+            });
+        }
+        drop(tx);
+        let mut got: Vec<u32> = rx.iter().collect();
+        got.sort_unstable();
+        let expected: Vec<u32> = (0..16u32).map(|i| i * i).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn parallel_map_preserves_order() {
+        let pool = TabPool::global();
+        let input: Vec<u64> = (0..64).collect();
+        let out = pool.parallel_map(input, |x| x.wrapping_mul(2654435761) ^ 0xA5A5);
+        assert_eq!(out.len(), 64);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, (i as u64).wrapping_mul(2654435761) ^ 0xA5A5);
+        }
+    }
+
+    #[test]
+    fn parallel_bands_mut_covers_every_row_once() {
+        let pool = TabPool::global();
+        let (w, h) = (1000usize, 500usize);
+        let mut buf = vec![0u32; w * h];
+        pool.parallel_bands_mut(&mut buf, w, 400_000, |start_row, band| {
+            for (local_r, row) in band.chunks_exact_mut(w).enumerate() {
+                let y = (start_row + local_r) as u32;
+                for (x, px) in row.iter_mut().enumerate() {
+                    *px = (y << 16) | (x as u32);
+                }
+            }
+        });
+        for y in 0..h {
+            assert_eq!(buf[y * w], (y as u32) << 16);
+            assert_eq!(buf[y * w + (w - 1)], ((y as u32) << 16) | (w as u32 - 1));
+        }
+    }
+}

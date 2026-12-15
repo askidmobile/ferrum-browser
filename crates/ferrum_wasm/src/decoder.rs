@@ -1,6 +1,22 @@
-//! Spec-compliant WebAssembly 1.0 Binary Decoder & Control-Flow Jump Resolver.
+//! Binary decoding, section checks and control-flow jump resolution.
+//! The separate validation pass checks operand and control stack types.
 
 use crate::types::*;
+
+// Bounds on decoded (expanded) data shared by all functions and segments.
+// A small run-length encoded locals vector can otherwise allocate many MiB.
+struct Budget {
+    code: usize,
+    locals: usize,
+    slots: usize,
+}
+
+fn charge(left: &mut usize, n: usize) -> Result<(), String> {
+    *left = left
+        .checked_sub(n)
+        .ok_or("WebAssembly expanded module size limit exceeded")?;
+    Ok(())
+}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -20,7 +36,11 @@ impl<'a> Reader<'a> {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    fn read_checked_count(&mut self, min_bytes_per_elem: usize, hard_cap: usize) -> Result<usize, String> {
+    fn read_checked_count(
+        &mut self,
+        min_bytes_per_elem: usize,
+        hard_cap: usize,
+    ) -> Result<usize, String> {
         let count = self.read_u32_leb()? as usize;
         let max_possible = self.remaining() / min_bytes_per_elem.max(1);
         if count > hard_cap || count > max_possible {
@@ -41,8 +61,10 @@ impl<'a> Reader<'a> {
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
-        if self.pos + len > self.bytes.len() {
-            return Err(String::from("Unexpected EOF reading WebAssembly section slice"));
+        if len > self.remaining() {
+            return Err(String::from(
+                "Unexpected EOF reading WebAssembly section slice",
+            ));
         }
         let s = &self.bytes[self.pos..self.pos + len];
         self.pos += len;
@@ -54,6 +76,9 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let b = self.read_byte()?;
+            if shift == 28 && b > 0x0f {
+                return Err("Invalid high bits in unsigned LEB128".into());
+            }
             res |= ((b & 0x7F) as u32) << shift;
             if (b & 0x80) == 0 {
                 return Ok(res);
@@ -63,40 +88,36 @@ impl<'a> Reader<'a> {
         Err(String::from("Invalid u32 LEB128 in WebAssembly binary"))
     }
 
-    fn read_i32_leb(&mut self) -> Result<i32, String> {
-        let mut res = 0i32;
-        let mut shift = 0u32;
-        let mut byte;
-        for _ in 0..5 {
-            byte = self.read_byte()?;
-            res |= ((byte & 0x7F) as i32) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                if shift < 32 && (byte & 0x40) != 0 {
-                    res |= !0 << shift;
+    // Padded LEB128 is valid within the requested width. Unused bits of
+    // the final byte must still be a proper extension of its sign bit.
+    fn signed(&mut self, bits: u32) -> Result<i64, String> {
+        let mut value = 0u64;
+        for shift in (0..bits).step_by(7) {
+            let byte = self.read_byte()?;
+            let payload = byte & 127;
+            let left = bits - shift;
+            if left < 7 {
+                let sign = 1u8 << (left - 1);
+                if (sign..(128 - sign)).contains(&payload) {
+                    return Err("Invalid high bits in signed LEB128".into());
                 }
-                return Ok(res);
+            }
+            value |= u64::from(payload) << shift;
+            if byte & 128 == 0 {
+                if shift + 7 < 64 && payload & 64 != 0 {
+                    value |= u64::MAX << (shift + 7);
+                }
+                return Ok(value as i64);
             }
         }
-        Err(String::from("Invalid i32 LEB128 in WebAssembly binary"))
+        Err("Invalid signed LEB128 length".into())
     }
 
+    fn read_i32_leb(&mut self) -> Result<i32, String> {
+        Ok(self.signed(32)? as i32)
+    }
     fn read_i64_leb(&mut self) -> Result<i64, String> {
-        let mut res = 0i64;
-        let mut shift = 0u32;
-        let mut byte;
-        for _ in 0..10 {
-            byte = self.read_byte()?;
-            res |= ((byte & 0x7F) as i64) << shift;
-            shift += 7;
-            if (byte & 0x80) == 0 {
-                if shift < 64 && (byte & 0x40) != 0 {
-                    res |= !0i64 << shift;
-                }
-                return Ok(res);
-            }
-        }
-        Err(String::from("Invalid i64 LEB128 in WebAssembly binary"))
+        self.signed(64)
     }
 
     fn read_f32(&mut self) -> Result<f32, String> {
@@ -123,34 +144,68 @@ impl<'a> Reader<'a> {
         decode_val_type(self.read_byte()?)
     }
 
-    fn read_limits(&mut self) -> Result<Limits, String> {
+    fn read_limits(&mut self, allow_shared: bool) -> Result<Limits, String> {
         let flags = self.read_byte()?;
+        let shared = match flags {
+            0 | 1 => false,
+            3 if allow_shared => true,
+            _ => return Err("Unsupported memory/table flags".into()),
+        };
         let min = self.read_u32_leb()?;
         let max = if (flags & 0x01) != 0 {
             Some(self.read_u32_leb()?)
         } else {
             None
         };
-        Ok(Limits { min, max })
+        if max.is_some_and(|n| n < min) {
+            return Err("Limits maximum below minimum".into());
+        }
+        Ok(Limits { min, max, shared })
+    }
+
+    fn ref_type(&mut self) -> Result<ValType, String> {
+        match self.read_val_type()? {
+            v @ (ValType::FuncRef | ValType::ExternRef) => Ok(v),
+            _ => Err("Expected reference type".into()),
+        }
+    }
+
+    fn memory_index(&mut self) -> Result<(), String> {
+        if self.read_u32_leb()? != 0 {
+            return Err("Only memory index 0 is supported".into());
+        }
+        Ok(())
     }
 
     fn read_table_type(&mut self) -> Result<TableType, String> {
-        let elem_type = self.read_val_type()?;
-        let limits = self.read_limits()?;
+        let elem_type = self.ref_type()?;
+        let limits = self.read_limits(false)?;
         Ok(TableType { elem_type, limits })
     }
 
     fn read_global_type(&mut self) -> Result<GlobalType, String> {
         let val_type = self.read_val_type()?;
         let mut_b = self.read_byte()?;
+        if mut_b > 1 {
+            return Err("Invalid global mutability flag".into());
+        }
         Ok(GlobalType {
             val_type,
             mutable: mut_b != 0,
         })
     }
 
-    fn read_memarg_offset(&mut self) -> Result<u32, String> {
-        let _align = self.read_u32_leb()?;
+    fn read_memarg_offset(&mut self, max_align: u32) -> Result<u32, String> {
+        if self.read_u32_leb()? > max_align {
+            return Err("Overaligned memory access".into());
+        }
+        self.read_u32_leb()
+    }
+
+    fn read_atomic_memarg(&mut self, exact_align: u32) -> Result<u32, String> {
+        if self.read_u32_leb()? != exact_align {
+            return Err("Atomic memory access requires natural alignment".into());
+        }
         self.read_u32_leb()
     }
 }
@@ -173,14 +228,29 @@ pub fn validate_wasm(bytes: &[u8]) -> bool {
 
 pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
     if bytes.len() < 8 || &bytes[0..4] != b"\0asm" {
-        return Err(String::from("Invalid WebAssembly magic header (expected \\0asm)"));
+        return Err(String::from(
+            "Invalid WebAssembly magic header (expected \\0asm)",
+        ));
     }
     if bytes[4..8] != [1, 0, 0, 0] {
-        return Err(String::from("Unsupported WebAssembly binary version (expected 1)"));
+        return Err(String::from(
+            "Unsupported WebAssembly binary version (expected 1)",
+        ));
     }
 
+    if bytes.len() > 64 * 1024 * 1024 {
+        return Err("WebAssembly source size limit".into());
+    }
+    let mut budget = Budget {
+        code: 4_000_000,
+        locals: 8_000_000,
+        slots: 4_000_000,
+    };
+    let mut previous = 0;
     let mut r = Reader::new(&bytes[8..]);
     let mut module = WasmModule {
+        custom_sections: Vec::new(),
+        data_count: None,
         types: Vec::new(),
         imports: Vec::new(),
         func_types: Vec::new(),
@@ -200,9 +270,27 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
         let sec_bytes = r.read_slice(sec_len)?;
         let mut sr = Reader::new(sec_bytes);
 
+        if sec_id != 0 {
+            // Data count precedes code even though its id is larger.
+            let rank = match sec_id {
+                12 => 10,
+                10 | 11 => sec_id + 1,
+                _ => sec_id,
+            };
+            if rank <= previous {
+                return Err("Duplicate or out-of-order WebAssembly section".into());
+            }
+            previous = rank;
+        }
         match sec_id {
             0 => {
-                // Custom section
+                if module.custom_sections.len() >= 65536 {
+                    return Err("Too many custom sections".into());
+                }
+                let name = sr.read_name()?;
+                module
+                    .custom_sections
+                    .push((name, sr.read_slice(sr.remaining())?.to_vec()));
             }
             1 => {
                 // Type section
@@ -234,7 +322,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                     let kind = match sr.read_byte()? {
                         0x00 => ImportKind::Func(sr.read_u32_leb()?),
                         0x01 => ImportKind::Table(sr.read_table_type()?),
-                        0x02 => ImportKind::Memory(sr.read_limits()?),
+                        0x02 => ImportKind::Memory(sr.read_limits(true)?),
                         0x03 => ImportKind::Global(sr.read_global_type()?),
                         other => return Err(format!("Invalid import kind 0x{other:02X}")),
                     };
@@ -263,7 +351,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                 // Memory section
                 let count = sr.read_checked_count(2, 16)?;
                 for _ in 0..count {
-                    module.memories.push(sr.read_limits()?);
+                    module.memories.push(sr.read_limits(true)?);
                 }
             }
             6 => {
@@ -271,7 +359,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                 let count = sr.read_checked_count(3, 65_536)?;
                 for _ in 0..count {
                     let gt = sr.read_global_type()?;
-                    let init = decode_expr(&mut sr, &module.types)?;
+                    let init = decode_expr(&mut sr, &module.types, &mut budget)?;
                     module.globals.push((gt, init));
                 }
             }
@@ -297,58 +385,57 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                 module.start = Some(sr.read_u32_leb()?);
             }
             9 => {
-                // Element section
-                let count = sr.read_u32_leb()? as usize;
+                let count = sr.read_checked_count(2, 65536)?;
                 for _ in 0..count {
                     let flags = sr.read_u32_leb()?;
-                    let active_table = match flags {
-                        0 => Some((0, decode_expr(&mut sr, &module.types)?)),
-                        2 => {
-                            let tidx = sr.read_u32_leb()?;
-                            let off = decode_expr(&mut sr, &module.types)?;
-                            let _elemkind = sr.read_byte()?;
-                            Some((tidx, off))
-                        }
-                        4 => Some((0, decode_expr(&mut sr, &module.types)?)),
-                        6 => {
-                            let tidx = sr.read_u32_leb()?;
-                            let off = decode_expr(&mut sr, &module.types)?;
-                            let _reftype = sr.read_val_type()?;
-                            Some((tidx, off))
-                        }
-                        1 | 3 => {
-                            let _elemkind = sr.read_byte()?;
-                            None
-                        }
-                        5 | 7 => {
-                            let _reftype = sr.read_val_type()?;
-                            None
-                        }
-                        _ => return Err(format!("Unsupported element segment flags {flags}")),
-                    };
-
-                    let n_elems = sr.read_u32_leb()? as usize;
-                    let mut func_indices = Vec::with_capacity(n_elems);
-                    if flags >= 4 {
-                        for _ in 0..n_elems {
-                            let expr = decode_expr(&mut sr, &module.types)?;
-                            let mut fidx = None;
-                            for ins in expr {
-                                if let Instr::RefFunc(idx) = ins {
-                                    fidx = Some(idx);
-                                }
-                            }
-                            func_indices.push(fidx);
-                        }
-                    } else {
-                        for _ in 0..n_elems {
-                            func_indices.push(Some(sr.read_u32_leb()?));
-                        }
+                    if flags > 7 {
+                        return Err("Invalid element segment flags".into());
                     }
-
+                    let active_table = if flags & 1 == 0 {
+                        let tidx = if flags & 2 == 0 {
+                            0
+                        } else {
+                            sr.read_u32_leb()?
+                        };
+                        Some((tidx, decode_expr(&mut sr, &module.types, &mut budget)?))
+                    } else {
+                        None
+                    };
+                    let elem_type = if flags & 3 == 0 {
+                        ValType::FuncRef
+                    } else if flags & 4 == 0 {
+                        if sr.read_byte()? != 0 {
+                            return Err("Invalid element segment kind".into());
+                        }
+                        ValType::FuncRef
+                    } else {
+                        sr.ref_type()?
+                    };
+                    let n = sr.read_checked_count(1, MAX_TABLE_SLOTS as usize)?;
+                    charge(&mut budget.slots, n)?;
+                    let mut func_indices = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let entry = if flags & 4 == 0 {
+                            Some(sr.read_u32_leb()?)
+                        } else {
+                            let expr = decode_expr(&mut sr, &module.types, &mut budget)?;
+                            match expr.as_slice() {
+                                [Instr::RefNull(ty), Instr::End] if *ty == elem_type => None,
+                                [Instr::RefFunc(f), Instr::End]
+                                    if elem_type == ValType::FuncRef =>
+                                {
+                                    Some(*f)
+                                }
+                                _ => return Err("Unsupported or invalid element expression".into()),
+                            }
+                        };
+                        func_indices.push(entry);
+                    }
                     module.elements.push(ElementSegment {
                         active_table,
                         func_indices,
+                        elem_type,
+                        declarative: flags & 3 == 3,
                     });
                 }
             }
@@ -367,11 +454,13 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                         if locals.len().saturating_add(n) > 65536 {
                             return Err(String::from("Too many local variables in Wasm function"));
                         }
-                        for _ in 0..n {
-                            locals.push(ty);
-                        }
+                        charge(&mut budget.locals, n)?;
+                        locals.resize(locals.len() + n, ty);
                     }
-                    let code = decode_expr(&mut br, &module.types)?;
+                    let code = decode_expr(&mut br, &module.types, &mut budget)?;
+                    if !br.is_eof() {
+                        return Err("Trailing bytes in WebAssembly function".into());
+                    }
                     module.codes.push(WasmCodeBody { locals, code });
                 }
             }
@@ -381,11 +470,11 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
                 for _ in 0..count {
                     let mode = sr.read_u32_leb()?;
                     let active_memory = match mode {
-                        0 => Some((0, decode_expr(&mut sr, &module.types)?)),
+                        0 => Some((0, decode_expr(&mut sr, &module.types, &mut budget)?)),
                         1 => None,
                         2 => {
                             let midx = sr.read_u32_leb()?;
-                            Some((midx, decode_expr(&mut sr, &module.types)?))
+                            Some((midx, decode_expr(&mut sr, &module.types, &mut budget)?))
                         }
                         _ => return Err(format!("Invalid data segment mode {mode}")),
                     };
@@ -399,9 +488,12 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
             }
             12 => {
                 // DataCount section
-                let _dc = sr.read_u32_leb()?;
+                module.data_count = Some(sr.read_u32_leb()?);
             }
             other => return Err(format!("Invalid WebAssembly section ID {other}")),
+        }
+        if !sr.is_eof() {
+            return Err("Trailing bytes in WebAssembly section".into());
         }
     }
 
@@ -411,6 +503,7 @@ pub fn decode_module(bytes: &[u8]) -> Result<WasmModule, String> {
         ));
     }
 
+    crate::validate::module(&module).map_err(String::from)?;
     Ok(module)
 }
 
@@ -428,6 +521,7 @@ fn read_block_arity(r: &mut Reader<'_>, types: &[FuncType]) -> Result<BlockArity
             Ok(BlockArity {
                 params: 0,
                 results: 0,
+                ty: BlockType::Empty,
             })
         }
         0x7F | 0x7E | 0x7D | 0x7C | 0x70 | 0x6F => {
@@ -435,29 +529,38 @@ fn read_block_arity(r: &mut Reader<'_>, types: &[FuncType]) -> Result<BlockArity
             Ok(BlockArity {
                 params: 0,
                 results: 1,
+                ty: BlockType::Value(decode_val_type(peek)?),
             })
         }
         _ => {
-            let tidx = r.read_i64_leb()? as usize;
+            let tidx = r.signed(33)? as usize;
             let ft = types
                 .get(tidx)
                 .ok_or_else(|| format!("Invalid block type index {tidx}"))?;
             Ok(BlockArity {
                 params: ft.params.len() as u16,
                 results: ft.results.len() as u16,
+                ty: BlockType::Index(tidx as u32),
             })
         }
     }
 }
 
-fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, String> {
+fn decode_expr(
+    r: &mut Reader<'_>,
+    types: &[FuncType],
+    budget: &mut Budget,
+) -> Result<Vec<Instr>, String> {
     let mut code: Vec<Instr> = Vec::new();
     let mut ctrl_stack: Vec<OpenCtrl> = Vec::new();
 
     loop {
         if ctrl_stack.len() > 2048 || code.len() > 1_000_000 {
-            return Err(String::from("WebAssembly control-flow or code size limit exceeded"));
+            return Err(String::from(
+                "WebAssembly control-flow or code size limit exceeded",
+            ));
         }
+        charge(&mut budget.code, 1)?;
         let op = r.read_byte()?;
         let ins = match op {
             0x00 => Instr::Unreachable,
@@ -491,7 +594,7 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
             0x05 => {
                 let else_idx = code.len();
                 match ctrl_stack.last_mut() {
-                    Some(OpenCtrl::If(if_pc, slot)) => {
+                    Some(OpenCtrl::If(if_pc, slot)) if slot.is_none() => {
                         *slot = Some(else_idx);
                         if let Instr::If { else_pc, .. } = &mut code[*if_pc] {
                             *else_pc = Some(else_idx + 1);
@@ -537,6 +640,7 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
             0x0D => Instr::BrIf(r.read_u32_leb()?),
             0x0E => {
                 let n = r.read_checked_count(1, 65_536)?;
+                charge(&mut budget.slots, n)?;
                 let mut targets = Vec::with_capacity(n);
                 for _ in 0..n {
                     targets.push(r.read_u32_leb()?);
@@ -555,13 +659,12 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
                 }
             }
             0x1A => Instr::Drop,
-            0x1B => Instr::Select,
+            0x1B => Instr::Select(None),
             0x1C => {
-                let n = r.read_u32_leb()? as usize;
-                for _ in 0..n {
-                    let _ = r.read_val_type()?;
+                if r.read_u32_leb()? != 1 {
+                    return Err("Expected one select result type".into());
                 }
-                Instr::Select
+                Instr::Select(Some(r.read_val_type()?))
             }
             0x20 => Instr::LocalGet(r.read_u32_leb()?),
             0x21 => Instr::LocalSet(r.read_u32_leb()?),
@@ -571,35 +674,35 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
             0x25 => Instr::TableGet(r.read_u32_leb()?),
             0x26 => Instr::TableSet(r.read_u32_leb()?),
 
-            0x28 => Instr::I32Load(r.read_memarg_offset()?),
-            0x29 => Instr::I64Load(r.read_memarg_offset()?),
-            0x2A => Instr::F32Load(r.read_memarg_offset()?),
-            0x2B => Instr::F64Load(r.read_memarg_offset()?),
-            0x2C => Instr::I32Load8S(r.read_memarg_offset()?),
-            0x2D => Instr::I32Load8U(r.read_memarg_offset()?),
-            0x2E => Instr::I32Load16S(r.read_memarg_offset()?),
-            0x2F => Instr::I32Load16U(r.read_memarg_offset()?),
-            0x30 => Instr::I64Load8S(r.read_memarg_offset()?),
-            0x31 => Instr::I64Load8U(r.read_memarg_offset()?),
-            0x32 => Instr::I64Load16S(r.read_memarg_offset()?),
-            0x33 => Instr::I64Load16U(r.read_memarg_offset()?),
-            0x34 => Instr::I64Load32S(r.read_memarg_offset()?),
-            0x35 => Instr::I64Load32U(r.read_memarg_offset()?),
-            0x36 => Instr::I32Store(r.read_memarg_offset()?),
-            0x37 => Instr::I64Store(r.read_memarg_offset()?),
-            0x38 => Instr::F32Store(r.read_memarg_offset()?),
-            0x39 => Instr::F64Store(r.read_memarg_offset()?),
-            0x3A => Instr::I32Store8(r.read_memarg_offset()?),
-            0x3B => Instr::I32Store16(r.read_memarg_offset()?),
-            0x3C => Instr::I64Store8(r.read_memarg_offset()?),
-            0x3D => Instr::I64Store16(r.read_memarg_offset()?),
-            0x3E => Instr::I64Store32(r.read_memarg_offset()?),
+            0x28 => Instr::I32Load(r.read_memarg_offset(2)?),
+            0x29 => Instr::I64Load(r.read_memarg_offset(3)?),
+            0x2A => Instr::F32Load(r.read_memarg_offset(2)?),
+            0x2B => Instr::F64Load(r.read_memarg_offset(3)?),
+            0x2C => Instr::I32Load8S(r.read_memarg_offset(0)?),
+            0x2D => Instr::I32Load8U(r.read_memarg_offset(0)?),
+            0x2E => Instr::I32Load16S(r.read_memarg_offset(1)?),
+            0x2F => Instr::I32Load16U(r.read_memarg_offset(1)?),
+            0x30 => Instr::I64Load8S(r.read_memarg_offset(0)?),
+            0x31 => Instr::I64Load8U(r.read_memarg_offset(0)?),
+            0x32 => Instr::I64Load16S(r.read_memarg_offset(1)?),
+            0x33 => Instr::I64Load16U(r.read_memarg_offset(1)?),
+            0x34 => Instr::I64Load32S(r.read_memarg_offset(2)?),
+            0x35 => Instr::I64Load32U(r.read_memarg_offset(2)?),
+            0x36 => Instr::I32Store(r.read_memarg_offset(2)?),
+            0x37 => Instr::I64Store(r.read_memarg_offset(3)?),
+            0x38 => Instr::F32Store(r.read_memarg_offset(2)?),
+            0x39 => Instr::F64Store(r.read_memarg_offset(3)?),
+            0x3A => Instr::I32Store8(r.read_memarg_offset(0)?),
+            0x3B => Instr::I32Store16(r.read_memarg_offset(1)?),
+            0x3C => Instr::I64Store8(r.read_memarg_offset(0)?),
+            0x3D => Instr::I64Store16(r.read_memarg_offset(1)?),
+            0x3E => Instr::I64Store32(r.read_memarg_offset(2)?),
             0x3F => {
-                let _mem_idx = r.read_byte()?;
+                r.memory_index()?;
                 Instr::MemorySize
             }
             0x40 => {
-                let _mem_idx = r.read_byte()?;
+                r.memory_index()?;
                 Instr::MemoryGrow
             }
 
@@ -746,10 +849,7 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
             0xC3 => Instr::I64Extend16S,
             0xC4 => Instr::I64Extend32S,
 
-            0xD0 => {
-                let _ht = r.read_val_type()?;
-                Instr::RefNull
-            }
+            0xD0 => Instr::RefNull(r.ref_type()?),
             0xD1 => Instr::RefIsNull,
             0xD2 => Instr::RefFunc(r.read_u32_leb()?),
 
@@ -766,20 +866,96 @@ fn decode_expr(r: &mut Reader<'_>, types: &[FuncType]) -> Result<Vec<Instr>, Str
                     7 => Instr::I64TruncSatF64U,
                     8 => {
                         let data_idx = r.read_u32_leb()?;
-                        let _mem = r.read_byte()?;
+                        r.memory_index()?;
                         Instr::MemoryInit(data_idx)
                     }
                     9 => Instr::DataDrop(r.read_u32_leb()?),
                     10 => {
-                        let _dst_mem = r.read_byte()?;
-                        let _src_mem = r.read_byte()?;
+                        r.memory_index()?;
+                        r.memory_index()?;
                         Instr::MemoryCopy
                     }
                     11 => {
-                        let _mem = r.read_byte()?;
+                        r.memory_index()?;
                         Instr::MemoryFill
                     }
+                    12 => Instr::TableInit(r.read_u32_leb()?, r.read_u32_leb()?),
+                    13 => Instr::ElemDrop(r.read_u32_leb()?),
+                    14 => Instr::TableCopy(r.read_u32_leb()?, r.read_u32_leb()?),
+                    15 => Instr::TableGrow(r.read_u32_leb()?),
+                    16 => Instr::TableSize(r.read_u32_leb()?),
+                    17 => Instr::TableFill(r.read_u32_leb()?),
                     _ => return Err(format!("Unsupported 0xFC sub-opcode {sub}")),
+                }
+            }
+            0xFE => {
+                let sub = r.read_u32_leb()?;
+                let shape = |slot: u32| -> (u8, bool, u32) {
+                    match slot {
+                        0 => (4, false, 2),
+                        1 => (8, true, 3),
+                        2 => (1, false, 0),
+                        3 => (2, false, 1),
+                        4 => (1, true, 0),
+                        5 => (2, true, 1),
+                        6 => (4, true, 2),
+                        _ => unreachable!(),
+                    }
+                };
+                match sub {
+                    0x00 => Instr::MemoryAtomicNotify(r.read_atomic_memarg(2)?),
+                    0x01 => Instr::MemoryAtomicWait32(r.read_atomic_memarg(2)?),
+                    0x02 => Instr::MemoryAtomicWait64(r.read_atomic_memarg(3)?),
+                    0x03 => {
+                        if r.read_byte()? != 0 {
+                            return Err("Invalid atomic.fence reserved byte".into());
+                        }
+                        Instr::AtomicFence
+                    }
+                    0x10..=0x16 => {
+                        let (width, i64, align) = shape(sub - 0x10);
+                        Instr::AtomicLoad {
+                            width,
+                            i64,
+                            offset: r.read_atomic_memarg(align)?,
+                        }
+                    }
+                    0x17..=0x1D => {
+                        let (width, i64, align) = shape(sub - 0x17);
+                        Instr::AtomicStore {
+                            width,
+                            i64,
+                            offset: r.read_atomic_memarg(align)?,
+                        }
+                    }
+                    0x1E..=0x47 => {
+                        let group = (sub - 0x1E) / 7;
+                        let (width, i64, align) = shape((sub - 0x1E) % 7);
+                        let op = match group {
+                            0 => AtomicRmwOp::Add,
+                            1 => AtomicRmwOp::Sub,
+                            2 => AtomicRmwOp::And,
+                            3 => AtomicRmwOp::Or,
+                            4 => AtomicRmwOp::Xor,
+                            5 => AtomicRmwOp::Xchg,
+                            _ => unreachable!(),
+                        };
+                        Instr::AtomicRmw {
+                            op,
+                            width,
+                            i64,
+                            offset: r.read_atomic_memarg(align)?,
+                        }
+                    }
+                    0x48..=0x4E => {
+                        let (width, i64, align) = shape(sub - 0x48);
+                        Instr::AtomicCmpxchg {
+                            width,
+                            i64,
+                            offset: r.read_atomic_memarg(align)?,
+                        }
+                    }
+                    _ => return Err(format!("Unsupported 0xFE sub-opcode {sub}")),
                 }
             }
             other => return Err(format!("Unsupported WebAssembly opcode 0x{other:02X}")),

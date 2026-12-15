@@ -1,0 +1,82 @@
+//! The browser forwards only typed inputs. A renderer cannot supply Rust
+//! code, closures or pointers back to the UI process.
+use super::*;
+pub(in crate::tab) enum Command {
+    Navigate(Box<HttpRequest>, bool),
+    Back,
+    Forward,
+    Stop,
+    CancelDrag,
+    ClearSelection,
+    Copy,
+    Zoom(f32),
+    ScrollBy(f32, f32),
+    Find(String),
+    Step(bool),
+    ResetFind,
+    Inspect(u64, Option<usize>),
+    Reflow(Option<(f32, f32)>, f32, f32),
+    MouseDown(Rect, MouseButton, f32, f32, Modifiers),
+    MouseUp(Rect, MouseButton, f32, f32, Modifiers),
+    Console(String),
+    KeyUp(Key, String, u32, Modifiers),
+    KeyDown(Key, String, u32, Modifiers, bool),
+    Char(char),
+}
+impl Command {
+    pub(super) fn run(
+        self,
+        tab: &mut Tab,
+        store: &mut BrowserStorage,
+        fonts: &mut FontSystem,
+    ) -> TabAction {
+        match self {
+            Self::Navigate(req, push) => tab.send_request(*req, push, store),
+            Self::Back => tab.go_back(store),
+            Self::Forward => tab.go_forward(store),
+            Self::Stop => tab.stop_loading(),
+            Self::CancelDrag => tab.cancel_pointer_drag(),
+            Self::ClearSelection => tab.clear_selection(),
+            Self::Copy => {
+                tab.copy_selected_text();
+            }
+            Self::Zoom(value) => tab.set_zoom(value),
+            Self::ScrollBy(x, y) => tab.scroll_by(x, y),
+            Self::Find(query) => tab.update_find_query(&query),
+            Self::Step(forward) => tab.step_find_match(forward),
+            Self::ResetFind => tab.reset_find(),
+            Self::Inspect(version, node) => {
+                if version == tab.nav_generation {
+                    tab.inspect(node.map(NodeId));
+                }
+            }
+            Self::Reflow(restore, x, y) => {
+                tab.restore_scroll = restore;
+                (tab.scroll_x, tab.scroll_y) = (x, y);
+                tab.fullscreen_layout();
+            }
+            Self::MouseDown(vp, button, x, y, m) => {
+                tab.handle_mouse_down(vp, button, x, y, m, fonts);
+            }
+            Self::MouseUp(vp, button, x, y, m) => {
+                return tab.handle_mouse_up(vp, button, x, y, m, store);
+            }
+            Self::Console(code) => tab.eval_console_repl(&code),
+            Self::KeyUp(key, code, n, m) => tab.handle_key_up(key, &code, n, m),
+            Self::KeyDown(key, code, n, m, repeat) => {
+                tab.handle_key_down(key, &code, n, m, repeat, store);
+            }
+            Self::Char(c) => {
+                tab.handle_char_input(c);
+            }
+        }
+        TabAction::None
+    }
+}
+ferrum_platform::wire_enum!(Command{
+    0=>Navigate(req,push),1=>Back,2=>Forward,3=>Stop,4=>CancelDrag,5=>ClearSelection,
+    6=>Copy,7=>Zoom(zoom),8=>ScrollBy(dx,dy),9=>Find(query),10=>Step(forward),
+    11=>ResetFind,12=>Inspect(version,node),13=>Reflow(restore,x,y),
+    14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m),16=>Console(code),
+    17=>KeyUp(k,code,n,m),18=>KeyDown(k,code,n,m,repeat),19=>Char(c)
+});

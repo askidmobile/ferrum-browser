@@ -1,0 +1,169 @@
+//! Structured clone wire format for renderer processes. The browser routes
+//! opaque bounded payloads. It neither interprets JS objects nor compiles
+//! regular expressions. Only validated graphs can be restored in a realm.
+use super::{Node, Snapshot, TypedKind, Value};
+use ferrum_platform::ipc::{self, Decoder, Encoder, Wire};
+use ferrum_platform::wire_enum;
+
+wire_enum!(TypedKind {
+    0=>Int8,1=>Uint8,2=>Uint8Clamped,3=>Int16,4=>Uint16,5=>Int32,6=>Uint32,7=>Float32,
+    8=>Float64,9=>Float16,10=>BigInt64,11=>BigUint64
+});
+wire_enum!(Value {
+    0=>Undefined,1=>Null,2=>Bool(b),3=>Number(n),4=>BigInt(n),5=>Text(s),6=>Units(s),7=>Ref(i)
+});
+wire_enum!(Node {
+    0=>Record(p),1=>Array(length,p),2=>Map(items),3=>Set(items),4=>Regex(pattern,flags),5=>Date(ms),
+    6=>Error(name,message),7=>File(bytes,mime,file),8=>Bytes(index),9=>Typed(i,kind,off,len),
+    10=>View(i,off,len),11=>Boxed(v),12=>Geometry(g),13=>Image(w,h,i),14=>FileList(files),15=>DomError(detail),16=>FileSystem(handle),
+    17=>WasmMemory(index,max_pages),18=>WasmModule(index)
+});
+
+impl Snapshot {
+    pub fn to_packet(&self) -> ipc::Result<Vec<u8>> {
+        if !self.shared.is_empty() || !self.modules.is_empty() {
+            return Err(ipc::invalid());
+        }
+        let mut output = Encoder::default();
+        self.root.write(&mut output)?;
+        self.objects.write(&mut output)?;
+        self.buffers.write(&mut output)?;
+        Ok(output.finish())
+    }
+    pub fn from_packet(bytes: &[u8], limit: usize) -> ipc::Result<Self> {
+        // Account actual graph sizes on reception. No size supplied by
+        // another renderer is trusted for allocation or inbox accounting.
+        if bytes.len() > limit.saturating_mul(2) {
+            return Err(ipc::invalid());
+        }
+        let mut input = Decoder::new(bytes)?;
+        let mut result = Self {
+            root: input.read()?,
+            objects: input.read()?,
+            buffers: input.read()?,
+            shared: Default::default(),
+            modules: Default::default(),
+            size: 0,
+        };
+        input.end()?;
+        let mut size = bytes.len();
+        let valid = |v: &Value| !matches!(v,Value::Ref(i) if *i>=result.objects.len());
+        if !valid(&result.root)
+            || result.objects.len() > limit / 128
+            || result.buffers.len() > result.objects.len()
+        {
+            return Err(ipc::invalid());
+        }
+        if result.buffers.iter().any(|(data, (max, immutable))| {
+            max.is_some_and(|m| *immutable || m < data.len() || m > 64 * 1024 * 1024)
+        }) {
+            return Err(ipc::invalid());
+        }
+        let view = |i: usize, off: usize, len: Option<usize>, width: usize| {
+            result.buffers.get(i).is_some_and(|(data, _)| {
+                off.is_multiple_of(width)
+                    && off <= data.len()
+                    && len.is_none_or(|n| n.is_multiple_of(width) && n <= data.len() - off)
+            })
+        };
+        for node in &result.objects {
+            size = size.saturating_add(128);
+            if let Node::Array(len, fields) = node {
+                if *len > u32::MAX as usize {
+                    return Err(ipc::invalid());
+                }
+                size += (*len).min(fields.len()) * 16;
+            }
+            let ok = match node {
+                Node::Record(fields) | Node::Array(_, fields) => {
+                    let mut next = 0;
+                    size += fields.len() * 56;
+                    fields.iter().all(|(k, v)| {
+                        if let Node::Array(len, _) = node
+                            && let Some(i) = crate::vm::array::index(k)
+                        {
+                            if i >= *len || i < next {
+                                return false;
+                            }
+                            next = i + 1;
+                        }
+                        valid(v)
+                    })
+                }
+                Node::Map(entries) => {
+                    size += entries.len() * 96;
+                    entries.iter().all(|(a, b)| valid(a) && valid(b))
+                }
+                Node::Set(items) => {
+                    size += items.len() * 48;
+                    items.iter().all(valid)
+                }
+                Node::FileSystem(f) => f.valid(),
+                Node::Bytes(i) => *i < result.buffers.len(),
+                Node::Typed(i, k, off, len) => view(*i, *off, *len, k.bytes_per_element()),
+                Node::View(i, off, len) => view(*i, *off, *len, 1),
+                Node::Boxed(v) => !matches!(v, Value::Ref(_) | Value::Null | Value::Undefined),
+                Node::Regex(pattern, flags) => {
+                    crate::regexp::Pattern::new(pattern.clone(), flags.clone()).is_ok()
+                }
+                Node::DomError(detail) => detail.limits.is_none_or(|(a, b)| {
+                    detail.name == "QuotaExceededError"
+                        && detail.code == 22
+                        && [a, b]
+                            .into_iter()
+                            .flatten()
+                            .all(|n| n.is_finite() && n >= 0.)
+                }),
+                Node::Image(w, h, index) => {
+                    let pixels = u64::from(*w) * u64::from(*h);
+                    *w > 0
+                        && *h > 0
+                        && pixels <= crate::web_apis::bitmap::MAX_PIXELS
+                        && matches!(result.objects.get(*index),Some(Node::Typed(i,TypedKind::Uint8Clamped,off,n))
+                        if result.buffers.get(*i).is_some_and(|(data,_)|
+                            n.or_else(|| data.len().checked_sub(*off)) == Some(pixels as usize*4)))
+                }
+                Node::FileList(files) => {
+                    size = size.saturating_add(files.len().saturating_mul(56));
+                    files
+                        .iter()
+                        .all(|i| matches!(result.objects.get(*i), Some(Node::File(_, _, Some(_)))))
+                }
+                Node::WasmMemory(..) | Node::WasmModule(..) => false,
+                Node::Geometry(_) | Node::File(..) | Node::Date(_) | Node::Error(..) => true,
+            };
+            if !ok || size > limit.saturating_mul(3) {
+                return Err(ipc::invalid());
+            }
+        }
+        result.size = size;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejected_graphs_cannot_index_the_heap_or_overallocate() {
+        for n in [
+            Node::Array(usize::MAX, vec![]),
+            Node::Boxed(Value::Ref(0)),
+            Node::Bytes(1),
+            Node::Typed(0, TypedKind::Uint16, 1, Some(2)),
+            Node::View(0, 1, Some(usize::MAX)),
+            Node::Record(vec![("x".into(), Value::Ref(1))]),
+        ] {
+            let a = Snapshot {
+                root: Value::Ref(0),
+                objects: vec![n],
+                shared: Default::default(),
+                modules: Default::default(),
+                buffers: vec![(vec![1; 4], (None, false))],
+                size: 0,
+            };
+            let bytes = a.to_packet().unwrap();
+            assert!(Snapshot::from_packet(&bytes, 4096).is_err());
+        }
+    }
+}

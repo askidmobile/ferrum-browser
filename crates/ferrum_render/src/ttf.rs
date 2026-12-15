@@ -5,7 +5,35 @@
 //! `head`, `hhea`, `maxp`, `hmtx`, `loca` (short & long), `glyf` (simple & recursive compound
 //! glyphs with 2x2 affine transforms), and `kern`.
 
+pub(crate) mod opentype;
+mod variation;
+
 use std::collections::HashMap;
+
+const EDGE_LIMIT: usize = 32_768;
+struct Outline<'a> {
+    instance: Option<variation::Instance<'a>>,
+    components_left: usize,
+    points_left: usize,
+    advance: f32,
+}
+impl Outline<'_> {
+    fn adjust(&mut self, gid: u16, depth: usize, xs: &mut [f32], ys: &mut [f32], ends: &[usize]) {
+        let Some(axes) = self.instance.as_ref() else {
+            return;
+        };
+        let Some(delta) = axes.adjustments(gid, xs, ys, ends) else {
+            return;
+        };
+        if depth == 0 {
+            self.advance += delta[xs.len() + 1][0] - delta[xs.len()][0];
+        }
+        for ((x, y), [dx, dy]) in xs.iter_mut().zip(ys).zip(delta) {
+            *x += dx;
+            *y += dy;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RasterizedGlyph {
@@ -28,6 +56,8 @@ struct TableRecord {
 #[derive(Clone)]
 pub struct TrueTypeFont {
     data: Vec<u8>,
+    variations: Option<variation::Tables>,
+    layout: opentype::Tables,
     pub units_per_em: u16,
     pub ascent: i16,
     pub descent: i16,
@@ -39,21 +69,25 @@ pub struct TrueTypeFont {
     loca: TableRecord,
     glyf: TableRecord,
     cmap_subtable_off: usize,
+    cmap_end: usize,
     cmap_format: u16,
     kern_pairs: HashMap<u32, i16>,
 }
 
 impl TrueTypeFont {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        let data = crate::woff::unpack(data)?;
         if data.len() < 12 {
             return Err(String::from("TTF file too short"));
         }
         let sfnt = read_u32(&data, 0);
-        if sfnt != 0x0001_0000 && sfnt != 0x7472_7565 /* 'true' */ {
+        if sfnt != 0x0001_0000 && sfnt != 0x7472_7565
+        /* 'true' */
+        {
             return Err(format!("Unsupported sfnt version 0x{sfnt:08X}"));
         }
         let num_tables = read_u16(&data, 4) as usize;
-        if data.len() < 12 + num_tables * 16 {
+        if num_tables > 512 || data.len() < 12 + num_tables * 16 {
             return Err(String::from("Truncated TTF table directory"));
         }
 
@@ -63,8 +97,10 @@ impl TrueTypeFont {
             let tag = [data[base], data[base + 1], data[base + 2], data[base + 3]];
             let offset = read_u32(&data, base + 8) as usize;
             let length = read_u32(&data, base + 12) as usize;
-            if offset + length <= data.len() {
-                tables.insert(tag, TableRecord { offset, length });
+            if offset + length > data.len()
+                || tables.insert(tag, TableRecord { offset, length }).is_some()
+            {
+                return Err("Invalid TTF table directory".into());
             }
         }
 
@@ -80,22 +116,42 @@ impl TrueTypeFont {
             return Err(String::from("Truncated required TTF metric tables"));
         }
 
-        let units_per_em = read_u16(&data, head.offset + 18).max(16);
+        let units_per_em = read_u16(&data, head.offset + 18);
         let loca_long = read_i16(&data, head.offset + 50) != 0;
         let ascent = read_i16(&data, hhea.offset + 4);
         let descent = read_i16(&data, hhea.offset + 6);
         let line_gap = read_i16(&data, hhea.offset + 8);
-        let num_h_metrics = read_u16(&data, hhea.offset + 34).max(1);
-        let num_glyphs = read_u16(&data, maxp.offset + 4).max(1);
+        let num_h_metrics = read_u16(&data, hhea.offset + 34);
+        let num_glyphs = read_u16(&data, maxp.offset + 4);
+        if !(16..=16384).contains(&units_per_em)
+            || num_glyphs == 0
+            || !(1..=num_glyphs).contains(&num_h_metrics)
+            || read_u16(&data, head.offset + 50) > 1
+            || hmtx.length < 2 * (num_h_metrics as usize + num_glyphs as usize)
+            || loca.length < (num_glyphs as usize + 1) * if loca_long { 4 } else { 2 }
+        {
+            return Err("Invalid TrueType metrics or glyph offsets".into());
+        }
 
         let (cmap_subtable_off, cmap_format) = find_unicode_cmap(&data, cmap)?;
+        let cmap_end = cmap_subtable_off
+            + if cmap_format == 12 {
+                read_u32(&data, cmap_subtable_off + 4) as usize
+            } else {
+                read_u16(&data, cmap_subtable_off + 2) as usize
+            };
+        if cmap_end > cmap.offset + cmap.length {
+            return Err("Invalid cmap size".into());
+        }
         let kern_pairs = tables
             .get(b"kern")
             .map(|k| parse_kern_table(&data, *k))
             .unwrap_or_default();
 
         Ok(Self {
+            layout: opentype::Tables::read(&data, &tables),
             data,
+            variations: variation::Tables::read(&tables),
             units_per_em,
             ascent,
             descent,
@@ -107,9 +163,14 @@ impl TrueTypeFont {
             loca,
             glyf,
             cmap_subtable_off,
+            cmap_end,
             cmap_format,
             kern_pairs,
         })
+    }
+
+    pub fn storage_bytes(&self) -> usize {
+        self.data.len() + 16 * self.kern_pairs.capacity() + self.layout.memory()
     }
 
     #[inline]
@@ -129,15 +190,15 @@ impl TrueTypeFont {
     pub fn glyph_index(&self, ch: char) -> u16 {
         let cp = ch as u32;
         let gid = match self.cmap_format {
-            12 => lookup_cmap_format12(&self.data, self.cmap_subtable_off, cp),
-            4 if cp <= 0xFFFF => lookup_cmap_format4(&self.data, self.cmap_subtable_off, cp as u16),
+            12 => lookup_cmap_format12(&self.data[..self.cmap_end], self.cmap_subtable_off, cp),
+            4 if cp <= 0xFFFF => lookup_cmap_format4(
+                &self.data[..self.cmap_end],
+                self.cmap_subtable_off,
+                cp as u16,
+            ),
             _ => 0,
         };
-        if gid < self.num_glyphs {
-            gid
-        } else {
-            0
-        }
+        if gid < self.num_glyphs { gid } else { 0 }
     }
 
     pub fn glyph_h_metrics(&self, glyph_id: u16) -> (u16, i16) {
@@ -183,7 +244,10 @@ impl TrueTypeFont {
             if p + 8 > self.data.len() {
                 return None;
             }
-            (read_u32(&self.data, p) as usize, read_u32(&self.data, p + 4) as usize)
+            (
+                read_u32(&self.data, p) as usize,
+                read_u32(&self.data, p + 4) as usize,
+            )
         } else {
             let p = self.loca.offset + gid * 2;
             if p + 4 > self.data.len() {
@@ -211,12 +275,15 @@ impl TrueTypeFont {
         &self,
         glyph_id: u16,
         depth: usize,
+        state: &mut Outline,
         out_edges: &mut Vec<(f32, f32, f32, f32)>,
     ) {
-        if depth > 8 {
+        if depth > 8 || state.components_left == 0 {
             return;
         }
+        state.components_left -= 1;
         let Some((g0, g1)) = self.glyph_data_range(glyph_id) else {
+            state.adjust(glyph_id, depth, &mut [], &mut [], &[]);
             return;
         };
         if g1 - g0 < 10 {
@@ -225,18 +292,28 @@ impl TrueTypeFont {
         let num_contours = read_i16(&self.data, g0);
 
         if num_contours > 0 {
-            self.decode_simple_glyph(g0, g1, num_contours as usize, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], out_edges);
+            self.decode_simple_glyph(
+                glyph_id,
+                depth,
+                g0,
+                g1,
+                num_contours as usize,
+                state,
+                out_edges,
+            );
         } else if num_contours < 0 {
-            self.decode_compound_glyph(g0 + 10, g1, depth, out_edges);
+            self.decode_compound_glyph(glyph_id, g0 + 10, g1, depth, state, out_edges);
         }
     }
 
     fn decode_simple_glyph(
         &self,
+        glyph_id: u16,
+        depth: usize,
         g0: usize,
         g1: usize,
         num_contours: usize,
-        xform: [f32; 6],
+        state: &mut Outline,
         out_edges: &mut Vec<(f32, f32, f32, f32)>,
     ) {
         let mut pos = g0 + 10;
@@ -252,10 +329,12 @@ impl TrueTypeFont {
             return;
         };
         let num_pts = last_pt + 1;
-        if num_pts > 8192 {
+        if num_pts > 8192 || num_pts > state.points_left || end_pts.windows(2).any(|e| e[0] >= e[1])
+        {
             return;
         }
 
+        state.points_left -= num_pts;
         let instr_len = read_u16(&self.data, pos) as usize;
         pos += 2 + instr_len;
         if pos > g1 {
@@ -267,14 +346,16 @@ impl TrueTypeFont {
             let f = self.data[pos];
             pos += 1;
             flags.push(f);
-            if (f & 0x08) != 0 && pos < g1 {
+            if (f & 0x08) != 0 {
+                if pos >= g1 {
+                    return;
+                }
                 let repeat = self.data[pos] as usize;
                 pos += 1;
-                for _ in 0..repeat {
-                    if flags.len() < num_pts {
-                        flags.push(f);
-                    }
+                if flags.len() + repeat > num_pts {
+                    return;
                 }
+                flags.resize(flags.len() + repeat, f);
             }
         }
         if flags.len() < num_pts {
@@ -321,23 +402,17 @@ impl TrueTypeFont {
             ys.push(cur_y as f32);
         }
 
-        let apply_xf = |x: f32, y: f32| -> (f32, f32) {
-            let tx = xform[0] * x + xform[2] * y + xform[4];
-            let ty = xform[1] * x + xform[3] * y + xform[5];
-            // Invert Y for screen space (+Y downward)
-            (tx, -ty)
-        };
-
+        state.adjust(glyph_id, depth, &mut xs, &mut ys, &end_pts);
         let mut start_idx = 0usize;
         for &end_idx in &end_pts {
-            if end_idx >= num_pts || end_idx < start_idx {
+            if end_idx >= num_pts || end_idx < start_idx || out_edges.len() >= EDGE_LIMIT {
                 break;
             }
             let count = end_idx - start_idx + 1;
             if count >= 2 {
                 let mut c_pts: Vec<((f32, f32), bool)> = Vec::with_capacity(count);
                 for idx in start_idx..=end_idx {
-                    c_pts.push((apply_xf(xs[idx], ys[idx]), (flags[idx] & 0x01) != 0));
+                    c_pts.push(((xs[idx], -ys[idx]), (flags[idx] & 0x01) != 0));
                 }
                 flatten_truetype_contour(&c_pts, out_edges);
             }
@@ -347,9 +422,11 @@ impl TrueTypeFont {
 
     fn decode_compound_glyph(
         &self,
+        glyph_id: u16,
         mut pos: usize,
         g1: usize,
         depth: usize,
+        state: &mut Outline,
         out_edges: &mut Vec<(f32, f32, f32, f32)>,
     ) {
         const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001;
@@ -359,7 +436,13 @@ impl TrueTypeFont {
         const WE_HAVE_AN_XY_SCALE: u16 = 0x0040;
         const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 
+        let mut components = Vec::new();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
         loop {
+            if components.len() >= state.components_left {
+                return;
+            }
             if pos + 4 > g1 {
                 break;
             }
@@ -424,8 +507,28 @@ impl TrueTypeFont {
                 pos += 8;
             }
 
+            xs.push(dx);
+            ys.push(dy);
+            components.push((comp_gid, flags, m00, m01, m10, m11));
+            if flags & MORE_COMPONENTS == 0 {
+                break;
+            }
+        }
+        state.adjust(glyph_id, depth, &mut xs, &mut ys, &[]);
+        for (index, (comp_gid, flags, m00, m01, m10, m11)) in components.into_iter().enumerate() {
+            if state.components_left == 0 || out_edges.len() >= EDGE_LIMIT {
+                return;
+            }
+            let (dx, dy) = if flags & ARGS_ARE_XY_VALUES != 0 {
+                (xs[index], ys[index])
+            } else {
+                (0., 0.)
+            };
             let mut sub_edges = Vec::new();
-            self.decode_glyph_contours(comp_gid, depth + 1, &mut sub_edges);
+            self.decode_glyph_contours(comp_gid, depth + 1, state, &mut sub_edges);
+            if out_edges.len() + sub_edges.len() > EDGE_LIMIT {
+                return;
+            }
             for (x0, y0, x1, y1) in sub_edges {
                 // Note sub_edges already had `-y` applied, so invert back to font-Y, transform, re-invert!
                 let fy0 = -y0;
@@ -436,21 +539,47 @@ impl TrueTypeFont {
                 let ny1 = -(m01 * x1 + m11 * fy1 + dy);
                 out_edges.push((nx0, ny0, nx1, ny1));
             }
-
-            if (flags & MORE_COMPONENTS) == 0 {
-                break;
-            }
         }
     }
 
     /// Rasterizes `glyph_id` at `px_size` into an 8-bit anti-aliased alpha coverage mask.
     pub fn rasterize_glyph(&self, glyph_id: u16, px_size: f32) -> RasterizedGlyph {
+        self.rasterize_instance(glyph_id, px_size, None)
+    }
+
+    /// Rasterize a CSS-selected instance of a variable TrueType face.
+    pub fn rasterize_style(
+        &self,
+        glyph_id: u16,
+        px_size: f32,
+        weight: u16,
+        italic: bool,
+    ) -> RasterizedGlyph {
+        self.rasterize_instance(glyph_id, px_size, self.instance(weight, italic))
+    }
+
+    fn rasterize_instance(
+        &self,
+        glyph_id: u16,
+        px_size: f32,
+        instance: Option<variation::Instance>,
+    ) -> RasterizedGlyph {
         let scale = self.scale_for_pixel_height(px_size);
         let (adv_units, _) = self.glyph_h_metrics(glyph_id);
-        let advance_width = (adv_units as f32) * scale;
-
+        let mut state = Outline {
+            instance,
+            components_left: 128,
+            points_left: 16384,
+            advance: 0.0,
+        };
         let mut raw_edges = Vec::new();
-        self.decode_glyph_contours(glyph_id, 0, &mut raw_edges);
+        self.decode_glyph_contours(glyph_id, 0, &mut state, &mut raw_edges);
+        let delta = state
+            .instance
+            .as_ref()
+            .and_then(|axes| axes.advance_delta(glyph_id))
+            .unwrap_or(state.advance);
+        let advance_width = (adv_units as f32 + delta).clamp(0., 65535.) * scale;
         if raw_edges.is_empty() {
             return RasterizedGlyph {
                 width: 0,
@@ -482,7 +611,13 @@ impl TrueTypeFont {
             }
         }
 
-        if edges.is_empty() || !min_x.is_finite() {
+        if edges.is_empty()
+            || [min_x, min_y, max_x, max_y]
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 16384.0)
+            || max_x - min_x > 1024.0
+            || max_y - min_y > 1024.0
+        {
             return RasterizedGlyph {
                 width: 0,
                 height: 0,
@@ -512,6 +647,7 @@ impl TrueTypeFont {
         let mut bitmap = vec![0u8; w * h];
         let mut accum = vec![0.0f32; w + 1];
 
+        let mut spans_left = 4_194_304usize;
         for py in 0..h {
             accum.fill(0.0);
             let row_top = py as f32;
@@ -545,6 +681,17 @@ impl TrueTypeFont {
                 let first_px = (lx.floor() as usize).min(w);
                 let last_px = (rx.floor() as usize).min(w);
 
+                let Some(left) = spans_left.checked_sub(last_px - first_px + 1) else {
+                    return RasterizedGlyph {
+                        width: 0,
+                        height: 0,
+                        xmin: 0,
+                        ymin: 0,
+                        advance_width,
+                        bitmap: Vec::new(),
+                    };
+                };
+                spans_left = left;
                 if first_px == last_px {
                     let mid = (lx + rx) * 0.5 - (first_px as f32);
                     accum[first_px] += signed_dy * (1.0 - mid);
@@ -571,7 +718,10 @@ impl TrueTypeFont {
                     }
 
                     // Last partial pixel + full remainder to right
-                    let total_trap = signed_dy * ((last_px as f32 + 1.0) - (lx + rx) * 0.5);
+                    // Integral over the last cell is the full height minus
+                    // just the unfilled triangle at its leading edge.
+                    let last_width = rx - last_px as f32;
+                    let total_trap = signed_dy * (1.0 - 0.5 * last_width * last_width * dx_inv);
                     if last_px < w {
                         accum[last_px] += total_trap - running;
                     }
@@ -601,10 +751,7 @@ impl TrueTypeFont {
     }
 }
 
-fn flatten_truetype_contour(
-    pts: &[((f32, f32), bool)],
-    out_edges: &mut Vec<(f32, f32, f32, f32)>,
-) {
+fn flatten_truetype_contour(pts: &[((f32, f32), bool)], out_edges: &mut Vec<(f32, f32, f32, f32)>) {
     let n = pts.len();
     if n < 2 {
         return;
@@ -616,15 +763,15 @@ fn flatten_truetype_contour(
         pts[n - 1].0
     } else {
         (
-            (pts[0].0 .0 + pts[n - 1].0 .0) * 0.5,
-            (pts[0].0 .1 + pts[n - 1].0 .1) * 0.5,
+            (pts[0].0.0 + pts[n - 1].0.0) * 0.5,
+            (pts[0].0.1 + pts[n - 1].0.1) * 0.5,
         )
     };
 
     let mut cur = start_pos;
     let mut i = if pts[0].1 { 1 } else { 0 };
 
-    while i < n {
+    while i < n && out_edges.len() < EDGE_LIMIT {
         let (p, on_curve) = pts[i];
         if on_curve {
             out_edges.push((cur.0, cur.1, p.0, p.1));
@@ -680,7 +827,7 @@ fn subdivide_quad(
 }
 
 fn find_unicode_cmap(data: &[u8], cmap: TableRecord) -> Result<(usize, u16), String> {
-    if cmap.offset + 4 > data.len() {
+    if cmap.length < 4 {
         return Err(String::from("Truncated cmap header"));
     }
     let num_sub = read_u16(data, cmap.offset + 2) as usize;
@@ -689,13 +836,13 @@ fn find_unicode_cmap(data: &[u8], cmap: TableRecord) -> Result<(usize, u16), Str
 
     for i in 0..num_sub {
         let rec = cmap.offset + 4 + i * 8;
-        if rec + 8 > data.len() {
+        if rec + 8 > cmap.offset + cmap.length {
             break;
         }
         let platform = read_u16(data, rec);
         let encoding = read_u16(data, rec + 2);
         let sub_off = cmap.offset + read_u32(data, rec + 4) as usize;
-        if sub_off + 4 > data.len() {
+        if sub_off + 4 > cmap.offset + cmap.length {
             continue;
         }
         let is_unicode = platform == 0 || (platform == 3 && (encoding == 1 || encoding == 10));
@@ -703,7 +850,7 @@ fn find_unicode_cmap(data: &[u8], cmap: TableRecord) -> Result<(usize, u16), Str
             continue;
         }
         let fmt = read_u16(data, sub_off);
-        if fmt == 12 {
+        if fmt == 12 && sub_off + 16 <= cmap.offset + cmap.length {
             best_f12 = Some(sub_off);
         } else if fmt == 4 {
             best_f4 = Some(sub_off);
@@ -742,7 +889,7 @@ fn lookup_cmap_format12(data: &[u8], off: usize, cp: u32) -> u16 {
             lo = mid + 1;
         } else {
             let start_gid = read_u32(data, g + 8);
-            return (start_gid + (cp - start_char)) as u16;
+            return u16::try_from(start_gid.saturating_add(cp - start_char)).unwrap_or(0);
         }
     }
     0
@@ -814,18 +961,21 @@ fn parse_kern_table(data: &[u8], kern: TableRecord) -> HashMap<u32, i16> {
     let mut pos = kern.offset + 4;
 
     for _ in 0..n_tables {
-        if pos + 6 > data.len() {
+        if pos + 6 > kern.offset + kern.length {
             break;
         }
         let sub_len = read_u16(data, pos + 2) as usize;
         let coverage = read_u16(data, pos + 4);
         let format = coverage >> 8;
         let horizontal = (coverage & 0x01) != 0 && (coverage & 0x04) == 0;
-        if format == 0 && horizontal && pos + 14 <= data.len() {
+        if sub_len < 6 || pos + sub_len > kern.offset + kern.length {
+            break;
+        }
+        if format == 0 && horizontal && sub_len >= 14 {
             let n_pairs = read_u16(data, pos + 6) as usize;
             let mut p = pos + 14;
             for _ in 0..n_pairs {
-                if p + 6 > data.len() {
+                if p + 6 > pos + sub_len || map.len() >= 131072 {
                     break;
                 }
                 let left = read_u16(data, p) as u32;
@@ -834,9 +984,6 @@ fn parse_kern_table(data: &[u8], kern: TableRecord) -> HashMap<u32, i16> {
                 map.insert((left << 16) | right, val);
                 p += 6;
             }
-        }
-        if sub_len < 6 {
-            break;
         }
         pos += sub_len;
     }

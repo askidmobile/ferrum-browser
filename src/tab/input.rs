@@ -1,0 +1,535 @@
+//! Keyboard defaults run after the page has had a chance to cancel them.
+use super::*;
+
+fn dom_key(key: Key, shift: bool) -> String {
+    match key {
+        Key::Char(ch) if shift => ch.to_uppercase().collect(),
+        Key::Char(ch) => ch.to_string(),
+        Key::Space => " ".into(),
+        Key::Down => "ArrowDown".into(),
+        Key::Up => "ArrowUp".into(),
+        Key::Left => "ArrowLeft".into(),
+        Key::Right => "ArrowRight".into(),
+        Key::Plus => if shift { "+" } else { "=" }.into(),
+        Key::Minus => if shift { "_" } else { "-" }.into(),
+        Key::Unknown(k) => match k {
+            16 => "Shift",
+            17 => "Control",
+            18 => "Alt",
+            20 => "CapsLock",
+            _ => "Unidentified",
+        }
+        .into(),
+        _ => format!("{key:?}"),
+    }
+}
+
+fn event(js: &mut JsRuntime, id: NodeId, kind: &str, bubbles: bool) {
+    dispatch_dom_event(
+        js,
+        Some(id),
+        DomEventInit {
+            event_type: kind.into(),
+            bubbles,
+            ..Default::default()
+        },
+    );
+}
+pub(super) fn move_focus(js: &mut JsRuntime, next: Option<NodeId>, edited: &mut Option<NodeId>) {
+    if js.focused_node == next {
+        return;
+    }
+    let prev = js.focused_node.take();
+    js.focus_changed = true;
+    if let Some(old) = prev {
+        if edited.take() == Some(old) {
+            event(js, old, "change", true);
+        }
+        event(js, old, "blur", false);
+        event(js, old, "focusout", true);
+    }
+    // An onblur handler may have moved focus itself.
+    if js.focused_node.is_none()
+        && let Some(id) = next
+    {
+        js.focused_node = Some(id);
+        event(js, id, "focus", false);
+        if js.focused_node == Some(id) {
+            event(js, id, "focusin", true);
+        }
+    }
+}
+
+fn next_position(s:&str,pos:usize,right:bool,word:bool)->usize {
+    use ferrum_net::unicode::breaks::*;
+    if word{
+        word_position(s,pos,right)
+    }else if right{
+        next_grapheme(s,pos)
+    }else{
+        previous_grapheme(s,pos)
+    }
+}
+fn line_position(value: &str, caret: usize, key: Key, ctrl: bool) -> usize {
+    let start = value[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let end = value[caret..].find('\n').map_or(value.len(), |i| caret + i);
+    let col=ferrum_net::unicode::breaks::grapheme_boundaries(&value[start..caret]).count()-1;
+    let across=|a:usize,b:usize| {
+        ferrum_net::unicode::breaks::grapheme_boundaries(&value[a..b]).nth(col).map_or(b,|i|a+i)
+    };
+    match key {
+        Key::Home => {
+            if ctrl {
+                0
+            } else {
+                start
+            }
+        }
+        Key::End => {
+            if ctrl {
+                value.len()
+            } else {
+                end
+            }
+        }
+        Key::Up if start > 0 => across(
+            value[..start - 1].rfind('\n').map_or(0, |i| i + 1),
+            start - 1,
+        ),
+        Key::Down if end < value.len() => across(
+            end + 1,
+            value[end + 1..]
+                .find('\n')
+                .map_or(value.len(), |i| end + 1 + i),
+        ),
+        Key::Up => 0,
+        _ => value.len(),
+    }
+}
+impl Tab {
+    fn sync_input(&mut self) {
+        if let Some(js) = &mut self.js {
+            if js.focus_changed {
+                self.interaction.focused = js.focused_node;
+                js.focus_changed = false;
+                self.needs_style_and_layout = true;
+                self.needs_repaint = true;
+            }
+            if js.dom_mutated {
+                // Tab::tick consumes this flag after updating the title.
+                self.needs_style_and_layout = true;
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    fn keyboard_event(
+        &mut self,
+        kind: &str,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let target = self
+            .interaction
+            .focused
+            .or_else(|| js.doc.body())
+            .unwrap_or_else(|| js.doc.root());
+        let cancelled = dispatch_dom_event(
+            js,
+            Some(target),
+            DomEventInit {
+                event_type: kind.into(),
+                key: dom_key(key, mods.shift),
+                code: code.into(),
+                key_code,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                repeat,
+                bubbles: true,
+                cancelable: true,
+                ..Default::default()
+            },
+        );
+        self.sync_input();
+        cancelled
+    }
+
+    pub fn handle_key_up(&mut self, key: Key, code: &str, key_code: u32, mods: Modifiers) {
+        if let Some(w) = &self.worker {
+            let code=code.to_owned();
+            w.post(Command::KeyUp(key,code,key_code,mods));
+            return;
+        }
+        if let Some(child) = self.frames.keyboard_target() {
+            self.needs_repaint = true;
+            return child.with_parent(&mut self.js, |frame| frame.handle_key_up(key, code, key_code, mods));
+        }
+        self.suppress_char = false;
+        self.keyboard_event("keyup", key, code, key_code, mods, false);
+    }
+
+    fn edit(&mut self, id: NodeId, kind: &str, insert: &str, word: bool) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(el) = js.doc.as_element(id).filter(|el| el.can_edit()) else {
+            return false;
+        };
+        let text = el.prepare_input(insert);
+        if !insert.is_empty() && text.is_empty() {
+            return true;
+        }
+        let data = if kind.starts_with("delete") || kind == "insertLineBreak" {
+            None
+        } else {
+            Some(text.clone())
+        };
+        let cancelled = dispatch_dom_event(
+            js,
+            Some(id),
+            DomEventInit {
+                event_type: "beforeinput".into(),
+                input_type: kind.into(),
+                data: data.clone(),
+                bubbles: true,
+                cancelable: true,
+                ..Default::default()
+            },
+        );
+        if cancelled || js.focused_node != Some(id) {
+            self.sync_input();
+            return true;
+        }
+        let Some(el) = js.doc.as_element_mut(id).filter(|el| el.can_edit()) else {
+            return true;
+        };
+        let mut range = el.selection_range();
+        if range.is_empty() && kind.starts_with("delete") {
+            if kind.ends_with("Backward") {
+                range.start = next_position(&el.input_value, range.start, false, word);
+            }
+            if kind.ends_with("Forward") {
+                range.end = next_position(&el.input_value, range.end, true, word);
+            }
+        }
+        if range.is_empty() && text.is_empty() {
+            return true;
+        }
+        let was_empty = el.input_value.is_empty();
+        el.replace_range(range, &text);
+        if was_empty != el.input_value.is_empty() && el.get_attr("placeholder").is_some() {
+            // Value changes are not attribute mutations. Invalidate the
+            // snapshot before a synchronous read in an input listener.
+            js.view.invalidate();
+            self.needs_style_and_layout = true;
+        }
+        el.user_edited = true;
+        self.edited_field = Some(id);
+        dispatch_dom_event(
+            js,
+            Some(id),
+            DomEventInit {
+                event_type: "input".into(),
+                input_type: kind.into(),
+                data,
+                bubbles: true,
+                ..Default::default()
+            },
+        );
+        self.sync_input();
+        self.needs_repaint = true;
+        true
+    }
+
+    pub fn handle_char_input(&mut self, ch: char) -> bool {
+        if let Some(w) = &self.worker {
+            w.post(Command::Char(ch));
+            return true;
+        }
+        if let Some(child) = self.frames.keyboard_target() {
+            self.needs_repaint = true;
+            return child.with_parent(&mut self.js, |frame| frame.handle_char_input(ch));
+        }
+        if std::mem::take(&mut self.suppress_char) || ch.is_control() {
+            return false;
+        }
+        let Some(id) = self.interaction.focused else {
+            return false;
+        };
+        self.edit(id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
+    }
+
+    fn focus_next(&mut self, backward: bool) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let mut order = Vec::new();
+        for id in js.doc.descendants(js.doc.root()) {
+            let Some(el) = js.doc.as_element(id) else {
+                continue;
+            };
+            if el.disabled
+                || el.get_attr("hidden").is_some()
+                || el
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+                || self.styles.get(&id).is_some_and(|s| s.visibility_hidden)
+                || self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| !l.node_bounds.contains_key(&id))
+            {
+                continue;
+            }
+            let index = el.get_attr("tabindex").and_then(|s| s.parse::<i32>().ok());
+            let focusable = matches!(
+                el.tag_name.as_str(),
+                "input" | "textarea" | "button" | "select" | "summary"
+            ) || (el.tag_name == "a" && el.get_attr("href").is_some());
+            if index.is_some_and(|i| i < 0) || (!focusable && index.is_none()) {
+                continue;
+            }
+            order.push((index.filter(|&i| i > 0).unwrap_or(i32::MAX), id));
+        }
+        order.sort_by_key(|item| item.0);
+        if backward {
+            order.reverse();
+        }
+        if order.is_empty() {
+            return false;
+        }
+        let i = order
+            .iter()
+            .position(|(_, id)| Some(*id) == self.interaction.focused)
+            .map_or(0, |i| (i + 1) % order.len());
+        let id = order[i].1;
+        move_focus(js, Some(id), &mut self.edited_field);
+        self.sync_input();
+        if let Some(bounds) = self.layout.as_ref().and_then(|l| l.node_bounds.get(&id)) {
+            let y = bounds.y * self.zoom;
+            let bottom = (bounds.y + bounds.height) * self.zoom;
+            if y < self.scroll_y {
+                self.scroll_y = (y - 16.).max(0.);
+            } else if bottom > self.scroll_y + self.viewport_h {
+                self.scroll_y = bottom - self.viewport_h + 16.;
+            }
+            self.clamp_scroll();
+        }
+        true
+    }
+
+    pub fn handle_key_down(
+        &mut self,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+        storage: &mut BrowserStorage,
+    ) -> bool {
+        if let Some(w) = &self.worker {
+            let code=code.to_owned();
+            w.post(Command::KeyDown(key,code,key_code,mods,repeat));
+            return true;
+        }
+        if let Some(child) = self.frames.keyboard_target() {
+            self.needs_repaint = true;
+            return child.with_parent(&mut self.js, |frame| frame.handle_key_down(key, code, key_code, mods, repeat, storage));
+        }
+        self.suppress_char = false;
+        if !mods.ctrl && !mods.alt && key != Key::Escape && let Some(js)=&mut self.js {js.note_user_input();}
+        if self.keyboard_event("keydown", key, code, key_code, mods, repeat) {
+            self.suppress_char = matches!(
+                key,
+                Key::Char(_) | Key::Space | Key::Plus | Key::Minus | Key::Unknown(_)
+            );
+            return true;
+        }
+        if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
+            self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
+            self.needs_repaint=true;
+            return true;
+        }
+        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text.is_empty() {
+            self.copy_selected_text();
+            return true;
+        }
+        if key == Key::Tab && !mods.ctrl && !mods.alt {
+            return self.focus_next(mods.shift);
+        }
+        if let Some(id) = self.interaction.focused
+            && let Some(js) = &mut self.js
+            && let Some(el) = js.doc.as_element_mut(id).filter(|e| !e.disabled)
+        {
+            if key == Key::Escape {
+                move_focus(js, None, &mut self.edited_field);
+                self.sync_input();
+                return true;
+            }
+            if el.is_text_control() {
+                let (anchor, caret) = el.selection_ends();
+                let range = el.selection_range();
+                if mods.ctrl && !mods.alt {
+                    match key {
+                        Key::Char('a') => {
+                            el.selection = Some((0, el.input_value.len()));
+                            self.needs_repaint = true;
+                            return true;
+                        }
+                        Key::Char('c' | 'x') => {
+                            if el
+                                .get_attr("type")
+                                .is_some_and(|v| v.eq_ignore_ascii_case("password"))
+                                || range.is_empty()
+                            {
+                                return true;
+                            }
+                            if set_clipboard(&self.http,&el.input_value[range]) && key == Key::Char('x')
+                            {
+                                self.edit(id, "deleteByCut", "", false);
+                            }
+                            return true;
+                        }
+                        Key::Char('v') => {
+                            if el.can_edit()
+                                && let Some(text) = get_clipboard(&self.http)
+                            {
+                                self.edit(id, "insertFromPaste", &text, false);
+                            }
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !mods.alt {
+                    match key {
+                        Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down => {
+                            let to = match key {
+                                Key::Left | Key::Right if !mods.shift && !range.is_empty() => {
+                                    if key == Key::Left {
+                                        range.start
+                                    } else {
+                                        range.end
+                                    }
+                                }
+                                Key::Left | Key::Right => next_position(
+                                    &el.input_value,
+                                    caret,
+                                    key == Key::Right,
+                                    mods.ctrl,
+                                ),
+                                Key::Up | Key::Down if el.get_attr("role") == Some("combobox") => {
+                                    return true;
+                                }
+                                _ => line_position(&el.input_value, caret, key, mods.ctrl),
+                            };
+                            el.selection = Some((if mods.shift { anchor } else { to }, to));
+                            self.needs_repaint = true;
+                            return true;
+                        }
+                        Key::Backspace | Key::Delete => {
+                            let kind = match (mods.ctrl, key == Key::Backspace) {
+                                (true, true) => "deleteWordBackward",
+                                (true, false) => "deleteWordForward",
+                                (false, true) => "deleteContentBackward",
+                                (false, false) => "deleteContentForward",
+                            };
+                            self.edit(id, kind, "", mods.ctrl);
+                            return true;
+                        }
+                        Key::Enter => {
+                            let multiline = el.tag_name == "textarea";
+                            let search = el.get_attr("role") == Some("combobox");
+                            let form = ferrum_js::forms::owner(&js.doc, id);
+                            if multiline && (mods.shift || !search || form.is_none()) {
+                                self.edit(id, "insertLineBreak", "\n", false);
+                            } else if let Some(form) = form
+                                && js.pending_navigation.is_none()
+                            {
+                                if self.edited_field.take() == Some(id) {
+                                    event(js, id, "change", true);
+                                }
+                                if js.pending_form.is_none() {
+                                    ferrum_js::forms::implicit_submit(js, form);
+                                }
+                                if let Some(req) = js.pending_form.take() {
+                                    self.send_request(req, true, storage);
+                                } else {
+                                    self.sync_input();
+                                }
+                            }
+                            return true;
+                        }
+                        Key::Space => return true,
+                        _ => {}
+                    }
+                }
+            } else if el.tag_name == "select"
+                && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
+            {
+                let choices: Vec<_> = ferrum_js::forms::options(&js.doc, id)
+                    .into_iter()
+                    .filter(|&n| !ferrum_js::forms::disabled(&js.doc, n))
+                    .collect();
+                let current = ferrum_js::forms::selected(&js.doc, id);
+                let idx = choices
+                    .iter()
+                    .position(|n| current.contains(n))
+                    .unwrap_or(0);
+                let at = match key {
+                    Key::Home => 0,
+                    Key::End => choices.len().saturating_sub(1),
+                    Key::Up => idx.saturating_sub(1),
+                    _ => idx + 1,
+                };
+                if let Some(&choice) = choices.get(at)
+                    && !current.contains(&choice)
+                {
+                    ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
+                    ferrum_js::forms::changed(js, id);
+                    self.sync_input();
+                }
+                return true;
+            } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {
+                let trigger = matches!(el.tag_name.as_str(), "button" | "input" | "summary")
+                    || (el.tag_name == "a" && key == Key::Enter);
+                if trigger {
+                    let node = ferrum_js::wrap_dom_node(js, id);
+                    if let Ok(ferrum_js::JsVal::Object(cb)) = js.get_prop(&node, "click") {
+                        let _ = js.call_function(cb, node, &[]);
+                    }
+                    self.sync_input();
+                    return true;
+                }
+            }
+        }
+        if mods.ctrl || mods.alt {
+            return false;
+        }
+        let delta = match key {
+            Key::Down => 56.,
+            Key::Up => -56.,
+            Key::PageDown => self.viewport_h * 0.85,
+            Key::PageUp => -self.viewport_h * 0.85,
+            Key::Space => (if mods.shift { -1. } else { 1. }) * self.viewport_h * 0.85,
+            Key::Home => -1.0e8,
+            Key::End => 1.0e8,
+            _ => return false,
+        };
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: self.viewport_w,
+            height: self.viewport_h,
+        };
+        self.scroll_at(vp, self.viewport_w / 2., self.viewport_h / 2., 0., delta);
+        true
+    }
+}

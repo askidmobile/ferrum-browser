@@ -1,9 +1,14 @@
 //! WebAssembly 1.0 + extensions core value, type, memory, table, and instruction definitions.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::shared::SharedBlock;
 
 pub const WASM_PAGE_SIZE: usize = 65_536;
+pub const MAX_MEMORY_PAGES: u32 = 4096;
+pub const MAX_TABLE_SLOTS: u32 = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValType {
@@ -89,6 +94,7 @@ pub struct FuncType {
 pub struct Limits {
     pub min: u32,
     pub max: Option<u32>,
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,48 +138,332 @@ pub struct ExportEntry {
     pub kind: ExportKind,
 }
 
+type MemoryStorage = Rc<RefCell<Vec<u8>>>;
+
+#[derive(Debug, Clone)]
+enum MemoryInner {
+    Local(Rc<RefCell<(MemoryStorage, Rc<Cell<bool>>)>>),
+    Shared(Arc<SharedBlock>),
+}
+
 #[derive(Debug, Clone)]
 pub struct WasmMemory {
-    pub data: Rc<RefCell<Vec<u8>>>,
+    inner: MemoryInner,
     pub max_pages: Option<u32>,
 }
 
 impl WasmMemory {
     pub fn new(min_pages: u32, max_pages: Option<u32>) -> Result<Self, String> {
-        if min_pages > 4096 {
-            return Err(String::from("WebAssembly memory exceeds 256 MiB sandbox limit"));
+        if max_pages.is_some_and(|max| max < min_pages || max > 65_536) {
+            return Err(String::from("Invalid WebAssembly memory limits"));
         }
+        if min_pages > MAX_MEMORY_PAGES {
+            return Err(String::from(
+                "WebAssembly memory exceeds 256 MiB sandbox limit",
+            ));
+        }
+        let bytes = min_pages as usize * WASM_PAGE_SIZE;
+        let mut data = Vec::new();
+        data.try_reserve_exact(bytes)
+            .map_err(|_| "Unable to reserve Wasm memory")?;
+        data.resize(bytes, 0);
+        Ok(Self::from_shared(Rc::new(RefCell::new(data)), max_pages))
+    }
+
+    pub fn new_shared(min_pages: u32, max_pages: u32) -> Result<Self, String> {
+        if max_pages < min_pages || max_pages > 65_536 {
+            return Err(String::from("Invalid shared WebAssembly memory limits"));
+        }
+        if min_pages > MAX_MEMORY_PAGES {
+            return Err(String::from(
+                "WebAssembly memory exceeds 256 MiB sandbox limit",
+            ));
+        }
+        let cap_pages = max_pages.min(MAX_MEMORY_PAGES);
+        let initial = min_pages as usize * WASM_PAGE_SIZE;
+        let maximum = cap_pages as usize * WASM_PAGE_SIZE;
+        let block = SharedBlock::allocate(initial, maximum)
+            .ok_or_else(|| String::from("Unable to reserve shared Wasm memory"))?;
         Ok(Self {
-            data: Rc::new(RefCell::new(vec![0u8; (min_pages as usize) * WASM_PAGE_SIZE])),
-            max_pages,
+            inner: MemoryInner::Shared(Arc::new(block)),
+            max_pages: Some(max_pages),
         })
     }
 
+    pub fn from_shared_block(block: Arc<SharedBlock>, max_pages: u32) -> Self {
+        Self {
+            inner: MemoryInner::Shared(block),
+            max_pages: Some(max_pages),
+        }
+    }
+
     pub fn from_shared(data: Rc<RefCell<Vec<u8>>>, max_pages: Option<u32>) -> Self {
-        Self { data, max_pages }
+        Self {
+            inner: MemoryInner::Local(Rc::new(RefCell::new((data, Rc::new(Cell::new(false)))))),
+            max_pages,
+        }
+    }
+
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        matches!(self.inner, MemoryInner::Shared(_))
+    }
+
+    #[inline]
+    pub fn shared_block(&self) -> Option<&Arc<SharedBlock>> {
+        match &self.inner {
+            MemoryInner::Shared(b) => Some(b),
+            MemoryInner::Local(_) => None,
+        }
+    }
+
+    pub fn local_data(&self) -> Option<MemoryStorage> {
+        match &self.inner {
+            MemoryInner::Local(s) => Some(s.borrow().0.clone()),
+            MemoryInner::Shared(_) => None,
+        }
+    }
+
+    pub fn data(&self) -> MemoryStorage {
+        self.local_data().expect("expected non-shared WasmMemory")
+    }
+
+    /// This flag stays alive with a fixed-length ArrayBuffer. Every
+    /// successful grow (even by zero pages) detaches that former buffer.
+    pub fn detach_flag(&self) -> Rc<Cell<bool>> {
+        match &self.inner {
+            MemoryInner::Local(s) => s.borrow().1.clone(),
+            MemoryInner::Shared(_) => Rc::new(Cell::new(false)),
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match &self.inner {
+            MemoryInner::Local(s) => s.borrow().0.borrow().len(),
+            MemoryInner::Shared(b) => b.len(),
+        }
     }
 
     pub fn pages(&self) -> u32 {
-        (self.data.borrow().len() / WASM_PAGE_SIZE) as u32
+        (self.byte_len() / WASM_PAGE_SIZE) as u32
     }
 
     pub fn grow(&self, delta_pages: u32) -> i32 {
-        let cur = self.pages();
-        let Some(new_pages) = cur.checked_add(delta_pages) else {
-            return -1;
-        };
-        if new_pages > 4096 {
-            return -1;
-        }
-        if let Some(max) = self.max_pages {
-            if new_pages > max {
-                return -1;
+        match &self.inner {
+            MemoryInner::Shared(block) => {
+                let max = self.max_pages.unwrap_or(MAX_MEMORY_PAGES);
+                block.grow_pages(delta_pages, max)
+            }
+            MemoryInner::Local(storage) => {
+                let cur = self.pages();
+                let Some(new_pages) = cur.checked_add(delta_pages) else {
+                    return -1;
+                };
+                if new_pages > MAX_MEMORY_PAGES {
+                    return -1;
+                }
+                if let Some(max) = self.max_pages {
+                    if new_pages > max {
+                        return -1;
+                    }
+                }
+                let bytes = new_pages as usize * WASM_PAGE_SIZE;
+                let mut slot = storage.borrow_mut();
+                let data = slot.0.clone();
+                let Ok(mut buf) = data.try_borrow_mut() else {
+                    return -1;
+                };
+                let additional = bytes.saturating_sub(buf.len());
+                if buf.try_reserve_exact(additional).is_err() {
+                    return -1;
+                }
+                buf.resize(bytes, 0);
+                if Rc::strong_count(&slot.1) > 1 || Rc::strong_count(&data) > 2 {
+                    let new_storage = std::mem::take(&mut *buf);
+                    slot.1.set(true);
+                    *slot = (
+                        Rc::new(RefCell::new(new_storage)),
+                        Rc::new(Cell::new(false)),
+                    );
+                }
+                cur as i32
             }
         }
-        self.data
-            .borrow_mut()
-            .resize((new_pages as usize) * WASM_PAGE_SIZE, 0);
-        cur as i32
+    }
+
+    pub fn read_bytes(&self, addr: usize, dst: &mut [u8]) -> Result<(), String> {
+        let end = addr
+            .checked_add(dst.len())
+            .ok_or("Wasm memory address overflow")?;
+        match &self.inner {
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let buf = data.borrow();
+                if end > buf.len() {
+                    return Err(format!(
+                        "Wasm trap: out of bounds memory load at {addr}..{end} (len {})",
+                        buf.len()
+                    ));
+                }
+                dst.copy_from_slice(&buf[addr..end]);
+                Ok(())
+            }
+            MemoryInner::Shared(block) => {
+                let len = block.len();
+                if end > len {
+                    return Err(format!(
+                        "Wasm trap: out of bounds memory load at {addr}..{end} (len {len})"
+                    ));
+                }
+                block.read(addr, dst);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn write_bytes(&self, addr: usize, src: &[u8]) -> Result<(), String> {
+        let end = addr
+            .checked_add(src.len())
+            .ok_or("Wasm memory address overflow")?;
+        match &self.inner {
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let mut buf = data.borrow_mut();
+                if end > buf.len() {
+                    return Err(format!(
+                        "Wasm trap: out of bounds memory store at {addr}..{end} (len {})",
+                        buf.len()
+                    ));
+                }
+                buf[addr..end].copy_from_slice(src);
+                Ok(())
+            }
+            MemoryInner::Shared(block) => {
+                let len = block.len();
+                if end > len {
+                    return Err(format!(
+                        "Wasm trap: out of bounds memory store at {addr}..{end} (len {len})"
+                    ));
+                }
+                block.write(addr, src);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn copy_within(&self, src: usize, dst: usize, n: usize) -> Result<(), String> {
+        let src_end = src
+            .checked_add(n)
+            .ok_or("Wasm trap: memory.copy overflow")?;
+        let dst_end = dst
+            .checked_add(n)
+            .ok_or("Wasm trap: memory.copy overflow")?;
+        match &self.inner {
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let mut buf = data.borrow_mut();
+                if src_end > buf.len() || dst_end > buf.len() {
+                    return Err(String::from("Wasm trap: memory.copy out of bounds"));
+                }
+                buf.copy_within(src..src_end, dst);
+                Ok(())
+            }
+            MemoryInner::Shared(block) => {
+                let len = block.len();
+                if src_end > len || dst_end > len {
+                    return Err(String::from("Wasm trap: memory.copy out of bounds"));
+                }
+                block.copy_within(src, dst, n);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn fill_bytes(&self, dst: usize, n: usize, val: u8) -> Result<(), String> {
+        let dst_end = dst
+            .checked_add(n)
+            .ok_or("Wasm trap: memory.fill overflow")?;
+        match &self.inner {
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let mut buf = data.borrow_mut();
+                if dst_end > buf.len() {
+                    return Err(String::from("Wasm trap: memory.fill out of bounds"));
+                }
+                buf[dst..dst_end].fill(val);
+                Ok(())
+            }
+            MemoryInner::Shared(block) => {
+                let len = block.len();
+                if dst_end > len {
+                    return Err(String::from("Wasm trap: memory.fill out of bounds"));
+                }
+                block.fill(dst, n, val);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn atomic_load(&self, addr: usize, width: usize) -> Result<u64, String> {
+        if !addr.is_multiple_of(width) {
+            return Err(String::from("Wasm trap: unaligned atomic"));
+        }
+        let end = addr
+            .checked_add(width)
+            .ok_or("Wasm memory address overflow")?;
+        match &self.inner {
+            MemoryInner::Shared(block) => {
+                if end > block.len() {
+                    return Err(String::from("Wasm trap: out of bounds atomic load"));
+                }
+                Ok(block.load(addr, width))
+            }
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let buf = data.borrow();
+                if end > buf.len() {
+                    return Err(String::from("Wasm trap: out of bounds atomic load"));
+                }
+                let mut raw = [0u8; 8];
+                raw[..width].copy_from_slice(&buf[addr..end]);
+                Ok(u64::from_le_bytes(raw))
+            }
+        }
+    }
+
+    pub fn atomic_update(
+        &self,
+        addr: usize,
+        width: usize,
+        f: impl Fn(u64) -> u64,
+    ) -> Result<u64, String> {
+        if !addr.is_multiple_of(width) {
+            return Err(String::from("Wasm trap: unaligned atomic"));
+        }
+        let end = addr
+            .checked_add(width)
+            .ok_or("Wasm memory address overflow")?;
+        match &self.inner {
+            MemoryInner::Shared(block) => {
+                if end > block.len() {
+                    return Err(String::from("Wasm trap: out of bounds atomic access"));
+                }
+                Ok(block.update(addr, width, f))
+            }
+            MemoryInner::Local(storage) => {
+                let data = storage.borrow().0.clone();
+                let mut buf = data.borrow_mut();
+                if end > buf.len() {
+                    return Err(String::from("Wasm trap: out of bounds atomic access"));
+                }
+                let mut raw = [0u8; 8];
+                raw[..width].copy_from_slice(&buf[addr..end]);
+                let old = u64::from_le_bytes(raw);
+                let next = f(old).to_le_bytes();
+                buf[addr..end].copy_from_slice(&next[..width]);
+                Ok(old)
+            }
+        }
     }
 }
 
@@ -185,12 +475,36 @@ pub struct WasmTable {
 }
 
 impl WasmTable {
-    pub fn new(tt: TableType) -> Self {
-        Self {
+    pub fn new(tt: TableType) -> Result<Self, String> {
+        if tt.limits.min > MAX_TABLE_SLOTS || tt.limits.max.is_some_and(|n| n < tt.limits.min) {
+            return Err("Invalid table size or sandbox table limit exceeded".into());
+        }
+        if !matches!(tt.elem_type, ValType::FuncRef | ValType::ExternRef) {
+            return Err("Invalid table element type".into());
+        }
+        let mut elements = Vec::new();
+        let n = tt.limits.min as usize;
+        elements
+            .try_reserve_exact(n)
+            .map_err(|_| "Unable to reserve Wasm table")?;
+        elements.resize(n, None);
+        Ok(Self {
             elem_type: tt.elem_type,
             max: tt.limits.max,
-            elements: Rc::new(RefCell::new(vec![None; tt.limits.min as usize])),
+            elements: Rc::new(RefCell::new(elements)),
+        })
+    }
+
+    pub fn grow(&self, delta: u32, value: Option<u32>) -> Option<u32> {
+        let mut elems = self.elements.borrow_mut();
+        let old = elems.len() as u32;
+        let n = old.checked_add(delta)?;
+        if n > MAX_TABLE_SLOTS || self.max.is_some_and(|max| n > max) {
+            return None;
         }
+        elems.try_reserve_exact(delta as usize).ok()?;
+        elems.resize(n as usize, value);
+        Some(old)
     }
 }
 
@@ -201,7 +515,15 @@ pub struct WasmGlobal {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum BlockType {
+    Empty,
+    Value(ValType),
+    Index(u32),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct BlockArity {
+    pub ty: BlockType,
     pub params: u16,
     pub results: u16,
 }
@@ -240,7 +562,7 @@ pub enum Instr {
     },
 
     Drop,
-    Select,
+    Select(Option<ValType>),
 
     LocalGet(u32),
     LocalSet(u32),
@@ -250,6 +572,12 @@ pub enum Instr {
 
     TableGet(u32),
     TableSet(u32),
+    TableInit(u32, u32),
+    ElemDrop(u32),
+    TableCopy(u32, u32),
+    TableGrow(u32),
+    TableSize(u32),
+    TableFill(u32),
 
     // Memory Loads & Stores (offset)
     I32Load(u32),
@@ -434,9 +762,29 @@ pub enum Instr {
     I64TruncSatF64S,
     I64TruncSatF64U,
 
-    RefNull,
+    RefNull(ValType),
     RefIsNull,
     RefFunc(u32),
+
+    // WebAssembly Threads / Atomics (0xFE prefix)
+    AtomicFence,
+    MemoryAtomicNotify(u32),
+    MemoryAtomicWait32(u32),
+    MemoryAtomicWait64(u32),
+    AtomicLoad { width: u8, i64: bool, offset: u32 },
+    AtomicStore { width: u8, i64: bool, offset: u32 },
+    AtomicRmw { op: AtomicRmwOp, width: u8, i64: bool, offset: u32 },
+    AtomicCmpxchg { width: u8, i64: bool, offset: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicRmwOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
 }
 
 #[derive(Debug, Clone)]
@@ -447,6 +795,8 @@ pub struct WasmCodeBody {
 
 #[derive(Debug, Clone)]
 pub struct ElementSegment {
+    pub elem_type: ValType,
+    pub declarative: bool,
     pub active_table: Option<(u32, Vec<Instr>)>,
     pub func_indices: Vec<Option<u32>>,
 }
@@ -459,6 +809,8 @@ pub struct DataSegment {
 
 #[derive(Debug, Clone)]
 pub struct WasmModule {
+    pub custom_sections: Vec<(String, Vec<u8>)>,
+    pub data_count: Option<u32>,
     pub types: Vec<FuncType>,
     pub imports: Vec<ImportEntry>,
     pub func_types: Vec<u32>,

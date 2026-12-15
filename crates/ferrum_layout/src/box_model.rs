@@ -12,14 +12,21 @@ pub struct Rect {
     pub height: f32,
 }
 
+ferrum_platform::wire_fields!(Rect { x, y, width, height });
+
 impl Rect {
+    #[inline]
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
     #[inline]
     pub fn bottom(&self) -> f32 {
         self.y + self.height
     }
 
     pub fn contains(&self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.width && py >= self.y && py <= self.y + self.height
+        px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
     }
 
     pub fn expand(&self, e: EdgeSizes) -> Rect {
@@ -96,7 +103,16 @@ pub struct LayoutNode {
     pub text_runs: Vec<TextRun>,
     pub list_marker: Option<(f32, f32, String)>,
     pub is_fixed: bool,
-    pub rel_dy: f32,
+    /// Bounding box of all `text_runs` owned directly by this node, in page CSS px.
+    /// Used for O(1) viewport culling of `Phase::Text` steps before pushing clips.
+    pub(crate) text_bounds: Option<Rect>,
+    /// Last in-flow line baseline relative to the content top. The
+    /// offset stays valid when this subtree is moved into an outer line.
+    pub(crate) last_baseline: Option<f32>,
+    pub(crate) natural_height: Option<f32>,
+    /// Flex and grid items establish a block formatting context even when
+    /// their computed `overflow` is visible (CSS Flexbox §4 / Grid §6).
+    pub(crate) bfc_item: bool,
 }
 
 impl LayoutNode {
@@ -110,7 +126,10 @@ impl LayoutNode {
             text_runs: Vec::new(),
             list_marker: None,
             is_fixed,
-            rel_dy: 0.0,
+            text_bounds: None,
+            last_baseline: None,
+            natural_height: None,
+            bfc_item: false,
         }
     }
 
@@ -128,12 +147,14 @@ impl LayoutNode {
             r.rect.y += dy;
             r.baseline_y += dy;
         }
+        if let Some(tb) = &mut self.text_bounds {
+            tb.x += dx;
+            tb.y += dy;
+        }
         for c in &mut self.children {
             // `position: fixed` descendants are anchored to the viewport (unless the parent
             // itself establishes a transformed containing block).
-            let parent_has_transform = !matches!(self.style.transform_tx, ferrum_css::LengthVal::Px(v) if v.abs() < 0.01)
-                || !matches!(self.style.transform_ty, ferrum_css::LengthVal::Px(v) if v.abs() < 0.01);
-            if c.is_fixed && !parent_has_transform {
+            if c.is_fixed {
                 continue;
             }
             c.translate_subtree(dx, dy);
@@ -144,12 +165,19 @@ impl LayoutNode {
 #[derive(Debug, Clone)]
 pub struct SearchMatch {
     pub rect: Rect,
+    pub continuation: Vec<Rect>,
+    pub containers: Vec<NodeId>,
     pub is_fixed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct LayoutTree {
     pub root: LayoutNode,
+    pub(crate) plan: Vec<crate::stacking::Step>,
+    pub(crate) static_nodes: Vec<crate::stacking::StaticNode>,
+    pub(crate) dom_to_index: HashMap<NodeId, usize>,
+    pub(crate) modal_dialogs: Vec<NodeId>,
+    pub(crate) placement_cache: std::cell::RefCell<crate::stacking::PlacementCache>,
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub content_height: f32,
@@ -157,49 +185,24 @@ pub struct LayoutTree {
 }
 
 impl LayoutTree {
-    /// Finds all visual bounding rectangles matching `query` case-insensitively (`Ctrl+F`).
-    pub fn find_text_matches(&self, query: &str) -> Vec<SearchMatch> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        Self::collect_matches(&self.root, &q, false, &mut out);
-        out
-    }
-
-    fn collect_matches(
-        ln: &LayoutNode,
-        q_lower: &str,
-        in_fixed: bool,
-        out: &mut Vec<SearchMatch>,
-    ) {
-        let fixed = in_fixed || ln.is_fixed;
-        for run in &ln.text_runs {
-            let low = run.text.to_lowercase();
-            let total_chars = run.text.chars().count().max(1) as f32;
-            let q_chars = q_lower.chars().count() as f32;
-            let mut search_from = 0usize;
-            while let Some(rel_byte) = low[search_from..].find(q_lower) {
-                let abs_byte = search_from + rel_byte;
-                let char_start = low[..abs_byte].chars().count() as f32;
-                let x = run.rect.x + (char_start / total_chars) * run.rect.width;
-                let w = ((q_chars / total_chars) * run.rect.width).max(6.0);
-                out.push(SearchMatch {
-                    rect: Rect {
-                        x,
-                        y: run.rect.y,
-                        width: w,
-                        height: run.rect.height,
-                    },
-                    is_fixed: fixed,
-                });
-                search_from = abs_byte + q_lower.len().max(1);
+    /// Query size is physical content-box geometry in CSS pixels. Never
+    /// measure a transformed rect, borders, or scrolling overflow here.
+    pub fn container_sizes(&self) -> ferrum_css::container::Sizes {
+        use ferrum_css::{ContainerType, Display};
+        let mut sizes = HashMap::new();
+        let mut pending = vec![&self.root];
+        while let Some(node) = pending.pop() {
+            if let Some(id) = node.dom_node
+                && node.style.container_type != ContainerType::Normal
+                && !matches!(node.style.display, Display::Inline | Display::Contents | Display::None)
+            {
+                let r = node.dims.content;
+                let height = if node.style.container_type == ContainerType::Size { r.height } else { 0. };
+                sizes.insert(id, (r.width.max(0.), height.max(0.)));
             }
+            pending.extend(&node.children);
         }
-        for c in &ln.children {
-            Self::collect_matches(c, q_lower, fixed, out);
-        }
+        sizes
     }
 
     /// Extracts selected text and visual highlight rectangles between two page-space points

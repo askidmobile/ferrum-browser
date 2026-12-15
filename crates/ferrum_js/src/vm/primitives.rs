@@ -1,0 +1,178 @@
+//! Primitive wrapper objects use internal data, independent of the user
+//! visible prototype. This is important for Reflect.construct and subclasses.
+use super::*;
+
+pub(super) fn unwrap(rt: &mut JsRuntime, value: JsVal, kind: &str) -> Result<JsVal, JsVal> {
+    let inner = match value {
+        JsVal::Object(id) => match &rt.heap[id.0].kind {
+            ObjectKind::Boxed(x) => x.clone(),
+            _ => JsVal::Undefined,
+        },
+        v => v,
+    };
+    match (&inner, kind) {
+        (JsVal::Bool(_), "Boolean")
+        | (JsVal::Number(_), "Number")
+        | (JsVal::BigInt(_), "BigInt")
+        | (JsVal::Str(_), "String")
+        | (JsVal::Symbol(_), "Symbol") => Ok(inner),
+        _ => Err(rt.throw_str(format!(
+            "TypeError: {kind} method called with an incompatible receiver"
+        ))),
+    }
+}
+pub(super) fn number(rt: &mut JsRuntime, this: JsVal) -> Result<f64, JsVal> {
+    Ok(unwrap(rt, this, "Number")?.to_number())
+}
+pub(super) fn object(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(v) = args.first() else {
+        return Ok(JsVal::Object(rt.alloc_plain_obj()));
+    };
+    Ok(match v{
+        JsVal::Object(_)=>v.clone(),
+        JsVal::Null|JsVal::Undefined=>JsVal::Object(rt.alloc_plain_obj()),
+        _=>JsVal::Object(rt.box_primitive(v.clone()))
+    })
+}
+
+impl JsRuntime {
+    pub(crate) fn box_primitive(&mut self,v:JsVal)->ObjId{
+        let proto=match v{
+            JsVal::BigInt(_)=>self.bigint_proto,
+            JsVal::Number(_)=>self.number_proto,
+            JsVal::Bool(_)=>self.boolean_proto,
+            JsVal::Str(_)=>self.string_proto,
+            JsVal::Symbol(_)=>self.symbol_proto,
+            _=>self.object_proto
+        };
+        self.alloc_obj(Some(proto),ObjectKind::Boxed(v))
+    }
+
+    pub(super) fn construct_with_target(
+        &mut self,
+        ctor: ObjId,
+        args: &[JsVal],
+        target: ObjId,
+    ) -> Result<JsVal, JsVal> {
+        if !self.is_constructor(ctor) || !self.is_constructor(target) {
+            return Err(self.throw_str("TypeError: newTarget is not a constructor"));
+        }
+        match self.heap[ctor.0].kind{
+            ObjectKind::Proxy{target:base,handler}=>return self.proxy_construct(base,handler,args,target),
+            ObjectKind::RevokedProxy{..}=>return Err(self.revoked()),
+            _=>{}
+        }
+        if let ObjectKind::Function(JsFunction::Bound {
+            target: underlying,
+            mut bound_args,
+            ..
+        }) = self.heap[ctor.0].kind.clone()
+        {
+            if ferrum_platform::stack_is_low() {
+                return Err(self.throw_str("RangeError: constructor nesting limit"));
+            }
+            bound_args.extend_from_slice(args);
+            return self.construct_with_target(
+                underlying,
+                &bound_args,
+                if target == ctor { underlying } else { target },
+            );
+        }
+        if self.custom.defined(target)
+            && let Some(result) = crate::components::construct(self, ctor, target, args)
+        {
+            return result;
+        }
+        if matches!(&self.heap[ctor.0].kind,ObjectKind::Function(JsFunction::User{ast,..}) if ast.constructor==Some(ClassConstructor::Derived))
+        {
+            return self.invoke(ctor, JsVal::Undefined, args, Some(target));
+        }
+        // Buffer and DataView validation precedes newTarget.prototype.
+        // Some intrinsics must know newTarget before the first observable
+        // operation on the result (e.g. reading a subclass' add/set).
+        let mut fallback=self.object_proto;
+        if let ObjectKind::Function(JsFunction::Native{name,..})=self.heap[ctor.0].kind{
+            if crate::temporal::constructor_name(name) || matches!(name,"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator"){
+                return self.invoke(ctor,JsVal::Object(target),args,Some(target));
+            }
+            if (crate::streams::constructor(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Date"|"NumberFormat"|"Locale"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"DateTimeFormat"|"Collator"|"Segmenter"|"DisplayNames"|"DurationFormat"))
+                && let Some(&proto)=self.dom_interfaces.get(name) {
+                fallback=proto;
+            }
+            if let Some(proto)=crate::errors::intrinsic(self,name) {
+                fallback=proto;
+            }
+            if name!="Array" && name.ends_with("Array") && let Some(&p)=self.dom_interfaces.get(name){
+                fallback=p;
+                if !matches!(args.first(),None|Some(JsVal::Object(_))){
+                    binary::index(self,args.first(),9_007_199_254_740_991u64 as usize)?;
+                }
+            }
+        }
+        let proto = match self.get_prop(&JsVal::Object(target), "prototype")? {
+            JsVal::Object(p) => p,
+            _ => {
+                // GetFunctionRealm checks for a revoked proxy *after* reading
+                // newTarget.prototype. A getter may just have revoked it.
+                let mut id = target;
+                loop {
+                    match self.heap[id.0].kind {
+                        ObjectKind::RevokedProxy {..} => return Err(self.revoked()),
+                        ObjectKind::Function(JsFunction::Bound {target,..}) |
+                        ObjectKind::Proxy {target,..} => id = target,
+                        _ => break,
+                    }
+                }
+                fallback
+            },
+        };
+        if let ObjectKind::Function(JsFunction::Native { name, func }) = self.heap[ctor.0].kind {
+            if ctor != target && name == "Object" {
+                return Ok(JsVal::Object(
+                    self.alloc_obj(Some(proto), ObjectKind::Ordinary),
+                ));
+            }
+            if matches!(name, "Boolean" | "Number" | "String") {
+                let primitive = func(self, JsVal::Undefined, args)?;
+                return Ok(JsVal::Object(
+                    self.alloc_obj(Some(proto), ObjectKind::Boxed(primitive)),
+                ));
+            }
+            if matches!(name, "Symbol" | "BigInt") {
+                return Err(self.throw_str(format!("TypeError: {name} is not a constructor")));
+            }
+        }
+        let inst = self.alloc_obj(Some(proto), ObjectKind::Ordinary);
+        let ret = self.invoke(ctor, JsVal::Object(inst), args, Some(target))?;
+        // These intrinsic constructors allocate fresh, branded objects.
+        // Preserve those internal slots but apply newTarget.prototype.
+        if ctor != target
+            && let JsVal::Object(id) = ret
+            && let ObjectKind::Function(JsFunction::Native { name, .. }) = self.heap[ctor.0].kind
+            && (crate::streams::constructor(name) || matches!(self.heap[id.0].kind, ObjectKind::Intl(_)) || matches!(
+                name,
+                "Date"
+                    | "Function"
+                    | "WeakRef"
+                    | "FinalizationRegistry"
+                    | "RegExp"
+                    | "URL"
+                    | "URLSearchParams"
+                    | "Blob"
+                | "Request" | "Response" | "Headers"
+                    | "File"
+                    | "DOMException"
+                    | "TextDecoder"
+                    | "TextEncoder"
+            ) || name.ends_with("Array")
+                || name.ends_with("Error"))
+        {
+            self.heap[id.0].proto = Some(proto);
+        }
+        Ok(if matches!(ret, JsVal::Object(_)) {
+            ret
+        } else {
+            JsVal::Object(inst)
+        })
+    }
+}

@@ -1,0 +1,732 @@
+//! Web requests share one policy and a bounded dispatch queue per document.
+//! Only owned HTTP data crosses a thread boundary. All JS runs on the document thread.
+use crate::value::*;
+use crate::vm::JsRuntime;
+use crate::{body, byte_stream, events, pairs};
+mod download;
+use ferrum_net::{Credentials, HttpRequest, HttpResponse};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+const MAX_RUNNING: usize = 6;
+const MAX_PENDING: usize = 128;
+type Response = Result<HttpResponse, String>;
+
+pub struct Transfer {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub content_type: String,
+    pub size_bytes: usize,
+    pub duration_ms: u64,
+}
+impl Transfer {
+    pub(crate) fn new(req: &HttpRequest) -> Self {
+        Self {
+            method: req.method.clone(),
+            url: req.url.to_string(),
+            status: 0,
+            content_type: String::new(),
+            size_bytes: 0,
+            duration_ms: 0,
+        }
+    }
+    pub(crate) fn finish(mut self, result: &Response, start: Instant) -> Self {
+        self.duration_ms = start.elapsed().as_millis() as u64;
+        if let Ok(r) = result {
+            self.url = r.final_url.to_string();
+            self.status = r.status;
+            self.content_type = r.content_type().unwrap_or_default().to_owned();
+            self.size_bytes += r.body.len();
+        }
+        self
+    }
+}
+
+struct Pending {
+    alive: Arc<()>,
+    done: Arc<std::sync::OnceLock<Instant>>,
+    incoming: Option<download::Inbox>,
+    stream: Option<ObjId>,
+    owner: ObjId,
+    signal: Option<ObjId>,
+    start: Instant,
+    deadline: Option<Instant>,
+    info: Transfer,
+    xhr: bool,
+    keepalive_bytes: Option<usize>,
+}
+struct Job {
+    id: u64,
+    blob: Option<std::rc::Rc<crate::blob::Blob>>,
+    req: HttpRequest,
+    credentials: Credentials,
+}
+
+pub(crate) struct Requests {
+    serial: u64,
+    sender: mpsc::Sender<(u64, Response)>,
+    receiver: mpsc::Receiver<(u64, Response)>,
+    active: usize,
+    pending: HashMap<u64, Pending>,
+    queue: VecDeque<Job>,
+    pub xhr: HashMap<ObjId, crate::xhr::State>,
+    pub targets: HashMap<ObjId, HashMap<&'static str, ObjId>>,
+}
+impl Default for Requests {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            serial: 0,
+            sender,
+            receiver,
+            active: 0,
+            pending: HashMap::new(),
+            queue: VecDeque::new(),
+            xhr: HashMap::new(),
+            targets: HashMap::new(),
+        }
+    }
+}
+impl Requests {
+    pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
+        self.pending
+            .values()
+            .flat_map(|p| std::iter::once(p.owner).chain(p.signal).chain(p.stream))
+    }
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty() || self.active != 0
+    }
+    pub fn next_id(&mut self) -> u64 {
+        self.serial += 1;
+        self.serial
+    }
+    pub fn set_timeout(&mut self, id: u64, ms: u32) {
+        if let Some(p) = self.pending.get_mut(&id) {
+            p.deadline = (ms != 0).then(|| p.start + Duration::from_millis(ms as u64));
+        }
+    }
+    pub fn cancel(&mut self, id: u64) {
+        self.pending.remove(&id);
+        self.queue.retain(|job| job.id != id);
+    }
+}
+pub(crate) fn encode_body(rt: &mut JsRuntime, body: &JsVal) -> Result<(String, Vec<u8>), JsVal> {
+    if let JsVal::Object(o) = body
+        && let ObjectKind::Pairs(p) = &rt.heap[o.0].kind
+    {
+        match p.kind {
+            crate::pairs::Kind::Query(_) => {
+                return Ok((
+                    "application/x-www-form-urlencoded;charset=UTF-8".into(),
+                    p.query_string().into_bytes(),
+                ));
+            }
+            crate::pairs::Kind::Form => {
+                return crate::multipart::encode(rt, p).map_err(|e| rt.throw_str(e));
+            }
+            _ => {}
+        }
+    }
+    if let Some(b) = crate::blob::read(rt, body) {
+        return Ok((b.mime.clone(), b.bytes().to_vec()));
+    }
+    if let Some(data) = rt.extract_buffer_source(body) {
+        return Ok((String::new(), data));
+    }
+    Ok((
+        "text/plain;charset=UTF-8".into(),
+        rt.checked_text(body)?.to_string().into_bytes(),
+    ))
+}
+
+pub(crate) fn set_body(
+    rt: &mut JsRuntime,
+    req: &mut HttpRequest,
+    body: &JsVal,
+) -> Result<(), JsVal> {
+    if !body.is_nullish() {
+        let (ty, data) = encode_body(rt, body)?;
+        if !ty.is_empty()
+            && !req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            req.headers.push(("Content-Type".into(), ty));
+        }
+        req.body = Some(data);
+    }
+    Ok(())
+}
+
+pub(crate) fn sync(rt: &mut JsRuntime, req: HttpRequest, credentials: Credentials) -> Response {
+    let info = Transfer::new(&req);
+    let start = Instant::now();
+    let result = if req.url.scheme == "blob" {
+        blob_response(rt, &req, resolve_blob(rt, &req).as_deref())
+    } else {
+        rt.http_client
+            .send_for_script(req, &rt.base_url, rt.csp.as_ref(), credentials)
+    };
+    if let Ok(response) = &result {
+        rt.record_resource(&info.url, response, "xmlhttprequest");
+    }
+    rt.transfers.push(info.finish(&result, start));
+    result
+}
+
+pub(crate) fn enqueue(
+    rt: &mut JsRuntime,
+    id: u64,
+    owner: ObjId,
+    req: HttpRequest,
+    credentials: Credentials,
+    timeout_ms: Option<u32>,
+    signal: Option<ObjId>,
+) -> Result<(), String> {
+    if rt.requests.pending.len() >= MAX_PENDING {
+        return Err("Too many pending requests".into());
+    }
+    let start = Instant::now();
+    // Keepalive jobs handed to the global worker queue may survive the page.
+    // Refuse excess jobs instead of losing them in a departing page's queue.
+    let keepalive_bytes = req.keepalive.then(|| req.body.as_ref().map_or(0, Vec::len));
+    if let Some(n) = keepalive_bytes {
+        let queued: usize = rt
+            .requests
+            .pending
+            .values()
+            .filter_map(|p| p.keepalive_bytes)
+            .sum();
+        if n.saturating_add(queued) > 65536 || rt.requests.active >= MAX_RUNNING {
+            return Err("TypeError: Keepalive quota exceeded".into());
+        }
+    }
+    let deadline = timeout_ms
+        .filter(|&n| n > 0)
+        .map(|n| start + Duration::from_millis(u64::from(n)));
+    let info = Transfer::new(&req);
+    rt.requests.pending.insert(
+        id,
+        Pending {
+            alive: Arc::new(()),
+            done: Default::default(),
+            incoming: None,
+            stream: None,
+            owner,
+            signal,
+            start,
+            deadline,
+            info,
+            xhr: timeout_ms.is_some(),
+            keepalive_bytes,
+        },
+    );
+    let job = Job {
+        id,
+        blob: resolve_blob(rt, &req),
+        req,
+        credentials,
+    };
+    if keepalive_bytes.is_some() {
+        rt.requests.queue.push_front(job)
+    } else {
+        rt.requests.queue.push_back(job)
+    }
+    run_queue(rt);
+    Ok(())
+}
+fn run_queue(rt: &mut JsRuntime) {
+    while rt.requests.active < MAX_RUNNING {
+        let Some(job) = rt.requests.queue.pop_front() else {
+            break;
+        };
+        let Job {
+            id,
+            blob,
+            req,
+            credentials,
+        } = job;
+        if !rt.requests.pending.contains_key(&id) {
+            continue;
+        }
+        let tx = rt.requests.sender.clone();
+        if req.url.scheme == "blob" {
+            rt.requests.active += 1;
+            let response = blob_response(rt, &req, blob.as_deref());
+            let _ = rt.requests.pending[&id].done.set(Instant::now());
+            let _ = tx.send((id, response));
+            continue;
+        }
+        let client = rt.http_client.clone();
+        let origin = rt.base_url.clone();
+        let csp = rt.csp.clone();
+        rt.requests.active += 1;
+        let pending = rt.requests.pending.get_mut(&id).unwrap();
+        let done = pending.done.clone();
+        let alive = Arc::downgrade(&pending.alive);
+        let progress = if req.keepalive {
+            None
+        } else {
+            Some(download::attach(pending))
+        };
+        ferrum_net::dispatch_http(
+            move || {
+                if !req.keepalive && alive.upgrade().is_none() {
+                    return Err("Request cancelled".into());
+                }
+                if let Some(receive) = progress {
+                    client.send_for_script_streaming(
+                        req,
+                        &origin,
+                        csp.as_ref(),
+                        credentials,
+                        receive,
+                    )
+                } else {
+                    client.send_for_script(req, &origin, csp.as_ref(), credentials)
+                }
+            },
+            move |result| {
+                let _ = done.set(Instant::now());
+                let _ = tx.send((id, result));
+            },
+        );
+    }
+}
+
+fn aborted(rt: &JsRuntime, signal: ObjId) -> Option<JsVal> {
+    events::reason(rt, signal)
+}
+fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reason: Option<JsVal>) {
+    let Some(p) = rt.requests.pending.remove(&id) else {
+        return;
+    };
+    rt.step_budget = rt.task_budget();
+    let initial = p.info.url.clone();
+    let method = p.info.method.clone();
+    if let Ok(response) = &result {
+        rt.record_resource_bytes(
+            &initial,
+            response,
+            if p.xhr { "xmlhttprequest" } else { "fetch" },
+            response.body.len() + p.info.size_bytes,
+        );
+    }
+    rt.transfers.push(p.info.finish(&result, p.start));
+    if p.xhr {
+        crate::xhr::finish(rt, p.owner, id, result, timed_out);
+    } else if let Some(stream) = p.stream {
+        let reason = reason.or_else(|| {
+            result
+                .err()
+                .map(|e| rt.throw_str(format!("TypeError: {e}")))
+        });
+        byte_stream::finish_incoming(rt, stream, reason);
+    } else if let Some(e) = reason {
+        rt.settle_promise(p.owner, e, true);
+    } else {
+        match result {
+            Ok(r) => {
+                let value = body::received(rt, r, &initial, &method, None);
+                rt.settle_promise(p.owner, value, false);
+            }
+            Err(e) => {
+                let err = rt.throw_str(format!("TypeError: {e}"));
+                rt.settle_promise(p.owner, err, true);
+            }
+        }
+    }
+    rt.drain_microtasks();
+}
+pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
+    if !rt.requests.busy() {
+        return false;
+    }
+    let mut changed = false;
+    let now = Instant::now();
+    let check: Vec<_> = rt
+        .requests
+        .pending
+        .iter()
+        .filter_map(|(&id, p)| {
+            // A long foreground script may delay dispatch of an already
+            // completed response. Compare the worker's finish time first.
+            let timeout = p
+                .deadline
+                .is_some_and(|d| d <= p.done.get().copied().unwrap_or(now));
+            (timeout || p.signal.is_some() || p.incoming.is_some())
+                .then_some((id, p.signal, timeout))
+        })
+        .collect();
+    for (id, signal, timeout) in check {
+        let reason = signal.and_then(|s| aborted(rt, s));
+        if timeout || reason.is_some() {
+            rt.requests.queue.retain(|j| j.id != id);
+            complete(rt, id, Err("Request cancelled".into()), timeout, reason);
+            changed = true;
+        } else {
+            changed |= download::drain(rt, id);
+        }
+    }
+    // Bound script callbacks per tick, including those that enqueue another request.
+    for _ in 0..MAX_RUNNING {
+        let Ok((id, result)) = rt.requests.receiver.try_recv() else {
+            break;
+        };
+        rt.requests.active -= 1;
+        // A last fragment may have arrived between the previous tick
+        // and the worker completion. Never close before delivering it.
+        if rt.requests.pending.get(&id).is_some_and(|p| {
+            p.deadline
+                .is_some_and(|d| p.done.get().is_some_and(|end| *end >= d))
+        }) {
+            complete(rt, id, Err("Request timed out".into()), true, None);
+            changed = true;
+            continue;
+        }
+        download::drain(rt, id);
+        let reason = rt
+            .requests
+            .pending
+            .get(&id)
+            .and_then(|p| p.signal)
+            .and_then(|s| aborted(rt, s));
+        complete(rt, id, result, false, reason);
+        changed = true;
+    }
+    run_queue(rt);
+    changed
+}
+
+pub(crate) fn prepare_fetch(
+    rt: &mut JsRuntime,
+    args: &[JsVal],
+    constructing: bool,
+) -> Result<(HttpRequest, Credentials, Option<ObjId>, Option<ObjId>), JsVal> {
+    use ferrum_net::RedirectMode;
+    let Some(input) = args.first() else {
+        return Err(rt.throw_str("TypeError: Missing URL"));
+    };
+    let (mut req, mut credentials, mut signal, mut inherited) =
+        if let Some((req, creds, source, stream)) = body::request_input(rt, input) {
+            (req, creds, Some(source), stream)
+        } else {
+            let text = rt.val_to_string(input);
+            let url = ferrum_net::Url::parse_web(&text, Some(&rt.document_base_url))
+                .map_err(|_| rt.throw_str("TypeError: Invalid request URL"))?;
+            if url.includes_credentials() {
+                return Err(rt.throw_str("TypeError: URL must not contain credentials"));
+            }
+            (
+                HttpRequest::subresource_get(url, &rt.base_url),
+                Credentials::SameOrigin,
+                None,
+                None,
+            )
+        };
+    let mut supplied = None;
+    if let Some(opts @ JsVal::Object(_)) = args.get(1) {
+        let method = rt.get_prop(opts, "method")?;
+        if !matches!(method, JsVal::Undefined) {
+            let value = rt.val_to_string(&method);
+            let upper = value.to_ascii_uppercase();
+            if !ferrum_net::is_valid_header_name(&value)
+                || matches!(upper.as_str(), "CONNECT" | "TRACE" | "TRACK")
+            {
+                return Err(rt.throw_str("TypeError: Forbidden or invalid request method"));
+            }
+            req.method = if matches!(
+                upper.as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "OPTIONS"
+            ) {
+                upper
+            } else {
+                value
+            };
+        }
+        let creds = rt.get_prop(opts, "credentials")?;
+        if !matches!(creds, JsVal::Undefined) {
+            credentials = match rt.val_to_string(&creds).as_str() {
+                "omit" => Credentials::Omit,
+                "include" => Credentials::Include,
+                "same-origin" => Credentials::SameOrigin,
+                _ => return Err(rt.throw_str("TypeError: Invalid credentials mode")),
+            };
+        }
+        match rt.get_prop(opts, "signal")? {
+            JsVal::Undefined => {}
+            JsVal::Null => signal = None,
+            JsVal::Object(s) if events::is_signal(rt, s) => signal = Some(s),
+            _ => return Err(rt.throw_str("TypeError: Expected an AbortSignal")),
+        }
+        if let JsVal::Str(policy) = rt.get_prop(opts, "referrerPolicy")?
+            && !policy.is_empty()
+        {
+            req.referrer_policy = Some(
+                ferrum_net::ReferrerPolicy::parse(&policy)
+                    .ok_or_else(|| rt.throw_str("TypeError: Invalid referrer policy"))?,
+            );
+        }
+        let referrer = rt.get_prop(opts, "referrer")?;
+        if !matches!(referrer, JsVal::Undefined) {
+            let text = rt.checked_text(&referrer)?;
+            if text.is_empty() {
+                req.referrer_policy = Some(ferrum_net::ReferrerPolicy::NoReferrer)
+            } else if ferrum_net::Url::parse_web(&text, Some(&rt.document_base_url)).is_err() {
+                return Err(rt.throw_str("TypeError: Invalid referrer"));
+            }
+        }
+        if let JsVal::Str(mode) = rt.get_prop(opts, "mode")? {
+            if !matches!(&*mode, "cors" | "no-cors" | "same-origin") {
+                return Err(rt.throw_str("TypeError: Invalid request mode"));
+            }
+            req.same_origin_only = &*mode == "same-origin";
+            req.no_cors = &*mode == "no-cors";
+        }
+        if let JsVal::Str(redirect) = rt.get_prop(opts, "redirect")? {
+            req.redirect = match &*redirect {
+                "follow" => RedirectMode::Follow,
+                "manual" => RedirectMode::Manual,
+                "error" => RedirectMode::Error,
+                _ => return Err(rt.throw_str("TypeError: Invalid redirect mode")),
+            };
+        }
+        let cache = rt.get_prop(opts, "cache")?;
+        if !matches!(cache, JsVal::Undefined) {
+            req.cache_mode = ferrum_net::CacheMode::parse(&rt.checked_text(&cache)?)
+                .ok_or_else(|| rt.throw_str("TypeError: Invalid request cache mode"))?;
+        }
+        let priority = rt.get_prop(opts, "priority")?;
+        if !matches!(priority, JsVal::Undefined)
+            && !matches!(&*rt.checked_text(&priority)?, "high" | "low" | "auto")
+        {
+            return Err(rt.throw_str("TypeError: Invalid request priority"));
+        }
+        if !rt.get_prop(opts, "window")?.is_nullish() {
+            return Err(rt.throw_str("TypeError: Request window must be null"));
+        }
+        let integrity = rt.get_prop(opts, "integrity")?;
+        if !matches!(integrity, JsVal::Undefined) {
+            req.integrity = rt.val_to_string(&integrity);
+        }
+        let keepalive = rt.get_prop(opts, "keepalive")?;
+        if !matches!(keepalive, JsVal::Undefined) {
+            req.keepalive = keepalive.to_bool();
+        }
+        let headers = rt.get_prop(opts, "headers")?;
+        if !matches!(headers, JsVal::Undefined) {
+            let guard = if req.no_cors {
+                pairs::Guard::NoCors
+            } else {
+                pairs::Guard::Request
+            };
+            req.headers = pairs::init_headers(rt, &headers, guard)?;
+        }
+        let body = rt.get_prop(opts, "body")?;
+        let duplex = rt.get_prop(opts, "duplex")?;
+        let half = !matches!(duplex, JsVal::Undefined);
+        if half && &*rt.checked_text(&duplex)? != "half" {
+            return Err(rt.throw_str("TypeError: Unsupported duplex option"));
+        }
+        if !body.is_nullish() {
+            inherited = None;
+            req.stream_body = false;
+            if let Some(id) = crate::streams::extract(rt, &body)? {
+                if !half {
+                    return Err(rt.throw_str("TypeError: A stream request requires duplex half"));
+                }
+                supplied = Some(id);
+                req.stream_body = true;
+            } else {
+                set_body(rt, &mut req, &body)?;
+            }
+        }
+    }
+    if req.no_cors {
+        if !matches!(req.method.as_str(), "GET" | "HEAD" | "POST") {
+            return Err(rt.throw_str("TypeError: Invalid no-cors method"));
+        }
+        req.headers
+            .retain(|(name, v)| ferrum_net::simple_header(name, v));
+    }
+    if (supplied.is_some() || inherited.is_some() || req.body.is_some())
+        && matches!(req.method.as_str(), "GET" | "HEAD")
+    {
+        return Err(rt.throw_str("TypeError: GET/HEAD cannot have a request body"));
+    }
+    if req.cache_mode == ferrum_net::CacheMode::OnlyIfCached && !req.same_origin_only {
+        return Err(rt.throw_str("TypeError: only-if-cached requires same-origin mode"));
+    }
+    if req.stream_body && (req.keepalive || req.no_cors) {
+        return Err(rt.throw_str("TypeError: Invalid keepalive or mode for a stream request"));
+    }
+    if let Some(stream) = inherited {
+        crate::streams::extract(rt, &JsVal::Object(stream))?;
+        if req.stream_body || !crate::byte_stream::buffered(rt, stream) {
+            supplied = Some(if constructing {
+                crate::streams::forward(rt, stream)?
+            } else {
+                stream
+            });
+        } else {
+            req.body = Some(std::rc::Rc::unwrap_or_clone(crate::byte_stream::data(
+                rt, stream, true,
+            )?))
+        }
+    }
+    Ok((req, credentials, signal, supplied))
+}
+pub(crate) fn fetch(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let parsed = match prepare_fetch(rt, args, false) {
+        Ok((req, credentials, signal, Some(stream))) => {
+            let target = crate::streams::Target::Upload(Box::new(req), credentials, signal);
+            return match crate::streams::consume(rt, stream, target) {
+                Ok(v) => Ok(v),
+                Err(e) => crate::blob::promise(rt, Err(e)),
+            };
+        }
+        Ok((req, credentials, signal, None)) => Ok((req, credentials, signal)),
+        Err(e) => Err(e),
+    };
+    Ok(JsVal::Object(submit(rt, parsed)))
+}
+pub(crate) fn submit(
+    rt: &mut JsRuntime,
+    parsed: Result<(HttpRequest, Credentials, Option<ObjId>), JsVal>,
+) -> ObjId {
+    let p = rt.create_promise(PromiseState::Pending);
+    let id = rt.requests.next_id();
+    let result = parsed.and_then(|(req, credentials, signal)| {
+        if let Some(reason) = signal.and_then(|s| aborted(rt, s)) {
+            return Err(reason);
+        }
+        if req.same_origin_only && req.url.scheme != "blob" && !rt.base_url.same_origin(&req.url) {
+            return Err(rt.throw_str("TypeError: Cross-origin request"));
+        }
+        enqueue(rt, id, p, req, credentials, None, signal).map_err(|e| rt.throw_str(e))
+    });
+    if let Err(e) = result {
+        rt.settle_promise(p, e, true);
+    }
+    p
+}
+
+pub(crate) fn beacon(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(arg) = args.first() else {
+        return Err(rt.throw_str("TypeError: Missing beacon URL"));
+    };
+    let raw = rt.val_to_string(arg);
+    let url = ferrum_net::Url::parse_web(&raw, Some(&rt.document_base_url))
+        .ok()
+        .filter(|u| !u.includes_credentials() && matches!(u.scheme.as_str(), "http" | "https"))
+        .ok_or_else(|| rt.throw_str("TypeError: Invalid beacon URL"))?;
+    let mut req = HttpRequest::subresource_get(url, &rt.base_url);
+    req.method = "POST".into();
+    req.keepalive = true;
+    if let Some(body) = args.get(1) {
+        set_body(rt, &mut req, body)?
+    }
+    req.no_cors = req
+        .headers
+        .iter()
+        .all(|(k, v)| ferrum_net::simple_header(k, v));
+    let owner = rt.create_promise(PromiseState::Pending);
+    let id = rt.requests.next_id();
+    Ok(JsVal::Bool(
+        enqueue(rt, id, owner, req, Credentials::Include, None, None).is_ok(),
+    ))
+}
+
+// A blob URL is an entry in this realm's object URL store. Never send an
+// unknown or revoked URL through the network broker. The selected Blob is
+// pinned before queueing so revoking a URL does not cancel an active read.
+fn resolve_blob(rt: &JsRuntime, req: &HttpRequest) -> Option<std::rc::Rc<crate::blob::Blob>> {
+    if req.url.scheme != "blob" {
+        return None;
+    }
+    crate::media::lookup_blob(rt, &req.url.to_string())
+}
+fn blob_response(rt: &JsRuntime, req: &HttpRequest, blob: Option<&crate::blob::Blob>) -> Response {
+    let blob = blob.ok_or("Unknown or revoked object URL")?;
+    if req.method != "GET" {
+        return Err("Object URLs only allow GET".into());
+    }
+    if let Some(policy) = &rt.csp
+        && !policy.allows_url("connect-src", &rt.base_url, &req.url)
+    {
+        return Err("Blocked by Content Security Policy".into());
+    }
+    let mut headers = vec![("Content-Type".into(), blob.mime.clone())];
+    let bytes = blob.bytes();
+    let mut ranges = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("range"));
+    let (data, status, reason) = if let Some((_, s)) = ranges.next() {
+        let (start, end) = single_range(s, bytes.len())
+            .filter(|_| ranges.next().is_none())
+            .ok_or("Invalid blob byte range")?;
+        headers.push((
+            "Content-Range".into(),
+            format!("bytes {start}-{end}/{}", bytes.len()),
+        ));
+        (&bytes[start..=end], 206, "Partial Content")
+    } else {
+        (bytes, 200, "OK")
+    };
+    if !req.integrity.is_empty() && !ferrum_net::verify_integrity(&req.integrity, data) {
+        return Err("Integrity mismatch".into());
+    }
+    headers.push(("Content-Length".into(), data.len().to_string()));
+    let mut url = req.url.clone();
+    url.fragment = None;
+    Ok(HttpResponse {
+        final_url: url,
+        version: None,
+        status,
+        reason: reason.into(),
+        headers,
+        body: data.to_vec(),
+        duration_ms: 0,
+        from_cache: false,
+        origin_tainted: false,
+        tls_info: None,
+        csp: None,
+        nosniff: false,
+    })
+}
+
+fn single_range(value: &str, n: usize) -> Option<(usize, usize)> {
+    let trim = |c: char| matches!(c, ' ' | '\t');
+    let (unit, spec) = value.split_once('=')?;
+    if !unit.trim_matches(trim).eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (lo, hi) = spec.split_once('-')?;
+    let (lo, hi) = (lo.trim_matches(trim), hi.trim_matches(trim));
+    let parse = |s: &str| -> Option<usize> {
+        if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(s.bytes().fold(0usize, |n, c| {
+            n.saturating_mul(10).saturating_add((c - b'0') as usize)
+        }))
+    };
+    let last = n.checked_sub(1)?;
+    let (a, b) = if lo.is_empty() {
+        (n.saturating_sub(parse(hi)?), last)
+    } else {
+        (
+            parse(lo)?,
+            if hi.is_empty() {
+                last
+            } else {
+                parse(hi)?.min(last)
+            },
+        )
+    };
+    (a <= b).then_some((a, b))
+}

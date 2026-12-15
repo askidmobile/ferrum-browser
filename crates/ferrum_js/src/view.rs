@@ -1,0 +1,463 @@
+//! CSSOM View. Bounds and scroll positions are kept in CSS pixels. Layout
+//! publishes a new snapshot after reflow, scripts may scroll it synchronously.
+mod refresh;
+use crate::value::{JsVal, ObjId};
+use crate::vm::JsRuntime;
+use crate::web_apis::{unwrap_dom_node, wrap_dom_node};
+use ferrum_css::{ComputedStyle, Position};
+use ferrum_html::NodeId;
+pub use refresh::StyleSources;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoxMetrics {
+    pub content_width: f32,
+    pub content_height: f32,
+    pub client_width: f32,
+    pub client_height: f32,
+    pub scroll_width: f32,
+    pub scroll_height: f32,
+    pub left: f32,
+    pub top: f32,
+}
+
+#[derive(Default)]
+pub struct View {
+    pub sources: StyleSources,
+    pub cascade: ferrum_css::style::StyleCache,
+    generation: Option<u64>,
+    prepared: bool,
+    layout_cost: std::time::Duration,
+    pending_measurements: u8,
+    pub(crate) observers: crate::observers::Observations,
+    pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
+    projected: std::cell::RefCell<Option<Projection>>,
+    pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    pub boxes: HashMap<NodeId, BoxMetrics>,
+    pub offsets: HashMap<NodeId, f32>,
+    pub pending_elements: HashSet<NodeId>,
+    pub content_size: (f32, f32),
+    pending_target: Option<(NodeId, Block)>,
+}
+#[derive(Clone, Copy)]
+enum Block {
+    Start,
+    End,
+    Center,
+    Nearest,
+}
+impl Block {
+    fn delta(self, start: f32, end: f32, extent: f32) -> f32 {
+        match self {
+            Self::Start => start,
+            Self::End => end - extent,
+            Self::Center => (start + end - extent) * 0.5,
+            Self::Nearest => {
+                if (start >= 0. && end <= extent) || (start < 0. && end > extent) {
+                    0.
+                } else if start.abs() < (end - extent).abs() {
+                    start
+                } else {
+                    end - extent
+                }
+            }
+        }
+    }
+}
+fn num(v: &JsVal) -> f32 {
+    let n = v.to_number() as f32;
+    if n.is_finite() { n } else { 0. }
+}
+fn fixed(rt: &JsRuntime, id: NodeId) -> bool {
+    rt.view
+        .styles
+        .get(&id)
+        .is_some_and(|s| s.position == Position::Fixed)
+}
+struct Projection {
+    tree: std::rc::Weak<ferrum_layout::LayoutTree>,
+    scroll: (f32, f32),
+    offsets: HashMap<NodeId, f32>,
+    boxes: HashMap<NodeId, ferrum_layout::ClientBox>,
+}
+pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+    let &(mut x, mut y, w, h) = rt.node_bounds.get(&id)?;
+    if rt
+        .view
+        .styles
+        .get(&id)
+        .is_some_and(|s| s.position == Position::Sticky || s.transforms.active())
+    {
+        return projected_rect(rt, id);
+    }
+    if !fixed(rt, id) {
+        let mut cur = rt.doc.nodes[id.0].parent;
+        while let Some(n) = cur {
+            if rt
+                .view
+                .styles
+                .get(&n)
+                .is_some_and(|s| s.position == Position::Sticky || s.transforms.active())
+            {
+                return projected_rect(rt, id);
+            }
+            y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
+            if fixed(rt, n) {
+                return Some((x, y, w, h));
+            }
+            cur = rt.doc.nodes[n.0].parent;
+        }
+        x -= rt.scroll_pos.0;
+        y -= rt.scroll_pos.1;
+    }
+    Some((x, y, w, h))
+}
+fn projected_rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
+    let tree = rt.view.layout.as_ref()?;
+    let mut cache = rt.view.projected.borrow_mut();
+    if cache.as_ref().is_none_or(|v| {
+        v.scroll != rt.scroll_pos || v.offsets != rt.view.offsets
+            || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
+    }) {
+        *cache = Some(Projection {
+            tree: Rc::downgrade(tree),
+            scroll: rt.scroll_pos,
+            offsets: rt.view.offsets.clone(),
+            boxes: tree.client_boxes(rt.scroll_pos, &rt.view.offsets),
+        });
+    }
+    let b = cache.as_ref()?.boxes.get(&id)?.bounds;
+    Some((b.x, b.y, b.width, b.height))
+}
+fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
+    if fixed(rt, id) || !rt.node_bounds.contains_key(&id) || Some(id) == rt.doc.body() {
+        return None;
+    }
+    rt.doc.ancestors(id).into_iter().find(|p| {
+        rt.view
+            .styles
+            .get(p)
+            .is_some_and(|s| s.position != Position::Static)
+            || rt
+                .doc
+                .as_element(*p)
+                .is_some_and(|e| matches!(e.tag_name.as_str(), "body" | "table" | "td" | "th"))
+    })
+}
+fn metrics(rt: &JsRuntime, id: NodeId) -> BoxMetrics {
+    if rt.doc.document_element() == Some(id) {
+        return BoxMetrics {
+            client_width: rt.viewport_size.0,
+            client_height: rt.viewport_size.1,
+            scroll_width: rt.view.content_size.0.max(rt.viewport_size.0),
+            scroll_height: rt.view.content_size.1.max(rt.viewport_size.1),
+            ..BoxMetrics::default()
+        };
+    }
+    if let Some(m) = rt.view.boxes.get(&id) {
+        return *m;
+    }
+    let (_, _, w, h) = rt.node_bounds.get(&id).copied().unwrap_or_default();
+    BoxMetrics {
+        client_width: w,
+        client_height: h,
+        scroll_width: w,
+        scroll_height: h,
+        ..BoxMetrics::default()
+    }
+}
+pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
+    if !matches!(
+        k,
+        "offsetParent"
+            | "offsetWidth"
+            | "offsetHeight"
+            | "scrollTop"
+            | "scrollLeft"
+            | "scrollHeight"
+            | "scrollWidth"
+            | "clientHeight"
+            | "clientWidth"
+            | "clientLeft"
+            | "clientTop"
+            | "offsetLeft"
+            | "offsetTop"
+    ) {
+        return None;
+    }
+    if rt.doc.as_element(id).is_none() {
+        return None;
+    }
+    rt.flush_element_layout(id);
+    let m = metrics(rt, id);
+    let b = rt.node_bounds.get(&id).copied().unwrap_or_default();
+    let val = match k {
+        "offsetParent" => {
+            return Some(
+                offset_parent(rt, id)
+                    .map(|p| wrap_dom_node(rt, p))
+                    .unwrap_or(JsVal::Null),
+            );
+        }
+        "offsetLeft" | "offsetTop" => {
+            let (px, py) = offset_parent(rt, id)
+                .and_then(|p| {
+                    let m = metrics(rt, p);
+                    rt.node_bounds.get(&p).map(|r| (r.0 + m.left, r.1 + m.top))
+                })
+                .unwrap_or_default();
+            if k == "offsetLeft" {
+                b.0 - px
+            } else {
+                b.1 - py
+            }
+        }
+        "offsetWidth" => b.2,
+        "offsetHeight" => b.3,
+        "scrollWidth" => m.scroll_width,
+        "scrollHeight" => m.scroll_height,
+        "clientWidth" => m.client_width,
+        "clientHeight" => m.client_height,
+        "clientLeft" => m.left,
+        "clientTop" => m.top,
+        "scrollTop" | "scrollLeft" => {
+            let (x, y) = position(rt, Some(id));
+            return Some(JsVal::Number(if k == "scrollLeft" { x } else { y } as f64));
+        }
+        _ => return None,
+    };
+    Some(JsVal::Number(val.round() as f64))
+}
+fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
+    if let Some(id) = id
+        && Some(id) != rt.doc.document_element()
+    {
+        (0., rt.view.offsets.get(&id).copied().unwrap_or_default())
+    } else {
+        rt.scroll_pos
+    }
+}
+fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
+    rt.view_changed();
+    if let Some(id) = id
+        && Some(id) != rt.doc.document_element()
+    {
+        if !rt
+            .view
+            .styles
+            .get(&id)
+            .is_some_and(|s| s.overflow_hidden || s.overflow_y_scrollable)
+        {
+            return;
+        }
+        let m = metrics(rt, id);
+        let y = y.max(0.).min((m.scroll_height - m.client_height).max(0.));
+        if (y - position(rt, Some(id)).1).abs() > 0.01 {
+            rt.view.offsets.insert(id, y);
+            rt.view.pending_elements.insert(id);
+        }
+    } else {
+        let mut x = x.max(0.);
+        let mut y = y.max(0.);
+        if rt.view.content_size.1 > 0. {
+            x = x.min((rt.view.content_size.0 - rt.viewport_size.0).max(0.));
+            y = y.min((rt.view.content_size.1 - rt.viewport_size.1).max(0.));
+        }
+        rt.scroll_pos = (x, y);
+        rt.pending_scroll = Some((x, y));
+    }
+}
+pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool {
+    if !matches!(key, "scrollTop" | "scrollLeft") {
+        return false;
+    }
+    let (x, y) = position(rt, Some(id));
+    let (x, y) = if key == "scrollTop" {
+        (x, num(v))
+    } else {
+        (num(v), y)
+    };
+    scroll_to(rt, Some(id), x, y);
+    true
+}
+fn scroll(
+    rt: &mut JsRuntime,
+    id: Option<NodeId>,
+    args: &[JsVal],
+    relative: bool,
+) -> Result<JsVal, JsVal> {
+    let (x, y) = position(rt, id);
+    let (fallback_x, fallback_y) = if relative { (0., 0.) } else { (x, y) };
+    let (a, b) = if let Some(v @ JsVal::Object(_)) = args.first() {
+        let left = rt.get_prop(v, "left")?;
+        let top = rt.get_prop(v, "top")?;
+        (
+            if matches!(left, JsVal::Undefined) {
+                fallback_x
+            } else {
+                num(&left)
+            },
+            if matches!(top, JsVal::Undefined) {
+                fallback_y
+            } else {
+                num(&top)
+            },
+        )
+    } else {
+        (
+            args.first().map(num).unwrap_or(fallback_x),
+            args.get(1).map(num).unwrap_or(fallback_y),
+        )
+    };
+    let (nx, ny) = if relative { (x + a, y + b) } else { (a, b) };
+    scroll_to(rt, id, nx, ny);
+    Ok(JsVal::Undefined)
+}
+fn reveal(rt: &mut JsRuntime, id: NodeId, block: Block) {
+    let Some((_, mut y, _, h)) = rt.node_bounds.get(&id).copied() else {
+        return;
+    };
+    if fixed(rt, id) {
+        return;
+    }
+    for p in rt.doc.ancestors(id) {
+        if Some(p) == rt.doc.document_element() {
+            break;
+        }
+        if rt
+            .view
+            .styles
+            .get(&p)
+            .is_some_and(|s| s.overflow_hidden || s.overflow_y_scrollable)
+            && let Some(b) = rt.node_bounds.get(&p)
+        {
+            let m = metrics(rt, p);
+            let prev = position(rt, Some(p)).1;
+            let rel = y - prev - b.1 - m.top;
+            let delta = block.delta(rel, rel + h, m.client_height);
+            scroll_to(rt, Some(p), 0., prev + delta);
+            y -= position(rt, Some(p)).1;
+        }
+        if fixed(rt, p) {
+            return;
+        }
+    }
+    let rel = y - rt.scroll_pos.1;
+    let dy = block.delta(rel, rel + h, rt.viewport_size.1);
+    scroll_to(rt, None, rt.scroll_pos.0, rt.scroll_pos.1 + dy);
+}
+impl JsRuntime {
+    /// DOM mutations and viewport changes are independent. A resize
+    /// event must not see dimensions from the previous viewport.
+    pub fn resize_viewport(&mut self, size:(f32,f32),dark:bool) {
+        self.viewport_size=size;
+        self.dark_mode=dark;
+        self.view.invalidate();
+        self.view.begin_tick();
+        self.view_changed();
+    }
+
+    pub fn view_changed(&mut self) {
+        self.view.observers.dirty = true;
+    }
+    pub fn after_layout(&mut self) {
+        self.view_changed();
+        if let Some((id, block)) = self.view.pending_target.take() {
+            reveal(self, id, block)
+        }
+    }
+}
+pub(crate) fn install_window(rt: &mut JsRuntime) {
+    for name in ["scroll", "scrollTo"] {
+        rt.set_global_fn(name, |rt, _, args| scroll(rt, None, args, false));
+    }
+    rt.set_global_fn("scrollBy", |rt, _, args| scroll(rt, None, args, true));
+}
+pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
+    for name in ["scroll", "scrollTo"] {
+        rt.set_native_method(proto, name, |rt, this, args| {
+            let Some(id) = unwrap_dom_node(rt, &this) else {
+                return Err(rt.throw_str("TypeError: Invalid scroll receiver"));
+            };
+            scroll(rt, Some(id), args, false)
+        });
+    }
+    rt.set_native_method(proto, "scrollBy", |rt, this, args| {
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Err(rt.throw_str("TypeError: Invalid scroll receiver"));
+        };
+        scroll(rt, Some(id), args, true)
+    });
+    rt.set_native_method(proto, "scrollIntoView", |rt, this, args| {
+        let Some(id) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let block = match args.first() {
+            Some(JsVal::Bool(false)) => Block::End,
+            Some(v @ JsVal::Object(_)) => {
+                let val = rt.get_prop(v, "block")?;
+                match rt.val_to_string(&val).as_str() {
+                    "end" => Block::End,
+                    "center" => Block::Center,
+                    "nearest" => Block::Nearest,
+                    _ => Block::Start,
+                }
+            }
+            _ => Block::Start,
+        };
+        rt.flush_layout();
+        if rt.dom_mutated || !rt.node_bounds.contains_key(&id) {
+            rt.view.pending_target = Some((id, block));
+        }
+        if rt.node_bounds.contains_key(&id) {
+            reveal(rt, id, block);
+        }
+        Ok(JsVal::Undefined)
+    });
+}
+
+pub(crate) fn install_document(rt: &mut JsRuntime) {
+    let doc = rt.dom_interfaces["Document"];
+    rt.set_native_method(doc, "elementFromPoint", |rt, _, args| {
+        points(rt, args, true)
+    });
+    rt.set_native_method(doc, "elementsFromPoint", |rt, _, args| {
+        points(rt, args, false)
+    });
+}
+fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVal> {
+    let [x, y, ..] = args else {
+        return Err(rt.throw_str("TypeError: expected two coordinates"));
+    };
+    rt.flush_layout();
+    let ids = rt
+        .view
+        .layout
+        .as_ref()
+        .map(|tree| {
+            tree.elements_from_point(
+                x.to_number() as f32,
+                y.to_number() as f32,
+                rt.scroll_pos,
+                &rt.view.offsets,
+                first,
+            )
+        })
+        .unwrap_or_default();
+    let mut values = Vec::with_capacity(ids.len());
+    for id in ids {
+        if rt.doc.as_element(id).is_some() {
+            let val = wrap_dom_node(rt, id);
+            if first {
+                return Ok(val);
+            }
+            values.push(val);
+        }
+    }
+    Ok(if first {
+        JsVal::Null
+    } else {
+        JsVal::Object(rt.alloc_array(values))
+    })
+}

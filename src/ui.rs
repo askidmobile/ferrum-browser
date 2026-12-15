@@ -6,9 +6,13 @@
 //! - Custom draggable Vertical Scrollbar, Floating Find-in-Page Bar (`Ctrl+F`), Hovered Link Pill
 //! - Docked DevTools Inspector (`F12`: Live DOM Elements + Computed CSS, Interactive JS Console REPL, Network Monitor)
 
+pub(crate) mod address;
+mod menu;
+pub use menu::{BrowserCommand, MenuPage};
+pub(crate) mod site_info;
 use crate::storage::BrowserStorage;
 use crate::tab::Tab;
-use ferrum_html::{NodeId, NodeKind};
+use ferrum_html::NodeId;
 use ferrum_js::LogLevel;
 use ferrum_layout::Rect;
 use ferrum_platform::{Clipboard, Key, Modifiers};
@@ -18,6 +22,9 @@ pub const TAB_BAR_H: f32 = 38.0;
 pub const TOOLBAR_H: f32 = 44.0;
 pub const BOOKMARK_BAR_H: f32 = 30.0;
 pub const CHROME_TOP_H: f32 = TAB_BAR_H + TOOLBAR_H + BOOKMARK_BAR_H;
+pub const fn top_height(bookmarks: bool) -> f32 {
+    if bookmarks { CHROME_TOP_H } else { TAB_BAR_H + TOOLBAR_H }
+}
 pub const SCROLLBAR_W: f32 = 12.0;
 pub const DEVTOOLS_W: f32 = 390.0;
 
@@ -100,10 +107,14 @@ pub struct TextInput {
     pub text: String,
     pub cursor: usize,
     pub anchor: usize,
+    // Pixel offset of the last painted editor. Hit testing and drag
+    // selection must use that exact viewport, even after End or Ctrl+L.
+    viewport_x: std::cell::Cell<f32>,
 }
 
 impl TextInput {
     pub fn set_text(&mut self, s: &str) {
+        self.viewport_x.set(0.);
         self.text.clear();
         self.text.push_str(s);
         let len = self.char_len();
@@ -132,6 +143,7 @@ impl TextInput {
     }
 
     pub fn select_all(&mut self) {
+        self.viewport_x.set(0.);
         self.anchor = 0;
         self.cursor = self.char_len();
     }
@@ -165,6 +177,14 @@ impl TextInput {
         self.anchor = self.cursor;
     }
 
+    fn adjacent(&self, right:bool, word:bool)->usize{
+        use ferrum_net::unicode::breaks::*;
+        let b=self.char_to_byte(self.cursor);
+        let target=if word{word_position(&self.text,b,right)}
+            else if right{next_grapheme(&self.text,b)}
+            else{previous_grapheme(&self.text,b)};
+        self.text[..target].chars().count()
+    }
     pub fn handle_key(&mut self, key: Key, mods: Modifiers) -> bool {
         if mods.ctrl && !mods.alt {
             match key {
@@ -199,10 +219,11 @@ impl TextInput {
         match key {
             Key::Backspace => {
                 if !self.delete_selection() && self.cursor > 0 {
-                    let b0 = self.char_to_byte(self.cursor - 1);
+                    let from=self.adjacent(false,mods.ctrl);
+                    let b0 = self.char_to_byte(from);
                     let b1 = self.char_to_byte(self.cursor);
                     self.text.replace_range(b0..b1, "");
-                    self.cursor -= 1;
+                    self.cursor = from;
                     self.anchor = self.cursor;
                 }
                 true
@@ -210,7 +231,7 @@ impl TextInput {
             Key::Delete => {
                 if !self.delete_selection() && self.cursor < len {
                     let b0 = self.char_to_byte(self.cursor);
-                    let b1 = self.char_to_byte(self.cursor + 1);
+                    let b1 = self.char_to_byte(self.adjacent(true,mods.ctrl));
                     self.text.replace_range(b0..b1, "");
                 }
                 true
@@ -222,7 +243,7 @@ impl TextInput {
                     self.cursor = s;
                     self.anchor = s;
                 } else if self.cursor > 0 {
-                    self.cursor -= 1;
+                    self.cursor = self.adjacent(false,mods.ctrl);
                     if !mods.shift {
                         self.anchor = self.cursor;
                     }
@@ -236,7 +257,7 @@ impl TextInput {
                     self.cursor = e;
                     self.anchor = e;
                 } else if self.cursor < len {
-                    self.cursor += 1;
+                    self.cursor = self.adjacent(true,mods.ctrl);
                     if !mods.shift {
                         self.anchor = self.cursor;
                     }
@@ -270,9 +291,11 @@ impl TextInput {
         extend_selection: bool,
     ) {
         let positions = fonts.char_x_positions(&self.text, family, size_px, 400, false, 0.0);
+        let rel_x=rel_x+self.viewport_x.get();
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
-        for (i, &px) in positions.iter().enumerate() {
+        for (i, _) in ferrum_render::text::caret_stops(&self.text) {
+            let Some(&px)=positions.get(i) else{break};
             let d = (px - rel_x).abs();
             if d < best_dist {
                 best_dist = d;
@@ -288,6 +311,7 @@ impl TextInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuAction {
+    Browser(BrowserCommand),
     Back,
     Forward,
     Reload,
@@ -303,6 +327,9 @@ pub struct ContextMenu {
     pub x: f32,
     pub y: f32,
     pub items: Vec<(String, ContextMenuAction)>,
+    pub page: Option<MenuPage>,
+    pub selected: Option<usize>,
+    pub(crate) hints: Vec<String>,
 }
 
 /// Interactive hit-regions computed each frame for crisp 1:1 UI clicking & hover highlights.
@@ -328,10 +355,15 @@ pub struct ChromeLayout {
     pub find_btn: Rect,
     pub theme_btn: Rect,
     pub devtools_btn: Rect,
+    pub menu_btn: Rect,
     pub bookmark_chips: Vec<(Rect, String)>,
+    pub bookmark_labels: Vec<String>,
     pub suggestion_rows: Vec<(Rect, String)>,
     pub site_info_rect: Rect,
     pub site_info_clear_btn: Rect,
+    pub site_info_cache: Rect,
+    pub site_info_cancel: Rect,
+    pub site_info_confirm: Rect,
     pub context_menu_rect: Rect,
     pub context_menu_rows: Vec<(Rect, ContextMenuAction)>,
     pub find_box_rect: Rect,
@@ -354,6 +386,7 @@ impl ChromeLayout {
         tab_count: usize,
         active_tab: usize,
         bookmarks: &[crate::storage::Bookmark],
+        show_bookmarks: bool,
         suggestions: &[(String, String)],
         show_find: bool,
         show_devtools: bool,
@@ -414,19 +447,30 @@ impl ChromeLayout {
         cl.back_btn = Rect { x: 10.0, y: ty, width: 32.0, height: 32.0 };
         cl.fwd_btn = Rect { x: 46.0, y: ty, width: 32.0, height: 32.0 };
         cl.reload_btn = Rect { x: 82.0, y: ty, width: 32.0, height: 32.0 };
-        cl.home_btn = Rect { x: 118.0, y: ty, width: 32.0, height: 32.0 };
-
-        let right_controls_w = 224.0;
-        let rx_start = (win_w - right_controls_w).max(320.0);
-        cl.zoom_out_btn = Rect { x: rx_start, y: ty + 2.0, width: 26.0, height: 28.0 };
-        cl.zoom_reset_btn = Rect { x: rx_start + 28.0, y: ty + 2.0, width: 48.0, height: 28.0 };
-        cl.zoom_in_btn = Rect { x: rx_start + 78.0, y: ty + 2.0, width: 26.0, height: 28.0 };
-        cl.find_btn = Rect { x: rx_start + 112.0, y: ty, width: 32.0, height: 32.0 };
-        cl.theme_btn = Rect { x: rx_start + 148.0, y: ty, width: 32.0, height: 32.0 };
-        cl.devtools_btn = Rect { x: rx_start + 184.0, y: ty, width: 32.0, height: 32.0 };
-
-        let omni_x = 158.0;
-        let omni_w = (rx_start - omni_x - 10.0).max(120.0);
+        let mut omni_x = 122.;
+        if win_w >= 460. {
+            cl.home_btn = Rect { x: 118.0, y: ty, width: 32.0, height: 32.0 };
+            omni_x = 158.;
+        }
+        // Reserve the menu first. Compact windows can still reach actions
+        // that no longer fit alongside a readable address field.
+        let mut right = win_w - 8.;
+        let mut icon = || {
+            let r = Rect {x: right - 32., y: ty, width: 32., height: 32.};
+            right -= 36.;
+            r
+        };
+        cl.menu_btn = icon();
+        if win_w >= 760. { cl.devtools_btn = icon(); }
+        if win_w >= 550. { cl.theme_btn = icon(); }
+        if win_w >= 460. { cl.find_btn = icon(); }
+        if win_w >= 680. {
+            right -= 108.;
+            cl.zoom_out_btn = Rect { x: right, y: ty + 2.0, width: 26.0, height: 28.0 };
+            cl.zoom_reset_btn = Rect { x: right + 28., y: ty + 2.0, width: 48.0, height: 28.0 };
+            cl.zoom_in_btn = Rect { x: right + 78., y: ty + 2.0, width: 26.0, height: 28.0 };
+        }
+        let omni_w = (right - omni_x - 6.).max(100.);
         cl.omnibox_rect = Rect {
             x: omni_x,
             y: ty,
@@ -447,53 +491,20 @@ impl ChromeLayout {
         };
 
         if show_site_info {
-            let pw = 310.0f32.min(win_w - 24.0);
-            let px = cl.omnibox_rect.x.min(win_w - pw - 12.0);
-            let py = cl.omnibox_rect.y + cl.omnibox_rect.height + 6.0;
-            cl.site_info_rect = Rect {
-                x: px,
-                y: py,
-                width: pw,
-                height: 176.0,
-            };
-            cl.site_info_clear_btn = Rect {
-                x: px + 14.0,
-                y: py + 136.0,
-                width: pw - 28.0,
-                height: 28.0,
-            };
+            site_info::layout(&mut cl,win_w);
         }
 
         if let Some(cm) = context_menu {
-            let mw = 230.0f32;
-            let row_h = 28.0f32;
-            let mh = (cm.items.len() as f32) * row_h + 10.0;
-            let mx = cm.x.min((win_w - mw - 6.0).max(4.0));
-            let my = cm.y.min((win_h - mh - 6.0).max(4.0));
-            cl.context_menu_rect = Rect {
-                x: mx,
-                y: my,
-                width: mw,
-                height: mh,
-            };
-            for (i, (_, act)) in cm.items.iter().enumerate() {
-                cl.context_menu_rows.push((
-                    Rect {
-                        x: mx + 4.0,
-                        y: my + 5.0 + (i as f32) * row_h,
-                        width: mw - 8.0,
-                        height: row_h,
-                    },
-                    act.clone(),
-                ));
-            }
+            menu::layout(&mut cl, cm, win_w, win_h);
         }
 
         // 3. Bookmarks Bar (`82..112`)
         let by = TAB_BAR_H + TOOLBAR_H + 3.0;
         let mut bx = 10.0f32;
-        for b in bookmarks {
-            let tw = fonts.measure_text(&b.title, "Segoe UI", 12.5, 500, false, 0.0);
+        for b in if show_bookmarks { bookmarks } else { &[] } {
+            let Some(url) = crate::storage::links::native_destination(&b.url) else { continue; };
+            let title = crate::storage::links::text(&b.title, 128);
+            let tw = fonts.measure_text(&title, "Segoe UI", 12.5, 500, false, 0.0);
             let chip_w = (tw + 20.0).min(180.0);
             if bx + chip_w > win_w - 10.0 {
                 break;
@@ -505,13 +516,14 @@ impl ChromeLayout {
                     width: chip_w,
                     height: 24.0,
                 },
-                b.url.clone(),
+                url.to_string(),
             ));
+            cl.bookmark_labels.push(title);
             bx += chip_w + 6.0;
         }
 
         // 4. Webpage Viewport + DevTools + Scrollbar
-        let content_y = CHROME_TOP_H;
+        let content_y = top_height(show_bookmarks);
         let content_h = (win_h - content_y).max(60.0);
         let dt_w = if show_devtools && win_w > 640.0 {
             DEVTOOLS_W.min(win_w * 0.45)
@@ -604,6 +616,7 @@ pub struct ChromeRenderState<'a> {
     pub show_find: bool,
     pub show_devtools: bool,
     pub show_site_info: bool,
+    pub(crate) panel: Option<&'a site_info::Panel>,
     pub context_menu: Option<&'a ContextMenu>,
     pub devtools_tab: DevToolsTab,
     pub mouse_pos: (f32, f32),
@@ -675,7 +688,7 @@ pub fn paint_browser_chrome(
             fonts,
             tr.x + 28.0,
             tr.y + 21.0,
-            &tab.title,
+            &crate::storage::links::text(&tab.title, 240),
             "Segoe UI",
             12.5,
             if is_active { 600 } else { 400 },
@@ -767,10 +780,10 @@ pub fn paint_browser_chrome(
         0.0,
         TAB_BAR_H,
         painter.width as f32,
-        TOOLBAR_H + BOOKMARK_BAR_H,
+        layout.webpage_viewport.y - TAB_BAR_H,
         pal.toolbar_bg,
     );
-    painter.fill_rect(0.0, CHROME_TOP_H - 1.0, painter.width as f32, 1.0, pal.border);
+    painter.fill_rect(0.0, layout.webpage_viewport.y - 1.0, painter.width as f32, 1.0, pal.border);
 
     draw_icon_btn(
         painter,
@@ -833,37 +846,36 @@ pub fn paint_browser_chrome(
         painter.fill_rounded_rect(lb.x, lb.y, lb.width, lb.height, [6.0; 4], pal.btn_hover);
     }
     let scheme = active.url.scheme.as_str();
-    let badge_col = if scheme == "https" {
+    let connected = active.has_verified_connection()
+        && (!omni_focused || state.omnibox.text == active.url.to_string());
+    let badge_col = if connected {
         pal.ok_green
     } else if scheme == "about" {
         pal.accent
     } else {
         pal.muted
     };
-    let badge_icon = if scheme == "https" {
+    let badge_icon = if connected {
         "M 7 11 L 17 11 L 17 20 L 7 20 Z M 9 11 L 9 7 A 3 3 0 0 1 15 7 L 15 11"
     } else {
         "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 M 12 8 L 12 12 M 12 16 L 12.1 16"
     };
     painter.stroke_svg_icon(badge_icon, ob.x + 8.0, ob.y + 8.0, 16.0, 24.0, 1.7, badge_col);
 
-    // Editable Omnibox text + selection + caret
-    draw_text_input(
-        painter,
-        fonts,
-        state.omnibox,
-        Rect {
-            x: ob.x + 30.0,
-            y: ob.y + 2.0,
-            width: (ob.width - 64.0).max(20.0),
-            height: ob.height - 4.0,
-        },
-        13.5,
-        omni_focused,
-        state.caret_visible,
-        "Введите адрес сайта или поисковый запрос...",
-        &pal,
-    );
+    let text_rect = Rect {
+        x: ob.x + 30.0,
+        y: ob.y + 2.0,
+        width: (ob.width - 64.0).max(20.0),
+        height: ob.height - 4.0,
+    };
+    if !omni_focused && matches!(scheme, "https" | "http") {
+        address::display(painter, fonts, text_rect, &active.url, &state.omnibox.text, &pal);
+    } else {
+        draw_text_input(
+            painter, fonts, state.omnibox, text_rect, 13.5, omni_focused, state.caret_visible,
+            "Введите адрес сайта или поисковый запрос...", &pal,
+        );
+    }
 
     // Bookmark Star `★` inside right of Omnibox
     let sb = layout.star_btn;
@@ -890,6 +902,7 @@ pub fn paint_browser_chrome(
         ),
         (layout.zoom_in_btn, "+"),
     ] {
+        if btn.width <= 0. { continue; }
         let hov = btn.contains(mx, my);
         painter.fill_rounded_rect(
             btn.x,
@@ -941,6 +954,17 @@ pub fn paint_browser_chrome(
         &pal,
     );
 
+    let more = layout.menu_btn;
+    let open = state.context_menu.is_some_and(|m| m.page.is_some());
+    if open || more.contains(mx, my) {
+        painter.fill_rounded_rect(more.x, more.y, more.width, more.height, [8.;4],
+            if open { pal.selection_bg } else { pal.btn_hover });
+    }
+    for dy in [8., 14., 20.] {
+        painter.fill_rounded_rect(more.x+14., more.y+dy, 4., 4., [2.;4],
+            if open {pal.accent} else {pal.text});
+    }
+
     // 5. Bookmarks Bar Chips
     for (chip_r, _) in &layout.bookmark_chips {
         if chip_r.contains(mx, my) {
@@ -955,13 +979,13 @@ pub fn paint_browser_chrome(
         }
     }
     for (idx, (chip_r, _)) in layout.bookmark_chips.iter().enumerate() {
-        if let Some(bm) = state.storage.bookmarks.get(idx) {
+        if let Some(label) = layout.bookmark_labels.get(idx) {
             painter.push_clip(chip_r.x + 6.0, chip_r.y, chip_r.width - 12.0, chip_r.height);
             painter.draw_text(
                 fonts,
                 chip_r.x + 10.0,
                 chip_r.y + 16.5,
-                &bm.title,
+                label,
                 "Segoe UI",
                 12.5,
                 500,
@@ -978,7 +1002,7 @@ pub fn paint_browser_chrome(
         let w = painter.width as f32;
         let bar_w = w * 0.28;
         let pos = ((state.anim_phase * 0.9).fract()) * (w + bar_w) - bar_w;
-        painter.fill_rect(pos, CHROME_TOP_H - 2.5, bar_w, 2.5, pal.accent);
+        painter.fill_rect(pos, layout.webpage_viewport.y - 2.5, bar_w, 2.5, pal.accent);
     }
 
     // 7. Custom Vertical Scrollbar
@@ -990,8 +1014,8 @@ pub fn paint_browser_chrome(
         sb_track.height,
         pal.omnibox_bg,
     );
-    if let Some(lt) = &active.layout {
-        let total_h = (lt.content_height * active.zoom).max(sb_track.height);
+    if let Some(content_height) = active.page_height() {
+        let total_h = (content_height * active.zoom).max(sb_track.height);
         if total_h > sb_track.height + 1.0 {
             let ratio = sb_track.height / total_h;
             let thumb_h = (sb_track.height * ratio).clamp(28.0, sb_track.height);
@@ -1054,13 +1078,13 @@ pub fn paint_browser_chrome(
             &pal,
         );
 
-        let count_str = if active.search_matches.is_empty() {
+        let count_str = if active.find_count() == 0 {
             String::from("0 / 0")
         } else {
             format!(
                 "{} / {}",
                 active.active_match.unwrap_or(0) + 1,
-                active.search_matches.len()
+                active.find_count()
             )
         };
         painter.draw_text(
@@ -1109,7 +1133,9 @@ pub fn paint_browser_chrome(
     }
 
     // 10. Floating Hovered Link Preview Pill (bottom-left)
-    if let Some(link) = &active.hovered_link {
+    if let Some(raw) = &active.hovered_link {
+        let preview = address::preview(raw, fonts, (layout.webpage_viewport.width - 32.).max(1.));
+        let link = preview.as_str();
         let tw = fonts
             .measure_text(link, "Segoe UI", 12.0, 400, false, 0.0)
             .min(layout.webpage_viewport.width - 32.0);
@@ -1180,30 +1206,19 @@ pub fn paint_browser_chrome(
                 );
             }
             if let Some((title, url)) = state.suggestions.get(i) {
-                painter.push_clip(row_r.x + 10.0, row_r.y, row_r.width - 20.0, row_r.height);
-                let title_w = painter.draw_text(
-                    fonts,
-                    row_r.x + 12.0,
-                    row_r.y + 20.5,
-                    title,
-                    "Segoe UI",
-                    12.5,
-                    600,
-                    false,
-                    0.0,
-                    pal.text,
-                );
+                let room = (row_r.width - 24.).max(0.);
+                let caption = fonts.measure_text(title,"Segoe UI",12.5,600,false,0.).min(room * 0.42);
+                let preview = address::preview(url, fonts, (room - caption - 10.).max(1.));
+                painter.push_clip(row_r.x + 12., row_r.y, caption, row_r.height);
                 painter.draw_text(
-                    fonts,
-                    row_r.x + 22.0 + title_w,
-                    row_r.y + 20.5,
-                    url,
-                    "Segoe UI",
-                    12.0,
-                    400,
-                    false,
-                    0.0,
-                    pal.muted,
+                    fonts, row_r.x + 12., row_r.y + 20.5, title,
+                    "Segoe UI", 12.5, 600, false, 0., pal.text,
+                );
+                painter.pop_clip();
+                painter.push_clip(row_r.x + 22. + caption, row_r.y, (room - caption - 10.).max(1.), row_r.height);
+                painter.draw_text(
+                    fonts, row_r.x + 22. + caption, row_r.y + 20.5, &preview,
+                    "Segoe UI", 12., 400, false, 0., pal.muted,
                 );
                 painter.pop_clip();
             }
@@ -1211,119 +1226,12 @@ pub fn paint_browser_chrome(
     }
 
     // 12. Floating Site Security, Cookie & HTTP Cache Popup (Lock Icon Click)
-    if state.show_site_info && layout.site_info_rect.width > 0.0 {
-        let sr = layout.site_info_rect;
-        painter.draw_box_shadow(sr.x, sr.y, sr.width, sr.height, [12.0; 4], 0.0, 8.0, 22.0, 0.0, [0, 0, 0, 125]);
-        painter.fill_rounded_rect(sr.x, sr.y, sr.width, sr.height, [12.0; 4], pal.toolbar_bg);
-        painter.stroke_rounded_border(sr.x, sr.y, sr.width, sr.height, [12.0; 4], [1.2; 4], [pal.border; 4]);
-
-        let sec_title = if active.url.is_https() {
-            "Защищённое соединение (HTTPS)"
-        } else if active.url.scheme == "about" {
-            "Внутренняя страница Ferrum"
-        } else {
-            "Незащищённое соединение (HTTP)"
-        };
-        let sec_col = if active.url.is_https() {
-            pal.ok_green
-        } else if active.url.scheme == "about" {
-            pal.accent
-        } else {
-            [245, 158, 11, 255]
-        };
-        painter.draw_text(fonts, sr.x + 14.0, sr.y + 24.0, sec_title, "Segoe UI", 13.5, 700, false, 0.0, sec_col);
-
-        let tls_line = format!(
-            "TLS: {}",
-            active.tls_info.as_deref().unwrap_or(if active.url.is_https() { "TLS 1.2/1.3 (OCSP/CRL OK)" } else { "—" })
-        );
-        let cookies_host = active.http.cookies.count_for_url(&active.url);
-        let cookies_all = active.http.cookies.total_count();
-        let cache_stats = active.http.cache.stats();
-        let csp_str = if active.csp.is_some() { "Активна (Enforced)" } else { "Не задана" };
-        let lines = [
-            tls_line,
-            format!("Origin: {}", active.url.origin()),
-            format!("Cookies: {cookies_host} (сайт) / {cookies_all} (всего)"),
-            format!(
-                "HTTP Кэш: {} записей ({:.0} КБ) | CSP: {csp_str}",
-                cache_stats.entries,
-                cache_stats.total_bytes as f32 / 1024.0
-            ),
-        ];
-        painter.push_clip(sr.x + 12.0, sr.y + 32.0, sr.width - 24.0, 96.0);
-        for (i, line) in lines.iter().enumerate() {
-            painter.draw_text(
-                fonts,
-                sr.x + 14.0,
-                sr.y + 48.0 + (i as f32) * 20.0,
-                line,
-                "Segoe UI",
-                12.0,
-                400,
-                false,
-                0.0,
-                pal.muted,
-            );
-        }
-        painter.pop_clip();
-
-        let cb = layout.site_info_clear_btn;
-        let hov = cb.contains(mx, my);
-        painter.fill_rounded_rect(
-            cb.x,
-            cb.y,
-            cb.width,
-            cb.height,
-            [7.0; 4],
-            if hov { pal.accent } else { pal.btn_hover },
-        );
-        let lbl = "Очистить HTTP-кэш и все куки";
-        let tw = fonts.measure_text(lbl, "Segoe UI", 12.0, 600, false, 0.0);
-        painter.draw_text(
-            fonts,
-            cb.x + (cb.width - tw) * 0.5,
-            cb.y + 18.5,
-            lbl,
-            "Segoe UI",
-            12.0,
-            600,
-            false,
-            0.0,
-            if hov { [255, 255, 255, 255] } else { pal.text },
-        );
+    if state.show_site_info && let Some(panel)=state.panel {
+        site_info::paint(painter,fonts,layout,&state,panel,&pal);
     }
 
-    // 13. Floating Right-Click Context Menu
-    if let Some(cm) = state.context_menu
-        && layout.context_menu_rect.width > 0.0
-    {
-        let mr = layout.context_menu_rect;
-        painter.draw_box_shadow(mr.x, mr.y, mr.width, mr.height, [10.0; 4], 0.0, 6.0, 18.0, 0.0, [0, 0, 0, 125]);
-        painter.fill_rounded_rect(mr.x, mr.y, mr.width, mr.height, [10.0; 4], pal.toolbar_bg);
-        painter.stroke_rounded_border(mr.x, mr.y, mr.width, mr.height, [10.0; 4], [1.0; 4], [pal.border; 4]);
-
-        for (i, (row_r, _)) in layout.context_menu_rows.iter().enumerate() {
-            if row_r.contains(mx, my) {
-                painter.fill_rounded_rect(row_r.x, row_r.y, row_r.width, row_r.height, [6.0; 4], pal.btn_hover);
-            }
-            if let Some((label, _)) = cm.items.get(i) {
-                painter.push_clip(row_r.x + 6.0, row_r.y, (row_r.width - 12.0).max(8.0), row_r.height);
-                painter.draw_text(
-                    fonts,
-                    row_r.x + 10.0,
-                    row_r.y + 19.0,
-                    label,
-                    "Segoe UI",
-                    12.5,
-                    500,
-                    false,
-                    0.0,
-                    pal.text,
-                );
-                painter.pop_clip();
-            }
-        }
+    if let Some(cm) = state.context_menu {
+        menu::paint(painter, fonts, cm, layout, &pal, (mx, my));
     }
 }
 
@@ -1338,6 +1246,9 @@ fn draw_icon_btn(
     my: f32,
     pal: &UiPalette,
 ) {
+    if r.width <= 0. || r.height <= 0. {
+        return;
+    }
     if toggled {
         painter.fill_rounded_rect(r.x, r.y, r.width, r.height, [8.0; 4], pal.selection_bg);
     } else if enabled && r.contains(mx, my) {
@@ -1381,13 +1292,21 @@ fn draw_text_input(
     let (asc, _) = fonts.font_vertical_metrics("Segoe UI", font_size, 400, false);
     let base_y = rect.y + ((rect.height - font_size) * 0.5).max(0.0) + asc;
 
-    let positions = fonts.char_x_positions(&input.text, "Segoe UI", font_size, 400, false, 0.0);
-    let caret_px = positions.get(input.cursor).copied().unwrap_or(0.0);
-    let scroll_x = if focused && caret_px > rect.width - 12.0 {
-        caret_px - (rect.width - 12.0)
+    let positions = if focused {
+        fonts.char_x_positions(&input.text, "Segoe UI", font_size, 400, false, 0.0)
     } else {
-        0.0
+        Vec::new()
     };
+    let caret_px = positions.get(input.cursor).copied().unwrap_or(0.0);
+    let show_start = input.anchor == 0 && input.cursor + 1 == positions.len();
+    let scroll_x = if !focused || show_start {
+        0.
+    } else {
+        let visible = (rect.width - 4.).max(1.);
+        let max_offset = (positions.last().copied().unwrap_or_default() - visible).max(0.);
+        input.viewport_x.get().max(caret_px-visible).min(caret_px).clamp(0.,max_offset)
+    };
+    input.viewport_x.set(scroll_x);
 
     if focused
         && let Some((s, e)) = input.selection_range()
@@ -1422,7 +1341,9 @@ fn draw_text_input(
             fonts,
             rect.x - scroll_x,
             base_y,
-            &input.text,
+            if !focused && input.text.len()>4096 {
+                &input.text[..input.text.floor_char_boundary(4096)]
+            } else { &input.text },
             "Segoe UI",
             font_size,
             400,
@@ -1493,79 +1414,41 @@ fn paint_devtools_panel(
     let body_h = (dr.height - 44.0).max(40.0);
     painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
 
+    let info = tab.inspector(state.devtools_tab);
     match state.devtools_tab {
         DevToolsTab::Elements => {
             let mut y = body_y + 14.0;
-            if let Some(doc) = tab.doc() {
-                if let Some(html_id) = doc.document_element() {
-                    draw_dom_tree_preview(painter, fonts, doc, html_id, 0, dr.x + 10.0, &mut y, body_y + body_h - 110.0, pal);
-                }
-
-                // Bottom sub-pane: Computed Style of hovered or body element
+            for (depth, element, text) in &info.rows {
+                if y > body_y + body_h - 110.0 {break;}
+                let (size,weight,color) = if *element {(11.5,600,pal.accent)} else {(11.,400,pal.muted)};
+                painter.draw_text(
+                    fonts, dr.x + 10. + *depth as f32 * 12., y, text,
+                    "Consolas", size, weight, false, 0., color,
+                );
+                y += if *element {15.5} else {15.};
+            }
+            if let Some(tag) = &info.node {
                 let inspect_y = dr.y + dr.height - 108.0;
-                painter.fill_rect(dr.x + 8.0, inspect_y, dr.width - 16.0, 1.0, pal.border);
-                let target_id = tab
-                    .inspected_node
-                    .or_else(|| tab.interaction.hovered.iter().copied().max_by_key(|n| n.0))
-                    .or_else(|| doc.body());
-                if let Some(nid) = target_id {
-                    let tag_desc = if let Some(el) = doc.as_element(nid) {
-                        match &el.id {
-                            Some(id) => format!("<{}#{id}>", el.tag_name),
-                            None => format!("<{}>", el.tag_name),
-                        }
-                    } else {
-                        String::from("node")
-                    };
+                painter.fill_rect(dr.x + 8., inspect_y, dr.width - 16., 1., pal.border);
+                painter.draw_text(
+                    fonts, dr.x + 10., inspect_y + 18., &format!("Computed CSS: {tag}"),
+                    "Consolas", 12., 700, false, 0., pal.accent,
+                );
+                for (i, line) in info.computed.iter().enumerate() {
                     painter.draw_text(
-                        fonts,
-                        dr.x + 10.0,
-                        inspect_y + 18.0,
-                        &format!("Computed CSS: {tag_desc}"),
-                        "Consolas",
-                        12.0,
-                        700,
-                        false,
-                        0.0,
-                        pal.accent,
+                        fonts, dr.x + 10., inspect_y + 36. + i as f32 * 16.5, line,
+                        "Consolas", 11.5, 400, false, 0., pal.muted,
                     );
-                    if let Some(st) = tab.styles.get(&nid) {
-                        let rect = tab
-                            .layout
-                            .as_ref()
-                            .and_then(|l| l.node_bounds.get(&nid).copied())
-                            .unwrap_or_default();
-                        let lines = [
-                            format!("display: {:?} | pos: {:?}", st.display, st.position),
-                            format!("box: {:.0} × {:.0} px @ ({:.0}, {:.0})", rect.width, rect.height, rect.x, rect.y),
-                            format!("font: {:.1}px {} (w:{})", st.font_size, st.font_family, st.font_weight),
-                            format!("color: rgba({},{},{},{})", st.color.r, st.color.g, st.color.b, st.color.a),
-                        ];
-                        for (li, l) in lines.iter().enumerate() {
-                            painter.draw_text(
-                                fonts,
-                                dr.x + 10.0,
-                                inspect_y + 36.0 + (li as f32) * 16.5,
-                                l,
-                                "Consolas",
-                                11.5,
-                                400,
-                                false,
-                                0.0,
-                                pal.muted,
-                            );
-                        }
-                    }
                 }
             }
         }
         DevToolsTab::Console => {
             let log_area_bottom = layout.devtools_repl_rect.y - 8.0;
             let mut y = body_y + 14.0;
-            if let Some(js) = &tab.js {
+            if !info.console.is_empty() {
                 let max_rows = ((log_area_bottom - body_y) / 17.0).floor().max(1.0) as usize;
-                let skip = js.console.len().saturating_sub(max_rows);
-                for entry in js.console.iter().skip(skip) {
+                let skip = info.console.len().saturating_sub(max_rows);
+                for entry in info.console.iter().skip(skip) {
                     let col = match entry.level {
                         LogLevel::Error => [239, 68, 68, 255],
                         LogLevel::Warn => [245, 158, 11, 255],
@@ -1634,7 +1517,7 @@ fn paint_devtools_panel(
         }
         DevToolsTab::Network => {
             let mut y = body_y + 14.0;
-            for entry in tab.net_logs.iter().rev().take(28) {
+            for entry in info.network.iter().rev().take(28) {
                 let status_col = if entry.status == 0 || entry.status >= 400 {
                     [239, 68, 68, 255]
                 } else {
@@ -1693,70 +1576,4 @@ fn paint_devtools_panel(
     }
 
     painter.pop_clip();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_dom_tree_preview(
-    painter: &mut Painter,
-    fonts: &mut FontSystem,
-    doc: &ferrum_html::Document,
-    nid: NodeId,
-    depth: usize,
-    base_x: f32,
-    y: &mut f32,
-    max_y: f32,
-    pal: &UiPalette,
-) {
-    if *y > max_y || depth > 9 {
-        return;
-    }
-    let indent = base_x + (depth as f32) * 12.0;
-    match &doc.nodes[nid.0].kind {
-        NodeKind::Element(el) => {
-            let mut label = format!("<{}", el.tag_name);
-            if let Some(id) = &el.id {
-                label.push_str(&format!(" id=\"{id}\""));
-            }
-            if !el.classes.is_empty() {
-                label.push_str(&format!(" class=\"{}\"", el.classes.join(" ")));
-            }
-            label.push('>');
-            painter.draw_text(
-                fonts,
-                indent,
-                *y,
-                &label,
-                "Consolas",
-                11.5,
-                600,
-                false,
-                0.0,
-                pal.accent,
-            );
-            *y += 15.5;
-            for c in doc.children(nid) {
-                draw_dom_tree_preview(painter, fonts, doc, c, depth + 1, base_x, y, max_y, pal);
-            }
-        }
-        NodeKind::Text(t) => {
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                let snippet: String = trimmed.chars().take(38).collect();
-                painter.draw_text(
-                    fonts,
-                    indent,
-                    *y,
-                    &format!("\"{snippet}\""),
-                    "Consolas",
-                    11.0,
-                    400,
-                    false,
-                    0.0,
-                    pal.muted,
-                );
-                *y += 15.0;
-            }
-        }
-        _ => {}
-    }
 }

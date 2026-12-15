@@ -1,0 +1,1974 @@
+//! Each desktop tab owns its DOM, interpreter, images, font state and frame
+//! buffers in one renderer. The window only owns a small presentation
+//! state and forwards input. No JS object, Rc, or borrowed pixel span crosses
+//! this boundary. Headless embedders can still drive a local Tab directly.
+use super::{inspector::Inspector, *};
+use crate::ui::DevToolsTab;
+use ferrum_js::Interrupt;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const MAX_INPUT: usize = 1024;
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+mod command;
+#[cfg(windows)]
+pub(super) mod process;
+#[cfg(any(windows, test))]
+mod surface;
+#[cfg(windows)]
+mod wire;
+pub(super) use command::Command;
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    w: u32,
+    h: u32,
+    dark: bool,
+    caret: bool,
+    visible: bool,
+    focused: bool,
+    panel: Option<DevToolsTab>,
+    gpu_video: bool,
+}
+
+enum Input {
+    Task(Command),
+    Move(Rect, f32, f32, Modifiers),
+    Wheel(Rect, f32, f32, f32, f32),
+    Scroll(f32),
+    Leave,
+}
+impl Input {
+    fn transient(&self) -> bool {
+        matches!(self, Self::Move(..) | Self::Scroll(..) | Self::Wheel(..))
+    }
+}
+
+#[cfg(windows)]
+struct ShmLease {
+    region: Arc<ferrum_platform::shm::ShmBrokerRegion>,
+    kind: u8,
+    shm_id: u32,
+    slot: u8,
+    release_pipe: std::sync::Weak<Pipe>,
+}
+#[cfg(windows)]
+impl ShmLease {
+    fn new(
+        region: Arc<ferrum_platform::shm::ShmBrokerRegion>,
+        kind: u8,
+        shm_id: u32,
+        slot: u8,
+        release_pipe: std::sync::Weak<Pipe>,
+    ) -> Self {
+        Self {
+            region,
+            kind,
+            shm_id,
+            slot,
+            release_pipe,
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for ShmLease {
+    fn drop(&mut self) {
+        if let Some(pipe) = self.release_pipe.upgrade() {
+            pipe.release_shm_slot(self.kind, self.shm_id, self.slot);
+        }
+    }
+}
+
+enum FramePixels {
+    Owned(Vec<u32>),
+    #[cfg(windows)]
+    Shm(ShmLease),
+}
+impl Default for FramePixels {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+#[derive(Default)]
+struct Frame {
+    pixels: FramePixels,
+    w: u32,
+    h: u32,
+    seq: u64,
+    dirty_y0: u32,
+    dirty_y1: u32,
+}
+impl Frame {
+    #[cfg(test)]
+    pub(super) fn from_owned(w: u32, h: u32, pixels: Vec<u32>, seq: u64) -> Self {
+        Self {
+            pixels: FramePixels::Owned(pixels),
+            w,
+            h,
+            seq,
+            dirty_y0: 0,
+            dirty_y1: h,
+        }
+    }
+    pub(super) fn from_owned_dirty(
+        w: u32,
+        h: u32,
+        pixels: Vec<u32>,
+        seq: u64,
+        dirty_y0: u32,
+        dirty_y1: u32,
+    ) -> Self {
+        Self {
+            pixels: FramePixels::Owned(pixels),
+            w,
+            h,
+            seq,
+            dirty_y0: dirty_y0.min(h),
+            dirty_y1: dirty_y1.min(h),
+        }
+    }
+    #[cfg(windows)]
+    pub(super) fn from_shm(
+        lease: ShmLease,
+        w: u32,
+        h: u32,
+        seq: u64,
+        dirty_y0: u32,
+        dirty_y1: u32,
+    ) -> Self {
+        Self {
+            pixels: FramePixels::Shm(lease),
+            w,
+            h,
+            seq,
+            dirty_y0: dirty_y0.min(h),
+            dirty_y1: dirty_y1.min(h),
+        }
+    }
+    pub(super) fn pixels_slice(&self) -> &[u32] {
+        match &self.pixels {
+            FramePixels::Owned(v) => v.as_slice(),
+            #[cfg(windows)]
+            FramePixels::Shm(lease) => {
+                let count = (self.w as usize).saturating_mul(self.h as usize);
+                lease
+                    .region
+                    .slot_pixels_u32(lease.slot as usize, count)
+                    .unwrap_or(&[])
+            }
+        }
+    }
+    pub(super) fn pixels_vec_mut(&mut self) -> Option<&mut Vec<u32>> {
+        match &mut self.pixels {
+            FramePixels::Owned(v) => Some(v),
+            #[cfg(windows)]
+            FramePixels::Shm(_) => None,
+        }
+    }
+    pub(super) fn into_owned_pixels(self) -> Option<Vec<u32>> {
+        match self.pixels {
+            FramePixels::Owned(v) => Some(v),
+            #[cfg(windows)]
+            FramePixels::Shm(_) => None,
+        }
+    }
+    /// Use the last committed page while an asynchronous resize settles.
+    /// Anchors pixels 1:1 at the top-left without letterboxing or aspect-ratio
+    /// distortion (eliminating black top/bottom bars when toggling DevTools),
+    /// and restricts all writes to the new content rect.
+    #[cfg(test)]
+    fn present(&self, dst: &mut Painter, vp: Rect) -> bool {
+        self.present_dirty(dst, vp, None).is_some()
+    }
+    /// Copies either `[dy0, dy1)` (when `dirty_rows` is `Some` and dimensions match 1:1)
+    /// or the full viewport rect into `dst`, returning the modified window row span `(y0, y1)`.
+    fn present_dirty(
+        &self,
+        dst: &mut Painter,
+        vp: Rect,
+        dirty_rows: Option<(u32, u32)>,
+    ) -> Option<(u32, u32)> {
+        let (x, y) = (vp.x.round() as usize, vp.y.round() as usize);
+        let (w, h) = (vp.width.round() as usize, vp.height.round() as usize);
+        let stride = dst.width as usize;
+        if self.w == 0
+            || self.h == 0
+            || w == 0
+            || h == 0
+            || x.saturating_add(w) > stride
+            || y.saturating_add(h) > dst.height as usize
+        {
+            return None;
+        }
+        let (old_w, old_h) = (self.w as usize, self.h as usize);
+        let src_pixels = self.pixels_slice();
+        if src_pixels.len() < old_w.saturating_mul(old_h) {
+            return None;
+        }
+        if (old_w, old_h) == (w, h) {
+            let (row0, row1) = match dirty_rows {
+                Some((r0, r1)) => ((r0 as usize).min(h), (r1 as usize).min(h)),
+                None => (0, h),
+            };
+            if row1 > row0 {
+                let rows = row1 - row0;
+                let dst_slice = &mut dst.pixels[(y + row0) * stride..(y + row1) * stride];
+                if rows.saturating_mul(w) >= 400_000 {
+                    crate::tab::pool::TabPool::global().parallel_bands_mut(
+                        dst_slice,
+                        stride,
+                        400_000,
+                        |band_row, band_dst| {
+                            let src_band = &src_pixels[(row0 + band_row) * w..];
+                            for (src, row) in src_band
+                                .chunks_exact(w)
+                                .zip(band_dst.chunks_exact_mut(stride))
+                            {
+                                row[x..x + w].copy_from_slice(src);
+                            }
+                        },
+                    );
+                } else {
+                    let src_start = row0 * w;
+                    let src_end = row1 * w;
+                    for (src, row) in src_pixels[src_start..src_end]
+                        .chunks_exact(w)
+                        .zip(dst_slice.chunks_exact_mut(stride))
+                    {
+                        row[x..x + w].copy_from_slice(src);
+                    }
+                }
+            }
+            return Some(((y + row0) as u32, (y + row1) as u32));
+        }
+        let copy_w = old_w.min(w);
+        let copy_h = old_h.min(h);
+        for (src, row) in src_pixels
+            .chunks_exact(old_w)
+            .take(copy_h)
+            .zip(dst.pixels[y * stride..].chunks_exact_mut(stride))
+        {
+            row[x..x + copy_w].copy_from_slice(&src[..copy_w]);
+            if copy_w < w {
+                let edge = src[old_w - 1];
+                row[x + copy_w..x + w].fill(edge);
+            }
+        }
+        if copy_h < h {
+            let fill_px = src_pixels[(copy_h - 1) * old_w + (old_w - 1)];
+            for row in dst.pixels[(y + copy_h) * stride..(y + h) * stride].chunks_exact_mut(stride)
+            {
+                row[x..x + w].fill(fill_px);
+            }
+        }
+        Some((y as u32, (y + h) as u32))
+    }
+}
+
+#[derive(Clone)]
+enum VideoPlanes {
+    Owned(ferrum_platform::Nv12Frame),
+    #[cfg(windows)]
+    Shm {
+        lease: Arc<ShmLease>,
+        width: u32,
+        height: u32,
+        stride_y: u32,
+        stride_uv: u32,
+        y_len: usize,
+        uv_offset: usize,
+        uv_len: usize,
+        bt709: bool,
+        full_range: bool,
+        serial: u64,
+    },
+}
+
+#[derive(Clone)]
+struct VideoLayer {
+    dst_rect: Rect,
+    clip_rect: Rect,
+    planes: VideoPlanes,
+}
+
+impl VideoLayer {
+    /// Translates viewport-local video coordinates into window coordinates and
+    /// strictly intersects `clip_rect` with `vp` so a renderer can never paint
+    /// video pixels over trusted browser chrome.
+    fn as_gpu_overlay(&self, vp: Rect) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+        let clip_x0 = (vp.x + self.clip_rect.x).max(vp.x);
+        let clip_y0 = (vp.y + self.clip_rect.y).max(vp.y);
+        let clip_x1 = (vp.x + self.clip_rect.x + self.clip_rect.width).min(vp.x + vp.width);
+        let clip_y1 = (vp.y + self.clip_rect.y + self.clip_rect.height).min(vp.y + vp.height);
+        if clip_x1 <= clip_x0 + 0.5 || clip_y1 <= clip_y0 + 0.5 {
+            return None;
+        }
+        let dst_rect = ferrum_platform::VideoRect {
+            x: vp.x + self.dst_rect.x,
+            y: vp.y + self.dst_rect.y,
+            width: self.dst_rect.width,
+            height: self.dst_rect.height,
+        };
+        let clip_rect = ferrum_platform::VideoRect {
+            x: clip_x0,
+            y: clip_y0,
+            width: clip_x1 - clip_x0,
+            height: clip_y1 - clip_y0,
+        };
+        match &self.planes {
+            VideoPlanes::Owned(nv12) => Some(ferrum_platform::GpuVideoOverlay {
+                dst_rect,
+                clip_rect,
+                src_w: nv12.width,
+                src_h: nv12.height,
+                stride_y: nv12.stride_y,
+                stride_uv: nv12.stride_uv,
+                bt709: nv12.bt709,
+                full_range: nv12.full_range,
+                serial: nv12.serial,
+                y_plane: nv12.y_plane()?,
+                uv_plane: nv12.uv_plane()?,
+            }),
+            #[cfg(windows)]
+            VideoPlanes::Shm {
+                lease,
+                width,
+                height,
+                stride_y,
+                stride_uv,
+                y_len,
+                uv_offset,
+                uv_len,
+                bt709,
+                full_range,
+                serial,
+            } => {
+                let slot = lease.slot as usize;
+                let y_plane = lease.region.slot_slice(slot, 0, *y_len)?;
+                let uv_plane = lease.region.slot_slice(slot, *uv_offset, *uv_len)?;
+                Some(ferrum_platform::GpuVideoOverlay {
+                    dst_rect,
+                    clip_rect,
+                    src_w: *width,
+                    src_h: *height,
+                    stride_y: *stride_y,
+                    stride_uv: *stride_uv,
+                    bt709: *bt709,
+                    full_range: *full_range,
+                    serial: *serial,
+                    y_plane,
+                    uv_plane,
+                })
+            }
+        }
+    }
+}
+
+struct Status {
+    title: String,
+    url: Url,
+    base: Url,
+    tls: Option<String>,
+    version: Option<ferrum_net::HttpVersion>,
+    from_cache: bool,
+    has_csp: bool,
+    generation: u64,
+    back: bool,
+    forward: bool,
+    loading: bool,
+    busy: bool,
+    height: Option<f32>,
+    scroll: (f32, f32),
+    zoom: f32,
+    focused: Option<usize>,
+    top_layer: Option<usize>,
+    link: Option<String>,
+    selected: bool,
+    matches: usize,
+    active_match: Option<usize>,
+}
+impl Status {
+    fn new(tab: &Tab) -> Self {
+        Self {
+            title: tab.title.chars().take(4096).collect(),
+            url: tab.url.clone(),
+            base: tab.resolve_base_url.clone(),
+            tls: tab.tls_info.clone(),
+            version: tab.http_version,
+            from_cache: tab.loaded_from_cache,
+            has_csp: tab.csp.is_some(),
+            generation: tab.nav_generation,
+            back: tab.can_go_back(),
+            forward: tab.can_go_forward(),
+            loading: tab.is_loading(),
+            busy: tab.has_active_work(),
+            height: tab.page_height(),
+            scroll: (tab.scroll_x, tab.scroll_y),
+            zoom: tab.zoom,
+            focused: tab.interaction.focused.map(|n| n.0),
+            top_layer: tab.fullscreen_element().map(|n| n.0),
+            link: tab.hovered_link.clone(),
+            selected: !tab.selected_text.is_empty(),
+            matches: tab.search_matches.len(),
+            active_match: tab.active_match,
+        }
+    }
+}
+struct Cursor {
+    x: f32,
+    y: f32,
+    icon: CursorIcon,
+    hit: Option<HitResult>,
+}
+struct Work {
+    view: View,
+    input: VecDeque<Input>,
+    version: u64,
+    serial: u64,
+}
+#[derive(Default)]
+struct Output {
+    status: Option<Status>,
+    frame: Option<Frame>,
+    video: Option<Option<VideoLayer>>,
+    icon: Option<Option<RgbaImage>>,
+    pointer: Option<Cursor>,
+    inspector: Option<Inspector>,
+    opened: VecDeque<(Url, bool)>,
+    ack: u64,
+}
+struct State {
+    tick: bool,
+    closed: bool,
+    failed: bool,
+    #[cfg(windows)]
+    process: Option<std::sync::Weak<ferrum_platform::sandbox::Process>>,
+    #[cfg(windows)]
+    next_document: Option<process::Navigation>,
+    #[cfg(windows)]
+    starting: Option<Instant>,
+    #[cfg(windows)]
+    shm_releases: Vec<(u8, u32, u8)>,
+    #[cfg(windows)]
+    request_video_shm_bytes: u32,
+    view: View,
+    serial: u64,
+    input: VecDeque<Input>,
+    spare: Vec<u32>,
+    spare_meta: (u64, u32, u32),
+    output: Output,
+}
+impl State {
+    fn enqueue(&mut self, input: Input) {
+        if let Some(last) = self.input.back_mut() {
+            match (last, &input) {
+                (Input::Move(..), Input::Move(..)) | (Input::Scroll(..), Input::Scroll(..)) => {
+                    self.input.pop_back();
+                }
+                (Input::Wheel(_, x, y, dx, dy), Input::Wheel(_, nx, ny, ndx, ndy))
+                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 =>
+                {
+                    *x = *nx;
+                    *y = *ny;
+                    *dx += ndx;
+                    *dy += ndy;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.input.len() >= MAX_INPUT {
+            if let Some(i) = self.input.iter().position(Input::transient) {
+                self.input.remove(i);
+            } else {
+                return;
+            }
+        }
+        self.input.push_back(input);
+    }
+}
+struct Pipe {
+    state: Mutex<State>,
+    wake: Condvar,
+    interrupt: Interrupt,
+    ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
+}
+impl Pipe {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn new(view: View) -> Arc<Self> {
+        Self::with_waker(view, Arc::default())
+    }
+    fn with_waker(view: View, ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>) -> Arc<Self> {
+        Arc::new(Self {
+            interrupt: Interrupt::default(),
+            wake: Condvar::new(),
+            ui_wake,
+            state: Mutex::new(State {
+                tick: false,
+                closed: false,
+                failed: false,
+                #[cfg(windows)]
+                process: None,
+                #[cfg(windows)]
+                next_document: None,
+                #[cfg(windows)]
+                starting: None,
+                #[cfg(windows)]
+                shm_releases: Vec::new(),
+                #[cfg(windows)]
+                request_video_shm_bytes: 0,
+                serial: 0,
+                view,
+                input: VecDeque::new(),
+                spare: Vec::new(),
+                spare_meta: (0, 0, 0),
+                output: Output::default(),
+            }),
+        })
+    }
+    #[inline]
+    fn wake_ui(&self) {
+        if let Some(waker) = self.ui_wake.get() {
+            waker.wake();
+        }
+    }
+    fn work(&self) -> Option<Work> {
+        let mut state = self.lock();
+        while !state.closed && !state.tick && state.input.is_empty() {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.closed {
+            return None;
+        }
+        #[cfg(windows)]
+        if state.next_document.is_some() {
+            return None;
+        }
+        state.tick = false;
+        Some(Work {
+            view: state.view,
+            input: std::mem::take(&mut state.input),
+            version: self.interrupt.version(),
+            serial: state.serial,
+        })
+    }
+    #[cfg(windows)]
+    fn release_shm_slot(&self, kind: u8, shm_id: u32, slot: u8) {
+        let mut state = self.lock();
+        if !state.closed && state.shm_releases.len() < 256 {
+            state.shm_releases.push((kind, shm_id, slot));
+            self.wake.notify_one();
+        }
+    }
+    #[cfg(windows)]
+    fn request_video_shm(&self, needed_bytes: u32) {
+        let mut state = self.lock();
+        if !state.closed && needed_bytes > state.request_video_shm_bytes {
+            state.request_video_shm_bytes = needed_bytes;
+            self.wake.notify_one();
+        }
+    }
+    #[cfg(windows)]
+    fn next_supervisor_event(&self) -> Option<SupervisorEvent> {
+        let mut state = self.lock();
+        while !state.closed
+            && state.next_document.is_none()
+            && !state.tick
+            && state.input.is_empty()
+            && state.shm_releases.is_empty()
+            && state.request_video_shm_bytes == 0
+        {
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.closed || state.next_document.is_some() {
+            return None;
+        }
+        let shm_releases = std::mem::take(&mut state.shm_releases);
+        let request_video_shm_bytes = std::mem::take(&mut state.request_video_shm_bytes);
+        let work = if state.tick || !state.input.is_empty() {
+            state.tick = false;
+            Some(Work {
+                view: state.view,
+                input: std::mem::take(&mut state.input),
+                version: self.interrupt.version(),
+                serial: state.serial,
+            })
+        } else {
+            None
+        };
+        Some(SupervisorEvent {
+            work,
+            shm_releases,
+            request_video_shm_bytes,
+        })
+    }
+    fn stop(&self) {
+        let mut state = self.lock();
+        if !state.closed {
+            state.closed = true;
+            #[cfg(windows)]
+            if let Some(process) = state.process.take().and_then(|p| p.upgrade()) {
+                process.stop();
+            }
+            self.interrupt.cancel();
+            self.wake.notify_one();
+        }
+    }
+}
+
+#[cfg(windows)]
+struct SupervisorEvent {
+    work: Option<Work>,
+    shm_releases: Vec<(u8, u32, u8)>,
+    request_video_shm_bytes: u32,
+}
+
+pub(super) struct Client {
+    pipe: Arc<Pipe>,
+    thread: Option<JoinHandle<()>>,
+    frame: Option<Frame>,
+    video: Option<VideoLayer>,
+    video_dirty: bool,
+    pending_dirty_rows: Option<(u32, u32)>,
+    pointer: Option<Cursor>,
+    pub(super) inspector: Inspector,
+    pub(super) height: Option<f32>,
+    pub(super) top_layer: Option<NodeId>,
+    pub(super) matches: usize,
+    pub(super) back: bool,
+    pub(super) forward: bool,
+    pub(super) has_csp: bool,
+    pub(super) selected: bool,
+    busy: bool,
+    suppress_fullscreen: u64,
+    ack: u64,
+    last_tick: Instant,
+    opened: VecDeque<(Url, bool)>,
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.pipe.stop();
+    }
+}
+
+impl Client {
+    fn send(&self, input: Input) {
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(input);
+        state.serial = state.serial.wrapping_add(1);
+        self.pipe.wake.notify_one();
+    }
+    pub(super) fn post(&self, command: Command) {
+        self.send(Input::Task(command));
+    }
+    pub(super) fn navigate(&mut self, command: Command) {
+        let old_output = {
+            let mut state = self.pipe.lock();
+            self.pipe.interrupt.cancel();
+            state.input.clear();
+            state.input.push_back(Input::Task(command));
+            state.serial = state.serial.wrapping_add(1);
+            let old_out = std::mem::take(&mut state.output);
+            self.pipe.wake.notify_one();
+            old_out
+        };
+        drop(old_output);
+        self.top_layer = None;
+        self.pointer = None;
+        self.video = None;
+        self.video_dirty = false;
+        self.pending_dirty_rows = None;
+        self.busy = true;
+    }
+    fn leave(&mut self) {
+        let mut state = self.pipe.lock();
+        self.top_layer = None;
+        if state.closed
+            || (self.ack < self.suppress_fullscreen && state.serial == self.suppress_fullscreen)
+        {
+            return;
+        }
+        state.input.push_back(Input::Leave);
+        state.serial = state.serial.wrapping_add(1);
+        self.suppress_fullscreen = state.serial;
+        self.pipe.wake.notify_one();
+    }
+    fn configure(&self, f: impl FnOnce(&mut View)) {
+        let mut state = self.pipe.lock();
+        let old = state.view;
+        f(&mut state.view);
+        if state.view != old {
+            state.serial = state.serial.wrapping_add(1);
+            state.tick = true;
+            self.pipe.wake.notify_one();
+        }
+    }
+    pub(super) fn viewport(&self, w: f32, h: f32, dark: bool) {
+        self.configure(|v| {
+            v.w = w.round().max(1.) as u32;
+            v.h = h.round().max(1.) as u32;
+            v.dark = dark;
+        });
+    }
+    fn retry_button(view: Rect) -> Rect {
+        Rect {
+            x: view.x + ((view.width - 430.) * 0.5).max(20.),
+            y: view.y + view.height * 0.5 + 14.,
+            width: 171.,
+            height: 40.,
+        }
+    }
+    pub(super) fn retry_hit(&self, view: Rect, x: f32, y: f32) -> bool {
+        self.thread.is_none() && Self::retry_button(view).contains(x, y)
+    }
+    pub(super) fn paint(
+        &self,
+        dst: &mut Painter,
+        fonts: &mut FontSystem,
+        vp: Rect,
+        caret: bool,
+        dark: bool,
+    ) {
+        let _ = self.paint_dirty(dst, fonts, vp, caret, dark, None);
+    }
+    pub(super) fn paint_dirty(
+        &self,
+        dst: &mut Painter,
+        fonts: &mut FontSystem,
+        vp: Rect,
+        caret: bool,
+        dark: bool,
+        dirty_rows: Option<(u32, u32)>,
+    ) -> (u32, u32) {
+        let full_span = (
+            vp.y.round().max(0.0) as u32,
+            (vp.y + vp.height).round().max(0.0) as u32,
+        );
+        if self.thread.is_none() {
+            let palette = crate::ui::UiPalette::for_theme(dark);
+            let b = Self::retry_button(vp);
+            dst.push_clip(vp.x, vp.y, vp.width, vp.height);
+            dst.fill_rect(vp.x, vp.y, vp.width, vp.height, palette.toolbar_bg);
+            dst.draw_text(
+                fonts,
+                b.x,
+                b.y - 55.,
+                "Вкладка остановлена",
+                "Segoe UI",
+                26.,
+                650,
+                false,
+                0.,
+                palette.text,
+            );
+            dst.draw_text(
+                fonts,
+                b.x,
+                b.y - 23.,
+                "Попробуйте открыть страницу снова.",
+                "Segoe UI",
+                16.,
+                400,
+                false,
+                0.,
+                palette.muted,
+            );
+            dst.fill_rounded_rect(b.x, b.y, b.width, b.height, [9.; 4], [30, 89, 205, 255]);
+            dst.draw_text(
+                fonts,
+                b.x + 18.,
+                b.y + 25.,
+                "Обновить   Ctrl+R",
+                "Segoe UI",
+                15.,
+                600,
+                false,
+                0.,
+                [255; 4],
+            );
+            dst.pop_clip();
+            return full_span;
+        }
+        self.configure(|view| {
+            view.w = vp.width.round().max(1.) as u32;
+            view.h = vp.height.round().max(1.) as u32;
+            view.caret = caret;
+            view.dark = dark;
+        });
+        if let Some(span) = self
+            .frame
+            .as_ref()
+            .and_then(|frame| frame.present_dirty(dst, vp, dirty_rows))
+        {
+            span
+        } else {
+            dst.fill_rect(
+                vp.x,
+                vp.y,
+                vp.width,
+                vp.height,
+                if dark { [15, 17, 23, 255] } else { [255; 4] },
+            );
+            full_span
+        }
+    }
+    pub(super) fn pointer(&self, x: f32, y: f32) -> Option<CursorIcon> {
+        self.pointer
+            .as_ref()
+            .filter(|p| p.x == x && p.y == y)
+            .map(|p| p.icon)
+    }
+    pub(super) fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        self.pointer
+            .as_ref()
+            .filter(|p| p.x == x && p.y == y)?
+            .hit
+            .clone()
+    }
+    pub(super) fn motion(&self, rect: Rect, x: f32, y: f32, m: Modifiers) -> CursorIcon {
+        if self.retry_hit(rect, x, y) {
+            return CursorIcon::Pointer;
+        }
+        self.send(Input::Move(rect, x, y, m));
+        self.pointer
+            .as_ref()
+            .map_or(CursorIcon::Default, |p| p.icon)
+    }
+    pub(super) fn wheel(&self, rect: Rect, x: f32, y: f32, dx: f32, dy: f32) {
+        self.send(Input::Wheel(rect, x, y, dx, dy));
+    }
+    fn receive(&mut self, tab: &mut Tab) -> TabAction {
+        #[cfg(windows)]
+        {
+            let mut state = self.pipe.lock();
+            if state
+                .starting
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(12))
+            {
+                state.starting = None;
+                state.failed = true;
+                drop(state);
+                self.pipe.stop();
+            }
+        }
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.pipe.stop();
+            let crashed = self.thread.take().unwrap().join().is_err() || self.pipe.lock().failed;
+            tab.pending_requests = 0;
+            self.busy = false;
+            self.top_layer = None;
+            if crashed {
+                let old_out = std::mem::take(&mut self.pipe.lock().output);
+                drop(old_out);
+                self.pointer = None;
+                self.inspector = Inspector::default();
+                self.has_csp = false;
+                self.back = false;
+                self.forward = false;
+                self.matches = 0;
+                self.height = None;
+                self.selected = false;
+                tab.interaction = InteractionState::default();
+                tab.loaded_from_cache = false;
+                tab.active_match = None;
+                tab.favicon = None;
+                tab.hovered_link = None;
+                self.frame = None;
+                self.video = None;
+                self.video_dirty = false;
+                self.pending_dirty_rows = None;
+                tab.title = String::from("Вкладка остановлена — перезагрузите страницу");
+                tab.tls_info = None;
+                tab.http_version = None;
+                tab.needs_repaint = true;
+                return TabAction::TitleOrUrlChanged;
+            }
+        }
+        let mut out = {
+            let mut state = self.pipe.lock();
+            if !state.closed {
+                let now = Instant::now();
+                let need_tick = if tab.is_loading() {
+                    true
+                } else if self.busy {
+                    now.duration_since(self.last_tick) >= Duration::from_millis(4)
+                } else {
+                    let interval = if state.view.visible { 100 } else { 250 };
+                    now.duration_since(self.last_tick) >= Duration::from_millis(interval)
+                };
+                if need_tick {
+                    state.tick = true;
+                    self.last_tick = now;
+                    self.pipe.wake.notify_one();
+                }
+            }
+            std::mem::take(&mut state.output)
+        };
+        self.ack = self.ack.max(out.ack);
+        self.opened.append(&mut out.opened);
+        let mut change = false;
+        if let Some(status) = out.status {
+            let navigated = tab.nav_generation != status.generation
+                || (tab.url != status.url && tab.url.origin() != status.url.origin());
+            change = navigated || tab.title != status.title || tab.url != status.url;
+            tab.needs_repaint |= change
+                || status.loading != tab.is_loading()
+                || tab.hovered_link != status.link
+                || self.top_layer != status.top_layer.map(NodeId)
+                || self.matches != status.matches
+                || tab.active_match != status.active_match;
+            if navigated {
+                self.pointer = None;
+                self.frame = None;
+                self.video = None;
+                self.video_dirty = false;
+                self.pending_dirty_rows = None;
+                tab.favicon = None;
+                self.inspector = Inspector::default();
+            }
+            tab.title = status.title;
+            tab.nav_generation = status.generation;
+            tab.url = status.url;
+            tab.resolve_base_url = status.base;
+            tab.tls_info = status.tls;
+            tab.http_version = status.version;
+            tab.loaded_from_cache = status.from_cache;
+            tab.pending_requests = usize::from(status.loading);
+            tab.interaction.focused = status.focused.map(NodeId);
+            tab.hovered_link = status.link;
+            (tab.scroll_x, tab.scroll_y) = status.scroll;
+            tab.zoom = status.zoom;
+            tab.active_match = status.active_match;
+            self.height = status.height;
+            self.busy = status.busy;
+            self.has_csp = status.has_csp;
+            self.selected = status.selected;
+            self.matches = status.matches;
+            (self.back, self.forward) = (status.back, status.forward);
+            if self.ack >= self.suppress_fullscreen {
+                self.top_layer = status.top_layer.map(NodeId);
+            }
+        }
+        if let Some(icon) = out.icon {
+            tab.favicon = icon;
+            tab.needs_repaint = true;
+            change = true;
+        }
+        if let Some(cursor) = out.pointer {
+            self.pointer = Some(cursor);
+        }
+        if let Some(inspector) = out.inspector {
+            self.inspector = inspector;
+            tab.needs_repaint = true;
+        }
+        if let Some(frame) = out.frame {
+            let new_dirty = (frame.dirty_y0, frame.dirty_y1);
+            let same_dims = self
+                .frame
+                .as_ref()
+                .is_some_and(|old| old.w == frame.w && old.h == frame.h);
+            self.pending_dirty_rows = if same_dims {
+                match self.pending_dirty_rows {
+                    Some((a, b)) => Some((a.min(new_dirty.0), b.max(new_dirty.1))),
+                    None => Some(new_dirty),
+                }
+            } else {
+                Some((0, frame.h))
+            };
+            if let Some(old) = self.frame.replace(frame) {
+                let (seq, w, h) = (old.seq, old.w, old.h);
+                if let Some(pixels) = old.into_owned_pixels() {
+                    let mut state = self.pipe.lock();
+                    state.spare_meta = (seq, w, h);
+                    state.spare = pixels;
+                }
+            }
+            tab.needs_repaint = true;
+        }
+        if let Some(video_opt) = out.video {
+            match video_opt {
+                Some(layer) => {
+                    self.video = Some(layer);
+                    self.video_dirty = true;
+                }
+                None => {
+                    if self.video.take().is_some() {
+                        tab.needs_repaint = true;
+                    }
+                    self.video_dirty = false;
+                }
+            }
+        }
+        if change {
+            TabAction::TitleOrUrlChanged
+        } else {
+            TabAction::None
+        }
+    }
+    fn active(&self) -> bool {
+        let state = self.pipe.lock();
+        !state.closed
+            && (self.busy && state.view.visible
+                || self.ack < state.serial
+                || self.video_dirty
+                || state.output.frame.is_some()
+                || state.output.video.is_some()
+                || !state.output.opened.is_empty())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct PaintSig {
+    w: u32,
+    h: u32,
+    nav_gen: u64,
+    scroll_x: u32,
+    scroll_y: u32,
+    zoom: u32,
+    elem_scroll_hash: u64,
+    caret: bool,
+    dark: bool,
+}
+
+fn paint_sig(tab: &Tab, view: View) -> PaintSig {
+    let mut elem_hash = tab.elem_scroll_y.len() as u64;
+    for (&id, &v) in &tab.elem_scroll_y {
+        let k = (id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (v.to_bits() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        elem_hash ^= k.rotate_left((id.0 & 63) as u32);
+    }
+    PaintSig {
+        w: view.w,
+        h: view.h,
+        nav_gen: tab.nav_generation,
+        scroll_x: tab.scroll_x.to_bits(),
+        scroll_y: tab.scroll_y.to_bits(),
+        zoom: tab.zoom.to_bits(),
+        elem_scroll_hash: elem_hash,
+        caret: view.caret && tab.interaction.focused.is_some(),
+        dark: view.dark,
+    }
+}
+
+fn union_opt_rect(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+    match (a, b) {
+        (None, other) | (other, None) => other,
+        (Some(r1), Some(r2)) => {
+            if r1.width <= 0.0 || r1.height <= 0.0 {
+                return Some(r2);
+            }
+            if r2.width <= 0.0 || r2.height <= 0.0 {
+                return Some(r1);
+            }
+            let x0 = r1.x.min(r2.x);
+            let y0 = r1.y.min(r2.y);
+            let x1 = (r1.x + r1.width).max(r2.x + r2.width);
+            let y1 = (r1.y + r1.height).max(r2.y + r2.height);
+            Some(Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0.0),
+                height: (y1 - y0).max(0.0),
+            })
+        }
+    }
+}
+
+struct Renderer {
+    pipe: Arc<Pipe>,
+    tab: Tab,
+    store: BrowserStorage,
+    fonts: FontSystem,
+    painter: Painter,
+    last: Option<View>,
+    icon: Option<(u64, usize)>,
+    sticky_media_activated: bool,
+    activated_gen: Option<u64>,
+    waker_attached_gen: Option<u64>,
+    clean_bufs: Vec<(usize, Option<Rect>)>,
+    last_paint_sig: PaintSig,
+    last_overlay_geom: Option<(Rect, Rect)>,
+    last_overlay_serial: Option<u64>,
+    had_video_overlay: bool,
+    /// `(player_id, dst_rect, clip_rect, serial)` for the decoupled GPU video pump.
+    #[cfg(windows)]
+    video_target: Option<(u64, Rect, Rect, u64)>,
+}
+impl Renderer {
+    fn new(
+        pipe: Arc<Pipe>,
+        id: u32,
+        url: Url,
+        http: HttpClient,
+        store: BrowserStorage,
+        initial: View,
+        user_activated: bool,
+    ) -> Self {
+        let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        tab.set_gpu_video_overlay_enabled(initial.gpu_video);
+        Self {
+            pipe,
+            tab,
+            store,
+            fonts: FontSystem::new(),
+            painter: Painter::new(1, 1),
+            last: None,
+            icon: None,
+            sticky_media_activated: user_activated,
+            activated_gen: None,
+            waker_attached_gen: None,
+            clean_bufs: Vec::new(),
+            last_paint_sig: PaintSig::default(),
+            last_overlay_geom: None,
+            last_overlay_serial: None,
+            had_video_overlay: false,
+            #[cfg(windows)]
+            video_target: None,
+        }
+    }
+    fn attach_media_waker(&mut self) {
+        if self.waker_attached_gen != Some(self.tab.nav_generation)
+            && let Some(js) = &mut self.tab.js
+        {
+            let weak = Arc::downgrade(&self.pipe);
+            js.set_media_waker(Arc::new(move || {
+                if let Some(pipe) = weak.upgrade() {
+                    let mut state = pipe.lock();
+                    if !state.closed {
+                        state.tick = true;
+                        pipe.wake.notify_one();
+                    }
+                }
+            }));
+            self.waker_attached_gen = Some(self.tab.nav_generation);
+        }
+    }
+    fn start(
+        pipe: Arc<Pipe>,
+        id: u32,
+        url: Url,
+        http: HttpClient,
+        store: BrowserStorage,
+        initial: View,
+    ) {
+        let mut page = Self::new(pipe.clone(), id, url, http, store, initial, false);
+        while let Some(work) = pipe.work() {
+            pipe.interrupt.run(work.version, || page.render(work));
+        }
+        page.store.flush_local_storage();
+    }
+    fn render(&mut self, work: Work) {
+        let Work {
+            view,
+            input,
+            version,
+            serial,
+        } = work;
+        let changed = self.last.is_none_or(|prev| {
+            let mut a = prev;
+            let mut b = view;
+            // Caret blink phase only affects pages with an actively focused control;
+            // ignore spurious blink flips so retained scroll-blit buffers stay hot!
+            if self.tab.interaction.focused.is_none() {
+                a.caret = false;
+                b.caret = false;
+            }
+            a != b
+        });
+        let mut report = changed || !input.is_empty();
+        let mut pointer = None;
+        let mut opened = VecDeque::new();
+        let tab = &mut self.tab;
+        let old = (
+            tab.nav_generation,
+            tab.is_loading(),
+            tab.fullscreen_element(),
+        );
+        let previous_busy = tab.has_active_work();
+        if changed {
+            tab.set_page_activity(view.visible, view.focused);
+            tab.set_gpu_video_overlay_enabled(view.gpu_video);
+            self.store.settings.dark_mode = view.dark;
+            tab.set_viewport(view.w as f32, view.h as f32, view.dark);
+            if view.visible {
+                tab.needs_repaint = true;
+            }
+        }
+        for command in input {
+            if version != self.pipe.interrupt.version() {
+                return;
+            }
+            if view.visible && view.focused {
+                match &command {
+                    Input::Task(Command::MouseDown(_, MouseButton::Left, ..)) => {
+                        self.sticky_media_activated = true;
+                    }
+                    Input::Task(Command::KeyDown(key, _, _, mods, _))
+                        if !mods.ctrl && !mods.alt && *key != Key::Escape =>
+                    {
+                        self.sticky_media_activated = true;
+                    }
+                    _ => {}
+                }
+            }
+            match command {
+                Input::Task(task) => match task.run(tab, &mut self.store, &mut self.fonts) {
+                    TabAction::OpenNewTab(url) => opened.push_back((url, true)),
+                    TabAction::TitleOrUrlChanged => report = true,
+                    _ => {}
+                },
+                Input::Move(rect, x, y, m) => {
+                    let (icon, hit) = tab.handle_mouse_move_with_hit(rect, x, y, m, &mut self.fonts);
+                    pointer = Some(Cursor { x, y, icon, hit });
+                }
+                Input::Wheel(rect, x, y, dx, dy) => tab.scroll_at(rect, x, y, dx, dy),
+                Input::Scroll(pos) => tab.set_scroll_position(pos),
+                Input::Leave => tab.leave_fullscreen(),
+            }
+        }
+        if version != self.pipe.interrupt.version() {
+            return;
+        }
+        if self.sticky_media_activated
+            && self.activated_gen != Some(tab.nav_generation)
+            && let Some(js) = &mut tab.js
+        {
+            js.restore_media_activation();
+            self.activated_gen = Some(tab.nav_generation);
+        }
+        self.attach_media_waker();
+        let tab = &mut self.tab;
+        match tab.tick(&mut self.store) {
+            TabAction::OpenNewTab(url) => opened.push_back((url, false)),
+            TabAction::TitleOrUrlChanged => report = true,
+            _ => {}
+        }
+        if version != self.pipe.interrupt.version() {
+            return;
+        }
+        if self.sticky_media_activated
+            && self.activated_gen != Some(tab.nav_generation)
+            && let Some(js) = &mut tab.js
+        {
+            js.restore_media_activation();
+            self.activated_gen = Some(tab.nav_generation);
+        }
+        self.attach_media_waker();
+        let tab = &mut self.tab;
+        if tab.hover_style_dirty && !tab.needs_style_and_layout {
+            tab.apply_hover_styles();
+        }
+        let mut frame = None;
+        let mut video_update: Option<Option<VideoLayer>> = None;
+        if view.visible
+            && tab.needs_repaint
+            && (view.w as usize).saturating_mul(view.h as usize) <= MAX_PIXELS
+        {
+            let viewport = Rect {
+                x: 0.,
+                y: 0.,
+                width: view.w as f32,
+                height: view.h as f32,
+            };
+            let sig = paint_sig(tab, view);
+            let pre_overlay = if view.gpu_video {
+                tab.active_gpu_video_overlay(viewport)
+            } else {
+                None
+            };
+            let pre_geom = pre_overlay.as_ref().map(|o| (o.dst_rect, o.clip_rect));
+            let same_overlay_geom = pre_geom.is_some() && pre_geom == self.last_overlay_geom;
+
+            if let Some(ov) = pre_overlay
+                && !changed
+                && sig == self.last_paint_sig
+                && same_overlay_geom
+                && !self.clean_bufs.is_empty()
+                && tab.is_video_overlay_only_update()
+            {
+                // GPU NV12 video-only fast path: the punched webpage hole is already
+                // resident on the GPU — skip CPU DOM repaint & webpage SHM upload!
+                tab.video_only_nodes.clear();
+                tab.needs_repaint = false;
+                if let Some(js) = &mut tab.js {
+                    js.record_paint();
+                }
+                if self.last_overlay_serial != Some(ov.frame.serial) || !self.had_video_overlay {
+                    self.last_overlay_serial = Some(ov.frame.serial);
+                    self.had_video_overlay = true;
+                    #[cfg(windows)]
+                    {
+                        self.video_target = Some((
+                            ov.frame.serial >> 40,
+                            ov.dst_rect,
+                            ov.clip_rect,
+                            ov.frame.serial,
+                        ));
+                    }
+                    video_update = Some(Some(VideoLayer {
+                        dst_rect: ov.dst_rect,
+                        clip_rect: ov.clip_rect,
+                        planes: VideoPlanes::Owned(ov.frame),
+                    }));
+                } else {
+                    #[cfg(windows)]
+                    {
+                        self.video_target = Some((
+                            ov.frame.serial >> 40,
+                            ov.dst_rect,
+                            ov.clip_rect,
+                            ov.frame.serial,
+                        ));
+                    }
+                }
+            } else {
+                if pre_geom != self.last_overlay_geom {
+                    self.clean_bufs.clear();
+                }
+                let video_dirty = if !changed && sig == self.last_paint_sig {
+                    tab.video_dirty_rect(viewport)
+                } else {
+                    None
+                };
+                let video_rect_empty =
+                    video_dirty.is_some_and(|r| r.width <= 0.0 || r.height <= 0.0);
+                if video_rect_empty && !self.clean_bufs.is_empty() && !self.had_video_overlay {
+                    tab.video_only_nodes.clear();
+                    tab.needs_repaint = false;
+                    if let Some(js) = &mut tab.js {
+                        js.record_paint();
+                    }
+                } else {
+                    let painter = &mut self.painter;
+                    painter.pixels = std::mem::take(&mut self.pipe.lock().spare);
+                    let expected_len = (view.w as usize).saturating_mul(view.h as usize);
+                    let spare_ptr = if painter.pixels.len() == expected_len {
+                        Some(painter.pixels.as_ptr() as usize)
+                    } else {
+                        None
+                    };
+                    painter.resize(view.w, view.h);
+                    painter.pixels.resize(expected_len, 0xffffffff);
+                    let buf_ptr = painter.pixels.as_ptr() as usize;
+                    let clean_entry = if video_dirty.is_some() && spare_ptr == Some(buf_ptr) {
+                        self.clean_bufs.iter().position(|(p, _)| *p == buf_ptr)
+                    } else {
+                        None
+                    };
+                    let partial_dirty = clean_entry
+                        .and_then(|idx| union_opt_rect(video_dirty, self.clean_bufs[idx].1));
+                    let did_partial =
+                        tab.paint_ex(painter, &mut self.fonts, viewport, view.caret, partial_dirty);
+                    tab.needs_repaint = false;
+                    let final_ptr = painter.pixels.as_ptr() as usize;
+                    if did_partial {
+                        for (p, pending) in &mut self.clean_bufs {
+                            if *p == final_ptr {
+                                *pending = None;
+                            } else {
+                                *pending = union_opt_rect(*pending, video_dirty);
+                            }
+                        }
+                    } else if video_dirty.is_some() && !changed && sig == self.last_paint_sig {
+                        for (p, pending) in &mut self.clean_bufs {
+                            if *p != final_ptr {
+                                *pending = union_opt_rect(*pending, video_dirty);
+                            }
+                        }
+                        if let Some(pos) = self.clean_bufs.iter().position(|(p, _)| *p == final_ptr)
+                        {
+                            self.clean_bufs[pos].1 = None;
+                        } else {
+                            if self.clean_bufs.len() >= 4 {
+                                self.clean_bufs.remove(0);
+                            }
+                            self.clean_bufs.push((final_ptr, None));
+                        }
+                    } else {
+                        self.clean_bufs.clear();
+                        self.last_paint_sig = sig;
+                        self.clean_bufs.push((final_ptr, None));
+                    }
+                    let (dirty_y0, dirty_y1) = if did_partial
+                        && let Some(dr) = partial_dirty
+                    {
+                        (
+                            (dr.y.floor().max(0.0) as u32).min(view.h),
+                            ((dr.y + dr.height).ceil().max(0.0) as u32).min(view.h),
+                        )
+                    } else {
+                        (0, view.h)
+                    };
+                    frame = Some(Frame::from_owned_dirty(
+                        view.w,
+                        view.h,
+                        std::mem::take(&mut painter.pixels),
+                        0,
+                        dirty_y0,
+                        dirty_y1,
+                    ));
+
+                    // Re-query overlay after `paint_ex` (which runs `ensure_layout` on first paint).
+                    let post_overlay = if view.gpu_video {
+                        tab.active_gpu_video_overlay(viewport)
+                    } else {
+                        None
+                    };
+                    match post_overlay {
+                        Some(ov) => {
+                            self.last_overlay_geom = Some((ov.dst_rect, ov.clip_rect));
+                            self.last_overlay_serial = Some(ov.frame.serial);
+                            self.had_video_overlay = true;
+                            #[cfg(windows)]
+                            {
+                                self.video_target = Some((
+                                    ov.frame.serial >> 40,
+                                    ov.dst_rect,
+                                    ov.clip_rect,
+                                    ov.frame.serial,
+                                ));
+                            }
+                            video_update = Some(Some(VideoLayer {
+                                dst_rect: ov.dst_rect,
+                                clip_rect: ov.clip_rect,
+                                planes: VideoPlanes::Owned(ov.frame),
+                            }));
+                        }
+                        None => {
+                            self.last_overlay_geom = None;
+                            self.last_overlay_serial = None;
+                            #[cfg(windows)]
+                            {
+                                self.video_target = None;
+                            }
+                            if self.had_video_overlay {
+                                self.had_video_overlay = false;
+                                video_update = Some(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let icon = tab
+            .favicon
+            .as_ref()
+            .map(|i| (tab.nav_generation, i.data.as_ptr() as usize));
+        let favicon = if icon != self.icon {
+            // Only tiny thumbnails cross into the tab strip.
+            Some(
+                tab.favicon
+                    .as_ref()
+                    .filter(|image| image.data.len() <= 4 * 1024 * 1024)
+                    .cloned(),
+            )
+        } else {
+            None
+        };
+        report |=
+            old != (
+                tab.nav_generation,
+                tab.is_loading(),
+                tab.fullscreen_element(),
+            ) || previous_busy != tab.has_active_work()
+                || frame.is_some()
+                || favicon.is_some();
+        let status = report.then(|| Status::new(tab));
+        let inspector = view
+            .panel
+            .filter(|_| report && view.visible)
+            .map(|panel| Inspector::collect(tab, panel));
+        let should_wake = {
+            let mut state = self.pipe.lock();
+            if state.closed || version != self.pipe.interrupt.version() {
+                return;
+            }
+            self.last = Some(view);
+            self.icon = icon;
+            let out = &mut state.output;
+            out.ack = serial;
+            if old.0 != tab.nav_generation {
+                out.frame = None;
+                out.video = Some(None);
+                out.pointer = None;
+                out.inspector = None;
+                self.last_overlay_geom = None;
+                self.last_overlay_serial = None;
+                self.had_video_overlay = false;
+                #[cfg(windows)]
+                {
+                    self.video_target = None;
+                }
+            }
+            let interesting = status.is_some()
+                || favicon.is_some()
+                || pointer.is_some()
+                || inspector.is_some()
+                || !opened.is_empty()
+                || frame.is_some()
+                || video_update.is_some();
+            if status.is_some() {
+                out.status = status;
+            }
+            if favicon.is_some() {
+                out.icon = favicon;
+            }
+            if pointer.is_some() {
+                out.pointer = pointer;
+            }
+            if inspector.is_some() {
+                out.inspector = inspector;
+            }
+            let free = MAX_INPUT.saturating_sub(out.opened.len());
+            out.opened.extend(opened.into_iter().take(free));
+            if let Some(video) = video_update {
+                out.video = Some(video);
+            }
+            if let Some(frame) = frame
+                && let Some(displaced) = out.frame.replace(frame)
+            {
+                let (seq, w, h) = (displaced.seq, displaced.w, displaced.h);
+                if let Some(pixels) = displaced.into_owned_pixels() {
+                    state.spare_meta = (seq, w, h);
+                    state.spare = pixels;
+                }
+            }
+            if tab.deferred_tick_work {
+                state.tick = true;
+                self.pipe.wake.notify_one();
+            }
+            interesting
+        };
+        if should_wake {
+            self.pipe.wake_ui();
+        }
+    }
+}
+
+impl Tab {
+    pub(crate) fn desktop(
+        id: u32,
+        url: Url,
+        http: HttpClient,
+        store: &mut BrowserStorage,
+        width: f32,
+        height: f32,
+        visible: bool,
+        ui_wake: Arc<OnceLock<ferrum_platform::WindowWaker>>,
+    ) -> Self {
+        let mut shell = Self::empty(id, url.clone(), http.clone(), store, width, height);
+        let view = View {
+            w: width.round().max(1.) as u32,
+            h: height.round().max(1.) as u32,
+            dark: shell.dark_mode,
+            visible,
+            focused: visible,
+            caret: false,
+            panel: None,
+            gpu_video: false,
+        };
+        let pipe = Pipe::with_waker(view, ui_wake);
+        let profile = store.for_tab();
+        let target = url.clone();
+        let endpoint = pipe.clone();
+        let task = thread::Builder::new()
+            .name(format!("Ferrum tab {id}"))
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                #[cfg(windows)]
+                if process::enabled() {
+                    process::start(endpoint, id, target, http, profile, view);
+                    return;
+                }
+                Renderer::start(endpoint, id, target, http, profile, view)
+            });
+        // Keep a failed proxy attached. Otherwise later address-bar
+        // navigation on this shell would accidentally run on the UI thread.
+        let started = task.is_ok();
+        if !started {
+            pipe.stop();
+            shell.title = String::from("Недостаточно ресурсов для новой вкладки");
+        }
+        shell.worker = Some(Box::new(Client {
+            pipe,
+            thread: task.ok(),
+            frame: None,
+            video: None,
+            video_dirty: false,
+            pending_dirty_rows: None,
+            pointer: None,
+            inspector: Inspector::default(),
+            height: None,
+            top_layer: None,
+            matches: 0,
+            back: false,
+            forward: false,
+            has_csp: false,
+            selected: false,
+            busy: started,
+            ack: 0,
+            last_tick: Instant::now(),
+            suppress_fullscreen: 0,
+            opened: VecDeque::new(),
+        }));
+        if started {
+            shell.navigate(url, true, store);
+        }
+        shell
+    }
+
+    pub(crate) fn configure_gpu_video(&mut self, enabled: bool) {
+        if let Some(worker) = &self.worker {
+            worker.configure(|v| v.gpu_video = enabled);
+        } else {
+            self.set_gpu_video_overlay_enabled(enabled);
+        }
+    }
+    pub(crate) fn active_video_overlay(
+        &self,
+        vp: Rect,
+    ) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+        self.worker
+            .as_ref()?
+            .video
+            .as_ref()?
+            .as_gpu_overlay(vp)
+    }
+    pub(crate) fn take_video_overlay_dirty(&mut self) -> bool {
+        self.worker
+            .as_mut()
+            .is_some_and(|c| std::mem::take(&mut c.video_dirty))
+    }
+    pub(crate) fn has_video_overlay_dirty(&self) -> bool {
+        self.worker.as_ref().is_some_and(|c| c.video_dirty)
+    }
+    pub(crate) fn take_frame_dirty_rows(&mut self) -> Option<(u32, u32)> {
+        self.worker
+            .as_mut()
+            .and_then(|c| c.pending_dirty_rows.take())
+    }
+    pub(crate) fn paint_viewport_dirty(
+        &mut self,
+        painter: &mut Painter,
+        fonts: &mut FontSystem,
+        vp: Rect,
+        caret: bool,
+        dirty_rows: Option<(u32, u32)>,
+    ) -> (u32, u32) {
+        if let Some(worker) = &self.worker {
+            self.viewport_w = vp.width;
+            self.viewport_h = vp.height;
+            worker.paint_dirty(painter, fonts, vp, caret, self.dark_mode, dirty_rows)
+        } else {
+            self.paint(painter, fonts, vp, caret);
+            (
+                vp.y.round().max(0.0) as u32,
+                (vp.y + vp.height).round().max(0.0) as u32,
+            )
+        }
+    }
+    pub(crate) fn prepare_panel(
+        &mut self,
+        visible: bool,
+        focused: bool,
+        panel: Option<DevToolsTab>,
+    ) {
+        if let Some(worker) = &self.worker {
+            worker.configure(|v| {
+                v.visible = visible;
+                v.focused = focused;
+                v.panel = panel;
+            });
+        } else {
+            self.set_page_activity(visible, focused);
+        }
+    }
+    pub(super) fn set_page_activity(&mut self, visible: bool, focused: bool) {
+        let focused = visible && focused;
+        if self.page_visible == visible && self.page_focused == focused {
+            return;
+        }
+        if !visible { self.leave_pointer(); }
+        self.page_visible = visible;
+        self.page_focused = focused;
+        if let Some(js) = &mut self.js {
+            js.update_visibility(visible, focused);
+        }
+        self.needs_repaint = true;
+    }
+    /// PID of the active AppContainer process. A threaded embedder has no child.
+    #[cfg(windows)]
+    pub fn renderer_pid(&self) -> Option<u32> {
+        self.worker
+            .as_ref()?
+            .pipe
+            .lock()
+            .process
+            .as_ref()?
+            .upgrade()
+            .map(|p| p.id())
+    }
+    /// Stop only this tab's job. A reload starts a clean renderer.
+    #[cfg(windows)]
+    pub fn terminate_renderer(&self) -> bool {
+        let Some(client) = self.worker.as_ref() else {
+            return false;
+        };
+        let Some(process) = client
+            .pipe
+            .lock()
+            .process
+            .as_ref()
+            .and_then(|p| p.upgrade())
+        else {
+            return false;
+        };
+        process.stop();
+        true
+    }
+    pub(crate) fn is_remote(&self) -> bool {
+        self.worker.is_some()
+    }
+    pub(crate) fn worker_active(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| w.active())
+    }
+    pub(crate) fn opened_by_page(&mut self) -> VecDeque<(Url, bool)> {
+        self.worker
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.opened))
+            .unwrap_or_default()
+    }
+    pub(crate) fn page_cursor(&self, x: f32, y: f32) -> Option<CursorIcon> {
+        self.worker.as_ref()?.pointer(x, y)
+    }
+    pub(crate) fn content_policy(&self) -> bool {
+        self.worker
+            .as_ref()
+            .map_or(self.csp.is_some(), |c| c.has_csp)
+    }
+    pub(crate) fn has_selection(&self) -> bool {
+        self.worker
+            .as_ref()
+            .map_or(!self.selected_text.is_empty(), |c| c.selected)
+    }
+    pub(crate) fn page_height(&self) -> Option<f32> {
+        if let Some(c) = &self.worker {
+            c.height
+        } else {
+            self.layout.as_ref().map(|l| l.content_height)
+        }
+    }
+    pub(crate) fn find_count(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(self.search_matches.len(), |c| c.matches)
+    }
+    pub(crate) fn reset_find(&mut self) {
+        if let Some(c) = &mut self.worker {
+            c.matches = 0;
+            c.post(Command::ResetFind);
+        }
+        self.search_matches.clear();
+        self.active_match = None;
+        self.needs_repaint = true;
+    }
+    pub(crate) fn inspect(&mut self, node: Option<NodeId>) {
+        if let Some(c) = &self.worker {
+            let version = self.nav_generation;
+            c.post(Command::Inspect(version, node.map(|id| id.0)));
+        }
+        self.inspected_node = node;
+        self.needs_repaint = true;
+    }
+    pub(crate) fn set_scroll_position(&mut self, y: f32) {
+        if let Some(c) = &self.worker {
+            c.send(Input::Scroll(y));
+        }
+        self.scroll_y = y.clamp(0., self.max_scroll_y());
+        self.pointer.defer_retest(Duration::from_millis(120));
+        self.video_only_nodes.clear();
+        self.needs_repaint = true;
+    }
+    pub(crate) fn fullscreen_element(&self) -> Option<NodeId> {
+        if let Some(c) = &self.worker {
+            c.top_layer
+        } else {
+            self.js.as_ref()?.fullscreen_element()
+        }
+    }
+    pub(crate) fn leave_fullscreen(&mut self) {
+        if let Some(c) = &mut self.worker {
+            c.leave();
+        }
+        if let Some(js) = &mut self.js {
+            js.leave_fullscreen();
+        }
+        self.needs_repaint = true;
+    }
+    pub(crate) fn fullscreen_layout(&mut self) {
+        self.needs_style_and_layout = true;
+        self.needs_repaint = true;
+        if let Some(c) = &self.worker {
+            let restore = self.restore_scroll.take();
+            let (x, y) = (self.scroll_x, self.scroll_y);
+            c.post(Command::Reflow(restore, x, y));
+        }
+    }
+    pub(crate) fn change_theme(&mut self, dark: bool) {
+        if let Some(c) = &self.worker {
+            c.configure(|v| v.dark = dark);
+        }
+        self.dark_mode = dark;
+    }
+    pub(super) fn poll_worker(&mut self) -> TabAction {
+        let mut worker = self.worker.take().expect("desktop tab");
+        let result = worker.receive(self);
+        self.worker = Some(worker);
+        result
+    }
+    pub(super) fn remote_request(
+        &mut self,
+        req: HttpRequest,
+        push: bool,
+        storage: &mut BrowserStorage,
+    ) {
+        if self.worker.as_ref().is_some_and(|c| c.thread.is_none()) {
+            let ui_wake = self
+                .worker
+                .as_ref()
+                .map(|c| Arc::clone(&c.pipe.ui_wake))
+                .unwrap_or_default();
+            let restart = Self::desktop(
+                self.id,
+                req.url,
+                self.http.clone(),
+                storage,
+                self.viewport_w,
+                self.viewport_h,
+                true,
+                ui_wake,
+            );
+            *self = restart;
+            return;
+        }
+        let c = self.worker.as_mut().unwrap();
+        if req.url.scheme != "javascript" {
+            // Never show a previous origin's frame or TLS badge under the
+            // pending address. The new status and its pixels commit together.
+            c.frame = None;
+            c.video = None;
+            c.video_dirty = false;
+            c.pending_dirty_rows = None;
+            self.favicon = None;
+            self.tls_info = None;
+            self.http_version = None;
+            self.loaded_from_cache = false;
+            self.hovered_link = None;
+            c.has_csp = false;
+            self.url = req.url.clone();
+            self.title = String::from("Загрузка…");
+            self.pending_requests = 1;
+            self.needs_repaint = true;
+        }
+        c.navigate(Command::Navigate(Box::new(req), push));
+    }
+    pub(crate) fn stop_renderer(&mut self) -> Option<JoinHandle<()>> {
+        let c = self.worker.as_mut()?;
+        c.pipe.stop();
+        c.thread.take()
+    }
+}
+
+#[cfg(test)]
+mod frame_present_tests {
+    use super::*;
+
+    #[test]
+    fn frame_present_anchors_top_left_without_black_top_gap_on_devtools_resize() {
+        let (old_w, old_h) = (200u32, 120u32);
+        let mut pixels = vec![0u32; (old_w * old_h) as usize];
+        for y in 0..old_h {
+            for x in 0..old_w {
+                pixels[(y * old_w + x) as usize] = 0xFF00_0000 | (y << 8) | (x & 0xFF);
+            }
+        }
+        let frame = Frame::from_owned(old_w, old_h, pixels, 1);
+
+        // 1. Narrowing viewport (opening DevTools): top-left 1:1 with zero top/bottom black gap.
+        let mut dst = Painter::new(220, 160);
+        dst.clear([0, 0, 0, 255]);
+        let narrow = Rect {
+            x: 0.0,
+            y: 30.0,
+            width: 130.0,
+            height: 120.0,
+        };
+        assert!(frame.present(&mut dst, narrow));
+        assert_eq!(dst.pixels[30 * 220], 0xFF00_0000);
+        assert_eq!(dst.pixels[30 * 220 + 129], 0xFF00_0081);
+        assert_eq!(dst.pixels[149 * 220 + 129], 0xFF00_7781);
+        // Pixels outside narrow viewport remain untouched (DevTools region).
+        assert_eq!(dst.pixels[30 * 220 + 130], 0xFF00_0000);
+
+        // 2. Widening viewport (closing DevTools): top-left 1:1, right strip extends edge pixel.
+        let mut dst2 = Painter::new(260, 160);
+        dst2.clear([0, 0, 0, 255]);
+        let wide = Rect {
+            x: 0.0,
+            y: 20.0,
+            width: 240.0,
+            height: 120.0,
+        };
+        assert!(frame.present(&mut dst2, wide));
+        assert_eq!(dst2.pixels[20 * 260 + 199], 0xFF00_00C7);
+        assert_eq!(dst2.pixels[20 * 260 + 239], 0xFF00_00C7);
+    }
+
+    #[test]
+    fn video_overlay_clip_cannot_escape_webpage_viewport() {
+        let nv12 = ferrum_platform::Nv12Frame {
+            width: 64,
+            height: 32,
+            stride_y: 64,
+            stride_uv: 64,
+            uv_offset: 64 * 32,
+            bt709: true,
+            full_range: false,
+            serial: 7,
+            data: Arc::from(vec![128u8; 64 * 48]),
+        };
+        let layer = VideoLayer {
+            dst_rect: Rect {
+                x: -50.0,
+                y: -40.0,
+                width: 900.0,
+                height: 600.0,
+            },
+            clip_rect: Rect {
+                x: -20.0,
+                y: -30.0,
+                width: 900.0,
+                height: 600.0,
+            },
+            planes: VideoPlanes::Owned(nv12),
+        };
+        let vp = Rect {
+            x: 0.0,
+            y: 80.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let gpu = layer.as_gpu_overlay(vp).expect("visible overlap");
+        assert!(gpu.clip_rect.x >= vp.x);
+        assert!(gpu.clip_rect.y >= vp.y);
+        assert!(gpu.clip_rect.x + gpu.clip_rect.width <= vp.x + vp.width + 0.01);
+        assert!(gpu.clip_rect.y + gpu.clip_rect.height <= vp.y + vp.height + 0.01);
+        assert_eq!(gpu.serial, 7);
+    }
+}

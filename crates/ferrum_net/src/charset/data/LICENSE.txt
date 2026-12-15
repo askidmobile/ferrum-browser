@@ -1,0 +1,16 @@
+WHATWG Encoding Standard — Index and Encoding Data Tables
+
+Origin:
+  https://encoding.spec.whatwg.org/encodings.json
+    SHA-256: 078212b3697f60b81225b6671bd9da2604497abff0aa8e96e4d46605c02ac9e7
+  https://encoding.spec.whatwg.org/indexes.json
+    SHA-256: b7c8961095f0b4cae8f4a16a5011e7c84047a60c1277e28ee8df9e56074ee509
+
+License:
+  To the extent possible under law, the editors of the WHATWG Encoding Standard
+  have waived all copyright and related or neighboring rights to this work under
+  the Creative Commons Zero (CC0 1.0 Universal) Public Domain Dedication:
+  https://creativecommons.org/publicdomain/zero/1.0/
+
+Regeneration:
+  python -X utf8 tools/encoding_tables.py target/qa-ferrum/whatwg-encoding

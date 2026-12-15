@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum Visual Compatibility Fixture</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: #f1f5f9;
+    color: #0f172a;
+  }
+  h1 { margin: 0 0 12px 0; font-size: 20px; }
+  .dashboard {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(340px, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .card {
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    padding: 12px;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+  }
+  .card h2 {
+    margin: 0 0 8px 0;
+    font-size: 14px;
+    color: #1e293b;
+    border-bottom: 1px solid #e2e8f0;
+    padding-bottom: 4px;
+  }
+  .caption { font-size: 11px; color: #475569; margin-bottom: 6px; }
+
+  /* 1. CSS Grid 3x3 image tiles (img + background-image) */
+  .grid-3x3 {
+    display: grid;
+    grid-template-columns: repeat(3, 96px);
+    grid-template-rows: repeat(3, 96px);
+    gap: 4px;
+    width: 296px;
+    height: 296px;
+    background: #e2e8f0;
+    padding: 0;
+  }
+  .tile {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    border: 2px solid #94a3b8;
+    cursor: pointer;
+  }
+  .tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .tile-bg {
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
+  .tile.selected {
+    border-color: #2563eb;
+    outline: 3px solid #60a5fa;
+  }
+
+  /* 2. Checkbox + Label with background-image & img + button with background-image */
+  .widget-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 96px);
+    grid-template-rows: repeat(3, 96px);
+    gap: 4px;
+    width: 296px;
+    height: 296px;
+    background: #dbeafe;
+  }
+  .chk-cell { position: relative; width: 96px; height: 96px; }
+  .chk-cell input[type="checkbox"] {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    pointer-events: none;
+  }
+  .chk-cell label {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: 2px solid #64748b;
+    cursor: pointer;
+    background-size: 100% 100%;
+    background-repeat: no-repeat;
+  }
+  .chk-cell input[type="checkbox"]:checked + label {
+    border: 4px solid #16a34a;
+  }
+  .btn-tile {
+    appearance: none;
+    -webkit-appearance: none;
+    padding: 0;
+    margin: 0;
+    border: 2px solid #475569;
+    width: 96px;
+    height: 96px;
+    background-size: cover;
+    background-position: center;
+    cursor: pointer;
+    display: block;
+  }
+
+  /* 3. Iframes */
+  .iframe-row { display: flex; gap: 10px; flex-wrap: wrap; }
+  iframe {
+    width: 170px;
+    height: 170px;
+    border: 2px solid #2563eb;
+    background: #fffbeb;
+  }
+
+  /* 4. Data/Blob/Canvas/SVG */
+  .media-strip {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .mini-box {
+    width: 96px;
+    height: 96px;
+    border: 1px solid #94a3b8;
+    display: block;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    background: #0f172a;
+    color: #fff;
+    margin-top: 6px;
+  }
+</style>
+</head>
+<body>
+  <h1>Ferrum Visual Compatibility Audit Suite (Local 127.0.0.1)</h1>
+  <div class="dashboard">
+    <!-- Panel 1: CSS Grid 3x3 with <img> and CSS background-image -->
+    <div class="card">
+      <h2>1. CSS Grid 3x3 (img &amp; background-image)</h2>
+      <div class="caption">Row 1-2: &lt;img src&gt; tiles | Row 3: CSS background-image tiles</div>
+      <div class="grid-3x3" id="grid1">
+        <div class="tile" data-idx="0"><img src="/tile/0.png" alt="T0"></div>
+        <div class="tile" data-idx="1"><img src="/tile/1.png" alt="T1"></div>
+        <div class="tile" data-idx="2"><img src="/tile/2.png" alt="T2"></div>
+        <div class="tile" data-idx="3"><img src="/tile/3.png" alt="T3"></div>
+        <div class="tile" data-idx="4"><img src="/tile/4.png" alt="T4"></div>
+        <div class="tile" data-idx="5"><img src="/tile/5.png" alt="T5"></div>
+        <div class="tile tile-bg" data-idx="6" style="background-image: url('/tile/6.png');"></div>
+        <div class="tile tile-bg" data-idx="7" style="background-image: url('/tile/7.png');"></div>
+        <div class="tile tile-bg" data-idx="8" style="background-image: url('/tile/8.png');"></div>
+      </div>
+      <div class="badge" id="grid1-status">Clicked: none</div>
+    </div>
+
+    <!-- Panel 2: Checkbox + Label + Button image widgets -->
+    <div class="card">
+      <h2>2. Input Checkbox + Label &amp; Button Tiles</h2>
+      <div class="caption">Row 1: label bg-img | Row 2: label &gt; img | Row 3: button bg-img &amp; input image</div>
+      <div class="widget-grid" id="widget-grid">
+        <div class="chk-cell">
+          <input type="checkbox" id="c0"><label for="c0" style="background-image:url('/tile/0.png')"></label>
+        </div>
+        <div class="chk-cell">
+          <input type="checkbox" id="c1"><label for="c1" style="background-image:url('/tile/1.png')"></label>
+        </div>
+        <div class="chk-cell">
+          <input type="checkbox" id="c2"><label for="c2" style="background-image:url('/tile/2.png')"></label>
+        </div>
+        <div class="chk-cell">
+          <input type="checkbox" id="c3"><label for="c3"><img src="/tile/3.png" style="width:100%;height:100%;display:block;"></label>
+        </div>
+        <div class="chk-cell">
+          <input type="checkbox" id="c4"><label for="c4"><img src="/tile/4.png" style="width:100%;height:100%;display:block;"></label>
+        </div>
+        <div class="chk-cell">
+          <input type="checkbox" id="c5"><label for="c5"><img src="/tile/5.png" style="width:100%;height:100%;display:block;"></label>
+        </div>
+        <button type="button" class="btn-tile" style="background-image:url('/tile/6.png')"></button>
+        <button type="button" class="btn-tile"><img src="/tile/7.png" style="width:100%;height:100%;display:block;"></button>
+        <input type="image" src="/tile/8.png" alt="Tile 8" style="width:96px;height:96px;border:2px solid #475569;">
+      </div>
+      <div class="badge" id="widget-status">Interactive controls ready</div>
+    </div>
+
+    <!-- Panel 3: Iframes (HTTP src and srcdoc) -->
+    <div class="card">
+      <h2>3. &lt;iframe&gt; HTTP src &amp; srcdoc</h2>
+      <div class="caption">Left: HTTP /iframe_child.html | Right: inline srcdoc</div>
+      <div class="iframe-row">
+        <iframe id="iframe-http" src="/iframe_child.html" title="HTTP Iframe"></iframe>
+        <iframe id="iframe-srcdoc" title="Srcdoc Iframe" srcdoc="<!DOCTYPE html><html><body style='margin:0;padding:8px;background:#0f766e;color:#fff;font-family:sans-serif;'><h3 style='margin:0 0 6px 0;font-size:14px;'>SRCDOC OK</h3><div style='width:90px;height:90px;background:#fbbf24;color:#000;display:flex;align-items:center;justify-content:center;font-weight:bold;border-radius:8px;'>BOX</div></body></html>"></iframe>
+      </div>
+      <div class="badge">Expected: colorful content in both blue-bordered frames</div>
+    </div>
+
+    <!-- Panel 4: data: PNG, data: SVG, blob: PNG -->
+    <div class="card">
+      <h2>4. data: PNG / data: SVG / blob: Image</h2>
+      <div class="caption">Left: data:png | Mid: data:svg | Right: JS blob: PNG</div>
+      <div class="media-strip">
+        <img id="img-data-png" class="mini-box" alt="data-png" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOklEQVR42mN44zETK2LbdgUrIlU9w6gFoxYMAQuoZRAu9aMWjFowFCwYLSpGLRi1YLQ+GLVg1AIgAgAZ57pbpuP4UAAAAABJRU5ErkJggg==">
+        <img id="img-data-svg" class="mini-box" alt="data-svg" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%231d4ed8'/%3E%3Ccircle cx='50' cy='50' r='34' fill='%23facc15'/%3E%3Ctext x='50' y='56' font-size='18' text-anchor='middle' fill='%23000'%3ESVG%3C/text%3E%3C/svg%3E">
+        <img id="img-blob" class="mini-box" alt="blob-png">
+      </div>
+      <div class="badge" id="blob-status">Blob: pending</div>
+    </div>
+
+    <!-- Panel 5: Canvas 2D + drawImage -->
+    <div class="card">
+      <h2>5. &lt;canvas&gt; 2D &amp; drawImage</h2>
+      <div class="caption">Shapes, text, and async drawImage() from /tile/0.png</div>
+      <canvas id="c2d" width="300" height="120" style="border:1px solid #334155;display:block;"></canvas>
+      <div class="badge" id="canvas-status">Canvas: pending</div>
+    </div>
+
+    <!-- Panel 6: Inline SVG + CSS pseudo-element bg + Shadow DOM -->
+    <div class="card">
+      <h2>6. Inline &lt;svg&gt; + Shadow DOM</h2>
+      <div class="caption">Left: inline SVG | Right: open ShadowRoot box</div>
+      <div class="media-strip">
+        <svg width="130" height="110" viewBox="0 0 130 110" style="border:1px solid #94a3b8;background:#fff;">
+          <rect x="8" y="8" width="114" height="94" rx="12" fill="#7c3aed"/>
+          <polygon points="65,18 105,90 25,90" fill="#34d399"/>
+          <circle cx="65" cy="64" r="14" fill="#fef08a"/>
+        </svg>
+        <div id="shadow-host" style="width:150px;height:110px;border:1px dashed #64748b;"></div>
+      </div>
+      <div class="badge" id="shadow-status">Shadow DOM: pending</div>
+    </div>
+  </div>
+
+<script>
+  // Interactive tile click check
+  document.querySelectorAll('#grid1 .tile').forEach(function(el) {
+    el.addEventListener('click', function() {
+      el.classList.toggle('selected');
+      document.getElementById('grid1-status').textContent = 'Clicked tile #' + el.getAttribute('data-idx');
+    });
+  });
+
+  // Blob image via fetch -> Blob -> URL.createObjectURL
+  fetch('/tile/2.png').then(function(r) { return r.blob(); }).then(function(b) {
+    var u = URL.createObjectURL(b);
+    var img = document.getElementById('img-blob');
+    img.onload = function() {
+      document.getElementById('blob-status').textContent = 'Blob: loaded ' + img.naturalWidth + 'x' + img.naturalHeight;
+    };
+    img.onerror = function() {
+      document.getElementById('blob-status').textContent = 'Blob: ERROR';
+    };
+    img.src = u;
+  }).catch(function(e) {
+    document.getElementById('blob-status').textContent = 'Blob fetch err: ' + e;
+  });
+
+  // Canvas 2D drawing + drawImage
+  try {
+    var cv = document.getElementById('c2d');
+    var ctx = cv.getContext('2d');
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, 300, 120);
+    ctx.fillStyle = '#ef4444';
+    ctx.fillRect(10, 10, 70, 70);
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.arc(130, 50, 32, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '16px sans-serif';
+    ctx.fillText('CANVAS OK', 12, 108);
+    var tileImg = new Image();
+    tileImg.onload = function() {
+      ctx.drawImage(tileImg, 185, 12, 96, 96);
+      document.getElementById('canvas-status').textContent = 'Canvas: shapes + drawImage OK';
+    };
+    tileImg.onerror = function() {
+      document.getElementById('canvas-status').textContent = 'Canvas: drawImage FAILED';
+    };
+    tileImg.src = '/tile/4.png';
+  } catch (e) {
+    document.getElementById('canvas-status').textContent = 'Canvas ERR: ' + e;
+  }
+
+  // Shadow DOM check
+  try {
+    var host = document.getElementById('shadow-host');
+    if (host.attachShadow) {
+      var sr = host.attachShadow({ mode: 'open' });
+      sr.innerHTML = '<div style="width:100%;height:100%;background:#db2777;color:#fff;padding:10px;font-weight:bold;font-size:13px;">SHADOW DOM OK</div>';
+      document.getElementById('shadow-status').textContent = 'Shadow DOM: attached';
+    } else {
+      document.getElementById('shadow-status').textContent = 'Shadow DOM: unsupported';
+    }
+  } catch (e) {
+    document.getElementById('shadow-status').textContent = 'Shadow DOM ERR: ' + e;
+  }
+</script>
+</body>
+</html>

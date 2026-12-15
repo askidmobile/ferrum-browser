@@ -1,0 +1,570 @@
+//! CSSStyleDeclaration objects. Inline declarations belong to the element;
+//! computed declarations are live, read-only views of the current layout.
+use crate::JsRuntime;
+use crate::value::{JsVal, ObjectKind};
+use crate::web_apis::{camel_to_kebab, unwrap_dom_node};
+use ferrum_css::{BoxSizing, CssColor, Declaration, LengthVal, parse_declarations};
+use ferrum_html::NodeId;
+
+const RESOLVED: &[&str] = &[
+    "align-items",
+    "align-self",
+    "background-color",
+    "background-image",
+    "border-bottom-width",
+    "border-left-width",
+    "border-right-width",
+    "border-top-width",
+    "bottom",
+    "box-sizing",
+    "color",
+    "column-gap",
+    "cursor",
+    "display",
+    "flex-basis",
+    "container",
+    "container-name",
+    "container-type",
+    "flex-direction",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "font-kerning",
+    "font-variant-ligatures",
+    "height",
+    "justify-content",
+    "align-content",
+    "place-content",
+    "flex-flow",
+    "left",
+    "letter-spacing",
+    "line-height",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "object-fit",
+    "object-position",
+    "opacity",
+    "order",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "pointer-events",
+    "position",
+    "right",
+    "row-gap",
+    "text-align",
+    "vertical-align",
+    "text-overflow",
+    "text-transform",
+    "top",
+    "transform",
+    "visibility",
+    "white-space",
+    "width",
+    "z-index",
+];
+
+pub(crate) fn property(key: &str) -> String {
+    if key.starts_with("--") {
+        key.into()
+    } else {
+        camel_to_kebab(key)
+    }
+}
+fn css_name(key: &str) -> String {
+    if key.starts_with("--") {
+        key.into()
+    } else {
+        key.to_ascii_lowercase()
+    }
+}
+fn declarations(rt: &JsRuntime, n: NodeId) -> Vec<Declaration> {
+    let raw = rt
+        .doc
+        .as_element(n)
+        .and_then(|e| e.get_attr("style"))
+        .unwrap_or_default();
+    let mut list: Vec<Declaration> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
+    for d in parse_declarations(raw) {
+        if let Some(&pos) = positions.get(&d.property) {
+            if d.important || !list[pos].important {
+                list[pos] = d
+            }
+        } else {
+            positions.insert(d.property.clone(), list.len());
+            list.push(d);
+        }
+    }
+    list
+}
+fn receiver(rt: &mut JsRuntime, t: &JsVal) -> Result<(NodeId, Option<i8>), JsVal> {
+    if let JsVal::Object(id) = t {
+        match rt.heap[id.0].kind {
+            ObjectKind::DomStyle(n) => return Ok((n, None)),
+            ObjectKind::ResolvedStyle(n, pseudo) => return Ok((n, Some(pseudo))),
+            _ => {}
+        }
+    }
+    Err(rt.throw_str("TypeError: invalid CSSStyleDeclaration receiver"))
+}
+pub(crate) fn read_only(rt: &mut JsRuntime) -> JsVal {
+    crate::errors::dom(
+        rt,
+        "NoModificationAllowedError",
+        "Computed styles are read-only",
+        None,
+    )
+}
+
+fn serialize(decls: &[Declaration]) -> String {
+    let mut out = String::new();
+    for d in decls {
+        if !out.is_empty() {
+            out.push(' ')
+        }
+        out.push_str(&d.property);
+        out.push_str(": ");
+        out.push_str(&d.value);
+        if d.important {
+            out.push_str(" !important")
+        }
+        out.push(';');
+    }
+    out
+}
+
+pub(crate) fn update(rt: &mut JsRuntime, n: NodeId, k: &str, s: &str, priority: &str) {
+    if k.is_empty() || k.contains([':', ';', '{', '}', '\0']) || k.contains(char::is_whitespace) {
+        return;
+    }
+    let mut list = declarations(rt, n);
+    let pos = list.iter().position(|d| d.property == k);
+    if s.is_empty() {
+        let Some(i) = pos else { return };
+        list.remove(i);
+    } else {
+        let important = priority.eq_ignore_ascii_case("important");
+        if !priority.is_empty() && !important {
+            return;
+        }
+        let mut values = parse_declarations(&format!("{k}: {s}"));
+        if values.len() != 1 || values[0].important || values[0].property != k {
+            return;
+        }
+        let mut value = values.remove(0);
+        value.important = important;
+        if let Some(i) = pos {
+            if list[i].value == value.value && list[i].important == value.important {
+                return;
+            }
+            list[i] = value;
+        } else {
+            list.push(value);
+        }
+    }
+    rt.doc.set_attribute(n, "style", &serialize(&list));
+    rt.dom_mutated = true;
+}
+pub(crate) fn set(rt: &mut JsRuntime, n: NodeId, key: &str, v: &JsVal) {
+    let text = if matches!(v, JsVal::Null) {
+        String::new()
+    } else {
+        rt.val_to_string(v)
+    };
+    if key == "cssText" {
+        rt.doc
+            .set_attribute(n, "style", &serialize(&parse_declarations(&text)));
+        rt.dom_mutated = true;
+    } else if key != "length" && crate::vm::array::index(key).is_none() {
+        update(rt, n, &property(key), &text, "")
+    }
+}
+fn item(rt: &JsRuntime, n: NodeId, computed: bool, i: usize) -> Option<String> {
+    if computed {
+        RESOLVED.get(i).map(|s| s.to_string())
+    } else {
+        declarations(rt, n).get(i).map(|d| d.property.clone())
+    }
+}
+fn color(c: CssColor) -> String {
+    if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else {
+        format!(
+            "rgba({}, {}, {}, {})",
+            c.r,
+            c.g,
+            c.b,
+            (c.a as f32 * 1000. / 255.).round() / 1000.
+        )
+    }
+}
+fn px(n: f32) -> String {
+    format!("{}px", (n * 1000.).round() / 1000.)
+}
+fn length(v: &LengthVal) -> String {
+    match v {
+        LengthVal::Math(m) => m.css_text(),
+        LengthVal::Auto => "auto".into(),
+        LengthVal::None => "none".into(),
+        LengthVal::Px(n) => px(*n),
+        LengthVal::Percent(p) => format!("{p}%"),
+        LengthVal::Calc { px: n, percent: p } => format!("calc({p}% + {n}px)"),
+    }
+}
+fn keyword<T: std::fmt::Debug>(name: T) -> String {
+    let s = format!("{name:?}");
+    match s.as_str() {
+        "Nowrap" => "nowrap".into(),
+        "PreWrap" => "pre-wrap".into(),
+        _ => camel_to_kebab(&s).trim_start_matches('-').into(),
+    }
+}
+pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
+    rt.flush_layout();
+    let fallback = if rt.view.styles.contains_key(&n) {
+        None
+    } else {
+        let owner = rt.doc.nodes[n.0].owner_doc;
+        if owner != rt.doc.root() {
+            crate::web_apis::compute_element_style_for_js(rt, n)
+        } else {
+            None
+        }
+    };
+    // If a document exceeded its layout-read budget in this task, retain
+    // CSS initial values instead of returning an invalid empty dimension.
+    let initial;
+    let style=if let Some(style)=rt.view.styles.get(&n).or(fallback.as_ref()){
+        style
+    }else if rt.doc.composed_root(n)==rt.doc.root(){
+        initial=ferrum_css::ComputedStyle::default();
+        &initial
+    }else{
+        return String::new();
+    };
+    if k == "content" && pseudo != 0 {
+        if pseudo == 2 {
+            return "normal".into();
+        }
+        let content = if pseudo < 0 {
+            &style.before_content
+        } else {
+            &style.after_content
+        };
+        return content
+            .as_ref()
+            .map(|v| format!("{v:?}"))
+            .unwrap_or_else(|| "none".into());
+    }
+    let s = match pseudo {
+        -1 => style.before_block.as_deref().unwrap_or(style),
+        1 => style.after_block.as_deref().unwrap_or(style),
+        2 => style.placeholder.as_deref().unwrap_or(style),
+        _ => style,
+    };
+    if k.starts_with("--") {
+        return s.custom_props.get(k).unwrap_or("").to_owned();
+    }
+    let metrics = rt.view.boxes.get(&n);
+    let (width, height) = rt
+        .node_bounds
+        .get(&n)
+        .map(|r| (r.2, r.3))
+        .unwrap_or_default();
+    let parent_width = rt.doc.nodes[n.0]
+        .parent
+        .and_then(|p| rt.view.boxes.get(&p))
+        .map_or(rt.viewport_size.0, |m| m.content_width);
+    let spacing = |v: &LengthVal| px(v.resolve_or(parent_width, 0.));
+    match k {
+        "display" => keyword(s.display),
+        "position" => keyword(s.position),
+        "float" => keyword(s.float),
+        "white-space" => keyword(s.white_space),
+        "visibility" => if s.visibility_hidden {
+            "hidden"
+        } else {
+            "visible"
+        }
+        .into(),
+        "z-index" => {
+            if s.has_z_index {
+                s.z_index.to_string()
+            } else {
+                "auto".into()
+            }
+        }
+        "font-size" => px(s.font_size),
+        "font-family" => s.font_family.clone(),
+        "font-weight" => s.font_weight.to_string(),
+        "font-kerning" => match s.font_features.kerning {
+            None => "auto", Some(false) => "none", Some(true) => "normal",
+        }.into(),
+        "font-variant-ligatures" => match s.font_features.common {
+            None => "normal", Some(false) => "no-common-ligatures", Some(true) => "common-ligatures",
+        }.into(),
+        "font-style" => if s.italic { "italic" } else { "normal" }.into(),
+        "line-height" if s.has_normal_line_height() => "normal".into(),
+        "line-height" => px(s.line_height),
+        "letter-spacing" => {
+            if s.letter_spacing == 0. {
+                "normal".into()
+            } else {
+                px(s.letter_spacing)
+            }
+        }
+        "opacity" => s.opacity.to_string(),
+        "color" => color(s.color),
+        "background-color" => color(s.background_color),
+        "background-image" => s
+            .background_image_url
+            .as_ref()
+            .map(|src| format!("url(\"{src}\")"))
+            .unwrap_or_else(|| "none".into()),
+        "text-align" => keyword(s.text_align),
+        "vertical-align" => match &s.vertical_align {
+            ferrum_css::VerticalAlign::Offset(ferrum_css::LengthVal::Percent(p)) => format!("{p}%"),
+            ferrum_css::VerticalAlign::Offset(v) => px(v.resolve_or(s.line_height,0.)),
+            v => keyword(v),
+        },
+        "text-transform" => keyword(s.text_transform),
+        "text-overflow" => if s.text_overflow_ellipsis {
+            "ellipsis"
+        } else {
+            "clip"
+        }
+        .into(),
+        "cursor" => s.cursor.clone(),
+        "pointer-events" => if s.pointer_events_none {
+            "none"
+        } else {
+            "auto"
+        }
+        .into(),
+        "box-sizing" => keyword(s.box_sizing),
+        "width" if metrics.is_some() && pseudo == 0 => {
+            px(if s.box_sizing == BoxSizing::BorderBox {
+                width
+            } else {
+                metrics.unwrap().content_width
+            })
+        }
+        "height" if metrics.is_some() && pseudo == 0 => {
+            px(if s.box_sizing == BoxSizing::BorderBox {
+                height
+            } else {
+                metrics.unwrap().content_height
+            })
+        }
+        "width" => length(&s.width),
+        "height" => length(&s.height),
+        "min-width" => length(&s.min_width),
+        "max-width" => length(&s.max_width),
+        "min-height" => length(&s.min_height),
+        "max-height" => length(&s.max_height),
+        "top" => length(&s.top),
+        "bottom" => length(&s.bottom),
+        "left" => length(&s.left),
+        "right" => length(&s.right),
+        "padding-left" => spacing(&s.padding_left),
+        "padding-right" => spacing(&s.padding_right),
+        "padding-top" => spacing(&s.padding_top),
+        "padding-bottom" => spacing(&s.padding_bottom),
+        "margin-left" => spacing(&s.margin_left),
+        "margin-right" => spacing(&s.margin_right),
+        "margin-top" => spacing(&s.margin_top),
+        "margin-bottom" => spacing(&s.margin_bottom),
+        "border-top-width" => px(s.border_top_width),
+        "border-left-width" => px(s.border_left_width),
+        "border-bottom-width" => px(s.border_bottom_width),
+        "border-right-width" => px(s.border_right_width),
+        "border-top-color" => color(s.border_top_color),
+        "border-bottom-color" => color(s.border_bottom_color),
+        "border-left-color" => color(s.border_left_color),
+        "border-right-color" => color(s.border_right_color),
+        "border-radius" => px(s.border_radius[0]),
+        "order" => s.order.to_string(),
+        "object-fit" => keyword(s.object_fit),
+        "object-position" => format!("{} {}", length(&s.object_position[0]), length(&s.object_position[1])),
+        "flex-grow" => s.flex_grow.to_string(),
+        "flex-shrink" => s.flex_shrink.to_string(),
+        "flex-basis" => length(&s.flex_basis),
+        "container-type" => s.container_type.css().to_owned(),
+        "container" | "container-name" => {
+            let name = if s.container_name.is_empty() { "none" } else { &s.container_name };
+            if k == "container" && s.container_type != ferrum_css::ContainerType::Normal {
+                format!("{name} / {}", s.container_type.css())
+            } else {
+                name.to_owned()
+            }
+        }
+        "flex-direction" => keyword(s.flex_direction),
+        "flex-wrap" => keyword(s.flex_wrap),
+        "align-items" => keyword(s.align_items),
+        "align-self" => s.align_self.map(keyword).unwrap_or_else(|| "auto".into()),
+        "justify-content" => keyword(s.justify_content),
+        "align-content" => keyword(s.align_content),
+        "place-content" if s.align_content == s.justify_content => keyword(s.align_content),
+        "place-content" => format!("{} {}", keyword(s.align_content), keyword(s.justify_content)),
+        "flex-flow" => format!("{} {}", keyword(s.flex_direction), keyword(s.flex_wrap)),
+        "column-gap" => px(s.column_gap),
+        "row-gap" => px(s.row_gap),
+        "overflow" if s.overflow_x != s.overflow_y => format!("{} {}",keyword(s.overflow_x),keyword(s.overflow_y)),
+        "overflow" | "overflow-x" => keyword(s.overflow_x),
+        "overflow-y" => keyword(s.overflow_y),
+        "transform" | "-webkit-transform" => s.transforms.css_transform(width, height),
+        "transform-origin" | "-webkit-transform-origin" => {
+            let (x, y) = s.transforms.pivot(width, height);
+            format!("{} {}", px(x), px(y))
+        }
+        _ => declarations(rt, n)
+            .into_iter()
+            .find(|d| d.property == k)
+            .map(|d| s.custom_props.substitute(&d.value).into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+fn read(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> String {
+    if let Some(p) = pseudo {
+        resolved(rt, n, p, key)
+    } else {
+        declarations(rt, n)
+            .into_iter()
+            .find(|d| d.property == key)
+            .map(|d| d.value)
+            .unwrap_or_default()
+    }
+}
+pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) -> Option<JsVal> {
+    let computed = pseudo.is_some();
+    match key {
+        "length" => {
+            return Some(JsVal::Number(if computed {
+                RESOLVED.len()
+            } else {
+                declarations(rt, n).len()
+            } as f64));
+        }
+        "cssText" => {
+            return Some(JsVal::str(if computed {
+                String::new()
+            } else {
+                serialize(&declarations(rt, n))
+            }));
+        }
+        "parentRule" => return Some(JsVal::Null),
+        "constructor"
+        | "getPropertyValue"
+        | "getPropertyPriority"
+        | "removeProperty"
+        | "setProperty"
+        | "item"
+        | "toString"
+        | "valueOf" => return None,
+        _ => {}
+    }
+    if let Some(i) = crate::vm::array::index(key) {
+        return Some(
+            item(rt, n, computed, i)
+                .map(JsVal::str)
+                .unwrap_or(JsVal::Undefined),
+        );
+    }
+    let k = property(key);
+    let value = read(rt, n, pseudo, &k);
+    if value.is_empty() && !crate::web_apis::is_supported_css_prop(key) {
+        None
+    } else {
+        Some(JsVal::str(value))
+    }
+}
+
+pub(crate) fn install(rt: &mut JsRuntime) {
+    rt.set_global_fn("getComputedStyle", |rt, _, args| {
+        let Some(n) = args
+            .first()
+            .and_then(|v| unwrap_dom_node(rt, v))
+            .filter(|n| rt.doc.as_element(*n).is_some())
+        else {
+            return Err(rt.throw_str("TypeError: getComputedStyle requires an Element"));
+        };
+        let pseudo = match args.get(1).map(|v| rt.val_to_string(v)).as_deref() {
+            Some("::before" | ":before") => -1,
+            Some("::after" | ":after") => 1,
+            Some("::placeholder" | "::-webkit-input-placeholder" | "::-moz-placeholder") => 2,
+            _ => 0,
+        };
+        let proto = rt.dom_interfaces["CSSStyleDeclaration"];
+        Ok(JsVal::Object(rt.alloc_obj(
+            Some(proto),
+            ObjectKind::ResolvedStyle(n, pseudo),
+        )))
+    });
+    let proto = rt.dom_interfaces["CSSStyleDeclaration"];
+    rt.set_native_method(proto, "item", |rt, t, a| {
+        let (n, p) = receiver(rt, &t)?;
+        let i = a.first().map(JsVal::to_u32).unwrap_or(0) as usize;
+        Ok(JsVal::str(item(rt, n, p.is_some(), i).unwrap_or_default()))
+    });
+    rt.set_native_method(proto, "getPropertyValue", |rt, t, a| {
+        let (n, p) = receiver(rt, &t)?;
+        let k = css_name(&rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined)));
+        Ok(JsVal::str(read(rt, n, p, &k)))
+    });
+    rt.set_native_method(proto, "getPropertyPriority", |rt, t, a| {
+        let (n, p) = receiver(rt, &t)?;
+        let k = css_name(&rt.val_to_string(a.first().unwrap_or(&JsVal::Undefined)));
+        let imp = p.is_none()
+            && declarations(rt, n)
+                .iter()
+                .any(|d| d.property == k && d.important);
+        Ok(JsVal::str(if imp { "important" } else { "" }))
+    });
+    rt.set_native_method(proto, "setProperty", |rt, t, args| {
+        let (n, p) = receiver(rt, &t)?;
+        if p.is_some() {
+            return Err(read_only(rt));
+        }
+        let k = css_name(&rt.val_to_string(args.first().unwrap_or(&JsVal::Undefined)));
+        let value = args
+            .get(1)
+            .filter(|v| !matches!(v, JsVal::Null))
+            .map(|v| rt.val_to_string(v))
+            .unwrap_or_default();
+        let priority = args
+            .get(2)
+            .filter(|v| !matches!(v, JsVal::Null | JsVal::Undefined))
+            .map(|v| rt.val_to_string(v))
+            .unwrap_or_default();
+        update(rt, n, &k, &value, &priority);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(proto, "removeProperty", |rt, t, args| {
+        let (n, p) = receiver(rt, &t)?;
+        if p.is_some() {
+            return Err(read_only(rt));
+        }
+        let k = css_name(&rt.val_to_string(args.first().unwrap_or(&JsVal::Undefined)));
+        let old = read(rt, n, None, &k);
+        update(rt, n, &k, "", "");
+        Ok(JsVal::str(old))
+    });
+}

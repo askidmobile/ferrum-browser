@@ -1,15 +1,18 @@
 //! Native Windows x64 (`x86_64-pc-windows-msvc`) platform implementation:
 #![allow(non_snake_case, non_camel_case_types)]
 //! - Win32 Window creation, event loop, Per-Monitor High-DPI v2, DWM Dark Titlebar
-//! - Double-buffered 32-bit BGRA `StretchDIBits` presentation
+//! - Persistent top-down 32-bit BGRA `CreateDIBSection` + `BitBlt` presentation
+//! - Coalesced thread-safe `WindowWaker` (`PostMessageW(WM_APP_WAKE)`)
 //! - Full UTF-16 Unicode keyboard, mouse, wheel, and shortcut handling
 //! - Win32 Unicode Clipboard (`CF_UNICODETEXT`)
 //! - In-memory TrueType (`.ttf`) table extraction via `GetFontData` (zero disk path access)
 
-use crate::{CursorIcon, Key, Modifiers, MouseButton, WindowConfig, WindowEvent};
+use crate::d3d11::{D3d11Presenter, PresentStatus};
+use crate::{CursorIcon, GpuVideoOverlay, Key, Modifiers, MouseButton, WindowConfig, WindowEvent};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Once};
 
 type HWND = *mut c_void;
 type HDC = *mut c_void;
@@ -20,6 +23,7 @@ type HBRUSH = *mut c_void;
 type HMODULE = *mut c_void;
 type HGLOBAL = *mut c_void;
 type HGDIOBJ = *mut c_void;
+type HBITMAP = *mut c_void;
 type HFONT = *mut c_void;
 type WPARAM = usize;
 type LPARAM = isize;
@@ -41,6 +45,9 @@ const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
 const CW_USEDEFAULT: i32 = -2147483648i32;
 
 const GWLP_USERDATA: i32 = -21;
+const GWL_STYLE: i32 = -16;
+const WS_POPUP: DWORD = 0x8000_0000;
+const WS_MAXIMIZE: DWORD = 0x0100_0000;
 
 const PM_REMOVE: UINT = 0x0001;
 const QS_ALLINPUT: DWORD = 0x04FF;
@@ -63,6 +70,16 @@ const WM_CHAR: UINT = 0x0102;
 const WM_SYSKEYDOWN: UINT = 0x0104;
 const WM_SYSKEYUP: UINT = 0x0105;
 const WM_MOUSEMOVE: UINT = 0x0200;
+const WM_MOUSELEAVE: UINT = 0x02A3;
+const TME_LEAVE: DWORD = 0x00000002;
+
+#[repr(C)]
+struct TrackMouse {
+    size: DWORD,
+    flags: DWORD,
+    window: HWND,
+    hover_time: DWORD,
+}
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
 const WM_RBUTTONDOWN: UINT = 0x0204;
@@ -72,6 +89,8 @@ const WM_MBUTTONUP: UINT = 0x0208;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_DPICHANGED: UINT = 0x02E0;
+/// Application-private wake message (`WM_APP + 1`) used by [`WindowWaker`].
+const WM_APP_WAKE: UINT = 0x8001;
 
 const HTCLIENT: isize = 1;
 const HTCAPTION: isize = 2;
@@ -117,6 +136,7 @@ const VK_INSERT: u32 = 0x2D;
 const VK_DELETE: u32 = 0x2E;
 const VK_F1: u32 = 0x70;
 const VK_F12: u32 = 0x7B;
+const VK_OEM_COMMA: u32 = 0xBC;
 const VK_OEM_PLUS: u32 = 0xBB;
 const VK_OEM_MINUS: u32 = 0xBD;
 const VK_ADD: u32 = 0x6B;
@@ -250,8 +270,34 @@ pub struct BITMAPINFO {
     pub bmiColors: [u32; 1],
 }
 
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+
+pub(super) fn secure_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    for chunk in bytes.chunks_mut(u32::MAX as usize) {
+        // SAFETY: the exclusive slice is live for this synchronous call.
+        // The system-preferred RNG flag requires a null provider handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status < 0 {
+            return Err(std::io::Error::other(format!("BCryptGenRandom: {status:#x}")));
+        }
+    }
+    Ok(())
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
     fn GetModuleHandleW(lpModuleName: *const u16) -> HMODULE;
     fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
     fn GetProcAddress(hModule: HMODULE, lpProcName: *const u8) -> *mut c_void;
@@ -263,6 +309,8 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, flags: UINT) -> i32;
+    fn SystemParametersInfoW(action: UINT, param: UINT, value: *mut c_void, flags: UINT) -> BOOL;
     fn SetProcessDPIAware() -> BOOL;
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
     fn CreateWindowExW(
@@ -297,12 +345,15 @@ unsafe extern "system" {
         dwMilliseconds: DWORD,
         dwWakeMask: DWORD,
     ) -> DWORD;
+    fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     fn GetDC(hWnd: HWND) -> HDC;
     fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
     fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    fn GetWindowPlacement(hWnd: HWND, placement: *mut WindowPlacement) -> BOOL;
+    fn SetWindowPlacement(hWnd: HWND, placement: *const WindowPlacement) -> BOOL;
     fn IsZoomed(hWnd: HWND) -> BOOL;
     fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     fn MonitorFromWindow(hWnd: HWND, dwFlags: DWORD) -> *mut c_void;
@@ -319,6 +370,7 @@ unsafe extern "system" {
     ) -> BOOL;
     fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+    fn TrackMouseEvent(tracking: *mut TrackMouse) -> BOOL;
     fn SetCapture(hWnd: HWND) -> HWND;
     fn ReleaseCapture() -> BOOL;
     fn GetKeyState(nVirtKey: i32) -> i16;
@@ -349,6 +401,26 @@ unsafe extern "system" {
         iUsage: UINT,
         rop: DWORD,
     ) -> i32;
+    fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BITMAPINFO,
+        usage: UINT,
+        ppvBits: *mut *mut c_void,
+        hSection: *mut c_void,
+        offset: DWORD,
+    ) -> HBITMAP;
+    fn BitBlt(
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdcSrc: HDC,
+        x1: i32,
+        y1: i32,
+        rop: DWORD,
+    ) -> BOOL;
+    fn GdiFlush() -> BOOL;
     fn CreateCompatibleDC(hdc: HDC) -> HDC;
     fn DeleteDC(hdc: HDC) -> BOOL;
     fn CreateFontW(
@@ -456,6 +528,38 @@ fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
     }
 }
 
+pub(super) fn report_startup_error(message: &str) {
+    let message: Vec<_> = message.encode_utf16().chain([0]).collect();
+    let title: Vec<_> = "Ferrum Browser".encode_utf16().chain([0]).collect();
+    // SAFETY: both UTF-16 buffers remain valid throughout this synchronous call.
+    unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), 0x10) };
+}
+
+#[inline]
+pub(super) fn stack_remaining() -> usize {
+    use std::cell::Cell;
+    thread_local! {
+        // Stack bounds are fixed for a thread's lifetime; querying kernel32
+        // on every VM instruction dominated interpreter overhead.
+        static LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+    LIMITS.with(|cell| {
+        let (low, high) = match cell.get() {
+            Some(limits) => limits,
+            None => {
+                let (mut low, mut high) = (0usize, 0usize);
+                // SAFETY: kernel32 writes the two stack bounds to these local variables.
+                unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+                cell.set(Some((low, high)));
+                (low, high)
+            }
+        };
+        let marker = 0usize;
+        let here = std::ptr::addr_of!(marker) as usize;
+        if here > high { 0 } else { here.saturating_sub(low) }
+    })
+}
+
 fn current_modifiers() -> Modifiers {
     unsafe {
         Modifiers {
@@ -483,6 +587,7 @@ fn vk_to_key_and_code(vk: u32) -> (Key, String) {
         VK_DOWN => (Key::Down, String::from("ArrowDown")),
         VK_INSERT => (Key::Insert, String::from("Insert")),
         VK_DELETE => (Key::Delete, String::from("Delete")),
+        VK_OEM_COMMA => (Key::Char(','), String::from("Comma")),
         VK_OEM_PLUS | VK_ADD => (Key::Plus, String::from("Equal")),
         VK_OEM_MINUS | VK_SUBTRACT => (Key::Minus, String::from("Minus")),
         v if (VK_F1..=VK_F12).contains(&v) => {
@@ -516,22 +621,215 @@ fn vk_to_key_and_code(vk: u32) -> (Key, String) {
     }
 }
 
+struct WakeInner {
+    hwnd: AtomicUsize,
+    pending: AtomicBool,
+}
+
+/// Thread-safe, coalescing handle that wakes [`Win32Window::wait_events_timeout`]
+/// immediately from any worker/broker thread without polling delay.
+#[derive(Clone)]
+pub struct WindowWaker {
+    inner: Arc<WakeInner>,
+}
+
+impl WindowWaker {
+    /// Signals the UI thread event loop. Burst calls coalesce into a single
+    /// pending `WM_APP_WAKE` message, and calls after window destruction are
+    /// safe no-ops.
+    pub fn wake(&self) {
+        if self.inner.hwnd.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if !self.inner.pending.swap(true, Ordering::AcqRel) {
+            let hwnd = self.inner.hwnd.load(Ordering::Acquire);
+            if hwnd == 0 {
+                self.inner.pending.store(false, Ordering::Release);
+                return;
+            }
+            // SAFETY: `PostMessageW` is thread-safe; Windows validates the HWND in
+            // kernel mode if destruction races concurrently.
+            let ok = unsafe { PostMessageW(hwnd as HWND, WM_APP_WAKE, 0, 0) };
+            if ok == 0 {
+                self.inner.pending.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Persistent top-down 32-bit BGRA GDI DIBSection + memory DC for single-copy `BitBlt`.
+struct DibBackbuffer {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u32,
+    width: u32,
+    height: u32,
+}
+
+impl DibBackbuffer {
+    unsafe fn new(window_hdc: HDC, width: u32, height: u32) -> Option<Self> {
+        if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return None;
+        }
+        let pixel_count = (width as usize).checked_mul(height as usize)?;
+        let _byte_len = pixel_count.checked_mul(4)?;
+
+        let mem_dc = unsafe { CreateCompatibleDC(window_hdc) };
+        if mem_dc.is_null() {
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
+                biWidth: width as i32,
+                // Negative biHeight selects top-down DIB (origin top-left).
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [0],
+        };
+
+        let mut bits: *mut c_void = null_mut();
+        let hbmp = unsafe {
+            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+        };
+        if hbmp.is_null() || bits.is_null() {
+            unsafe {
+                if !hbmp.is_null() {
+                    let _ = DeleteObject(hbmp);
+                }
+                let _ = DeleteDC(mem_dc);
+            }
+            return None;
+        }
+
+        let old_bmp = unsafe { SelectObject(mem_dc, hbmp) };
+        if old_bmp.is_null() {
+            unsafe {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(mem_dc);
+            }
+            return None;
+        }
+
+        Some(Self {
+            mem_dc,
+            hbmp,
+            old_bmp,
+            bits: bits.cast::<u32>(),
+            width,
+            height,
+        })
+    }
+
+    #[inline]
+    unsafe fn blit_rows(&self, dst_hdc: HDC, y0: u32, y1: u32) {
+        let y0 = y0.min(self.height);
+        let y1 = y1.min(self.height);
+        if y1 <= y0 || self.width == 0 {
+            return;
+        }
+        unsafe {
+            let _ = BitBlt(
+                dst_hdc,
+                0,
+                y0 as i32,
+                self.width as i32,
+                (y1 - y0) as i32,
+                self.mem_dc,
+                0,
+                y0 as i32,
+                SRCCOPY,
+            );
+        }
+    }
+
+    #[inline]
+    unsafe fn blit_paint(&self, dst_hdc: HDC, rc: RECT) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let (x, y, cx, cy) = if rc.right > rc.left && rc.bottom > rc.top {
+            let x0 = rc.left.clamp(0, w);
+            let y0 = rc.top.clamp(0, h);
+            let x1 = rc.right.clamp(x0, w);
+            let y1 = rc.bottom.clamp(y0, h);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            (x0, y0, x1 - x0, y1 - y0)
+        } else {
+            (0, 0, w, h)
+        };
+        unsafe {
+            let _ = BitBlt(dst_hdc, x, y, cx, cy, self.mem_dc, x, y, SRCCOPY);
+        }
+    }
+}
+
+impl Drop for DibBackbuffer {
+    fn drop(&mut self) {
+        // SAFETY: GDI handles are exclusively owned by this backbuffer on the UI thread.
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_bmp.is_null() {
+                    let _ = SelectObject(self.mem_dc, self.old_bmp);
+                }
+                if !self.hbmp.is_null() {
+                    let _ = DeleteObject(self.hbmp);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            } else if !self.hbmp.is_null() {
+                let _ = DeleteObject(self.hbmp);
+            }
+        }
+    }
+}
+
 struct Win32State {
     width: u32,
     height: u32,
     dpi_scale: f32,
     cursor: CursorIcon,
     events: Vec<WindowEvent>,
-    backbuffer: Vec<u32>,
-    buf_width: u32,
-    buf_height: u32,
+    d3d11: Option<D3d11Presenter>,
+    dib: Option<DibBackbuffer>,
+    wake: Arc<WakeInner>,
     high_surrogate: Option<u16>,
     mouse_buttons_down: u8,
+    tracking_leave: bool,
     /// Draggable custom titlebar strip `(x0, x1, height)` in client pixels (empty space in tab bar).
     caption_drag: (f32, f32, f32),
+    fullscreen: bool,
+    minimized: bool,
+}
+
+// Desktop version of WINDOWPLACEMENT. WinUser.h includes rcDevice only
+// under _MAC. The saved normal rect uses workspace coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WindowPlacement {
+    length: UINT,
+    flags: UINT,
+    command: UINT,
+    min: POINT,
+    max: POINT,
+    normal: RECT,
 }
 
 pub struct Win32Window {
+    restore: Option<(isize, WindowPlacement)>,
     hwnd: HWND,
     state: Box<Win32State>,
 }
@@ -605,24 +903,34 @@ impl Win32Window {
             let height = (client.bottom - client.top).max(1) as u32;
             let dpi_scale = query_window_dpi(hwnd);
 
+            let wake = Arc::new(WakeInner {
+                hwnd: AtomicUsize::new(hwnd as usize),
+                pending: AtomicBool::new(false),
+            });
+
+            let d3d11 = D3d11Presenter::new(hwnd, width, height).ok();
+
             let mut state = Box::new(Win32State {
                 width,
                 height,
                 dpi_scale,
                 cursor: CursorIcon::Default,
                 events: Vec::with_capacity(64),
-                backbuffer: Vec::new(),
-                buf_width: 0,
-                buf_height: 0,
+                d3d11,
+                dib: None,
+                wake,
                 high_surrogate: None,
                 mouse_buttons_down: 0,
+                tracking_leave: false,
+                fullscreen: false,
+                minimized: false,
                 caption_drag: (0.0, (width as f32 - 140.0).max(0.0), 38.0),
             });
 
             let state_ptr: *mut Win32State = &mut *state;
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-            Ok(Self { hwnd, state })
+            Ok(Self { hwnd, state, restore: None })
         }
     }
 
@@ -649,22 +957,138 @@ impl Win32Window {
         self.poll_events()
     }
 
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker {
+            inner: Arc::clone(&self.state.wake),
+        }
+    }
+
+    pub fn supports_gpu_video_overlay(&self) -> bool {
+        self.state.d3d11.is_some()
+    }
+
     pub fn present(&mut self, pixels_bgra: &[u32], width: u32, height: u32) {
-        if width == 0 || height == 0 || pixels_bgra.len() < (width as usize * height as usize) {
+        self.present_with_video(pixels_bgra, width, height, 0, height, None);
+    }
+
+    /// Presents only the dirty row range `y0..y1`; falls back to full present on size changes.
+    pub fn present_rows(&mut self, pixels_bgra: &[u32], width: u32, height: u32, y0: u32, y1: u32) {
+        self.present_with_video(pixels_bgra, width, height, y0, y1, None);
+    }
+
+    /// Presents dirty rows `y0..y1` of `pixels_bgra` via Direct3D 11 Flip-Model
+    /// (with optional hardware NV12 video layer compositing), automatically
+    /// recovering from `DXGI_ERROR_DEVICE_REMOVED` or falling back to GDI `BitBlt`.
+    pub fn present_with_video(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+        video: Option<GpuVideoOverlay<'_>>,
+    ) {
+        let Some(count) = (width as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if count == 0 || pixels_bgra.len() < count {
             return;
         }
-        self.state.buf_width = width;
-        self.state.buf_height = height;
-        let count = (width as usize) * (height as usize);
-        self.state.backbuffer.clear();
-        self.state.backbuffer.extend_from_slice(&pixels_bgra[..count]);
 
-        unsafe {
-            let hdc = GetDC(self.hwnd);
-            if !hdc.is_null() {
-                blit_buffer(hdc, &self.state.backbuffer, width, height);
+        if self.state.d3d11.is_some() {
+            let status = self
+                .state
+                .d3d11
+                .as_mut()
+                .unwrap()
+                .present_with_video(pixels_bgra, width, height, y0, y1, video);
+            if status == PresentStatus::Ok {
+                return;
+            }
+            // Device removed/reset: drop old D3D11 resources and attempt one clean recreate.
+            self.state.d3d11 = None;
+            if let Ok(mut fresh) = D3d11Presenter::new(self.hwnd, width, height) {
+                if fresh.present_with_video(pixels_bgra, width, height, 0, height, video)
+                    == PresentStatus::Ok
+                {
+                    self.state.d3d11 = Some(fresh);
+                    return;
+                }
+            }
+        }
+
+        self.present_gdi_rows(pixels_bgra, width, height, y0, y1);
+    }
+
+    /// Fast-path video-only presentation updating ONLY the D3D11 NV12 textures.
+    pub fn present_video_only(&mut self, video: GpuVideoOverlay<'_>) -> bool {
+        let Some(gpu) = self.state.d3d11.as_mut() else {
+            return false;
+        };
+        match gpu.present_video_only(video) {
+            Ok(presented) => presented,
+            Err(PresentStatus::DeviceLost) => {
+                self.state.d3d11 = None;
+                let (w, h) = (self.state.width.max(1), self.state.height.max(1));
+                self.state.d3d11 = D3d11Presenter::new(self.hwnd, w, h).ok();
+                false
+            }
+            Err(PresentStatus::Ok) => false,
+        }
+    }
+
+    fn present_gdi_rows(&mut self, pixels_bgra: &[u32], width: u32, height: u32, y0: u32, y1: u32) {
+        let Some(count) = (width as usize).checked_mul(height as usize) else {
+            return;
+        };
+        if count == 0 || pixels_bgra.len() < count {
+            return;
+        }
+        let matches = matches!(
+            self.state.dib.as_ref(),
+            Some(dib) if dib.width == width && dib.height == height
+        );
+        if !matches {
+            // SAFETY: `self.hwnd` is live for the duration of `Win32Window`; `GetDC` is paired with `ReleaseDC`.
+            unsafe {
+                let hdc = GetDC(self.hwnd);
+                if hdc.is_null() {
+                    return;
+                }
+                self.state.dib = DibBackbuffer::new(hdc, width, height);
+                if let Some(dib) = self.state.dib.as_ref() {
+                    std::ptr::copy_nonoverlapping(pixels_bgra.as_ptr(), dib.bits, count);
+                    dib.blit_rows(hdc, 0, height);
+                } else {
+                    blit_buffer_fallback(hdc, &pixels_bgra[..count], width, height);
+                }
                 let _ = ReleaseDC(self.hwnd, hdc);
             }
+            return;
+        }
+        let y0 = y0.min(height);
+        let y1 = y1.min(height);
+        if y1 <= y0 {
+            return;
+        }
+        let start = (y0 as usize) * (width as usize);
+        let len = ((y1 - y0) as usize) * (width as usize);
+        // SAFETY: `matches` verified `dib` has `width * height` pixels and `start + len <= count`.
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            if hdc.is_null() {
+                return;
+            }
+            if let Some(dib) = self.state.dib.as_ref() {
+                let _ = GdiFlush();
+                std::ptr::copy_nonoverlapping(
+                    pixels_bgra.as_ptr().add(start),
+                    dib.bits.add(start),
+                    len,
+                );
+                dib.blit_rows(hdc, y0, y1);
+            }
+            let _ = ReleaseDC(self.hwnd, hdc);
         }
     }
 
@@ -704,6 +1128,54 @@ impl Win32Window {
         }
     }
 
+    pub fn set_fullscreen(&mut self, enter: bool) -> bool {
+        if enter == self.state.fullscreen {
+            return true;
+        }
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        // SAFETY: the HWND is owned by this thread, the placement and the
+        // monitor structure have their native sizes. No borrow of Win32State
+        // is held while user32 dispatches synchronous window messages.
+        unsafe {
+            if enter {
+                let mut placement = WindowPlacement {
+                    length: std::mem::size_of::<WindowPlacement>() as UINT,
+                    ..Default::default()
+                };
+                let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as DWORD,
+                    ..Default::default()
+                };
+                if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0
+                    || GetWindowPlacement(self.hwnd, &mut placement) == 0
+                {
+                    return false;
+                }
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                if style == 0 {return false;}
+                self.restore = Some((style, placement));
+                self.state.fullscreen = true;
+                let r = info.rcMonitor;
+                let popup = (style as DWORD & !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP;
+                if SetWindowLongPtrW(self.hwnd, GWL_STYLE, popup as isize) != 0
+                    && SetWindowPos(self.hwnd, null_mut(), r.left, r.top,
+                        r.right - r.left, r.bottom - r.top, flags) != 0
+                {
+                    return true;
+                }
+            }
+            self.state.fullscreen = false;
+            if let Some((style, placement)) = self.restore.take() {
+                let _ = SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+                let _ = SetWindowPlacement(self.hwnd, &placement);
+                let _ = SetWindowPos(self.hwnd, null_mut(), 0, 0, 0, 0,
+                    flags | SWP_NOMOVE | SWP_NOSIZE);
+            }
+            !enter
+        }
+    }
+
     pub fn toggle_maximize(&mut self) {
         unsafe {
             if IsZoomed(self.hwnd) != 0 {
@@ -721,6 +1193,11 @@ impl Win32Window {
 
 impl Drop for Win32Window {
     fn drop(&mut self) {
+        // Disarm cross-thread wakers and release DXGI/GDI resources before destroying
+        // the HWND so the swap chain never outlives its window handle.
+        self.state.wake.hwnd.store(0, Ordering::Release);
+        self.state.d3d11 = None;
+        self.state.dib = None;
         if !self.hwnd.is_null() {
             unsafe {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -731,7 +1208,7 @@ impl Drop for Win32Window {
     }
 }
 
-unsafe fn blit_buffer(hdc: HDC, pixels: &[u32], width: u32, height: u32) {
+unsafe fn blit_buffer_fallback(hdc: HDC, pixels: &[u32], width: u32, height: u32) {
     if pixels.is_empty() || width == 0 || height == 0 {
         return;
     }
@@ -801,6 +1278,9 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     // Handle `WM_NCCALCSIZE` before `GWLP_USERDATA` is attached so the OS titlebar never flashes on startup!
     if msg == WM_NCCALCSIZE {
+        if unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as DWORD & WS_POPUP != 0 {
+            return 0;
+        }
         if wparam != 0 && lparam != 0 {
             let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
             let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
@@ -853,6 +1333,7 @@ unsafe extern "system" fn wnd_proc(
     let state = unsafe { &mut *state_ptr };
 
     match msg {
+        WM_NCHITTEST if state.fullscreen => HTCLIENT,
         WM_NCHITTEST => {
             let sx = (lparam & 0xFFFF) as i16 as i32;
             let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -939,17 +1420,39 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => 0,
         WM_ERASEBKGND => 1,
+        WM_APP_WAKE => {
+            state.wake.pending.store(false, Ordering::Release);
+            0
+        }
         WM_SIZE => {
+            const SIZE_MINIMIZED: usize = 1;
+            let minimized = wparam == SIZE_MINIMIZED;
+            if state.minimized != minimized {
+                state.minimized = minimized;
+                state.events.push(WindowEvent::VisibilityChanged(!minimized));
+            }
+            if minimized {return 0;}
             let w = ((lparam & 0xFFFF) as u32).max(1);
             let h = (((lparam >> 16) & 0xFFFF) as u32).max(1);
             if w != state.width || h != state.height {
                 state.width = w;
                 state.height = h;
-                state.events.push(WindowEvent::Resized {
-                    width: w,
-                    height: h,
-                    dpi_scale: state.dpi_scale,
-                });
+                if let Some(WindowEvent::Resized {
+                    width,
+                    height,
+                    dpi_scale,
+                }) = state.events.last_mut()
+                {
+                    *width = w;
+                    *height = h;
+                    *dpi_scale = state.dpi_scale;
+                } else {
+                    state.events.push(WindowEvent::Resized {
+                        width: w,
+                        height: h,
+                        dpi_scale: state.dpi_scale,
+                    });
+                }
             }
             0
         }
@@ -980,15 +1483,34 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_PAINT => {
-            unsafe {
+            let needs_redraw = unsafe {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.is_null() && !state.backbuffer.is_empty() {
-                    blit_buffer(hdc, &state.backbuffer, state.buf_width, state.buf_height);
+                let mut missing_or_stale = true;
+                if let Some(gpu) = state.d3d11.as_mut() {
+                    if gpu.has_ui_frame() {
+                        if gpu.re_present() == PresentStatus::DeviceLost {
+                            state.d3d11 = None;
+                            missing_or_stale = true;
+                        } else {
+                            missing_or_stale = gpu.size() != (state.width, state.height);
+                        }
+                    }
+                } else if !hdc.is_null() {
+                    if let Some(dib) = state.dib.as_ref() {
+                        dib.blit_paint(hdc, ps.rcPaint);
+                        missing_or_stale = dib.width != state.width || dib.height != state.height;
+                    }
                 }
                 let _ = EndPaint(hwnd, &ps);
+                missing_or_stale
+            };
+            // Only request a full app re-render before the first present or while
+            // the backbuffer size trails the client rect; normal expose/PrintWindow
+            // repaints are satisfied directly by D3D11/DIBSection above.
+            if needs_redraw && !matches!(state.events.last(), Some(WindowEvent::RedrawRequested)) {
+                state.events.push(WindowEvent::RedrawRequested);
             }
-            state.events.push(WindowEvent::RedrawRequested);
             0
         }
         WM_SETCURSOR => {
@@ -1008,13 +1530,42 @@ unsafe extern "system" fn wnd_proc(
             state.events.push(WindowEvent::FocusChanged(false));
             0
         }
-        WM_MOUSEMOVE => {
-            let (x, y) = lparam_coords(lparam);
+        WM_MOUSELEAVE => {
+            state.tracking_leave = false;
             state.events.push(WindowEvent::MouseMove {
-                x,
-                y,
-                modifiers: current_modifiers(),
+                x: -1.0, y: -1.0, modifiers: current_modifiers(),
             });
+            0
+        }
+        WM_MOUSEMOVE => {
+            if !state.tracking_leave {
+                let mut tracking = TrackMouse {
+                    size: std::mem::size_of::<TrackMouse>() as DWORD,
+                    flags: TME_LEAVE,
+                    window: hwnd,
+                    hover_time: 0,
+                };
+                state.tracking_leave = unsafe { TrackMouseEvent(&mut tracking) } != 0;
+            }
+            let (x, y) = lparam_coords(lparam);
+            let modifiers = current_modifiers();
+            // Coalesce burst hover moves when no mouse button is held down so
+            // fast cursor sweeps don't replay stale hit-tests.
+            if state.mouse_buttons_down == 0 {
+                if let Some(WindowEvent::MouseMove {
+                    x: px,
+                    y: py,
+                    modifiers: prev_mods,
+                }) = state.events.last_mut()
+                {
+                    if *prev_mods == modifiers && *px >= 0.0 && *py >= 0.0 {
+                        *px = x;
+                        *py = y;
+                        return 0;
+                    }
+                }
+            }
+            state.events.push(WindowEvent::MouseMove { x, y, modifiers });
             0
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
@@ -1398,4 +1949,175 @@ mod tests {
         );
         assert!(!win.is_maximized());
     }
+
+    #[test]
+    fn verify_dib_section_present_and_partial_rows() {
+        let mut win = Win32Window::new(WindowConfig {
+            title: String::from("Ferrum DIBSection Verification"),
+            width: 480,
+            height: 360,
+            dark_mode: true,
+        })
+        .expect("Win32Window should create cleanly");
+        // Exercise the GDI DIBSection fallback path explicitly.
+        win.state.d3d11 = None;
+        let _ = win.poll_events();
+
+        let (w, h) = (320u32, 200u32);
+        let count = (w as usize) * (h as usize);
+        let frame1 = vec![0xFF11_2233u32; count];
+        win.present(&frame1, w, h);
+
+        {
+            let dib = win.state.dib.as_ref().expect("DIBSection should be allocated");
+            assert_eq!((dib.width, dib.height), (w, h));
+            let slice = unsafe { std::slice::from_raw_parts(dib.bits, count) };
+            assert_eq!(slice[0], 0xFF11_2233);
+            assert_eq!(slice[count - 1], 0xFF11_2233);
+        }
+
+        let frame2 = vec![0xFFAA_BBCCu32; count];
+        win.present_rows(&frame2, w, h, 10, 20);
+        {
+            let dib = win.state.dib.as_ref().expect("DIBSection should be reused");
+            let slice = unsafe { std::slice::from_raw_parts(dib.bits, count) };
+            assert_eq!(slice[9 * w as usize], 0xFF11_2233);
+            assert_eq!(slice[10 * w as usize], 0xFFAA_BBCC);
+            assert_eq!(slice[19 * w as usize + (w as usize - 1)], 0xFFAA_BBCC);
+            assert_eq!(slice[20 * w as usize], 0xFF11_2233);
+        }
+
+        let (w2, h2) = (400u32, 240u32);
+        let frame3 = vec![0xFF44_5566u32; (w2 as usize) * (h2 as usize)];
+        win.present(&frame3, w2, h2);
+        let dib = win.state.dib.as_ref().expect("DIBSection should resize cleanly");
+        assert_eq!((dib.width, dib.height), (w2, h2));
+    }
+
+    #[test]
+    fn verify_d3d11_present_partial_rows_and_nv12_video_overlay() {
+        let mut win = Win32Window::new(WindowConfig {
+            title: String::from("Ferrum D3D11 Verification"),
+            width: 480,
+            height: 360,
+            dark_mode: true,
+        })
+        .expect("Win32Window should create cleanly");
+        let _ = win.poll_events();
+        assert!(
+            win.supports_gpu_video_overlay(),
+            "D3D11 hardware/WARP presenter should initialize on Windows"
+        );
+
+        let (w, h) = win.size();
+        let mut ui = vec![0xFF1A_1F2Bu32; (w as usize) * (h as usize)];
+        // Punch transparent hole in the center for the NV12 video layer.
+        for y in 40..200.min(h) {
+            for x in 40..360.min(w) {
+                ui[(y * w + x) as usize] = 0x0000_0000;
+            }
+        }
+        let y_plane = vec![180u8; 320 * 160];
+        let uv_plane = vec![128u8; 320 * 80];
+        let overlay = GpuVideoOverlay {
+            dst_rect: crate::VideoRect {
+                x: 40.0,
+                y: 40.0,
+                width: 320.0,
+                height: 160.0,
+            },
+            clip_rect: crate::VideoRect {
+                x: 40.0,
+                y: 40.0,
+                width: 320.0,
+                height: 160.0,
+            },
+            src_w: 320,
+            src_h: 160,
+            stride_y: 320,
+            stride_uv: 320,
+            bt709: true,
+            full_range: false,
+            serial: 1,
+            y_plane: &y_plane,
+            uv_plane: &uv_plane,
+        };
+        win.present_with_video(&ui, w, h, 0, h, Some(overlay));
+        // Partial row upload + unchanged video serial (skips NV12 re-upload).
+        win.present_with_video(&ui, w, h, 10, 30, Some(overlay));
+        // Fast-path video-only update (new serial, zero UI upload).
+        let mut overlay2 = overlay;
+        overlay2.serial = 2;
+        assert!(win.present_video_only(overlay2));
+        // Resize cleanly.
+        let (w2, h2) = (520u32, 380u32);
+        let ui2 = vec![0xFF22_3344u32; (w2 as usize) * (h2 as usize)];
+        win.present(&ui2, w2, h2);
+        assert_eq!(win.state.d3d11.as_ref().unwrap().size(), (w2, h2));
+    }
+
+    #[test]
+    fn verify_window_waker_wakes_wait_events_immediately() {
+        let mut win = Win32Window::new(WindowConfig {
+            title: String::from("Ferrum WindowWaker Verification"),
+            width: 480,
+            height: 360,
+            dark_mode: true,
+        })
+        .expect("Win32Window should create cleanly");
+        let (w, h) = win.size();
+        let pixels = vec![0xFF10_2030u32; (w as usize) * (h as usize)];
+        win.present(&pixels, w, h);
+        let _ = win.poll_events();
+
+        let waker = win.waker();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_bg = Arc::clone(&fired);
+        let bg = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fired_bg.store(true, Ordering::Release);
+            for _ in 0..8 {
+                waker.wake();
+            }
+        });
+
+        let start = std::time::Instant::now();
+        loop {
+            let _ = win.wait_events_timeout(2000);
+            if fired.load(Ordering::Acquire) {
+                break;
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(1000),
+                "wait_events_timeout timed out waiting for WindowWaker"
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1000),
+            "WindowWaker woke too slowly: {:?}",
+            start.elapsed()
+        );
+        let _ = bg.join();
+        let _ = win.poll_events();
+        assert!(
+            !win.state.wake.pending.load(Ordering::Acquire),
+            "WM_APP_WAKE dispatch must reset pending flag"
+        );
+
+        let stale_waker = win.waker();
+        drop(win);
+        stale_waker.wake();
+    }
+}
+
+/// Read the current user's animation preference without modifying it.
+pub(super) fn reduced_motion() -> Option<bool> {
+    const SPI_GETCLIENTAREAANIMATION: UINT = 0x1042;
+    let mut enabled: BOOL = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION expects a writable BOOL for the
+    // duration of the synchronous query and retains no pointer.
+    let ok = unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+    };
+    (ok != 0).then_some(enabled == 0)
 }

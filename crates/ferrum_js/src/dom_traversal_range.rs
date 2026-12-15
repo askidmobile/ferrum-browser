@@ -760,6 +760,33 @@ fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
         let idx = get_range_idx(rt, &this)?;
         Ok(JsVal::str(range_to_string(&rt.doc, &rt.ranges[idx])))
     });
+    rt.set_native_method(obj, "createContextualFragment", |rt, this, args| {
+        let idx = get_range_idx(rt, &this)?;
+        let start = rt.ranges[idx].start_container;
+        let owner = rt.doc.nodes[start.0].owner_doc;
+        let ns = rt.doc.as_element(start)
+            .or_else(|| rt.doc.nodes[start.0].parent.and_then(|p| rt.doc.as_element(p)))
+            .map_or(ferrum_html::Namespace::Html, |e| e.namespace);
+        let Some(markup) = args.first() else {
+            return Err(rt.throw_str("TypeError: createContextualFragment requires markup"));
+        };
+        let source = crate::trusted::html(rt,markup,"Range createContextualFragment")?;
+        let tree = ferrum_html::parse_fragment(&source, ns);
+        let fragment = rt.doc.create_fragment();
+        for child in tree.children(tree.root()) {
+            let node = rt.doc.import_subtree(&tree, child);
+            rt.doc.append_child(fragment, node);
+        }
+        rt.doc.set_subtree_owner_doc(fragment, owner);
+        // A Range creates a detached fragment with script execution enabled.
+        // Connection steps still enforce type, policy and one-time execution.
+        for node in rt.doc.descendants(fragment) {
+            if rt.doc.as_element(node).is_some_and(|e| e.tag_name == "script") {
+                rt.created_scripts.insert(node);
+            }
+        }
+        Ok(wrap_dom_node(rt, fragment))
+    });
     rt.set_native_method(obj, "cloneContents", |rt, this, _| {
         let idx = get_range_idx(rt, &this)?;
         let frag = range_clone_or_extract(rt, idx, false)?;

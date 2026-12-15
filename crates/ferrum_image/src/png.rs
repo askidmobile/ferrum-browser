@@ -26,11 +26,14 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
             as usize;
         let chunk_type = &bytes[pos + 4..pos + 8];
         pos += 8;
-        if pos + len + 4 > bytes.len() {
+        let Some(next_pos) = pos.checked_add(len).and_then(|e| e.checked_add(4)) else {
+            break;
+        };
+        if next_pos > bytes.len() {
             break;
         }
         let chunk_data = &bytes[pos..pos + len];
-        pos += len + 4; // skip CRC
+        pos = next_pos; // skip CRC
 
         match chunk_type {
             b"IHDR" => {
@@ -280,30 +283,59 @@ fn unpack_row_to_rgba(
 ) {
     match color_type {
         0 => {
-            let trns_val = if trns.len() >= 2 {
-                Some(if bit_depth == 16 { trns[0] } else { trns[1] })
+            if bit_depth == 16 {
+                let trns_u16 = if trns.len() >= 2 {
+                    Some(u16::from_be_bytes([trns[0], trns[1]]))
+                } else {
+                    None
+                };
+                for x in 0..width {
+                    let raw16 = u16::from_be_bytes([row[x * 2], row[x * 2 + 1]]);
+                    let g = row[x * 2];
+                    let a = if trns_u16 == Some(raw16) { 0 } else { 255 };
+                    let o = x * 4;
+                    dst_rgba[o..o + 4].copy_from_slice(&[g, g, g, a]);
+                }
             } else {
-                None
-            };
-            for x in 0..width {
-                let raw_v = read_subbyte_sample(row, x, bit_depth);
-                let g = scale_gray(raw_v, bit_depth);
-                let a = if trns_val == Some(raw_v) { 0 } else { 255 };
-                let o = x * 4;
-                dst_rgba[o] = g;
-                dst_rgba[o + 1] = g;
-                dst_rgba[o + 2] = g;
-                dst_rgba[o + 3] = a;
+                let trns_val = if trns.len() >= 2 {
+                    Some(trns[1])
+                } else {
+                    None
+                };
+                for x in 0..width {
+                    let raw_v = read_subbyte_sample(row, x, bit_depth);
+                    let g = scale_gray(raw_v, bit_depth);
+                    let a = if trns_val == Some(raw_v) { 0 } else { 255 };
+                    let o = x * 4;
+                    dst_rgba[o] = g;
+                    dst_rgba[o + 1] = g;
+                    dst_rgba[o + 2] = g;
+                    dst_rgba[o + 3] = a;
+                }
             }
         }
         2 => {
             if bit_depth == 16 {
+                let trns_rgb16 = if trns.len() >= 6 {
+                    Some([
+                        u16::from_be_bytes([trns[0], trns[1]]),
+                        u16::from_be_bytes([trns[2], trns[3]]),
+                        u16::from_be_bytes([trns[4], trns[5]]),
+                    ])
+                } else {
+                    None
+                };
                 for x in 0..width {
-                    let r = row[x * 6];
-                    let g = row[x * 6 + 2];
-                    let b = row[x * 6 + 4];
+                    let r16 = u16::from_be_bytes([row[x * 6], row[x * 6 + 1]]);
+                    let g16 = u16::from_be_bytes([row[x * 6 + 2], row[x * 6 + 3]]);
+                    let b16 = u16::from_be_bytes([row[x * 6 + 4], row[x * 6 + 5]]);
+                    let a = if trns_rgb16 == Some([r16, g16, b16]) {
+                        0
+                    } else {
+                        255
+                    };
                     let o = x * 4;
-                    dst_rgba[o..o + 4].copy_from_slice(&[r, g, b, 255]);
+                    dst_rgba[o..o + 4].copy_from_slice(&[row[x * 6], row[x * 6 + 2], row[x * 6 + 4], a]);
                 }
             } else {
                 let trns_rgb = if trns.len() >= 6 {
@@ -408,4 +440,61 @@ pub fn encode_png(img: &RgbaImage) -> Vec<u8> {
     write_chunk(&mut out, b"IDAT", &compressed);
     write_chunk(&mut out, b"IEND", &[]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_png(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        trns: Option<&[u8]>,
+        scanlines: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = bit_depth;
+        ihdr[9] = color_type;
+        write_chunk(&mut out, b"IHDR", &ihdr);
+        if let Some(t) = trns {
+            write_chunk(&mut out, b"tRNS", t);
+        }
+        let compressed = compress_zlib(scanlines);
+        write_chunk(&mut out, b"IDAT", &compressed);
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn png_16bit_gray_and_rgb_trns_match_full_16bit_samples() {
+        // 16-bit grayscale (color_type=0): pixel 0 = 0x8001 (transparent), pixel 1 = 0x8002 (opaque)
+        let gray_scan = [0u8, 0x80, 0x01, 0x80, 0x02];
+        let gray_png = build_png(2, 1, 16, 0, Some(&[0x80, 0x01]), &gray_scan);
+        let img = decode_png(&gray_png).expect("decode 16-bit gray PNG");
+        assert_eq!(img.get_pixel(0, 0), [0x80, 0x80, 0x80, 0]);
+        assert_eq!(img.get_pixel(1, 0), [0x80, 0x80, 0x80, 255]);
+
+        // 16-bit RGB (color_type=2): pixel 0 matches tRNS (0x1234, 0x5678, 0x9ABC), pixel 1 differs in low byte
+        let rgb_scan = [
+            0u8, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, // pixel 0 (transparent)
+            0x12, 0x35, 0x56, 0x78, 0x9A, 0xBC, // pixel 1 (opaque)
+        ];
+        let rgb_png = build_png(
+            2,
+            1,
+            16,
+            2,
+            Some(&[0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC]),
+            &rgb_scan,
+        );
+        let img2 = decode_png(&rgb_png).expect("decode 16-bit RGB PNG");
+        assert_eq!(img2.get_pixel(0, 0), [0x12, 0x56, 0x9A, 0]);
+        assert_eq!(img2.get_pixel(1, 0), [0x12, 0x56, 0x9A, 255]);
+    }
 }

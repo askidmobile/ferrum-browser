@@ -1,0 +1,622 @@
+//! A single owner reads and writes one negotiated connection. HPACK and
+//! the connection window are shared by streams, response bytes are not.
+use super::{Job, MAX_ACTIVE, hpack};
+use crate::{
+    HttpVersion,
+    http::MAX_RESPONSE_BODY_BYTES,
+    http1::{self, Fields, Head, MAX_HEADER_BYTES},
+    is_valid_header_name, is_valid_header_value,
+    transport::Stream,
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Read, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const PRIORITY: u8 = 2;
+const RST: u8 = 3;
+const SETTINGS: u8 = 4;
+const PUSH_PROMISE: u8 = 5;
+const PING: u8 = 6;
+const GOAWAY: u8 = 7;
+const WINDOW: u8 = 8;
+const CONT: u8 = 9;
+const END: u8 = 1;
+const ACK: u8 = 1;
+const BLOCK_END: u8 = 4;
+const PADDED: u8 = 8;
+const HAS_PRIORITY: u8 = 32;
+const FRAME: usize = 16384;
+const MAX_WINDOW: i64 = 0x7fff_ffff;
+const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const CONN_WINDOW: u32 = 8 * 1024 * 1024;
+const MAX_BUFFERED: usize = 128 * 1024 * 1024;
+
+fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+    debug_assert!(payload.len() <= FRAME);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    out.extend_from_slice(&[kind, flags]);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(payload);
+}
+fn uint(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes[..4].try_into().unwrap())
+}
+fn stream_id(bytes: &[u8]) -> u32 {
+    uint(bytes) & 0x7fff_ffff
+}
+
+fn preface() -> Vec<u8> {
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    let mut settings = Vec::new();
+    for (id, value) in [
+        (2u16, 0u32),
+        (4, STREAM_WINDOW),
+        (6, MAX_HEADER_BYTES as u32),
+    ] {
+        settings.extend_from_slice(&id.to_be_bytes());
+        settings.extend_from_slice(&value.to_be_bytes());
+    }
+    frame(&mut out, SETTINGS, 0, 0, &settings);
+    frame(&mut out, WINDOW, 0, 0, &(CONN_WINDOW - 65535).to_be_bytes());
+    out
+}
+
+struct Response {
+    job: Job,
+    sent: usize,
+    window: i64,
+    received: u32,
+    interim: usize,
+    head: Option<Head>,
+    len: Option<u64>,
+    raw: Vec<u8>,
+}
+struct Block {
+    id: u32,
+    ended: bool,
+    data: Vec<u8>,
+}
+struct Session {
+    next: u32,
+    max_streams: usize,
+    initial: i64,
+    window: i64,
+    received: u32,
+    buffered: usize,
+    pending: Option<Block>,
+    decoder: hpack::Decoder,
+    streams: BTreeMap<u32, Response>,
+    out: Vec<u8>,
+    settings: bool,
+    draining: bool,
+    timeout: Duration,
+}
+impl Session {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            next: 1,
+            max_streams: MAX_ACTIVE,
+            initial: 65535,
+            window: 65535,
+            received: 0,
+            buffered: 0,
+            pending: None,
+            decoder: hpack::Decoder::default(),
+            streams: BTreeMap::new(),
+            out: preface(),
+            settings: false,
+            draining: false,
+            timeout,
+        }
+    }
+    fn start(&mut self, mut job: Job) {
+        let id = self.next;
+        self.next += 2;
+        let mut pieces = job.headers.chunks(FRAME).peekable();
+        let mut first = true;
+        while let Some(bytes) = pieces.next() {
+            let kind = if first { HEADERS } else { CONT };
+            let mut flags = if pieces.peek().is_none() {
+                BLOCK_END
+            } else {
+                0
+            };
+            if first && job.payload.is_empty() {
+                flags |= END;
+            }
+            frame(&mut self.out, kind, flags, id, bytes);
+            first = false;
+        }
+        job.headers = Vec::new();
+        self.streams.insert(
+            id,
+            Response {
+                job,
+                sent: 0,
+                window: self.initial,
+                received: 0,
+                interim: 0,
+                head: None,
+                len: None,
+                raw: Vec::new(),
+            },
+        );
+    }
+
+    fn write_bodies(&mut self) {
+        while self.window > 0 && self.out.len() < 512 * 1024 {
+            let mut progress = false;
+            for (&id, r) in &mut self.streams {
+                let left = r.job.payload.len() - r.sent;
+                if left == 0 || r.window <= 0 || self.window <= 0 {
+                    continue;
+                }
+                let len = left.min(FRAME).min(self.window.min(r.window) as usize);
+                frame(
+                    &mut self.out,
+                    DATA,
+                    if len == left { END } else { 0 },
+                    id,
+                    &r.job.payload[r.sent..r.sent + len],
+                );
+                r.sent += len;
+                self.window -= len as i64;
+                r.window -= len as i64;
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn remove(&mut self, id: u32) -> Option<Response> {
+        let r = self.streams.remove(&id)?;
+        self.buffered -= r.raw.len();
+        Some(r)
+    }
+
+    fn reject(&mut self, id: u32, reason: &str, reset: Option<u32>) {
+        if let Some(r) = self.remove(id) {
+            if let Some(code) = reset {
+                frame(&mut self.out, RST, 0, id, &code.to_be_bytes());
+            }
+            r.job.fail(reason);
+        }
+    }
+
+    fn finish(&mut self, id: u32) {
+        let Some(r) = self.remove(id) else {
+            return;
+        };
+        let Some(head) = r.head else {
+            r.job.fail("Missing final HTTP/2 headers");
+            return;
+        };
+        if r.len.is_some_and(|n| n != r.raw.len() as u64) {
+            r.job.fail("Incomplete HTTP/2 body");
+            return;
+        }
+        if r.sent < r.job.payload.len() {
+            frame(&mut self.out, RST, 0, id, &0u32.to_be_bytes());
+        }
+        r.job.tx.send(Ok((head, r.raw)));
+    }
+
+    fn settings(&mut self, flags: u8, payload: &[u8]) -> Result<(), String> {
+        if flags & ACK != 0 {
+            if !payload.is_empty() || !self.settings {
+                return Err("Invalid HTTP/2 settings ACK".into());
+            }
+            return Ok(());
+        }
+        if payload.len() % 6 != 0 {
+            return Err("Invalid HTTP/2 settings length".into());
+        }
+        for pair in payload.chunks_exact(6) {
+            let n = uint(&pair[2..]);
+            match u16::from_be_bytes([pair[0], pair[1]]) {
+                2 if n > 1 => return Err("Invalid HTTP/2 push setting".into()),
+                3 => self.max_streams = (n as usize).min(MAX_ACTIVE),
+                4 => {
+                    if i64::from(n) > MAX_WINDOW {
+                        return Err("Invalid initial window".into());
+                    }
+                    let change = i64::from(n) - self.initial;
+                    for s in self.streams.values_mut() {
+                        s.window += change;
+                        if s.window > MAX_WINDOW {
+                            return Err("Stream window overflow".into());
+                        }
+                    }
+                    self.initial = i64::from(n);
+                }
+                5 if !(16384..=16777215).contains(&n) => {
+                    return Err("Invalid frame size setting".into());
+                }
+                _ => {}
+            }
+        }
+        self.settings = true;
+        frame(&mut self.out, SETTINGS, ACK, 0, &[]);
+        Ok(())
+    }
+
+    fn window(&mut self, id: u32, payload: &[u8]) -> Result<(), String> {
+        if payload.len() != 4 {
+            return Err("Invalid WINDOW_UPDATE".into());
+        }
+        let change = i64::from(stream_id(payload));
+        if id == 0 {
+            if change == 0 || self.window + change > MAX_WINDOW {
+                return Err("HTTP/2 connection window overflow".into());
+            }
+            self.window += change;
+        } else if let Some(r) = self.streams.get_mut(&id) {
+            if change == 0 || r.window + change > MAX_WINDOW {
+                self.reject(id, "HTTP/2 stream window overflow", Some(3));
+            } else {
+                r.window += change;
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_data(&mut self, id: u32, flags: u8, payload: &[u8]) -> Result<(), String> {
+        let data = without_padding(flags, payload)?;
+        self.received += payload.len() as u32;
+        if self.received >= 128 * 1024 {
+            frame(&mut self.out, WINDOW, 0, 0, &self.received.to_be_bytes());
+            self.received = 0;
+        }
+        let Some(r) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        r.received += payload.len() as u32;
+        if r.received >= 64 * 1024 && flags & END == 0 {
+            frame(&mut self.out, WINDOW, 0, id, &r.received.to_be_bytes());
+            r.received = 0;
+        }
+        let size = r.raw.len() + data.len();
+        if r.head.is_none() || r.len.is_some_and(|n| size as u64 > n) {
+            self.reject(id, "Unexpected HTTP/2 response data", Some(1));
+        } else if size > MAX_RESPONSE_BODY_BYTES || self.buffered + data.len() > MAX_BUFFERED {
+            self.reject(id, "HTTP/2 response limit", Some(8));
+        } else {
+            r.raw.extend_from_slice(data);
+            r.job.tx.data(&r.raw);
+            self.buffered += data.len();
+            if flags & END != 0 {
+                self.finish(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn headers(&mut self, kind: u8, id: u32, flags: u8, payload: &[u8]) -> Result<(), String> {
+        let mut block = if kind == HEADERS {
+            Block {
+                id,
+                ended: flags & END != 0,
+                data: Vec::new(),
+            }
+        } else {
+            self.pending.take().ok_or("Unexpected CONTINUATION frame")?
+        };
+        let part = if kind == HEADERS {
+            let fields = without_padding(flags, payload)?;
+            if flags & HAS_PRIORITY != 0 {
+                if fields.len() < 5 || stream_id(fields) == id {
+                    return Err("Invalid header priority".into());
+                }
+                &fields[5..]
+            } else {
+                fields
+            }
+        } else {
+            payload
+        };
+        if block.data.len() + part.len() > MAX_HEADER_BYTES {
+            return Err("Compressed field section too large".into());
+        }
+        block.data.extend_from_slice(part);
+        if flags & BLOCK_END == 0 {
+            self.pending = Some(block);
+            return Ok(());
+        }
+        // Even a recently reset stream may have changed the connection's
+        // compression state. Always decode before looking up the stream.
+        let fields = self.decoder.decode(&block.data)?;
+        let Some(r) = self.streams.get_mut(&id) else {
+            return Ok(());
+        };
+        let trailers = r.head.is_some();
+        let parsed = validate_fields(fields, trailers);
+        match parsed {
+            Err(e) => self.reject(id, e, Some(1)),
+            Ok(None) if !block.ended => self.reject(id, "Unterminated HTTP/2 trailers", Some(1)),
+            Ok(None) => self.finish(id),
+            Ok(Some(head)) if head.status < 200 => {
+                r.interim += 1;
+                if r.interim > 16 || block.ended {
+                    self.reject(id, "Invalid interim HTTP/2 response", Some(1));
+                }
+            }
+            Ok(Some(head)) => {
+                let len = if head.bodyless(&r.job.method) {
+                    Some(0)
+                } else {
+                    http1::content_length(&head.fields).map_err(|e| e.to_string())?
+                };
+                if len.is_some_and(|n| n > MAX_RESPONSE_BODY_BYTES as u64) {
+                    self.reject(id, "HTTP/2 Content-Length exceeds safety cap", Some(8));
+                } else {
+                    r.len = len;
+                    r.job.tx.headers(&head, &r.job.method, None);
+                    r.head = Some(head);
+                    if block.ended {
+                        self.finish(id);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, kind: u8, flags: u8, id: u32, data: &[u8]) -> Result<(), String> {
+        if !self.settings && kind != SETTINGS {
+            return Err("Missing server SETTINGS preface".into());
+        }
+        if let Some(block) = &self.pending
+            && (kind != CONT || block.id != id)
+        {
+            return Err("Interleaved HTTP/2 header block".into());
+        }
+        if matches!(kind, DATA | HEADERS | PRIORITY | RST | CONT) && id == 0
+            || matches!(kind, SETTINGS | PING | GOAWAY) && id != 0
+            || matches!(kind, DATA | HEADERS | RST | WINDOW | CONT)
+                && id != 0
+                && (id >= self.next || id % 2 == 0)
+        {
+            return Err("Invalid HTTP/2 stream identifier".into());
+        }
+        if let Some(r) = self.streams.get_mut(&id)
+            && matches!(kind, HEADERS | CONT | DATA)
+            && !data.is_empty()
+        {
+            r.job.deadline = Instant::now() + self.timeout;
+        }
+        match kind {
+            DATA => self.recv_data(id, flags, data)?,
+            HEADERS | CONT => self.headers(kind, id, flags, data)?,
+            SETTINGS => self.settings(flags, data)?,
+            PRIORITY if data.len() != 5 || stream_id(data) == id => {
+                return Err("Invalid PRIORITY".into());
+            }
+            PUSH_PROMISE => return Err("Unexpected server push".into()),
+            RST => {
+                if data.len() != 4 {
+                    return Err("Invalid RST_STREAM".into());
+                }
+                self.reject(id, &format!("HTTP/2 stream reset ({})", uint(data)), None);
+            }
+            WINDOW => self.window(id, data)?,
+            PING => {
+                if data.len() != 8 {
+                    return Err("Invalid PING".into());
+                }
+                if flags & ACK == 0 {
+                    frame(&mut self.out, PING, ACK, 0, data);
+                }
+            }
+            GOAWAY => {
+                if data.len() < 8 {
+                    return Err("Invalid GOAWAY".into());
+                }
+                self.draining = true;
+                let last = stream_id(data);
+                let refused = self
+                    .streams
+                    .keys()
+                    .copied()
+                    .filter(|&id| id > last)
+                    .collect::<Vec<_>>();
+                for id in refused {
+                    self.reject(id, "HTTP/2 connection draining", None);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
+        let mut offset = 0;
+        while buf.len() - offset >= 9 {
+            let header = &buf[offset..offset + 9];
+            let len = (uint(header) >> 8) as usize;
+            if len > FRAME {
+                return Err("HTTP/2 frame size limit".into());
+            }
+            if buf.len() - offset < 9 + len {
+                break;
+            }
+            self.handle(
+                header[3],
+                header[4],
+                stream_id(&header[5..]),
+                &buf[offset + 9..offset + 9 + len],
+            )?;
+            offset += 9 + len;
+        }
+        buf.drain(..offset);
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        stream: &mut Stream,
+        jobs: &mpsc::Receiver<Job>,
+        open: &AtomicBool,
+    ) -> Result<(), String> {
+        let mut data = [0; 32768];
+        let mut input = Vec::new();
+        let mut last_use = Instant::now();
+        let mut first = true;
+        stream.timeout(Duration::from_millis(15))?;
+        loop {
+            let now = Instant::now();
+            if self.draining {
+                open.store(false, Ordering::Release);
+            }
+            let expired = self
+                .streams
+                .iter()
+                .filter(|(_, r)| now >= r.job.deadline || r.job.tx.abandoned())
+                .map(|(&id, _)| id)
+                .collect::<Vec<_>>();
+            for id in expired {
+                self.reject(id, "HTTP/2 stream timed out", Some(8));
+            }
+            while !self.draining
+                && self.streams.len() < self.max_streams
+                && self.out.len() < MAX_HEADER_BYTES
+            {
+                match jobs.try_recv() {
+                    Ok(job) if job.deadline <= now => job.fail("HTTP/2 queue timeout"),
+                    Ok(job) => self.start(job),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.draining = true;
+                        break;
+                    }
+                }
+            }
+            if self.streams.is_empty() {
+                if !first && (self.draining || last_use.elapsed() >= Duration::from_secs(15)) {
+                    return Ok(());
+                }
+            } else {
+                last_use = now;
+            }
+            self.write_bodies();
+            if !self.out.is_empty() {
+                stream
+                    .write_all(&self.out)
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| format!("HTTP/2 write: {e}"))?;
+                self.out.clear();
+                for r in self.streams.values_mut() {
+                    r.job.tx.upload(r.sent)
+                }
+            }
+            first = false;
+            match stream.read(&mut data) {
+                Ok(0) => return Err("HTTP/2 connection closed".into()),
+                Ok(n) => {
+                    input.extend_from_slice(&data[..n]);
+                    self.parse(&mut input)?;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(format!("HTTP/2 read: {e}")),
+            }
+        }
+    }
+}
+
+fn without_padding(flags: u8, bytes: &[u8]) -> Result<&[u8], String> {
+    if flags & PADDED == 0 {
+        return Ok(bytes);
+    }
+    let (&pad, rest) = bytes.split_first().ok_or("Missing HTTP/2 pad length")?;
+    let size = rest
+        .len()
+        .checked_sub(pad as usize)
+        .ok_or("Invalid HTTP/2 padding")?;
+    Ok(&rest[..size])
+}
+
+pub(crate) fn validate_fields(
+    mut fields: Fields,
+    trailers: bool,
+) -> Result<Option<Head>, &'static str> {
+    let status = if !trailers {
+        let Some((k, v)) = fields.first() else {
+            return Err("Missing :status");
+        };
+        let status = v.parse::<u16>().map_err(|_| "Invalid :status")?;
+        if k != ":status" || v.len() != 3 || !(100..600).contains(&status) || status == 101 {
+            return Err("Invalid :status");
+        }
+        fields.remove(0);
+        status
+    } else {
+        0
+    };
+    for (key, value) in &fields {
+        if !is_valid_header_name(key)
+            || key.bytes().any(|b| b.is_ascii_uppercase())
+            || !is_valid_header_value(value)
+            || value.starts_with([' ', '\t'])
+            || value.ends_with([' ', '\t'])
+            || matches!(
+                key.as_str(),
+                "connection"
+                    | "proxy-connection"
+                    | "keep-alive"
+                    | "upgrade"
+                    | "transfer-encoding"
+                    | "te"
+            )
+        {
+            return Err("Invalid HTTP response field");
+        }
+    }
+    http1::content_length(&fields).map_err(|_| "Invalid HTTP response Content-Length")?;
+    if trailers {
+        return Ok(None);
+    }
+    Ok(Some(Head {
+        version: HttpVersion::Http2,
+        status,
+        reason: String::new(),
+        fields,
+    }))
+}
+
+pub(super) fn drive(
+    mut stream: Stream,
+    jobs: mpsc::Receiver<Job>,
+    open: Arc<AtomicBool>,
+    timeout: Duration,
+) {
+    let mut state = Session::new(timeout);
+    let result = state.run(&mut stream, &jobs, &open);
+    open.store(false, Ordering::Release);
+    let reason = result
+        .as_ref()
+        .err()
+        .map(String::as_str)
+        .unwrap_or("HTTP/2 connection closed");
+    for r in state.streams.into_values() {
+        r.job.fail(reason);
+    }
+    for job in jobs.try_iter() {
+        job.fail(reason);
+    }
+}

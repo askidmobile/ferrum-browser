@@ -5,24 +5,56 @@
 //! - Hardened redirects (blocks `http/https -> file://` escalation, strips `Authorization` cross-origin)
 //! - Bounded response/header/chunked limits & CRLF injection prevention
 
-use crate::base64;
-use crate::cache::{CacheLookup, HttpCache};
+use crate::{base64, ReferrerPolicy};
+use crate::cache::HttpCache;
 use crate::charset;
-use crate::cookie::{CookieJar, SameSiteContext};
+use crate::{CookieJar, HttpVersion};
 use crate::deflate;
 use crate::security::{
     is_valid_header_name, is_valid_header_value, CspPolicy, HstsStore,
 };
 use crate::url::{percent_decode, Url};
-use ferrum_platform::TlsStream;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_HEADER_COUNT: usize = 256;
-const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectMode {
+    Follow,
+    Error,
+    Manual,
+}
+
+/// Fetch's Request.cache. Kept separate from the browser's explicit hard reload.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Default)]
+pub enum CacheMode {
+    #[default]
+    Default, NoStore, Reload, NoCache, ForceCache, OnlyIfCached
+}
+impl CacheMode {
+    pub fn parse(s:&str)->Option<Self>{
+        Some(match s{
+            "default"=>Self::Default,
+            "no-store"=>Self::NoStore,
+            "reload"=>Self::Reload,
+            "no-cache"=>Self::NoCache,
+            "force-cache"=>Self::ForceCache,
+            "only-if-cached"=>Self::OnlyIfCached,
+            _=>return None
+        })
+    }
+    pub fn as_str(self)->&'static str{
+        match self{
+            Self::Default=>"default",
+            Self::NoStore=>"no-store",
+            Self::Reload=>"reload",
+            Self::NoCache=>"no-cache",
+            Self::ForceCache=>"force-cache",
+            Self::OnlyIfCached=>"only-if-cached",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -32,6 +64,26 @@ pub struct HttpRequest {
     pub body: Option<Vec<u8>>,
     /// Initiating page URL (used for `SameSite` cookie enforcement and `Referer` / `Origin`).
     pub initiator_url: Option<Url>,
+    pub referrer_policy: Option<ReferrerPolicy>,
+    pub same_origin_only: bool,
+    pub no_cors: bool,
+    pub keepalive: bool,
+    /// The body was supplied as a ReadableStream. Fetch forbids replay
+    /// and HTTP/1.x even if the renderer has finished buffering it.
+    pub stream_body: bool,
+    /// Async XHR with a body and upload listeners at the time of send().
+    pub track_upload: bool,
+    pub cache_mode: CacheMode,
+    pub redirect: RedirectMode,
+    pub embedding: Option<crate::EmbedPolicy>,
+    pub integrity: String,
+    pub resource: Option<crate::ResourcePolicy>,
+    /// Never populated from a script-controlled header.
+    pub(crate) referrer: Option<Url>,
+    /// Effective headers frozen during this cache lookup only.
+    pub(crate) prepared: Option<Vec<(String,String)>>,
+    pub(crate) history_entry: Option<(u32,u64,bool)>,
+    pub(crate) progress: Option<crate::progress::Download>,
     /// True for top-level document navigations (`GET` allows `SameSite=Lax`).
     pub is_top_level_nav: bool,
     /// When true, skips returning fresh cache hits (e.g. `Ctrl+Shift+R`).
@@ -39,6 +91,11 @@ pub struct HttpRequest {
 }
 
 impl HttpRequest {
+    /// Only the browsing context can associate a GET with a history entry.
+    pub fn bind_history(&mut self,tab:u32,document:u64,traversal:bool) {
+        self.history_entry=Some((tab,document,traversal));
+    }
+
     pub fn get(url: Url) -> Self {
         Self {
             method: String::from("GET"),
@@ -46,6 +103,21 @@ impl HttpRequest {
             headers: Vec::new(),
             body: None,
             initiator_url: None,
+            referrer_policy: None,
+            same_origin_only: false,
+            no_cors: false,
+            keepalive: false,
+            stream_body: false,
+            track_upload: false,
+            cache_mode: CacheMode::Default,
+            redirect: RedirectMode::Follow,
+            embedding: None,
+            integrity:String::new(),
+            resource:None,
+            referrer: None,
+            prepared: None,
+            history_entry: None,
+            progress: None,
             is_top_level_nav: true,
             bypass_cache: false,
         }
@@ -58,6 +130,21 @@ impl HttpRequest {
             headers: Vec::new(),
             body: None,
             initiator_url: Some(initiator.clone()),
+            referrer_policy: None,
+            same_origin_only: false,
+            no_cors: false,
+            keepalive: false,
+            stream_body: false,
+            track_upload: false,
+            cache_mode: CacheMode::Default,
+            redirect: RedirectMode::Follow,
+            embedding: None,
+            integrity:String::new(),
+            resource:None,
+            referrer: None,
+            prepared: None,
+            history_entry: None,
+            progress: None,
             is_top_level_nav: false,
             bypass_cache: false,
         }
@@ -70,6 +157,21 @@ impl HttpRequest {
             headers: vec![(String::from("Content-Type"), content_type.to_string())],
             body: Some(body),
             initiator_url: None,
+            referrer_policy: None,
+            same_origin_only: false,
+            no_cors: false,
+            keepalive: false,
+            stream_body: false,
+            track_upload: false,
+            cache_mode: CacheMode::Default,
+            redirect: RedirectMode::Follow,
+            embedding: None,
+            integrity:String::new(),
+            resource:None,
+            referrer: None,
+            prepared: None,
+            history_entry: None,
+            progress: None,
             is_top_level_nav: true,
             bypass_cache: true,
         }
@@ -79,18 +181,40 @@ impl HttpRequest {
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub final_url: Url,
+    /// Actual response on the wire. Local resources and cache hits have no new transport.
+    pub version: Option<HttpVersion>,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub duration_ms: u64,
     pub from_cache: bool,
+    /// Cross-origin data received without CORS. May be displayed but
+    /// must not be read back through canvas, including via redirects.
+    pub origin_tainted: bool,
     pub tls_info: Option<String>,
     pub csp: Option<CspPolicy>,
     pub nosniff: bool,
 }
 
 impl HttpResponse {
+    /// A no-CORS or manual redirect response must not expose its internal
+    /// headers, body or the redirect destination to the requesting page.
+    fn opaque(mut self, manual: bool) -> Self {
+        self.status = 0;
+        self.version = None;
+        self.reason = if manual { "opaqueredirect" } else { "opaque" }.into();
+        if !manual {
+            self.final_url = Url::parse("about:blank").unwrap();
+        }
+        self.headers.clear();
+        self.body.clear();
+        self.csp = None;
+        self.tls_info = None;
+        self.nosniff = false;
+        self
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -109,27 +233,41 @@ impl HttpResponse {
 
 #[derive(Clone)]
 pub struct HttpClient {
+    #[doc(hidden)]
+    pub renderer: Option<crate::broker::Renderer>,
     pub cookies: CookieJar,
     pub cache: HttpCache,
     pub hsts: HstsStore,
     pub user_agent: String,
+    /// Set for protocol tests or servers requiring a specific version.
+    pub force_version: Option<HttpVersion>,
+    pub http2: crate::Http2Pool,
+    pub http3: crate::Http3Pool,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub max_redirects: usize,
+    pub referrer_policy: ReferrerPolicy,
+    pub embedder_policy: crate::EmbedderPolicy,
 }
 
 impl Default for HttpClient {
     fn default() -> Self {
         Self {
+            renderer: None,
             cookies: CookieJar::new(),
             cache: HttpCache::new(),
             hsts: HstsStore::new(),
             user_agent: String::from(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Ferrum/1.0",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
             ),
+            force_version: None,
+            http2: crate::Http2Pool::default(),
+            http3: crate::Http3Pool::default(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(15),
             max_redirects: 10,
+            referrer_policy: ReferrerPolicy::default(),
+            embedder_policy: crate::EmbedderPolicy::default(),
         }
     }
 }
@@ -153,9 +291,86 @@ impl HttpClient {
         self.send(HttpRequest::get(url.clone()))
     }
 
-    pub fn send(&self, mut req: HttpRequest) -> Result<HttpResponse, String> {
+    pub fn send(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.send_impl(req, None)
+    }
+
+    /// Script requests must go through this path to enforce origin isolation.
+    pub fn send_for_script(
+        &self, mut req: HttpRequest, origin: &Url, csp: Option<&CspPolicy>,
+        credentials: crate::Credentials,
+    ) -> Result<HttpResponse, String> {
+        if matches!(req.method.to_ascii_uppercase().as_str(), "CONNECT" | "TRACE" | "TRACK") {
+            return Err("SecurityError: forbidden request method".into());
+        }
+        req.headers.retain(|(k,v)| !crate::web_request::blocked_on_wire(k,v));
+        req.initiator_url = Some(origin.clone());
+        req.is_top_level_nav = false;
+        self.send_impl(req, Some(crate::web_request::Policy {
+            origin, csp, credentials, destination: crate::web_request::Destination::Connect,
+        }))
+    }
+
+    /// Anonymous CORS fetch for CSS web fonts. Apply font-src on every hop.
+    pub fn fetch_font(
+        &self, url: Url, origin: &Url, csp: Option<&CspPolicy>,
+    ) -> Result<HttpResponse, String> {
+        let req = HttpRequest::subresource_get(url, origin);
+        let policy = crate::web_request::Policy {
+            origin, csp, credentials: crate::Credentials::SameOrigin,
+            destination: crate::web_request::Destination::Font,
+        };
+        self.send_impl(req, Some(policy))
+    }
+
+    /// Module requests require CORS and use the script policy on each hop.
+    pub fn fetch_module(
+        &self, url: Url, origin:&Url, csp: Option<&CspPolicy>, nonce:Option<&str>,
+        credentials: crate::Credentials, referrer_policy:Option<crate::ReferrerPolicy>,
+    )->Result<HttpResponse,String>{
+        let mut req=HttpRequest::subresource_get(url,origin);
+        req.referrer_policy=referrer_policy;
+        let policy=crate::web_request::Policy{
+            origin, csp, credentials,
+            destination:crate::web_request::Destination::Module(nonce),
+        };
+        self.send_impl(req, Some(policy))
+    }
+
+    fn send_impl(
+        &self, req: HttpRequest, script: Option<crate::web_request::Policy<'_>>,
+    ) -> Result<HttpResponse, String> {
+        if req.url.includes_credentials() {
+            return Err("NetworkError: URL credentials are not allowed".into());
+        }
+        // Data URLs are decoded locally. Any operation that may require a
+        // socket or a file is mediated by the browser in a renderer.
+        if let Some(remote) = &self.renderer && req.url.scheme!="data" {
+            return remote.send(self, req, script);
+        }
+        let integrity = req.integrity.clone();
+        let origin = req.initiator_url.clone();
+        let resource_policy = origin.as_ref().and_then(|origin| {
+            let credentials = req.resource.as_ref()?.cors?;
+            Some(crate::web_request::Policy {
+                origin, credentials, csp:None, destination:crate::web_request::Destination::Resource,
+            })
+        });
+        let response = self.follow_redirects(req, script.or(resource_policy))?;
+        if !integrity.is_empty() && (response.status==0 || !crate::verify_integrity(&integrity,&response.body)) {
+            return Err("NetworkError: Subresource integrity check failed".into());
+        }
+        Ok(response)
+    }
+
+    fn follow_redirects(
+        &self, mut req: HttpRequest, script: Option<crate::web_request::Policy<'_>>,
+    ) -> Result<HttpResponse, String> {
         let start = Instant::now();
 
+        if !is_valid_header_name(&req.method) || !is_valid_header_value(&self.user_agent) {
+            return Err("Invalid HTTP method or user agent".into());
+        }
         // Validate custom request headers against CRLF injection
         for (k, v) in &req.headers {
             if !is_valid_header_name(k) || !is_valid_header_value(v) {
@@ -163,6 +378,16 @@ impl HttpClient {
             }
         }
 
+        if req.no_cors {
+            if !matches!(req.method.as_str(), "GET" | "HEAD" | "POST") || req.redirect != RedirectMode::Follow {
+                return Err("Invalid no-cors request".into());
+            }
+            req.headers.retain(|(name, value)| crate::web_request::simple_header(name, value));
+        }
+        let mut opaque = false;
+        let mut origin_tainted = false;
+        let mut referrer = req.initiator_url.clone();
+        let mut referrer_policy = req.referrer_policy.unwrap_or(self.referrer_policy);
         for _ in 0..=self.max_redirects {
             // Automatic HSTS upgrade (`http://` -> `https://`)
             if req.url.scheme == "http" && self.hsts.should_upgrade_to_https(&req.url.host) {
@@ -172,58 +397,76 @@ impl HttpClient {
                 }
             }
 
+            if let Some(policy) = &req.resource {
+                policy.check(&req)?;
+                origin_tainted |= policy.cors.is_none()
+                    && req.url.scheme != "data"
+                    && req.initiator_url.as_ref().is_some_and(|page| !page.same_origin(&req.url));
+            }
+            if let Some(policy) = &script {
+                policy.check_url(&req.url)?;
+                opaque |= req.no_cors && policy.cross_origin(&req.url);
+            }
+            if let Some(policy) = &req.embedding && !policy.allows(&req.url) {
+                return Err("SecurityError: frame navigation is blocked".into());
+            }
+            if req.same_origin_only && !req.initiator_url.as_ref().is_some_and(|page| page.same_origin(&req.url)) {
+                return Err("SecurityError: cross-origin request in same-origin mode".into());
+            }
+            referrer = referrer.and_then(|url| referrer_policy.apply(&url, &req.url));
+            req.referrer = referrer.clone();
             match req.url.scheme.as_str() {
                 "data" => return decode_data_url(&req.url, start.elapsed().as_millis() as u64),
+                "file" if req.initiator_url.as_ref().is_some_and(|u| !u.allows_navigation_to(&req.url)) =>
+                    return Err("SecurityError: page cannot load a local resource".into()),
                 "file" => return load_sandboxed_file(&req.url, start.elapsed().as_millis() as u64),
                 "http" | "https" => {}
                 other => return Err(format!("Unsupported network scheme: {other}")),
             }
 
-            let is_cacheable_method = req.method == "GET";
-            let cache_key = req.url.to_string();
-            let mut stale_candidate = None;
-
-            if is_cacheable_method && !req.bypass_cache {
-                match self.cache.lookup(&cache_key) {
-                    CacheLookup::Fresh(resp) => return Ok(resp),
-                    CacheLookup::Stale {
-                        entry,
-                        if_none_match,
-                        if_modified_since,
-                    } => {
-                        if let Some(etag) = if_none_match
-                            && is_valid_header_value(&etag)
-                        {
-                            req.headers
-                                .retain(|(k, _)| !k.eq_ignore_ascii_case("if-none-match"));
-                            req.headers.push((String::from("If-None-Match"), etag));
-                        }
-                        if let Some(lm) = if_modified_since
-                            && is_valid_header_value(&lm)
-                        {
-                            req.headers
-                                .retain(|(k, _)| !k.eq_ignore_ascii_case("if-modified-since"));
-                            req.headers.push((String::from("If-Modified-Since"), lm));
-                        }
-                        stale_candidate = Some(entry);
-                    }
-                    CacheLookup::Miss => {}
-                }
+            if !is_valid_header_value(&req.url.host) || !is_valid_header_value(&req.url.request_target()) {
+                return Err("Invalid HTTP request target".into());
             }
-
-            let resp = self.send_single(&req, start)?;
-
-            // Handle `304 Not Modified` conditional revalidation hit!
-            if resp.status == 304
-                && let Some(stale) = stale_candidate
-            {
-                return Ok(self.cache.revalidate_304(&cache_key, stale, &resp));
-            }
+            // COEP credentialless applies to no-CORS resources on every
+            // hop. Cross-origin credentials cannot reappear after redirects.
+            let omit = self.embedder_policy == crate::EmbedderPolicy::Credentialless
+                && (origin_tainted || opaque);
+            let anonymous;
+            let client = if omit {
+                req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization")
+                    && !k.eq_ignore_ascii_case("cookie"));
+                let jar = CookieJar::new();
+                anonymous = Self {
+                    cookies: req.initiator_url.as_ref().map_or_else(|| jar.clone(), |u| jar.for_top_level(u)),
+                    ..self.clone()
+                };
+                &anonymous
+            } else {
+                self
+            };
+            let mut resp = match &script {
+                Some(policy) => policy.send_hop(client, &req, start)?,
+                None => client.send_single(&req, start)?,
+            };
 
             // Handle HTTP Redirects (`301`, `302`, `303`, `307`, `308`) with strict security checks
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = resp.header("location") {
-                    let next_url = req.url.join(loc)?;
+                    match req.redirect {
+                        RedirectMode::Error => return Err("Redirects are not allowed".into()),
+                        RedirectMode::Manual => return Ok(resp.opaque(true)),
+                        RedirectMode::Follow => {}
+                    }
+                    if req.stream_body && resp.status != 303 {
+                        return Err("Fetch cannot replay a stream after redirect".into());
+                    }
+                    let next_url = Url::parse_web(loc, Some(&req.url))?;
+                    if next_url.includes_credentials() {
+                        return Err("SecurityError: Blocked redirect with URL credentials".into());
+                    }
+                    if let Some(next) = resp.header("referrer-policy").and_then(ReferrerPolicy::parse) {
+                        referrer_policy = next;
+                    }
 
                     // CRITICAL SECURITY: Network origins MUST NOT redirect to local/privileged schemes!
                     if !matches!(next_url.scheme.as_str(), "http" | "https") {
@@ -246,11 +489,12 @@ impl HttpClient {
                             && !k.eq_ignore_ascii_case("if-modified-since")
                     });
 
-                    if resp.status == 303
+                    if (resp.status == 303 && !matches!(req.method.as_str(), "GET" | "HEAD"))
                         || ((resp.status == 301 || resp.status == 302) && req.method == "POST")
                     {
                         req.method = String::from("GET");
                         req.body = None;
+                        req.stream_body = false;
                         req.headers
                             .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                     }
@@ -259,340 +503,57 @@ impl HttpClient {
                 }
             }
 
-            if is_cacheable_method && resp.status == 200 {
-                self.cache.store(&cache_key, &resp);
+            if let Some(parent) = req.embedding.as_ref().and_then(|p| p.ancestors.last()) {
+                self.embedder_policy.check(parent, &resp, true, true)?;
             }
+            if (origin_tainted || opaque) && let Some(origin) = &req.initiator_url {
+                self.embedder_policy.check(origin, &resp, false, !omit)?;
+                if origin_tainted && let Some(resource) = &req.resource {
+                    crate::resource::check_opaque(&resp, resource.kind)?;
+                }
+            }
+            if opaque {
+                return Ok(resp.opaque(false));
+            }
+            resp.origin_tainted |= origin_tainted;
             return Ok(resp);
         }
 
         Err(String::from("Too many HTTP redirects"))
     }
 
-    fn send_single(&self, req: &HttpRequest, start: Instant) -> Result<HttpResponse, String> {
-        let port = req.url.effective_port();
-        let addr_str = format!("{}:{port}", req.url.host);
-        let addrs: Vec<_> = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for '{}': {e}", req.url.host))?
-            .collect();
-
-        if addrs.is_empty() {
-            return Err(format!("No IP addresses found for '{}'", req.url.host));
-        }
-
-        let mut last_err = None;
-        let mut tcp_opt = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.connect_timeout) {
-                Ok(s) => {
-                    let _ = s.set_read_timeout(Some(self.read_timeout));
-                    let _ = s.set_write_timeout(Some(self.read_timeout));
-                    tcp_opt = Some(s);
-                    break;
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        let tcp = tcp_opt.ok_or_else(|| {
-            format!(
-                "TCP connect failed to '{}': {}",
-                req.url.host,
-                last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| String::from("timeout"))
-            )
-        })?;
-
-        let raw_req = self.build_request_bytes(req);
-
-        if req.url.is_https() {
-            let mut tls = TlsStream::connect(&req.url.host, tcp)
-                .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?;
-            let tls_summary = tls.connection_summary();
-            tls.write_all(&raw_req)
-                .and_then(|_| tls.flush())
-                .map_err(|e| format!("HTTPS write failed: {e}"))?;
-            self.read_http_response(tls, &req.url, Some(tls_summary), start)
-        } else {
-            let mut stream = tcp;
-            stream
-                .write_all(&raw_req)
-                .and_then(|_| stream.flush())
-                .map_err(|e| format!("HTTP write failed: {e}"))?;
-            self.read_http_response(stream, &req.url, None, start)
-        }
-    }
-
-    fn build_request_bytes(&self, req: &HttpRequest) -> Vec<u8> {
-        let mut out = String::with_capacity(512);
-        out.push_str(&format!(
-            "{} {} HTTP/1.1\r\n",
-            req.method,
-            req.url.request_target()
-        ));
-        out.push_str(&format!("Host: {}\r\n", req.url.host_header()));
-        out.push_str(&format!("User-Agent: {}\r\n", self.user_agent));
-        out.push_str("Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8\r\n");
-        out.push_str("Accept-Encoding: gzip, deflate\r\n");
-        out.push_str("Accept-Language: ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7\r\n");
-        out.push_str("Connection: close\r\n");
-
-        // Compute SameSite cookie context
-        let same_site = match &req.initiator_url {
-            Some(init) => init.is_same_site(&req.url),
-            None => true,
-        };
-        let is_safe = matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
-        let ss_ctx = SameSiteContext {
-            same_site,
-            is_top_level_safe_nav: req.is_top_level_nav && is_safe,
-        };
-
-        if let Some(cookie) = self.cookies.cookie_header_for_http(&req.url, ss_ctx) {
-            out.push_str(&format!("Cookie: {cookie}\r\n"));
-        }
-
-        // Send `Sec-Fetch-Site` modern security metadata header
-        let fetch_site = match &req.initiator_url {
-            None => "none",
-            Some(init) if init.same_origin(&req.url) => "same-origin",
-            Some(init) if init.is_same_site(&req.url) => "same-site",
-            Some(_) => "cross-site",
-        };
-        out.push_str(&format!("Sec-Fetch-Site: {fetch_site}\r\n"));
-
-        for (k, v) in &req.headers {
-            if is_valid_header_name(k) && is_valid_header_value(v) {
-                out.push_str(&format!("{k}: {v}\r\n"));
-            }
-        }
-
-        if let Some(body) = &req.body {
-            out.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        }
-        out.push_str("\r\n");
-
-        let mut bytes = out.into_bytes();
-        if let Some(body) = &req.body {
-            bytes.extend_from_slice(body);
-        }
-        bytes
-    }
-
-    fn read_http_response<R: Read>(
-        &self,
-        stream: R,
-        url: &Url,
-        tls_info: Option<String>,
-        start: Instant,
-    ) -> Result<HttpResponse, String> {
-        let mut reader = BufReader::with_capacity(16 * 1024, stream);
-        let status_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
-            .map_err(|e| format!("Failed reading HTTP status line: {e}"))?;
-
-        let status_trimmed = status_line.trim();
-        let mut parts = status_trimmed.splitn(3, ' ');
-        let _http_ver = parts
-            .next()
-            .ok_or_else(|| String::from("Empty HTTP response"))?;
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| format!("Invalid HTTP status line: {status_trimmed}"))?;
-        let reason = parts.next().unwrap_or("").to_string();
-
-        let mut headers = Vec::new();
-        let mut is_chunked = false;
-        let mut content_length: Option<usize> = None;
-        let mut content_encoding = String::new();
-        let mut csp = None;
-        let mut nosniff = false;
-
-        loop {
-            if headers.len() >= MAX_HEADER_COUNT {
-                return Err(String::from("HTTP response exceeded maximum header count"));
-            }
-            let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
-                .map_err(|e| format!("Failed reading HTTP headers: {e}"))?;
-            if line.is_empty() || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim().to_string();
-                let val = v.trim().to_string();
-                if key.eq_ignore_ascii_case("transfer-encoding")
-                    && val.to_ascii_lowercase().contains("chunked")
-                {
-                    is_chunked = true;
-                } else if key.eq_ignore_ascii_case("content-length") {
-                    let parsed = val
-                        .parse::<usize>()
-                        .map_err(|_| format!("Invalid Content-Length header: '{val}'"))?;
-                    if let Some(prev) = content_length
-                        && prev != parsed
-                    {
-                        return Err(String::from(
-                            "Blocked conflicting duplicate Content-Length headers",
-                        ));
-                    }
-                    content_length = Some(parsed);
-                } else if key.eq_ignore_ascii_case("content-encoding") {
-                    content_encoding = val.to_ascii_lowercase();
-                } else if key.eq_ignore_ascii_case("set-cookie") {
-                    let _ = self.cookies.store_from_header(url, &val);
-                } else if key.eq_ignore_ascii_case("strict-transport-security") {
-                    self.hsts.record_header(url, &val);
-                } else if key.eq_ignore_ascii_case("content-security-policy") && csp.is_none() {
-                    csp = Some(CspPolicy::parse(&val));
-                } else if key.eq_ignore_ascii_case("x-content-type-options")
-                    && val.eq_ignore_ascii_case("nosniff")
-                {
-                    nosniff = true;
-                }
-                headers.push((key, val));
-            }
-        }
-
-        let raw_body = if status == 204 || status == 304 {
-            Vec::new()
-        } else if is_chunked {
-            read_chunked_body(&mut reader, MAX_RESPONSE_BODY_BYTES)
-                .map_err(|e| format!("Chunked decode error: {e}"))?
-        } else if let Some(len) = content_length {
-            if len > MAX_RESPONSE_BODY_BYTES {
-                return Err(format!(
-                    "HTTP response Content-Length {len} exceeds 64 MiB safety cap"
-                ));
-            }
-            // Read incrementally without pre-allocating `len` bytes upfront (blocks fake-CL OOM DoS)
-            let mut limited = reader.take(len as u64);
-            read_to_end_bounded(&mut limited, len)
-                .map_err(|e| format!("Body read error: {e}"))?
-        } else {
-            read_to_end_bounded(&mut reader, MAX_RESPONSE_BODY_BYTES)
-                .map_err(|e| format!("Body stream error: {e}"))?
-        };
-
-        let body = if raw_body.is_empty() {
-            raw_body
-        } else if content_encoding.contains("gzip") {
-            deflate::decompress_gzip(&raw_body)
-                .map_err(|e| format!("GZIP decompression blocked/failed: {e}"))?
-        } else if content_encoding.contains("deflate") {
-            deflate::decompress_http_deflate(&raw_body)
-                .map_err(|e| format!("DEFLATE decompression blocked/failed: {e}"))?
-        } else {
-            raw_body
-        };
-
-        Ok(HttpResponse {
-            final_url: url.clone(),
-            status,
-            reason,
-            headers,
-            body,
-            duration_ms: start.elapsed().as_millis() as u64,
-            from_cache: false,
-            tls_info,
-            csp,
-            nosniff,
-        })
-    }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, max_len: usize) -> io::Result<String> {
-    let mut buf = Vec::new();
-    let mut total = 0usize;
-    loop {
-        let avail = reader.fill_buf()?;
-        if avail.is_empty() {
-            break;
-        }
-        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
-            let take = nl + 1;
-            if total + take > max_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP header line exceeds safety limit",
-                ));
-            }
-            buf.extend_from_slice(&avail[..take]);
-            reader.consume(take);
-            break;
-        } else {
-            let take = avail.len();
-            if total + take > max_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "HTTP header line exceeds safety limit",
-                ));
-            }
-            buf.extend_from_slice(avail);
-            total += take;
-            reader.consume(take);
-        }
+pub(crate) fn decode_content(mut body: Vec<u8>, encodings: &str) -> Result<Vec<u8>, String> {
+    if body.is_empty() {
+        return Ok(body);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    // Content-Encoding lists transformations in the order applied.
+    for (i, coding) in encodings.rsplit(',').map(str::trim).enumerate() {
+        if i >= 8 {
+            return Err("Too many HTTP content encodings".into());
+        }
+        body = match coding {
+            "" | "identity" => continue,
+            "gzip" | "x-gzip" => deflate::decompress_gzip(&body)?,
+            "deflate" => deflate::decompress_http_deflate(&body)?,
+            "br" => crate::brotli::decompress(&body, MAX_RESPONSE_BODY_BYTES)?,
+            _ => return Err("Unsupported HTTP content encoding".into()),
+        };
+    }
+    Ok(body)
 }
 
-fn read_to_end_bounded<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP response stream exceeded 64 MiB cap",
-                    ));
-                }
-                out.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(out)
-}
-
-fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let size_line = read_bounded_line(reader, 1024)?;
-        if size_line.is_empty() {
-            break;
-        }
-        let clean = size_line.trim().split(';').next().unwrap_or("").trim();
-        if clean.is_empty() {
-            continue;
-        }
-        let chunk_size = usize::from_str_radix(clean, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid hex chunk size"))?;
-        if chunk_size == 0 {
-            let _ = read_bounded_line(reader, 1024);
-            break;
-        }
-        if out.len().saturating_add(chunk_size) > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Chunked HTTP body exceeded 64 MiB safety cap",
-            ));
-        }
-        // Read chunk incrementally in 16 KiB slices to avoid upfront huge-chunk allocation DoS
-        let mut remaining = chunk_size;
-        let mut tmp = [0u8; 16 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(tmp.len());
-            reader.read_exact(&mut tmp[..want])?;
-            out.extend_from_slice(&tmp[..want]);
-            remaining -= want;
-        }
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
-    }
-    Ok(out)
+#[test]
+fn stacked_content_encodings_are_reversed_and_validated() {
+    let data = vec![
+        120, 156, 147, 159, 207, 250, 163, 119, 74, 222, 61, 151, 208, 182, 105, 10, 57, 249,
+        166, 221, 201, 91, 29, 216, 66, 110, 107, 50, 0, 0, 144, 218, 10, 79,
+    ];
+    assert_eq!(decode_content(data, "br, deflate").unwrap(), b"hello world ".repeat(120));
+    assert!(decode_content(vec![1], "br").is_err());
+    assert!(decode_content(vec![1], "not-gzip").is_err());
+    assert!(decode_content(vec![], "br").unwrap().is_empty());
 }
 
 fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> {
@@ -600,11 +561,11 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
     let (meta, data) = payload
         .split_once(',')
         .ok_or_else(|| String::from("Invalid data: URL (missing comma)"))?;
-    let is_base64 = meta.to_ascii_lowercase().ends_with(";base64");
-    let mime = if is_base64 {
-        &meta[..meta.len() - 7]
-    } else {
-        meta
+    let meta_trimmed = meta.trim();
+    let (mime, is_base64) = match meta_trimmed.rsplit_once(';') {
+        Some((head, tail)) if tail.trim().eq_ignore_ascii_case("base64") => (head.trim(), true),
+        _ if meta_trimmed.eq_ignore_ascii_case(";base64") => ("", true),
+        _ => (meta_trimmed, false),
     };
     let content_type = if mime.is_empty() {
         String::from("text/plain;charset=US-ASCII")
@@ -627,6 +588,8 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
         body,
         duration_ms,
         from_cache: false,
+        origin_tainted: false,
+        version: None,
         tls_info: None,
         csp: None,
         nosniff: false,
@@ -635,48 +598,20 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
 
 /// Loads local `file://` URLs strictly confined within the current working directory.
 fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> {
+    if !url.host.is_empty() {
+        return Err("Remote file hosts are not allowed".into());
+    }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let canon_cwd = std::fs::canonicalize(&cwd).map_err(|e| e.to_string())?;
 
     let decoded_bytes = percent_decode(&url.path);
-    if decoded_bytes.contains(&0) {
-        return Err(String::from(
-            "Access blocked: NUL byte in file:// path",
-        ));
-    }
-    let decoded = String::from_utf8_lossy(&decoded_bytes);
-    let rel_str = decoded.trim_start_matches(['/', '\\']);
-    let rel_path = Path::new(rel_str);
-
-    let mut clean = PathBuf::from(&cwd);
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(p) => clean.push(p),
-            Component::CurDir => {}
-            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
-                return Err(String::from(
-                    "Access outside project folder is blocked by sandbox policy",
-                ));
-            }
-        }
-    }
-
-    let canon_target = std::fs::canonicalize(&clean)
-        .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
-    if !canon_target.starts_with(&canon_cwd) {
-        return Err(String::from(
-            "Access outside project folder is blocked by sandbox policy",
-        ));
-    }
-
-    let meta = std::fs::metadata(&canon_target)
-        .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
-    if meta.len() as usize > MAX_RESPONSE_BODY_BYTES {
-        return Err(String::from("Local file exceeds 64 MiB safety cap"));
-    }
-
-    let body = std::fs::read(&canon_target)
-        .map_err(|e| format!("Failed reading local project file '{}': {e}", clean.display()))?;
+    let decoded = std::str::from_utf8(&decoded_bytes)
+        .map_err(|_| "Access blocked: invalid file path".to_owned())?;
+    let clean = Path::new(decoded.strip_prefix('/').unwrap_or(decoded));
+    let body = ferrum_platform::files::read_public(&cwd, clean, MAX_RESPONSE_BODY_BYTES)
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::FileTooLarge => "Local file exceeds 64 MiB safety cap".to_owned(),
+            _ => "Access blocked or local file unavailable".to_owned(),
+        })?;
     let ext = clean
         .extension()
         .and_then(|s| s.to_str())
@@ -690,8 +625,11 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         "wasm" => "application/wasm",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "apng" => "image/apng",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         _ => "text/plain; charset=utf-8",
@@ -705,8 +643,23 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         body,
         duration_ms,
         from_cache: false,
+        origin_tainted: false,
+        version: None,
         tls_info: None,
         csp: None,
         nosniff: false,
     })
+}
+
+#[test]
+fn data_url_handles_whitespace_and_base64_params() {
+    let u = Url::parse("data:image/png; charset=utf-8; BASE64 ,\nSGVs\r\nbG8=").unwrap();
+    let resp = decode_data_url(&u, 0).unwrap();
+    assert_eq!(resp.content_type(), Some("image/png; charset=utf-8"));
+    assert_eq!(resp.body, b"Hello");
+
+    let u2 = Url::parse("data:image/webp; base64,SGk=").unwrap();
+    let resp2 = decode_data_url(&u2, 0).unwrap();
+    assert_eq!(resp2.content_type(), Some("image/webp"));
+    assert_eq!(resp2.body, b"Hi");
 }

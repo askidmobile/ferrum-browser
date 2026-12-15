@@ -1,8 +1,8 @@
-//! RFC 3986 / WHATWG URL parser, relative resolver, percent encoder, and Omnibox resolver.
-
+//! WHATWG URL parsing and resolution, shared by the network and the JavaScript URL API.
+//! The network entry points reject controls and never retain user information.
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Url {
     pub scheme: String,
     pub host: String,
@@ -10,242 +10,519 @@ pub struct Url {
     pub path: String,
     pub query: Option<String>,
     pub fragment: Option<String>,
-    /// Raw opaque payload for schemes like `about:`, `data:`, `javascript:`, `view-source:`
+    /// Uninterpreted payload for browser-internal and opaque URLs.
     pub opaque: Option<String>,
+    has_authority: bool,
+    credentials: Option<Box<(String, String)>>,
 }
 
 impl Url {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let input = raw.trim();
-        if input.is_empty() {
-            return Err(String::from("Empty URL"));
-        }
-        // Reject ASCII control characters (`\r`, `\n`, `\0`, etc.) to block CRLF/Request Smuggling
-        if input.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(String::from("URL contains forbidden control characters"));
-        }
+        Self::navigation(raw, None)
+    }
 
-        // Special nested `view-source:https://...`
-        if let Some(rest) = strip_prefix_ci(input, "view-source:") {
-            return Ok(Self {
-                scheme: String::from("view-source"),
-                host: String::new(),
-                port: None,
-                path: String::new(),
-                query: None,
-                fragment: None,
-                opaque: Some(rest.trim().to_string()),
-            });
+    pub fn join(&self, href: &str) -> Result<Self, String> {
+        Self::navigation(href, Some(self))
+    }
+
+    pub fn parse_subresource(raw: &str) -> Result<Self, String> {
+        Self::subresource(raw, None)
+    }
+
+    pub fn join_subresource(&self, href: &str) -> Result<Self, String> {
+        Self::subresource(href, Some(self))
+    }
+
+    fn navigation(raw: &str, base: Option<&Self>) -> Result<Self, String> {
+        let input = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        if let Some((scheme, rest)) = split_scheme(input)
+            && scheme == "data"
+        {
+            return Self::parse_data_scheme(rest);
         }
-
-        for opaque_scheme in ["about", "data", "javascript"] {
-            let prefix = format!("{opaque_scheme}:");
-            if let Some(rest) = strip_prefix_ci(input, &prefix) {
-                let (body, fragment) = match rest.find('#') {
-                    Some(i) if opaque_scheme != "data" => {
-                        (&rest[..i], Some(rest[i + 1..].to_string()))
-                    }
-                    _ => (rest, None),
-                };
-                return Ok(Self {
-                    scheme: opaque_scheme.to_string(),
-                    host: String::new(),
-                    port: None,
-                    path: body.to_string(),
-                    query: None,
-                    fragment,
-                    opaque: Some(body.to_string()),
-                });
-            }
+        if input.bytes().any(|b| b < 32 || b == 127) {
+            return Err("URL contains forbidden control characters".into());
         }
+        Self::parse_clean_navigation(input, base)
+    }
 
-        let scheme_end = input
-            .find("://")
-            .ok_or_else(|| format!("URL missing scheme: {input}"))?;
-        let scheme = input[..scheme_end].to_ascii_lowercase();
-        let mut rest = &input[scheme_end + 3..];
-
-        let fragment = if let Some(hash_idx) = rest.find('#') {
-            let frag = rest[hash_idx + 1..].to_string();
-            rest = &rest[..hash_idx];
-            Some(frag)
+    /// WHATWG URL §4.3 subresource URL parsing (`src`, `href`, CSS `url(...)`):
+    /// strips ASCII tab & newline while still rejecting all other C0/DEL controls
+    /// and stripping credentials.
+    fn subresource(raw: &str, base: Option<&Self>) -> Result<Self, String> {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'));
+        let cleaned;
+        let input = if trimmed.contains(['\t', '\r', '\n']) {
+            cleaned = trimmed.replace(['\t', '\r', '\n'], "");
+            cleaned.as_str()
         } else {
-            None
+            trimmed
         };
+        if input.bytes().any(|b| b < 32 || b == 127) {
+            return Err("URL contains forbidden control characters".into());
+        }
+        if let Some((scheme, rest)) = split_scheme(input)
+            && scheme == "data"
+        {
+            return Self::parse_data_scheme(rest);
+        }
+        Self::parse_clean_navigation(input, base)
+    }
 
-        let query = if let Some(q_idx) = rest.find('?') {
-            let q = rest[q_idx + 1..].to_string();
-            rest = &rest[..q_idx];
-            Some(q)
+    fn parse_data_scheme(rest: &str) -> Result<Self, String> {
+        let cleaned;
+        let body = if rest.contains(['\t', '\r', '\n']) {
+            cleaned = rest.replace(['\t', '\r', '\n'], "");
+            cleaned.as_str()
         } else {
-            None
+            rest
         };
+        if body.bytes().any(|b| b < 32 || b == 127) {
+            return Err("URL contains forbidden control characters".into());
+        }
+        Ok(Self {
+            scheme: String::from("data"),
+            path: body.into(),
+            fragment: None,
+            opaque: Some(body.into()),
+            ..Self::default()
+        })
+    }
 
-        if scheme == "file" {
-            let path = normalize_path(if rest.starts_with('/') { rest } else { rest });
+    fn parse_clean_navigation(input: &str, base: Option<&Self>) -> Result<Self, String> {
+        // Internal handlers need the original payload, e.g. an embedded SVG
+        // with colors and fragment references or a nested view-source URL.
+        if let Some((scheme, rest)) = split_scheme(input)
+            && matches!(
+                scheme.as_str(),
+                "about" | "view-source" | "data" | "javascript"
+            )
+        {
+            let (body, fragment) = if matches!(scheme.as_str(), "about" | "javascript") {
+                split_at(rest, '#')
+            } else {
+                (rest, None)
+            };
             return Ok(Self {
                 scheme,
-                host: String::new(),
-                port: None,
-                path,
-                query,
-                fragment,
-                opaque: None,
+                path: body.into(),
+                fragment: fragment.map(String::from),
+                opaque: Some(body.into()),
+                ..Self::default()
             });
         }
-
-        let (authority, raw_path) = match rest.find('/') {
-            Some(slash) => (&rest[..slash], &rest[slash..]),
-            None => (rest, "/"),
-        };
-
-        // Strip optional user:pass@
-        let host_port = match authority.rfind('@') {
-            Some(at) => &authority[at + 1..],
-            None => authority,
-        };
-
-        let (host, port) = parse_host_port(host_port)?;
-        if host.is_empty() {
-            return Err(String::from("URL missing host"));
-        }
-
-        let path = normalize_path(raw_path);
-
-        Ok(Self {
-            scheme,
-            host: host.to_ascii_lowercase(),
-            port,
-            path,
-            query,
-            fragment,
-            opaque: None,
-        })
+        let mut parsed = Self::resolve(input, base)?;
+        parsed.clear_credentials();
+        Ok(parsed)
     }
 
-    /// Resolves a relative or absolute `href` against `self` as base URL.
-    pub fn join(&self, href: &str) -> Result<Self, String> {
-        let trimmed = href.trim();
-        if trimmed.is_empty() {
-            return Ok(self.clone());
-        }
-        if trimmed.starts_with('#') {
-            let mut copy = self.clone();
-            copy.fragment = Some(trimmed[1..].to_string());
-            return Ok(copy);
-        }
-        if let Some(rest) = trimmed.strip_prefix("//") {
-            let scheme = if self.scheme == "http" || self.scheme == "https" {
-                self.scheme.as_str()
-            } else {
-                "https"
-            };
-            return Self::parse(&format!("{scheme}://{rest}"));
-        }
-        if has_explicit_scheme(trimmed) {
-            return Self::parse(trimmed);
-        }
-        if self.opaque.is_some() {
-            return Err(format!("Cannot join relative URL '{trimmed}' onto opaque base"));
-        }
-        if trimmed.starts_with('?') {
-            let (q_part, frag) = match trimmed[1..].find('#') {
-                Some(h) => (
-                    trimmed[1..1 + h].to_string(),
-                    Some(trimmed[2 + h..].to_string()),
-                ),
-                None => (trimmed[1..].to_string(), None),
-            };
-            let mut copy = self.clone();
-            copy.query = Some(q_part);
-            copy.fragment = frag;
-            return Ok(copy);
-        }
-
-        let (rel_part, fragment) = match trimmed.find('#') {
-            Some(h) => (&trimmed[..h], Some(trimmed[h + 1..].to_string())),
-            None => (trimmed, None),
-        };
-        let (rel_path, query) = match rel_part.find('?') {
-            Some(q) => (&rel_part[..q], Some(rel_part[q + 1..].to_string())),
-            None => (rel_part, None),
-        };
-
-        let merged_path = if rel_path.starts_with('/') {
-            normalize_path(rel_path)
+    /// URL Web API parsing. Credentials in this object belong to script.
+    /// Navigation and requests must discard or reject them before use.
+    pub fn parse_web(input: &str, base: Option<&Self>) -> Result<Self, String> {
+        let trimmed = input.trim_matches(|c: char| c <= ' ');
+        if trimmed.contains(['\n', '\r', '\t']) {
+            Self::resolve(&trimmed.replace(['\n', '\r', '\t'], ""), base)
         } else {
-            let base_dir = match self.path.rfind('/') {
-                Some(idx) => &self.path[..=idx],
-                None => "/",
-            };
-            normalize_path(&format!("{base_dir}{rel_path}"))
-        };
-
-        Ok(Self {
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            path: merged_path,
-            query,
-            fragment,
-            opaque: None,
-        })
+            Self::resolve(trimmed, base)
+        }
     }
 
-    /// Converts user Omnibox address/search input into a navigable `Url`.
+    fn resolve(input: &str, base: Option<&Self>) -> Result<Self, String> {
+        let explicit = split_scheme(input);
+        if explicit.is_none()
+            && let Some(b) = base
+            && b.opaque.is_some()
+        {
+            let frag = input
+                .strip_prefix('#')
+                .ok_or("Cannot resolve against opaque URL")?;
+            let mut url = b.clone();
+            url.fragment = Some(encode(frag, Part::Fragment));
+            return Ok(url);
+        }
+        let (scheme, rest, relative) = if let Some((scheme, rest)) = explicit {
+            let relative = special(&scheme) && base.is_some_and(|b| b.scheme == scheme);
+            (scheme, rest, relative)
+        } else {
+            let b = base.ok_or("URL missing scheme")?;
+            (b.scheme.clone(), input, true)
+        };
+        let (rest, fragment) = split_at(rest, '#');
+        let (body, query) = split_at(rest, '?');
+        let special = special(&scheme);
+        let file = scheme == "file";
+        let mut url = Self {
+            scheme,
+            query: query.map(|s| encode(s, Part::Query(special))),
+            fragment: fragment.map(|s| encode(s, Part::Fragment)),
+            ..Self::default()
+        };
+        let clean;
+        let body = if special && body.contains('\\') {
+            clean = body.replace('\\', "/");
+            &clean
+        } else {
+            body
+        };
+
+        if !relative && !special && !body.starts_with('/') {
+            let mut path = encode(body, Part::Opaque);
+            if path.ends_with(' ') && (query.is_some() || fragment.is_some()) {
+                path.pop();
+                path.push_str("%20");
+            }
+            url.opaque = Some(path.clone());
+            url.path = path;
+            return Ok(url);
+        }
+        if body.starts_with("//") || special && !file && !relative {
+            let host_path = if special && !file {
+                body.trim_start_matches('/')
+            } else {
+                &body[2..]
+            };
+            let (authority, path) =
+                host_path.split_at(host_path.find('/').unwrap_or(host_path.len()));
+            url.has_authority = true;
+            if file && drive(authority) {
+                url.path = normalize(host_path, true);
+            } else {
+                url.parse_authority(authority)?;
+                if special || !path.is_empty() {
+                    url.path = normalize(path, file);
+                }
+            }
+            return Ok(url);
+        }
+        if let Some(b) = base.filter(|_| relative) {
+            url.host = b.host.clone();
+            url.has_authority = b.has_authority;
+            url.port = b.port;
+            url.credentials = b.credentials.clone();
+            if body.is_empty() {
+                url.path = b.path.clone();
+                if query.is_none() {
+                    url.query = b.query.clone();
+                }
+                return Ok(url);
+            }
+            let volume = b
+                .path
+                .strip_prefix('/')
+                .unwrap_or(&b.path)
+                .split('/')
+                .next()
+                .unwrap_or("");
+            if let Some(tail) = body.strip_prefix('/') {
+                if file && drive(volume) && !starts_with_drive(tail) {
+                    url.path = normalize(&format!("/{volume}{body}"), true);
+                } else {
+                    url.path = normalize(body, file);
+                }
+            } else if file && starts_with_drive(body) {
+                url.path = normalize(body, true);
+            } else {
+                let dir = if file && drive(volume) && b.path.len() == 3 {
+                    b.path.as_str()
+                } else {
+                    b.path.rsplit_once('/').map(|p| p.0).unwrap_or("")
+                };
+                url.path = normalize(&format!("{dir}/{body}"), file);
+            }
+        } else {
+            url.has_authority = file;
+            url.path = normalize(body, file);
+        }
+        Ok(url)
+    }
+
+    fn parse_authority(&mut self, authority: &str) -> Result<(), String> {
+        let file = self.scheme == "file";
+        let hostport = if let Some((info, remaining)) = authority.rsplit_once('@') {
+            if file || remaining.is_empty() {
+                return Err("Invalid URL authority".into());
+            }
+            let (user, pass) = split_at(info, ':');
+            self.assign_credentials(
+                encode(user, Part::User),
+                encode(pass.unwrap_or(""), Part::User),
+            );
+            remaining
+        } else {
+            authority
+        };
+        let (name, port) = split_host_port(hostport)?;
+        if file && port.is_some() || name.is_empty() && (port.is_some() || authority.contains('@'))
+        {
+            return Err("Invalid URL authority".into());
+        }
+        self.host = host(name, &self.scheme)?;
+        if let Some(p) = port.filter(|p| !p.is_empty()) {
+            self.port = Some(parse_port(p).ok_or("Invalid port")?);
+            self.normalize_port();
+        }
+        Ok(())
+    }
+
+    fn normalize_port(&mut self) {
+        if self.port == default_port(&self.scheme) {
+            self.port = None;
+        }
+    }
+    fn assign_credentials(&mut self, user: String, pass: String) {
+        self.credentials = (!user.is_empty() || !pass.is_empty()).then(|| Box::new((user, pass)));
+    }
+    pub fn includes_credentials(&self) -> bool {
+        self.credentials.is_some()
+    }
+    pub fn clear_credentials(&mut self) {
+        self.credentials = None;
+    }
+    pub fn username(&self) -> &str {
+        self.credentials.as_deref().map_or("", |p| &p.0)
+    }
+    pub fn password(&self) -> &str {
+        self.credentials.as_deref().map_or("", |p| &p.1)
+    }
+
+    pub fn web_origin(&self) -> String {
+        match self.scheme.as_str() {
+            "https" | "http" | "ftp" | "ws" | "wss" => self.origin(),
+            "blob" => Self::parse_web(&self.path, None)
+                .ok()
+                .filter(|u| matches!(u.scheme.as_str(), "http" | "https"))
+                .map(|u| u.origin())
+                .unwrap_or_else(|| "null".into()),
+            _ => "null".into(),
+        }
+    }
+
+    /// URL component setters have their own termination and error handling
+    /// rules. In particular a valid host can be followed by an invalid port.
+    pub fn set_component(&mut self, key: &str, raw: &str) {
+        if matches!(key, "username" | "password") {
+            if self.host.is_empty() || self.scheme == "file" {
+                return;
+            }
+            let encoded = encode(raw, Part::User);
+            if key == "username" {
+                self.assign_credentials(encoded, self.password().into());
+            } else {
+                self.assign_credentials(self.username().into(), encoded);
+            }
+            return;
+        }
+        let cleared;
+        let s = if raw.contains(['\t', '\n', '\r']) {
+            cleared = raw.replace(['\t', '\n', '\r'], "");
+            &cleared
+        } else {
+            raw
+        };
+        match key {
+            "protocol" => {
+                let name = split_at(s, ':').0.to_ascii_lowercase();
+                if valid_scheme(&name)
+                    && special(&name) == special(&self.scheme)
+                    && !(name == "file" && (self.includes_credentials() || self.port.is_some()))
+                    && !(self.scheme == "file" && self.host.is_empty())
+                {
+                    self.scheme = name;
+                }
+            }
+            "host" | "hostname" if self.opaque.is_none() => {
+                let authority = s
+                    .split(|c| matches!(c, '/' | '?' | '#') || c == '\\' && special(&self.scheme))
+                    .next()
+                    .unwrap();
+                let Ok((name, port)) = split_host_port(authority) else {
+                    return;
+                };
+                if port.is_some() && (key == "hostname" || self.scheme == "file" || name.is_empty())
+                    || name.is_empty() && (self.includes_credentials() || self.port.is_some())
+                {
+                    return;
+                }
+                let Ok(name) = host(name, &self.scheme) else {
+                    return;
+                };
+                self.host = name;
+                self.has_authority = true;
+                if let Some(text) = port {
+                    self.assign_port(text);
+                }
+            }
+            "port" if !self.host.is_empty() && self.scheme != "file" => {
+                if raw.is_empty() {
+                    self.port = None;
+                } else {
+                    self.assign_port(s);
+                }
+            }
+            "pathname" if self.opaque.is_none() => {
+                self.path = if s.is_empty() && self.has_authority && !special(&self.scheme) {
+                    String::new()
+                } else if special(&self.scheme) && s.contains('\\') {
+                    normalize(&s.replace('\\', "/"), self.scheme == "file")
+                } else {
+                    normalize(s, self.scheme == "file")
+                };
+            }
+            "search" => {
+                self.query = (!raw.is_empty()).then(|| {
+                    encode(
+                        s.strip_prefix('?').unwrap_or(s),
+                        Part::Query(special(&self.scheme)),
+                    )
+                });
+            }
+            "hash" => {
+                self.fragment = (!raw.is_empty())
+                    .then(|| encode(s.strip_prefix('#').unwrap_or(s), Part::Fragment));
+            }
+            _ => return,
+        }
+        self.normalize_port();
+    }
+    fn assign_port(&mut self, s: &str) {
+        let end = s.bytes().take_while(u8::is_ascii_digit).count();
+        if let Some(p) = parse_port(&s[..end]) {
+            self.port = Some(p);
+        }
+    }
+    pub fn set_pathname(&mut self, path: &str) {
+        self.set_component("pathname", path);
+    }
+    pub fn set_search(&mut self, s: &str) {
+        self.set_component("search", s);
+    }
+    pub fn set_hash(&mut self, s: &str) {
+        self.set_component("hash", s);
+    }
+
+    /// A validated template has one replaceable text slot outside the
+    /// authority. Parse it before adding any text entered by the user.
+    pub const SEARCH_SLOT: &'static str = "ferrum_409f8e7a_query";
+    pub fn parse_search_template(template: &str) -> Option<Self> {
+        if template.len() > 16 * 1024
+            || template.matches("{query}").count() != 1
+            || template.contains(Self::SEARCH_SLOT)
+            || template.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let pattern = template.trim().replace("{query}", Self::SEARCH_SLOT);
+        let url = Self::parse_web(&pattern, None).ok()?;
+        if !matches!(url.scheme.as_str(), "http" | "https")
+            || url.includes_credentials()
+            || url.host.is_empty()
+            || url.host.contains(Self::SEARCH_SLOT)
+            || url.to_string().matches(Self::SEARCH_SLOT).count() != 1
+        {
+            return None;
+        }
+        Some(url)
+    }
+
+    /// Omnibox resolution. Do not send a malformed explicit URL or an
+    /// apparent credential-bearing address to the configured search service.
     pub fn from_user_input(raw: &str, search_template: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let input = raw.trim();
+        let invalid = || Self::parse("about:invalid-url").unwrap();
+        if input.is_empty() {
             return Self::parse("about:home").unwrap();
         }
-        if has_explicit_scheme(trimmed) {
-            if let Ok(u) = Self::parse(trimmed) {
-                return u;
+        if input.bytes().any(|b| b < 32 || b == 127) {
+            return invalid();
+        }
+        let explicit = split_scheme(input).is_some_and(|(scheme, rest)| {
+            rest.starts_with("//")
+                || special(&scheme)
+                || matches!(
+                    scheme.as_str(),
+                    "about" | "data" | "view-source" | "javascript"
+                )
+        });
+        let first = input.split(['/', '?', '#', '\\']).next().unwrap_or("");
+        if first.contains('@')
+            && first
+                .split_once('@')
+                .is_some_and(|(user, _)| user.contains(':'))
+        {
+            return invalid();
+        }
+        let local = first
+            .split(':')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("localhost") || s == "127.0.0.1")
+            || first.starts_with("[::1]");
+        let resembles_url = !first.contains(char::is_whitespace)
+            && (local
+                || first.contains(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}'])
+                || first.starts_with('['));
+        if explicit || resembles_url {
+            let expanded;
+            let candidate = if explicit {
+                input
+            } else {
+                expanded = format!("{}://{input}", if local { "http" } else { "https" });
+                &expanded
+            };
+            if let Some((scheme, _)) = split_scheme(candidate)
+                && special(&scheme)
+                && Self::parse_web(candidate, None).is_ok_and(|url| url.includes_credentials())
+            {
+                return invalid();
+            }
+            if let Ok(url) = Self::parse(candidate) {
+                return url;
+            }
+            if explicit
+                || first.contains('@')
+                || first.contains(|c| matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            {
+                return invalid();
             }
         }
+        let Some(template) = Self::parse_search_template(search_template) else {
+            return invalid();
+        };
+        let search = template.to_string().replace(Self::SEARCH_SLOT, &percent_encode_query(input));
+        Self::parse(&search).unwrap_or_else(|_| invalid())
+    }
 
-        let looks_like_url = !trimmed.contains(' ')
-            && (trimmed.starts_with("localhost")
-                || trimmed.starts_with("127.0.0.1")
-                || trimmed.contains('.'));
-
-        if looks_like_url {
-            let default_scheme =
-                if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
-                    "http"
-                } else {
-                    "https"
-                };
-            if let Ok(u) = Self::parse(&format!("{default_scheme}://{trimmed}")) {
-                return u;
-            }
-        }
-
-        let encoded = percent_encode_query(trimmed);
-        let search_url = search_template.replace("{query}", &encoded);
-        Self::parse(&search_url)
-            .unwrap_or_else(|_| Self::parse("about:home").unwrap())
+    /// Block ports reserved for non-HTTP protocols (Fetch, section 2.9).
+    pub(crate) fn blocked_port(&self) -> bool {
+        matches!(self.effective_port(), 0 | 1 | 7 | 9 | 11 | 13 | 15 | 17 | 19..=23 | 25 | 37 | 42
+            | 43 | 53 | 69 | 77 | 79 | 87 | 95 | 101..=104 | 109..=111 | 113 | 115 | 117 | 119
+            | 123 | 135 | 137 | 139 | 143 | 161 | 179 | 389 | 427 | 465 | 512..=515 | 526
+            | 530..=532 | 540 | 548 | 554 | 556 | 563 | 587 | 601 | 636 | 989 | 990 | 993 | 995
+            | 1719 | 1720 | 1723 | 2049 | 3659 | 4045 | 4190 | 5060 | 5061 | 6000 | 6566
+            | 6665..=6669 | 6679 | 6697 | 10080)
     }
 
     pub fn effective_port(&self) -> u16 {
-        if let Some(p) = self.port {
-            p
-        } else if self.scheme == "https" {
-            443
-        } else {
-            80
-        }
+        self.port
+            .or_else(|| default_port(&self.scheme))
+            .unwrap_or(0)
     }
 
     pub fn host_header(&self) -> String {
-        match (self.scheme.as_str(), self.port) {
-            ("http", Some(80)) | ("https", Some(443)) | (_, None) => self.host.clone(),
-            (_, Some(p)) => format!("{}:{p}", self.host),
+        if let Some(p) = self.port
+            && Some(p) != default_port(&self.scheme)
+        {
+            format!("{}:{p}", self.host)
+        } else {
+            self.host.clone()
         }
     }
 
     pub fn request_target(&self) -> String {
-        let path = if self.path.is_empty() { "/" } else { &self.path };
+        let path = if self.path.is_empty() {
+            "/"
+        } else {
+            &self.path
+        };
         match &self.query {
             Some(q) => format!("{path}?{q}"),
             None => path.to_string(),
@@ -258,6 +535,25 @@ impl Url {
         } else {
             format!("{}://{}", self.scheme, self.host_header())
         }
+    }
+
+    /// Applies to content-initiated transitions only. The address bar can
+    /// still open local documents and internal browser pages directly.
+    pub fn allows_navigation_to(&self, target: &Self) -> bool {
+        matches!(target.scheme.as_str(), "http" | "https" | "javascript")
+            || (self.scheme == "about"
+                && !self.opaque.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("blank")))
+            || self.scheme == "view-source"
+            || (self.scheme == "file" && target.scheme == "file")
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        let host = self.host.trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
+            || host.ends_with(".localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 
     pub fn is_https(&self) -> bool {
@@ -280,185 +576,312 @@ impl Url {
         if self.host.is_empty() || other.host.is_empty() {
             return self.same_origin(other);
         }
-        self.registrable_domain() == other.registrable_domain()
+        fn site_scheme(s: &str) -> &str {
+            match s {
+                "ws" => "http",
+                "wss" => "https",
+                _ => s,
+            }
+        }
+        site_scheme(&self.scheme) == site_scheme(&other.scheme)
+            && (self.host == other.host || self.registrable_domain() == other.registrable_domain())
     }
 }
 
-/// Checks if a domain string is a well-known Public Suffix (eTLD) where cookies must NOT be set.
-pub fn is_public_suffix(domain: &str) -> bool {
-    let d = domain.trim_matches('.').to_ascii_lowercase();
-    if d.is_empty() {
-        return true;
-    }
-    // Single-label TLDs (`.com`, `.org`, `.ru`, `.net`, `.gov`, etc.) except `localhost`
-    if !d.contains('.') {
-        return d != "localhost";
-    }
-    matches!(
-        d.as_str(),
-        "co.uk"
-            | "org.uk"
-            | "gov.uk"
-            | "ac.uk"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "com.cn"
-            | "net.cn"
-            | "org.cn"
-            | "com.br"
-            | "co.in"
-            | "com.ua"
-            | "org.ua"
-            | "com.ru"
-            | "net.ru"
-            | "org.ru"
-            | "spb.ru"
-            | "msk.ru"
-            | "github.io"
-            | "gitlab.io"
-            | "pages.dev"
-            | "workers.dev"
-            | "vercel.app"
-            | "netlify.app"
-            | "herokuapp.com"
-            | "appspot.com"
-            | "cloudfront.net"
-            | "amazonaws.com"
-            | "azurewebsites.net"
-    )
-}
-
-pub fn registrable_domain_for_host(host: &str) -> String {
-    let clean = host.trim_matches('.').to_ascii_lowercase();
-    if clean.is_empty() || clean == "localhost" || clean.parse::<std::net::IpAddr>().is_ok() {
-        return clean;
-    }
-    let labels: Vec<&str> = clean.split('.').collect();
-    if labels.len() <= 2 {
-        return clean;
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if is_public_suffix(&last_two) && labels.len() >= 3 {
-        format!("{}.{last_two}", labels[labels.len() - 3])
-    } else {
-        last_two
-    }
-}
+pub use crate::suffix::{is_public_suffix, registrable_domain_for_host};
 
 impl fmt::Display for Url {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(op) = &self.opaque {
-            write!(f, "{}:{op}", self.scheme)?;
-            if let Some(frag) = &self.fragment {
-                write!(f, "#{frag}")?;
+        write!(f, "{}:", self.scheme)?;
+        if self.has_authority {
+            f.write_str("//")?;
+            if let Some((name, pass)) = self.credentials.as_deref() {
+                f.write_str(name)?;
+                if !pass.is_empty() {
+                    write!(f, ":{pass}")?;
+                }
+                f.write_str("@")?;
             }
-            return Ok(());
+            f.write_str(&self.host_header())?;
+        } else if self.opaque.is_none() && self.path.starts_with("//") {
+            f.write_str("/.")?;
         }
-        if self.scheme == "file" {
-            write!(f, "file://{}", self.path)?;
-        } else {
-            write!(f, "{}://{}{}", self.scheme, self.host_header(), self.path)?;
-        }
+        f.write_str(&self.path)?;
         if let Some(q) = &self.query {
             write!(f, "?{q}")?;
         }
-        if let Some(frag) = &self.fragment {
-            write!(f, "#{frag}")?;
+        if let Some(h) = &self.fragment {
+            write!(f, "#{h}")?;
         }
         Ok(())
     }
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+fn special(s: &str) -> bool {
+    s == "file" || default_port(s).is_some()
+}
+fn default_port(s: &str) -> Option<u16> {
+    match s {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
+}
+fn parse_port(s: &str) -> Option<u16> {
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| s.parse().ok())
+        .flatten()
+}
+fn split_at(s: &str, separator: char) -> (&str, Option<&str>) {
+    s.split_once(separator)
+        .map_or((s, None), |(a, b)| (a, Some(b)))
+}
+fn valid_scheme(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+}
+fn split_scheme(s: &str) -> Option<(String, &str)> {
+    let (name, rest) = s.split_once(':')?;
+    valid_scheme(name).then(|| (name.to_ascii_lowercase(), rest))
+}
+fn drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && matches!(b[1], b':' | b'|')
+}
+fn starts_with_drive(s: &str) -> bool {
+    drive(s.split('/').next().unwrap_or(""))
+}
+
+fn split_host_port(s: &str) -> Result<(&str, Option<&str>), String> {
+    if s.starts_with('[') {
+        let end = s.find(']').ok_or("Missing IPv6 bracket")? + 1;
+        if end == s.len() {
+            return Ok((s, None));
+        }
+        return Ok((
+            &s[..end],
+            Some(s[end..].strip_prefix(':').ok_or("Invalid IPv6 suffix")?),
+        ));
+    }
+    Ok(split_at(s, ':'))
+}
+fn ipv6(ip: std::net::Ipv6Addr) -> String {
+    // The URL serializer uses hexadecimal pieces even for IPv4-mapped
+    // addresses. std::net::Ipv6Addr::fmt uses dotted decimal for those.
+    if ip.to_ipv4_mapped().is_some() {
+        let parts = ip.segments();
+        format!("[::ffff:{:x}:{:x}]", parts[6], parts[7])
     } else {
-        None
+        format!("[{ip}]")
     }
 }
 
-fn has_explicit_scheme(s: &str) -> bool {
-    if let Some(colon) = s.find(':') {
-        if colon == 0 {
+fn ipv4_number(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let (base, digits) = if let Some(rest) = s.strip_prefix("0x") {
+        (16, rest)
+    } else if s.len() >= 2 && s.starts_with('0') {
+        (8, &s[1..])
+    } else {
+        (10, s)
+    };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, base).ok()
+}
+
+fn ipv4_or_domain(domain: String) -> Result<String, String> {
+    let raw = domain.strip_suffix('.').unwrap_or(&domain);
+    let last = raw.rsplit('.').next().unwrap_or("");
+    if last.is_empty()
+        || !(last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        return Ok(domain);
+    }
+    let mut address = 0u32;
+    let mut parts = raw.split('.').peekable();
+    let mut shift = 32;
+    while let Some(part) = parts.next() {
+        let value = ipv4_number(part).ok_or("Invalid IPv4 part")?;
+        if parts.peek().is_some() {
+            if value > 255 || shift <= 8 {
+                return Err("Invalid IPv4 address".into());
+            }
+            shift -= 8;
+            address |= value << shift;
+        } else {
+            if shift < 32 && value >= 1u32 << shift {
+                return Err("IPv4 overflow".into());
+            }
+            address |= value;
+        }
+    }
+    Ok(std::net::Ipv4Addr::from(address).to_string())
+}
+fn forbidden(b: u8) -> bool {
+    matches!(
+        b,
+        0 | 9
+            | 10
+            | 13
+            | b' '
+            | b'#'
+            | b'/'
+            | b':'
+            | b'<'
+            | b'>'
+            | b'?'
+            | b'@'
+            | b'['
+            | b'\\'
+            | b']'
+            | b'^'
+            | b'|'
+    )
+}
+fn host(raw: &str, scheme: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        if !special(scheme) || scheme == "file" {
+            return Ok(String::new());
+        }
+        return Err("Missing host".into());
+    }
+    if raw.starts_with('[') {
+        let ip = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse().ok())
+            .ok_or("Invalid IPv6 address")?;
+        return Ok(ipv6(ip));
+    }
+    if !special(scheme) {
+        if raw.bytes().any(forbidden) {
+            return Err("Invalid host".into());
+        }
+        return Ok(encode(raw, Part::Opaque));
+    }
+    let decoded;
+    let domain = if raw.contains('%') {
+        decoded = percent_decode(raw);
+        std::str::from_utf8(&decoded).map_err(|_| "Invalid UTF-8 in domain")?
+    } else {
+        raw
+    };
+    let domain = crate::unicode::to_ascii(domain).ok_or("Invalid international domain")?;
+    if domain.is_empty()
+        || domain
+            .bytes()
+            .any(|b| b <= 32 || b == 127 || b == b'%' || forbidden(b))
+    {
+        return Err("Invalid domain".into());
+    }
+    if scheme == "file" && domain == "localhost" {
+        return Ok(String::new());
+    }
+    ipv4_or_domain(domain)
+}
+
+#[derive(Clone, Copy)]
+enum Part {
+    Opaque,
+    Fragment,
+    Query(bool),
+    Path,
+    User,
+}
+fn encode(raw: &str, part: Part) -> String {
+    fn escape(b: u8, part: Part) -> bool {
+        if !(0x20..=0x7e).contains(&b) {
+            return true;
+        }
+        if matches!(part, Part::Opaque) {
             return false;
         }
-        let scheme = &s[..colon];
-        // Avoid treating `localhost:8080` as scheme `localhost`
-        if s[colon + 1..].starts_with("//") {
-            return scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
+        if matches!(b, b' ' | b'"' | b'<' | b'>') {
+            return true;
         }
-        matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "about" | "data" | "javascript" | "view-source"
-        )
-    } else {
-        false
+        match part {
+            Part::Opaque => false,
+            Part::Fragment => b == 96,
+            Part::Query(special) => b == b'#' || special && b == 39,
+            Part::Path | Part::User => {
+                matches!(b, b'#' | b'?' | b'^' | 96 | b'{' | b'}')
+                    || matches!(part, Part::User)
+                        && matches!(
+                            b,
+                            b'/' | b':' | b';' | b'=' | b'@' | b'[' | b'\\' | b']' | b'|'
+                        )
+            }
+        }
     }
-}
-
-fn parse_host_port(authority: &str) -> Result<(String, Option<u16>), String> {
-    if authority.starts_with('[') {
-        // IPv6 `[::1]:8080`
-        let end = authority
-            .find(']')
-            .ok_or_else(|| String::from("Unclosed IPv6 bracket"))?;
-        let host = authority[..=end].to_string();
-        let rem = &authority[end + 1..];
-        if let Some(port_str) = rem.strip_prefix(':') {
-            let p = port_str
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port: {port_str}"))?;
-            Ok((host, Some(p)))
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if escape(b, part) {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 15) as usize] as char);
         } else {
-            Ok((host, None))
+            out.push(b as char);
         }
-    } else if let Some(colon) = authority.rfind(':') {
-        let host = authority[..colon].to_string();
-        let port_str = &authority[colon + 1..];
-        if port_str.is_empty() {
-            Ok((host, None))
-        } else {
-            let p = port_str
-                .parse::<u16>()
-                .map_err(|_| format!("Invalid port: {port_str}"))?;
-            Ok((host, Some(p)))
-        }
-    } else {
-        Ok((authority.to_string(), None))
     }
+    out
 }
 
 pub fn normalize_path(raw: &str) -> String {
-    let trailing_slash = raw.ends_with('/');
+    normalize(raw, false)
+}
+fn normalize(raw: &str, file: bool) -> String {
     let mut stack: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
+    let mut iter = raw.strip_prefix('/').unwrap_or(raw).split('/').peekable();
+    while let Some(seg) = iter.next() {
+        if seg == "." || seg.eq_ignore_ascii_case("%2e") {
+            if iter.peek().is_none() {
+                stack.push("");
+            }
+        } else if seg == ".."
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+            || seg.eq_ignore_ascii_case("%2e%2e")
+        {
+            if !(file && stack.len() == 1 && drive(stack[0])) {
                 stack.pop();
             }
-            s => stack.push(s),
+            if iter.peek().is_none() {
+                stack.push("");
+            }
+        } else {
+            stack.push(seg);
         }
     }
-    if stack.is_empty() {
-        String::from("/")
-    } else {
-        let mut out = String::with_capacity(raw.len() + 2);
-        for s in stack {
-            out.push('/');
-            out.push_str(s);
-        }
-        if trailing_slash && !out.ends_with('/') {
-            out.push('/');
-        }
-        out
+    let mut path = format!("/{}", stack.join("/"));
+    if file
+        && stack
+            .first()
+            .is_some_and(|seg| drive(seg) && seg.ends_with('|'))
+    {
+        path.replace_range(2..3, ":");
     }
+    encode(&path, Part::Path)
+}
+
+/// Encode a single name or value for application/x-www-form-urlencoded.
+pub fn encode_form_component(input: &str) -> String {
+    percent_encode_query(input)
+        .replace('~', "%7E")
+        .replace("%2A", "*")
 }
 
 pub fn percent_encode_query(input: &str) -> String {
@@ -471,8 +894,16 @@ pub fn percent_encode_query(input: &str) -> String {
             b' ' => out.push('+'),
             _ => {
                 out.push('%');
-                out.push(char::from_digit(((b >> 4) & 0xF) as u32, 16).unwrap().to_ascii_uppercase());
-                out.push(char::from_digit((b & 0xF) as u32, 16).unwrap().to_ascii_uppercase());
+                out.push(
+                    char::from_digit(((b >> 4) & 0xF) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
+                out.push(
+                    char::from_digit((b & 0xF) as u32, 16)
+                        .unwrap()
+                        .to_ascii_uppercase(),
+                );
             }
         }
     }
@@ -506,7 +937,8 @@ mod tests {
 
     #[test]
     fn test_url_parse_and_join() {
-        let base = Url::parse("https://Example.COM:8443/docs/guide/index.html?lang=ru#top").unwrap();
+        let base =
+            Url::parse("https://Example.COM:8443/docs/guide/index.html?lang=ru#top").unwrap();
         assert_eq!(base.scheme, "https");
         assert_eq!(base.host, "example.com");
         assert_eq!(base.port, Some(8443));
@@ -514,7 +946,10 @@ mod tests {
         assert_eq!(base.query.as_deref(), Some("lang=ru"));
 
         let rel = base.join("../assets/app.css?v=2").unwrap();
-        assert_eq!(rel.to_string(), "https://example.com:8443/docs/assets/app.css?v=2");
+        assert_eq!(
+            rel.to_string(),
+            "https://example.com:8443/docs/assets/app.css?v=2"
+        );
 
         let proto_rel = base.join("//cdn.example.com/lib.js").unwrap();
         assert_eq!(proto_rel.to_string(), "https://cdn.example.com/lib.js");
@@ -534,5 +969,49 @@ mod tests {
             u3.to_string(),
             "https://html.duckduckgo.com/html/?q=rust+webgl+browser"
         );
+    }
+}
+
+#[cfg(test)]
+mod unicode_url_tests {
+    use super::Url;
+    #[test]
+    fn international_paths_and_empty_segments() {
+        let base = Url::parse("https://example.org/dir//a/page?x=a b#old").unwrap();
+        assert_eq!(base.request_target(), "/dir//a/page?x=a%20b");
+        assert_eq!(
+            base.join("../тя +?q=ж").unwrap().request_target(),
+            "/dir//%D1%82%D1%8F%20+?q=%D0%B6"
+        );
+        assert_eq!(base.join("%2E%2e").unwrap().path, "/dir//");
+        assert_eq!(base.join("").unwrap().fragment, None);
+        assert!(Url::parse("дерево без схемы").is_err());
+        assert!(Url::parse("http://[::1]invalid/").is_err());
+        assert_eq!(
+            Url::parse("https://example.org/a%20b//").unwrap().path,
+            "/a%20b//"
+        );
+        assert!(base.join("q?a\r\nb").is_err());
+
+        // Multiline data: URLs and whitespace-padded URLs per WHATWG URL §4.3
+        let multiline_data = Url::parse("data:image/png;base64,\n  iVBORw0K\r\n\tGgo=").unwrap();
+        assert_eq!(multiline_data.scheme, "data");
+        assert_eq!(
+            multiline_data.opaque.as_deref(),
+            Some("image/png;base64,  iVBORw0KGgo=")
+        );
+        let joined_data = base
+            .join("\n  data:image/svg+xml,<svg>\n<rect/>\n</svg>\r\n")
+            .unwrap();
+        assert_eq!(joined_data.scheme, "data");
+        assert_eq!(
+            joined_data.opaque.as_deref(),
+            Some("image/svg+xml,<svg><rect/></svg>")
+        );
+        let padded = base.join("\n\t /img/tile.webp \r\n").unwrap();
+        assert_eq!(padded.to_string(), "https://example.org/img/tile.webp");
+        let sub = base.join_subresource("img/\ntile\t1.png").unwrap();
+        assert_eq!(sub.to_string(), "https://example.org/dir//a/img/tile1.png");
+        assert!(base.join_subresource("img/bad\x00.png").is_err());
     }
 }

@@ -1,19 +1,30 @@
 //! Scratch-built CSS3 engine for Ferrum Browser.
 
+pub mod container;
+pub use container::ContainerType;
+pub mod effects;
+pub mod gradient;
+mod font_features;
+pub use font_features::FontFeatures;
+pub mod matrix;
+pub mod motion;
 pub mod parser;
 pub mod selector;
 pub mod style;
+pub mod transform;
 pub mod ua;
 pub mod values;
+pub mod variables;
 
-pub use parser::{parse_declarations, parse_stylesheet, Declaration, MediaViewport, Stylesheet};
+pub use parser::{parse_declarations, parse_stylesheet, Declaration, FontFace, MediaViewport, Stylesheet};
 pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
 };
 pub use style::{
-    compute_styles, AlignItems, BgPos, BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection,
-    FlexWrap, FloatMode, GridTrack, JustifyContent, ListStyleType, ObjectFit, Position, TextAlign,
-    TextTransform, WhiteSpace,
+    compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgDim, BgPos, BgSize,
+    BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
+    GridPlacement, GridTrack, JustifyContent, ListStyleType, ObjectFit, Position, TextAlign,
+    TextTransform, VerticalAlign, WhiteSpace,
 };
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};
 
@@ -60,6 +71,7 @@ mod tests {
                 width: 1200.0,
                 height: 800.0,
                 dark_mode: false,
+                reduced_motion: false,
             },
             &InteractionState::default(),
         );
@@ -75,5 +87,206 @@ mod tests {
         let odd_lis = query_selector_all(&doc, doc.root(), "ul.items > li:nth-child(odd)").unwrap();
         assert_eq!(odd_lis.len(), 2);
         assert_eq!(styles[&odd_lis[0]].color, CssColor::rgb(255, 64, 128));
+    }
+
+    #[test]
+    fn test_css_nesting_urls_image_set_multilayer_auto_fit_and_appearance() {
+        let html = r#"
+        <html><body>
+            <div class="grid">
+                <button class="tile selected">
+                    <input class="chk" type="checkbox">
+                </button>
+            </div>
+            <section class="scoped"><span class="inner">x</span></section>
+        </body></html>"#;
+        let css = r#"
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, 80px);
+            & > .tile {
+                width: 80px;
+                background-image:
+                    url("data:image/svg+xml,<svg><g transform='scale(1)'/></svg>"),
+                    image-set("tile.avif" type("image/avif") 1x, "tile.webp" 1x, "tile@2x.webp" 2x);
+                background-size: 20px 20px, cover;
+                &.selected {
+                    border-color: rgb(37, 99, 235);
+                }
+                &::before {
+                    content: url("check(1).svg");
+                    display: block;
+                }
+            }
+            @media (min-width: 600px) {
+                gap: 6px;
+            }
+        }
+        .chk {
+            appearance: none;
+            grid-template-columns: repeat(auto-fill, minmax(calc(50px + 10px), 1fr));
+        }
+        @scope (.scoped) {
+            :scope { padding: 12px; }
+            .inner { color: rgb(16, 185, 129); }
+        }
+        "#;
+        let doc = parse_html(html);
+        let sheet = parse_stylesheet(css);
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 1000.0,
+                height: 700.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let grid = query_selector(&doc, doc.root(), ".grid").unwrap().unwrap();
+        assert_eq!(styles[&grid].grid_auto_fit_min, Some(80.0));
+        assert_eq!(styles[&grid].column_gap, 6.0);
+
+        let tile = query_selector(&doc, doc.root(), ".tile").unwrap().unwrap();
+        let tile_st = &styles[&tile];
+        assert_eq!(tile_st.width, LengthVal::Px(80.0));
+        assert_eq!(tile_st.border_top_color, CssColor::rgb(37, 99, 235));
+        assert_eq!(
+            tile_st.background_image_urls(),
+            vec![
+                "data:image/svg+xml,<svg><g transform='scale(1)'/></svg>",
+                "tile.webp"
+            ]
+        );
+        assert_eq!(tile_st.background_layers.len(), 2);
+        assert_eq!(tile_st.background_layers[1].size, BgSize::Cover);
+        assert_eq!(
+            tile_st
+                .before_block
+                .as_deref()
+                .and_then(|b| b.content_url.as_deref()),
+            Some("check(1).svg")
+        );
+
+        let chk = query_selector(&doc, doc.root(), ".chk").unwrap().unwrap();
+        assert!(styles[&chk].appearance_none);
+        assert_eq!(styles[&chk].grid_auto_fit_min, Some(60.0));
+
+        let scoped = query_selector(&doc, doc.root(), ".scoped").unwrap().unwrap();
+        let inner = query_selector(&doc, doc.root(), ".inner").unwrap().unwrap();
+        assert_eq!(styles[&scoped].padding_top, LengthVal::Px(12.0));
+        assert_eq!(styles[&inner].color, CssColor::rgb(16, 185, 129));
+    }
+
+    #[test]
+    fn test_wave3_css_escapes_vars_dialog_dir_forgiving_accent_and_clip() {
+        let mut doc = parse_html(
+            r#"<html dir="ltr"><body>
+                <div class="holder" style="--col: 2; --row: 1; --img: 'https://a.test/s.png'; accent-color: #16a34a;">
+                    <div id="sprite" class="sprite"></div>
+                    <div id="hexsvg" class="hexsvg"></div>
+                    <input id="cb" type="checkbox">
+                    <div id="sr" class="sr">hidden</div>
+                </div>
+                <div dir="rtl"><span id="rtl_el" class="dir-check"></span></div>
+                <dialog id="dlg_closed"></dialog>
+                <dialog id="dlg_open" open></dialog>
+                <dialog id="dlg_modal"></dialog>
+                <div id="pop" popover></div>
+                <div id="ig" style="display:inline-grid; inset-inline: 10px 20px; inset-block: 5px 15px;"></div>
+            </body></html>"#,
+        );
+        let dlg_modal = doc.get_element_by_id("dlg_modal").unwrap();
+        doc.show_modal_dialog(dlg_modal);
+
+        let css = r#"
+            @charset "utf-8";
+            .sprite {
+                background-image: url(VAR(--img));
+                background-position: calc(var(--col) * -100px) calc(var(--row) * -100px);
+            }
+            .hexsvg {
+                background-image: url("data:image/svg+xml,\3c svg xmlns=\22 http://www.w3.org/2000/svg\22 \3e \3c /svg\3e ");
+            }
+            .hexsvg::before {
+                --ico: url(data:image/svg+xml,\3c svg\3e \3c /svg\3e );
+                content: var(--ico);
+            }
+            .sr {
+                position: absolute;
+                clip: rect(0, 0, 0, 0);
+                clip-path: inset(50%);
+            }
+            :is(.dir-check, :not()):dir(rtl) { color: #ff0000; }
+            :where(.dir-check, [bad=]):dir(ltr) { color: #00ff00; }
+            :-webkit-any(#cb):defined { opacity: 0.5; }
+        "#;
+        let sheet = parse_stylesheet(css);
+        assert!(
+            sheet.imports.is_empty(),
+            "@charset must never be treated as @import: {:?}",
+            sheet.imports
+        );
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 1000.0,
+                height: 700.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+
+        let sprite = doc.get_element_by_id("sprite").unwrap();
+        assert_eq!(styles[&sprite].background_image_urls(), vec!["https://a.test/s.png"]);
+        assert_eq!(styles[&sprite].background_pos_x, BgPos::Px(-200.0));
+        assert_eq!(styles[&sprite].background_pos_y, BgPos::Px(-100.0));
+
+        let hexsvg = doc.get_element_by_id("hexsvg").unwrap();
+        assert_eq!(
+            styles[&hexsvg].background_image_urls(),
+            vec![r#"data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"></svg>"#]
+        );
+        assert_eq!(
+            styles[&hexsvg]
+                .before_block
+                .as_deref()
+                .and_then(|b| b.content_url.as_deref()),
+            Some("data:image/svg+xml,<svg></svg>")
+        );
+
+        let cb = doc.get_element_by_id("cb").unwrap();
+        assert_eq!(styles[&cb].accent_color, Some(CssColor::rgb(0x16, 0xa3, 0x4a)));
+        assert!((styles[&cb].opacity - 0.5).abs() < 1e-4);
+
+        let sr = doc.get_element_by_id("sr").unwrap();
+        assert!(styles[&sr].clip_rect.is_some());
+        assert!(styles[&sr].clip_inset.is_some());
+
+        let rtl = doc.get_element_by_id("rtl_el").unwrap();
+        assert_eq!(styles[&rtl].color, CssColor::rgb(255, 0, 0));
+
+        let dlg_closed = doc.get_element_by_id("dlg_closed").unwrap();
+        assert_eq!(styles[&dlg_closed].display, Display::None);
+        let dlg_open = doc.get_element_by_id("dlg_open").unwrap();
+        assert_eq!(styles[&dlg_open].display, Display::Block);
+        assert_eq!(styles[&dlg_open].position, Position::Absolute);
+        assert!(styles[&dlg_open].width_fit_content);
+        assert!(styles[&dlg_open].height_fit_content);
+        assert_eq!(styles[&dlg_modal].display, Display::Block);
+        assert_eq!(styles[&dlg_modal].position, Position::Fixed);
+
+        let pop = doc.get_element_by_id("pop").unwrap();
+        assert_eq!(styles[&pop].display, Display::None);
+
+        let ig = doc.get_element_by_id("ig").unwrap();
+        assert_eq!(styles[&ig].display, Display::InlineGrid);
+        assert_eq!(styles[&ig].left, LengthVal::Px(10.0));
+        assert_eq!(styles[&ig].right, LengthVal::Px(20.0));
+        assert_eq!(styles[&ig].top, LengthVal::Px(5.0));
+        assert_eq!(styles[&ig].bottom, LengthVal::Px(15.0));
     }
 }

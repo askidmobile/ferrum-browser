@@ -1,18 +1,47 @@
-//! Production RFC 9111 HTTP Cache (Memory LRU + Persistent Disk Cache inside `./browser_data/cache/`).
-//!
-//! Supports `Cache-Control` (`no-store`, `no-cache`, `max-age`, `must-revalidate`, `immutable`),
-//! `Expires`, `ETag` (`If-None-Match`), `Last-Modified` (`If-Modified-Since`), and `304 Not Modified`.
-
+//! Bounded private HTTP cache. Cache lookups occur after request policy,
+//! CORS preflight and cookie selection. A hit still passes through CORS
+//! filtering, content policy and integrity verification.
+mod disk;
+use crate::CacheMode;
+use crate::{SiteDataScope, site_data::Removals};
+mod ranges;
 use crate::cookie::{now_epoch_secs, parse_http_date_epoch};
-use crate::http::HttpResponse;
+use crate::{CspPolicy, HttpClient, HttpRequest, HttpResponse, Sha2, Url};
+pub use ranges::ByteRange;
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-const MAX_CACHE_MEM_BYTES: usize = 32 * 1024 * 1024;
-const MAX_SINGLE_ENTRY_BYTES: usize = 6 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 512;
+type HeaderList = Vec<(String, String)>;
+const MIB: usize = 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 16 * MIB;
+const MAX_META: usize = 256 * 1024;
+#[derive(Clone, Copy)]
+struct Size {
+    bytes: usize,
+    entries: usize,
+}
+const RAM: [Size; 2] = [
+    Size {
+        bytes: 48 * MIB,
+        entries: 768,
+    },
+    Size {
+        bytes: 16 * MIB,
+        entries: 128,
+    },
+];
+const DISK: [Size; 2] = [
+    Size {
+        bytes: 256 * MIB,
+        entries: 4096,
+    },
+    Size {
+        bytes: 256 * MIB,
+        entries: 1024,
+    },
+];
 
 #[derive(Debug, Clone)]
 pub struct CacheEntry {
@@ -36,6 +65,17 @@ pub struct CacheStats {
     pub hits: u64,
     pub revalidations: u64,
     pub misses: u64,
+    pub range_hits: u64,
+    /// Encoded data held by live MSE buffers, separate from HTTP entries.
+    pub mse_retained: usize,
+    /// Total input to those buffers in this profile since startup/clear.
+    pub mse_appended: u64,
+    pub range_bytes: usize,
+    pub disk_entries: usize,
+    pub disk_bytes: usize,
+    pub disk_range_bytes: usize,
+    pub memory_limit: usize,
+    pub disk_limit: usize,
 }
 
 pub enum CacheLookup {
@@ -51,364 +91,825 @@ pub enum CacheLookup {
 #[derive(Default)]
 struct CacheInner {
     entries: HashMap<String, CacheEntry>,
-    total_bytes: usize,
-    access_seq: u64,
+    removals: Removals,
+    sizes: [usize; 2],
+    disk: Option<disk::Disk>,
+    seq: u64,
     hits: u64,
     revalidations: u64,
     misses: u64,
-    disk_dir: Option<PathBuf>,
+    range_hits: u64,
+    mse_retained: usize,
+    mse_appended: u64,
 }
 
 #[derive(Clone, Default)]
 pub struct HttpCache {
+    pub(crate) preflight:crate::web_request::preflight::Cache,
     inner: Arc<Mutex<CacheInner>>,
 }
 
-impl HttpCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn new_persistent(dir: PathBuf) -> Self {
-        let _ = fs::create_dir_all(&dir);
-        let cache = Self::new();
-        if let Ok(mut g) = cache.inner.lock() {
-            g.disk_dir = Some(dir);
-        }
-        cache
-    }
-
-    pub fn stats(&self) -> CacheStats {
-        let Ok(g) = self.inner.lock() else {
-            return CacheStats::default();
-        };
-        CacheStats {
-            entries: g.entries.len(),
-            total_bytes: g.total_bytes,
-            hits: g.hits,
-            revalidations: g.revalidations,
-            misses: g.misses,
-        }
-    }
-
-    pub fn list_entries(&self) -> Vec<(String, usize, Option<String>, bool)> {
-        let Ok(g) = self.inner.lock() else {
-            return Vec::new();
-        };
-        let now = now_epoch_secs();
-        let mut items: Vec<_> = g
-            .entries
-            .values()
-            .map(|e| {
-                let fresh = !e.must_revalidate && e.expires_epoch > now;
-                (e.url.clone(), e.body.len(), e.etag.clone(), fresh)
-            })
-            .collect();
-        items.sort_by(|a, b| a.0.cmp(&b.0));
-        items
-    }
-
-    pub fn clear(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.entries.clear();
-            g.total_bytes = 0;
-            g.hits = 0;
-            g.revalidations = 0;
-            g.misses = 0;
-            if let Some(dir) = &g.disk_dir
-                && let Ok(rd) = fs::read_dir(dir)
-            {
-                for ent in rd.flatten() {
-                    let _ = fs::remove_file(ent.path());
-                }
-            }
-        }
-    }
-
-    pub fn lookup(&self, url_key: &str) -> CacheLookup {
-        let Ok(mut g) = self.inner.lock() else {
-            return CacheLookup::Miss;
-        };
-
-        // Load from disk cache if absent in RAM
-        if !g.entries.contains_key(url_key)
-            && let Some(dir) = g.disk_dir.clone()
-            && let Some(disk_entry) = load_disk_entry(&dir, url_key)
-        {
-            let size = disk_entry.body.len();
-            g.total_bytes += size;
-            g.entries.insert(url_key.to_owned(), disk_entry);
-        }
-
-        let now = now_epoch_secs();
-        g.access_seq += 1;
-        let seq = g.access_seq;
-
-        let entry_snapshot = match g.entries.get_mut(url_key) {
-            Some(entry) => {
-                entry.last_access_seq = seq;
-                entry.clone()
-            }
-            None => {
-                g.misses += 1;
-                return CacheLookup::Miss;
-            }
-        };
-
-        if !entry_snapshot.must_revalidate && entry_snapshot.expires_epoch > now {
-            g.hits += 1;
-            let resp = entry_to_response(&entry_snapshot, true);
-            return CacheLookup::Fresh(resp);
-        }
-
-        if entry_snapshot.etag.is_some() || entry_snapshot.last_modified.is_some() {
-            g.revalidations += 1;
-            return CacheLookup::Stale {
-                if_none_match: entry_snapshot.etag.clone(),
-                if_modified_since: entry_snapshot.last_modified.clone(),
-                entry: entry_snapshot,
-            };
-        }
-
-        g.misses += 1;
-        CacheLookup::Miss
-    }
-
-    pub fn store(&self, url_key: &str, resp: &HttpResponse) {
-        if resp.status != 200 || resp.body.len() > MAX_SINGLE_ENTRY_BYTES {
-            return;
-        }
-        let cc = parse_cache_control(resp.header("cache-control").unwrap_or(""));
-        if cc.no_store {
-            return;
-        }
-        // Respect `Pragma: no-cache` if no explicit Cache-Control
-        let pragma_nc = resp
-            .header("pragma")
-            .is_some_and(|p| p.to_ascii_lowercase().contains("no-cache"));
-
-        let now = now_epoch_secs();
-        let etag = resp.header("etag").map(str::to_owned);
-        let last_modified = resp.header("last-modified").map(str::to_owned);
-
-        let must_revalidate = cc.no_cache || pragma_nc;
-        let expires_epoch = if must_revalidate {
-            now
-        } else if let Some(max_age) = cc.max_age {
-            now.saturating_add(max_age.min(86400 * 30))
-        } else if let Some(exp_hdr) = resp.header("expires")
-            && let Some(exp_ts) = parse_http_date_epoch(exp_hdr)
-        {
-            exp_ts
-        } else if etag.is_some() || last_modified.is_some() {
-            // Heuristic short TTL (60s) for static subresources with validators
-            let ctype = resp.content_type().unwrap_or("").to_ascii_lowercase();
-            if ctype.starts_with("image/") || ctype.contains("css") || ctype.contains("javascript")
-            {
-                now.saturating_add(300)
-            } else {
-                now
-            }
-        } else {
-            return;
-        };
-
-        let Ok(mut g) = self.inner.lock() else {
-            return;
-        };
-        g.access_seq += 1;
-        let entry = CacheEntry {
-            url: url_key.to_owned(),
-            status: resp.status,
-            reason: resp.reason.clone(),
-            headers: resp.headers.clone(),
-            body: resp.body.clone(),
-            stored_epoch: now,
-            expires_epoch,
-            must_revalidate,
-            etag,
-            last_modified,
-            last_access_seq: g.access_seq,
-        };
-
-        if let Some(prev) = g.entries.insert(url_key.to_owned(), entry.clone()) {
-            g.total_bytes = g.total_bytes.saturating_sub(prev.body.len());
-        }
-        g.total_bytes += entry.body.len();
-
-        // LRU eviction when exceeding RAM or entry count cap
-        while g.total_bytes > MAX_CACHE_MEM_BYTES || g.entries.len() > MAX_CACHE_ENTRIES {
-            let victim = g
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_access_seq)
-                .map(|(k, _)| k.clone());
-            if let Some(vk) = victim
-                && let Some(removed) = g.entries.remove(&vk)
-            {
-                g.total_bytes = g.total_bytes.saturating_sub(removed.body.len());
-            } else {
-                break;
-            }
-        }
-
-        if let Some(dir) = &g.disk_dir {
-            save_disk_entry(dir, &entry);
-        }
-    }
-
-    /// Refreshes expiration metadata on `304 Not Modified` and returns a reconstructed `HttpResponse`.
-    pub fn revalidate_304(&self, url_key: &str, stale: CacheEntry, resp_304: &HttpResponse) -> HttpResponse {
-        let mut refreshed = entry_to_response(&stale, true);
-        // Merge updated headers (e.g. new Cache-Control / ETag / Expires)
-        for (k, v) in &resp_304.headers {
-            refreshed
-                .headers
-                .retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
-            refreshed.headers.push((k.clone(), v.clone()));
-        }
-        self.store(url_key, &refreshed);
-        refreshed
-    }
+struct Key {
+    created: Instant,
+    name: String,
+    url: String,
+    range: Option<String>,
+    if_range: Option<String>,
+    sensitive: bool,
+    history: bool,
 }
 
-fn entry_to_response(e: &CacheEntry, from_cache: bool) -> HttpResponse {
-    let final_url = crate::url::Url::parse(&e.url)
-        .unwrap_or_else(|_| crate::url::Url::parse("about:blank").unwrap());
-    let csp = e
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
-        .map(|(_, v)| crate::security::CspPolicy::parse(v));
-    let nosniff = e
-        .headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("x-content-type-options") && v.eq_ignore_ascii_case("nosniff"));
-
-    HttpResponse {
-        final_url,
-        status: e.status,
-        reason: e.reason.clone(),
-        headers: e.headers.clone(),
-        body: e.body.clone(),
-        duration_ms: 0,
-        from_cache,
-        tls_info: None,
-        csp,
-        nosniff,
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+fn fingerprint(url: &str) -> String {
+    hex(&Sha2::Sha256.hash(url.as_bytes())[..16])
+}
+/// A second digest allows per-site removal without opening every disk
+/// record or writing the URL of the partition to a file. The full request
+/// digest remains independent, including the scheme and private tab key.
+fn partition_hash(site: &str, url: &str) -> String {
+    let top = site.split('\0').next().unwrap_or("");
+    let owner = if top.is_empty() { url } else { top };
+    let scope = Url::parse(owner).ok().and_then(|u| SiteDataScope::site(&u));
+    fingerprint(scope.as_ref().and_then(SiteDataScope::domain).unwrap_or(""))
+}
+fn scope_hash(scope: &SiteDataScope) -> Option<String> {
+    scope.domain().map(fingerprint)
+}
+fn in_scope(name: &str, hash: Option<&str>) -> bool {
+    hash.is_none_or(|h| name.get(35..67) == Some(h))
+}
+fn cache_url(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+impl Key {
+    fn new(url: &str, site: &str, fields: &[(String, String)]) -> Self {
+        let url = cache_url(url);
+        let mut bytes = Vec::new();
+        let mut add = |s: &str| {
+            bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(s.as_bytes());
+        };
+        add(url);
+        add(site);
+        // Key by the complete set of effective request headers. This is
+        // conservative for Vary, including repeated header fields.
+        let mut range = None;
+        let mut if_range = None;
+        let mut sensitive = false;
+        for (name, value) in fields {
+            let name = name.to_ascii_lowercase();
+            if name == "if-range" {
+                if_range = Some(value.trim().to_owned());
+                continue;
+            }
+            if name == "range" {
+                range = Some(value.to_owned());
+            }
+            if matches!(
+                name.as_str(),
+                "cookie" | "authorization" | "proxy-authorization"
+            ) {
+                sensitive = true;
+            }
+            add(&name);
+            add(value);
+        }
+        let group = if range.is_some() { "r" } else { "o" };
+        let name = format!(
+            "{group}-{}-{}-{}.frc",
+            fingerprint(url),
+            partition_hash(site, url),
+            hex(&Sha2::Sha256.hash(&bytes))
+        );
+        Self {
+            created: Instant::now(),
+            name,
+            url: url.to_owned(),
+            range,
+            if_range,
+            sensitive,
+            history: false,
+        }
     }
 }
 
 #[derive(Default)]
-struct CacheControlDirectives {
+struct Directives {
     no_store: bool,
     no_cache: bool,
+    private: bool,
     max_age: Option<u64>,
 }
-
-fn parse_cache_control(hdr: &str) -> CacheControlDirectives {
-    let mut d = CacheControlDirectives::default();
-    for tok in hdr.split(',') {
-        let t = tok.trim().to_ascii_lowercase();
-        if t == "no-store" {
-            d.no_store = true;
-        } else if t == "no-cache" || t == "must-revalidate" {
-            if t == "no-cache" {
-                d.no_cache = true;
-            }
-        } else if let Some(val) = t.strip_prefix("max-age=") {
-            if let Ok(secs) = val.trim_matches('"').parse::<u64>() {
-                d.max_age = Some(secs);
+fn values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+fn directives(fields: &[(String, String)]) -> Directives {
+    let mut d = Directives::default();
+    let mut explicit = false;
+    for value in values(fields, "cache-control") {
+        explicit = true;
+        for part in value.split(',') {
+            let (key, val) = part.split_once('=').unwrap_or((part, ""));
+            match key.trim().to_ascii_lowercase().as_str() {
+                "no-store" => d.no_store = true,
+                "private" => d.private = true,
+                "no-cache" => d.no_cache = true,
+                "max-age" => {
+                    let s = val.trim().trim_matches('"');
+                    if let Ok(n) = s.parse::<u64>()
+                        && s.bytes().all(|b| b.is_ascii_digit())
+                        && d.max_age.is_none()
+                    {
+                        d.max_age = Some(n);
+                    } else {
+                        d.no_cache = true;
+                    }
+                }
+                _ => {}
             }
         }
+    }
+    if !explicit
+        && values(fields, "pragma").any(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("no-cache"))
+        })
+    {
+        d.no_cache = true;
     }
     d
 }
-
-fn fnv1a_64(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h
+fn age(headers: &HeaderList, now: u64) -> u64 {
+    let apparent = values(headers, "date")
+        .next()
+        .and_then(parse_http_date_epoch)
+        .map_or(0, |v| now.saturating_sub(v));
+    values(headers, "age")
+        .map(|s| s.trim().parse::<u64>().unwrap_or(u64::MAX))
+        .max()
+        .unwrap_or(0)
+        .max(apparent)
 }
 
-fn disk_file_paths(dir: &PathBuf, url_key: &str) -> (PathBuf, PathBuf) {
-    let hash = format!("{:016x}", fnv1a_64(url_key));
-    (dir.join(format!("{hash}.meta")), dir.join(format!("{hash}.body")))
+fn end_to_end(k: &str) -> bool {
+    !matches!(
+        k.to_ascii_lowercase().as_str(),
+        "connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "trailer"
+            | "te"
+            | "set-cookie"
+            | "set-cookie2"
+            | "clear-site-data"
+    )
 }
 
-fn save_disk_entry(dir: &PathBuf, entry: &CacheEntry) {
-    let (meta_p, body_p) = disk_file_paths(dir, &entry.url);
-    let mut meta = String::new();
-    meta.push_str(&format!("{}\n", entry.url.replace('\n', "")));
-    meta.push_str(&format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\n",
-        entry.status,
-        entry.stored_epoch,
-        entry.expires_epoch,
-        u8::from(entry.must_revalidate),
-        entry.etag.as_deref().unwrap_or(""),
-        entry.last_modified.as_deref().unwrap_or("")
-    ));
-    for (k, v) in &entry.headers {
-        meta.push_str(&format!(
-            "{}\t{}\n",
-            k.replace(['\t', '\r', '\n'], ""),
-            v.replace(['\t', '\r', '\n'], "")
-        ));
+impl CacheEntry {
+    fn from_response(key: &Key, resp: &HttpResponse, cc: &Directives) -> Option<Self> {
+        if cc.no_store
+            || resp.body.len() > MAX_BODY
+            || resp.headers.len() > 1024
+            || resp
+                .headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 8)
+                .sum::<usize>()
+                + key.url.len()
+                > MAX_META
+            || values(&resp.headers, "vary").any(|v| v.split(',').any(|t| t.trim() == "*"))
+            || resp.header("set-cookie").is_some() && !key.history
+            || resp.header("clear-site-data").is_some()
+        {
+            return None;
+        }
+        let now = now_epoch_secs();
+        let etag = resp.header("etag").map(str::to_owned);
+        let last_modified = resp.header("last-modified").map(str::to_owned);
+        let lifetime = if let Some(t) = cc.max_age {
+            t
+        } else if let Some(exp) = resp.header("expires").and_then(parse_http_date_epoch) {
+            exp.saturating_sub(
+                resp.header("date")
+                    .and_then(parse_http_date_epoch)
+                    .unwrap_or(now),
+            )
+        } else {
+            0
+        };
+        let ttl = lifetime
+            .min(30 * 86400)
+            .saturating_sub(age(&resp.headers, now));
+        let must_revalidate = cc.no_cache;
+        if (ttl == 0 || must_revalidate) && etag.is_none() && last_modified.is_none() {
+            return None;
+        }
+        if let Some(range) = &key.range {
+            if ttl == 0
+                || must_revalidate
+                || !etag.as_deref().is_some_and(ranges::strong_etag)
+                || !ByteRange::from_response(resp)?.satisfies(range)
+            {
+                return None;
+            }
+        } else if !matches!(resp.status, 200 | 301 | 302 | 303 | 307 | 308)
+            || resp.header("content-range").is_some()
+        {
+            return None;
+        } else if resp.status != 200
+            && (resp.header("location").is_none()
+                || (cc.max_age.is_none() && resp.header("expires").is_none()))
+        {
+            return None;
+        }
+        let headers = resp
+            .headers
+            .iter()
+            .filter(|(k, _)| end_to_end(k))
+            .cloned()
+            .collect();
+        Some(Self {
+            url: key.url.clone(),
+            status: resp.status,
+            reason: resp.reason.clone(),
+            headers,
+            body: resp.body.clone(),
+            stored_epoch: now,
+            expires_epoch: now + ttl,
+            must_revalidate,
+            etag,
+            last_modified,
+            last_access_seq: 0,
+        })
     }
-    let _ = fs::write(meta_p, meta);
-    let _ = fs::write(body_p, &entry.body);
-}
-
-fn load_disk_entry(dir: &PathBuf, url_key: &str) -> Option<CacheEntry> {
-    let (meta_p, body_p) = disk_file_paths(dir, url_key);
-    let meta = fs::read_to_string(meta_p).ok()?;
-    let mut lines = meta.lines();
-    let stored_url = lines.next()?;
-    if stored_url != url_key {
-        return None;
+    fn size(&self) -> usize {
+        self.url.len()
+            + self.body.len()
+            + self
+                .headers
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 48)
+                .sum::<usize>()
+            + 256
     }
-    let info: Vec<&str> = lines.next()?.split('\t').collect();
-    if info.len() < 6 {
-        return None;
+    fn fresh(&self) -> bool {
+        let now = now_epoch_secs();
+        !self.must_revalidate && now >= self.stored_epoch && self.expires_epoch > now
     }
-    let status = info[0].parse::<u16>().ok()?;
-    let stored_epoch = info[1].parse::<u64>().ok()?;
-    let expires_epoch = info[2].parse::<u64>().ok()?;
-    let must_revalidate = info[3] == "1";
-    let etag = if info[4].is_empty() {
-        None
-    } else {
-        Some(info[4].to_owned())
-    };
-    let last_modified = if info[5].is_empty() {
-        None
-    } else {
-        Some(info[5].to_owned())
-    };
-
-    let mut headers = Vec::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once('\t') {
-            headers.push((k.to_owned(), v.to_owned()));
+    fn into_response(self) -> HttpResponse {
+        let final_url =
+            Url::parse(&self.url).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+        let mut headers = self.headers;
+        let current = age(&headers, self.stored_epoch)
+            .saturating_add(now_epoch_secs().saturating_sub(self.stored_epoch));
+        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("age"));
+        headers.push(("Age".into(), current.to_string()));
+        HttpResponse {
+            final_url,
+            status: self.status,
+            reason: self.reason,
+            csp: CspPolicy::from_headers(&headers),
+            nosniff: nosniff(&headers),
+            headers,
+            body: self.body,
+            duration_ms: 0,
+            from_cache: true,
+            origin_tainted: false,
+            version: None,
+            tls_info: None,
         }
     }
-    let body = fs::read(body_p).ok()?;
-
-    Some(CacheEntry {
-        url: stored_url.to_owned(),
-        status,
-        reason: String::from("OK"),
-        headers,
-        body,
-        stored_epoch,
-        expires_epoch,
-        must_revalidate,
-        etag,
-        last_modified,
-        last_access_seq: 0,
-    })
 }
+fn nosniff(headers: &HeaderList) -> bool {
+    values(headers, "x-content-type-options").any(|v| v.trim().eq_ignore_ascii_case("nosniff"))
+}
+
+impl CacheInner {
+    fn forget(&mut self, name: &str) {
+        if let Some(previous) = self.entries.remove(name) {
+            self.sizes[(previous.status == 206) as usize] -= previous.size();
+        }
+    }
+    fn remember(&mut self, name: String, mut entry: CacheEntry) {
+        self.forget(&name);
+        self.seq += 1;
+        entry.last_access_seq = self.seq;
+        let group = (entry.status == 206) as usize;
+        let status = entry.status;
+        self.sizes[group] += entry.size();
+        self.entries.insert(name, entry);
+        while self.sizes[group] > RAM[group].bytes
+            || self.entries.values().filter(|e| e.status == status).count() > RAM[group].entries
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.status == status)
+                .min_by_key(|(_, e)| e.last_access_seq)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            self.forget(&victim);
+        }
+    }
+}
+
+/// One counter per SourceBuffer. A dropped tab releases its share of
+/// the live total. No media data or resource identifiers are kept here.
+pub struct SegmentCounter {
+    cache: HttpCache,
+    retained: usize,
+}
+impl SegmentCounter {
+    pub fn update(&mut self, retained: usize, appended: usize) {
+        if let Ok(mut g) = self.cache.inner.lock() {
+            g.mse_retained = g
+                .mse_retained
+                .saturating_sub(self.retained)
+                .saturating_add(retained);
+            g.mse_appended = g.mse_appended.saturating_add(appended as u64);
+            self.retained = retained;
+        }
+    }
+}
+impl Drop for SegmentCounter {
+    fn drop(&mut self) {
+        self.update(0, 0);
+    }
+}
+impl HttpCache {
+    pub fn track_segments(&self) -> SegmentCounter {
+        SegmentCounter {
+            cache: self.clone(),
+            retained: 0,
+        }
+    }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn new_persistent(dir: PathBuf) -> Self {
+        Self::with_limits(dir, DISK)
+    }
+    fn with_limits(dir: PathBuf, limits: [Size; 2]) -> Self {
+        let inner = CacheInner {
+            disk: disk::Disk::open(dir, limits).ok(),
+            ..CacheInner::default()
+        };
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+            preflight:Default::default(),
+        }
+    }
+    pub fn stats(&self) -> CacheStats {
+        let Ok(g) = self.inner.lock() else {
+            return CacheStats::default();
+        };
+        let disk = g.disk.as_ref().map_or([0; 2], disk::Disk::bytes);
+        CacheStats {
+            entries: g.entries.len(),
+            total_bytes: g.sizes.iter().sum(),
+            hits: g.hits,
+            misses: g.misses,
+            revalidations: g.revalidations,
+            range_hits: g.range_hits,
+            mse_retained: g.mse_retained,
+            mse_appended: g.mse_appended,
+            range_bytes: g.sizes[1],
+            disk_entries: g.disk.as_ref().map_or(0, disk::Disk::count),
+            disk_bytes: disk.iter().sum(),
+            disk_range_bytes: disk[1],
+            memory_limit: RAM.iter().map(|s| s.bytes).sum(),
+            disk_limit: DISK.iter().map(|s| s.bytes).sum(),
+        }
+    }
+    pub fn list_entries(&self) -> Vec<(String, usize, Option<String>, bool)> {
+        let Ok(g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut entries = g
+            .entries
+            .values()
+            .map(|e| (e.url.clone(), e.body.len(), e.etag.clone(), e.fresh()))
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+    pub fn clear(&self) {
+        let _ = self.clear_scope(&SiteDataScope::all());
+    }
+
+    /// Resident bytes and on-disk bytes can overlap. Report them separately.
+    pub fn scope_bytes(&self, scope: &SiteDataScope) -> (usize, usize) {
+        let Ok(g) = self.inner.lock() else {
+            return (0, 0);
+        };
+        let hash = scope_hash(scope);
+        let ram = g
+            .entries
+            .iter()
+            .filter(|(k, _)| in_scope(k, hash.as_deref()))
+            .map(|(_, e)| e.size())
+            .sum();
+        let disk = g
+            .disk
+            .as_ref()
+            .map_or(0, |d| d.scope_bytes(hash.as_deref()));
+        (ram, disk)
+    }
+    pub fn clear_scope(&self, scope: &SiteDataScope) -> bool {
+        self.preflight.clear(scope);
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let hash = scope_hash(scope);
+        g.removals.record(scope);
+        let ok = g
+            .disk
+            .as_mut()
+            .is_none_or(|d| d.clear_scope(hash.as_deref()));
+        if hash.is_none() {
+            *g = CacheInner {
+                disk: g.disk.take(),
+                removals: std::mem::take(&mut g.removals),
+                mse_retained: g.mse_retained,
+                ..CacheInner::default()
+            };
+        } else {
+            let victims = g
+                .entries
+                .keys()
+                .filter(|k| in_scope(k, hash.as_deref()))
+                .cloned()
+                .collect::<Vec<_>>();
+            for k in victims {
+                g.forget(&k)
+            }
+        }
+        ok
+    }
+    pub fn invalidate(&self, url: &str) {
+        let url = cache_url(url);
+        if let Ok(mut g) = self.inner.lock() {
+            let victims = g
+                .entries
+                .iter()
+                .filter(|(_, e)| e.url == url)
+                .map(|(k, _)| k.clone())
+                .collect::<Vec<_>>();
+            for k in victims {
+                g.forget(&k);
+            }
+            if let Some(d) = &mut g.disk {
+                d.invalidate(&fingerprint(url));
+            }
+        }
+    }
+    pub fn lookup(&self, url: &str) -> CacheLookup {
+        self.find(&Key::new(url, "", &[]), false)
+    }
+    fn find(&self, key: &Key, refresh: bool) -> CacheLookup {
+        let Ok(mut g) = self.inner.lock() else {
+            return CacheLookup::Miss;
+        };
+        if !key.sensitive
+            && !g.entries.contains_key(&key.name)
+            && let Some(disk) = &mut g.disk
+            && let Some(e) = disk.read(key)
+        {
+            g.remember(key.name.clone(), e);
+        }
+        g.seq += 1;
+        let seq = g.seq;
+        if let Some(entry) = g.entries.get_mut(&key.name) {
+            entry.last_access_seq = seq;
+            let if_range_ok = match &key.if_range {
+                None => true,
+                Some(val) => {
+                    if ranges::strong_etag(val) {
+                        entry.etag.as_deref().map(str::trim) == Some(val.as_str())
+                    } else if !val.starts_with('"') && !val.starts_with("W/") {
+                        entry.last_modified.as_deref().map(str::trim) == Some(val.as_str())
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !refresh && entry.fresh() && if_range_ok {
+                let entry = entry.clone();
+                if key.range.is_some() {
+                    g.range_hits += 1;
+                }
+                g.hits += 1;
+                drop(g);
+                return CacheLookup::Fresh(entry.into_response());
+            }
+            if key.if_range.is_none()
+                && entry.status != 206
+                && (entry.etag.is_some() || entry.last_modified.is_some())
+            {
+                return CacheLookup::Stale {
+                    if_none_match: entry.etag.clone(),
+                    if_modified_since: entry.last_modified.clone(),
+                    entry: entry.clone(),
+                };
+            }
+        }
+        g.misses += 1;
+        CacheLookup::Miss
+    }
+    pub fn store(&self, url: &str, resp: &HttpResponse) {
+        self.save(&Key::new(url, "", &[]), resp)
+    }
+    fn save(&self, key: &Key, resp: &HttpResponse) {
+        let cc = directives(&resp.headers);
+        if cc.no_store {
+            self.invalidate(&key.url);
+            return;
+        }
+        let entry = CacheEntry::from_response(key, resp, &cc);
+        let durable =
+            !cc.private && !key.sensitive && self.inner.lock().is_ok_and(|g| g.disk.is_some());
+        let record = entry
+            .as_ref()
+            .filter(|_| durable)
+            .and_then(|e| disk::encode(key, e));
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.removals.removed(key.created, |s| {
+            in_scope(&key.name, scope_hash(s).as_deref())
+        }) {
+            return;
+        }
+        if let Some(e) = entry {
+            g.remember(key.name.clone(), e);
+        } else {
+            g.forget(&key.name);
+        }
+        if let Some(disk) = &mut g.disk {
+            if let Some(record) = record {
+                disk.write(key, &record);
+            } else {
+                disk.forget(&key.name);
+            }
+        }
+    }
+    pub fn revalidate_304(
+        &self,
+        url: &str,
+        stale: CacheEntry,
+        resp: &HttpResponse,
+    ) -> HttpResponse {
+        self.refresh(&Key::new(url, "", &[]), stale, resp)
+    }
+    fn refresh(&self, key: &Key, stale: CacheEntry, resp: &HttpResponse) -> HttpResponse {
+        let mut result = stale.into_response();
+        // Replace a whole field name at once. Repeated CSP fields carry
+        // independent policies, and must never collapse to the last one.
+        let replacements = resp
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                end_to_end(k)
+                    && !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "content-length" | "content-range" | "content-encoding"
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        result.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("age")
+                && !replacements
+                    .iter()
+                    .any(|(other, _)| other.eq_ignore_ascii_case(k))
+        });
+        result.headers.extend(replacements);
+        result.csp = CspPolicy::from_headers(&result.headers);
+        result.nosniff = nosniff(&result.headers);
+        result.tls_info.clone_from(&resp.tls_info);
+        result.version = resp.version;
+        result.final_url = resp.final_url.clone();
+        result.duration_ms = resp.duration_ms;
+        if let Ok(mut g) = self.inner.lock() {
+            g.revalidations += 1;
+        }
+        if resp.header("set-cookie").is_some() {
+            self.invalidate(&key.url);
+        } else {
+            self.save(key, &result);
+        }
+        result
+    }
+}
+
+impl HttpClient {
+    pub(crate) fn send_single(
+        &self,
+        req: &HttpRequest,
+        start: Instant,
+    ) -> Result<HttpResponse, String> {
+        if req.url.blocked_port() {
+            return Err("SecurityError: blocked request port".into());
+        }
+        let mode = req.cache_mode;
+        let only = mode == CacheMode::OnlyIfCached;
+        let miss = || "Fetch: no matching cached response".to_string();
+        if only && (!req.same_origin_only || req.bypass_cache) {
+            return Err(miss());
+        }
+        if req.method != "GET" || req.body.is_some() || self.force_version.is_some() {
+            if only {
+                return Err(miss());
+            }
+            let resp = self.send_uncached(req, start)?;
+            if !matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
+                && (200..400).contains(&resp.status)
+            {
+                self.cache.invalidate(&req.url.to_string());
+            }
+            return Ok(resp);
+        }
+        let fields = self.request_fields(req)?;
+        let cc = directives(&fields);
+        let mut actual = req.clone();
+        // Synthetic cache controls affect the exchange, not the cache
+        // identity. A response that varies on one of them is not reusable
+        // as a response to an ordinary request.
+        let mut headers = fields.clone();
+        let has = |k: &str| fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+        if matches!(mode, CacheMode::Reload | CacheMode::NoStore) {
+            if !has("pragma") {
+                headers.push(("Pragma".into(), "no-cache".into()))
+            }
+            if !has("cache-control") {
+                headers.push(("Cache-Control".into(), "no-cache".into()))
+            }
+        } else if mode == CacheMode::NoCache && !has("cache-control") {
+            headers.push(("Cache-Control".into(), "max-age=0".into()))
+        }
+        let generated = fields.len() != headers.len();
+        let range_count = values(&fields, "range").count();
+        let if_range_count = values(&fields, "if-range").count();
+        if mode == CacheMode::NoStore
+            || cc.no_store
+            || fields.iter().any(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                (k.starts_with("if-") && k != "if-range")
+                    || matches!(k.as_str(), "authorization" | "proxy-authorization")
+            })
+            || range_count > 1
+            || if_range_count > 1
+            || (if_range_count == 1 && range_count == 0)
+        {
+            if only {
+                return Err(miss());
+            }
+            actual.prepared = Some(headers);
+            return self.send_uncached(&actual, start);
+        }
+        // Freeze the headers once, so concurrent cookie changes cannot
+        // cause the cache key and the actual request to disagree.
+        let site = self.cookies.for_request(req).partition_key(&req.url);
+        let mut key = Key::new(&req.url.to_string(), &site, &fields);
+        key.created = start;
+        // History traversal may reuse a fresh navigation response which set
+        // cookies. Keep that copy in RAM only, under the exact post-response
+        // request context and a private tab/document identity. Never replay
+        // Set-Cookie. Ordinary navigations and fetches cannot access this key.
+        let history = |headers: &HeaderList| {
+            req.history_entry.map(|(tab, doc, _)| {
+                let mut k = Key::new(&key.url, &format!("{site}\0{tab}\0{doc}"), headers);
+                k.created = start;
+                k.history = true;
+                k.sensitive = true;
+                k
+            })
+        };
+        if req.history_entry.is_some_and(|(_, _, back)| back)
+            && !req.bypass_cache
+            && !cc.no_cache
+            && cc.max_age != Some(0)
+            && let Some(k) = history(&fields)
+            && let CacheLookup::Fresh(mut resp) = self.cache.find(&k, false)
+        {
+            resp.final_url = req.url.clone();
+            return Ok(resp);
+        }
+        let mut candidate = None;
+        if !req.bypass_cache && mode != CacheMode::Reload {
+            match self.cache.find(
+                &key,
+                mode == CacheMode::NoCache || cc.no_cache || cc.max_age == Some(0),
+            ) {
+                CacheLookup::Fresh(mut resp) => {
+                    resp.final_url = req.url.clone();
+                    return Ok(resp);
+                }
+                CacheLookup::Stale {
+                    entry,
+                    if_none_match,
+                    if_modified_since,
+                } => {
+                    if matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached)
+                        && !entry.must_revalidate
+                        && !cc.no_cache
+                        && cc.max_age != Some(0)
+                        && !values(&entry.headers, "cache-control").any(|v| {
+                            v.split(',')
+                                .any(|x| x.trim().eq_ignore_ascii_case("must-revalidate"))
+                        })
+                    {
+                        let mut resp = entry.into_response();
+                        resp.final_url = req.url.clone();
+                        return Ok(resp);
+                    }
+                    for (k, v) in [
+                        ("If-None-Match", if_none_match),
+                        ("If-Modified-Since", if_modified_since),
+                    ] {
+                        if let Some(value) = v
+                            && crate::is_valid_header_value(&value)
+                        {
+                            headers.push((k.into(), value));
+                        }
+                    }
+                    candidate = Some(entry);
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+        if only {
+            return Err(miss());
+        }
+        actual.prepared = Some(headers);
+        let resp = self.send_uncached(&actual, start)?;
+        if resp.status == 304
+            && let Some(entry) = candidate
+        {
+            if let (Some(old), Some(new)) = (&entry.etag, resp.header("etag"))
+                && old.trim_start_matches("W/") != new.trim_start_matches("W/")
+            {
+                self.cache.invalidate(&key.url);
+                return Err("Revalidation ETag changed without a body".into());
+            }
+            return Ok(self.cache.refresh(&key, entry, &resp));
+        }
+        if generated
+            && values(&resp.headers, "vary").any(|v| {
+                v.split(',').any(|n| {
+                    matches!(
+                        n.trim().to_ascii_lowercase().as_str(),
+                        "cache-control" | "pragma"
+                    )
+                })
+            })
+        {
+            self.cache.invalidate(&key.url);
+            return Ok(resp);
+        }
+        if key.range.is_some() && resp.status == 200 {
+            self.cache.invalidate(&key.url);
+            return Ok(resp);
+        }
+        if matches!(resp.status, 200 | 206 | 301 | 302 | 303 | 307 | 308)
+            && !actual.progress.as_ref().is_some_and(|p| p.skip_cache())
+            && crate::verify_integrity(&req.integrity, &resp.body)
+        {
+            self.cache.save(&key, &resp);
+            if req.history_entry.is_some()
+                && resp.status == 200
+                && resp.header("set-cookie").is_some()
+                && !values(&resp.headers, "vary").any(|v| {
+                    v.split(',')
+                        .any(|s| s.trim().eq_ignore_ascii_case("cookie"))
+                })
+                && let Some(k) = history(&self.request_fields(req)?)
+            {
+                self.cache.save(&k, &resp);
+            }
+        } else if matches!(resp.status, 301 | 302 | 303 | 307 | 308 | 404 | 410)
+            || directives(&resp.headers).no_store
+        {
+            self.cache.invalidate(&key.url);
+        }
+        Ok(resp)
+    }
+}
+#[cfg(test)]
+mod tests;

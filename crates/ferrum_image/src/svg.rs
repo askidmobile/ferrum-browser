@@ -51,10 +51,19 @@ impl Affine2D {
 struct SvgStyle {
     fill: Option<[u8; 4]>,
     fill_rule_evenodd: bool,
+    color: [u8; 4],
+    viewport: (f32, f32),
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    fill_link: Option<std::rc::Rc<str>>,
+    stroke_link: Option<std::rc::Rc<str>>,
     stroke: Option<[u8; 4]>,
     stroke_width: f32,
     opacity: f32,
     transform: Affine2D,
+    font_size: f32,
+    text_anchor: u8,
+    dominant_baseline: u8,
 }
 
 impl Default for SvgStyle {
@@ -62,10 +71,19 @@ impl Default for SvgStyle {
         Self {
             fill: Some([0, 0, 0, 255]),
             fill_rule_evenodd: false,
+            color: [0, 0, 0, 255],
+            viewport: (64., 64.),
+            fill_alpha: 1.,
+            stroke_alpha: 1.,
+            fill_link: None,
+            stroke_link: None,
             stroke: None,
             stroke_width: 1.0,
             opacity: 1.0,
             transform: Affine2D::default(),
+            font_size: 16.0,
+            text_anchor: 0,
+            dominant_baseline: 0,
         }
     }
 }
@@ -80,237 +98,33 @@ pub fn decode_svg_sized(
     target_h: Option<u32>,
     current_color: [u8; 4],
 ) -> Result<RgbaImage, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| String::from("SVG is not valid UTF-8"))?;
-    let svg_pos = text
-        .find("<svg")
-        .ok_or_else(|| String::from("Missing <svg> root element"))?;
-
-    let mut pos = svg_pos;
-    let mut style_stack = vec![SvgStyle::default()];
-    let mut img: Option<RgbaImage> = None;
-    let mut skip_depth = 0usize;
-
-    while pos < text.len() {
-        let Some(lt_rel) = text[pos..].find('<') else {
-            break;
-        };
-        pos += lt_rel;
-        if text[pos..].starts_with("<!--") {
-            if let Some(end) = text[pos + 4..].find("-->") {
-                pos += 4 + end + 3;
-                continue;
-            }
-            break;
-        }
-        if text[pos..].starts_with("<?") || text[pos..].starts_with("<!") {
-            if let Some(end) = text[pos + 2..].find('>') {
-                pos += 2 + end + 1;
-                continue;
-            }
-            break;
-        }
-
-        let Some(gt_rel) = find_tag_close(&text[pos..]) else {
-            break;
-        };
-        let raw_tag = text[pos + 1..pos + gt_rel].trim();
-        pos += gt_rel + 1;
-
-        if let Some(close_name) = raw_tag.strip_prefix('/') {
-            let name = close_name.trim().to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                "defs" | "clippath" | "mask" | "symbol" | "pattern" | "title" | "desc" | "metadata"
-            ) {
-                skip_depth = skip_depth.saturating_sub(1);
-                continue;
-            }
-            if skip_depth == 0 && (name == "g" || name == "svg") && style_stack.len() > 1 {
-                style_stack.pop();
-            }
-            continue;
-        }
-
-        let self_closing = raw_tag.ends_with('/');
-        let clean = raw_tag.trim_end_matches('/').trim();
-        let (tag_name, attr_str) = match clean.find(char::is_whitespace) {
-            Some(i) => (clean[..i].to_ascii_lowercase(), &clean[i..]),
-            None => (clean.to_ascii_lowercase(), ""),
-        };
-        if matches!(
-            tag_name.as_str(),
-            "defs" | "clippath" | "mask" | "symbol" | "pattern" | "title" | "desc" | "metadata"
-        ) {
-            if !self_closing {
-                skip_depth += 1;
-            }
-            continue;
-        }
-        if skip_depth > 0 {
-            continue;
-        }
-        let attrs = parse_xml_attrs(attr_str);
-
-        if tag_name == "svg" && img.is_none() {
-            let mut vb = [0.0f32, 0.0, 0.0, 0.0];
-            let mut has_vb = false;
-            if let Some(vbs) = get_attr(&attrs, "viewBox") {
-                let nums = parse_numbers(vbs);
-                if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-                    vb = [nums[0], nums[1], nums[2], nums[3]];
-                    has_vb = true;
-                }
-            }
-            let attr_w = get_attr(&attrs, "width").and_then(parse_svg_len);
-            let attr_h = get_attr(&attrs, "height").and_then(parse_svg_len);
-
-            let base_w = attr_w
-                .or(if has_vb { Some(vb[2]) } else { None })
-                .unwrap_or(64.0)
-                .max(1.0);
-            let base_h = attr_h
-                .or(if has_vb { Some(vb[3]) } else { None })
-                .unwrap_or(64.0)
-                .max(1.0);
-
-            let out_w = target_w.unwrap_or(base_w.round() as u32).clamp(1, 2048);
-            let out_h = target_h.unwrap_or(base_h.round() as u32).clamp(1, 2048);
-
-            let (vx, vy, vw, vh) = if has_vb {
-                (vb[0], vb[1], vb[2], vb[3])
-            } else {
-                (0.0, 0.0, base_w, base_h)
-            };
-            let raw_sx = (out_w as f32) / vw.max(0.001);
-            let raw_sy = (out_h as f32) / vh.max(0.001);
-            let par_none = get_attr(&attrs, "preserveAspectRatio")
-                .map(|v| v.trim().eq_ignore_ascii_case("none"))
-                .unwrap_or(false);
-            let (sx, sy, off_x, off_y) = if par_none {
-                (raw_sx, raw_sy, 0.0, 0.0)
-            } else {
-                let s = raw_sx.min(raw_sy);
-                let ox = ((out_w as f32) - vw * s) * 0.5;
-                let oy = ((out_h as f32) - vh * s) * 0.5;
-                (s, s, ox, oy)
-            };
-
-            let mut root_style = apply_style_attrs(&style_stack[0], &attrs, current_color);
-            root_style.transform = Affine2D {
-                m: [sx, 0.0, 0.0, sy, off_x - vx * sx, off_y - vy * sy],
-            }
-            .then(root_style.transform);
-            style_stack.push(root_style);
-            img = Some(RgbaImage::new(out_w, out_h));
-            continue;
-        }
-
-        let Some(surface) = img.as_mut() else {
-            continue;
-        };
-        let parent_style = style_stack.last().unwrap().clone();
-        let style = apply_style_attrs(&parent_style, &attrs, current_color);
-
-        if tag_name == "g" {
-            if !self_closing {
-                style_stack.push(style);
-            }
-            continue;
-        }
-
-        let mut subpaths: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
-        match tag_name.as_str() {
-            "rect" => {
-                let x = get_attr(&attrs, "x").and_then(parse_svg_len).unwrap_or(0.0);
-                let y = get_attr(&attrs, "y").and_then(parse_svg_len).unwrap_or(0.0);
-                let w = get_attr(&attrs, "width").and_then(parse_svg_len).unwrap_or(0.0);
-                let h = get_attr(&attrs, "height").and_then(parse_svg_len).unwrap_or(0.0);
-                if w > 0.0 && h > 0.0 {
-                    subpaths.push((vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true));
-                }
-            }
-            "circle" | "ellipse" => {
-                let cx = get_attr(&attrs, "cx").and_then(parse_svg_len).unwrap_or(0.0);
-                let cy = get_attr(&attrs, "cy").and_then(parse_svg_len).unwrap_or(0.0);
-                let (rx, ry) = if tag_name == "circle" {
-                    let r = get_attr(&attrs, "r").and_then(parse_svg_len).unwrap_or(0.0);
-                    (r, r)
-                } else {
-                    (
-                        get_attr(&attrs, "rx").and_then(parse_svg_len).unwrap_or(0.0),
-                        get_attr(&attrs, "ry").and_then(parse_svg_len).unwrap_or(0.0),
-                    )
-                };
-                if rx > 0.0 && ry > 0.0 {
-                    let steps = 40;
-                    let mut pts = Vec::with_capacity(steps);
-                    for i in 0..steps {
-                        let a = (i as f32 / steps as f32) * 2.0 * PI;
-                        pts.push((cx + rx * a.cos(), cy + ry * a.sin()));
-                    }
-                    subpaths.push((pts, true));
-                }
-            }
-            "line" => {
-                let x1 = get_attr(&attrs, "x1").and_then(parse_svg_len).unwrap_or(0.0);
-                let y1 = get_attr(&attrs, "y1").and_then(parse_svg_len).unwrap_or(0.0);
-                let x2 = get_attr(&attrs, "x2").and_then(parse_svg_len).unwrap_or(0.0);
-                let y2 = get_attr(&attrs, "y2").and_then(parse_svg_len).unwrap_or(0.0);
-                subpaths.push((vec![(x1, y1), (x2, y2)], false));
-            }
-            "polyline" | "polygon" => {
-                if let Some(pstr) = get_attr(&attrs, "points") {
-                    let nums = parse_numbers(pstr);
-                    let mut pts = Vec::with_capacity(nums.len() / 2);
-                    for pair in nums.chunks_exact(2) {
-                        pts.push((pair[0], pair[1]));
-                    }
-                    if pts.len() >= 2 {
-                        subpaths.push((pts, tag_name == "polygon"));
-                    }
-                }
-            }
-            "path" => {
-                if let Some(d) = get_attr(&attrs, "d") {
-                    subpaths = parse_svg_path(d);
-                }
-            }
-            _ => {}
-        }
-
-        if !subpaths.is_empty() {
-            // Transform points to pixel space
-            let mut tx_paths = Vec::with_capacity(subpaths.len());
-            for (pts, closed) in subpaths {
-                let tpts: Vec<(f32, f32)> = pts
-                    .into_iter()
-                    .map(|(x, y)| style.transform.apply(x, y))
-                    .filter(|(x, y)| x.is_finite() && y.is_finite())
-                    .collect();
-                if tpts.len() >= 2 {
-                    tx_paths.push((tpts, closed));
-                }
-            }
-
-            if let Some(mut fill_col) = style.fill {
-                fill_col[3] = ((fill_col[3] as f32) * style.opacity).round().clamp(0.0, 255.0) as u8;
-                if fill_col[3] > 0 && tag_name != "line" {
-                    rasterize_fill(surface, &tx_paths, fill_col, style.fill_rule_evenodd);
-                }
-            }
-            if let Some(mut stroke_col) = style.stroke {
-                stroke_col[3] =
-                    ((stroke_col[3] as f32) * style.opacity).round().clamp(0.0, 255.0) as u8;
-                let sw = (style.stroke_width * style.transform.avg_scale()).max(0.75);
-                if stroke_col[3] > 0 && sw > 0.0 {
-                    rasterize_stroke(surface, &tx_paths, stroke_col, sw);
-                }
-            }
-        }
-    }
-
-    img.ok_or_else(|| String::from("Failed to rasterize SVG"))
+    decode_styled_svg(bytes, target_w, target_h, current_color, &[])
 }
+
+/// Optional host CSS cascade, one entry per opening element in DOM order.
+/// External SVG images use presentation attributes and their own inline style.
+#[derive(Clone, Default)]
+pub struct Presentation {
+    pub box_style: Option<ferrum_css::ComputedStyle>,
+    pub inline_root: bool,
+    pub color: Option<[u8; 4]>,
+    pub fill: Option<[u8; 4]>,
+    pub stroke: Option<[u8; 4]>,
+    pub hidden: bool,
+}
+
+pub fn decode_styled_svg(
+    bytes: &[u8],
+    target_w: Option<u32>,
+    target_h: Option<u32>,
+    current_color: [u8; 4],
+    styles: &[Presentation],
+) -> Result<RgbaImage, String> {
+    scene::decode(bytes, target_w, target_h, current_color, styles)
+}
+
+mod scene;
+pub use scene::inline::InlineSvg;
 
 fn find_tag_close(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
@@ -332,7 +146,7 @@ fn parse_xml_attrs(s: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < bytes.len() && out.len() < 1024 {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -389,127 +203,137 @@ fn get_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 fn apply_style_attrs(
     parent: &SvgStyle,
     attrs: &[(String, String)],
-    current_color: [u8; 4],
+    css: &Presentation,
 ) -> SvgStyle {
     let mut st = parent.clone();
-    let mut all_props: Vec<(String, String)> = attrs.to_vec();
-    if let Some(inline_style) = get_attr(attrs, "style") {
-        for decl in inline_style.split(';') {
-            if let Some((k, v)) = decl.split_once(':') {
-                all_props.push((k.trim().to_string(), v.trim().to_string()));
-            }
-        }
+    // The parent composites its own layer after all children have painted.
+    st.opacity = 1.;
+    st.color = css
+        .color
+        .or_else(|| {
+            attrs
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("color"))
+                .and_then(|(_, v)| parse_svg_paint(v, parent.color))
+        })
+        .unwrap_or(parent.color);
+    if let Some(fill) = css.fill {
+        st.fill = Some(fill);
+        st.fill_link = None;
     }
-
-    for (k, v) in &all_props {
-        let kl = k.to_ascii_lowercase();
-        match kl.as_str() {
-            "fill" => st.fill = parse_svg_paint(v, current_color),
+    if let Some(stroke) = css.stroke {
+        st.stroke = Some(stroke);
+        st.stroke_link = None;
+    }
+    if let Some(style) = &css.box_style
+        && style.font_size > 0.
+        && style.font_size.is_finite()
+    {
+        st.font_size = style.font_size.clamp(0.5, 2048.0);
+    }
+    let mut transform = None;
+    let mut hidden = css.hidden;
+    for (k, v) in attrs {
+        let value = v.trim();
+        if value.eq_ignore_ascii_case("inherit") {
+            continue;
+        }
+        match k.to_ascii_lowercase().as_str() {
+            "fill" if css.fill.is_none() => {
+                st.fill_link = scene::fragment(value)
+                    .filter(|s| s.len() <= 4096)
+                    .map(Into::into);
+                st.fill = parse_svg_paint(value, st.color);
+            }
             "fill-rule" => {
-                let lv = v.trim().to_ascii_lowercase();
-                if lv == "evenodd" {
-                    st.fill_rule_evenodd = true;
-                } else if lv == "nonzero" {
-                    st.fill_rule_evenodd = false;
+                if value.eq_ignore_ascii_case("evenodd") {
+                    st.fill_rule_evenodd = true
+                } else if value.eq_ignore_ascii_case("nonzero") {
+                    st.fill_rule_evenodd = false
                 }
             }
-            "stroke" => st.stroke = parse_svg_paint(v, current_color),
+            "stroke" if css.stroke.is_none() => {
+                st.stroke_link = scene::fragment(value)
+                    .filter(|s| s.len() <= 4096)
+                    .map(Into::into);
+                st.stroke = parse_svg_paint(value, st.color);
+            }
             "stroke-width" => {
-                if let Some(w) = parse_svg_len(v) {
-                    st.stroke_width = w;
+                let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                if let Some(w) = scene::size(value, basis) {
+                    st.stroke_width = w
                 }
             }
-            "opacity" => {
-                if let Ok(op) = v.trim().parse::<f32>() {
-                    st.opacity *= op.clamp(0.0, 1.0);
+            "opacity" | "fill-opacity" | "stroke-opacity" => {
+                if let Some(op) = scene::size(value, 1.) {
+                    let op = op.clamp(0., 1.);
+                    if k.eq_ignore_ascii_case("opacity") {
+                        st.opacity = op
+                    } else if k.eq_ignore_ascii_case("fill-opacity") {
+                        st.fill_alpha = op
+                    } else {
+                        st.stroke_alpha = op
+                    }
                 }
             }
-            "fill-opacity" => {
-                if let (Some(c), Ok(op)) = (st.fill.as_mut(), v.trim().parse::<f32>()) {
-                    c[3] = ((c[3] as f32) * op.clamp(0.0, 1.0)).round() as u8;
+            "font-size" => {
+                if let Some(fs) = parse_svg_font_size(value, parent.font_size) {
+                    st.font_size = fs;
                 }
             }
-            "transform" => {
-                st.transform = st.transform.then(parse_svg_transform(v));
+            "text-anchor" => {
+                if value.eq_ignore_ascii_case("middle") {
+                    st.text_anchor = 1;
+                } else if value.eq_ignore_ascii_case("end") {
+                    st.text_anchor = 2;
+                } else if value.eq_ignore_ascii_case("start") {
+                    st.text_anchor = 0;
+                }
             }
+            "dominant-baseline" | "alignment-baseline" => {
+                match value.to_ascii_lowercase().as_str() {
+                    "middle" | "central" => st.dominant_baseline = 1,
+                    "hanging" | "text-top" | "text-before-edge" | "before-edge" => {
+                        st.dominant_baseline = 2;
+                    }
+                    "mathematical" => st.dominant_baseline = 3,
+                    "auto" | "alphabetic" | "baseline" | "ideographic" | "text-bottom"
+                    | "text-after-edge" => st.dominant_baseline = 0,
+                    _ => {}
+                }
+            }
+            "display" if value.eq_ignore_ascii_case("none") => hidden = true,
+            "visibility" if value.eq_ignore_ascii_case("hidden") => hidden = true,
+            "transform" => transform = Some(parse_svg_transform(value)),
             _ => {}
         }
     }
+    if let Some(t) = transform {
+        st.transform = parent.transform.then(t)
+    }
+    if let Some(style) = &css.box_style {
+        // CSS opacity on an inline root is applied by the layout painter.
+        st.opacity = if css.inline_root { 1. } else { style.opacity };
+    }
+    if hidden {
+        st.opacity = 0.
+    }
     st
 }
-
-fn parse_svg_paint(val: &str, current_color: [u8; 4]) -> Option<[u8; 4]> {
-    let v = val.trim();
-    if v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") {
-        return None;
-    }
-    if v.eq_ignore_ascii_case("currentColor") {
-        return Some(current_color);
-    }
-    if let Some(hex) = v.strip_prefix('#') {
-        let bytes = hex.as_bytes();
-        return match bytes.len() {
-            3 => {
-                let r = hex_nib(bytes[0])? * 17;
-                let g = hex_nib(bytes[1])? * 17;
-                let b = hex_nib(bytes[2])? * 17;
-                Some([r, g, b, 255])
-            }
-            6 => {
-                let r = (hex_nib(bytes[0])? << 4) | hex_nib(bytes[1])?;
-                let g = (hex_nib(bytes[2])? << 4) | hex_nib(bytes[3])?;
-                let b = (hex_nib(bytes[4])? << 4) | hex_nib(bytes[5])?;
-                Some([r, g, b, 255])
-            }
-            8 => {
-                let r = (hex_nib(bytes[0])? << 4) | hex_nib(bytes[1])?;
-                let g = (hex_nib(bytes[2])? << 4) | hex_nib(bytes[3])?;
-                let b = (hex_nib(bytes[4])? << 4) | hex_nib(bytes[5])?;
-                let a = (hex_nib(bytes[6])? << 4) | hex_nib(bytes[7])?;
-                Some([r, g, b, a])
-            }
-            _ => None,
-        };
-    }
-    if let Some(inner) = v.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
-        let nums = parse_numbers(inner);
-        if nums.len() >= 3 {
-            return Some([
-                nums[0].clamp(0.0, 255.0) as u8,
-                nums[1].clamp(0.0, 255.0) as u8,
-                nums[2].clamp(0.0, 255.0) as u8,
-                255,
-            ]);
-        }
-    }
-    if let Some(inner) = v.strip_prefix("rgba(").and_then(|s| s.strip_suffix(')')) {
-        let nums = parse_numbers(inner);
-        if nums.len() >= 4 {
-            return Some([
-                nums[0].clamp(0.0, 255.0) as u8,
-                nums[1].clamp(0.0, 255.0) as u8,
-                nums[2].clamp(0.0, 255.0) as u8,
-                (nums[3].clamp(0.0, 1.0) * 255.0) as u8,
-            ]);
-        }
-    }
-    match v.to_ascii_lowercase().as_str() {
-        "black" => Some([0, 0, 0, 255]),
-        "white" => Some([255, 255, 255, 255]),
-        "red" => Some([239, 68, 68, 255]),
-        "green" => Some([34, 197, 94, 255]),
-        "blue" => Some([59, 130, 246, 255]),
-        "yellow" | "gold" => Some([250, 204, 21, 255]),
-        "orange" => Some([249, 115, 22, 255]),
-        "purple" => Some([168, 85, 247, 255]),
-        "cyan" => Some([6, 182, 212, 255]),
-        "gray" | "grey" => Some([128, 128, 128, 255]),
-        _ => Some(current_color),
-    }
+fn apply_alpha(mut color: [u8; 4], alpha: f32) -> [u8; 4] {
+    color[3] = (color[3] as f32 * alpha).round() as u8;
+    color
 }
-
-fn hex_nib(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|v| v as u8)
+fn parse_svg_paint(val: &str, [r, g, b, a]: [u8; 4]) -> Option<[u8; 4]> {
+    let value = val.trim();
+    let fallback = if value.starts_with("url(") {
+        value.split_once(')')?.1.trim()
+    } else {
+        value
+    };
+    ferrum_css::values::parse_color(fallback, ferrum_css::CssColor::rgba(r, g, b, a))
+        .map(|v| v.to_rgba_array())
 }
 
 fn parse_svg_len(s: &str) -> Option<f32> {
@@ -518,14 +342,50 @@ fn parse_svg_len(s: &str) -> Option<f32> {
         .trim_end_matches("px")
         .trim_end_matches("pt")
         .trim_end_matches('%');
-    trimmed.parse::<f32>().ok()
+    trimmed.parse::<f32>().ok().filter(|x| x.is_finite())
+}
+
+fn parse_svg_font_size(raw: &str, parent_size: f32) -> Option<f32> {
+    let s = raw.trim();
+    let lower = s.to_ascii_lowercase();
+    let val = match lower.as_str() {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "smaller" => parent_size * 0.833,
+        "larger" => parent_size * 1.2,
+        _ => {
+            if let Some(num) = lower.strip_suffix("rem") {
+                num.trim().parse::<f32>().ok()? * 16.0
+            } else if let Some(num) = lower.strip_suffix("em") {
+                num.trim().parse::<f32>().ok()? * parent_size
+            } else if let Some(num) = lower.strip_suffix('%') {
+                num.trim().parse::<f32>().ok()? * 0.01 * parent_size
+            } else if let Some(num) = lower.strip_suffix("pt") {
+                num.trim().parse::<f32>().ok()? * (4.0 / 3.0)
+            } else if let Some(num) = lower.strip_suffix("px") {
+                num.trim().parse::<f32>().ok()?
+            } else {
+                lower.parse::<f32>().ok()?
+            }
+        }
+    };
+    (val.is_finite() && val > 0.0).then(|| val.clamp(0.5, 2048.0))
 }
 
 fn parse_svg_transform(s: &str) -> Affine2D {
     let mut out = Affine2D::default();
     let mut rest = s.trim();
     while let Some(open) = rest.find('(') {
-        let name = rest[..open].trim().to_ascii_lowercase();
+        let name = rest[..open]
+            .trim()
+            .trim_start_matches(',')
+            .trim()
+            .to_ascii_lowercase();
         let Some(close) = rest[open + 1..].find(')') else {
             break;
         };
@@ -562,6 +422,12 @@ fn parse_svg_transform(s: &str) -> Affine2D {
                     m: [1.0, 0.0, 0.0, 1.0, -cx, -cy],
                 })
             }
+            "skewx" if !args.is_empty() => Affine2D {
+                m: [1., 0., args[0].to_radians().tan(), 1., 0., 0.],
+            },
+            "skewy" if !args.is_empty() => Affine2D {
+                m: [1., args[0].to_radians().tan(), 0., 1., 0., 0.],
+            },
             "matrix" if args.len() >= 6 => Affine2D {
                 m: [args[0], args[1], args[2], args[3], args[4], args[5]],
             },
@@ -577,9 +443,7 @@ fn parse_numbers(s: &str) -> Vec<f32> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len()
-            && (bytes[i].is_ascii_whitespace() || bytes[i] == b',')
-        {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
         if i >= bytes.len() {
@@ -607,7 +471,10 @@ fn parse_numbers(s: &str) -> Vec<f32> {
             }
         }
         if i > start {
-            if let Ok(v) = s[start..i].parse::<f32>() {
+            if let Ok(v) = s[start..i].parse::<f32>()
+                && v.is_finite()
+                && out.len() < 524288
+            {
                 out.push(v);
             } else {
                 i += 1;
@@ -634,9 +501,7 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
     let mut cmd = b'M';
 
     let read_num = |idx: &mut usize| -> Option<f32> {
-        while *idx < bytes.len()
-            && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',')
-        {
+        while *idx < bytes.len() && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',') {
             *idx += 1;
         }
         if *idx >= bytes.len() || bytes[*idx].is_ascii_alphabetic() {
@@ -664,16 +529,14 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
             }
         }
         if *idx > start {
-            d[start..*idx].parse::<f32>().ok()
+            d[start..*idx].parse::<f32>().ok().filter(|v| v.is_finite())
         } else {
             None
         }
     };
 
     let read_flag = |idx: &mut usize| -> Option<bool> {
-        while *idx < bytes.len()
-            && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',')
-        {
+        while *idx < bytes.len() && (bytes[*idx].is_ascii_whitespace() || bytes[*idx] == b',') {
             *idx += 1;
         }
         if *idx < bytes.len() && (bytes[*idx] == b'0' || bytes[*idx] == b'1') {
@@ -685,7 +548,17 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
         }
     };
 
-    while i < bytes.len() && subpaths.len() < 4096 && cur_pts.len() < 32768 {
+    if bytes.len() > 1 << 20 {
+        return subpaths;
+    }
+    let mut completed = 0;
+    let mut last_curve = 0u8;
+    while i < bytes.len()
+        && subpaths.len() < 4096
+        && cur_pts.len() < 32768
+        && completed + cur_pts.len() < 262144
+    {
+        let iteration_start = i;
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
         }
@@ -697,6 +570,15 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
             i += 1;
         }
 
+        let curve = match cmd.to_ascii_lowercase() {
+            b'c' | b's' => 1,
+            b'q' | b't' => 2,
+            _ => 0,
+        };
+        if curve != last_curve {
+            prev_ctrl = None;
+        }
+        last_curve = curve;
         match cmd {
             b'M' | b'm' => {
                 let Some(mut x) = read_num(&mut i) else { break };
@@ -706,6 +588,7 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                     y += cy;
                 }
                 if cur_pts.len() >= 2 {
+                    completed += cur_pts.len();
                     subpaths.push((std::mem::take(&mut cur_pts), false));
                 } else {
                     cur_pts.clear();
@@ -749,14 +632,22 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 prev_ctrl = None;
             }
             b'C' | b'c' => {
-                let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) = (
+                let (
+                    Some(mut x1),
+                    Some(mut y1),
+                    Some(mut x2),
+                    Some(mut y2),
+                    Some(mut x),
+                    Some(mut y),
+                ) = (
                     read_num(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
-                ) else {
+                )
+                else {
                     break;
                 };
                 if cmd == b'c' {
@@ -834,7 +725,15 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 prev_ctrl = Some((x1, y1));
             }
             b'A' | b'a' => {
-                let (Some(rx), Some(ry), Some(rot), Some(large_arc), Some(sweep), Some(mut x), Some(mut y)) = (
+                let (
+                    Some(rx),
+                    Some(ry),
+                    Some(rot),
+                    Some(large_arc),
+                    Some(sweep),
+                    Some(mut x),
+                    Some(mut y),
+                ) = (
                     read_num(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
@@ -842,14 +741,24 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                     read_flag(&mut i),
                     read_num(&mut i),
                     read_num(&mut i),
-                ) else {
+                )
+                else {
                     break;
                 };
                 if cmd == b'a' {
                     x += cx;
                     y += cy;
                 }
-                flatten_arc((cx, cy), rx, ry, rot, large_arc, sweep, (x, y), &mut cur_pts);
+                flatten_arc(
+                    (cx, cy),
+                    rx,
+                    ry,
+                    rot,
+                    large_arc,
+                    sweep,
+                    (x, y),
+                    &mut cur_pts,
+                );
                 cx = x;
                 cy = y;
                 prev_ctrl = None;
@@ -858,6 +767,7 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 cx = start_x;
                 cy = start_y;
                 if cur_pts.len() >= 2 {
+                    completed += cur_pts.len();
                     subpaths.push((std::mem::take(&mut cur_pts), true));
                 } else {
                     cur_pts.clear();
@@ -865,6 +775,9 @@ pub fn parse_svg_path(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
                 prev_ctrl = None;
             }
             _ => break,
+        }
+        if i <= iteration_start {
+            break;
         }
     }
 
@@ -1001,7 +914,7 @@ fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, col: [u8; 4], cov: f32) {
 fn rasterize_fill(
     img: &mut RgbaImage,
     subpaths: &[(Vec<(f32, f32)>, bool)],
-    col: [u8; 4],
+    col: impl Fn(f32, f32) -> [u8; 4],
     even_odd: bool,
 ) {
     let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
@@ -1038,11 +951,7 @@ fn rasterize_fill(
             let sy = py as f32 + (sub as f32 + 0.5) * 0.25;
             crossings.clear();
             for &(x0, y0, x1, y1) in &edges {
-                let (ymin, ymax, dir) = if y0 < y1 {
-                    (y0, y1, 1)
-                } else {
-                    (y1, y0, -1)
-                };
+                let (ymin, ymax, dir) = if y0 < y1 { (y0, y1, 1) } else { (y1, y0, -1) };
                 if sy >= ymin && sy < ymax {
                     let t = (sy - y0) / (y1 - y0);
                     crossings.push((x0 + t * (x1 - x0), dir));
@@ -1083,7 +992,13 @@ fn rasterize_fill(
 
         for (px, &cov) in row_cov.iter().enumerate() {
             if cov > 0.002 {
-                blend_pixel(img, px as i32, py, col, cov);
+                blend_pixel(
+                    img,
+                    px as i32,
+                    py,
+                    col(px as f32 + 0.5, py as f32 + 0.5),
+                    cov,
+                );
             }
         }
     }
@@ -1093,8 +1008,9 @@ fn rasterize_fill(
 fn rasterize_stroke(
     img: &mut RgbaImage,
     subpaths: &[(Vec<(f32, f32)>, bool)],
-    col: [u8; 4],
+    col: impl Fn(f32, f32) -> [u8; 4],
     stroke_width: f32,
+    remaining: &mut usize,
 ) {
     let half_w = stroke_width * 0.5;
     let pad = half_w + 1.2;
@@ -1112,6 +1028,15 @@ fn rasterize_stroke(
             let x1 = (a.0.max(b.0) + pad).ceil().min(img.width as f32) as i32;
             let y1 = (a.1.max(b.1) + pad).ceil().min(img.height as f32) as i32;
 
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let cost = (x1 - x0) as usize * (y1 - y0) as usize;
+            if cost > *remaining {
+                *remaining = 0;
+                return;
+            }
+            *remaining -= cost;
             let abx = b.0 - a.0;
             let aby = b.1 - a.1;
             let ab_len2 = (abx * abx + aby * aby).max(1e-6);
@@ -1126,7 +1051,7 @@ fn rasterize_stroke(
                     let dist = (dx * dx + dy * dy).sqrt();
                     let cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
                     if cov > 0.002 {
-                        blend_pixel(img, px, py, col, cov);
+                        blend_pixel(img, px, py, col(fx, fy), cov);
                     }
                 }
             }

@@ -3,6 +3,32 @@
 Все заметные изменения проекта **Ferrum Browser** документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/) и [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [0.3.0] - 2026-12-14
+
+### Новые возможности и стандарты
+- **Полный набор из 39 кодировок WHATWG (`ferrum_net`, `ferrum_js`)**:
+  - Добавлен генератор `tools/encoding_tables.py` с проверкой SHA-256 и компактные бинарные таблицы в `crates/ferrum_net/src/charset/data/` (CC0 1.0).
+  - Реализованы декодеры `Shift_JIS`, `EUC-JP`, `ISO-2022-JP`, `GBK` / `gb18030` (включая 4-байтные диапазоны), `Big5` (включая двухсимвольные указатели), `EUC-KR`, всех 27 однобайтовых кодировок и `x-user-defined`; `replacement` отклоняется в `TextDecoder` через `RangeError`.
+- **Разделяемая память WebAssembly и атомарные операции (`ferrum_wasm`, `ferrum_js`)**:
+  - Реализована `WebAssembly.Memory({ shared: true })` с постраничным demand-paged `SharedBlock` (лимит 256 МиБ), атомарным `grow_pages` и унифицированным `WaitList` для `Atomics.wait`/`notify` и `memory.atomic.*`.
+  - Добавлены декодирование, валидация и исполнение полного префикса Wasm Threads/Atomics `0xFE`, корректная инициализация `%SharedArrayBuffer.prototype%` и структурированная передача `SharedArrayBuffer` / разделяемой памяти `WebAssembly.Memory` в `Worker`.
+- **Инкрементальная потоковая распаковка HTTP и кэш 96+ МиБ (`ferrum_net`, `ferrum_media`)**:
+  - Реализованы потоковые декодеры `GzipStream` (многочастный GZIP с IEEE 802.3 `CRC32` и `ISIZE`), `DeflateStream`, `HttpDeflateStream`, `BrotliStream` и цепочка `ContentDecoder` (до 8 слоёв) с жёстким лимитом 64 МиБ.
+  - Включена потоковая распаковка без накопления второй полной копии буфера по HTTP/1.1, HTTP/2 и HTTP/3, сохранён запрет выдачи тела до проверки SRI, предотвращено кэширование потоков `no-store` и `> 16 MiB`.
+  - Реализована поддержка `If-Range` в `HttpCache` и CORS-безопасного `If-Range` в `ferrum_media::remote`, подтверждённая тестом виртуального файла 96 МиБ с вытеснением RAM `<= 16 MiB`, перезапуском кэша, ротацией `ETag` и `416`.
+- **Совместимость Web API и мультимедиа (`ferrum_js`, `ferrum_media`)**:
+  - Реализованы `XMLHttpRequest.responseXML` / `responseType = "document"` и точечное объединение событий прогресса загрузки: WPT `xhr` вырос до **`73/74` файлов (`581` passed)** (единственное отклонение — намеренное сохранение строгой RFC 9110 проверки CTL-символов).
+  - Исправлено асинхронное потоковое чтение `Response` в `Cache.add` и `Cache.addAll` (с поддержкой `AbortSignal` после получения заголовков): WPT `service-workers/cache-storage` вырос до **`11/11` файлов (`151/0`)**.
+  - Исправлено синхронное восстановление `<audio>`/`<video>` при изменении `src` через `setAttribute`/`removeAttribute` после ошибки `src=""`.
+  - Добавлен 30-минутный локальный стресс-тест MSE + ABR (`320×240 <-> 640×480` + AAC, `920` сегментов, `1840` с, `42 МиБ` прокачано, `1909 КиБ` удержано в RAM) и постоянный тест гонок автодополнения поиска с `AbortController`, клавиатурой и Unicode.
+
+### Оптимизация производительности и ручной x86-64 ассемблер
+- **`ferrum_platform`**: `avx2::composite` переписан на ручной x86-64 AVX2 встроенный ассемблер `core::arch::asm!` (только при runtime `is_x86_feature_detected!("avx2")`, с полным `--features portable-pixels` fallback и побитовой проверкой хешей): `6,06×` ускорение полупрозрачного слоя (`0,162 мс`), `11,76×` непрозрачного RGBA (`0,192 мс`), `5,06×` NV12 -> BGRA.
+- **`ferrum_js`**: предаллокация `Slots`, переиспользование объектов в GC и устранение `RefCell`-заимствований в `numeric_loop`: ускорение `object literals` на **20,0% (`1,25×`: `50,1710 -> 40,1360 мс`)**.
+
+### Верификация Windows x64 GUI
+- Релизный `ferrum-browser.exe` (`PE Subsystem = 2 / WINDOWS_GUI`, `0` консольных окон `ConsoleWindowClass`, холодный старт `39,9 мс`, `1..20` вкладок в изолированных AppContainer-процессах, `0` процессов-сирот при закрытии).
+
 ## [0.2.0] - 2026-12-12
 
 ### Безопасность и стандарты (Production Hardening)

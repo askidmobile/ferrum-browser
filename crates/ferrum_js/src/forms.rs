@@ -1,0 +1,592 @@
+//! One submission path for native clicks, implicit Enter and scripted forms.
+use crate::{
+    DomEventInit, JsRuntime, JsVal, dispatch_dom_event,
+    web_apis::{set_input_checked_state, unwrap_dom_node, wrap_dom_node},
+};
+use ferrum_html::{Document, ElementData, NodeId};
+use ferrum_net::{HttpRequest, url::encode_form_component};
+
+pub fn owner(doc: &Document, id: NodeId) -> Option<NodeId> {
+    if let Some(form) = doc.as_element(id)?.get_attr("form") {
+        return doc
+            .get_element_by_id(form)
+            .filter(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"));
+    }
+    doc.ancestors(id)
+        .into_iter()
+        .find(|&f| doc.as_element(f).is_some_and(|e| e.tag_name == "form"))
+}
+pub fn disabled(doc: &Document, id: NodeId) -> bool {
+    if doc.as_element(id).is_some_and(|e| e.disabled) {
+        return true;
+    }
+    let ancestors = doc.ancestors(id);
+    for &parent in &ancestors {
+        if let Some(e) = doc.as_element(parent)
+            && e.disabled
+        {
+            if e.tag_name == "optgroup" {
+                return true;
+            }
+            if e.tag_name == "fieldset" {
+                let legend = doc.children(parent).into_iter().find(|&child| {
+                    doc.as_element(child)
+                        .is_some_and(|e| e.tag_name == "legend")
+                });
+                if !legend.is_some_and(|child| ancestors.contains(&child)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
+    let root = if doc.ancestors(form).contains(&doc.root()) {
+        doc.root()
+    } else {
+        form
+    };
+    doc.descendants(root)
+        .into_iter()
+        .filter(|&id| {
+            doc.as_element(id).is_some_and(|e| {
+                matches!(
+                    e.tag_name.as_str(),
+                    "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea"
+                )
+            }) && owner(doc, id) == Some(form)
+        })
+        .collect()
+}
+pub(crate) fn control_kind(e: &ElementData) -> String {
+    let ty = e.get_attr("type").unwrap_or("").to_ascii_lowercase();
+    match e.tag_name.as_str() {
+        "button" if !matches!(ty.as_str(), "button" | "reset") => "submit".into(),
+        "input" | "button" => ty,
+        _ => e.tag_name.clone(),
+    }
+}
+pub fn options(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    doc.descendants(id)
+        .into_iter()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.tag_name == "option"))
+        .collect()
+}
+pub fn selected(doc: &Document, id: NodeId) -> Vec<NodeId> {
+    let Some(el) = doc.as_element(id) else {
+        return vec![];
+    };
+    let opts = options(doc, id);
+    let selection: Vec<_> = opts
+        .iter()
+        .copied()
+        .filter(|&n| doc.as_element(n).is_some_and(|e| e.selected))
+        .collect();
+    if el.get_attr("multiple").is_some() {
+        return selection;
+    }
+    selection
+        .last()
+        .copied()
+        .or_else(|| {
+            if el.dirty_value {
+                return None;
+            }
+            opts.into_iter().find(|&n| !disabled(doc, n))
+        })
+        .into_iter()
+        .collect()
+}
+pub fn value(doc: &Document, id: NodeId) -> String {
+    let Some(e) = doc.as_element(id) else {
+        return String::new();
+    };
+    match control_kind(e).as_str() {
+        "select" => selected(doc, id)
+            .first()
+            .map_or_else(String::new, |&o| value(doc, o)),
+        "option" => e.get_attr("value").map(str::to_owned).unwrap_or_else(|| {
+            doc.text_content(id)
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
+        "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
+        _ => e.input_value.clone(),
+    }
+}
+pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
+    for option in options(doc, id) {
+        if let Some(e) = doc.as_element_mut(option) {
+            e.selected = Some(option) == choice;
+        }
+    }
+    if let Some(el) = doc.as_element_mut(id) {
+        el.dirty_value = true;
+    }
+}
+pub(crate) fn named_control(rt: &mut JsRuntime, id: NodeId, name: &str) -> Option<JsVal> {
+    let nodes: Vec<_> = controls(&rt.doc, id)
+        .into_iter()
+        .filter(|&c| {
+            rt.doc
+                .as_element(c)
+                .is_some_and(|e| e.get_attr("name") == Some(name) || e.get_attr("id") == Some(name))
+        })
+        .collect();
+    if nodes.is_empty() {
+        return None;
+    }
+    if nodes.len() == 1 {
+        return Some(wrap_dom_node(rt, nodes[0]));
+    }
+    Some(crate::collections::create(
+        rt,
+        id,
+        crate::collections::Source::NamedControls(name.into()),
+    ))
+}
+fn emit(rt: &mut JsRuntime, id: NodeId, kind: &str, cancelable: bool) -> bool {
+    dispatch_dom_event(
+        rt,
+        Some(id),
+        DomEventInit {
+            event_type: kind.into(),
+            bubbles: kind != "invalid",
+            cancelable,
+            ..Default::default()
+        },
+    )
+}
+pub fn changed(rt: &mut JsRuntime, id: NodeId) {
+    rt.dom_mutated = true;
+    emit(rt, id, "input", false);
+    emit(rt, id, "change", false);
+}
+fn validate(rt: &mut JsRuntime, id: NodeId, report: bool) -> bool {
+    let ids = if rt
+        .doc
+        .as_element(id)
+        .is_some_and(|el| el.tag_name == "form")
+    {
+        controls(&rt.doc, id)
+    } else {
+        vec![id]
+    };
+    let mut valid = true;
+    let mut focus = None;
+    for n in ids {
+        if !crate::validity::is_valid(&rt.doc, n) {
+            valid = false;
+            if !emit(rt, n, "invalid", true) && focus.is_none() {
+                focus = Some(n);
+            }
+        }
+    }
+    if report && let Some(n) = focus {
+        let node = wrap_dom_node(rt, n);
+        if let Ok(JsVal::Object(cb)) = rt.get_prop(&node, "focus") {
+            let _ = rt.call_function(cb, node, &[]);
+        }
+    }
+    valid
+}
+
+pub fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for id in controls(doc, form) {
+        let Some(e) = doc.as_element(id) else {
+            continue;
+        };
+        if disabled(doc, id)
+            || doc.ancestors(id).into_iter().any(|p| {
+                doc.as_element(p)
+                    .is_some_and(|e| matches!(e.tag_name.as_str(), "datalist" | "template"))
+            })
+        {
+            continue;
+        }
+        let kind = control_kind(e);
+        let name = e.get_attr("name").unwrap_or("");
+        if kind == "image" && submitter == Some(id) {
+            let prefix = if name.is_empty() {
+                String::new()
+            } else {
+                format!("{name}.")
+            };
+            for axis in ["x", "y"] {
+                out.push((format!("{prefix}{axis}"), "0".into()));
+            }
+            continue;
+        }
+        if name.is_empty()
+            || matches!(
+                kind.as_str(),
+                "reset" | "button" | "fieldset" | "object" | "output" | "image"
+            )
+            || (matches!(kind.as_str(), "checkbox" | "radio") && !e.checked)
+            || (kind == "submit" && submitter != Some(id))
+        {
+            continue;
+        }
+        if kind == "select" {
+            for opt in selected(doc, id) {
+                if !disabled(doc, opt) {
+                    out.push((name.into(), value(doc, opt)));
+                }
+            }
+        } else {
+            let v = if kind == "hidden" && name == "_charset_" {
+                "UTF-8".into()
+            } else {
+                value(doc, id)
+            };
+            out.push((name.into(), v));
+        }
+    }
+    out
+}
+
+pub(crate) fn line_endings(v: &str) -> String {
+    v.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+fn encode(v: &str) -> String {
+    encode_form_component(&line_endings(v))
+}
+fn request(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>) -> Option<HttpRequest> {
+    let data = crate::pairs::from_form(rt, form, submitter).ok()?;
+    let crate::value::ObjectKind::Pairs(p) = &rt.heap[data.0].kind else {
+        return None;
+    };
+    let fields = p.form_pairs(rt);
+    let attr = |k: &str| {
+        submitter
+            .and_then(|n| rt.doc.get_attribute(n, &format!("form{k}")))
+            .or_else(|| rt.doc.get_attribute(form, k))
+            .unwrap_or_default()
+    };
+    let action = attr("action");
+    let mut target = if action.trim().is_empty() {
+        rt.base_url.clone()
+    } else {
+        rt.document_base_url.join(&action).ok()?
+    };
+    if !matches!(target.scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    if rt.csp.as_ref().is_some_and(|csp| {
+        csp.has_directive("form-action")
+            && !csp.allows_url("form-action", &rt.base_url, &target)
+    }) {
+        return None;
+    }
+    let encoded = || {
+        fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let mut req = match attr("method").to_ascii_lowercase().as_str() {
+        "post" => {
+            let (ty, body) = match attr("enctype").to_ascii_lowercase().as_str() {
+                "multipart/form-data" => crate::multipart::encode(rt, p).ok()?,
+                "text/plain" => (
+                    "text/plain".into(),
+                    fields
+                        .iter()
+                        .map(|(k, v)| format!("{}={}\r\n", line_endings(k), line_endings(v)))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+                _ => (
+                    "application/x-www-form-urlencoded".into(),
+                    encoded().into_bytes(),
+                ),
+            };
+            HttpRequest::post(target, &ty, body)
+        }
+        "dialog" => return None,
+        _ => {
+            target.query = Some(encoded());
+            HttpRequest::get(target)
+        }
+    };
+    if rt.doc.get_attribute(form, "rel").is_some_and(|rel| {
+        rel.split_ascii_whitespace()
+            .any(|s| s.eq_ignore_ascii_case("noreferrer"))
+    }) {
+        req.referrer_policy = Some(ferrum_net::ReferrerPolicy::NoReferrer);
+    }
+    req.initiator_url = Some(rt.base_url.clone());
+    Some(req)
+}
+
+pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire: bool) {
+    if rt.frames.forms_disabled {
+        return;
+    }
+    if !rt
+        .doc
+        .as_element(form)
+        .is_some_and(|e| e.tag_name == "form")
+    {
+        return;
+    }
+    if fire {
+        if rt.submitting.contains(&form) {
+            return;
+        }
+        rt.submitting.push(form);
+        let skip = rt.doc.get_attribute(form, "novalidate").is_some()
+            || submitter.is_some_and(|n| rt.doc.get_attribute(n, "formnovalidate").is_some());
+        let cancelled = (!skip && !validate(rt, form, true))
+            || dispatch_dom_event(
+                rt,
+                Some(form),
+                DomEventInit {
+                    event_type: "submit".into(),
+                    submitter,
+                    cancelable: true,
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        rt.submitting.pop();
+        if cancelled {
+            return;
+        }
+    }
+    if let Some(req) = request(rt, form, submitter) {
+        rt.pending_form = Some(req);
+    }
+}
+
+fn reset(rt: &mut JsRuntime, form: NodeId) {
+    if emit(rt, form, "reset", true) {
+        return;
+    }
+    for n in controls(&rt.doc, form) {
+        let value = if rt
+            .doc
+            .as_element(n)
+            .is_some_and(|e| e.tag_name == "textarea")
+        {
+            rt.doc.text_content(n)
+        } else {
+            rt.doc.get_attribute(n, "value").unwrap_or_default()
+        };
+        let opts = if rt.doc.as_element(n).is_some_and(|e| e.tag_name == "select") {
+            options(&rt.doc, n)
+        } else {
+            vec![]
+        };
+        if let Some(e) = rt.doc.as_element_mut(n) {
+            e.input_value = value;
+            e.dirty_value = false;
+            e.user_edited = false;
+            e.selection = None;
+            e.checked = e.default_checked;
+            e.dirty_checked = false;
+        }
+        for opt in opts {
+            if let Some(e) = rt.doc.as_element_mut(opt) {
+                e.selected = e.default_selected;
+            }
+        }
+    }
+    rt.view.invalidate();
+    rt.dom_mutated = true;
+}
+
+pub fn implicit_submit(rt: &mut JsRuntime, form: NodeId) {
+    if let Some(button) = controls(&rt.doc, form).into_iter().find(|&id| {
+        rt.doc
+            .as_element(id)
+            .is_some_and(|e| matches!(control_kind(e).as_str(), "submit" | "image"))
+    }) {
+        click(rt, button, DomEventInit::default());
+    } else {
+        submit(rt, form, None, true);
+    }
+}
+
+fn labelled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
+    let allowed = |id: NodeId| {
+        doc.as_element(id).is_some_and(|e| {
+            matches!(
+                e.tag_name.as_str(),
+                "input" | "select" | "button" | "textarea"
+            ) && control_kind(e) != "hidden"
+        })
+    };
+    if let Some(name) = doc.get_attribute(label, "for") {
+        return doc.get_element_by_id(&name).filter(|&i| allowed(i));
+    }
+    doc.descendants(label).into_iter().find(|&id| allowed(id))
+}
+
+/// Native activation, including label forwarding and undoing the pre-click
+/// checked state when a listener cancels the event.
+pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
+    let control = std::iter::once(id).chain(rt.doc.ancestors(id)).find(|&n| {
+        rt.doc.as_element(n).is_some_and(|e| {
+            matches!(
+                e.tag_name.as_str(),
+                "label" | "button" | "select" | "input" | "textarea" | "summary" | "a"
+            )
+        })
+    });
+    let node = control.unwrap_or(id);
+    if control.is_some() && disabled(&rt.doc, node) {
+        return true;
+    }
+    let kind = rt
+        .doc
+        .as_element(node)
+        .map(control_kind)
+        .unwrap_or_default();
+    let checked = rt.doc.as_element(node).is_some_and(|e| e.checked);
+    let mut previous = None;
+    if kind == "radio" && !checked {
+        let name = rt.doc.get_attribute(node, "name");
+        let form = owner(&rt.doc, node);
+        previous = rt.doc.descendants(rt.doc.root()).into_iter().find(|&n| {
+            rt.doc.as_element(n).is_some_and(|e| {
+                e.checked
+                    && control_kind(e) == "radio"
+                    && e.get_attr("name") == name.as_deref()
+                    && owner(&rt.doc, n) == form
+            })
+        });
+    }
+    let toggled = kind == "checkbox" || (kind == "radio" && !checked);
+    if toggled {
+        set_input_checked_state(rt, node, !checked);
+    }
+    init.event_type = "click".into();
+    init.bubbles = true;
+    init.cancelable = true;
+    if dispatch_dom_event(rt, Some(id), init) {
+        if toggled {
+            set_input_checked_state(rt, node, checked);
+        }
+        if let Some(old) = previous {
+            set_input_checked_state(rt, old, true);
+        }
+        return true;
+    }
+    if toggled {
+        changed(rt, node);
+    }
+    match kind.as_str() {
+        "label" => {
+            if let Some(other) = labelled_control(&rt.doc, node) {
+                click(rt, other, DomEventInit::default());
+            }
+        }
+        "submit" | "image" => {
+            if let Some(form) = owner(&rt.doc, node) {
+                submit(rt, form, Some(node), true);
+            }
+        }
+        "reset" => {
+            if let Some(form) = owner(&rt.doc, node) {
+                reset(rt, form);
+            }
+        }
+        "summary" => {
+            if let Some(parent) = rt.doc.nodes[node.0].parent
+                && rt
+                    .doc
+                    .as_element(parent)
+                    .is_some_and(|e| e.tag_name == "details")
+            {
+                if rt.doc.get_attribute(parent, "open").is_some() {
+                    rt.doc.remove_attribute(parent, "open");
+                } else {
+                    rt.doc.set_attribute(parent, "open", "");
+                }
+                rt.dom_mutated = true;
+                emit(rt, parent, "toggle", false);
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub(crate) fn install(rt: &mut JsRuntime) {
+    let form = rt.dom_interfaces["HTMLFormElement"];
+    rt.set_native_method(form, "submit", |rt, this, _| {
+        if let Some(id) = unwrap_dom_node(rt, &this) {
+            submit(rt, id, None, false);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(form, "requestSubmit", |rt, this, args| {
+        if let Some(id) = unwrap_dom_node(rt, &this) {
+            let button = args.first().and_then(|v| unwrap_dom_node(rt, v));
+            if args.first().is_some_and(|v| !v.is_nullish()) {
+                let Some(n) = button else {
+                    return Err(rt.throw_str("TypeError: expected a submit button"));
+                };
+                if !rt
+                    .doc
+                    .as_element(n)
+                    .is_some_and(|e| matches!(control_kind(e).as_str(), "submit" | "image"))
+                {
+                    return Err(rt.throw_str("TypeError: expected a submit button"));
+                }
+                if owner(&rt.doc, n) != Some(id) {
+                    return Err(rt.throw_str("NotFoundError: submitter belongs to another form"));
+                }
+            }
+            submit(rt, id, button, true);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(form, "reset", |rt, this, _| {
+        if let Some(id) = unwrap_dom_node(rt, &this) {
+            reset(rt, id);
+        }
+        Ok(JsVal::Undefined)
+    });
+    for name in [
+        "HTMLFormElement",
+        "HTMLInputElement",
+        "HTMLButtonElement",
+        "HTMLSelectElement",
+        "HTMLTextAreaElement",
+    ] {
+        let proto = rt.dom_interfaces[name];
+        if name != "HTMLFormElement" {
+            rt.set_native_method(proto, "setCustomValidity", |rt, this, args| {
+                let Some(id) = unwrap_dom_node(rt, &this) else {
+                    return Err(rt.throw_str("TypeError: Invalid form control"));
+                };
+                let Some(value) = args.first() else {
+                    return Err(rt.throw_str("TypeError: setCustomValidity requires a message"));
+                };
+                let text = rt.val_to_string(value);
+                if let Some(el) = rt.doc.as_element_mut(id) {
+                    el.custom_validity = text;
+                }
+                Ok(JsVal::Undefined)
+            });
+        }
+        rt.set_native_method(proto, "checkValidity", |rt, this, _| {
+            Ok(JsVal::Bool(
+                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, false)),
+            ))
+        });
+        rt.set_native_method(proto, "reportValidity", |rt, this, _| {
+            Ok(JsVal::Bool(
+                unwrap_dom_node(rt, &this).is_none_or(|id| validate(rt, id, true)),
+            ))
+        });
+    }
+}

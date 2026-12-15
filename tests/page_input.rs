@@ -1,0 +1,3648 @@
+//! Exercise the actual application event loop, native defaults and DOM together.
+mod common;
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
+use std::time::{Duration, Instant};
+
+struct Page {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+impl Page {
+    fn new(html: &str) -> Self {
+        let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+        let url = format!("data:text/html;charset=utf-8,{encoded}");
+        Self::open(&url)
+    }
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        let mut page = Self { app, window };
+        page.load();
+        page
+    }
+    fn load(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "navigation did not settle"
+            );
+            self.app.tick(&mut self.window);
+            if self.app.needs_redraw {
+                self.app.render_and_present(&mut self.window);
+            }
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn eval(&mut self, expression: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let value = js.eval_script(expression).unwrap();
+        let result = js.val_to_string(&value);
+        self.app.tick(&mut self.window);
+        result
+    }
+    fn key(&mut self, key: Key, key_code: u32, modifiers: Modifiers, ch: Option<char>) {
+        let code = match key {
+            Key::Char(c) => format!("Key{}", c.to_ascii_uppercase()),
+            _ => format!("{key:?}"),
+        };
+        self.app.handle_event(
+            WindowEvent::KeyDown {
+                key,
+                code: code.clone(),
+                key_code,
+                modifiers,
+                repeat: false,
+            },
+            &mut self.window,
+        );
+        if let Some(c) = ch {
+            self.app
+                .handle_event(WindowEvent::CharInput(c), &mut self.window);
+        }
+        self.app.handle_event(
+            WindowEvent::KeyUp {
+                key,
+                code,
+                key_code,
+                modifiers,
+            },
+            &mut self.window,
+        );
+        self.app.tick(&mut self.window);
+    }
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' { Key::Space } else { Key::Char(c) };
+            self.key(
+                key,
+                c.to_ascii_uppercase() as u32,
+                Modifiers::default(),
+                Some(c),
+            );
+        }
+    }
+}
+#[test]
+fn script_lifecycle_dynamic_script_and_inert_markup() {
+    let mut p = Page::new(
+        r#"<!doctype html><html><body><div id="out"></div>
+    <script>
+        var states=[document.readyState];
+        document.addEventListener('readystatechange',()=>states.push(document.readyState));
+        document.addEventListener('DOMContentLoaded',()=>states.push('dom'));
+        window.addEventListener('load',()=>states.push('load'));
+        let script=document.createElement('script');
+        script.text="states.push('exec');";
+        document.body.appendChild(script);
+        script.remove();
+        document.head.appendChild(script);
+        document.getElementById('out').innerHTML='<script>states.push("inert")<\/script>';
+    </script></body></html>"#,
+    );
+    assert_eq!(
+        p.eval("states.join('|')"),
+        "loading|exec|interactive|dom|complete|load"
+    );
+}
+#[test]
+fn keyboard_defaults_are_cancellable_and_spaces_do_not_scroll() {
+    let mut p = Page::new(
+        r#"<!doctype html><form action="https://example.test/search"><textarea role="combobox" id="q" name="q" autofocus></textarea></form>
+    <div style="height:2400px"></div>
+    <script>
+        var q=document.getElementById('q'), events=[];
+        q.addEventListener('keydown',function(e){events.push('d'+e.key);if(e.key==='Enter'||e.key==='x')e.preventDefault();});
+        q.addEventListener('keyup',function(e){events.push('u'+e.key);});
+        q.addEventListener('beforeinput',function(e){events.push('b'+e.data);if(e.data==='z')e.preventDefault();});
+        q.addEventListener('input',function(e){events.push('i'+e.data);});
+    </script>"#,
+    );
+    p.eval("q.focus()");
+    p.type_text("axz");
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(p.eval("q.value"), "a");
+    assert_eq!(
+        p.eval("events.join(',')"),
+        "da,ba,ia,ua,dx,ux,dz,bz,uz,dEnter,uEnter"
+    );
+    p.type_text(" b");
+    assert_eq!(p.eval("q.value"), "a b");
+    assert_eq!(p.app.cur_tab().scroll_y, 0.);
+}
+#[test]
+fn text_selection_utf16_maxlength_focus_and_readonly() {
+    let mut p = Page::new(
+        r#"<!doctype html><body><input id="one" maxlength="5"><input id="disabled" disabled><input readonly value="fixed" id="two"><textarea id="last"></textarea></body>"#,
+    );
+    p.eval("var field=document.getElementById('one');field.focus()");
+    p.type_text("я😀abX");
+    assert_eq!(p.eval("field.value"), "я😀ab");
+    assert_eq!(p.eval("field.selectionEnd"), "5");
+    p.eval("field.setSelectionRange(1,3)");
+    p.type_text("ы");
+    assert_eq!(p.eval("field.value"), "яыab");
+    p.key(Key::Left, 37, Modifiers::default(), None);
+    p.key(Key::Delete, 46, Modifiers::default(), None);
+    assert_eq!(p.eval("field.value"), "яab");
+    p.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.type_text("new");
+    assert_eq!(p.eval("field.value"), "new");
+    p.key(Key::Tab, 9, Modifiers::default(), None);
+    assert_eq!(p.eval("document.activeElement.id"), "two");
+    p.type_text("write");
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval("document.activeElement.value"), "fixed");
+    p.key(Key::Tab, 9, Modifiers::default(), None);
+    p.type_text("first");
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    p.type_text("second");
+    assert_eq!(p.eval("document.activeElement.value"), "first\nsecond");
+}
+
+#[test]
+fn pointer_selects_existing_text_and_draws_selection() {
+    use ferrum_platform::MouseButton;
+    let mut p = Page::new(
+        r#"<!doctype html><body><input value="abcdefgh" id="q" style="width:300px;font-size:20px"></body>"#,
+    );
+    let tab = p.app.cur_tab();
+    let id = tab.doc().unwrap().get_element_by_id("q").unwrap();
+    let rect = tab.layout.as_ref().unwrap().node_bounds[&id];
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + rect.x + 1., vp.y + rect.y + rect.height * 0.5);
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button,
+            x,
+            y,
+            modifiers,
+        },
+        &mut p.window,
+    );
+    p.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x + 50.,
+            y,
+            modifiers,
+        },
+        &mut p.window,
+    );
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button,
+            x: x + 50.,
+            y,
+            modifiers,
+        },
+        &mut p.window,
+    );
+    p.app.render_and_present(&mut p.window);
+    let range = p
+        .app
+        .cur_tab()
+        .doc()
+        .unwrap()
+        .as_element(id)
+        .unwrap()
+        .selection_range();
+    assert_eq!(range.start, 0);
+    assert!((1..8).contains(&range.end), "{range:?}");
+    p.type_text("Ю");
+    assert_eq!(
+        p.eval("document.activeElement.value"),
+        format!("Ю{}", &"abcdefgh"[range.end..])
+    );
+}
+
+#[test]
+fn absolute_popup_keeps_its_static_position_before_later_buttons() {
+    let page = Page::new(
+        r#"<!doctype html><style>
+        #container{width:530px;position:relative;padding:12px}
+        #search{height:48px}
+        #popup{position:absolute;width:400px;background:white;z-index:3}
+        .option{height:36px}
+        #buttons{height:96px}
+    </style><div id="container"><div id="search"></div>
+        <div id="popup"><div class="option">One</div><div class="option">Two</div></div>
+        <div id="buttons"></div></div>"#,
+    );
+    let tab = page.app.cur_tab();
+    let dom = tab.doc().unwrap();
+    let get = |name: &str| {
+        tab.layout.as_ref().unwrap().node_bounds[&dom.get_element_by_id(name).unwrap()]
+    };
+    let search = get("search");
+    let popup = get("popup");
+    assert!(
+        (popup.y - search.bottom()).abs() < 0.5,
+        "popup {popup:?}, search {search:?}"
+    );
+    assert!((popup.x - search.x).abs() < 0.5);
+    assert!((get("buttons").y - popup.y).abs() < 0.5);
+}
+
+#[test]
+fn floated_icons_reserve_only_overlapping_lines() {
+    let mut page = Page::new(
+        r#"<!doctype html>
+    <style>body{margin:0}section{line-height:32px;width:340px;}i{width:32px;height:32px;float:left;margin-right:4px;}
+    b{width:38px;height:32px;float:right;margin-left:3px;}</style>
+    <section><i></i><b></b><span id="first">rust</span><br><span id="next">language</span></section>
+    <section style="text-align:right"><b id="right"></b><span id="last">search</span></section>"#,
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+        var rect = id => document.getElementById(id).getBoundingClientRect();
+        [rect("first").x,rect("next").x,rect("last").right<=rect("right").left-2].join()
+    "#
+        ),
+        "36,0,true"
+    );
+}
+
+#[test]
+fn cssom_metrics_scroll_into_view_and_offsets_follow_the_painted_page() {
+    let mut page = Page::new(
+        r#"<!doctype html>
+        <style>body{margin:0}#box{width:210px;height:90px;overflow-y:auto;border:2px solid black;position:relative;}
+        #upper{height:180px;}#entry{height:24px}#tail{height:120px}footer{height:1400px}
+        textarea{height:20px;line-height:22px;padding:5px;font-size:16px;border:0;box-sizing:border-box;}</style>
+        <div id="box"><div id="upper"></div><div id="entry">Target</div><div id="tail"></div></div>
+        <textarea>one
+two</textarea><footer></footer>"#,
+    );
+    assert_eq!(page.eval(r#"
+        var box=document.getElementById("box"),entry=document.getElementById("entry"),input=document.querySelector("textarea");
+        var scrolls=0;box.addEventListener("scroll",()=>scrolls++);
+        [box.clientHeight,box.offsetHeight,box.scrollHeight,entry.offsetTop,entry.offsetParent===box,
+         input.scrollHeight>input.clientHeight,document.scrollingElement===document.documentElement,
+         document.documentElement.scrollHeight>window.innerHeight].join()
+    "#),"90,94,324,180,true,true,true,true");
+    assert_eq!(
+        page.eval(
+            r#"
+        entry.scrollIntoView({block:'nearest'});
+        [box.scrollTop,entry.getBoundingClientRect().bottom,window.scrollY].join()
+    "#
+        ),
+        "114,92,0"
+    );
+    assert_eq!(page.eval("scrolls"), "1");
+    assert_eq!(page.eval("box.scrollBy({top:10}); box.scrollTop"), "124");
+    assert_eq!(page.eval("box.scrollTop=3000;box.scrollTop"), "234");
+    assert_eq!(page.eval("box.scrollTo(0,0);box.scrollTop"), "0");
+    assert_eq!(
+        page.eval("window.scrollTo({top:230});window.scrollBy(0,20);window.scrollY"),
+        "250"
+    );
+    assert_eq!(page.eval("box.getBoundingClientRect().top"), "-250");
+}
+
+#[test]
+fn painted_popup_receives_clicks_instead_of_link_behind_it() {
+    use ferrum_platform::MouseButton;
+    let mut page = Page::new(
+        r#"<!doctype html><style>body{margin:0}#bar{position:relative;height:40px}
+        #options{position:absolute;top:40px;width:340px;z-index:8}
+        #option{height:40px;background:white;}a{display:block;height:90px;position:relative;}
+        </style><div id="bar"><div><div id="options"><div id="option"><b>rust</b> lang</div></div></div></div>
+        <div><a href='#wrong'>Underneath</a></div>
+        <script>var selected=''; document.getElementById('options').onclick=function(){selected='option'}</script>"#,
+    );
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 120., vp.y + 60.);
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    for event in [
+        WindowEvent::MouseMove { x, y, modifiers },
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+    ] {
+        page.app.handle_event(event, &mut page.window);
+        page.app.tick(&mut page.window);
+        page.app.render_and_present(&mut page.window);
+    }
+    assert_eq!(page.eval("selected"), "option");
+    assert!(!page.app.cur_tab().url.to_string().ends_with("#wrong"));
+}
+
+#[test]
+fn find_phrase_across_runs_wrapped_lines_and_unicode() {
+    let mut page = Page::new(
+        r#"<!doctype html><body>
+        <div>Web <b>browser</b></div><p style="width:59px">web browser</p>
+        <div>HELLO <span>мир</span> и <b>при</b>вет</div>
+        <div style="visibility:hidden">web browser</div></body>"#,
+    );
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.key(Key::Char('f'), 70, ctrl, None);
+    page.type_text("web browser");
+    assert_eq!(page.app.cur_tab().search_matches.len(), 2);
+    assert_eq!(page.app.cur_tab().search_matches[1].continuation.len(), 1);
+    page.key(Key::Enter, 13, Modifiers::default(), None);
+    assert_eq!(page.app.cur_tab().active_match, Some(1));
+    page.key(
+        Key::Enter,
+        13,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(page.app.cur_tab().active_match, Some(0));
+    page.key(Key::Escape, 27, Modifiers::default(), None);
+    assert!(page.app.cur_tab().search_matches.is_empty());
+    page.key(Key::Char('f'), 70, ctrl, None);
+    assert_eq!(page.app.cur_tab().search_matches.len(), 2);
+    let tree = page.app.cur_tab().layout.as_ref().unwrap();
+    assert_eq!(tree.find_text_matches("hello  \u{a0}МИР").len(), 1);
+    assert_eq!(tree.find_text_matches("привет").len(), 1);
+}
+
+#[test]
+fn new_tab_selects_address_and_switching_clears_stale_suggestions() {
+    use ferrum_browser::ui::ActiveFocus;
+    let mut page = Page::new("<title>First</title>");
+    let first = page.app.cur_tab().url.to_string();
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    page.key(Key::Char('t'), 84, ctrl, None);
+    page.load();
+    assert_eq!(page.app.tabs.len(), 2);
+    assert_eq!(page.app.focus, ActiveFocus::Omnibox);
+    assert_eq!(page.app.window_title(), "Новая вкладка — Ferrum Browser");
+    page.type_text("wiki");
+    assert_eq!(page.app.omnibox.text, "wiki");
+    assert!(!page.app.suggestions.is_empty());
+    page.key(Key::Tab, 9, ctrl, None);
+    assert_eq!(page.app.omnibox.text, first);
+    assert!(page.app.suggestions.is_empty());
+    page.key(Key::Char('l'), 76, ctrl, None);
+    page.type_text("draft");
+    page.key(Key::Char('w'), 87, ctrl, None);
+    assert_eq!(page.app.tabs.len(), 1);
+    assert_eq!(page.app.omnibox.text, page.app.cur_tab().url.to_string());
+}
+
+#[test]
+fn history_navigation_keeps_the_document_state_and_scroll() {
+    let (url, task) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return common::response("404 Not Found", "", "");
+        }
+        assert!(req.starts_with("GET /page "));
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            r#"<!doctype html><body><input id="field"><div style="height:1800px"></div><div id="bottom">Bottom</div>
+          <script>
+            var log=[];
+            window.onpopstate=e=>{log.push('pop:'+(e.state?.n??'-')+':'+location.pathname)};
+            window.onhashchange=e=>{log.push('hash:'+location.hash)};
+          </script>"#,
+        )
+    });
+    let mut p = Page::open(&format!("{url}/page"));
+    task.join().unwrap();
+    let generation = p.app.cur_tab().nav_generation;
+    assert_eq!(
+        p.eval(
+            r#"
+        document.getElementById('field').value='remember me';
+        const original={n:1};
+        history.replaceState(original,'','/start');
+        original.n=42;
+        scrollTo(0,300);
+        [history.length,history.state.n,location.pathname,document.URL===location.href].join('|')
+    "#
+        ),
+        "1|1|/start|true"
+    );
+    assert!((p.app.cur_tab().scroll_y - 300.).abs() < 1.);
+    assert_eq!(p.eval("history.pushState({n:2},'','/other?q=1');scrollTo(0,700); [location.search,history.length,history.state.n].join()"),"?q=1,2,2");
+    assert_eq!(p.app.omnibox.text, format!("{url}/other?q=1"));
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.key(
+        Key::Left,
+        37,
+        Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        p.eval("[log.join(),document.getElementById('field').value,history.state.n].join('|')"),
+        "pop:1:/start|remember me|1"
+    );
+    assert_eq!(p.app.omnibox.text, format!("{url}/start"));
+    assert!((p.app.cur_tab().scroll_y - 300.).abs() < 1.);
+    p.eval("history.forward()");
+    assert!((p.app.cur_tab().scroll_y - 700.).abs() < 1.);
+    p.eval("location.hash='bottom'");
+    assert!(p.app.cur_tab().scroll_y > 900.);
+    assert_eq!(p.eval("history.length"), "3");
+    p.eval("history.back()");
+    assert_eq!(
+        p.eval("[location.pathname,location.hash,history.state.n,log.join('/')].join('|')"),
+        "/other||2|pop:1:/start/pop:2:/other/hash:#bottom/pop:2:/other/hash:"
+    );
+    p.eval("history.pushState(null,'','/new')");
+    assert!(!p.app.cur_tab().can_go_forward());
+    assert_eq!(p.app.cur_tab().nav_generation, generation);
+    assert_eq!(
+        p.eval(
+            r#"
+        var results=[];
+        try{history.pushState(null,'','https://other.example/')}catch(e){results.push(e.name)}
+        try{history.pushState({bad:()=>1},'','/broken')}catch(e){results.push(e.name)}
+        [location.pathname,history.length,results.join()].join('|')
+    "#
+        ),
+        "/new|3|SecurityError,DataCloneError"
+    );
+}
+
+#[test]
+fn grid_centers_intrinsic_content_and_svg_resolves_inherited_paint() {
+    let mut page = Page::new(
+        r##"<!doctype html>
+        <body style="margin:0">
+        <div id="grid" style="display:grid;width:400px;justify-items:center">
+          <div style="width:70px;color:#229944;fill:currentColor">
+            <svg id="icon" width="70" height="36" viewBox="0 0 70 36">
+              <path d="M0 0H35V36H0Z"/>
+              <path fill="#ab3456" d="M35 0H70V36H35Z"/>
+            </svg>
+          </div>
+        </div></body>"##,
+    );
+    fn sample(page: &Page) -> [u32; 2] {
+        let tab = page.app.cur_tab();
+        let layout = tab.layout.as_ref().unwrap();
+        let doc = tab.doc().unwrap();
+        let grid = layout.node_bounds[&doc.get_element_by_id("grid").unwrap()];
+        let icon = layout.node_bounds[&doc.get_element_by_id("icon").unwrap()];
+        assert!((icon.x - grid.x - 165.).abs() < 1., "{icon:?} vs {grid:?}");
+        let vp = page.app.chrome_layout.webpage_viewport;
+        [12., 50.].map(|dx| {
+            let x = (icon.x + vp.x + dx) as usize;
+            let y = (icon.y + vp.y + 16.) as usize;
+            page.app.painter.pixels[y * page.app.painter.width as usize + x] & 0xffffff
+        })
+    }
+    assert_eq!(sample(&page), [0x229944, 0xab3456]);
+    page.eval("document.getElementById('icon').style.color='#6644ff'");
+    page.app.render_and_present(&mut page.window);
+    assert_eq!(sample(&page), [0x6644ff, 0xab3456]);
+}
+
+#[test]
+fn grid_explicit_placement_shares_a_cell_and_bounds_excessive_track_numbers() {
+    let p = Page::new(
+        r#"<style>body{margin:0}main{display:grid;width:400px;grid-template-columns:100px 300px}
+    section{display:grid;grid-column:2;grid-row:1;height:36px}
+    </style><main><section id="a"></section><section id="b"></section></main>
+    <div style="display:grid"><div style="grid-row:2000000000;grid-column:2147483647">x</div></div>"#,
+    );
+    let tab = p.app.cur_tab();
+    let rect = |name| {
+        tab.layout.as_ref().unwrap().node_bounds
+            [&tab.doc().unwrap().get_element_by_id(name).unwrap()]
+    };
+    let (a, b) = (rect("a"), rect("b"));
+    assert!(
+        (a.x - 100.).abs() < 1. && (a.x - b.x).abs() < 1. && (a.y - b.y).abs() < 1.,
+        "{a:?} {b:?}"
+    );
+}
+
+fn assert_front(page: &mut Page, x: f32, y: f32, id: &str, color: u32) {
+    page.app.render_and_present(&mut page.window);
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let tab = page.app.cur_tab();
+    let hit = tab
+        .hit_test(vp, vp.x + x, vp.y + y)
+        .expect("pointer target");
+    let actual = tab.doc().unwrap().get_attribute(hit.node, "id");
+    assert_eq!(actual.as_deref(), Some(id));
+    let painted = page.app.painter.pixels
+        [(vp.y + y) as usize * page.app.painter.width as usize + (vp.x + x) as usize];
+    assert_eq!(painted & 0xffffff, color, "painted color at ({x},{y})");
+}
+
+#[test]
+fn stacking_respects_group_boundaries_clipping_and_viewport_layers() {
+    let mut page = Page::new(
+        r#"<!doctype html>
+      <style>body{margin:0}
+      header {position:relative;height:50px;background:white}
+      #popup {position:absolute;top:50px;width:200px;height:120px;z-index:8;background:#33ff33}
+      #banner {position:relative;z-index:2;background:#ff2222;width:200px;height:200px}
+      #veil {position:fixed;left:0;top:0;z-index:4;width:200px;height:300px;background:#2244cc}
+      </style><header><div><div><div><div><div><div><div><div id="popup"></div></div></div></div></div></div></div></div></header>
+      <main id="banner"></main><div id="veil"></div>"#,
+    );
+    assert_front(&mut page, 80., 90., "popup", 0x33ff33);
+    page.eval("document.querySelector('header').style.isolation='isolate'");
+    assert_front(&mut page, 80., 90., "veil", 0x2244cc);
+    page.eval("document.getElementById('veil').remove()");
+    assert_front(&mut page, 80., 90., "banner", 0xff2222);
+    page.eval("document.querySelector('header').style.zIndex='3'");
+    assert_front(&mut page, 80., 90., "popup", 0x33ff33);
+    page.eval("document.querySelector('header').style.overflow='hidden'");
+    assert_front(&mut page, 80., 90., "banner", 0xff2222);
+}
+
+#[test]
+fn sticky_header_tracks_scroll_until_the_end_of_its_containing_block() {
+    let mut page = Page::new(
+        r#"<!doctype html><style>body{margin:0}
+      #pin{position:sticky;top:10px;height:40px;z-index:1;background:#cc3333}
+      #last{height:1200px;background:#999999}
+      </style><div style="height:110px"></div><section style="height:300px"><div id="pin"></div></section><div id="last"></div>"#,
+    );
+    assert_front(&mut page, 40., 115., "pin", 0xcc3333);
+    page.eval("scrollTo(0,180)");
+    assert_front(&mut page, 40., 15., "pin", 0xcc3333);
+    page.eval("scrollTo(0,420)");
+    assert_front(&mut page, 40., 15., "last", 0x999999);
+}
+
+impl Page {
+    fn frame(&mut self) {
+        self.app.render_and_present(&mut self.window);
+        self.app.tick(&mut self.window);
+    }
+}
+#[test]
+fn resize_observer_reports_real_sizes_and_unobserve_stops_delivery() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0"><div id="item" style="width:200px;height:100px;padding:10px;border:2px solid red"></div></body>"#,
+    );
+    p.eval(r#"
+        var item=document.getElementById("item"), events=[];
+        var resize=new ResizeObserver(function([e],owner){
+            events.push([this===owner,e.target===item,e instanceof ResizeObserverEntry,
+                e.contentRect.width,e.contentBoxSize[0].inlineSize,e.borderBoxSize[0].blockSize].join());
+        });
+        resize.observe(item,{box:"border-box"}); resize.observe(item,{box:"border-box"});
+    "#);
+    p.frame();
+    assert_eq!(p.eval("events.join('/')"), "true,true,true,200,200,124");
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.eval("item.style.width='320px'");
+    p.frame();
+    assert_eq!(p.eval("events[1]"), "true,true,true,320,320,124");
+    p.eval("resize.unobserve(item); item.style.width='450px'");
+    p.frame();
+    assert_eq!(p.eval("events.length"), "2");
+}
+
+#[test]
+fn intersection_observer_thresholds_use_clipped_geometry_and_nested_scroll() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="box" style="width:200px;height:100px;overflow:auto">
+          <div style="height:150px"></div><div id="item" style="height:100px"></div><div style="height:160px"></div>
+        </div></body>"#,
+    );
+    let value=p.eval(r#"
+        var item=document.getElementById('item'),box=document.getElementById('box'), log=[];
+        var observer=new IntersectionObserver(([entry])=>{
+            log.push([entry.target===item,entry.isIntersecting,entry.intersectionRatio,entry.boundingClientRect.top,entry.intersectionRect.height].join());
+        },{root:box,threshold:[1,0.5,0]});
+        observer.observe(item);
+        [observer.root===box,observer.rootMargin,observer.thresholds.join()].join('|')
+    "#);
+    assert_eq!(value, "true|0px 0px 0px 0px|0,0.5,1");
+    p.frame();
+    assert_eq!(p.eval("log[0]"), "true,false,0,150,0");
+    p.eval("box.scrollTop=75");
+    p.frame();
+    assert_eq!(p.eval("log[1]"), "true,true,0.25,75,25");
+    p.eval("box.scrollTop=85");
+    p.frame();
+    assert_eq!(p.eval("log.length"), "2");
+    p.eval("box.scrollTop=125");
+    p.frame();
+    assert_eq!(p.eval("log[2]"), "true,true,0.75,25,75");
+    p.eval("observer.disconnect();box.scrollTop=0");
+    p.frame();
+    assert_eq!(p.eval("log.length"), "3");
+}
+
+#[test]
+fn elements_from_point_follows_visibility_and_sticky_scroll() {
+    let mut p = Page::new(
+        r#"<!doctype html><style>body{margin:0}
+    #sticky{position:sticky;top:4px;height:60px;background:white;z-index:3}
+    #overlay{position:fixed;top:0;left:0;width:400px;height:60px;pointer-events:none;z-index:5}
+    #behind{height:1800px;position:relative}</style>
+    <div style="height:80px"></div><div id="sticky"></div><div id="overlay"></div><div id="behind"></div>"#,
+    );
+    p.eval("scrollTo(0,280)");
+    p.frame();
+    assert_eq!(p.eval(r#"
+      var ids=document.elementsFromPoint(60,25).map(e=>e.id);
+      [document.elementFromPoint(60,25).id,document.querySelector('#sticky').getBoundingClientRect().y,
+      ids.slice(0,2).join(),ids.includes('overlay'),document.elementFromPoint(-3,0)===null].join('|')
+    "#),"sticky|4|sticky,behind|false|true");
+}
+
+#[test]
+fn root_margin_prefetches_before_the_target_enters_the_viewport() {
+    let mut p = Page::new(
+        r#"<body style="margin:0"><div id="spacer"></div><div id="item" style="height:50px"></div></body>"#,
+    );
+    p.eval("document.getElementById('spacer').style.height=(innerHeight+10)+'px'");
+    p.frame();
+    p.eval(r#"
+        var records=[];
+        var io=new IntersectionObserver(([e])=>records.push([e.isIntersecting,e.intersectionRect.height].join()),{rootMargin:'25px 0px'});
+        io.observe(document.getElementById('item'));
+    "#);
+    p.frame();
+    assert_eq!(p.eval("records.join()"), "true,15");
+}
+
+#[test]
+fn navigation_timing_tracks_events_in_order_without_synthetic_values() {
+    let mut page = Page::new(r#"<!doctype html><title>Timing</title><body>Test</body>"#);
+    page.frame();
+    assert_eq!(page.eval(r#"
+        var nav=performance.getEntriesByType('navigation')[0];
+        [nav instanceof PerformanceNavigationTiming,nav.domContentLoadedEventStart>=nav.domInteractive,
+        nav.domContentLoadedEventEnd>=nav.domContentLoadedEventStart,
+        nav.loadEventStart>=nav.domContentLoadedEventEnd,nav.duration===nav.loadEventEnd,
+        nav.duration<=performance.now(),performance.timeOrigin===performance.timing.navigationStart,
+        performance.getEntriesByType('paint')[0].name].join()
+    "#),"true,true,true,true,true,true,true,first-paint");
+}
+
+#[test]
+fn inset_descendants_use_the_final_padding_box_through_static_wrappers() {
+    let page = Page::new(
+        r#"<style>
+    #popup{position:relative;margin:32px;width:400px;padding:12px;border:3px solid}
+    .item{height:42px}
+    #foot{position:absolute;bottom:0;right:15px;height:20px;width:135px}
+    #shade{position:absolute;inset:10% 0 0 0}
+    #stick{position:fixed;bottom:6px;left:2px;width:15px;height:15px}
+    </style>
+    <div id="popup">
+        <div class="item"></div>
+        <div><div id="foot"></div><div id="shade"></div><div id="stick"></div></div>
+        <div class="item"></div>
+    </div>"#,
+    );
+    let tab = page.app.cur_tab();
+    let layout = tab.layout.as_ref().unwrap();
+    let get = |id: &str| layout.node_bounds[&tab.doc().unwrap().get_element_by_id(id).unwrap()];
+    assert!((get("foot").bottom() - get("popup").bottom() + 3.).abs() < 0.5);
+    assert!((get("foot").right() - get("popup").right() + 18.).abs() < 0.5);
+    assert!((get("shade").height - (get("popup").height - 6.) * 0.9).abs() < 0.5);
+    assert!((get("stick").bottom() - layout.viewport_height + 6.).abs() < 0.5);
+}
+
+#[test]
+fn clamped_text_keeps_inline_runs_and_shows_an_ellipsis_on_overflow() {
+    let mut page = Page::new(
+        r#"<style>
+    .caption{display:-webkit-box;-webkit-box-orient:vertical;
+        -webkit-line-clamp:2;width:120px;line-height:20px;overflow:hidden}
+    #single{width:40px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    </style>
+    <span class="caption" id="query"><b>клав</b>иатура</span>
+    <span class="caption" id="long">one two three four five six seven eight nine ten eleven</span>
+    <div id="single">Длинный заголовок</div>"#,
+    );
+    let tab = page.app.cur_tab();
+    let layout = tab.layout.as_ref().unwrap();
+    let get = |id: &str| layout.node_bounds[&tab.doc().unwrap().get_element_by_id(id).unwrap()];
+    assert!((get("query").height - 20.).abs() < 0.5);
+    assert!((get("long").height - 40.).abs() < 0.5);
+    for name in ["single", "long"] {
+        let b = get(name);
+        let (text, rects) =
+            layout.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
+        assert!(text.contains('\u{2026}'), "{name}: {text}");
+        assert!(
+            rects.iter().all(|r| r.right() <= b.right() + 1.),
+            "{name}: {rects:?}"
+        );
+    }
+    assert_eq!(
+        page.eval("document.getElementById('long').textContent.endsWith('eleven')"),
+        "true"
+    );
+}
+
+#[test]
+fn nested_formatting_contexts_stay_within_the_native_stack() {
+    for display in ["block", "inline-block", "inline", "flex", "grid"] {
+        let html = format!(
+            "<style>i{{display:{display}}}</style><div id=\"outer\">{}text{}</div>",
+            "<i>".repeat(600),
+            "</i>".repeat(600)
+        );
+        let mut page = Page::new(&html);
+        assert_eq!(
+            page.eval("document.getElementById('outer').textContent"),
+            "text",
+            "{display}"
+        );
+    }
+}
+
+#[test]
+fn flex_distributes_remaining_space_after_limits_and_keeps_button_text_legible() {
+    let page = Page::new(
+        r#"<style>
+    .row{display:flex;width:300px}
+    .row div{flex:1;min-width:0}
+    #cap{max-width:80px}
+    #button{display:flex;flex-direction:column;align-items:center;justify-content:center;width:52px;padding:0 12px;box-sizing:border-box;height:32px}
+    #word{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden;text-overflow:ellipsis;font:14px Arial}
+    #short{flex:0 0 85px}
+    #tail{flex:1 0;margin-left:5px}
+    </style>
+    <div class="row"><div id="cap">x</div><div id="fill">y</div></div>
+    <div class="row"><div id="short">a</div><div id="tail">b</div></div>
+    <button id="button"><span id="word">Найти</span></button>"#,
+    );
+    let tab = page.app.cur_tab();
+    let layout = tab.layout.as_ref().unwrap();
+    let get = |name: &str| layout.node_bounds[&tab.doc().unwrap().get_element_by_id(name).unwrap()];
+    assert!((get("fill").width - 220.).abs() < 0.2, "{:?}", get("fill"));
+    assert!((get("tail").width - 210.).abs() < 0.2);
+    let w = get("word");
+    let b = get("button");
+    assert!((w.x + w.width / 2. - b.x - b.width / 2.).abs() < 0.5);
+    let (label, _) = layout.extract_selected_text((b.x, b.y), (b.right(), b.bottom() - 1.));
+    assert_eq!(label.trim(), "Найти");
+}
+
+#[test]
+fn styles_and_geometry_follow_synchronous_dom_and_css_edits() {
+    let mut p = Page::new(
+        r#"
+      <style>
+        :root{--BrandColor:rgb(9, 70, 60)}
+        #wrap{width:400px}
+        #thing{display:flex;width:25%;padding:6px;box-sizing:content-box;color:var(--BrandColor)}
+        #thing.big{width:50%; color:blue; font-size:20px;align-items:flex-end}
+        #thing::after{content:"suffix"}
+      </style>
+      <div id="wrap"><div id="thing">select</div></div>"#,
+    );
+    let got=p.eval(r#"
+        let thing=document.getElementById('thing'), style=thing.style;
+        let css=getComputedStyle(thing);
+        let before=[style instanceof CSSStyleDeclaration,css instanceof CSSStyleDeclaration,
+          css.display,css.width,thing.offsetWidth,css.color,css.paddingLeft,
+          css.getPropertyValue('--BrandColor')].join('|');
+        thing.classList.add('big');
+        [before,css.width,css.color,css.alignItems,css.fontSize,thing.offsetWidth,thing.getBoundingClientRect().width,getComputedStyle(thing,'::after').content].join('|')
+    "#);
+    assert_eq!(
+        got,
+        r#"true|true|flex|100px|112|rgb(9, 70, 60)|6px|rgb(9, 70, 60)|200px|rgb(0, 0, 255)|flex-end|20px|212|212|"suffix""#
+    );
+    assert_eq!(p.eval(r#"
+        style.setProperty('width','75%','important');
+        style.setProperty('width','81%','invalid');
+        style.marginLeft='12px';
+        let result=[style.length,style.item(0),style[1],style.width,style.getPropertyPriority('width'),css.width,css.marginLeft];
+        result.push(style.removeProperty('width'),css.width,thing.offsetWidth);result.join('|')
+    "#),"2|width|margin-left|75%|important|300px|12px|75%|200px|212");
+    assert_eq!(
+        p.eval("try{css.width='4px'}catch(e){e.name}"),
+        "NoModificationAllowedError"
+    );
+    assert_eq!(
+        p.eval("thing.className='';style.setProperty('--BrandColor','#ff0000');css.color"),
+        "rgb(255, 0, 0)"
+    );
+}
+
+#[test]
+fn centered_nonshrinking_group_overflows_evenly_in_a_narrow_row() {
+    let p = Page::new(
+        "<div id='outer' style='width:200px;display:flex;justify-content:center;margin-left:150px'><div id='child' style='width:280px;flex-shrink:0'>content</div></div>",
+    );
+    let tab = p.app.cur_tab();
+    let layout = tab.layout.as_ref().unwrap();
+    let get = |name: &str| layout.node_bounds[&tab.doc().unwrap().get_element_by_id(name).unwrap()];
+    assert!((get("outer").x - get("child").x - 40.).abs() < 0.2);
+}
+
+#[test]
+fn opacity_and_translation_update_paint_and_hit_test_in_place() {
+    let mut p = Page::new(
+        r#"<!doctype html><style>body{margin:0}</style>
+        <div id="chip" style="width:60px;height:40px;background:green"></div>
+        <script>
+        var chip=document.getElementById('chip');
+        var anim=chip.animate([{opacity:0,transform:'translateX(0px)'},{opacity:1,transform:'translateX(200px)'}],{duration:5000,fill:'both'});
+        anim.pause();anim.currentTime=0;
+        </script>"#,
+    );
+    p.app.render_and_present(&mut p.window);
+    let before = std::rc::Rc::as_ptr(p.app.cur_tab().layout.as_ref().unwrap());
+    p.eval("anim.currentTime=2500");
+    p.app.render_and_present(&mut p.window);
+    let tab = p.app.cur_tab();
+    let tree = tab.layout.as_ref().unwrap();
+    assert_eq!(before, std::rc::Rc::as_ptr(tree));
+    let id = tab
+        .js
+        .as_ref()
+        .unwrap()
+        .doc
+        .get_element_by_id("chip")
+        .unwrap();
+    assert!((tree.node_bounds[&id].x - 100.).abs() < 0.1);
+    assert!((tab.styles[&id].opacity - 0.5).abs() < 0.01);
+    assert_eq!(
+        p.eval(
+            "document.elementFromPoint(115,20)===chip && document.elementFromPoint(10,20)!==chip"
+        ),
+        "true"
+    );
+    p.eval("anim.cancel()");
+    p.app.render_and_present(&mut p.window);
+    assert_eq!(p.eval("document.elementFromPoint(10,20)===chip"), "true");
+}
+
+#[test]
+fn nested_rounded_overflow_clips_descendants_and_pointer_targets() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}
+          #back{background:#123456;width:230px;height:200px}
+          #outer{width:160px;height:160px;overflow:hidden;border-radius:48px;background:#bb0000}
+          #edge{overflow:hidden;width:120px;height:120px;border-radius:0 35px 0 0}
+          #picture{position:relative;z-index:8;height:150px;width:160px;background:#00bb77}
+        </style><div id=back><div id=outer><div id=edge><div id=picture></div></div></div></div>"#,
+    );
+    assert_front(&mut page, 3., 4., "back", 0x123456);
+    assert_front(&mut page, 116., 3., "outer", 0xbb0000);
+    assert_front(&mut page, 57., 12., "picture", 0x00bb77);
+    assert_front(&mut page, 145., 80., "outer", 0xbb0000);
+    assert_front(&mut page, 185., 80., "back", 0x123456);
+    page.eval("document.getElementById('picture').style.cssText='position:fixed;left:0;top:0'");
+    assert_front(&mut page, 3., 4., "picture", 0x00bb77);
+}
+
+#[test]
+fn flex_stretch_resolves_nested_alignment_replaced_boxes_and_intrinsic_columns() {
+    let page = Page::new(
+        r#"<style>body{margin:0}
+          #bar{display:flex;height:72px}
+          #logo{display:flex;align-items:center}
+          #glyph{width:30px;height:38px}
+          #photo{display:flex;flex-direction:column;width:210px;height:280px}
+          #image{object-fit:contain;height:100%}
+          #overlay{display:flex;justify-content:center}
+          #dialog{font:20px/24px Arial;min-width:220px;display:flex;flex-direction:column}
+        </style><div id=bar><div id=logo><div id=glyph></div></div></div>
+        <div id=photo><img id=image width=300 height=300 style="width:auto"></div>
+        <div id=overlay><div id=dialog><span>First label here</span><span>Second label here</span></div></div>"#,
+    );
+    let tab = page.app.cur_tab();
+    let layout = tab.layout.as_ref().unwrap();
+    let get = |id: &str| layout.node_bounds[&tab.doc().unwrap().get_element_by_id(id).unwrap()];
+    assert!((get("glyph").y - 17.).abs() < 0.1, "{:?}", get("glyph"));
+    assert!(
+        (get("image").width - 210.).abs() < 0.1,
+        "{:?}",
+        get("image")
+    );
+    assert!((get("image").height - 280.).abs() < 0.1);
+    assert!(
+        (get("dialog").width - 220.).abs() < 0.1,
+        "{:?}",
+        get("dialog")
+    );
+}
+
+#[test]
+fn responsive_image_decode_tracks_the_selected_source_and_cached_loads() {
+    let (site, server) = common::server_bytes(3, |head, _| {
+        if head.starts_with("GET / ") {
+            return common::response(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                r#"
+            <picture>
+              <source media="(min-width: 750px)" srcset="/large.png 2x">
+              <img src="/small.png" id="photo">
+            </picture>
+            <script>
+                let img=document.getElementById("photo");
+                let other=new Image(), completed=[], events=[];
+                other.src="/large.png";
+                for(let o of [img,other]) {
+                    o.addEventListener('load',()=>events.push(o.naturalWidth));
+                    o.decode().then(()=>completed.push(o.naturalHeight));
+                }
+            </script>"#,
+            )
+            .into_bytes();
+        }
+        if head.starts_with("GET /large.png ") {
+            let png = ferrum_image::RgbaImage::new(40, 24).encode_png();
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",png.len()).into_bytes();
+            response.extend(png);
+            return response;
+        }
+        assert!(head.starts_with("GET /favicon.ico "), "{head}");
+        common::response("404 Not Found", "", "").into_bytes()
+    });
+    let mut page = Page::open(&site);
+    server.join().unwrap();
+    assert_eq!(page.eval(r#"[img.complete,img.currentSrc.endsWith('/large.png'),img.naturalWidth,img.naturalHeight,
+                other instanceof Image,other instanceof HTMLImageElement,events.sort().join(','),completed.sort().join(',')].join('|')"#),
+        "true|true|20|12|true|true|20,40|12,24");
+    page.eval(r#"let third = new Image(); third.onload=()=>events.push(3); third.src=other.src;"#);
+    page.load();
+    page.load();
+    assert_eq!(
+        page.eval("third.complete+':'+events.length+':'+events[2]"),
+        "true:3:3"
+    );
+}
+
+#[test]
+fn lazy_images_wait_until_scrolling_and_invalid_sources_reject_decode() {
+    let data = ferrum_net::base64::encode(&ferrum_image::RgbaImage::new(13, 7).encode_png());
+    let mut page = Page::new(&format!(
+        r#"<div style="height:4000px"></div>
+        <img id="late" loading="lazy" width="26" height="14" src="data:image/png;base64,{data}">
+        <script>
+            const lateImg=document.querySelector('#late');
+            const broken=new Image(); var errors=[];
+            broken.onerror=()=>errors.push("error");
+            broken.src="data:image/png;base64,YWFh";
+            broken.decode().catch(e=>errors.push(e.name));
+        </script>"#
+    ));
+    assert_eq!(
+        page.eval("lateImg.complete+':'+lateImg.naturalWidth"),
+        "false:0"
+    );
+    assert_eq!(
+        page.eval("broken.complete+':'+errors.sort().join('/')"),
+        "true:EncodingError/error"
+    );
+    page.eval("scrollTo(0,4000)");
+    page.load();
+    assert_eq!(
+        page.eval("lateImg.complete+':'+lateImg.naturalWidth+':'+lateImg.width"),
+        "true:13:26"
+    );
+}
+
+#[test]
+fn body_overflow_propagates_to_the_viewport_without_clipping_absolute_content() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0;overflow:hidden}
+          #app{position:absolute;left:0;top:0;width:100%;height:1600px;background:#bb0022}
+          #dialog{position:fixed;left:70px;top:80px;width:120px;height:100px;background:#00bb77}
+        </style><body><div id="app"><div id="dialog"></div></div></body>"#,
+    );
+    assert_front(&mut page, 20., 15., "app", 0xbb0022);
+    assert_front(&mut page, 82., 90., "dialog", 0x00bb77);
+    page.app.cur_tab_mut().scroll_by(0., 300.);
+    assert_eq!(page.app.cur_tab().scroll_y, 0.);
+    assert_eq!(
+        page.eval("document.body.style.overflow='hidden visible'; getComputedStyle(document.body).overflowY"),
+        "auto"
+    );
+    page.app.render_and_present(&mut page.window);
+    page.app.cur_tab_mut().scroll_by(0., 300.);
+    assert!(page.app.cur_tab().scroll_y > 0.);
+}
+
+#[test]
+fn absolute_descendant_is_clipped_by_its_containing_block() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}
+          #back{width:280px;height:230px;background:#345678}
+          #outer{position:relative;overflow:hidden;width:160px;height:150px}
+          #inner{overflow:hidden;height:12px;width:20px}
+          #badge{position:absolute;left:0;top:0;width:220px;height:220px;background:#00bb77}
+        </style><div id="back"><div id="outer"><div id="inner"><div id="badge"></div></div></div></div>"#,
+    );
+    assert_front(&mut page, 54., 67., "badge", 0x00bb77);
+    assert_front(&mut page, 178., 67., "back", 0x345678);
+    assert_front(&mut page, 54., 176., "back", 0x345678);
+    page.eval("inner.style.position='relative'");
+    // The transparent outer box takes the pointer while revealing the background.
+    assert_front(&mut page, 54., 67., "outer", 0x345678);
+}
+
+#[test]
+fn fixed_dialog_inside_multiple_non_atomic_inline_elements_is_rendered_once() {
+    let mut page = Page::new(
+        r#"<style>
+          body{margin:0}
+          #shade{position:fixed;inset:0;background:#222222;z-index:10}
+          #dialog{position:fixed;top:10px;left:15px;display:flex;flex-direction:column;
+                  width:450px;height:260px;background:#0077cc;z-index:11}
+          #host{display:inline;width:0;height:0}
+        </style><body><div><span><x-sample id="host"><article id="dialog"></article></x-sample></span></div><div id="shade"></div></body>"#,
+    );
+    assert_front(&mut page, 60., 52., "dialog", 0x0077cc);
+    assert_front(&mut page, 550., 340., "shade", 0x222222);
+    assert_eq!(page.eval("dialog.getBoundingClientRect().width"), "450");
+}
+
+#[test]
+fn max_height_limits_the_scrollable_member_of_a_column_dialog() {
+    let mut p = Page::new(
+        r#"<style>body{margin:0;overflow:hidden}
+      #panel{position:fixed;left:20px;top:30px;display:flex;flex-direction:column;
+      box-sizing:border-box;width:400px;max-height:300px;padding:10px}
+      #bar{height:40px;flex-shrink:0;background:#153050}
+      #pane{overflow-y:auto;background:#ffffff}
+      #message{height:500px}
+      #action{height:40px;background:#159548}</style>
+      <section id="panel"><div id="bar"></div>
+      <div id="pane"><div id="message"></div><div id="action"></div></div></section>"#,
+    );
+    assert_eq!(
+        p.eval("[panel.offsetHeight,bar.offsetHeight,pane.clientHeight,pane.scrollHeight].join()"),
+        "300,40,240,540"
+    );
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.app
+        .cur_tab_mut()
+        .scroll_at(vp, vp.x + 80., vp.y + 150., 0., 1000.);
+    p.app.render_and_present(&mut p.window);
+    assert_eq!(
+        p.eval("[pane.scrollTop, action.getBoundingClientRect().top, window.scrollY].join()"),
+        "300,280,0"
+    );
+    assert_front(&mut p, 80., 300., "action", 0x159548);
+    assert_front(&mut p, 80., 60., "bar", 0x153050);
+}
+#[test]
+fn column_shrink_grow_and_auto_margins_resolve_before_child_percentages() {
+    let mut p = Page::new(
+        r#"<style>
+       #stack{display:flex;flex-direction:column;height:300px;row-gap:10px}
+       #one,#two{height:200px;min-height:0}
+       #two{flex-shrink:2}
+       #middle{height:50%}
+       </style><main id="stack"><div id="one"></div><div id="two"><div id="middle"></div></div></main>"#,
+    );
+    assert_eq!(
+        p.eval("[one.offsetHeight,two.offsetHeight,middle.offsetHeight].join()"),
+        "163,127,63"
+    );
+    assert_eq!(p.eval("one.style.height='30px';two.style.flex='1 1 0px';[one.offsetHeight,two.offsetHeight,middle.offsetHeight].join()"),"30,260,130");
+    assert_eq!(p.eval("two.style.flex='0 0 20px'; two.style.marginTop='auto'; two.getBoundingClientRect().bottom===stack.getBoundingClientRect().bottom"),"true");
+}
+
+#[test]
+fn inline_intrinsic_width_keeps_collapsed_spaces_across_element_edges() {
+    let mut page = Page::new(
+        r#"<style>
+    .time {display:inline-block;font:16px Arial;white-space:nowrap;overflow:hidden}
+    </style><body>
+    <div class=time id=one>0:00 / 0:19</div>
+    <div class=time id=splitTime><span>0:00</span><span> / </span><span>0:19</span></div>
+    <div class=time id=nested>  <span> 0:00 </span> <span><span> / </span></span> <span>0:19  </span></div>
+    <div class=time id=separate><span>0:00</span><span> </span>/<span> </span>0:19</div>"#,
+    );
+    assert_eq!(page.eval(r#"var w=one.getBoundingClientRect().width;
+      [w>55,[splitTime,nested,separate].every(e=>Math.abs(e.getBoundingClientRect().width-w)<1)].join(',')"#),"true,true");
+}
+
+#[test]
+fn absolute_generated_content_is_outside_the_inline_flow() {
+    let mut page = Page::new(
+        r##"<style>
+        body{margin:0}
+        .tool{position:relative;display:block;box-sizing:border-box;overflow:hidden;width:40px;height:40px;line-height:40px;padding:0;border:0}
+        .tool::before{content:"";position:absolute;display:block;height:32px;width:32px;left:4px;top:4px}
+        .tool svg{display:block}
+        </style><button class=tool><svg id=icon width=40 height=40><rect width=40 height=40 fill="#22ab63"/></svg></button>"##,
+    );
+    assert_eq!(page.eval("icon.getBoundingClientRect().y"), "0");
+    page.app.render_and_present(&mut page.window);
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let index = (vp.y as usize + 16) * page.app.painter.width as usize + vp.x as usize + 17;
+    assert_eq!(page.app.painter.pixels[index] & 0xffffff, 0x22ab63);
+}
+
+#[test]
+fn canvas_cors_taint_propagates_until_a_real_bitmap_reset() {
+    use common::{response, server};
+    let (images, img_worker) = server(4, |req| {
+        let cors = if req.starts_with("GET /private ") {
+            ""
+        } else {
+            "Access-Control-Allow-Origin: *\r\n"
+        };
+        response(
+            "200 OK",
+            &format!("Cache-Control: no-store\r\nContent-Type: image/svg+xml\r\n{cors}"),
+            r##"<svg width="2" height="2"><rect width="2" height="2" fill="#ff0000"/></svg>"##,
+        )
+    });
+    let (url, worker) = server(3, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /redirect ") {
+            return response("302 Found", &format!("Location: {images}/red\r\n"), "");
+        }
+        response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            &format!(
+                r#"<!doctype html>
+        <img id="a" src="{images}/red"><img id="b" crossorigin="anonymous" src="{images}/red">
+        <img id="denied" crossorigin src="{images}/private"><img id="hop" src="/redirect">
+        <canvas width="2" height="2" id="dst"></canvas><canvas width="2" height="2" id="second"></canvas>
+        <canvas width="2" height="2" id="gl"></canvas>"#
+            ),
+        )
+    });
+    let mut page = Page::open(&url);
+    img_worker.join().unwrap();
+    worker.join().unwrap();
+    page.load();
+    assert_eq!(page.eval(r#"
+    var find=id=>document.getElementById(id), dst=find('dst'),ctx=dst.getContext('2d'),second=find('second'),
+        copy=second.getContext('2d'),gl=find('gl').getContext('webgl');
+    var probe=fn=>{try{fn();return 'ok'}catch(e){return e.name+':'+e.code}},pixel=c=>c.getImageData(0,0,1,1).data.join(',');
+    ['a','b','denied','hop'].map(n=>find(n).naturalWidth).join('|')"#),"2|2|0|2");
+    assert_eq!(
+        page.eval("ctx.drawImage(find('b'),0,0);pixel(ctx)"),
+        "255,0,0,255"
+    );
+    assert_eq!(page.eval(r#"
+        ctx.drawImage(find('a'),0,0);
+        copy.drawImage(dst,0,0);ctx.clearRect(0,0,2,2);
+        [()=>pixel(ctx),()=>dst.toDataURL(),()=>dst.toBlob(()=>{}),()=>pixel(copy),
+         ()=>gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,find('a')),
+         ()=>gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,second)].map(probe).join('|')
+    "#),["SecurityError:18";6].join("|"));
+    assert_eq!(
+        page.eval(
+            r#"
+        dst.setAttribute('width','2'); second.getAttributeNode('width').value='2';
+        [pixel(ctx),pixel(copy),ctx===dst.getContext('2d')].join('|')
+    "#
+        ),
+        "0,0,0,0|0,0,0,0|true"
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+        ctx.drawImage(find('hop'),0,0);var taint=probe(()=>pixel(ctx));
+        dst.removeAttribute('height');
+        [taint,dst.height,pixel(ctx)].join('|')
+    "#
+        ),
+        "SecurityError:18|150|0,0,0,0"
+    );
+}
+
+#[test]
+fn canvas_draw_image_resize_and_exports() {
+    let mut page = Page::new(r#"<!doctype html><canvas id="c" width="3" height="2"></canvas>"#);
+    assert_eq!(page.eval(r#"
+      var c=document.getElementById('c'),x=c.getContext('2d'), read=(x0,y)=>x.getImageData(x0,y,1,1).data.join(',');
+      [x===c.getContext('2d'),x instanceof CanvasRenderingContext2D,c.getContext('webgl')===null,x.canvas===c,
+        typeof document.body.getContext,x.imageSmoothingEnabled].join('|')
+    "#),"true|true|true|true|undefined|true");
+    assert_eq!(page.eval(r#"
+      var a=new Uint8ClampedArray([255,0,0,255,0,255,0,255,0,0,255,255]),src=new ImageData(a,3);
+      x.putImageData(src,0,0);
+      x.drawImage(c,0,0,2,1,1,0,2,1);
+      [src.width,src.height,src instanceof ImageData,src.data===a,x.createImageData(src).data instanceof Uint8ClampedArray,
+        read(1,0),read(2,0)].join('|')
+    "#),"3|1|true|true|true|255,0,0,255|0,255,0,255");
+    assert_eq!(page.eval(r#"
+      x.putImageData(src,0,1,3,1,-1,-1);var q=x.getImageData(3,2,-1,-1);
+      x.save();x.imageSmoothingEnabled=false;x.translate(0,1);x.drawImage(c,1,0,2,1,2,0,-2,1);x.restore();
+      [q.data.join(','),read(0,1),read(1,1),read(2,1),x.imageSmoothingEnabled].join('|')
+    "#),"0,0,255,255|255,0,0,255|0,255,0,255|0,0,255,255|true");
+    assert_eq!(page.eval(r#"
+        var err=fn=>{try{fn();return 'ok'}catch(e){return e.name}},
+          tmp=x.getImageData(2147483647,2147483647,2,2);
+        [err(()=>x.createImageData(0,2)),err(()=>x.getImageData(0,0,65536,65536)),err(()=>x.putImageData({},0,0)),
+        tmp.data[0],c.toDataURL().startsWith('data:image/png;base64,iVBOR')].join('|')
+    "#),"IndexSizeError|RangeError|TypeError|0|true");
+    assert_eq!(
+        page.eval(
+            r#"
+        var output='pending';c.toBlob(b=>{output=b.type+'|'+(b.size>20)});
+        c.width=0;[output,c.width,c.toDataURL()].join('|')
+    "#
+        ),
+        "pending|0|data:,"
+    );
+    page.app
+        .cur_tab_mut()
+        .js
+        .as_mut()
+        .unwrap()
+        .collect_garbage();
+    page.app.tick(&mut page.window);
+    assert_eq!(page.eval("output"), "image/png|true");
+    assert_eq!(page.eval("c.width=3; read(0,0)"), "0,0,0,0");
+}
+
+#[test]
+fn fullscreen_requires_trusted_input_and_keeps_an_exit_strip() {
+    let mut p = Page::new(
+        r##"<!doctype html>
+        <style>body{margin:0}#box{width:150px;height:40px;margin:10px;background:blue}
+          #box:fullscreen{background:#157349}#cover{position:fixed;z-index:50;inset:100px 0 0;background:red}</style>
+        <div style="height:80px;overflow:hidden"><div id="box"></div></div><div id="cover"></div>
+        <script>
+        var box=document.getElementById('box'), notices=[],outcomes=[];
+        document.addEventListener("fullscreenerror",e=>notices.push("err:"+e.target.id));
+        document.addEventListener("fullscreenchange",e=>notices.push(e.target.id+":"+document.fullscreen));
+        function start(){box.requestFullscreen().then(()=>outcomes.push('ok')).catch(e=>outcomes.push(e.name))}
+        box.onclick=start;
+        document.addEventListener("keydown",e=>{if(e.key==="f")start();e.preventDefault()});
+        </script>"##,
+    );
+    assert_eq!(p.eval("box.click();[navigator.userActivation.isActive,document.fullscreenEnabled,document.fullscreenElement===null].join('|')"),"false|true|true");
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    assert_eq!(p.eval("[outcomes,notices].join('|')"), "TypeError|err:box");
+    let y = p.app.chrome_layout.webpage_viewport.y + 20.;
+    for down in [true, false] {
+        let button = ferrum_platform::MouseButton::Left;
+        let modifiers = Modifiers::default();
+        p.app.handle_event(
+            if down {
+                WindowEvent::MouseDown {
+                    button,
+                    x: 30.,
+                    y,
+                    modifiers,
+                }
+            } else {
+                WindowEvent::MouseUp {
+                    button,
+                    x: 30.,
+                    y,
+                    modifiers,
+                }
+            },
+            &mut p.window,
+        );
+    }
+    p.frame();
+    assert!(p.app.is_fullscreen());
+    assert_eq!(p.eval("var r=box.getBoundingClientRect();[document.fullscreenElement===box,box.matches(':fullscreen'),r.left,r.top,r.width,r.height,innerWidth,innerHeight].join('|')"),"true|true|0|0|1000|728|1000|728");
+    assert_front(&mut p, 870., 519., "box", 0x157349);
+    assert_eq!(p.eval("start();[navigator.userActivation.hasBeenActive,navigator.userActivation.isActive].join('|')"),"true|false");
+    assert_eq!(p.eval("outcomes.join()"), "TypeError,ok,TypeError");
+    p.key(Key::Escape, 27, Modifiers::default(), None);
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    assert_eq!(p.eval("[notices.join(),document.fullscreenElement===null,box.matches(':fullscreen')].join('|')"),"err:box,box:true,err:box,box:false|true|false");
+    assert_front(&mut p, 30., 20., "box", 0x0000ff);
+    p.key(Key::Char('f'), 70, Modifiers::default(), None);
+    p.frame();
+    assert!(p.app.is_fullscreen());
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: ferrum_platform::MouseButton::Left,
+            x: 960.,
+            y: 14.,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    assert_eq!(p.eval("document.fullscreenElement===null"), "true");
+}
+
+#[test]
+fn fullscreen_exits_on_disconnect_blur_and_navigation_shortcuts() {
+    let mut p = Page::new(
+        r#"<body><div id="h"></div><script>
+        var h=document.getElementById('h'),s=h.attachShadow({mode:'open'}),f=document.createElement('div');s.appendChild(f);
+        window.addEventListener('keydown',e=>{if(e.key==='f')f.requestFullscreen()});
+    </script>"#,
+    );
+    p.key(Key::Char('f'), 70, Modifiers::default(), None);
+    p.frame();
+    assert!(p.app.is_fullscreen());
+    assert_eq!(p.eval("[document.fullscreenElement===h,s.fullscreenElement===f,h.matches(':fullscreen'),f.matches(':fullscreen')].join()"),"true,true,true,true");
+    p.eval("f.remove()");
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    p.eval("s.appendChild(f)");
+    p.key(Key::Char('f'), 70, Modifiers::default(), None);
+    p.frame();
+    assert!(p.app.is_fullscreen());
+    p.app
+        .handle_event(WindowEvent::FocusChanged(false), &mut p.window);
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    p.app
+        .handle_event(WindowEvent::FocusChanged(true), &mut p.window);
+    p.key(Key::F11, 122, Modifiers::default(), None);
+    p.frame();
+    assert!(p.app.is_fullscreen());
+    assert_eq!(p.eval("document.fullscreen"), "false");
+    p.key(
+        Key::Char('l'),
+        76,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+    assert_eq!(p.app.focus, ferrum_browser::ui::ActiveFocus::Omnibox);
+}
+
+#[test]
+fn fullscreen_policy_applies_before_the_first_script() {
+    let (url, job) = common::server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            common::response("204 No Content", "", "")
+        } else {
+            common::response(
+                "200 OK",
+                "Content-Type: text/html\r\nPermissions-Policy: camera=(), fullscreen=()\r\n",
+                "<body><script>var supported=document.fullscreenEnabled;document.onkeydown=()=>document.body.requestFullscreen()</script>",
+            )
+        }
+    });
+    let mut p = Page::open(&url);
+    job.join().unwrap();
+    assert_eq!(p.eval("supported"), "false");
+    p.key(Key::Char('f'), 70, Modifiers::default(), None);
+    p.frame();
+    assert!(!p.app.is_fullscreen());
+}
+
+#[test]
+fn fullscreen_notification_dimensions_are_current_during_callbacks() {
+    let mut p = Page::new(
+        r##"<!doctype html><style>body{margin:0}#screen{width:80vw;height:50vh}</style>
+        <div id="screen"></div><script>
+          var s=document.getElementById("screen"),sizes=[];
+          function record(k){sizes.push([k,innerWidth,innerHeight,s.offsetWidth,s.offsetHeight].join(':'))}
+          window.onresize=()=>record("resize");
+          document.onfullscreenchange=()=>record("change");
+          document.onkeydown=()=>s.requestFullscreen().then(()=>record("done"));
+        </script>"##,
+    );
+    p.frame();
+    assert_eq!(p.eval("s.offsetWidth"), "790");
+    p.key(Key::Char('f'), 70, Modifiers::default(), None);
+    p.frame();
+    assert_eq!(
+        p.eval("sizes.join('|')"),
+        "resize:1000:728:1000:728|done:1000:728:1000:728|change:1000:728:1000:728"
+    );
+    p.eval("sizes=[];document.exitFullscreen().then(()=>record('exit'))");
+    p.frame();
+    assert_eq!(
+        p.eval("sizes.join('|')"),
+        "resize:988:648:790:324|exit:988:648:790:324|change:988:648:790:324"
+    );
+}
+
+#[test]
+fn resize_observer_uses_current_frame_and_remeasures_descendants() {
+    let mut p = Page::new(
+        r#"<body style="margin:0">
+        <div id="box" style="width:100px;height:100px">
+        <div id="child" style="width:50%;height:10px"></div></div>"#,
+    );
+    p.eval(
+        r#"
+        var outer=document.querySelector('#box'), inner=document.querySelector('#child');
+        var seen=[], sizes=new ResizeObserver(entries=>{
+            seen.push(entries.map(e=>e.target.id+'='+e.contentRect.width).join(','));
+            if (entries[0].target===outer) inner.style.width='75%';
+        });
+        requestAnimationFrame(()=>{
+            sizes.observe(outer); sizes.observe(inner);
+            outer.style.width='240px';
+        });
+    "#,
+    );
+    // Read from the same rendering opportunity, without an intervening paint.
+    assert_eq!(p.eval("seen.join('/')"), "box=240,child=120/child=180");
+    p.frame();
+    assert_eq!(p.eval("seen.length"), "2");
+}
+
+#[test]
+fn resize_observer_defers_same_depth_and_reports_loop() {
+    let mut p = Page::new(r#"<div id="box" style="width:100px;height:20px"></div>"#);
+    p.eval(
+        r#"
+        var events=[], item=document.querySelector('#box');
+        window.addEventListener("error", e=>{
+            if(e instanceof ErrorEvent && e.message.includes("ResizeObserver")) {
+                events.push("deferred"); e.preventDefault();
+            }
+        });
+        var sizes=new ResizeObserver(([entry])=>{
+            events.push(entry.contentRect.width);
+            item.style.width="180px";
+        });
+        sizes.observe(item);
+    "#,
+    );
+    assert_eq!(p.eval("events.join()"), "100,deferred");
+    p.frame();
+    assert_eq!(p.eval("events.join()"), "100,deferred,180");
+}
+
+#[test]
+fn paint_reuses_fresh_geometry_only_until_inputs_change() {
+    use std::rc::Rc;
+    let mut page = Page::new(
+        r#"<style>#chip:hover{height:60px} #chip{height:20px}</style><div id="chip"></div>"#,
+    );
+    let id = page
+        .app
+        .cur_tab()
+        .doc()
+        .unwrap()
+        .get_element_by_id("chip")
+        .unwrap();
+    let mut fonts = ferrum_render::FontSystem::new();
+    let tab = page.app.cur_tab_mut();
+    let measure = |tab: &mut ferrum_browser::tab::Tab, width: u32| {
+        let js = tab.js.as_mut().unwrap();
+        let w=js.eval_script(&format!("document.getElementById('chip').style.width='{width}px'; document.getElementById('chip').offsetWidth")).unwrap();
+        assert_eq!(w.to_number(), width as f64);
+        let tree = js.view.layout.clone().unwrap();
+        tab.needs_style_and_layout = true;
+        tree
+    };
+    let fresh = measure(tab, 183);
+    tab.ensure_layout(&mut fonts);
+    assert!(Rc::ptr_eq(&fresh, tab.layout.as_ref().unwrap()));
+    assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&id].width, 183.);
+    let prev = measure(tab, 220);
+    tab.interaction.hovered.insert(id);
+    tab.ensure_layout(&mut fonts);
+    assert!(!Rc::ptr_eq(&prev, tab.layout.as_ref().unwrap()));
+    assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&id].height, 60.);
+    let prev = measure(tab, 205);
+    tab.js
+        .as_mut()
+        .unwrap()
+        .doc
+        .set_attribute(id, "style", "width:331px");
+    tab.ensure_layout(&mut fonts);
+    assert!(!Rc::ptr_eq(&prev, tab.layout.as_ref().unwrap()));
+    assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&id].width, 331.);
+    let prev = measure(tab, 110);
+    tab.set_viewport(640., 480., false);
+    tab.ensure_layout(&mut fonts);
+    assert!(!Rc::ptr_eq(&prev, tab.layout.as_ref().unwrap()));
+    assert_eq!(tab.layout.as_ref().unwrap().viewport_width, 640.);
+}
+
+#[test]
+fn scope_and_relational_selectors_track_live_dom_without_crossing_boundaries() {
+    let mut page = Page::new(
+        r#"
+        <style>.left{width:41px}.left:has(+ .right > .flag){width:88px}</style>
+        <main id="base"><div id="left" class="left"></div><div class="right"><b id="child"></b></div></main>"#,
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+        let base=document.querySelector('main'), x=base.firstElementChild;
+        let flags=[base.querySelector(':scope > div:has(+ .right b)')===x,
+            x.matches(':scope'),x.closest(':scope#base')===null,
+            base.querySelector(':scope > div:has(main b)')===null,x.offsetWidth];
+        child.className='flag';
+        flags.push(x.offsetWidth);
+        child.remove();
+        flags.push(x.offsetWidth);
+        for(const method of ['querySelector','querySelectorAll','matches','closest']){
+            try{x[method](':has(+)')}catch(e){flags.push(e.name)}
+        }
+        flags.join('|')
+    "#
+        ),
+        "true|true|true|true|41|88|41|SyntaxError|SyntaxError|SyntaxError|SyntaxError"
+    );
+}
+
+#[test]
+fn transformed_hit_bounds_and_layout_sizes_share_reference_box() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="port" style="position:absolute;left:20px;top:10px;overflow:hidden;width:64px;height:64px;border-radius:24px">
+            <div id="layer" style="height:32px;width:40px;transform-origin:0 0;scale:2;background:blue">
+                <div id="inner" style="position:absolute;top:10px;left:24px;background:red;width:12px;height:8px;transform-origin:0 0;transform:rotate(90deg)"></div>
+            </div>
+        </div><script>var inner=document.getElementById('inner'), layer=document.getElementById('layer');</script>"#,
+    );
+    assert_eq!(
+        p.eval(
+            r#"
+        var r=inner.getBoundingClientRect(), css=getComputedStyle(inner);
+        [r.left,r.top,r.width,r.height,inner.offsetWidth,inner.offsetHeight,
+        css.transform,css.transformOrigin].join('|')
+    "#
+        ),
+        "52|30|16|24|12|8|matrix(0, 1, -1, 0, 0, 0)|0px 0px"
+    );
+    assert_eq!(p.eval(r#"
+        [[60,38],[27,39],[77,38],[21,11],[91,38]].map(p=>document.elementFromPoint(p[0],p[1]).id).join(',')
+    "#), "inner,layer,layer,,");
+    assert_eq!(
+        p.eval(
+            r#"
+        inner.style.transform='scaleX(0)';
+        [inner.getBoundingClientRect().width,document.elementFromPoint(60,38).id].join('/')
+    "#
+        ),
+        "0/layer"
+    );
+}
+
+#[test]
+fn page_edits_move_in_clusters_and_expose_utf16_selection() {
+    let mut p = Page::new(r#"<input id="field">"#);
+    p.eval("var f=document.getElementById('field');f.focus()");
+    p.type_text("ае\u{308}👨‍👩‍👧‍👦🇷🇺👍🏽");
+    let normal = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..normal
+    };
+    assert_eq!(p.eval("f.selectionEnd"), "22");
+    p.key(Key::Left, 37, normal, None);
+    assert_eq!(p.eval("f.selectionEnd"), "18");
+    p.key(Key::Backspace, 8, normal, None);
+    assert_eq!(p.eval("f.selectionEnd + ':' + f.value"), "14:ае\u{308}👨‍👩‍👧‍👦👍🏽");
+    p.key(Key::Left, 37, shift, None);
+    assert_eq!(p.eval("f.selectionStart + ':' + f.selectionEnd"), "3:14");
+    p.key(Key::Delete, 46, normal, None);
+    p.key(Key::Backspace, 8, normal, None);
+    assert_eq!(p.eval("f.value + ':' + f.selectionEnd"), "а👍🏽:1");
+    p.key(Key::Delete, 46, normal, None);
+    assert_eq!(p.eval("f.value"), "а");
+    p.type_text(" бета-слово 42");
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..normal
+    };
+    p.key(Key::Backspace, 8, ctrl, None);
+    assert_eq!(p.eval("f.value"), "а бета-слово ");
+    p.key(Key::Left, 37, ctrl, None);
+    assert_eq!(p.eval("f.selectionStart"), "7");
+}
+
+#[test]
+fn address_bar_selects_entire_clusters_and_words() {
+    let mut bar = ferrum_browser::ui::TextInput::default();
+    bar.set_text("поиск: е\u{308}👨‍👩‍👧‍👦");
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    bar.handle_key(Key::Left, shift);
+    assert_eq!(bar.selected_text().as_deref(), Some("👨‍👩‍👧‍👦"));
+    bar.handle_key(Key::Backspace, Modifiers::default());
+    bar.handle_key(Key::Left, shift);
+    assert_eq!(bar.selected_text().as_deref(), Some("е\u{308}"));
+    bar.insert_str("пример");
+    bar.handle_key(
+        Key::Left,
+        Modifiers {
+            ctrl: true,
+            ..shift
+        },
+    );
+    assert_eq!(bar.selected_text().as_deref(), Some("пример"));
+}
+
+#[test]
+fn relative_effects_follow_flex_alignment_without_shifting_the_next_item() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="bar" style="display:flex;width:200px;height:60px;align-items:center">
+          <a id="a" style="position:relative;left:5%;top:6px;width:60px;height:20px">
+            <b id="b" style="position:absolute;left:3px;top:2px;width:11px;height:9px;background:red"></b>
+            <i id="pin" style="position:fixed;left:96px;top:1px;width:10px;height:10px"></i>
+          </a>
+          <div id="c" style="width:50px;height:20px;transform:translate(4px,-3px)"></div>
+          <div id="d" style="width:40px;height:20px"></div>
+        </div><div id="below" style="height:10px"></div>"#,
+    );
+    assert_eq!(p.eval(r#"
+        function pos(id){let r=document.getElementById(id).getBoundingClientRect();return [r.left,r.top].join(':')}
+        ['a','b','pin','c','d','below'].map(pos).join('/')
+    "#),"10:26/13:28/96:1/64:17/110:20/0:60");
+    assert_eq!(p.eval("document.elementFromPoint(15,30).id"), "b");
+    assert_eq!(p.eval("document.elementFromPoint(15,22).id"), "bar");
+}
+
+#[test]
+fn relative_inline_offsets_accumulate_on_text_and_atomic_children() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;font:16px/24px Arial">
+    <div><span id="plain">a</span><span id="a" style="position:relative;top:8px;left:10px"><span id="b" style="position:relative;top:-2px">b</span><img id="img" width="12" height="10"></span><span id="tail">c</span></div>
+    <div id="next">next</div>"#,
+    );
+    assert_eq!(p.eval(r#"
+        function rect(s){return document.getElementById(s).getBoundingClientRect()}
+        const before=rect('img'),tail=rect('tail'),next=rect('next');
+        const offset=rect('b').top-rect('plain').top;
+        document.getElementById('a').style.position='static';
+        [offset, before.x-rect('img').x,before.y-rect('img').y,tail.x-rect('tail').x,next.y-rect('next').y].join('|')
+    "#),"6|10|8|0|0");
+}
+
+impl Page {
+    fn hover(&mut self, x: f32, y: f32) {
+        let vp = self.app.chrome_layout.webpage_viewport;
+        self.app.handle_event(
+            WindowEvent::MouseMove {
+                x: vp.x + x,
+                y: vp.y + y,
+                modifiers: Modifiers::default(),
+            },
+            &mut self.window,
+        );
+        self.frame();
+    }
+}
+
+#[test]
+fn pointer_boundaries_preserve_containers_and_update_dom_queries_before_callbacks() {
+    let mut page = Page::new(
+        r##"<!doctype html>
+    <style>body{margin:0}#outer{display:flex;width:240px}#outer>div{width:120px;height:48px}</style>
+    <div id="outer"><div id="one"></div><div id="two"></div></div>
+    <script>
+      var items=[], box=document.getElementById("outer"), inherited=[], hoverState=[];
+      box.onmouseenter=function(e){inherited.push("enter:"+e.target.id)};
+      box.onmouseleave=function(e){inherited.push("leave:"+e.target.id)};
+      for (let name of ["pointerenter","pointerleave","pointerover","pointerout",
+                        "mouseenter","mouseleave","mouseover","mouseout","pointermove","mousemove"]) {
+         document.addEventListener(name,function(e){
+            if(!e.target.id)return;
+            items.push([e.type,e.target.id,e.relatedTarget?.id ?? "-",+e.bubbles,+e.composed].join(":"));
+            if(name==="mouseover"){
+               hoverState.push([document.querySelector("#outer > :hover")?.id,
+                 e.target.closest("#outer:hover")===box,box.matches(":hover"),
+                 document.querySelectorAll("#outer :hover").length].join(":"));
+            }
+         },true);
+      }
+    </script>"##,
+    );
+    page.hover(55., 20.);
+    assert_eq!(page.eval("hoverState.join()"), "one:true:true:1");
+    page.eval("items.length=0");
+    page.hover(155., 20.);
+    assert_eq!(
+        page.eval("items.join(',')"),
+        concat!(
+            "pointerout:one:two:1:1,pointerleave:one:two:0:0,pointerover:two:one:1:1,pointerenter:two:one:0:0,",
+            "mouseout:one:two:1:1,mouseleave:one:two:0:0,mouseover:two:one:1:1,mouseenter:two:one:0:0,",
+            "pointermove:two:-:1:1,mousemove:two:-:1:1"
+        )
+    );
+    assert_eq!(
+        page.eval("hoverState.join()"),
+        "one:true:true:1,two:true:true:1"
+    );
+    page.hover(165., 20.);
+    assert_eq!(page.eval("inherited.join()"), "enter:outer");
+    // Crossing the address bar and exiting the window must yield one leave.
+    page.hover(160., -50.);
+    page.hover(-1., -120.);
+    assert_eq!(page.eval("inherited.join()"), "enter:outer,leave:outer");
+    assert_eq!(page.eval("document.querySelector(':hover')"), "null");
+}
+
+#[test]
+fn stationary_pointer_retargets_after_scrolling_without_extra_motion() {
+    let mut page = Page::new(
+        r#"<!doctype html>
+    <style>body{margin:0;height:2000px}div{height:100px}</style>
+    <div id="a"></div><div id="b"></div>
+    <script>var order=[];
+        document.onmouseover=e=>order.push(e.target.id);
+        document.onmousemove=()=>order.push('move');
+    </script>"#,
+    );
+    page.hover(70., 40.);
+    page.app.cur_tab_mut().scroll_by(0., 100.);
+    page.frame();
+    assert_eq!(page.eval("order.join()"), "a,move,b");
+    assert_eq!(page.eval("document.querySelector('div:hover').id"), "b");
+}
+
+#[test]
+fn canceled_pointerdown_suppresses_compatibility_buttons_but_keeps_click_and_boundaries() {
+    use ferrum_platform::MouseButton;
+    let mut page = Page::new(
+        r#"<!doctype html><style>body{margin:0}div{height:80px}</style>
+    <div id="box" tabindex="0"></div>
+    <script>
+      var result=[], el=document.getElementById('box');
+      for (let k of ['pointerdown','mousedown','mousemove','pointermove','mouseup','pointerup','click','mouseout']){
+        el.addEventListener(k,e=>{
+           if(k==='pointerdown')e.preventDefault();
+           result.push([e.type,+el.matches(':active'),e.button,e.buttons,e.pressure].join('/'))
+        })
+      }
+    </script>"#,
+    );
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 55., vp.y + 24.);
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    for event in [
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+        WindowEvent::MouseMove {
+            x: x + 3.,
+            y,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            x: x + 3.,
+            y,
+            button,
+            modifiers,
+        },
+    ] {
+        page.app.handle_event(event, &mut page.window);
+    }
+    page.hover(61., 125.);
+    assert_eq!(
+        page.eval("result.join(',')"),
+        "pointerdown/1/0/1/0.5,pointermove/1/-1/1/0.5,pointerup/0/0/0/0,click/0/0/0/0,mouseout/0/0/0/"
+    );
+}
+
+#[test]
+fn querying_dynamic_pseudo_classes_never_exposes_visited_urls() {
+    let mut page =
+        Page::new(r#"<!doctype html><a href="/private" id="link">link</a><input id="field">"#);
+    page.app
+        .cur_tab_mut()
+        .js
+        .as_mut()
+        .unwrap()
+        .view
+        .sources
+        .interaction
+        .visited_hrefs
+        .insert("/private".to_owned());
+    assert_eq!(
+        page.eval(
+            r#"document.getElementById('field').focus();
+        [document.querySelector(':visited'),document.querySelector('a:link').id,
+         document.querySelector(':focus').id,document.body.matches(':focus-within')].join(',')"#
+        ),
+        ",link,field,true"
+    );
+}
+
+#[test]
+fn legacy_box_orientation_does_not_override_modern_flex_or_trigger_clamping() {
+    let mut p = Page::new(
+        r#"<!doctype html>
+    <style>
+        body {margin:0}
+        .rating {display:flex;align-items:center;height:20px;font:14px/16px Arial}
+        .rating>span{display:inline-flex;align-items:center;gap:3px;}
+        .rating span{-webkit-box-orient:vertical}
+        .icon {height:14px;width:14px;background:orange;}
+        #modern,#legacy,#plain{width:90px;font:14px/20px Arial;-webkit-box-orient:vertical;-webkit-line-clamp:1}
+        #modern{display:-webkit-box;display:flex}
+        #legacy{display:-webkit-box}
+        #plain{display:inline-flex}
+        i{display:block;width:32px;height:18px}
+    </style>
+    <div class="rating"><span id="score"><span class="icon"></span>4.9</span></div>
+    <div id="modern"><i></i><i></i></div>
+    <div id="legacy">alpha beta gamma delta</div>
+    <span id="plain"><i></i><i></i></span>
+    "#,
+    );
+    assert_eq!(
+        p.eval(
+            r#"
+       function row(id){
+          let el=document.getElementById(id);
+          let a=el.firstChild.getBoundingClientRect(), b=el.lastChild.getBoundingClientRect();
+          return a.y==b.y && a.right<=b.x;
+       }
+       [row('modern'),row('plain'),document.getElementById('legacy').offsetHeight,
+        document.getElementById('score').offsetHeight<=20].join('|')
+    "#
+        ),
+        "true|true|20|true"
+    );
+}
+
+#[test]
+fn cyclic_replaced_width_can_shrink_without_losing_its_max_content_ratio() {
+    let mut p = Page::new(
+        r#"<!doctype html>
+    <style>
+      body{margin:0}
+      .row {display:flex;width:600px}
+      .brand {display:flex;align-items:center;margin-right:20px}
+      .rest {width:100%;min-width:0}
+      svg {display:block;width:100%;height:40px}
+      #constrained svg {min-height:38px}
+    </style>
+    <div class="row"><div class="brand"><div><svg width="200" height="40"></svg></div></div><div class="rest"></div></div>
+    <div id="constrained" class="row"><div class="brand"><div><svg width="200" height="40"></svg></div></div><div class="rest"></div></div>
+    "#,
+    );
+    // 220px + 600px. Shrink weights exclude the 20px non-shrinkable margin.
+    assert_eq!(
+        p.eval("Array.from(document.querySelectorAll('svg,.rest')).map(el=>el.offsetWidth).join()"),
+        "145,435,190,390"
+    );
+}
+
+#[test]
+fn container_queries_use_content_boxes_and_update_on_element_resize() {
+    let mut page = Page::new(
+        r#"<!doctype html><style>
+        #card {container: Product / inline-size; width:264px; padding:16px;
+            border: 4px solid; box-sizing:border-box; font-size:14px;}
+        #badge{width:10px;height:20px}
+        @container product (width>0px){#badge{height:1px}}
+        @container Product (15em <= width < 18em) {
+            #badge {width:calc(50cqi - 4px)}
+        }
+        @media (min-width:900px) {
+            @container (min-inline-size: 250px) {#badge{width:75cqw}}
+        }
+    </style><div id="card"><div id="badge"></div></div>"#,
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+       const card=document.getElementById('card'), badge=document.getElementById('badge');
+       function sizes(){return [badge.offsetWidth,badge.offsetHeight].join('/')}
+       [getComputedStyle(card).containerName,getComputedStyle(card).containerType,sizes()].join()
+    "#
+        ),
+        "Product,inline-size,108/20"
+    );
+    assert_eq!(page.eval("card.style.width='360px';sizes()"), "240/20");
+    page.frame();
+    let tab = page.app.cur_tab();
+    let id = tab.doc().unwrap().get_element_by_id("badge").unwrap();
+    assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&id].width, 240.);
+    assert_eq!(page.eval("card.style.width='180px';sizes()"), "10/20");
+}
+
+#[test]
+fn nested_containers_choose_independent_axes_and_keep_named_queries_scoped() {
+    let mut page = Page::new(
+        r#"<!doctype html><style>
+        #outer{width:420px;height:240px; container:major / size}
+        #inner{width:80px;container-type:inline-size;--variant:large}
+        #inner div{width:1px;height:1px}
+        @container major (width>400px) and (orientation:landscape) {#inner{width:200px}}
+        @container (width>350px){#inner div{width:500px}}
+        @container (height:240px) and (width:420px) {
+           @container (160px < inline-size) {
+               #inner div{width:50cqmin;height:50cqmax}
+           }
+        }
+        @container style(--variant: large) {#inner #extra {width:25cqw}}
+        @container (aspect-ratio >= 7 / 4) {#inner #extra {height:25cqb}}
+    </style><div id="outer"><div id="inner"><div id="part"></div><div id="extra"></div></div></div>"#,
+    );
+    assert_eq!(page.eval(r#"
+        let list=()=>Array.from(document.querySelectorAll('#inner div')).map(e=>e.offsetWidth+'x'+e.offsetHeight).join();
+        list()
+    "#),"100x120,50x60");
+    assert_eq!(
+        page.eval("document.getElementById('inner').style.setProperty('--variant','small');list()"),
+        "100x120,100x60"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('outer').style.width='390px';list()"),
+        "1x1,1x1"
+    );
+}
+
+#[test]
+fn container_units_fallback_and_invalid_query_rules_do_not_leak() {
+    let mut page = Page::new(
+        r#"<!doctype html><style>
+        #a{container-type:size;width:200px}
+        #b{width:30px;height:50px}
+        #c{width:25cqi;height:25cqh}
+        @container missing not (width < 0px){#b{width:44px}}
+        @container not (width > garbage){#b{width:45px}}
+        @container (width >= 1px) and (width < 900px) or (height > 0) { #b{width:47px} }
+        @container (width>=300px) or ((width = 200px) and (max-height:0px)) { #b{height:66px} }
+    </style><div id="a"><div id="b"></div></div><div id="c"></div>"#,
+    );
+    assert_eq!(page.eval(r#"
+        let outer=document.getElementById('a'), child=document.getElementById('b'), other=document.getElementById('c');
+        [outer.offsetHeight,child.offsetWidth,child.offsetHeight,other.offsetWidth===Math.round(innerWidth/4),other.offsetHeight===Math.round(innerHeight/4)].join()
+    "#),"0,30,66,true,true");
+}
+
+#[test]
+fn tight_text_fields_keep_descenders_and_match_centered_hit_testing() {
+    let page = Page::new(
+        r#"<!doctype html><style>
+        input,textarea{display:block; width:260px; margin:0; padding:10px 0; border:0;
+        background:white; color:black; font:italic bold 24px/24px Arial;
+        letter-spacing:2px; text-align:center; box-sizing:content-box}
+        textarea{height:24px}input{height:48px}
+        </style><textarea id=q>gyp</textarea><input id=t value="gyp">"#,
+    );
+    let tab = page.app.cur_tab();
+    let doc = tab.doc().unwrap();
+    let layout = tab.layout.as_ref().unwrap();
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let mut ink = Vec::new();
+    for name in ["q", "t"] {
+        let id = doc.get_element_by_id(name).unwrap();
+        let r = layout.node_bounds[&id];
+        let (mut count, mut left, mut right) = (0usize, usize::MAX, 0);
+        for y in 0..r.height as usize {
+            for x in 0..r.width as usize {
+                let pos = (y + (r.y + vp.y) as usize) * page.app.painter.width as usize
+                    + x
+                    + (r.x + vp.x) as usize;
+                if page.app.painter.pixels[pos] & 0xff < 150 {
+                    count += 1;
+                    left = left.min(x);
+                    right = right.max(x);
+                }
+            }
+        }
+        assert!(
+            count > 50 && (left + right).abs_diff(r.width as usize) < 14,
+            "{name}: {count} {left}..{right} {r:?}"
+        );
+        let mut fonts = ferrum_render::FontSystem::new();
+        for (x, expected) in [
+            (left as f32 - 5., 0),
+            (r.width / 2., 1),
+            (right as f32 + 6., 3),
+        ] {
+            let actual = ferrum_layout::text_control_offset(
+                layout,
+                &mut fonts,
+                id,
+                doc.as_element(id).unwrap(),
+                (x, 12.),
+                1.,
+                false,
+            )
+            .unwrap();
+            if expected == 1 {
+                assert!((1..=2).contains(&actual));
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+        ink.push(count);
+    }
+    assert!(
+        ink[0].abs_diff(ink[1]) < 5,
+        "ink lost at a tight baseline: {ink:?}"
+    );
+}
+
+#[test]
+fn delayed_positioning_preserves_tree_order_for_paint_and_hit_testing() {
+    let mut page = Page::new(
+        r#"<!doctype html><style>
+      body{margin:0} section{width:300px;height:110px}
+      #art{background:#204376;position:fixed;left:0;top:0;order:9}
+      #query{background:#e7f2f3;position:relative}
+      </style><section id="art"></section><section id="query"></section>"#,
+    );
+    assert_front(&mut page, 30., 30., "query", 0xe7f2f3);
+    page.eval("document.body.appendChild(document.querySelector('#art'))");
+    assert_front(&mut page, 30., 30., "art", 0x204376);
+    page.eval("document.body.style.display='flex';document.querySelector('#query').style.order=1");
+    assert_front(&mut page, 30., 30., "query", 0xe7f2f3);
+    page.eval("document.querySelector('#art').style.zIndex=1");
+    assert_front(&mut page, 30., 30., "art", 0x204376);
+}
+
+fn local_pixel(p: &Page, node_id: &str, x: f32, y: f32) -> u32 {
+    let tab = p.app.cur_tab();
+    let id = tab.doc().unwrap().get_element_by_id(node_id).unwrap();
+    let b = tab.layout.as_ref().unwrap().node_bounds[&id];
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let offset =
+        (b.y + vp.y + y) as usize * p.app.painter.width as usize + (b.x + vp.x + x) as usize;
+    p.app.painter.pixels[offset] & 0xffffff
+}
+
+#[test]
+fn svg_presentation_opacity_participates_in_the_css_cascade() {
+    let p = Page::new(
+        r##"<style>body{background:#000}#solid {opacity:1}</style>
+        <svg width="90" height="32" viewBox="0 0 90 32" id="icon" fill="#fff">
+          <path opacity=".5" d="M0 0H30V32H0Z"/>
+          <path opacity=".5" id="solid" d="M30 0H60V32H30Z"/>
+          <path opacity=".5" style="opacity:25%" d="M60 0H90V32H60Z"/>
+        </svg>"##,
+    );
+    let [half, solid, quarter] = [15., 45., 75.].map(|x| local_pixel(&p, "icon", x, 16.));
+    assert!((126..=129).contains(&(half & 255)), "{half:06x}");
+    assert_eq!(solid, 0xffffff);
+    assert!((62..=65).contains(&(quarter & 255)), "{quarter:06x}");
+}
+
+#[test]
+fn simple_button_text_is_centered_even_with_excess_leading() {
+    let p = Page::new(
+        r#"<style>button{display:block;background:black;color:white;border:0;padding:0;
+        width:140px;height:44px;font:600 15px/44px 'Segoe UI'}</style>
+        <button id="a">Найти</button>
+        <button id="b" style="line-height:62px">Найти</button>
+        <button id="c" style="line-height:12px">Найти</button>"#,
+    );
+    for id in ["a", "b", "c"] {
+        let ink = (0..44)
+            .filter(|y| (16..124).any(|x| local_pixel(&p, id, x as f32, *y as f32) & 255 > 70))
+            .collect::<Vec<_>>();
+        assert!(ink.len() >= 7, "{id}: {ink:?}");
+        assert!(
+            (ink[0] + ink[ink.len() - 1] - 43i32).abs() <= 6,
+            "{id}: {ink:?}"
+        );
+    }
+}
+
+#[test]
+fn placeholder_cascade_and_live_value_state_match_pixels_after_native_editing() {
+    let mut p = Page::new(
+        r#"<style>
+        input {--tint:lime;background:black;color:white;border:none;border-radius:0;padding:0;
+        height:40px;width:220px;font:20px Arial}
+        input:placeholder-shown {color:blue}
+        input::placeholder {color:var(--tint);opacity:50%}
+        textarea::-webkit-input-placeholder {--ink:red;color:var(--ink)}
+        </style><input id="q" placeholder="HHH"><textarea id="b" placeholder="x"></textarea>"#,
+    );
+    let state = "q.matches(':placeholder-shown')+'|'+getComputedStyle(q).color";
+    p.eval("var q = document.getElementById('q');var hint=getComputedStyle(q,'::placeholder')");
+    assert_eq!(p.eval(state), "true|rgb(0, 0, 255)");
+    assert_eq!(p.eval("hint.color+'|'+hint.opacity"), "rgb(0, 255, 0)|0.5");
+    assert_eq!(
+        p.eval("getComputedStyle(document.getElementById('b'),'::placeholder').color"),
+        "rgb(255, 0, 0)"
+    );
+    let max = (6..34)
+        .flat_map(|y| (0..130).map(move |x| (x, y)))
+        .map(|(x, y)| local_pixel(&p, "q", x as f32, y as f32))
+        .max()
+        .unwrap();
+    assert_eq!(max & 0xff00ff, 0, "{max:06x}");
+    assert!((118..=129).contains(&(max >> 8)), "{max:06x}");
+    p.eval("var seen=[];q.addEventListener('input',()=>seen.push(getComputedStyle(q).color));q.focus()");
+    p.type_text("x");
+    assert_eq!(p.eval(state), "false|rgb(255, 255, 255)");
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(p.eval(state), "true|rgb(0, 0, 255)");
+    assert_eq!(
+        p.eval("seen.join('|')"),
+        "rgb(255, 255, 255)|rgb(0, 0, 255)"
+    );
+    assert_eq!(
+        p.eval("q.value='a';getComputedStyle(q).color"),
+        "rgb(255, 255, 255)"
+    );
+    assert_eq!(
+        p.eval("q.setRangeText('',0,1);getComputedStyle(q).color"),
+        "rgb(0, 0, 255)"
+    );
+    assert_eq!(
+        p.eval("q.style.setProperty('--tint','blue');hint.color"),
+        "rgb(0, 0, 255)"
+    );
+}
+
+fn click_node(p: &mut Page, name: &str) {
+    let tab = p.app.cur_tab();
+    let id = tab.doc().unwrap().get_element_by_id(name).unwrap();
+    let b = tab.layout.as_ref().unwrap().node_bounds[&id];
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (b.x + b.width / 2. + vp.x, b.y + b.height / 2. + vp.y);
+    let modifiers = Modifiers::default();
+    let button = ferrum_platform::MouseButton::Left;
+    for event in [
+        WindowEvent::MouseMove { x, y, modifiers },
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+    ] {
+        p.app.handle_event(event, &mut p.window);
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+    }
+}
+
+fn with_search(template: &str, scripting: bool) -> Page {
+    let mut p = Page::open("about:blank");
+    p.app.storage.settings.search_template = template.to_owned();
+    p.app.storage.settings.js_enabled = scripting;
+    p.app
+        .open_new_tab(ferrum_net::Url::parse("about:home").unwrap(), true);
+    p.load();
+    p
+}
+
+#[test]
+fn start_page_preserves_ordered_get_fields_and_accepts_native_enter_without_js() {
+    for scripting in [false, true] {
+        let (base, received) = common::server(1, |req| {
+            assert!(
+                req.starts_with(
+                    "GET /results?lang=ru&q=%D1%91+%2B%26a&src=a%26b&lang=fr HTTP/1.1\r\n"
+                ),
+                "{req}"
+            );
+            assert!(!req.to_ascii_lowercase().contains("\r\nreferer:"));
+            common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<title>Результаты</title>",
+            )
+        });
+        let template = format!("{base}/results?lang=ru&q={{query}}&src=a%26b&lang=fr");
+        let mut p = with_search(&template, scripting);
+        click_node(&mut p, "term");
+        p.type_text("ё +&a");
+        if scripting {
+            click_node(&mut p, "go");
+        } else {
+            p.key(Key::Enter, 13, Modifiers::default(), None);
+        }
+        p.load();
+        assert_eq!(
+            p.app.cur_tab().title,
+            "Результаты",
+            "{}",
+            p.app.cur_tab().url
+        );
+        received.join().unwrap();
+    }
+}
+
+#[test]
+fn path_template_keeps_search_text_in_one_component() {
+    let (base, received) = common::server(1, |req| {
+        assert!(
+            req.starts_with("GET /term/a%2Fb+%23%3F?lang=ru HTTP/1.1\r\n"),
+            "{req}"
+        );
+        common::response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            "<title>Results</title>",
+        )
+    });
+    let template = format!("{base}/term/{{query}}?lang=ru");
+    let mut p = with_search(&template, true);
+    click_node(&mut p, "term");
+    p.type_text("a/b #?");
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    p.load();
+    assert_eq!(p.app.cur_tab().title, "Results", "{}", p.app.cur_tab().url);
+    received.join().unwrap();
+    let p = with_search(&template, false);
+    assert!(
+        p.app
+            .cur_tab()
+            .doc()
+            .unwrap()
+            .get_element_by_id("term")
+            .is_none()
+    );
+}
+
+#[test]
+fn start_and_address_bar_reject_unusable_or_unsafe_search_providers() {
+    for template in [
+        "javascript:void('{query}')",
+        "file:///cache/{query}",
+        "https://{query}.test/",
+        "https://login:password@search.test/?q={query}",
+        "https://search.test/without",
+        "https://search.test/?q={query}&q={query}",
+        "https://search.test/\n?q={query}",
+    ] {
+        assert_eq!(
+            ferrum_net::Url::from_user_input("my query", template).to_string(),
+            "about:invalid-url",
+            "{template}"
+        );
+        let p = with_search(template, true);
+        let d = p.app.cur_tab().doc().unwrap();
+        for tag in ["form", "script"] {
+            assert!(
+                d.get_elements_by_tag_name(d.root(), tag).is_empty(),
+                "{template}"
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_menu_updates_new_tabs_and_returns_to_custom_search_without_network() {
+    use ferrum_browser::ui::MenuPage;
+    let custom = "https://lookup.test/find?q={query}";
+    let mut p = with_search(custom, true);
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let ctrl_shift = Modifiers {
+        shift: true,
+        ..ctrl
+    };
+    let none = Modifiers::default();
+    fn provider(p: &Page) -> String {
+        let doc = p.app.cur_tab().doc().unwrap();
+        doc.get_attribute(doc.get_element_by_id("term").unwrap(), "placeholder")
+            .unwrap()
+    }
+    assert_eq!(provider(&p), "Поиск в lookup.test");
+    p.key(Key::Char(','), 188, ctrl, None);
+    assert_eq!(
+        p.app.context_menu.as_ref().unwrap().page,
+        Some(MenuPage::Preferences)
+    );
+    p.key(Key::Right, 39, none, None);
+    p.key(Key::Down, 40, none, None);
+    p.key(Key::Enter, 13, none, None);
+    p.load();
+    assert_eq!(provider(&p), "Поиск в Google");
+    assert_eq!(
+        p.app.storage.settings.search_template,
+        "https://www.google.com/search?q={query}"
+    );
+    p.key(Key::Right, 39, none, None);
+    p.key(Key::End, 35, none, None);
+    p.key(Key::Enter, 13, none, None);
+    p.load();
+    assert_eq!(provider(&p), "Поиск в lookup.test");
+    p.key(Key::Escape, 27, none, None);
+    let h = p.app.chrome_layout.webpage_viewport.height;
+    p.key(Key::Char('b'), 66, ctrl_shift, None);
+    p.load();
+    assert!(!p.app.storage.settings.show_bookmark_bar);
+    assert_eq!(p.app.chrome_layout.webpage_viewport.height, h + 30.);
+    assert!(p.app.chrome_layout.bookmark_chips.is_empty());
+    assert!(p.app.context_menu.is_none());
+    p.key(Key::Char('o'), 79, ctrl_shift, None);
+    p.load();
+    assert_eq!(p.app.cur_tab().url.to_string(), "about:bookmarks");
+    p.key(Key::Char(','), 188, ctrl, None);
+    for _ in 0..3 {
+        p.key(Key::Down, 40, none, None);
+    }
+    p.key(Key::Enter, 13, none, None);
+    assert!(!p.app.storage.settings.js_enabled);
+    p.key(Key::Escape, 27, none, None);
+    p.key(Key::Char('t'), 84, ctrl, None);
+    p.load();
+    assert!(!p.app.cur_tab().js_enabled);
+    assert_eq!(provider(&p), "Поиск в lookup.test");
+}
+
+#[test]
+fn menu_owns_keyboard_and_mouse_even_when_actions_close_it() {
+    use ferrum_browser::ui::{BrowserCommand, ContextMenuAction, MenuPage};
+    let mut p = Page::new(
+        r#"<input id="q"><script>
+    var received=[];document.getElementById('q').focus();
+    for(const ev of ['mouseup','mousedown','click','keydown','keyup','wheel']) {
+        document.addEventListener(ev,(e)=>received.push(ev))
+    }
+    </script>"#,
+    );
+    let none = Modifiers::default();
+    let ctrl = Modifiers { ctrl: true, ..none };
+    p.key(Key::Char(','), 188, ctrl, None);
+    p.key(Key::Unknown(0x11), 17, ctrl, None);
+    assert_eq!(
+        p.app.context_menu.as_ref().unwrap().page,
+        Some(MenuPage::Preferences)
+    );
+    p.key(Key::Char(','), 188, ctrl, None);
+    assert!(p.app.context_menu.is_none());
+    p.key(Key::F10, 121, none, None);
+    p.key(Key::Down, 40, none, None);
+    p.key(Key::Char('x'), 88, none, Some('x'));
+    p.key(Key::Escape, 27, none, None);
+    assert!(p.app.context_menu.is_none());
+    assert_eq!(
+        p.eval("received.join(',')+'|'+document.getElementById('q').value"),
+        "|"
+    );
+    fn click(p: &mut Page, area: ferrum_layout::Rect) {
+        let (x, y) = (area.x + area.width / 2., area.y + area.height / 2.);
+        let modifiers = Modifiers::default();
+        let button = ferrum_platform::MouseButton::Left;
+        for event in [
+            WindowEvent::MouseMove { x, y, modifiers },
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+        ] {
+            p.app.handle_event(event, &mut p.window);
+            p.app.tick(&mut p.window);
+            p.app.render_and_present(&mut p.window);
+        }
+    }
+    let more = p.app.chrome_layout.menu_btn;
+    click(&mut p, more);
+    assert_eq!(
+        p.app.context_menu.as_ref().unwrap().page,
+        Some(MenuPage::Main)
+    );
+    for target in [
+        BrowserCommand::Show(MenuPage::Preferences),
+        BrowserCommand::BookmarkBar,
+    ] {
+        let area = p
+            .app
+            .chrome_layout
+            .context_menu_rows
+            .iter()
+            .find(|(_, a)| *a == ContextMenuAction::Browser(target))
+            .unwrap()
+            .0;
+        click(&mut p, area);
+    }
+    assert!(!p.app.storage.settings.show_bookmark_bar);
+    click(
+        &mut p,
+        ferrum_layout::Rect {
+            x: 26.,
+            y: 290.,
+            width: 4.,
+            height: 4.,
+        },
+    );
+    assert!(p.app.context_menu.is_none());
+    assert_eq!(p.eval("received.join(',')"), "");
+    p.key(Key::Char('a'), 65, none, Some('a'));
+    assert_eq!(p.eval("document.getElementById('q').value"), "a");
+    assert_eq!(p.eval("received.join(',')"), "keydown,keyup");
+}
+
+#[test]
+fn toolbar_controls_and_menus_remain_accessible_at_small_window_sizes() {
+    for width in [480, 549, 550, 679, 680, 759, 760, 1320] {
+        let mut p = Page {
+            app: BrowserApp::new_isolated(width, 360, Some("about:home")),
+            window: PlatformWindow::new_headless(WindowConfig {
+                width,
+                height: 360,
+                ..Default::default()
+            }),
+        };
+        p.load();
+        p.key(Key::F10, 121, Modifiers::default(), None);
+        p.load();
+        let cl = &p.app.chrome_layout;
+        let mut end = 0.;
+        for r in [
+            cl.back_btn,
+            cl.fwd_btn,
+            cl.reload_btn,
+            cl.home_btn,
+            cl.omnibox_rect,
+            cl.zoom_out_btn,
+            cl.zoom_reset_btn,
+            cl.zoom_in_btn,
+            cl.find_btn,
+            cl.theme_btn,
+            cl.devtools_btn,
+            cl.menu_btn,
+        ] {
+            if r.width == 0. {
+                continue;
+            }
+            assert!(
+                r.x >= end && r.right() <= width as f32,
+                "{width} {end} {r:?}"
+            );
+            end = r.right();
+        }
+        assert!(cl.omnibox_rect.width >= 200.);
+        assert_eq!(cl.context_menu_rows.len(), 9);
+        for (r, _) in &cl.context_menu_rows {
+            assert!(
+                r.y >= cl.menu_btn.bottom() && r.bottom() <= 360. && r.right() <= width as f32,
+                "{r:?}"
+            );
+        }
+    }
+}
+
+fn run_named<'a>(page: &'a Page, label: &str) -> &'a ferrum_layout::TextRun {
+    fn find<'a>(
+        b: &'a ferrum_layout::LayoutNode,
+        text: &str,
+    ) -> Option<&'a ferrum_layout::TextRun> {
+        b.text_runs
+            .iter()
+            .find(|run| run.text == text)
+            .or_else(|| b.children.iter().find_map(|c| find(c, text)))
+    }
+    find(&page.app.cur_tab().layout.as_ref().unwrap().root, label)
+        .unwrap_or_else(|| panic!("no text run {label}"))
+}
+
+#[test]
+fn inline_block_uses_last_in_flow_baseline_unless_clipped() {
+    let p = Page::new(
+        r#"<style>
+    body{margin:0;font:18px/1.6 'Segoe UI'}
+    .label{display:inline-block;width:136px;font-weight:700}
+    .label>i{position:absolute;bottom:2px}
+    #crop{overflow:hidden;padding:5px;border:1px solid black;margin-bottom:2px}
+    #empty{display:inline-block;width:28px;height:30px;margin-bottom:4px}
+    </style>
+    <div><span class="label">lang</span>ru</div>
+    <div><span class="label">first<br>last<i>outside</i></span>after</div>
+    <div><span class="label"><div>nested</div><div></div></span>tail</div>
+    <div><span class="label" id="crop">inside</span>clip</div>
+    <div><span id="empty"></span>end</div>"#,
+    );
+    let baseline = |label: &str| run_named(&p, label).baseline_y;
+    for (a, b) in [("lang", "ru"), ("last", "after"), ("nested", "tail")] {
+        assert!(
+            (baseline(a) - baseline(b)).abs() < 0.2,
+            "{a} {} vs {b} {}",
+            baseline(a),
+            baseline(b)
+        );
+    }
+    assert!(baseline("last") - baseline("first") > 26.);
+    let tab = p.app.cur_tab();
+    for (name, label, margin) in [("crop", "clip", 2.), ("empty", "end", 4.)] {
+        let id = tab.doc().unwrap().get_element_by_id(name).unwrap();
+        let b = tab.layout.as_ref().unwrap().node_bounds[&id];
+        assert!(
+            (baseline(label) - b.bottom() - margin).abs() < 0.2,
+            "{b:?} vs {}",
+            baseline(label)
+        );
+    }
+}
+
+#[test]
+fn inline_alignment_uses_real_line_height_and_reserves_both_extents() {
+    let mut p = Page::new(
+        r#"<style>
+    body{margin:0;font:16px/20px Arial}
+    #up{vertical-align:50%} #down{vertical-align:-9px}
+    .badge{display:inline-block;width:14px;height:16px;background:green}
+    #mid{vertical-align:middle}
+    #above{vertical-align:top}
+    #below{vertical-align:bottom}
+    </style>
+    <div>base <b id="up">raise</b> <span id="down">lower</span></div>
+    <div>next</div>
+    <div style="line-height:48px">tall<span id="mid" class="badge"></span><span id="above" class="badge"></span><span id="below" class="badge"></span></div>"#,
+    );
+    let base = run_named(&p, "base").baseline_y;
+    assert!((base - run_named(&p, "raise").baseline_y - 10.).abs() < 0.2);
+    assert!((base - run_named(&p, "lower").baseline_y + 9.).abs() < 0.2);
+    assert!((run_named(&p, "next").rect.y - 39.).abs() < 1.);
+    let line = run_named(&p, "tall");
+    let tab = p.app.cur_tab();
+    let get = |name| {
+        tab.layout.as_ref().unwrap().node_bounds
+            [&tab.doc().unwrap().get_element_by_id(name).unwrap()]
+    };
+    assert!((line.rect.y - get("above").y).abs() < 0.2);
+    assert!((line.rect.bottom() - get("below").bottom()).abs() < 0.2);
+    assert!((line.baseline_y - get("mid").y - 12.).abs() < 1.);
+    assert_eq!(
+        p.eval("getComputedStyle(document.getElementById('up')).verticalAlign"),
+        "50%"
+    );
+    assert_eq!(
+        p.eval("getComputedStyle(document.getElementById('down')).verticalAlign"),
+        "-9px"
+    );
+}
+
+#[test]
+fn generated_inline_text_participates_in_flex_width_and_cssom_without_changing_dom() {
+    let mut p = Page::new(
+        r#"<style>
+    .list{display:flex;flex-wrap:wrap;width:105px;font:14px/18px 'Segoe UI'}
+    .lead{width:60px;flex-shrink:0}
+    .hint{text-wrap:nowrap}
+    .hint::before{content:' · ';color:red;font-size:20px}
+    .hint::after{content:attr(data-suffix);color:blue}
+    .empty::before{content:'Alone';color:red}
+    .empty::after{content:'never';display:none}
+    </style>
+    <div class="list"><span class="lead">Pickup</span><span class="hint" id="label" data-suffix=" today">Free</span></div>
+    <div class="empty"></div>"#,
+    );
+    let first = run_named(&p, "Pickup");
+    let bullet = run_named(&p, "·");
+    let label = run_named(&p, "Free");
+    let suffix = run_named(&p, "today");
+    assert!(label.rect.y > first.rect.y + 12.);
+    assert!((label.baseline_y - bullet.baseline_y).abs() < 0.1);
+    assert!(label.rect.x > bullet.rect.right() + 1.);
+    assert!(suffix.rect.x > label.rect.right() + 1.);
+    assert_eq!(bullet.style.font_size, 20.);
+    assert_eq!(bullet.style.color.to_rgba_array(), [255, 0, 0, 255]);
+    assert_eq!(suffix.style.color.to_rgba_array(), [0, 0, 255, 255]);
+    assert!(run_named(&p, "Alone").rect.width > 10.);
+    assert_eq!(
+        p.eval("var el=document.getElementById('label');el.textContent+'|'+el.childNodes.length"),
+        "Free|1"
+    );
+    assert_eq!(
+        p.eval("getComputedStyle(el,'::before').color"),
+        "rgb(255, 0, 0)"
+    );
+    assert_eq!(
+        p.eval("el.setAttribute('data-suffix',' now');getComputedStyle(el,'::after').content"),
+        "\" now\""
+    );
+}
+
+#[test]
+fn generated_text_wraps_once_around_block_children_and_respects_display_none() {
+    let p = Page::new(
+        r#"<style>
+    body {margin:0;font:16px/22px Arial}
+    article::before {content:'prefix '}
+    article::after {content:' suffix'}
+    #empty::before {content:'never';display:none}
+    </style><article>start<div>middle</div>end</article><div id="empty"></div>"#,
+    );
+    let t = |label: &str| run_named(&p, label).rect;
+    assert_eq!(t("prefix").y, t("start").y);
+    assert!(t("start").x > t("prefix").right());
+    assert!(t("middle").y >= t("start").bottom());
+    assert!(t("end").y >= t("middle").bottom());
+    assert_eq!(t("suffix").y, t("end").y);
+    assert!(t("suffix").x > t("end").right());
+    let tab = p.app.cur_tab();
+    let empty = tab.doc().unwrap().get_element_by_id("empty").unwrap();
+    assert_eq!(tab.layout.as_ref().unwrap().node_bounds[&empty].height, 0.);
+}
+
+#[test]
+fn local_bookmark_filter_tracks_native_input_empty_results_and_clear() {
+    let mut p = Page::open("about:bookmarks");
+    click_node(&mut p, "filter");
+    p.type_text("WiKi");
+    let visible = "Array.from(document.querySelectorAll('#items .entry')).filter(e=>e.getBoundingClientRect().height>0).map(e=>e.querySelector('.title').textContent).join('|')";
+    let empty = "document.getElementById('no-results').getBoundingClientRect().height>0";
+    assert_eq!(p.eval(visible), "Wikipedia Rust");
+    assert_eq!(p.eval(empty), "false");
+    p.type_text("apple");
+    assert_eq!(p.eval(visible), "");
+    assert_eq!(p.eval(empty), "true");
+    p.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(
+        p.eval(visible).split('|').count(),
+        p.app.storage.bookmarks.len()
+    );
+    assert_eq!(p.eval(empty), "false");
+}
+
+#[test]
+fn saved_headings_are_text_and_only_trusted_destinations_are_clickable() {
+    let mut p = Page::open("about:blank");
+    p.app.storage.bookmarks.clear();
+    for (title, url) in [
+        (
+            "<img src=x onerror='bad=true'>\u{202e}txt",
+            "javascript:bad=true",
+        ),
+        ("bad", "https://user:pass@invalid.test/"),
+        ("also bad", "data:text/html,ignored"),
+        (
+            "valid & safe",
+            "https://example.test/doc?q=redacted&k=3#top",
+        ),
+    ] {
+        p.app
+            .storage
+            .bookmarks
+            .push(ferrum_browser::storage::Bookmark {
+                title: title.into(),
+                url: url.into(),
+            });
+    }
+    p.app
+        .open_new_tab(ferrum_net::Url::parse("about:bookmarks").unwrap(), true);
+    p.load();
+    assert_eq!(
+        p.eval("document.querySelectorAll('#items img').length"),
+        "0"
+    );
+    assert_eq!(
+        p.eval("document.querySelector('#items .title').textContent"),
+        "<img src=x onerror='bad=true'>txt"
+    );
+    assert_eq!(p.eval("document.querySelectorAll('#items a').length"), "1");
+    assert_eq!(
+        p.eval("document.querySelector('#items a').getAttribute('href')"),
+        "https://example.test/doc?q=redacted&k=3#top"
+    );
+    let text = p.eval("document.getElementById('items').textContent");
+    assert!(!text.contains("redacted") && !text.contains("pass@") && !text.contains("javascript:"));
+    p.app.storage.settings.js_enabled = false;
+    p.app
+        .open_new_tab(ferrum_net::Url::parse("about:bookmarks").unwrap(), true);
+    p.load();
+    let doc = p.app.cur_tab().doc().unwrap();
+    assert!(doc.get_element_by_id("filter").is_none());
+    assert!(doc.get_element_by_id("items").is_some());
+}
+
+#[test]
+fn native_bar_rejects_saved_script_addresses_and_marks_untrusted_text() {
+    use ferrum_browser::storage::Bookmark;
+    let mut p = Page::open("about:blank");
+    p.app.storage.bookmarks = vec![
+        Bookmark {
+            title: "fox login".into(),
+            url: "javascript:void(0)".into(),
+        },
+        Bookmark {
+            title: "fox \u{202e}valid".into(),
+            url: "https://example.test/path".into(),
+        },
+        Bookmark {
+            title: "fox inline".into(),
+            url: "data:text/plain,fox".into(),
+        },
+        Bookmark {
+            title: "fox auth".into(),
+            url: "https://user:pass@example.test/".into(),
+        },
+    ];
+    p.app.render_and_present(&mut p.window);
+    let chips = &p.app.chrome_layout.bookmark_chips;
+    assert_eq!(chips.len(), 1);
+    assert_eq!(chips[0].1, "https://example.test/path");
+    p.key(
+        Key::Char('l'),
+        76,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.type_text("fox");
+    assert_eq!(
+        p.app.suggestions,
+        vec![(
+            "fox valid".to_owned(),
+            "https://example.test/path".to_owned()
+        )]
+    );
+    p.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.type_text("JaVaScRiPt:void(0)");
+    p.key(Key::Enter, 13, Modifiers::default(), None);
+    p.load();
+    assert_eq!(p.app.cur_tab().url.to_string(), "about:invalid-url");
+    p.app.storage.settings.home_url = "javascript:void(0)".into();
+    p.key(
+        Key::Char('t'),
+        84,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    p.load();
+    assert_eq!(p.app.cur_tab().url.to_string(), "about:home");
+}
+
+#[test]
+fn generated_errors_do_not_offer_script_or_credential_retries() {
+    use ferrum_browser::pages::generate_error_page;
+    for invalid in [
+        "javascript:alert(1)",
+        "data:text/html,ignored",
+        "https://user:password@bad.test/",
+    ] {
+        let doc = generate_error_page(invalid, "<img>\u{202e}message", false);
+        assert!(
+            !doc.contains("Повторить попытку")
+                && !doc.contains("<img>")
+                && !doc.contains('\u{202e}')
+                && !doc.contains("password")
+        );
+    }
+    let doc = generate_error_page("https://example.com/a?one=1&two=2", "failed", true);
+    assert!(doc.contains(r#"href="https://example.com/a?one=1&amp;two=2""#));
+}
+
+#[test]
+fn editing_a_long_address_uses_the_painted_scroll_offset() {
+    let mut p = Page::open("about:blank");
+    p.key(
+        Key::Char('l'),
+        76,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    let long = format!("https://example.test/path/{}", "w".repeat(198));
+    p.app.omnibox.set_text(&long);
+    let click_near_end = |p: &mut Page| {
+        let r = p.app.chrome_layout.omnibox_rect;
+        let x = r.x + r.width - 53.;
+        let y = r.y + r.height * 0.5;
+        let modifiers = Modifiers::default();
+        let button = ferrum_platform::MouseButton::Left;
+        for event in [
+            WindowEvent::MouseDown {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+            WindowEvent::MouseUp {
+                x,
+                y,
+                button,
+                modifiers,
+            },
+        ] {
+            p.app.handle_event(event, &mut p.window);
+        }
+    };
+    p.key(Key::End, 35, Modifiers::default(), None);
+    p.app.render_and_present(&mut p.window);
+    click_near_end(&mut p);
+    let end = p.app.omnibox.cursor;
+    assert!((long.len() - 4..long.len()).contains(&end), "{end}");
+    p.app.render_and_present(&mut p.window);
+    click_near_end(&mut p);
+    assert_eq!(p.app.omnibox.cursor, end);
+    p.key(
+        Key::Char('l'),
+        76,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    assert_eq!(
+        p.app.omnibox.selected_text().as_deref(),
+        Some(long.as_str())
+    );
+    p.app.render_and_present(&mut p.window);
+    click_near_end(&mut p);
+    assert!(p.app.omnibox.cursor < 100);
+}
+
+#[test]
+fn search_autocomplete_race_cancellation_keyboard_unicode_and_back() {
+    use ferrum_platform::MouseButton;
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+
+    let server = std::thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_srv.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            workers.push(std::thread::spawn(move || {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req.extend_from_slice(&buf[..n]);
+                            if req.windows(4).any(|w| w == b"\r\n\r\n") || req.len() > 16384 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let head = String::from_utf8_lossy(&req);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (ct, body) = if target == "/" {
+                    (
+                        "text/html; charset=utf-8",
+                        r##"<!doctype html><html><head><meta charset="utf-8"><style>
+                        body{margin:0;font-family:sans-serif}
+                        #wrap{position:relative;width:360px}
+                        #q{width:340px;height:36px;font-size:16px;box-sizing:border-box}
+                        #list{display:none;position:absolute;top:40px;left:0;width:340px;background:#fff;border:1px solid #888;z-index:20}
+                        .opt{height:34px;line-height:34px;padding:0 8px;cursor:pointer}
+                        .opt[aria-selected="true"]{background:#dbeafe}
+                        #underneath{display:block;height:140px;background:#f3f4f6}
+                        </style></head><body>
+                        <div id="wrap">
+                          <input id="q" name="q" role="combobox" autocomplete="off" autofocus>
+                          <div id="list" role="listbox"></div>
+                        </div>
+                        <a id="underneath" href="#underneath">Underneath</a>
+                        <script>
+                        const q = document.getElementById('q');
+                        const list = document.getElementById('list');
+                        let seq = 0, ac = null, items = [], active = -1;
+                        window.__underClicks = 0;
+                        document.getElementById('underneath').addEventListener('click', () => { window.__underClicks++; });
+                        function render() {
+                            list.innerHTML = '';
+                            if (!items.length) { list.style.display = 'none'; active = -1; return; }
+                            list.style.display = 'block';
+                            items.forEach((txt, i) => {
+                                const d = document.createElement('div');
+                                d.className = 'opt';
+                                d.setAttribute('role', 'option');
+                                d.setAttribute('aria-selected', i === active ? 'true' : 'false');
+                                d.textContent = txt;
+                                d.addEventListener('click', (ev) => {
+                                    ev.stopPropagation();
+                                    location.href = '/search?q=' + encodeURIComponent(txt);
+                                });
+                                list.appendChild(d);
+                            });
+                        }
+                        function syncSelection() {
+                            const els = list.querySelectorAll('.opt');
+                            els.forEach((el, i) => el.setAttribute('aria-selected', i === active ? 'true' : 'false'));
+                        }
+                        q.addEventListener('input', () => {
+                            const val = q.value;
+                            if (ac) ac.abort();
+                            if (!val) { items = []; render(); return; }
+                            ac = new AbortController();
+                            const id = ++seq;
+                            fetch('/suggest?q=' + encodeURIComponent(val), { signal: ac.signal })
+                                .then(r => r.json())
+                                .then(arr => {
+                                    if (id !== seq) return;
+                                    items = arr;
+                                    active = -1;
+                                    render();
+                                })
+                                .catch(() => {});
+                        });
+                        q.addEventListener('keydown', (e) => {
+                            if (e.key === 'ArrowDown' && items.length) {
+                                e.preventDefault();
+                                active = (active + 1) % items.length;
+                                syncSelection();
+                            } else if (e.key === 'ArrowUp' && items.length) {
+                                e.preventDefault();
+                                active = active <= 0 ? items.length - 1 : active - 1;
+                                syncSelection();
+                            } else if (e.key === 'Enter') {
+                                e.preventDefault();
+                                const chosen = (active >= 0 && items[active]) ? items[active] : q.value;
+                                location.href = '/search?q=' + encodeURIComponent(chosen);
+                            }
+                        });
+                        </script></body></html>"##.to_string(),
+                    )
+                } else if let Some(raw_q) = target.strip_prefix("/suggest?q=") {
+                    if raw_q == "rus" {
+                        std::thread::sleep(Duration::from_millis(140));
+                        ("application/json", r#"["stale-rus-1","stale-rus-2"]"#.to_string())
+                    } else if raw_q == "rust%20lang" {
+                        std::thread::sleep(Duration::from_millis(5));
+                        ("application/json", r#"["rust lang book","rust lang tutorial"]"#.to_string())
+                    } else if raw_q.contains("c%2B%2B") && raw_q.contains("%26") {
+                        ("application/json", r#"["привет c++ & rust ok","запасной вариант"]"#.to_string())
+                    } else {
+                        ("application/json", r#"["generic"]"#.to_string())
+                    }
+                } else if let Some(raw_q) = target.strip_prefix("/search?q=") {
+                    (
+                        "text/html; charset=utf-8",
+                        format!("<!doctype html><html><body><h1 id=\"res\">{raw_q}</h1></body></html>"),
+                    )
+                } else {
+                    ("text/plain", "not found".to_string())
+                };
+
+                let bytes = body.as_bytes();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(bytes);
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let base_url = format!("http://{addr}/");
+    let mut page = Page::open(&base_url);
+    let wait_js = |page: &mut Page, expr: &str| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            page.app.tick(&mut page.window);
+            if page.app.needs_redraw {
+                page.app.render_and_present(&mut page.window);
+            }
+            if page.eval(expr) == "true" {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timeout waiting for {expr}");
+    };
+
+    // 1. Out-of-order autocomplete race: slow "rus" (140ms) vs fast "rust lang" (5ms)
+    page.type_text("rus");
+    std::thread::sleep(Duration::from_millis(15));
+    page.app.tick(&mut page.window);
+    page.type_text("t lang");
+    wait_js(
+        &mut page,
+        "Array.from(document.querySelectorAll('.opt')).map(e=>e.textContent).join('|') === 'rust lang book|rust lang tutorial'",
+    );
+    // Wait past the 140ms stale response arrival and verify it did NOT overwrite current suggestions
+    let settle = Instant::now() + Duration::from_millis(220);
+    while Instant::now() < settle {
+        page.app.tick(&mut page.window);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        page.eval("Array.from(document.querySelectorAll('.opt')).map(e=>e.textContent).join('|')"),
+        "rust lang book|rust lang tutorial"
+    );
+
+    // 2. Keyboard navigation (ArrowDown -> ArrowDown -> ArrowUp -> Enter)
+    page.key(Key::Down, 40, Modifiers::default(), None);
+    page.key(Key::Down, 40, Modifiers::default(), None);
+    page.key(Key::Up, 38, Modifiers::default(), None);
+    assert_eq!(
+        page.eval("document.querySelector('.opt[aria-selected=\"true\"]')?.textContent || ''"),
+        "rust lang book"
+    );
+    page.key(Key::Enter, 13, Modifiers::default(), None);
+    page.load();
+    assert_eq!(page.app.cur_tab().url.path, "/search");
+    assert_eq!(
+        page.eval("document.getElementById('res').textContent"),
+        "rust%20lang%20book"
+    );
+
+    // 3. Back navigation returns to search page cleanly
+    let active = page.app.active_tab;
+    page.app.tabs[active].go_back(&mut page.app.storage);
+    page.load();
+    assert_eq!(page.app.cur_tab().url.path, "/");
+
+    // 4. Cyrillic + special characters ("привет c++ & rust") + mouse click on popup above #underneath
+    page.type_text("привет c++ & rust");
+    wait_js(
+        &mut page,
+        "document.querySelector('.opt')?.textContent === 'привет c++ & rust ok'",
+    );
+    page.app.render_and_present(&mut page.window);
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 80.0, vp.y + 56.0);
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    for ev in [
+        WindowEvent::MouseMove { x, y, modifiers },
+        WindowEvent::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+        WindowEvent::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+        },
+    ] {
+        page.app.handle_event(ev, &mut page.window);
+        page.app.tick(&mut page.window);
+    }
+    page.load();
+    assert_eq!(page.app.cur_tab().url.path, "/search");
+    let res = page.eval("document.getElementById('res').textContent");
+    assert!(
+        res.contains("c%2B%2B") && res.contains("%26") && res.contains("%D0%BF"),
+        "expected encoded Cyrillic/+/%26, got {res}"
+    );
+    assert!(!page.app.cur_tab().url.to_string().ends_with("#underneath"));
+
+    // 5. Back + clearing input hides suggestions cleanly
+    let active = page.app.active_tab;
+    page.app.tabs[active].go_back(&mut page.app.storage);
+    page.load();
+    page.type_text("rust lang");
+    wait_js(&mut page, "document.querySelectorAll('.opt').length === 2");
+    page.key(
+        Key::Char('a'),
+        65,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        None,
+    );
+    page.key(Key::Backspace, 8, Modifiers::default(), None);
+    assert_eq!(
+        page.eval("[document.getElementById('q').value, document.getElementById('list').style.display, document.querySelectorAll('.opt').length].join('|')"),
+        "|none|0"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+}
+
+#[test]
+fn css_grid_stretched_descendants_and_sprite_background_size_paint_all_nine_tiles() {
+    let colors: [[u8; 3]; 9] = [
+        [220, 30, 30],
+        [30, 190, 40],
+        [30, 80, 230],
+        [235, 195, 20],
+        [190, 40, 210],
+        [25, 195, 205],
+        [240, 115, 25],
+        [120, 75, 220],
+        [60, 150, 95],
+    ];
+    let mut sprite = ferrum_image::RgbaImage::new(30, 30);
+    for row in 0..3usize {
+        for col in 0..3usize {
+            let [r, g, b] = colors[row * 3 + col];
+            for y in (row * 10)..((row + 1) * 10) {
+                for x in (col * 10)..((col + 1) * 10) {
+                    let i = (y * 30 + x) * 4;
+                    sprite.data[i] = r;
+                    sprite.data[i + 1] = g;
+                    sprite.data[i + 2] = b;
+                    sprite.data[i + 3] = 255;
+                }
+            }
+        }
+    }
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        ferrum_net::base64::encode(&sprite.encode_png())
+    );
+    let mut tiles_html = String::new();
+    for idx in 0..9usize {
+        let row = idx / 3;
+        let col = idx % 3;
+        let style = if idx < 6 {
+            let px = col * 50;
+            let py = row * 50;
+            format!(
+                "height:100%;background-image:url('{data_url}');background-size:300% 300%;background-position:{px}% {py}%;background-repeat:no-repeat"
+            )
+        } else {
+            let ox = -(col as i32 * 100);
+            let oy = -(row as i32 * 100);
+            format!(
+                "height:100%;background:url('{data_url}') {ox}px {oy}px / 300px 300px no-repeat"
+            )
+        };
+        tiles_html.push_str(&format!(
+            r#"<div class="cell"><div id="t{idx}" style="{style}"></div></div>"#
+        ));
+    }
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+        body{{margin:0;background:#ffffff}}
+        #grid{{display:grid;grid-template-columns:repeat(3,1fr);width:300px;height:300px}}
+        #pctgrid{{display:grid;grid-template-columns:1fr;width:100px;height:200px}}
+        </style></head><body>
+        <div id="grid">{tiles_html}</div>
+        <div id="pctgrid"><div id="p0" style="height:100%"></div><div id="p1" style="height:100%"></div></div>
+        </body></html>"#
+    );
+    let mut page = Page::new(&html);
+    page.app.render_and_present(&mut page.window);
+
+    let heights = page.eval(
+        "[0,1,2,3,4,5,6,7,8].map(i=>Math.round(document.getElementById('t'+i).getBoundingClientRect().height)).join(',')",
+    );
+    assert_eq!(heights, "100,100,100,100,100,100,100,100,100");
+    let pct_h = page.eval(
+        "[Math.round(p0.getBoundingClientRect().height),Math.round(p1.getBoundingClientRect().height)].join(',')",
+    );
+    assert_eq!(pct_h, "100,100");
+
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let pw = page.app.painter.width as usize;
+    for idx in 0..9usize {
+        let row = idx / 3;
+        let col = idx % 3;
+        let sx = vp.x as usize + col * 100 + 50;
+        let sy = vp.y as usize + row * 100 + 50;
+        let px = page.app.painter.pixels[sy * pw + sx] & 0xffffff;
+        let [r, g, b] = colors[idx];
+        let expected = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        assert_eq!(
+            px, expected,
+            "tile {idx} (row={row}, col={col}) rendered #{px:06x}, expected #{expected:06x}"
+        );
+    }
+}
+
+#[test]
+fn blob_images_and_external_css_relative_urls_paint_pixels() {
+    use common::server_bytes;
+    let make_solid_png = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut img = ferrum_image::RgbaImage::new(16, 16);
+        for px in img.data.chunks_exact_mut(4) {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+            px[3] = 255;
+        }
+        img.encode_png()
+    };
+    let bin_resp = |ct: &str, body: &[u8]| -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    };
+    let orange_png = make_solid_png(0xe8, 0x6a, 0x17);
+    let green_png = make_solid_png(0x22, 0xcc, 0x55);
+    let green_js_bytes = green_png
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let (base, worker) = server_bytes(4, move |req, _| {
+        assert!(!req.contains("blob:"), "blob URL must never hit network: {req}");
+        if req.starts_with("GET /favicon.ico ") {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else if req.starts_with("GET /assets/css/ui.css ") {
+            bin_resp(
+                "text/css",
+                b"body{margin:0;background:#fff}#cssbg{width:60px;height:60px;background:url(../img/tile.png) 0 0 / 60px 60px no-repeat}#blobimg{display:block;width:60px;height:60px}#blobbg{width:60px;height:60px;background-size:60px 60px;background-repeat:no-repeat}",
+            )
+        } else if req.starts_with("GET /assets/img/tile.png ") {
+            bin_resp("image/png", &orange_png)
+        } else {
+            let html = format!(
+                r#"<!doctype html><html><head><link rel="stylesheet" href="/assets/css/ui.css"></head>
+                <body><div id="cssbg"></div><img id="blobimg"><div id="blobbg"></div>
+                <script>
+                const bytes = new Uint8Array([{green_js_bytes}]);
+                const blobUrl = URL.createObjectURL(new Blob([bytes], {{ type: "image/png" }}));
+                document.getElementById("blobimg").src = blobUrl;
+                document.getElementById("blobbg").style.backgroundImage = 'url("' + blobUrl + '")';
+                </script></body></html>"#
+            );
+            bin_resp("text/html; charset=utf-8", html.as_bytes())
+        }
+    });
+
+    let mut page = Page::open(&format!("{base}/search?q=test"));
+    let start = Instant::now();
+    loop {
+        page.app.tick(&mut page.window);
+        page.app.render_and_present(&mut page.window);
+        if page.eval("blobimg.complete && blobimg.naturalWidth === 16") == "true"
+            && page.app.cur_tab().images.len() >= 2
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "blob/css images did not load: eval={} images={:?} console={:?}",
+            page.eval("[blobimg.src, blobimg.complete, blobimg.naturalWidth].join('|')"),
+            page.app.cur_tab().images.keys().collect::<Vec<_>>(),
+            page.app.cur_tab().js.as_ref().map(|j| j.console.iter().map(|c| c.text.clone()).collect::<Vec<_>>()),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    page.app.render_and_present(&mut page.window);
+
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let pw = page.app.painter.width as usize;
+    let sample = |dx: usize, dy: usize| -> u32 {
+        page.app.painter.pixels[(vp.y as usize + dy) * pw + (vp.x as usize + dx)] & 0xffffff
+    };
+    assert_eq!(sample(30, 30), 0xe86a17, "external CSS relative url(../img/tile.png) failed");
+    assert_eq!(sample(30, 90), 0x22cc55, "<img src='blob:...'> failed to paint");
+    assert_eq!(sample(30, 150), 0x22cc55, "CSS background-image: url('blob:...') failed to paint");
+    worker.join().unwrap();
+}
+
+#[test]
+fn node_is_equal_node_and_is_same_node_follow_dom_spec() {
+    let mut page = Page::new("<!doctype html><html><body></body></html>");
+    let res = page.eval(
+        r#"(() => {
+            const a = document.createElement('div');
+            a.setAttribute('data-x', '1');
+            a.setAttribute('title', 'hi');
+            a.innerHTML = '<span>hello</span><!--c-->';
+            const b = a.cloneNode(true);
+            const c = document.createElement('div');
+            c.setAttribute('title', 'hi');
+            c.setAttribute('data-x', '1');
+            c.innerHTML = '<span>hello</span><!--c-->';
+            const d = a.cloneNode(true);
+            d.firstChild.textContent = 'world';
+            let threwSame = false, threwEq = false;
+            try { a.isSameNode(123); } catch (e) { threwSame = e instanceof TypeError; }
+            try { a.isEqualNode({}); } catch (e) { threwEq = e instanceof TypeError; }
+            return [
+                a.isSameNode(a),
+                a.isSameNode(b),
+                a.isSameNode(null),
+                a.isSameNode(undefined),
+                a.isSameNode(),
+                a.isEqualNode(a),
+                a.isEqualNode(b),
+                a.isEqualNode(c),
+                a.isEqualNode(d),
+                a.isEqualNode(null),
+                a.isEqualNode(undefined),
+                a.isEqualNode(),
+                threwSame,
+                threwEq
+            ].join(',');
+        })()"#,
+    );
+    assert_eq!(
+        res,
+        "true,false,false,false,false,true,true,true,false,false,false,false,true,true"
+    );
+}
+
+#[test]
+fn canvas2d_stroke_text_renders_hollow_contour_and_honors_max_width() {
+    let mut page = Page::new(
+        r#"<!doctype html><html><body>
+        <canvas id="cStroke" width="120" height="80"></canvas>
+        <canvas id="cFill" width="120" height="80"></canvas>
+        <canvas id="cZero" width="120" height="80"></canvas>
+        <canvas id="cMax" width="120" height="80"></canvas>
+        </body></html>"#,
+    );
+    let summary = page.eval(
+        r#"(() => {
+            const cs = cStroke.getContext('2d');
+            cs.font = 'bold 56px sans-serif';
+            cs.lineWidth = 2;
+            cs.strokeStyle = '#ff0000';
+            cs.strokeText('I', 20, 62);
+
+            const cf = cFill.getContext('2d');
+            cf.font = 'bold 56px sans-serif';
+            cf.fillStyle = '#ff0000';
+            cf.fillText('I', 20, 62);
+
+            const cz = cZero.getContext('2d');
+            cz.font = 'bold 56px sans-serif';
+            cz.strokeStyle = '#ff0000';
+            cz.strokeText('I', 20, 62, 0);
+            cz.strokeText('I', 20, 62, -10);
+            cz.strokeText('I', 20, 62, NaN);
+
+            const cm = cMax.getContext('2d');
+            cm.font = 'bold 36px sans-serif';
+            cm.lineWidth = 1;
+            cm.strokeStyle = '#0000ff';
+            cm.strokeText('WWWWWW', 4, 52, 40);
+
+            const ds = cs.getImageData(0, 0, 120, 80).data;
+            const df = cf.getImageData(0, 0, 120, 80).data;
+            const dz = cz.getImageData(0, 0, 120, 80).data;
+            const dm = cm.getImageData(0, 0, 120, 80).data;
+
+            let strokeRed = 0, fillInteriorHollow = 0, zeroNonEmpty = 0, maxRightX = 0;
+            for (let y = 0; y < 80; y++) {
+                for (let x = 0; x < 120; x++) {
+                    const i = (y * 120 + x) * 4;
+                    if (ds[i] > 180 && ds[i + 1] < 40 && ds[i + 3] > 100) strokeRed++;
+                    if (df[i + 3] === 255 && ds[i + 3] < 80) fillInteriorHollow++;
+                    if (dz[i + 3] > 0) zeroNonEmpty++;
+                    if (dm[i + 3] > 20 && x > maxRightX) maxRightX = x;
+                }
+            }
+            return [strokeRed > 20, fillInteriorHollow > 5, zeroNonEmpty === 0, maxRightX > 10 && maxRightX <= 52, maxRightX].join(',');
+        })()"#,
+    );
+    assert!(
+        summary.starts_with("true,true,true,true,"),
+        "unexpected strokeText summary: {summary}"
+    );
+}
+
+#[test]
+fn heavy_dom_event_listener_exceeds_old_30m_step_budget_without_error() {
+    use ferrum_platform::MouseButton;
+    let mut page = Page::new(
+        r#"<!doctype html><html><body style="margin:0">
+        <button id="go" style="width:120px;height:40px">Go</button>
+        <div id="out">idle</div>
+        <script>
+        go.addEventListener('click', () => {
+            const box = { v: 1 };
+            for (let i = 0; i < 3200000; i++) {
+                box.v = (box.v + i) & 1023;
+            }
+            out.textContent = 'done:' + box.v;
+        });
+        </script></body></html>"#,
+    );
+    page.app.render_and_present(&mut page.window);
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 40.0, vp.y + 20.0);
+    let modifiers = Modifiers::default();
+    let button = MouseButton::Left;
+    for ev in [
+        WindowEvent::MouseDown { x, y, button, modifiers },
+        WindowEvent::MouseUp { x, y, button, modifiers },
+    ] {
+        page.app.handle_event(ev, &mut page.window);
+    }
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    let remaining = js.step_budget;
+    let errors: Vec<String> = js
+        .console
+        .iter()
+        .filter(|e| matches!(e.level, ferrum_js::LogLevel::Error))
+        .map(|e| e.text.clone())
+        .collect();
+    assert!(errors.is_empty(), "unexpected console errors: {errors:?}");
+    let used = ferrum_js::vm::TASK_STEP_BUDGET.saturating_sub(remaining);
+    assert!(
+        used > 30_000_000,
+        "expected listener to consume >30M steps (old limit), consumed only {used}"
+    );
+    assert!(page.eval("out.textContent").starts_with("done:"));
+}
+
+#[test]
+fn console_methods_and_image_constructor_prototype_work() {
+    let mut page = Page::new("<!doctype html><html><body></body></html>");
+    let res = page.eval(
+        r#"(() => {
+            console.assert(true, 'should-not-log');
+            console.assert(false, 'bad', 42);
+            console.debug('dbg');
+            console.trace('tr');
+            console.dir({ a: 1 });
+            console.dirxml(document.body);
+            console.table([1, 2]);
+            console.group('g');
+            console.groupCollapsed('gc');
+            console.groupEnd();
+            console.count('k');
+            console.count('k');
+            console.countReset('k');
+            console.count('k');
+            console.time('t');
+            console.timeLog('t', 'mid');
+            console.timeEnd('t');
+            console.timeStamp('ts');
+            console.profile('p');
+            console.profileEnd('p');
+            const img = new Image(10, 20);
+            const aud = new Audio();
+            const opt = new Option('label', 'val');
+            return [
+                img instanceof Image,
+                img instanceof HTMLImageElement,
+                typeof img.decode === 'function',
+                aud instanceof Audio,
+                aud instanceof HTMLAudioElement,
+                opt instanceof Option,
+                opt instanceof HTMLOptionElement
+            ].join(',');
+        })()"#,
+    );
+    assert_eq!(res, "true,true,true,true,true,true,true");
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    let assert_errors: Vec<&str> = js
+        .console
+        .iter()
+        .filter(|e| matches!(e.level, ferrum_js::LogLevel::Error))
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(assert_errors, vec!["Assertion failed: bad 42"]);
+    assert!(js.console.iter().any(|e| e.text == "k: 2"));
+    assert!(js.console.iter().any(|e| e.text.starts_with("t: ") && e.text.contains("mid")));
+}
+
+#[test]
+fn grid_template_and_grid_shorthand_rows_and_calc_background_render_tiles() {
+    let mut sprite = ferrum_image::RgbaImage::new(30, 30);
+    let cols: [[u8; 3]; 9] = [
+        [200, 40, 40],
+        [40, 200, 40],
+        [40, 40, 200],
+        [200, 200, 40],
+        [200, 40, 200],
+        [40, 200, 200],
+        [230, 120, 30],
+        [110, 60, 210],
+        [50, 140, 90],
+    ];
+    for r in 0..3usize {
+        for c in 0..3usize {
+            let [rr, gg, bb] = cols[r * 3 + c];
+            for y in (r * 10)..((r + 1) * 10) {
+                for x in (c * 10)..((c + 1) * 10) {
+                    let i = (y * 30 + x) * 4;
+                    sprite.data[i] = rr;
+                    sprite.data[i + 1] = gg;
+                    sprite.data[i + 2] = bb;
+                    sprite.data[i + 3] = 255;
+                }
+            }
+        }
+    }
+    let url = format!(
+        "data:image/png;base64,{}",
+        ferrum_net::base64::encode(&sprite.encode_png())
+    );
+    let html = format!(
+        r#"<!doctype html><html><head><style>
+        body{{margin:0;background:#fff}}
+        #g1{{display:grid;grid-template:repeat(3,100px)/repeat(3,100px);width:300px}}
+        #g2{{display:grid;grid:repeat(3,1fr)/repeat(3,1fr);width:300px;height:300px}}
+        .t{{background-image:url('{url}');background-size:calc(100% * 3) calc(100% * 3);background-repeat:no-repeat}}
+        </style></head><body>
+        <div id="g1">
+            <div id="a0" class="t" style="background-position:0% 0%"></div>
+            <div id="a1" class="t" style="background-position:calc(100% / 2) 0%"></div>
+            <div id="a2" class="t" style="background-position:100% 0%"></div>
+            <div class="t"></div><div class="t"></div><div class="t"></div>
+            <div class="t"></div><div class="t"></div>
+            <div id="a8" class="t" style="background-position:100% 100%"></div>
+        </div>
+        <div id="g2">
+            <div id="b0" class="t" style="background-position:0% 0%"></div>
+            <div class="t"></div><div class="t"></div>
+            <div class="t"></div><div id="b4" class="t" style="background-position:calc(100% / 2) calc(100% / 2)"></div><div class="t"></div>
+            <div class="t"></div><div class="t"></div><div class="t"></div>
+        </div>
+        </body></html>"#
+    );
+    let mut page = Page::new(&html);
+    page.app.render_and_present(&mut page.window);
+    assert_eq!(
+        page.eval("[Math.round(g1.getBoundingClientRect().height),Math.round(a0.getBoundingClientRect().height),Math.round(b4.getBoundingClientRect().height)].join(',')"),
+        "300,100,100"
+    );
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let pw = page.app.painter.width as usize;
+    let sample = |dx: usize, dy: usize| -> u32 {
+        page.app.painter.pixels[(vp.y as usize + dy) * pw + (vp.x as usize + dx)] & 0xffffff
+    };
+    assert_eq!(sample(50, 50), 0xc82828);
+    assert_eq!(sample(150, 50), 0x28c828);
+    assert_eq!(sample(250, 250), 0x328c5a);
+    assert_eq!(sample(150, 450), 0xc828c8);
+}

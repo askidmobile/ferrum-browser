@@ -1,0 +1,84 @@
+* {box-sizing:border-box}
+html,body {margin:0;padding:0}
+body {
+  --bg:#f4f7fc; --surface:#ffffff; --hover:#f8faff; --edge:#dbe3ef;
+  --text:#162843; --muted:#4b6080; --accent:#1958c7; --soft:#e4eeff;
+  --track:#e5ecf8; --bar:#336edb; --line:#e9eef5;
+  font:15px/1.5 "Segoe UI",Arial,sans-serif;
+  background:var(--bg);color:var(--text);min-height:100vh
+}
+body.dark {
+  --bg:#101520; --surface:#192130; --hover:#202c40; --edge:#303d52;
+  --text:#f3f7ff; --muted:#b2c3de; --accent:#9ec4ff; --soft:#203b63;
+  --track:#303e57; --bar:#6ba4ff; --line:#293448;
+}
+a {text-decoration:none;color:var(--accent)}
+header {background:var(--surface);border-bottom:1px solid var(--edge)}
+.bar,main {max-width:930px;padding:0 30px;margin:0 auto}
+.bar {min-height:74px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+.brand {display:flex;gap:7px;font-size:21px;font-weight:700;align-items:center;color:var(--text)}
+.brand svg {display:block;width:32px;height:32px}
+nav {display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+nav a {padding:8px 13px;border-radius:10px;color:var(--muted);font:500 14px/20px "Segoe UI"}
+nav a:hover {color:var(--text);background:var(--hover)}
+nav a[aria-current="page"] {background:var(--soft);color:var(--accent);font-weight:600}
+main {padding-top:40px;padding-bottom:64px}
+h1 {font-size:32px;line-height:42px;margin:0 0 8px;letter-spacing:-.6px}
+h2 {font-size:18px;line-height:26px;margin:26px 0 10px}
+p {margin:0 0 14px;color:var(--muted);font-size:14px;line-height:22px}
+kbd {display:inline-block;white-space:nowrap;font:600 13px "Segoe UI";background:var(--surface);color:var(--text);
+     border:1px solid var(--edge);padding:1px 6px;border-radius:5px}
+.panel {background:var(--surface);border:1px solid var(--edge);border-radius:16px;
+        overflow:hidden;margin-top:13px;margin-bottom:18px}
+.row, .entry {display:flex;gap:18px;align-items:center;padding:15px 20px}
+.row + .row, .entry + .entry {border-top:1px solid var(--line)}
+.row {justify-content:space-between}
+.row span,.sub,.minor {color:var(--muted);font-size:13px}
+.row strong {max-width:65%;font-weight:600;text-align:right}
+.row span {font-size:15px}
+.row.link, .entry {color:var(--text)}
+.row.link strong {color:var(--accent)}
+a.entry:hover,a.link:hover {background:var(--hover)}
+.info {min-width:0;flex:1}
+.title {font:600 15px/22px "Segoe UI"}
+.sub {margin-top:3px;line-height:20px}
+.badge {width:38px;height:38px;flex-shrink:0;border-radius:12px;background:var(--soft);
+        color:var(--accent);text-align:center;font:600 17px/38px "Segoe UI"}
+.minor {text-align:right;white-space:nowrap;max-width:35%}
+.single,.minor,.title,.sub,.row strong {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.empty {color:var(--muted);padding:24px 20px;text-align:center}
+.entry[hidden],#no-results[hidden] {display:none}
+#filter {margin-top:8px;width:100%;height:46px;background:var(--surface);
+         border:1px solid var(--edge);border-radius:13px;font:15px/22px "Segoe UI";
+         color:var(--text);padding:9px 16px}
+#filter:focus {border-color:var(--bar)}
+#filter::placeholder {color:var(--muted)}
+.meters {display:flex;gap:14px;margin-top:24px}
+.meter {flex:1;min-width:0;border-radius:16px;background:var(--surface);
+        border:1px solid var(--edge);padding:18px 20px}
+.amount {font:600 23px/32px "Segoe UI";margin:4px 0}
+.track {height:6px;background:var(--track);border-radius:3px;margin:14px 0 10px;overflow:hidden}
+.used {height:6px;background:var(--bar)}
+.note {padding:16px 20px;border-radius:14px;margin-top:18px;background:var(--soft);color:var(--text)}
+.resources .entry {padding-top:10px;padding-bottom:10px}
+.resources .title {font-size:13px;font-weight:500}
+.resources .sub {font-size:12px}
+@media(max-width:780px){
+  .bar,main {padding-left:20px;padding-right:20px}
+  .bar {flex-direction:column;align-items:flex-start;padding-top:14px;padding-bottom:14px;gap:10px}
+  nav {gap:3px}
+  nav a {font-size:13px;padding:7px 9px}
+  main {padding-top:22px}
+}
+@media(max-width:570px) {
+  .bar,main {padding-left:14px;padding-right:14px}
+  nav {column-gap:2px}
+  nav a {padding:6px 7px}
+  .row,.entry {padding:13px 14px;gap:11px}
+  .row strong {max-width:50%}
+  .meters {flex-direction:column;gap:10px}
+  .meter {flex:none;padding:12px 16px}
+  .amount {font-size:21px}
+  .badge {width:32px;height:32px;line-height:32px}
+  h1 {font-size:27px;line-height:36px}
+}

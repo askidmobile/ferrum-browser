@@ -1,0 +1,539 @@
+//! Bounded Media Source Extensions data model. Segments are immutable
+//! after parsing. The script thread publishes a new index, while an
+//! in-progress decode retains the previous view until its next poll.
+use crate::*;
+use std::{collections::BTreeMap, sync::Mutex, thread::Thread};
+const ADDRESS_SPACE: u64 = 1 << 48;
+pub const MAX_BUFFER_BYTES: usize = 96 * 1024 * 1024;
+pub const MAX_APPEND: usize = 32 * 1024 * 1024;
+pub type Ranges = Vec<(i64, i64)>;
+
+pub(crate) struct Unit {
+    pub movie: Movie,
+    pub bytes: Arc<[u8]>,
+    pub new_init: bool,
+}
+
+/// There is one active track buffer per kind. A new initialization
+/// segment may change its track IDs, codec settings or dimensions. It
+/// may not silently add or remove a track (MSE, initialization segment
+/// received). Validate even an init that has no media in this append.
+#[derive(Clone, Default)]
+pub(crate) struct Schema {
+    tracks: Option<(usize, usize)>,
+    new_init: bool,
+}
+impl Schema {
+    pub fn check(&mut self, movie: &Movie, kind: &MediaType) -> Res<()> {
+        let video = movie.tracks.iter().filter(|t| t.is_video()).count();
+        let audio = movie.tracks.len() - video;
+        if movie.tracks.is_empty()
+            || video > 1
+            || audio > 1
+            || self.tracks.is_some_and(|v| v != (video, audio))
+        {
+            return Err("Unsupported source buffer track layout".into());
+        }
+        for track in &movie.tracks {
+            if track.is_video() && !kind.video
+                || !kind.codecs.is_empty()
+                    && matches!(track.format(), Encoding::Encoded(c) if !kind.codecs.contains(&c.codec()))
+            {
+                return Err("Undeclared source buffer codec".into());
+            }
+        }
+        self.tracks = Some((video, audio));
+        self.new_init = true;
+        Ok(())
+    }
+    pub fn take_init(&mut self) -> bool {
+        std::mem::take(&mut self.new_init)
+    }
+}
+enum Parser {
+    Mp4(mp4::Incremental),
+    Webm(webm::Incremental),
+}
+impl Parser {
+    fn for_type(kind: &MediaType) -> Res<Self> {
+        match kind.container {
+            Container::Mp4 => Ok(Self::Mp4(Default::default())),
+            Container::Webm => Ok(Self::Webm(Default::default())),
+            _ => Err("Unsupported source buffer type".into()),
+        }
+    }
+}
+impl MediaType {
+    pub fn mse_enabled(&self) -> bool {
+        matches!(self.container, Container::Mp4 | Container::Webm) && self.supported()
+    }
+}
+
+fn track_ranges(track: &Track) -> Ranges {
+    let mut ranges = Vec::new();
+    for f in &track.frames {
+        // Frames are stored in decode order. Merge their presentation
+        // intervals separately, including reordered H.264 B frames.
+        let start = f.pts.max(0);
+        let end = f.end();
+        if end > start {
+            ranges.push((start, end));
+        }
+    }
+    ranges.sort_unstable();
+    let mut out: Ranges = Vec::new();
+    for (a, b) in ranges {
+        if let Some(last) = out.last_mut()
+            && a <= last.1 + (b - a).saturating_mul(2).clamp(50_000, 120_000)
+        {
+            last.1 = last.1.max(b);
+        } else {
+            out.push((a, b));
+        }
+    }
+    out
+}
+fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Ranges {
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if lo < hi {
+            out.push((lo, hi));
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+fn ranges(movie: &Movie, ended: bool) -> Ranges {
+    movie
+        .tracks
+        .iter()
+        .map(|track| {
+            let mut r = track_ranges(track);
+            if ended && let Some(p) = r.last_mut() {
+                p.1 = movie.duration;
+            }
+            r
+        })
+        .reduce(|a, b| intersect(&a, &b))
+        .unwrap_or_default()
+}
+
+#[derive(Default, Clone)]
+struct Storage {
+    bytes: BTreeMap<u64, Arc<[u8]>>,
+    movie: Movie,
+}
+impl Storage {
+    fn len(&self) -> usize {
+        self.bytes.values().map(|b| b.len()).sum()
+    }
+    fn trim(&mut self) {
+        let mut keep = std::collections::HashSet::new();
+        self.movie.duration = 0;
+        for t in &mut self.movie.tracks {
+            t.duration = t.frames.iter().map(Frame::end).max().unwrap_or(0);
+            self.movie.duration = self.movie.duration.max(t.duration);
+            for f in &t.frames {
+                if let Some((&base, _)) = self.bytes.range(..=f.offset).next_back() {
+                    keep.insert(base);
+                }
+            }
+        }
+        self.bytes.retain(|start, _| keep.contains(start));
+    }
+}
+pub struct Buffer {
+    parser: Parser,
+    schema: Schema,
+    need_key: bool,
+    kind: MediaType,
+    storage: Storage,
+    next: u64,
+    pub timestamp_offset: i64,
+    pub window: (i64, i64),
+    pub sequence: bool,
+    sequence_start: Option<i64>,
+    pub updating: bool,
+}
+fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) {
+    let video = t.is_video();
+    let mut key_required = false;
+    t.frames.retain(|f| {
+        if (start == 0 || start <= f.pts) && f.pts < end {
+            key_required = dependencies && video;
+            false
+        } else {
+            if f.key {
+                key_required = false;
+            }
+            !key_required
+        }
+    });
+}
+impl Buffer {
+    pub fn new(kind: &MediaType) -> Res<Self> {
+        Ok(Self {
+            parser: Parser::for_type(kind)?,
+            schema: Schema::default(),
+            need_key: true,
+            kind: kind.clone(),
+            storage: Storage::default(),
+            next: 0,
+            timestamp_offset: 0,
+            window: (0, i64::MAX),
+            sequence: false,
+            sequence_start: None,
+            updating: false,
+        })
+    }
+    pub fn change_type(&mut self, kind: &MediaType) -> Res<()> {
+        self.parser = Parser::for_type(kind)?;
+        self.need_key = true;
+        self.kind = kind.clone();
+        Ok(())
+    }
+    pub fn initialization(&self) -> Option<&Movie> {
+        match &self.parser {
+            Parser::Mp4(p) => p.init.as_ref(),
+            Parser::Webm(p) => p.init.as_ref(),
+        }
+    }
+    pub fn highest_pts(&self) -> i64 {
+        self.storage
+            .movie
+            .tracks
+            .iter()
+            .flat_map(|t| t.frames.iter().map(|f| f.pts))
+            .max()
+            .unwrap_or(0)
+    }
+    pub fn pending(&self) -> usize {
+        match &self.parser {
+            Parser::Mp4(p) => p.pending(),
+            Parser::Webm(p) => p.pending(),
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.pending() + self.storage.len()
+    }
+    pub fn ranges(&self) -> Ranges {
+        ranges(&self.storage.movie, false)
+    }
+    pub fn duration(&self) -> i64 {
+        self.storage.movie.duration
+    }
+    pub fn abort(&mut self) {
+        match &mut self.parser {
+            Parser::Mp4(p) => p.abort(),
+            Parser::Webm(p) => p.abort(),
+        }
+        self.window = (0, i64::MAX);
+        self.need_key = true;
+        self.updating = false;
+    }
+    pub fn set_sequence_start(&mut self, us: i64) {
+        self.timestamp_offset = us;
+        self.sequence_start = Some(us);
+    }
+    pub fn remove(&mut self, start: i64, end: i64) {
+        for t in &mut self.storage.movie.tracks {
+            remove_frames(t, start, end, true);
+        }
+        self.storage.trim();
+    }
+    pub fn append(&mut self, data: &[u8]) -> Res<()> {
+        if data.len() > MAX_APPEND || self.bytes() + data.len() > MAX_BUFFER_BYTES {
+            return Err(LIMIT.into());
+        }
+        let mut schema = self.schema.clone();
+        let units = match &mut self.parser {
+            Parser::Mp4(p) => p.append(data, &mut schema, &self.kind)?,
+            Parser::Webm(p) => p.append(data, &mut schema, &self.kind)?,
+        };
+        if units.is_empty() {
+            self.schema = schema;
+            return Ok(());
+        }
+        let mut need_key = self.need_key;
+        let mut result = self.storage.clone();
+        let mut next = self.next;
+        let mut offset = self.timestamp_offset;
+        let mut count = result
+            .movie
+            .tracks
+            .iter()
+            .map(|t| t.frames.len())
+            .sum::<usize>();
+        let mut sequence_start = self.sequence_start;
+        for unit in units {
+            need_key |= unit.new_init;
+            let base = next;
+            next = base
+                .checked_add(unit.bytes.len() as u64)
+                .filter(|&p| p < ADDRESS_SPACE)
+                .ok_or(LIMIT)?;
+            if self.sequence {
+                let first = unit
+                    .movie
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.frames.iter())
+                    .map(|f| f.pts)
+                    .min()
+                    .unwrap_or(0);
+                offset = sequence_start
+                    .take()
+                    .unwrap_or(result.movie.duration)
+                    .checked_sub(first)
+                    .ok_or(INVALID)?;
+            }
+            for mut part in unit.movie.tracks {
+                if part.frames.is_empty() {
+                    continue;
+                }
+                let video = part.is_video();
+                let mut frames = std::mem::take(&mut part.frames);
+                for f in &mut frames {
+                    f.offset = f.offset.checked_add(base).ok_or(INVALID)?;
+                    f.pts = f
+                        .pts
+                        .checked_add(offset)
+                        .filter(|p| p.unsigned_abs() <= MAX_TIME as u64)
+                        .ok_or(INVALID)?;
+                }
+                frames.retain(|f| {
+                    let keep = (f.pts >= self.window.0
+                        || self.window.0 == 0 && f.end() > 0 && !video)
+                        && f.end() <= self.window.1;
+                    if !video {
+                        return keep;
+                    }
+                    if !keep {
+                        need_key = true;
+                        return false;
+                    }
+                    if f.key {
+                        need_key = false;
+                    }
+                    !need_key
+                });
+                if frames.is_empty() {
+                    continue;
+                }
+                let (t, description) = if let Some(i) = result
+                    .movie
+                    .tracks
+                    .iter()
+                    .position(|t| t.is_video() == video)
+                {
+                    let t = &mut result.movie.tracks[i];
+                    let desc = t.register(part.initial)?;
+                    (t, desc)
+                } else {
+                    part.duration = 0;
+                    result.movie.tracks.push(part);
+                    (result.movie.tracks.last_mut().unwrap(), 0)
+                };
+                let mut lo = frames.iter().map(|f| f.pts).min().unwrap();
+                let mut i = if lo >= t.duration - 2000 {
+                    t.frames.len()
+                } else {
+                    t.frames
+                        .iter()
+                        .position(|f| f.pts >= lo)
+                        .unwrap_or(t.frames.len())
+                };
+                if video
+                    && !frames[0].key
+                    && (i == 0
+                        || t.frames[i - 1].description != description
+                        || t.frames[i - 1].end() + 100_000 < lo)
+                {
+                    let Some(first) = frames.iter().position(|f| f.key) else {
+                        need_key = true;
+                        continue;
+                    };
+                    frames.drain(..first);
+                    lo = frames.iter().map(|f| f.pts).min().unwrap();
+                }
+                for f in &mut frames {
+                    f.description = description;
+                }
+                let hi = frames.iter().map(Frame::end).max().unwrap();
+                if lo < t.duration - 2000 {
+                    let before = t.frames.len();
+                    remove_frames(t, lo, hi, true);
+                    count -= before - t.frames.len();
+                    i = t
+                        .frames
+                        .iter()
+                        .position(|f| f.pts >= lo)
+                        .unwrap_or(t.frames.len());
+                } else {
+                    i = t.frames.len();
+                }
+                count += frames.len();
+                if count > MAX_ENTRIES {
+                    return Err(LIMIT.into());
+                }
+                t.frames.splice(i..i, frames);
+                t.duration = t.duration.max(hi);
+                result.movie.duration = result.movie.duration.max(hi);
+            }
+            if result.bytes.len() >= 32768 {
+                return Err(LIMIT.into());
+            }
+            result.bytes.insert(base, unit.bytes);
+        }
+        result.trim();
+        self.schema = schema;
+        self.need_key = need_key;
+        self.storage = result;
+        self.next = next;
+        self.timestamp_offset = offset;
+        self.sequence_start = sequence_start;
+        Ok(())
+    }
+}
+
+/// A single media element may be attached to a feed at a time. Each
+/// publish replaces the immutable view, even if the consumer has not
+/// seen an earlier update. Holding an old view keeps the old bytes and
+/// frame index consistent until the decoder can switch both at once.
+#[derive(Default, Clone)]
+pub struct Feed(Arc<Mutex<Head>>);
+#[derive(Default)]
+struct Head {
+    revision: u64,
+    view: View,
+    consumer: Option<Thread>,
+    wakers: Vec<ferrum_platform::media::WakeSignal>,
+}
+#[derive(Default, Clone)]
+pub(crate) struct View {
+    storage: Arc<Storage>,
+    pub(crate) ended: bool,
+    pub(crate) ranges: Arc<[(i64, i64)]>,
+    pub(crate) duration: i64,
+}
+impl View {
+    pub fn movie(&self) -> &Movie {
+        &self.storage.movie
+    }
+}
+impl Bytes for View {
+    fn size(&self) -> u64 {
+        self.storage
+            .bytes
+            .last_key_value()
+            .map_or(0, |(&at, data)| at + data.len() as u64)
+    }
+    fn read(&mut self, at: u64, len: usize) -> Res<Vec<u8>> {
+        if len > MAX_PACKET {
+            return Err(LIMIT.into());
+        }
+        let (&base, bytes) = self.storage.bytes.range(..=at).next_back().ok_or(INVALID)?;
+        let start = usize::try_from(at - base).map_err(|_| INVALID)?;
+        bytes
+            .get(start..start.checked_add(len).ok_or(INVALID)?)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| INVALID.into())
+    }
+}
+impl Feed {
+    pub fn publish(&self, buffers: &[&Buffer], declared: Option<i64>, ended: bool) -> Res<()> {
+        if buffers.len() > MAX_TRACKS {
+            return Err(LIMIT.into());
+        }
+        let mut total = 0;
+        let mut storage = Storage::default();
+        for (index, buf) in buffers.iter().enumerate() {
+            let prefix = index as u64 * ADDRESS_SPACE;
+            let old = &buf.storage;
+            for t in &old.movie.tracks {
+                if t.frames.is_empty() {
+                    continue;
+                }
+                total += t.frames.len();
+                if total > MAX_ENTRIES {
+                    return Err(LIMIT.into());
+                }
+                if storage
+                    .movie
+                    .tracks
+                    .iter()
+                    .any(|s| s.is_video() == t.is_video())
+                {
+                    return Err("A track of this kind is already active".into());
+                }
+                let mut t = t.clone();
+                for f in &mut t.frames {
+                    f.offset += prefix;
+                }
+                storage.movie.duration = storage.movie.duration.max(t.duration);
+                storage.movie.tracks.push(t);
+            }
+            storage.bytes.extend(
+                old.bytes
+                    .iter()
+                    .map(|(&at, bytes)| (at + prefix, bytes.clone())),
+            );
+        }
+        let duration = declared
+            .filter(|&v| v >= 0 && v != i64::MAX)
+            .unwrap_or(storage.movie.duration);
+        let ranges = ranges(&storage.movie, ended);
+        if ranges.len() > 32768 {
+            return Err(LIMIT.into());
+        }
+        let view = View {
+            storage: Arc::new(storage),
+            ended,
+            ranges: ranges.into(),
+            duration,
+        };
+        let mut head = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        head.revision = head.revision.wrapping_add(1);
+        head.view = view;
+        if let Some(t) = &head.consumer {
+            t.unpark();
+        }
+        for waker in &head.wakers {
+            waker.wake();
+        }
+        Ok(())
+    }
+    pub(crate) fn register_waker(&self, waker: ferrum_platform::media::WakeSignal) {
+        let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if h.wakers.len() >= 8 {
+            h.wakers.remove(0);
+        }
+        h.wakers.push(waker);
+    }
+    pub fn buffered(&self) -> Ranges {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .ranges
+            .to_vec()
+    }
+    pub(crate) fn observe(&self, revision: &mut u64) -> Option<View> {
+        let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if h.consumer.is_none() {
+            h.consumer = Some(std::thread::current());
+        }
+        if h.revision == *revision {
+            return None;
+        }
+        *revision = h.revision;
+        Some(h.view.clone())
+    }
+}

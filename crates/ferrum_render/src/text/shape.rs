@@ -1,0 +1,586 @@
+//! A single horizontal run iterator for layout, painting and caret movement.
+//! Cache keys include the selected face and its variable instance. Exposing
+//! a newly loaded web face invalidates family selection and word widths.
+use super::{FontSystem, FxMap, GlyphCacheKey, GlyphStore};
+use crate::ttf::{
+    RasterizedGlyph,
+    opentype::{self, Offset, Pair},
+};
+use ferrum_css::FontFeatures;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct StyleKey {
+    family: u16,
+    size: u32,
+    weight: u16,
+    italic: bool,
+    spacing: u32,
+    kern: bool,
+    liga: bool,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Run<'a> {
+    pub family: &'a str,
+    pub size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub spacing: f32,
+    pub features: FontFeatures,
+}
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Face {
+    slot: u16,
+    weight: u16,
+    italic: bool,
+}
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+struct Shape {
+    face: Face,
+    id: u32,
+}
+
+struct Word {
+    width: f32,
+    places: Option<Box<[Placement]>>,
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
+    families: FxMap<String, u16>,
+    pub(super) primary_slots: FxMap<(u16, u16, bool), Option<(u16, u16, bool)>>,
+    glyphs: FxMap<(u16, u16, bool, char), Shape>,
+    words: FxMap<StyleKey, FxMap<Box<str>, Word>>,
+    positions: usize,
+    word_count: usize,
+    advances: FxMap<Shape, f32>,
+    pairs: FxMap<(Face, u16, u16, u16), Pair>,
+}
+impl Cache {
+    pub(super) fn invalidate(&mut self) {
+        self.families.clear();
+        self.primary_slots.clear();
+        self.glyphs.clear();
+        self.clear_words();
+    }
+    fn clear_words(&mut self) {
+        self.words.clear();
+        self.word_count = 0;
+        self.positions = 0;
+    }
+    fn store(&mut self, key: StyleKey, text: &str, width: f32, places: Option<Box<[Placement]>>) {
+        let n = places.as_ref().map_or(0, |p| p.len());
+        if self.word_count >= 32768 || self.words.len() >= 2048 || self.positions + n > 524288 {
+            self.clear_words();
+        }
+        self.positions += n;
+        let collection = self.words.entry(key).or_default();
+        if let Some(w) = collection.get_mut(text) {
+            *w = Word { width, places };
+        } else {
+            collection.insert(text.into(), Word { width, places });
+            self.word_count += 1;
+        }
+    }
+    pub(super) fn family(&mut self, name: &str) -> u16 {
+        if let Some(&id) = self.families.get(name) {
+            return id;
+        }
+        if name.len() > 1024 {
+            return u16::MAX;
+        }
+        if self.families.len() >= 512 {
+            self.invalidate();
+        }
+        let id = self.families.len() as u16;
+        self.families.insert(name.to_owned(), id);
+        id
+    }
+}
+impl Shape {
+    fn key(self, size: f32) -> GlyphCacheKey {
+        GlyphCacheKey {
+            font_slot: self.face.slot,
+            glyph_or_char: self.id,
+            size_q4: (size.clamp(4., 256.) * 4.).round() as u16,
+            weight: self.face.weight,
+            italic: self.face.italic,
+        }
+    }
+    fn real(self) -> bool {
+        self.face.slot != u16::MAX
+    }
+}
+impl FontSystem {
+    fn choose_char(&mut self, ch: char, run: Run<'_>) -> Shape {
+        if let Some((slot, weight, italic)) =
+            self.resolve_slot(run.family, run.weight, run.italic, Some(ch))
+        {
+            let gid = self.store.fonts[slot as usize].glyph_index(ch);
+            if gid != 0 || ch == ' ' {
+                return Shape {
+                    face: Face {
+                        slot,
+                        weight,
+                        italic,
+                    },
+                    id: gid as u32,
+                };
+            }
+        }
+        for cjk in [false, true] {
+            if cjk && (ch as u32) < 0x2e80 {
+                break;
+            }
+            let Some(slot) = (if cjk {
+                self.resolve_cjk_slot()
+            } else {
+                self.resolve_symbol_slot()
+            }) else {
+                continue;
+            };
+            let gid = self.store.fonts[slot as usize].glyph_index(ch);
+            if gid != 0 {
+                return Shape {
+                    face: Face {
+                        slot,
+                        weight: 0,
+                        italic: false,
+                    },
+                    id: gid as u32,
+                };
+            }
+        }
+        Shape {
+            face: Face {
+                slot: u16::MAX,
+                weight: 0,
+                italic: false,
+            },
+            id: ch as u32,
+        }
+    }
+    fn shape_for(&mut self, ch: char, family: u16, run: Run<'_>) -> Shape {
+        if family == u16::MAX {
+            return self.choose_char(ch, run);
+        }
+        let k = (family, run.weight, run.italic, ch);
+        if let Some(&g) = self.shaping.glyphs.get(&k) {
+            return g;
+        }
+        let shape = self.choose_char(ch, run);
+        if self.shaping.glyphs.len() >= 32768 {
+            self.shaping.glyphs.clear();
+        }
+        self.shaping.glyphs.insert(k, shape);
+        shape
+    }
+    pub fn get_glyph(
+        &mut self,
+        ch: char,
+        family: &str,
+        size_px: f32,
+        weight: u16,
+        italic: bool,
+    ) -> Arc<RasterizedGlyph> {
+        let id = self.shaping.family(family);
+        let shape = self.shape_for(
+            ch,
+            id,
+            Run {
+                family,
+                size: size_px,
+                weight,
+                italic,
+                spacing: 0.,
+                features: FontFeatures::default(),
+            },
+        );
+        self.store.raster(shape.key(size_px))
+    }
+    fn advance(&mut self, shape: Shape, size: f32, scale: f32) -> f32 {
+        if shape.real() {
+            if let Some(&units) = self.shaping.advances.get(&shape) {
+                return units * scale;
+            }
+            let face = shape.face;
+            let font = &self.store.fonts[face.slot as usize];
+            if let Some(units) = font.advance_units(shape.id as u16, face.weight, face.italic) {
+                if self.shaping.advances.len() >= 32768 {
+                    self.shaping.advances.clear();
+                }
+                self.shaping.advances.insert(shape, units);
+                return units * scale;
+            }
+        }
+        self.store.raster(shape.key(size)).advance_width
+    }
+    fn pair(&mut self, a: Shape, b: Shape, script: u16, skip: u64) -> Pair {
+        let f = a.face;
+        let k = (f, a.id as u16, b.id as u16, script);
+        if skip == 0
+            && let Some(&v) = self.shaping.pairs.get(&k)
+        {
+            return v;
+        }
+        let v =
+            self.store.fonts[f.slot as usize].positioning(k.1, k.2, script, f.weight, f.italic, skip);
+        if skip == 0 {
+            if self.shaping.pairs.len() >= 32768 {
+                self.shaping.pairs.clear();
+            }
+            self.shaping.pairs.insert(k, v);
+        }
+        v
+    }
+    fn style_key(&mut self, run: Run<'_>) -> StyleKey {
+        StyleKey {
+            family: self.shaping.family(run.family),
+            size: run.size.to_bits(),
+            weight: run.weight,
+            italic: run.italic,
+            spacing: run.spacing.to_bits(),
+            kern: run.features.kerning_enabled(),
+            liga: run.features.ligatures_enabled(run.spacing),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cluster {
+    glyph: Shape,
+    units: usize,
+    scale: f32,
+    advance: f32,
+    offset: Offset,
+    visible: bool,
+    script: u16,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
+    pub x: f32,
+    pub y: f32,
+    pub pen: f32,
+    pub advance: f32,
+    pub count: usize,
+    pub visible: bool,
+    key: GlyphCacheKey,
+}
+impl Placement {
+    #[inline]
+    pub fn with_raster<R>(self, store: &mut GlyphStore, f: impl FnOnce(&RasterizedGlyph) -> R) -> R {
+        store.raster_with(self.key, f)
+    }
+}
+impl FontSystem {
+    fn walk(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        key: StyleKey,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
+        if run.size <= 0.1 || !run.size.is_finite() || text.is_empty() {
+            return 0.;
+        }
+        let mut pen = 0.;
+        let mut emit = |store: &mut GlyphStore, c: Cluster| {
+            let advance = c.advance + c.offset.advance * c.scale;
+            output(
+                store,
+                Placement {
+                    key: c.glyph.key(run.size),
+                    x: pen + c.offset.x * c.scale,
+                    y: -c.offset.y * c.scale,
+                    pen,
+                    advance,
+                    count: c.units,
+                    visible: c.visible,
+                },
+            );
+            pen += advance;
+        };
+        let mut pending: Option<Cluster> = None;
+        let mut skip = 0;
+        let mut written_script = 1;
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            let control = matches!(ch, '\t' | '\r' | '\n');
+            let mut g = self.shape_for(if control { ' ' } else { ch }, key.family, run);
+            let script = opentype::script(ch);
+            if script != 1 {
+                written_script = script;
+            }
+            let mut count = 1;
+            let scale = if g.real() {
+                let slot = g.face.slot as usize;
+                if !control
+                    && !chars.as_str().is_empty()
+                    && self.store.fonts[slot].starts_ligature(g.id as u16, written_script, key.liga)
+                {
+                    let mut lookahead = [g.id as u16; 16];
+                    let mut n = 1;
+                    for next in chars.clone().take(lookahead.len() - 1) {
+                        if matches!(next, '\r' | '\n' | '\t') {
+                            break;
+                        }
+                        let rhs = self.shape_for(next, key.family, run);
+                        if rhs.face != g.face {
+                            break;
+                        }
+                        lookahead[n] = rhs.id as u16;
+                        n += 1;
+                    }
+                    if let Some((gid, consumed)) =
+                        self.store.fonts[slot].ligature(&lookahead[..n], written_script, key.liga)
+                    {
+                        g.id = gid as u32;
+                        count = consumed;
+                        for _ in 1..consumed {
+                            chars.next();
+                        }
+                    }
+                }
+                self.store.fonts[slot].scale_for_pixel_height(run.size)
+            } else {
+                1.
+            };
+            let advance = match ch {
+                '\n' | '\r' => 0.,
+                '\t' => self.advance(g, run.size, scale) * 4. + run.spacing,
+                _ => self.advance(g, run.size, scale) + run.spacing * count as f32,
+            };
+            let mut current = Cluster {
+                glyph: g,
+                units: count,
+                scale,
+                advance,
+                offset: Offset::default(),
+                visible: !control,
+                script: written_script,
+            };
+            if let Some(mut prev) = pending.take() {
+                if key.kern && prev.visible && !control && g.real() && prev.glyph.face == g.face {
+                    let mask = if prev.script == 1 {
+                        written_script
+                    } else {
+                        prev.script
+                    };
+                    let pair = self.pair(prev.glyph, g, mask, skip);
+                    prev.offset.x += pair.left.x;
+                    prev.offset.y += pair.left.y;
+                    prev.offset.advance += pair.left.advance;
+                    current.offset = pair.right;
+                    skip = pair.skip;
+                } else {
+                    skip = 0;
+                }
+                emit(&mut self.store, prev);
+            }
+            pending = Some(current);
+        }
+        if let Some(c) = pending {
+            emit(&mut self.store, c);
+        }
+        pen.max(0.)
+    }
+
+    /// Iterates shaped glyph placements for `text`, borrowing `shaping.words`
+    /// immutably alongside `&mut GlyphStore` on cache hits (zero `Arc` atomic ops).
+    pub(crate) fn place(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
+        let key = self.style_key(run);
+        if text.len() > 256 || key.family == u16::MAX {
+            return self.walk(text, run, key, output);
+        }
+        if let Some(word) = self
+            .shaping
+            .words
+            .get(&key)
+            .and_then(|words| words.get(text))
+            && let Some(positions) = word.places.as_deref()
+        {
+            let width = word.width;
+            let store = &mut self.store;
+            for &place in positions {
+                output(store, place);
+            }
+            return width;
+        }
+        let mut positions = Vec::with_capacity(text.len().min(64));
+        let width = self.walk(text, run, key, |store, pos| {
+            positions.push(pos);
+            output(store, pos);
+        });
+        self.shaping.store(key, text, width, Some(positions.into_boxed_slice()));
+        width
+    }
+
+    pub(crate) fn measure_run_width(&mut self, text: &str, run: Run<'_>) -> f32 {
+        self.measure_run(text, run)
+    }
+
+    pub fn measure_text(
+        &mut self,
+        text: &str,
+        family: &str,
+        size_px: f32,
+        weight: u16,
+        italic: bool,
+        letter_spacing: f32,
+    ) -> f32 {
+        self.measure_run(
+            text,
+            Run {
+                family,
+                size: size_px,
+                weight,
+                italic,
+                spacing: letter_spacing,
+                features: Default::default(),
+            },
+        )
+    }
+    pub fn measure_style(&mut self, text: &str, style: &ferrum_css::ComputedStyle) -> f32 {
+        self.measure_run(
+            text,
+            Run {
+                family: &style.font_family,
+                size: style.font_size,
+                weight: style.font_weight,
+                italic: style.italic,
+                spacing: style.letter_spacing,
+                features: style.font_features,
+            },
+        )
+    }
+    fn measure_run(&mut self, text: &str, run: Run<'_>) -> f32 {
+        let key = self.style_key(run);
+        let cache = text.len() <= 256 && key.family != u16::MAX;
+        if cache && let Some(w) = self.shaping.words.get(&key).and_then(|map| map.get(text)) {
+            return w.width;
+        }
+        let width = self.walk(text, run, key, |_, _| {});
+        if cache {
+            self.shaping.store(key, text, width, None);
+        }
+        width
+    }
+
+    /// One stop per input scalar. Divide a ligature into caret intervals
+    /// even though the rasterizer receives a single glyph.
+    pub fn char_x_positions(
+        &mut self,
+        text: &str,
+        family: &str,
+        size_px: f32,
+        weight: u16,
+        italic: bool,
+        letter_spacing: f32,
+    ) -> Vec<f32> {
+        self.run_positions(
+            text,
+            Run {
+                family,
+                size: size_px,
+                weight,
+                italic,
+                spacing: letter_spacing,
+                features: Default::default(),
+            },
+        )
+    }
+    pub fn styled_positions(
+        &mut self,
+        text: &str,
+        style: &ferrum_css::ComputedStyle,
+        zoom: f32,
+    ) -> Vec<f32> {
+        self.run_positions(
+            text,
+            Run {
+                family: &style.font_family,
+                size: style.font_size * zoom,
+                weight: style.font_weight,
+                italic: style.italic,
+                spacing: style.letter_spacing * zoom,
+                features: style.font_features,
+            },
+        )
+    }
+    fn run_positions(&mut self, text: &str, run: Run<'_>) -> Vec<f32> {
+        let mut stops = Vec::with_capacity(text.len().min(4096) + 1);
+        stops.push(0.);
+        self.place(text, run, |_, p| {
+            for i in 1..=p.count {
+                stops.push(p.pen + p.advance * (i as f32 / p.count as f32));
+            }
+        });
+        if stops.len() == 1 && !text.is_empty() {
+            stops.resize(text.chars().count() + 1, 0.);
+        }
+        stops
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Painter;
+
+    #[test]
+    fn paint_width_and_caret_positions_stay_in_sync() {
+        let mut fonts = FontSystem::new();
+        let mut p = Painter::new(620, 90);
+        for value in [
+            "AV office",
+            "Город Тула",
+            "Цена 15 290 ₽",
+            "ab\tcd\nF",
+            "a😀b",
+        ] {
+            let w = fonts.measure_text(value, "Arial", 20., 400, false, 0.);
+            let positions = fonts.char_x_positions(value, "Arial", 20., 400, false, 0.);
+            let drawn = p.draw_text(
+                &mut fonts,
+                5.5,
+                31.,
+                value,
+                "Arial",
+                20.,
+                400,
+                false,
+                0.,
+                [28, 133, 90, 234],
+            );
+            assert_eq!(positions.len(), value.chars().count() + 1);
+            assert_eq!(w, *positions.last().unwrap());
+            assert_eq!(w, drawn);
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn measuring_uses_metrics_and_font_switches_drop_cached_plans() {
+        let mut fonts = FontSystem::new();
+        let mut style = ferrum_css::ComputedStyle::default();
+        style.font_family = "Arial".into();
+        style.font_size = 32.;
+        let w = fonts.measure_style("AVATAR", &style);
+        style.font_features.kerning = Some(false);
+        let wider = fonts.measure_style("AVATAR", &style);
+        assert!(w < wider, "kerned {w} expected less than unkerned {wider}");
+        assert!(fonts.store.glyph_cache.is_empty());
+        assert!(fonts.shaping.word_count >= 2);
+        let web = ferrum_platform::SystemFonts::load_font_ttf("Courier New", false, false).unwrap();
+        assert!(fonts.register_web_font("Arial", web));
+        assert_eq!(fonts.shaping.word_count, 0);
+        let new = fonts.measure_style("AVATAR", &style);
+        assert_ne!(wider, new);
+        fonts.clear_web_faces();
+        assert_eq!(fonts.measure_style("AVATAR", &style), wider);
+    }
+}

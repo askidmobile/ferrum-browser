@@ -65,7 +65,7 @@ fn load_and_settle(
         })
     };
 
-    let mut app = BrowserApp::new(width, height, Some(url));
+    let mut app = BrowserApp::new_isolated(width, height, Some(url));
     let start = Instant::now();
     let mut settled_frames = 0usize;
 
@@ -184,7 +184,7 @@ fn run_ya_and_alice_probe() {
             height: 840,
             dark_mode: true,
         });
-        let mut app = BrowserApp::new(1280, 840, Some(url));
+        let mut app = BrowserApp::new_isolated(1280, 840, Some(url));
         let mut settled = 0usize;
         loop {
             app.tick(&mut win);
@@ -536,7 +536,7 @@ fn live_focused_input_visual_check() {
             height: 820,
             dark_mode: true,
         });
-        let mut app = BrowserApp::new(1280, 820, Some(url));
+        let mut app = BrowserApp::new_isolated(1280, 820, Some(url));
         let start = Instant::now();
         let mut settled = 0usize;
         loop {
@@ -664,7 +664,7 @@ fn live_human_interaction_audit() {
             dark_mode: true,
         })
         .expect("Real Win32 window");
-        let mut app = BrowserApp::new(1280, 840, Some("https://www.google.com/"));
+        let mut app = BrowserApp::new_isolated(1280, 840, Some("https://www.google.com/"));
         let start = Instant::now();
         let mut settled = 0usize;
         loop {
@@ -918,7 +918,7 @@ fn live_human_interaction_audit() {
             dark_mode: true,
         })
         .expect("Real Win32 window");
-        let mut app = BrowserApp::new(1280, 840, Some("https://alice.yandex.ru/"));
+        let mut app = BrowserApp::new_isolated(1280, 840, Some("https://alice.yandex.ru/"));
         let start = Instant::now();
         let mut settled = 0usize;
         loop {

@@ -1,0 +1,73 @@
+# Как измерять производительность и соответствие стандартам Ferrum Browser v0.3.0
+
+Тестовая машина: Windows x64 `10.0.26300`, Intel Core i7-9700, `rustc 1.100.0` (Edition 2024), Python 3.12.5. Эталон для локальных страниц и JavaScript — установленный Chrome `158.0.8127.108`. Все замеры от 14 декабря 2026 года выполнены в release-сборках.
+
+## 1. Отрисовка и ручной x86-64 AVX2 `asm!` (`ferrum_platform`)
+
+```powershell
+python -X utf8 tools/paint_compare.py --rounds 3
+cargo test --locked -p ferrum_platform pixels
+cargo test --locked -p ferrum_platform --features portable-pixels pixels
+cargo test --release --locked -p ferrum_platform conversion_benchmark -- --ignored --nocapture
+```
+
+Скрипт собирает одну ревизию дважды: с `--features ferrum_platform/portable-pixels` (отключает ручные векторные и `asm!`-функции) и в стандартной сборке с runtime-выбором через `is_x86_feature_detected!("avx2")` (без глобального `-C target-feature=+avx2`). Все шесть хешей итоговых кадров `1280 × 720` совпали побитово во всех трёх раундах.
+
+| Операция | Реализация | Переносимый путь, мс | AVX2, мс (медиана) | Лучший раунд AVX2, мс | Ускорение vs portable |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Сплошная заливка | общий код | 0,104 | 0,104 | 0,095 | 1,00× (шум) |
+| Полупрозрачный слой (`avx2::composite`) | **ручной x86-64 AVX2 `core::arch::asm!`** | 0,982 | **0,162** | 0,152 | **6,06×** |
+| Скруглённые карточки | `std::arch` AVX2 | 1,861 | 1,182 | 1,105 | 1,57× |
+| Непрозрачное RGBA | `std::arch` AVX2 | 2,256 | **0,192** | 0,160 | **11,76×** |
+| Полупрозрачное RGBA | `std::arch` AVX2 | 2,258 | **0,390** | 0,347 | **5,79×** |
+| Масштабирование RGBA | `std::arch` AVX2 | 25,016 | **3,773** | 3,618 | **6,63×** |
+| NV12 -> BGRA (`1920 × 1080`, шум) | `std::arch` AVX2 | 7,7551 | **1,5319** | — | **5,06×** |
+| NV12 -> BGRA (`1920 × 1080`, градиент) | `std::arch` AVX2 | 6,3519 | **1,5165** | — | **4,19×** |
+
+Модульные дифференциальные тесты `pixels` (с канареечной защитой границ строк) пройдены `6/6` как в режиме AVX2, так и в режиме `--features portable-pixels`.
+
+## 2. JavaScript VM (`examples/js_bench.rs`, до и после оптимизаций)
+
+```powershell
+cargo build --release --locked --example js_bench
+python -X utf8 tools/js_compare.py --before target/qa-ferrum/handoff-base-20261214/js_bench-before.exe --browser 'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe' --batch 8 --rounds 3
+```
+
+Все контрольные суммы совпали между `before` (SHA-256 `e95dc3e9...`), `after` (SHA-256 `6bddca1f...`) и Chrome `158.0.8127.108`.
+
+| Задача (`--batch 8 --rounds 3`) | Ferrum до, мс | Ferrum после, мс | Дельта | Chrome 158 (V8), мс |
+| --- | ---: | ---: | ---: | ---: |
+| `object literals` | 50,1710 | **40,1360** | **−20,0% (1,25×)** | 1,3750 |
+| `integer sum` | 4,9810 | **4,8150** | −3,3% | 0,3500 |
+| `property writes` | 3,8120 | **3,7420** | −1,8% | 0,4625 |
+| `byte stream` | 20,8420 | 20,8690 | +0,1% (шум) | 2,1875 |
+| `dense array` | 4,7460 | 4,7790 | +0,7% (шум) | 0,6875 |
+| `typed array` | 5,1270 | 5,1450 | +0,4% (шум) | 0,7250 |
+| `indexed object` | 4,7020 | 4,7140 | +0,3% (шум) | 0,7125 |
+
+## 3. Память, старт Windows GUI и длительные потоки
+
+Замеры релизного `ferrum-browser.exe` v0.3.0 (`PE Subsystem = 2 / WINDOWS_GUI`, `0` консольных окон `ConsoleWindowClass`, запуск через `.lnk` + `ShellExecuteW` в изолированной папке):
+
+- Холодный старт до видимого отрисованного окна: **`39,9 мс`**; тёплый старт: **`58,2 мс`**.
+- Чистое закрытие `WM_CLOSE` для 22 процессов: **`159,9 мс`**, процессов-сирот: **`0`**.
+
+| Число вкладок | Всего процессов (родитель + AppContainer) | Working Set, МиБ | Private Bytes, МиБ | Idle CPU, % |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2 | 62,1 | 40,1 | 0,00 |
+| 5 | 6 | 199,9 | 144,3 | 5,86 |
+| 10 | 11 | 372,3 | 275,6 | 0,00 |
+| 20 | 21 | 717,1 | 538,1 | 0,00 |
+
+- **30-минутный локальный стресс-тест MSE + ABR** (`tests/media_playback.rs::media_source_thirty_minute_abr_eviction_seek_and_controls`): `920` парных сегментов (`1840` с видео AVC `320×240 <-> 640×480` + `1880` с аудио AAC), прокачано **`42 МиБ`**, удержано в RAM после скользящего `SourceBuffer.remove()` **`1909 КиБ` (`1,86 МиБ`)**, `0` ошибок, после `drop(rt)` удержано `0` Б.
+- **96-МиБ кэш с `If-Range`** (`crates/ferrum_net/tests/cache_network.rs::large_96mib_ranges_if_range_eviction_restart_and_416`): виртуальный файл `96 МиБ`, передано `18 МиБ << 96 МиБ`, RAM-кэш ограничен `<= 16 MiB`, `0` сетевых запросов после перезапуска кэша.
+
+## 4. Соответствие веб-стандартам (WPT и Test262)
+
+- **Официальный Test262** (ревизия `e4a5a93b463b02653ce963c58c9fabbfaec528d3`, `--include-async --include-modules`, Проход 1 `--steps 1000000` + Проход 2 `--retry-budget --steps 250000000`, `test262.exe` SHA-256 `c0eab4aa...`):
+  - **Итого: `65 484 / 65 951` режимов (`99,29%`)** по `33 879` файлам (`311` файлов с host hook `$262.*` пропущены).
+  - **16 из 20 разделов — 100,00%**: `Array (6097/6097)`, `Boolean (99/99)`, `Date (1214/1214)`, `Error (176/176)`, `Function (867/867)`, `JSON (328/328)`, `Map (403/403)`, `Math (654/654)`, `Number (678/678)`, `Object (6800/6800)`, `Promise (1456/1456)`, `Reflect (306/306)`, `Set (762/762)`, `Symbol (158/158)`, `WeakMap (279/279)`, `WeakSet (168/168)`.
+  - Оставшиеся 4 раздела: `language/statements` `17923/17960` (`99,79%`), `language/expressions` `21225/21369` (`99,33%`), `built-ins/String` `2335/2437` (`95,81%`), `built-ins/RegExp` `3556/3740` (`95,08%`).
+- **WPT (15 закреплённых наборов)**:
+  - 100% PASS: `webstorage` (`25/25`, `1253/0`), `IndexedDB` (`210/210`, `1558/0`), `fs` (`20/20`, `229/0`), `storage/buckets` (`7/7`, `94/0`), `service-workers/cache-storage` (`11/11`, `151/0`), `streams` (`2/2`, `248/0`), `streams/writable-streams` (`15/15`, `191/0`), `streams/piping` (`13/13`, `230/0`), `streams/transform-streams` (`11/11`, `133/0`), `streams/readable-byte-streams` (`10/10`, `248/0`).
+  - Частичные: `xhr` (`73/74`, `581/1` — единственный fail намеренный RFC 9110 CTL), `fetch/api/request` (`20/21`, `344/1`), `fetch/api/response` (`23/25`, `229/1`, `1` incomplete), `fetch/api/headers` (`12/14`, `235/58`), `streams/readable-streams` (`15/18`, `346/12`).

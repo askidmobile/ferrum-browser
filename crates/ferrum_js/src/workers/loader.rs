@@ -1,0 +1,212 @@
+//! Resolve and authorize a worker's entry request in the owning realm.
+//! A blob URL is a capability for the specific registered Blob. The URL
+//! by itself can never promote a network response to that origin.
+use super::*;
+use ferrum_net::{
+    CspPolicy, EmbedderPolicy, HttpClient, HttpRequest, HttpResponse, ReferrerPolicy, ResourceKind,
+    ResourcePolicy, javascript_mime,
+};
+const MAX_SOURCE: usize = 16 * 1024 * 1024;
+pub(super) struct Init {
+    pub url: Url,
+    pub module: bool,
+    pub credentials: Credentials,
+    pub origin: Url,
+    pub http: HttpClient,
+    pub policy: Option<CspPolicy>,
+    pub name: String,
+    pub bus: channels::Bus,
+    pub partition: String,
+    pub databases: crate::indexed::broker::Profile,
+    pub database_partition: Option<String>,
+    pub isolated: bool,
+    pub source: String,
+    failure: Option<String>,
+}
+fn option(
+    rt: &mut JsRuntime,
+    opts: Option<&JsVal>,
+    key: &str,
+    default: &str,
+) -> Result<String, JsVal> {
+    match opts {
+        Some(o @ JsVal::Object(_)) => {
+            let val = rt.get_prop(o, key)?;
+            if !matches!(val, JsVal::Undefined) {
+                return Ok(rt.checked_text(&val)?.to_string());
+            }
+        }
+        None | Some(JsVal::Undefined | JsVal::Null) => {}
+        _ => return Err(rt.throw_str("TypeError: expected WorkerOptions")),
+    }
+    Ok(default.into())
+}
+fn source(mime: &str, bytes: &[u8], blob_worker: bool) -> Result<String, String> {
+    // Browsers accept `new Blob([source])` workers whose MIME type is empty;
+    // anti-bot widgets (Yandex SmartCaptcha PoW) rely on that behavior.
+    let mime_ok = javascript_mime(mime)
+        || (blob_worker
+            && matches!(
+                mime.trim().to_ascii_lowercase().as_str(),
+                "" | "application/octet-stream"
+            ));
+    if !mime_ok {
+        return Err("Worker script has an invalid JavaScript MIME type".into());
+    }
+    if bytes.len() > MAX_SOURCE {
+        return Err("Worker source limit exceeded".into());
+    }
+    Ok(crate::blob::text(bytes))
+}
+fn script(response: &HttpResponse) -> Result<String, String> {
+    if !(200..300).contains(&response.status) {
+        return Err("Worker script request failed".into());
+    }
+    source(response.content_type().unwrap_or(""), &response.body, false)
+}
+fn url(rt: &mut JsRuntime, value: &JsVal, sink: &str) -> Result<Url, JsVal> {
+    let text = crate::trusted::input(rt, value, crate::trusted::Type::Url, sink)?;
+    Url::parse_web(&text, Some(&rt.document_base_url))
+        .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))
+}
+impl Init {
+    pub fn parse(rt: &mut JsRuntime, args: &[JsVal]) -> Result<Self, JsVal> {
+        let Some(value) = args.first() else {
+            return Err(rt.throw_str("TypeError: worker URL required"));
+        };
+        let target = url(rt, value, "Worker constructor")?;
+        let opts = args.get(1);
+        let credentials = match option(rt, opts, "credentials", "same-origin")?.as_str() {
+            "omit" => Credentials::Omit,
+            "same-origin" => Credentials::SameOrigin,
+            "include" => Credentials::Include,
+            _ => return Err(rt.throw_str("TypeError: unknown worker credentials")),
+        };
+        let name = option(rt, opts, "name", "")?;
+        let module = match option(rt, opts, "type", "classic")?.as_str() {
+            "module" => true,
+            "classic" => false,
+            _ => return Err(rt.throw_str("TypeError: unknown worker type")),
+        };
+        if rt.frames.opaque
+            || !matches!(rt.base_url.scheme.as_str(), "http" | "https")
+            || target.includes_credentials()
+            || !(rt.base_url.same_origin(&target)
+                || (target.scheme == "blob" && target.web_origin() == rt.base_url.web_origin()))
+        {
+            return Err(throw_dom_exception(rt, 18, "SecurityError"));
+        }
+        // Fetching starts at construction. Revoking a URL immediately
+        // afterwards does not remove a worker's copy of the source.
+        let mut failure = None;
+        let mut text = String::new();
+        if rt
+            .csp
+            .as_ref()
+            .is_some_and(|p| !p.allows_url("worker-src", &rt.base_url, &target))
+        {
+            failure = Some("Worker blocked by Content Security Policy".into())
+        } else if target.scheme == "blob" {
+            match crate::media::lookup_blob(rt, &target.to_string())
+                .ok_or_else(|| "Unknown or revoked worker blob URL".to_string())
+                .and_then(|b| source(&b.mime, b.bytes(), true))
+            {
+                Ok(s) => text = s,
+                Err(e) => failure = Some(e),
+            }
+        }
+        Ok(Self {
+            url: target,
+            module,
+            credentials,
+            origin: rt.base_url.clone(),
+            http: rt.http_client.clone(),
+            policy: rt.csp.clone(),
+            name,
+            bus: rt.channels.bus.clone(),
+            databases: rt.indexed.profile.clone(),
+            database_partition: rt.indexed.partition.clone(),
+            partition: rt
+                .channels
+                .partition
+                .clone()
+                .unwrap_or_else(|| rt.base_url.origin()),
+            isolated: rt.workers.isolated,
+            source: text,
+            failure,
+        })
+    }
+    pub fn load(mut self) -> Result<Self, String> {
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        if self.url.scheme == "blob" {
+            self.origin = Url::parse(&self.origin.origin())?;
+            return Ok(self);
+        }
+        let mut request = HttpRequest::subresource_get(self.url.clone(), &self.origin);
+        let mut policy = ResourcePolicy::new(ResourceKind::Worker, self.policy.take());
+        policy.cors = Some(if self.module {
+            self.credentials
+        } else {
+            Credentials::SameOrigin
+        });
+        request.resource = Some(policy);
+        let response = self
+            .http
+            .send(request)
+            .map_err(|_| "Worker script load failed")?;
+        if !self.origin.same_origin(&response.final_url) || response.origin_tainted {
+            return Err("Invalid worker origin".into());
+        }
+        let embedder = EmbedderPolicy::from_response(&response);
+        if self.http.embedder_policy != EmbedderPolicy::UnsafeNone
+            && embedder == EmbedderPolicy::UnsafeNone
+        {
+            return Err("Worker script did not opt in to COEP".into());
+        }
+        self.http.embedder_policy = embedder;
+        self.http.referrer_policy = response
+            .header("referrer-policy")
+            .and_then(ReferrerPolicy::parse)
+            .unwrap_or_default();
+        self.source = script(&response)?;
+        self.policy = response.csp;
+        self.origin = response.final_url.clone();
+        self.url = response.final_url;
+        Ok(self)
+    }
+}
+pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultValue {
+    if rt.workers.scope.as_ref().is_none_or(|s| s.module) {
+        return Err(rt.throw_str("TypeError: importScripts requires a classic worker"));
+    }
+    // Parse all URLs before executing the first script, then evaluate
+    // them synchronously in order, sharing the caller's instruction cap.
+    let urls = args
+        .iter()
+        .map(|v| url(rt, v, "WorkerGlobalScope importScripts"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut remaining = MAX_SOURCE;
+    for target in urls {
+        if crate::interrupt::requested() {
+            return Err(throw_dom_exception(rt, 20, "AbortError"));
+        }
+        let mut req = HttpRequest::subresource_get(target, &rt.base_url);
+        let mut policy = ResourcePolicy::new(ResourceKind::Script, rt.csp.clone());
+        policy.parser_inserted = false;
+        req.resource = Some(policy);
+        let response = rt
+            .http_client
+            .send(req)
+            .map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
+        let text = script(&response).map_err(|_| throw_dom_exception(rt, 19, "NetworkError"))?;
+        remaining = remaining
+            .checked_sub(text.len())
+            .ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
+        let code = crate::parser::parse_script(&text)
+            .map_err(|e| rt.throw_str(format!("SyntaxError: {e}")))?;
+        rt.eval_parsed(&code, rt.step_budget)?;
+    }
+    Ok(JsVal::Undefined)
+}

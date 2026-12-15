@@ -1,0 +1,137 @@
+//! Move response fragments from a worker or IPC thread to the document.
+//! Never run script or hold the inbox lock while invoking a JS callback.
+use super::*;
+use ferrum_net::{ResponsePart, ResponseReceiver};
+use std::sync::Mutex;
+
+#[derive(Default)]
+pub(super) struct Batch {
+    uploaded: Option<usize>,
+    head: Option<HttpResponse>,
+    chunks: VecDeque<Vec<u8>>,
+}
+pub(super) type Inbox = Arc<Mutex<Batch>>;
+
+pub(super) fn attach(p: &mut Pending) -> ResponseReceiver {
+    let inbox = Inbox::default();
+    p.incoming = Some(inbox.clone());
+    let alive = Arc::downgrade(&p.alive);
+    Arc::new(move |part| {
+        if alive.upgrade().is_none() {
+            return false;
+        }
+        let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        match part {
+            ResponsePart::Uploaded(n) => q.uploaded = Some(n),
+            ResponsePart::Headers(r) => q.head = Some(r),
+            ResponsePart::Bytes(bytes) => {
+                // The transport bounds total decoded bytes. Coalesce adjacent
+                // small reads within one tick to bound queue overhead too.
+                if let Some(last) = q.chunks.back_mut()
+                    && last.len() + bytes.len() <= 64 * 1024
+                {
+                    last.extend_from_slice(&bytes)
+                } else if !bytes.is_empty() {
+                    q.chunks.push_back(bytes)
+                }
+            }
+        }
+        true
+    })
+}
+
+pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
+    let Some(p) = rt.requests.pending.get(&id) else {
+        return false;
+    };
+    let Some(inbox) = &p.incoming else {
+        return false;
+    };
+    let Batch {
+        head,
+        chunks,
+        uploaded,
+    } = {
+        let mut batch = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        // Coalesce the first upload notification only when an active short
+        // XHR timeout deadline is imminent, so timeout event ordering does
+        // not race loopback writes while requests without a short timeout
+        // deliver upload progress immediately.
+        if p.xhr
+            && batch.uploaded.is_some()
+            && batch.head.is_none()
+            && p.done.get().is_none()
+            && p.deadline.is_some_and(|d| {
+                d.saturating_duration_since(Instant::now()) <= Duration::from_millis(100)
+            })
+        {
+            return false;
+        }
+        std::mem::take(&mut *batch)
+    };
+    if p.xhr {
+        let owner = p.owner;
+        let mut changed = false;
+        if let Some(n) = uploaded {
+            rt.begin_task();
+            crate::xhr::uploaded(rt, owner, id, n);
+            rt.drain_microtasks();
+            changed = true;
+        }
+        if let Some(mut head) = head {
+            rt.begin_task();
+            crate::xhr::headers(rt, owner, id, &mut head);
+            rt.drain_microtasks();
+            changed = true;
+        }
+        for data in chunks {
+            let Some(p) = rt.requests.pending.get_mut(&id) else {
+                break;
+            };
+            p.info.size_bytes += data.len();
+            rt.begin_task();
+            crate::xhr::append(rt, owner, id, data);
+            rt.drain_microtasks();
+            changed = true;
+        }
+        return changed;
+    }
+    let mut changed = false;
+    let mut stream = p.stream;
+    if let Some(head) = head {
+        let (owner, initial, method) = (p.owner, p.info.url.clone(), p.info.method.clone());
+        rt.begin_task();
+        stream = Some(byte_stream::incoming(rt));
+        rt.requests.pending.get_mut(&id).unwrap().stream = stream;
+        let value = body::received(rt, head, &initial, &method, stream);
+        rt.settle_promise(owner, value, false);
+        rt.drain_microtasks();
+        changed = true;
+    }
+    let Some(stream) = stream else {
+        return changed;
+    };
+    let mut chunks = chunks.into_iter();
+    loop {
+        let Some(p) = rt.requests.pending.get(&id) else {
+            return changed;
+        };
+        // A microtask may have aborted the request or cancelled the reader.
+        if let Some(reason) = p.signal.and_then(|s| aborted(rt, s)) {
+            complete(rt, id, Err("Request cancelled".into()), false, Some(reason));
+            return true;
+        }
+        if !byte_stream::receiving(rt, stream) {
+            rt.requests.cancel(id);
+            return true;
+        }
+        let Some(data) = chunks.next() else {
+            return changed;
+        };
+        rt.begin_task();
+        rt.requests.pending.get_mut(&id).unwrap().info.size_bytes += data.len();
+        byte_stream::receive_network(rt, stream, data);
+        rt.drain_microtasks();
+        changed = true;
+    }
+}

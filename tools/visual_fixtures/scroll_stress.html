@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum Heavy DOM / Box-Shadow Scroll Stress Test</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: linear-gradient(180deg, #0f172a 0%, #1e293b 50%, #0f172a 100%);
+    color: #f8fafc;
+  }
+  .header {
+    position: sticky;
+    top: 0;
+    background: rgba(15, 23, 42, 0.92);
+    padding: 12px 16px;
+    border-radius: 12px;
+    border: 1px solid #334155;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    margin-bottom: 18px;
+    z-index: 10;
+  }
+  .feed {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+  }
+  .item {
+    background: linear-gradient(135deg, #1e293b, #334155);
+    border: 1px solid #475569;
+    border-radius: 16px;
+    padding: 14px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45), 0 4px 10px rgba(59, 130, 246, 0.2);
+  }
+  .item img {
+    width: 100%;
+    height: 110px;
+    object-fit: cover;
+    border-radius: 10px;
+    display: block;
+    margin-bottom: 10px;
+  }
+  .pill {
+    display: inline-block;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: #2563eb;
+    color: #fff;
+    font-size: 11px;
+    margin-right: 6px;
+    box-shadow: 0 2px 8px rgba(37, 99, 235, 0.5);
+  }
+  .title { font-size: 15px; font-weight: 700; margin: 6px 0; }
+  .desc { font-size: 12px; color: #cbd5e1; line-height: 1.45; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <strong>Scroll Performance Stress Test</strong> — 90 cards with border-radius, multi-layer box-shadows, gradients, and scaled images.
+  </div>
+  <div class="feed" id="feed"></div>
+  <script>
+    var feed = document.getElementById('feed');
+    var html = [];
+    for (var i = 0; i < 90; i++) {
+      html.push(
+        '<div class="item">' +
+          '<img src="/tile/' + (i % 9) + '.png" alt="Card ' + i + '">' +
+          '<div><span class="pill">Card #' + (i + 1) + '</span><span class="pill" style="background:#7c3aed;">Shadow</span><span class="pill" style="background:#059669;">Radius</span></div>' +
+          '<div class="title">Heavy Render Benchmark Item #' + (i + 1) + '</div>' +
+          '<div class="desc">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Rounded corners, drop shadows, gradient backgrounds, and text layout stress test.</div>' +
+        '</div>'
+      );
+    }
+    feed.innerHTML = html.join('');
+  </script>
+</body>
+</html>

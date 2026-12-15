@@ -1,17 +1,38 @@
 //! Browser Tab state & full asynchronous Page Pipeline:
 //! Navigation -> HTTP Cache / Network Workers -> CSP / HSTS / Cookies -> HTML5 -> CSS3 -> JS/Wasm/WebGL -> Layout -> Paint.
 
+/// Call before opening any profile, files or windows in a desktop binary.
+/// The same executable hosts the restricted child on Windows.
+pub fn initialize_desktop(){
+    #[cfg(windows)]
+    worker::process::enter();
+}
+
+mod input;
+mod pointer;
+pub(crate) mod pool;
+mod inspector;
+mod worker;
+use worker::Command;
+mod fonts;
+mod images;
+mod history;
+mod frames;
+mod view;
+use std::rc::Rc;
+
 use crate::pages::{generate_error_page, generate_internal_page, generate_view_source_page};
 use crate::storage::BrowserStorage;
 use ferrum_css::{
-    compute_styles, parse_stylesheet, ComputedStyle, InteractionState, MediaViewport, Stylesheet,
+    parse_stylesheet, ComputedStyle, InteractionState, MediaViewport, Stylesheet,
 };
 use ferrum_html::{parse_html, Document, NodeId};
-use ferrum_image::{decode_image, RgbaImage};
+use ferrum_image::{decode_image, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, find_scrollable_container_at, first_srcset_url, hit_test_webpage_scrolled,
-    paint_webpage, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect, SearchMatch,
+    build_layout_tree, find_scrollable_container_at, hit_test_webpage_scrolled,
+    paint_webpage_clipped, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
+    SearchMatch,
 };
 use ferrum_net::{
     extract_attachment_filename, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url,
@@ -20,7 +41,7 @@ use ferrum_platform::{Clipboard, CursorIcon, Key, Modifiers, MouseButton};
 use ferrum_render::{FontSystem, Painter};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct NetLogEntry {
@@ -34,23 +55,34 @@ pub struct NetLogEntry {
 }
 
 enum PendingScript {
-    Inline { nid: NodeId, code: String },
+    Inline {
+        nid: NodeId,
+        code: String,
+        pre_parsed: Option<mpsc::Receiver<Result<ferrum_js::PreParsedScript, String>>>,
+    },
     External { seq: usize, nid: NodeId },
 }
 
+enum ReadyScript {
+    PreParsed(Result<ferrum_js::PreParsedScript, String>),
+    Source(String),
+    Failed,
+}
+
 enum NetResourceKind {
-    MainDocument { push_history: bool },
+    MainDocument,
     ViewSourceDocument { original_url: String },
     Stylesheet {
         order_idx: usize,
         link_nid: Option<NodeId>,
+        owner: (NodeId, String),
     },
     ExternalScript {
         order_id: Option<usize>,
         script_nid: NodeId,
     },
     Image { raw_src: String },
-    WebFont { family: String },
+    WebFont,
     Favicon,
 }
 
@@ -60,6 +92,11 @@ struct NetWorkerMsg {
     req_method: String,
     req_url: String,
     result: Result<HttpResponse, String>,
+    decoded: Option<ImageResource>,
+    favicon: Option<RgbaImage>,
+    font: Option<ferrum_render::TrueTypeFont>,
+    stylesheet: Option<Stylesheet>,
+    parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
 }
 
 pub enum TabAction {
@@ -68,48 +105,105 @@ pub enum TabAction {
     TitleOrUrlChanged,
 }
 
+#[derive(Clone)]
+pub(super) struct ActiveVideoOverlay {
+    pub dst_rect: Rect,
+    pub clip_rect: Rect,
+    pub frame: ferrum_platform::Nv12Frame,
+}
+
+struct RetainedScrollBuf {
+    buf_ptr: usize,
+    painter_w: u32,
+    painter_h: u32,
+    vp_x: i32,
+    vp_y: i32,
+    vp_w: i32,
+    vp_h: i32,
+    nav_gen: u64,
+    layout_ptr: usize,
+    styles_ptr: usize,
+    paint_epoch: u64,
+    doc_dirty_gen: u64,
+    images_len: usize,
+    fullscreen_len: usize,
+    focused_hash: u64,
+    active: Option<NodeId>,
+    zoom_bits: u32,
+    dark_mode: bool,
+    caret_visible: bool,
+    scroll_x_bits: u32,
+    scroll_y: f32,
+    fixed_sticky_rects: Vec<Rect>,
+}
+
 pub struct Tab {
+    worker: Option<Box<worker::Client>>,
+    page_visible: bool,
+    page_focused: bool,
     pub id: u32,
+    frames: frames::Host,
     pub title: String,
     pub url: Url,
     pub resolve_base_url: Url,
     pub raw_html: String,
     pub favicon: Option<RgbaImage>,
     pub tls_info: Option<String>,
+    pub http_version: Option<ferrum_net::HttpVersion>,
     pub csp: Option<CspPolicy>,
+    cross_origin_isolated: bool,
     pub loaded_from_cache: bool,
 
     pub history: Vec<Url>,
     pub history_idx: usize,
+    entries: Vec<history::Entry>,
+    pub(crate) restore_scroll: Option<(f32,f32)>,
 
     pub http: HttpClient,
     tx: Sender<NetWorkerMsg>,
     rx: Receiver<NetWorkerMsg>,
+    loading: Arc<()>,
+    active_downloads: usize,
+    queue: VecDeque<(HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
+    allow_fullscreen: bool,
+    navigation_started: std::time::Instant,
     pub pending_requests: usize,
     pub net_logs: Vec<NetLogEntry>,
 
-    pub external_stylesheets: Vec<(usize, Stylesheet)>,
-    pub stylesheets: Vec<(usize, Stylesheet)>,
-    pub styles: HashMap<NodeId, ComputedStyle>,
-    pub images: HashMap<String, RgbaImage>,
+    pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
+    pub stylesheets: Vec<(usize, Rc<Stylesheet>)>,
+    has_hover_rules: bool,
+    has_fixed_bg: bool,
+    pub(super) hover_style_dirty: bool,
+    pub(super) hover_changed_nodes: Vec<NodeId>,
+    pending_hover_nodes: Vec<NodeId>,
+    wheel_retest_after: Option<std::time::Instant>,
+    pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    pub images: HashMap<String, ImageResource>,
     fetched_bg_urls: HashSet<String>,
-    fetched_css_urls: HashSet<String>,
+    fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
-    fetched_script_urls: HashSet<String>,
+    image_queue: images::ImageQueue,
+    window_load_fired: bool,
+    document_interactive: bool,
     ordered_scripts: VecDeque<PendingScript>,
     defer_scripts: VecDeque<(usize, NodeId)>,
-    scripts_ready: HashMap<usize, Result<String, ()>>,
+    scripts_ready: HashMap<usize, ReadyScript>,
     dom_load_events_fired: bool,
     next_dynamic_style_order: usize,
-    pending_webfonts: Vec<(String, Vec<u8>)>,
+    font_set: fonts::FontSet,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
-    pub layout: Option<LayoutTree>,
+    pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
+    session_storage: ferrum_js::StorageNamespace,
 
     pub interaction: InteractionState,
     pub hovered_link: Option<String>,
     pub mouse_buttons_mask: i32,
+    pointer: pointer::Pointer,
+    suppress_char: bool,
+    edited_field: Option<NodeId>,
     pub inspected_node: Option<NodeId>,
 
     // Webpage drag text selection
@@ -133,6 +227,15 @@ pub struct Tab {
 
     pub needs_style_and_layout: bool,
     pub needs_repaint: bool,
+    pub(super) video_only_nodes: Vec<NodeId>,
+    pub(super) deferred_tick_work: bool,
+    gpu_video_overlay_enabled: bool,
+    promoted_video_node: Option<NodeId>,
+    paint_epoch: u64,
+    retained_scroll_bufs: Vec<RetainedScrollBuf>,
+    last_full_layout_at: Option<std::time::Instant>,
+    last_full_js_tick_at: Option<std::time::Instant>,
+    layout_deferrable: bool,
 }
 
 impl Tab {
@@ -144,49 +247,83 @@ impl Tab {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Self {
+        let mut tab = Self::empty(id, initial_url.clone(), http, storage, viewport_w, viewport_h);
+        tab.navigate(initial_url, true, storage);
+        tab
+    }
+
+    fn empty(
+        id: u32, initial_url: Url, http: HttpClient, storage: &BrowserStorage,
+        viewport_w: f32, viewport_h: f32,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let dark_mode = storage.settings.dark_mode;
         let js_enabled = storage.settings.js_enabled;
         let zoom = storage.settings.default_zoom;
 
-        let mut tab = Self {
+        Self {
             id,
+            frames: frames::Host::default(),
+            worker: None,
+            page_visible: true,
+            page_focused: true,
             title: String::from("Новая вкладка"),
             url: initial_url.clone(),
             resolve_base_url: initial_url.clone(),
             raw_html: String::new(),
             favicon: None,
             tls_info: None,
+            http_version: None,
             csp: None,
+            cross_origin_isolated: false,
             loaded_from_cache: false,
             history: Vec::new(),
             history_idx: 0,
+            entries: Vec::new(),
+            restore_scroll: None,
             http,
             tx,
             rx,
+            loading: Arc::new(()),
+            active_downloads: 0,
+            queue: VecDeque::new(),
             nav_generation: 0,
+            allow_fullscreen: true,
+            navigation_started: std::time::Instant::now(),
             pending_requests: 0,
             net_logs: Vec::new(),
             external_stylesheets: Vec::new(),
             stylesheets: Vec::new(),
-            styles: HashMap::new(),
+            has_hover_rules: false,
+            has_fixed_bg: false,
+            hover_style_dirty: false,
+            hover_changed_nodes: Vec::new(),
+            pending_hover_nodes: Vec::new(),
+            wheel_retest_after: None,
+            styles: Rc::default(),
             images: HashMap::new(),
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
-            fetched_script_urls: HashSet::new(),
+            image_queue: Default::default(),
+            window_load_fired: false,
+            document_interactive: false,
             ordered_scripts: VecDeque::new(),
             defer_scripts: VecDeque::new(),
             scripts_ready: HashMap::new(),
             dom_load_events_fired: false,
             next_dynamic_style_order: 10_000,
-            pending_webfonts: Vec::new(),
+            font_set: fonts::FontSet::default(),
             svg_cache: HashMap::new(),
             layout: None,
             js: None,
+            session_storage: Default::default(),
             interaction: InteractionState::default(),
             hovered_link: None,
             mouse_buttons_mask: 0,
+            pointer: pointer::Pointer::default(),
+            suppress_char: false,
+            edited_field: None,
             inspected_node: None,
             selecting_text: false,
             sel_anchor_page: None,
@@ -205,42 +342,196 @@ impl Tab {
             pending_fragment: None,
             needs_style_and_layout: true,
             needs_repaint: true,
-        };
-
-        tab.navigate(initial_url, true, storage);
-        tab
+            video_only_nodes: Vec::new(),
+            deferred_tick_work: false,
+            gpu_video_overlay_enabled: false,
+            promoted_video_node: None,
+            paint_epoch: 1,
+            retained_scroll_bufs: Vec::new(),
+            last_full_layout_at: None,
+            last_full_js_tick_at: None,
+            layout_deferrable: false,
+        }
     }
 
     pub fn doc(&self) -> Option<&Document> {
         self.js.as_ref().map(|j| &j.doc)
     }
 
+    #[inline]
+    fn bump_paint_epoch(&mut self) {
+        self.paint_epoch = self.paint_epoch.wrapping_add(1).max(1);
+        self.retained_scroll_bufs.clear();
+        self.pending_hover_nodes.clear();
+    }
+
+    fn focused_control_hash(&self) -> u64 {
+        let Some(fid) = self.interaction.focused else {
+            return 0;
+        };
+        let Some(el) = self.js.as_ref().and_then(|js| js.doc.as_element(fid)) else {
+            return fid.0 as u64;
+        };
+        let mut h = (fid.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= el.attribute_generation.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= (u64::from(el.checked) << 1)
+            | (u64::from(el.selected) << 2)
+            | (u64::from(el.disabled) << 3);
+        if let Some((a, b)) = el.selection {
+            h ^= ((a as u64) << 17) ^ (b as u64);
+        }
+        for &b in el.input_value.as_bytes() {
+            h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(b);
+        }
+        h
+    }
+
+    #[inline]
+    fn can_defer_hydration_layout(&self) -> bool {
+        self.layout_deferrable
+            && self.layout.is_some()
+            && self.has_playing_media()
+            && self
+                .last_full_layout_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(90))
+    }
+
+    pub(super) fn set_gpu_video_overlay_enabled(&mut self, enabled: bool) {
+        if self.gpu_video_overlay_enabled == enabled {
+            return;
+        }
+        self.gpu_video_overlay_enabled = enabled;
+        if let Some(js) = &mut self.js {
+            js.set_gpu_video_overlay(enabled);
+        }
+        self.bump_paint_epoch();
+        self.video_only_nodes.clear();
+        self.needs_repaint = true;
+    }
+
+    fn resolve_gpu_video_overlay(&self, vp_rect: Rect) -> Option<(NodeId, ActiveVideoOverlay)> {
+        if !self.gpu_video_overlay_enabled {
+            return None;
+        }
+        let (Some(js), Some(layout)) = (&self.js, &self.layout) else {
+            return None;
+        };
+        let candidates = js.active_video_nv12_nodes();
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut found: Option<(NodeId, ActiveVideoOverlay)> = None;
+        for (nid, frame) in candidates {
+            if let Some(el) = js.doc.as_element(nid)
+                && let Some(poster_key) = el.get_attr("poster")
+                && self.images.contains_key(poster_key)
+                && let Some(surf) = js.doc.media_surfaces.get(&nid)
+                && !surf.playing
+                && surf.time == 0.0
+            {
+                continue;
+            }
+            if let Some((dst_rect, clip_rect)) = layout.video_overlay_geometry(
+                nid,
+                (frame.width, frame.height),
+                vp_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&self.elem_scroll_y),
+            ) {
+                if found.is_some() {
+                    // Multiple simultaneous visible videos: fall back cleanly to CPU RGBA.
+                    return None;
+                }
+                found = Some((
+                    nid,
+                    ActiveVideoOverlay {
+                        dst_rect,
+                        clip_rect,
+                        frame,
+                    },
+                ));
+            }
+        }
+        found
+    }
+
+    pub(super) fn active_gpu_video_overlay(&self, vp_rect: Rect) -> Option<ActiveVideoOverlay> {
+        self.resolve_gpu_video_overlay(vp_rect).map(|(_, ov)| ov)
+    }
+
+    pub(super) fn is_video_overlay_only_update(&self) -> bool {
+        if !self.gpu_video_overlay_enabled
+            || self.video_only_nodes.is_empty()
+            || self.hover_style_dirty
+            || (self.needs_style_and_layout && !self.can_defer_hydration_layout())
+        {
+            return false;
+        }
+        if self.js.as_ref().is_some_and(|js| js.animation_changed()) {
+            return false;
+        }
+        let Some(promoted) = self.promoted_video_node else {
+            return false;
+        };
+        if self.video_only_nodes.len() != 1 || self.video_only_nodes[0] != promoted {
+            return false;
+        }
+        self.js
+            .as_ref()
+            .and_then(|js| js.doc.media_surfaces.get(&promoted))
+            .is_some_and(|s| s.gpu_overlay && s.rgba.is_none())
+    }
+
+    /// A typed HTTPS URL or a local error document is not a TLS connection.
+    pub fn has_verified_connection(&self) -> bool {
+        self.url.is_https() && self.tls_info.is_some() && self.http_version.is_some()
+    }
+
     pub fn is_loading(&self) -> bool {
-        self.pending_requests > 0
+        self.pending_requests > 0 || self.js.as_ref().is_some_and(|rt| rt.frames.waiting > 0 || rt.modules_pending())
+    }
+
+    pub(super) fn has_playing_media(&self) -> bool {
+        self.js.as_ref().is_some_and(|js| js.has_playing_media())
+    }
+
+    pub(super) fn has_active_work(&self) -> bool {
+        self.is_loading()
+            || self.deferred_tick_work
+            || (self.page_visible
+                && (self.pointer.has_pending_retest() || self.wheel_retest_after.is_some()))
+            || !self.ordered_scripts.is_empty()
+            || !self.defer_scripts.is_empty()
+            || self.js.as_ref().is_some_and(|js| js.has_active_animations())
+            || self.frames.child_tabs().any(Tab::has_active_work)
     }
 
     pub fn can_go_back(&self) -> bool {
+        if let Some(w) = &self.worker {return w.back;}
         self.history_idx > 0
     }
 
     pub fn can_go_forward(&self) -> bool {
+        if let Some(w) = &self.worker {return w.forward;}
         self.history_idx + 1 < self.history.len()
     }
 
     pub fn go_back(&mut self, storage: &mut BrowserStorage) {
-        if self.can_go_back() {
-            self.history_idx -= 1;
-            let target = self.history[self.history_idx].clone();
-            self.navigate(target, false, storage);
+        if let Some(w) = &mut self.worker {
+            w.navigate(Command::Back);
+            return;
         }
+        self.step_history(-1, storage);
     }
 
     pub fn go_forward(&mut self, storage: &mut BrowserStorage) {
-        if self.can_go_forward() {
-            self.history_idx += 1;
-            let target = self.history[self.history_idx].clone();
-            self.navigate(target, false, storage);
+        if let Some(w) = &mut self.worker {
+            w.navigate(Command::Forward);
+            return;
         }
+        self.step_history(1, storage);
     }
 
     pub fn reload(&mut self, storage: &mut BrowserStorage) {
@@ -255,18 +546,42 @@ impl Tab {
     }
 
     pub fn stop_loading(&mut self) {
+        if let Some(w) = &mut self.worker {
+            w.navigate(Command::Stop);
+            self.pending_requests=0;
+            self.needs_repaint=true;
+            return;
+        }
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.active_downloads = 0;
+        self.loading = Arc::new(());
+        self.queue.clear();
         self.needs_repaint = true;
     }
 
     pub fn cancel_pointer_drag(&mut self) {
+        if let Some(w) = &self.worker {
+            w.post(Command::CancelDrag);
+            return;
+        }
+        if let Some(id) = self.frames.pressed.take() {
+            self.child(id).cancel_pointer_drag();
+        }
         self.selecting_text = false;
         self.mouse_buttons_mask = 0;
+        self.pointer.suppress_mouse = false;
+        if let Some(js) = &mut self.js {
+            js.view.sources.interaction.active = None;
+        }
         self.interaction.active = None;
     }
 
     pub fn clear_selection(&mut self) {
+        if let Some(w) = &self.worker {
+            w.post(Command::ClearSelection);
+            return;
+        }
         self.selecting_text = false;
         self.sel_anchor_page = None;
         if !self.sel_rects.is_empty() || !self.selected_text.is_empty() {
@@ -277,8 +592,12 @@ impl Tab {
     }
 
     pub fn copy_selected_text(&self) -> bool {
+        if let Some(w) = &self.worker {
+            w.post(Command::Copy);
+            return w.selected;
+        }
         if !self.selected_text.is_empty() {
-            Clipboard::set_text(&self.selected_text)
+            set_clipboard(&self.http,&self.selected_text)
         } else {
             false
         }
@@ -294,7 +613,50 @@ impl Tab {
         push_history: bool,
         storage: &mut BrowserStorage,
     ) {
+        if self.worker.is_some() {return self.remote_request(req,push_history,storage);}
+        self.send_navigation(req, push_history, storage, false);
+    }
+
+    fn send_navigation(
+        &mut self,
+        mut req: HttpRequest,
+        push_history: bool,
+        storage: &mut BrowserStorage,
+        from_history: bool,
+    ) {
+        if !from_history { self.apply_history_changes(); }
         let url = req.url.clone();
+
+        // `javascript:...` URL execution (blocked if CSP forbids inline scripts)
+        if req.initiator_url.as_ref().is_some_and(|from| !from.allows_navigation_to(&url)) {
+            return;
+        }
+        if url.scheme == "javascript" {
+            if !self.js_enabled {
+                return;
+            }
+            if let Some(csp) = &self.csp
+                && !csp.allows_inline_script()
+            {
+                return;
+            }
+            if let Some(code) = &url.opaque
+                && let Some(js) = &mut self.js
+            {
+                js.eval_javascript_url(code);
+                self.needs_style_and_layout = true;
+                self.needs_repaint = true;
+            }
+            return;
+        }
+
+        if let Some(context) = &self.frames.context {
+            if !context.policy.allows(&url) {
+                return;
+            }
+            req.embedding = Some(context.policy.clone());
+            req.is_top_level_nav = false;
+        }
 
         // Same-document `#fragment` jump
         if req.method == "GET"
@@ -305,41 +667,79 @@ impl Tab {
             && url.path == self.url.path
             && url.query == self.url.query
             && url.opaque == self.url.opaque
-            && url.fragment.is_some()
+            && !from_history
+            && (url.fragment.is_some() || self.url.fragment.is_some())
+            && (push_history || self.url != url)
             && self.js.is_some()
         {
-            self.url = url.clone();
-            if let Some(frag) = &url.fragment {
-                self.scroll_to_fragment(frag);
-            }
+            self.fragment_entry(url, push_history);
             return;
         }
 
-        // Flush any dirty per-origin `localStorage` before navigating away
-        if let Some(js) = &mut self.js
-            && js.local_storage_dirty
-        {
-            let orig = js.base_url.origin();
-            storage.save_origin_local_storage(&orig, &js.local_storage);
-            js.local_storage_dirty = false;
+        #[cfg(windows)]
+        if self.frames.context.is_none() && let Some(renderer) = &self.http.renderer {
+            if renderer.document != 0 {
+                req.referrer_policy.get_or_insert(self.http.referrer_policy);
+                let begin = worker::process::Begin { request: req, push: push_history };
+                let _ = renderer.peer.request::<bool>(ferrum_platform::ipc::Service::Begin, &begin);
+                return;
+            }
+            self.http.set_document_id(self.nav_generation.wrapping_add(1));
         }
+
+        if !from_history { self.save_history_scroll(); }
+
+        storage.flush_local_storage();
 
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.active_downloads = 0;
+        self.loading = Arc::new(());
+        self.queue.clear();
+        // A previous document must not run timers or queue another navigation
+        // while the next response is in flight.
+        self.js = None;
+        self.frames.reset();
+        self.raw_html.clear();
+        self.cancel_pointer_drag();
+        self.favicon = None;
+        self.font_set = fonts::FontSet::default();
         self.net_logs.clear();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
-        self.styles.clear();
+        self.has_hover_rules = false;
+        self.has_fixed_bg = false;
+        self.hover_style_dirty = false;
+        self.hover_changed_nodes.clear();
+        self.pending_hover_nodes.clear();
+        self.wheel_retest_after = None;
+        self.video_only_nodes.clear();
+        self.deferred_tick_work = false;
+        self.promoted_video_node = None;
+        self.last_full_layout_at = None;
+        self.last_full_js_tick_at = None;
+        self.layout_deferrable = false;
+        self.bump_paint_epoch();
+        self.styles = Rc::default();
         self.images.clear();
         self.svg_cache.clear();
         self.layout = None;
         self.hovered_link = None;
         self.inspected_node = None;
         self.tls_info = None;
+        self.http_version = None;
         self.csp = None;
+        self.cross_origin_isolated = false;
+        self.allow_fullscreen = true;
+        req.referrer_policy.get_or_insert(self.http.referrer_policy);
+        self.http.referrer_policy = ferrum_net::ReferrerPolicy::default();
+        if self.frames.context.is_none() {
+            self.http.embedder_policy = ferrum_net::EmbedderPolicy::default();
+        }
         self.loaded_from_cache = false;
         self.clear_selection();
         self.interaction = InteractionState::default();
+        self.pointer = pointer::Pointer::default();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.elem_scroll_y.clear();
@@ -349,25 +749,13 @@ impl Tab {
         self.url = url.clone();
         self.resolve_base_url = url.clone();
 
-        if push_history {
-            if self.history_idx + 1 < self.history.len() {
-                self.history.truncate(self.history_idx + 1);
-            }
-            if self.history.last() != Some(&url) {
-                self.history.push(url.clone());
-                self.history_idx = self.history.len() - 1;
-            }
-        }
+        self.navigation_started = std::time::Instant::now();
+        self.navigation_entry(&url, push_history, from_history);
+        self.bind_history_request(&mut req,from_history);
 
         // 1. Internal `about:*` pages
         if url.scheme == "about" {
-            let (title, html) = generate_internal_page(
-                &url.to_string(),
-                url.opaque.as_deref().unwrap_or("home"),
-                storage,
-                &self.http,
-                self.dark_mode,
-            );
+            let (title,html)=self.internal_page(&url,storage);
             self.net_logs.push(NetLogEntry {
                 method: String::from("INTERNAL"),
                 url: url.to_string(),
@@ -387,13 +775,7 @@ impl Tab {
             let inner_url =
                 Url::from_user_input(inner_raw, &storage.settings.search_template);
             if inner_url.scheme == "about" {
-                let (_, raw_html) = generate_internal_page(
-                    &inner_url.to_string(),
-                    inner_url.opaque.as_deref().unwrap_or("home"),
-                    storage,
-                    &self.http,
-                    self.dark_mode,
-                );
+                let (_,raw_html)=self.internal_page(&inner_url,storage);
                 let vs_html =
                     generate_view_source_page(&inner_url.to_string(), &raw_html, self.dark_mode);
                 self.install_html_document(
@@ -415,47 +797,222 @@ impl Tab {
             return;
         }
 
-        // 3. `javascript:...` URL execution (blocked if CSP forbids inline scripts)
-        if url.scheme == "javascript" {
-            if let Some(csp) = &self.csp
-                && !csp.allows_inline_script()
-            {
-                return;
-            }
-            if let Some(code) = &url.opaque
-                && let Some(js) = &mut self.js
-            {
-                let _ = js.eval_script(code);
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-            }
-            return;
-        }
-
         // 4. Async HTTP / HTTPS / File / Data fetch on worker thread
         self.title = format!("Загрузка {}...", url.host_header());
-        self.spawn_net_task(req, NetResourceKind::MainDocument { push_history });
+        self.spawn_net_task(req, NetResourceKind::MainDocument);
         self.needs_repaint = true;
     }
 
-    fn spawn_net_task(&mut self, req: HttpRequest, kind: NetResourceKind) {
-        self.pending_requests += 1;
-        let generation = self.nav_generation;
-        let tx = self.tx.clone();
-        let client = self.http.clone();
-        let req_method = req.method.clone();
-        let req_url = req.url.to_string();
+    fn internal_page(&self,url:&Url,storage:&mut BrowserStorage)->(String,String){
+        if let Some(renderer)=&self.http.renderer{
+            return renderer.peer.request(ferrum_platform::ipc::Service::Internal,
+                &(renderer.document,url.clone(),self.dark_mode)).unwrap_or_default();
+        }
+        storage.refresh_internal_pages();
+        generate_internal_page(&url.to_string(),url.opaque.as_deref().unwrap_or("home"),storage,&self.http,self.dark_mode)
+    }
 
-        thread::spawn(move || {
-            let result = client.send(req);
-            let _ = tx.send(NetWorkerMsg {
-                generation,
-                kind,
-                req_method,
-                req_url,
-                result,
-            });
-        });
+    fn spawn_net_task(&mut self, mut req: HttpRequest, kind: NetResourceKind) {
+        use ferrum_net::{ResourceKind,ResourcePolicy};
+        match &kind {
+            NetResourceKind::Stylesheet { link_nid, .. } => {
+                if let Some(id)=*link_nid && let Some(js)=&self.js {
+                    req=js.element_request(id,req.url,ResourceKind::Style,true);
+                } else {
+                    req.resource=Some(ResourcePolicy::new(ResourceKind::Style,self.csp.clone()));
+                }
+            }
+            NetResourceKind::Image{..}|NetResourceKind::Favicon if req.resource.is_none()=>{
+                req.resource=Some(ResourcePolicy::new(ResourceKind::Image,self.csp.clone()));
+            }
+            _=>{}
+        }
+        self.pending_requests += 1;
+        // Dynamic scripts and stylesheets should not get stuck behind a
+        // document full of images. Execution order is tracked separately.
+        if matches!(kind, NetResourceKind::ExternalScript { .. } | NetResourceKind::Stylesheet { .. }) {
+            self.queue.push_front((req, kind));
+        } else {
+            self.queue.push_back((req, kind));
+        }
+        self.pump_network();
+    }
+
+    fn css_response_allowed(resp: &HttpResponse) -> bool {
+        if resp.status >= 400 {
+            return false;
+        }
+        let ct = resp.content_type().unwrap_or("").to_ascii_lowercase();
+        let blocked_mime = !ct.is_empty()
+            && !ct.contains("css")
+            && (ct.contains("html")
+                || ct.contains("javascript")
+                || ct.contains("json")
+                || ct.contains("text/plain")
+                || ct.contains("xml")
+                || ct.contains("image/")
+                || resp.nosniff);
+        !blocked_mime
+    }
+
+    fn script_response_allowed(resp: &HttpResponse) -> bool {
+        let mime = resp
+            .content_type()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let script_mime = ferrum_js::vm::javascript_mime(&mime);
+        let blocked = resp.nosniff && !script_mime
+            || mime.starts_with("image/")
+            || mime.starts_with("audio/")
+            || mime.starts_with("video/")
+            || matches!(
+                mime.as_str(),
+                "text/csv" | "text/html" | "application/xhtml+xml" | "application/pdf"
+            );
+        (200..300).contains(&resp.status) && !blocked
+    }
+
+    fn pump_network(&mut self) {
+        while self.active_downloads < 12 {
+            let Some((req, kind)) = self.queue.pop_front() else { break; };
+            self.active_downloads += 1;
+            let generation = self.nav_generation;
+            let tx = self.tx.clone();
+            let client = self.http.clone();
+            let req_method = req.method.clone();
+            let req_url = req.url.to_string();
+            let alive = Arc::downgrade(&self.loading);
+            let current = alive.clone();
+            let js_enabled = self.js_enabled;
+            let font_origin = matches!(kind,NetResourceKind::WebFont)
+                .then(||(self.url.clone(),self.csp.clone()));
+            ferrum_net::dispatch_http(
+                move || {
+                    if alive.upgrade().is_none() {
+                        return Err("Navigation cancelled".into());
+                    }
+                    if let Some((origin,csp))=font_origin {
+                        client.fetch_font(req.url, &origin, csp.as_ref())
+                    } else {
+                        client.send(req)
+                    }
+                },
+                move |result| {
+                    if current.upgrade().is_none() { return; }
+                    let needs_pool = result.is_ok()
+                        && matches!(
+                            kind,
+                            NetResourceKind::Image { .. }
+                                | NetResourceKind::Favicon
+                                | NetResourceKind::WebFont
+                                | NetResourceKind::Stylesheet { .. }
+                                | NetResourceKind::ExternalScript { .. }
+                        );
+                    if !needs_pool {
+                        let _ = tx.send(NetWorkerMsg {
+                            generation,
+                            kind,
+                            req_method,
+                            req_url,
+                            result,
+                            decoded: None,
+                            favicon: None,
+                            font: None,
+                            stylesheet: None,
+                            parsed_script: None,
+                        });
+                        return;
+                    }
+                    // Free the HTTP transport worker immediately and run CPU-bound
+                    // image decoding, CSS parsing, WebFont decoding, and JS script
+                    // pre-parsing in parallel across cores on `TabPool`!
+                    pool::TabPool::global().spawn(move || {
+                        if current.upgrade().is_none() {
+                            return;
+                        }
+                        let mut decoded = None;
+                        let mut favicon = None;
+                        let mut font = None;
+                        let mut stylesheet = None;
+                        let mut parsed_script = None;
+                        if let Ok(resp) = &result {
+                            match &kind {
+                                NetResourceKind::Image { .. } if resp.status < 400 => {
+                                    decoded = std::panic::catch_unwind(|| decode_image(&resp.body))
+                                        .ok()
+                                        .and_then(Result::ok)
+                                        .map(|image| {
+                                            ImageResource::from(image)
+                                                .with_origin_taint(resp.origin_tainted)
+                                        });
+                                }
+                                NetResourceKind::Favicon if resp.status < 400 => {
+                                    favicon = std::panic::catch_unwind(|| decode_image(&resp.body))
+                                        .ok()
+                                        .and_then(Result::ok);
+                                }
+                                NetResourceKind::WebFont => {
+                                    font = std::panic::catch_unwind(|| fonts::decode(resp))
+                                        .ok()
+                                        .flatten();
+                                }
+                                NetResourceKind::Stylesheet { .. }
+                                    if Self::css_response_allowed(resp) =>
+                                {
+                                    stylesheet = std::panic::catch_unwind(|| {
+                                        let css_text = resp.text();
+                                        let mut sheet = parse_stylesheet(&css_text);
+                                        for face in &mut sheet.font_faces {
+                                            face.sources = face
+                                                .sources
+                                                .iter()
+                                                .filter_map(|src| {
+                                                    resp.final_url
+                                                        .join(src)
+                                                        .ok()
+                                                        .map(|url| url.to_string())
+                                                })
+                                                .collect();
+                                        }
+                                        rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
+                                        sheet
+                                    })
+                                    .ok();
+                                }
+                                NetResourceKind::ExternalScript { .. }
+                                    if js_enabled && Self::script_response_allowed(resp) =>
+                                {
+                                    parsed_script = std::panic::catch_unwind(|| {
+                                        let code = resp.text();
+                                        ferrum_js::pre_parse_script(&code)
+                                    })
+                                    .ok();
+                                }
+                                _ => {}
+                            }
+                        }
+                        if current.upgrade().is_some() {
+                            let _ = tx.send(NetWorkerMsg {
+                                generation,
+                                kind,
+                                req_method,
+                                req_url,
+                                result,
+                                decoded,
+                                favicon,
+                                font,
+                                stylesheet,
+                                parsed_script,
+                            });
+                        }
+                    });
+                },
+            );
+        }
     }
 
     fn install_html_document(
@@ -466,15 +1023,57 @@ impl Tab {
         csp: Option<CspPolicy>,
         storage: &mut BrowserStorage,
     ) {
+        let doc = parse_html(&html);
+        self.install_document(final_url, html, doc, fallback_title, csp, storage);
+    }
+
+    fn install_document(
+        &mut self,
+        final_url: Url,
+        html: String,
+        doc: Document,
+        fallback_title: Option<String>,
+        csp: Option<CspPolicy>,
+        storage: &mut BrowserStorage,
+    ) {
+        self.font_set = fonts::FontSet::default();
+        self.redirect_entry(&final_url);
         self.url = final_url.clone();
+        let mut csp=csp;
+        if let Some(head)=doc.head() {
+            for id in doc.element_children(head) {
+                if let Some(el)=doc.as_element(id) && el.tag_name=="meta"
+                    && el.get_attr("http-equiv").is_some_and(|v|v.eq_ignore_ascii_case("content-security-policy"))
+                    && let Some(content)=el.get_attr("content"){
+                    csp.get_or_insert_with(CspPolicy::default).add_meta(content);
+                }
+            }
+        }
         self.csp = csp.clone();
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
+        self.has_hover_rules = false;
+        self.has_fixed_bg = false;
+        self.hover_style_dirty = false;
+        self.hover_changed_nodes.clear();
+        self.pending_hover_nodes.clear();
+        self.wheel_retest_after = None;
+        self.video_only_nodes.clear();
+        self.deferred_tick_work = false;
+        self.promoted_video_node = None;
+        self.last_full_layout_at = None;
+        self.last_full_js_tick_at = None;
+        self.layout_deferrable = false;
+        self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
         self.fetched_img_urls.clear();
-        self.fetched_script_urls.clear();
+        self.image_queue = Default::default();
+        self.suppress_char = false;
+        self.edited_field = None;
+        self.window_load_fired = false;
+        self.document_interactive = false;
         self.ordered_scripts.clear();
         self.defer_scripts.clear();
         self.scripts_ready.clear();
@@ -483,46 +1082,50 @@ impl Tab {
         self.next_dynamic_style_order = 10_000;
         self.svg_cache.clear();
 
-        let doc = parse_html(&html);
+        for id in doc.get_elements_by_tag_name(doc.root(), "meta") {
+            if let Some(meta) = doc.as_element(id)
+                && meta.get_attr("name").is_some_and(|n| n.eq_ignore_ascii_case("referrer"))
+                && let Some(policy) = meta.get_attr("content").and_then(ferrum_net::ReferrerPolicy::parse)
+            {
+                self.http.referrer_policy = policy;
+            }
+        }
         let resolve_base = doc
             .base_href()
             .and_then(|bh| final_url.join(&bh).ok())
+            .filter(|url| final_url.allows_navigation_to(url)
+                && csp.as_ref().is_none_or(|p| p.allows_url("base-uri", &final_url, url)))
             .unwrap_or_else(|| final_url.clone());
         self.resolve_base_url = resolve_base.clone();
 
+        let mut inline_sheets = HashMap::new();
+        let mut inline_style_raw: Vec<(usize, NodeId, Option<NodeId>, String, Option<String>)> =
+            Vec::new();
         let mut style_order = 0usize;
-        let mut external_css: Vec<(usize, Url, Option<NodeId>)> = Vec::new();
+        let mut external_css = Vec::new();
         let mut scripts: Vec<(NodeId, Option<Url>, String, bool, bool)> = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
+        let mut image_nodes = Vec::new();
         let mut favicon_url: Option<Url> = None;
         let mut autofocus_node: Option<NodeId> = None;
 
-        for nid in doc.descendants(doc.root()) {
-            if is_inside_inert_subtree(&doc, nid, self.js_enabled) {
-                continue;
-            }
+        for (nid,scope) in doc.active_elements(self.js_enabled) {
             let Some(el) = doc.as_element(nid) else {
                 continue;
             };
             match el.tag_name.as_str() {
                 "style" => {
                     let css_text = doc.text_content(nid);
-                    if !css_text.trim().is_empty() {
-                        style_order += 1;
-                        let sheet = parse_stylesheet(&css_text);
-                        for imp in &sheet.imports {
-                            if let Ok(u) = resolve_base.join(imp) {
-                                let allowed = csp
-                                    .as_ref()
-                                    .map(|p| p.allows_url("style-src", &final_url, &u))
-                                    .unwrap_or(true);
-                                if allowed {
-                                    style_order += 1;
-                                    self.fetched_css_urls.insert(u.to_string());
-                                    external_css.push((style_order, u, None));
-                                }
-                            }
-                        }
+                    if !css_text.trim().is_empty() && csp.as_ref().is_none_or(|p|
+                        p.allows_style_source(el.get_attr("nonce"), &css_text)) {
+                        style_order += 1024;
+                        inline_style_raw.push((
+                            style_order,
+                            nid,
+                            scope,
+                            css_text,
+                            el.get_attr("nonce").map(str::to_owned),
+                        ));
                     }
                 }
                 "link" => {
@@ -532,12 +1135,12 @@ impl Tab {
                             if let Ok(u) = resolve_base.join(href) {
                                 let allowed = csp
                                     .as_ref()
-                                    .map(|p| p.allows_url("style-src", &final_url, &u))
+                                    .map(|p| p.allows_stylesheet(&final_url, &u, el.get_attr("nonce")))
                                     .unwrap_or(true);
                                 if allowed {
-                                    style_order += 1;
-                                    self.fetched_css_urls.insert(u.to_string());
-                                    external_css.push((style_order, u, Some(nid)));
+                                    style_order += 1024;
+                                    self.fetched_css_urls.insert((nid,u.to_string()));
+                                    external_css.push((style_order, u, Some(nid),(nid,href.to_owned())));
                                 }
                             }
                         } else if rel.contains("icon") && favicon_url.is_none() {
@@ -545,12 +1148,14 @@ impl Tab {
                         }
                     }
                 }
-                "script" => {
-                    let stype = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
-                    let is_js = stype.is_empty()
-                        || stype.contains("javascript")
-                        || stype.contains("ecmascript")
-                        || stype == "module";
+                "script" if matches!(
+                    el.namespace_uri.as_deref(),
+                    Some("http://www.w3.org/1999/xhtml" | "http://www.w3.org/2000/svg")
+                ) => {
+                    let stype = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
+                    if stype != "module" && el.get_attr("nomodule").is_some() { continue; }
+                    let is_js = stype.is_empty() || ferrum_js::vm::javascript_mime(&stype)
+                        || matches!(stype.as_str(), "module" | "importmap");
                     if is_js {
                         let nonce = el.get_attr("nonce");
                         let is_async = el.get_attr("async").is_some();
@@ -559,10 +1164,9 @@ impl Tab {
                             if let Ok(u) = resolve_base.join(src) {
                                 let allowed = csp
                                     .as_ref()
-                                    .map(|p| p.allows_script_url_with_nonce(&final_url, &u, nonce))
+                                    .map(|p| p.allows_script(&final_url, &u, nonce, el.get_attr("integrity").unwrap_or_default(), true))
                                     .unwrap_or(true);
                                 if allowed {
-                                    self.fetched_script_urls.insert(u.to_string());
                                     scripts.push((nid, Some(u), String::new(), is_async, is_defer));
                                 }
                             }
@@ -570,7 +1174,7 @@ impl Tab {
                             let code = doc.text_content(nid);
                             let allowed = csp
                                 .as_ref()
-                                .map(|p| p.allows_inline_script_with_nonce(nonce))
+                                .map(|p| p.allows_script_source(nonce, &code))
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
                                 scripts.push((nid, None, code, false, false));
@@ -578,33 +1182,7 @@ impl Tab {
                         }
                     }
                 }
-                "img" => {
-                    let raw_src_opt = el
-                        .get_attr("src")
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| el.get_attr("srcset").and_then(first_srcset_url));
-                    if let Some(src) = raw_src_opt {
-                        self.fetched_img_urls.insert(src.to_owned());
-                        if let Ok(u) = resolve_base.join(src) {
-                            let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
-                                && csp
-                                    .as_ref()
-                                    .map(|p| p.allows_url("img-src", &final_url, &u))
-                                    .unwrap_or(true);
-                            if allowed {
-                                if u.scheme == "data" {
-                                    if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                        && let Ok(img) = decode_image(&resp.body)
-                                    {
-                                        self.images.insert(src.to_owned(), img);
-                                    }
-                                } else {
-                                    image_urls.push((src.to_owned(), u));
-                                }
-                            }
-                        }
-                    }
-                }
+                "img" => image_nodes.push(nid),
                 "input" | "textarea" => {
                     if autofocus_node.is_none()
                         && el.get_attr("autofocus").is_some()
@@ -614,6 +1192,63 @@ impl Tab {
                             .unwrap_or(true)
                     {
                         autofocus_node = Some(nid);
+                    }
+                    if el.tag_name == "input"
+                        && el
+                            .get_attr("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                        && let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
+                        && !self.images.contains_key(src)
+                        && self.fetched_img_urls.len() < 1024
+                        && self.fetched_img_urls.insert(src.to_owned())
+                        && let Ok(u) = resolve_base.join_subresource(src)
+                    {
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && csp
+                                .as_ref()
+                                .is_none_or(|p| p.allows_url("img-src", &final_url, &u));
+                        if allowed {
+                            if u.scheme == "data" {
+                                if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                    && let Ok(img) = decode_image(&resp.body)
+                                {
+                                    self.images.insert(src.to_owned(), img.into());
+                                }
+                            } else if matches!(u.scheme.as_str(), "http" | "https")
+                                || (u.scheme == "file" && final_url.allows_navigation_to(&u))
+                            {
+                                image_urls.push((src.to_owned(), u));
+                            }
+                        }
+                    }
+                }
+                "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                    if let Some(href) = el
+                        .get_attr("href")
+                        .or_else(|| el.get_attr("xlink:href"))
+                        .filter(|s| !s.trim().is_empty())
+                        && !self.images.contains_key(href)
+                        && self.fetched_img_urls.len() < 1024
+                        && self.fetched_img_urls.insert(href.to_owned())
+                        && let Ok(u) = resolve_base.join_subresource(href)
+                    {
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && csp
+                                .as_ref()
+                                .is_none_or(|p| p.allows_url("img-src", &final_url, &u));
+                        if allowed {
+                            if u.scheme == "data" {
+                                if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                    && let Ok(img) = decode_image(&resp.body)
+                                {
+                                    self.images.insert(href.to_owned(), img.into());
+                                }
+                            } else if matches!(u.scheme.as_str(), "http" | "https")
+                                || (u.scheme == "file" && final_url.allows_navigation_to(&u))
+                            {
+                                image_urls.push((href.to_owned(), u));
+                            }
+                        }
                     }
                 }
                 "object" => {
@@ -629,7 +1264,7 @@ impl Tab {
                                         .starts_with("image/")
                                     && let Ok(img) = decode_image(&resp.body)
                                 {
-                                    self.images.insert(data.to_owned(), img);
+                                    self.images.insert(data.to_owned(), img.into());
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https") {
                                 image_urls.push((data.to_owned(), u));
@@ -641,20 +1276,93 @@ impl Tab {
             }
         }
 
-        let mut rt = JsRuntime::new(doc, final_url.clone(), self.http.clone());
+        // Parse multiple inline `<style>` sheets in parallel across CPU cores when non-trivial.
+        let total_inline_css: usize = inline_style_raw.iter().map(|(_, _, _, s, _)| s.len()).sum();
+        let parsed_inline = if inline_style_raw.len() >= 2 && total_inline_css >= 8192 {
+            pool::TabPool::global().parallel_map(inline_style_raw, |(ord, nid, scope, css_text, nonce)| {
+                let mut sheet = parse_stylesheet(&css_text);
+                sheet.scope = scope;
+                (ord, nid, css_text, nonce, sheet)
+            })
+        } else {
+            inline_style_raw
+                .into_iter()
+                .map(|(ord, nid, scope, css_text, nonce)| {
+                    let mut sheet = parse_stylesheet(&css_text);
+                    sheet.scope = scope;
+                    (ord, nid, css_text, nonce, sheet)
+                })
+                .collect()
+        };
+        for (base_ord, nid, css_text, nonce, sheet) in parsed_inline {
+            for (imp_idx, imp) in sheet.imports.iter().enumerate() {
+                if let Ok(u) = resolve_base.join(imp) {
+                    let allowed = csp
+                        .as_ref()
+                        .map(|p| p.allows_stylesheet(&final_url, &u, nonce.as_deref()))
+                        .unwrap_or(true);
+                    if allowed {
+                        let imp_ord = base_ord + 1 + imp_idx.min(1022);
+                        self.fetched_css_urls.insert((nid, u.to_string()));
+                        external_css.push((imp_ord, u, None, (nid, imp.clone())));
+                    }
+                }
+            }
+            inline_sheets.insert(nid, (css_text, Rc::new(sheet)));
+        }
+        external_css.sort_by_key(|(ord, _, _, _)| *ord);
+
+        let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
+            self.cross_origin_isolated && self.frames.context.is_none());
+        rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
+        rt.initialize_visibility(self.page_visible,self.page_focused);
+        rt.restrict_fullscreen(self.allow_fullscreen);
+        rt.images.clone_from(&self.images);
+        let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
+        let top = self.frames.context.as_ref()
+            .and_then(|ctx| ctx.policy.ancestors.first())
+            .unwrap_or(&final_url);
+        if !opaque_frame {
+            rt.connect_channels(&storage.channels, &top.origin());
+        }
+        rt.view.sources.inline = inline_sheets;
+        rt.navigation_clock(self.navigation_started,self.net_logs.first().map(|log|(log.duration_ms,log.size_bytes,self.http_version)));
         rt.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
         rt.dark_mode = self.dark_mode;
         rt.csp = csp;
-        rt.local_storage = storage.load_origin_local_storage(&final_url.origin());
+        rt.scripting_enabled = self.js_enabled;
+        rt.document_base_url = self.resolve_base_url.clone();
+        self.initialize_history(&mut rt);
+        if let Some(context) = &self.frames.context {
+            ferrum_js::frames::embedded(&mut rt, context.policy.ancestors.len(), context.opaque, context.no_forms);
+            ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
+        }
+        if !opaque_frame {
+            rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
+        }
 
         if self.js_enabled {
+            rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
             let mut next_seq = 1usize;
             for (script_nid, ext_opt, inline_code, is_async, is_defer) in scripts {
+                let kind = rt.doc.get_attribute(script_nid, "type").unwrap_or_default();
+                if kind.trim().eq_ignore_ascii_case("importmap") {
+                    if ext_opt.is_none() { rt.register_import_map(&inline_code); }
+                    continue;
+                }
+                if kind.trim().eq_ignore_ascii_case("module") {
+                    if rt.queue_module(script_nid, ext_opt, &inline_code, !is_async) && !is_async {
+                        self.defer_scripts.push_back((next_seq, script_nid));
+                        next_seq += 1;
+                    }
+                    continue;
+                }
                 if let Some(script_url) = ext_opt {
+                    let request=rt.element_request(script_nid, script_url, ferrum_net::ResourceKind::Script, true);
                     if is_async && !is_defer {
                         self.spawn_net_task(
-                            HttpRequest::subresource_get(script_url, &final_url),
+                            request,
                             NetResourceKind::ExternalScript {
                                 order_id: None,
                                 script_nid,
@@ -665,7 +1373,7 @@ impl Tab {
                         next_seq += 1;
                         self.defer_scripts.push_back((seq, script_nid));
                         self.spawn_net_task(
-                            HttpRequest::subresource_get(script_url, &final_url),
+                            request,
                             NetResourceKind::ExternalScript {
                                 order_id: Some(seq),
                                 script_nid,
@@ -680,7 +1388,7 @@ impl Tab {
                             nid: script_nid,
                         });
                         self.spawn_net_task(
-                            HttpRequest::subresource_get(script_url, &final_url),
+                            request,
                             NetResourceKind::ExternalScript {
                                 order_id: Some(seq),
                                 script_nid,
@@ -692,34 +1400,24 @@ impl Tab {
                     let _ = rt.eval_script(&inline_code);
                     rt.current_script = None;
                 } else {
+                    let pre_parsed = if inline_code.len() >= 4096 {
+                        let (tx, rx) = mpsc::channel();
+                        let src = inline_code.clone();
+                        pool::TabPool::global().spawn(move || {
+                            let _ = tx.send(ferrum_js::pre_parse_script(&src));
+                        });
+                        Some(rx)
+                    } else {
+                        None
+                    };
                     self.ordered_scripts.push_back(PendingScript::Inline {
                         nid: script_nid,
                         code: inline_code,
+                        pre_parsed,
                     });
                 }
             }
-            if self.ordered_scripts.is_empty() && self.defer_scripts.is_empty() {
-                self.dom_load_events_fired = true;
-                let doc_root = rt.doc.root();
-                let _ = dispatch_dom_event(
-                    &mut rt,
-                    Some(doc_root),
-                    DomEventInit {
-                        event_type: String::from("DOMContentLoaded"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
-                let _ = dispatch_dom_event(
-                    &mut rt,
-                    None,
-                    DomEventInit {
-                        event_type: String::from("load"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
-            }
+
         }
 
         if rt.focus_changed {
@@ -739,22 +1437,26 @@ impl Tab {
         self.js = Some(rt);
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
-        for (order_idx, css_url, link_nid) in external_css {
+        for (order_idx, css_url, link_nid,owner) in external_css {
             self.spawn_net_task(
                 HttpRequest::subresource_get(css_url, &final_url),
                 NetResourceKind::Stylesheet {
                     order_idx,
                     link_nid,
+                    owner,
                 },
             );
         }
-        for (raw_src, img_url) in image_urls.into_iter().take(64) {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(img_url, &final_url),
-                NetResourceKind::Image { raw_src },
-            );
+        self.select_images(image_nodes);
+        for (raw_src, img_url) in image_urls.into_iter().take(128) {
+            let mut req = HttpRequest::subresource_get(img_url, &final_url);
+            req.headers.push((
+                String::from("Accept"),
+                String::from("image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+            ));
+            self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
-        if matches!(final_url.scheme.as_str(), "http" | "https") {
+        if self.frames.context.is_none() && matches!(final_url.scheme.as_str(), "http" | "https") {
             let fav = favicon_url.or_else(|| final_url.join("/favicon.ico").ok());
             if let Some(fu) = fav {
                 self.spawn_net_task(
@@ -764,42 +1466,174 @@ impl Tab {
             }
         }
 
-        storage.record_visit(&self.title, &self.url.to_string());
+        self.discover_frames(storage);
+        if self.js_enabled { self.flush_ordered_scripts(); }
+        if self.frames.context.is_none() {
+            if let Some(renderer)=&self.http.renderer{
+                let title:String=self.title.chars().take(4096).collect();
+                let _=renderer.peer.request::<bool>(ferrum_platform::ipc::Service::Visit,&(renderer.document,title,self.url.clone()));
+            }else{
+                storage.record_visit(&self.title, &self.url.to_string());
+            }
+        }
         self.pending_fragment = final_url.fragment.clone();
 
+        self.video_only_nodes.clear();
+        self.deferred_tick_work = false;
+        self.layout_deferrable = false;
         self.needs_style_and_layout = true;
         self.needs_repaint = true;
     }
 
     /// Polls network workers and ticks JS timers / 60 FPS `requestAnimationFrame` + GC + Storage sync.
     pub fn tick(&mut self, storage: &mut BrowserStorage) -> TabAction {
+        if self.worker.is_some() {return self.poll_worker();}
         let mut action = TabAction::None;
+        let tick_start = std::time::Instant::now();
+        self.deferred_tick_work = false;
+        let playing_media = self.has_playing_media();
 
-        // 1. Drain completed background network tasks
+        // Fast video-frame preemption: when a fresh decoded video frame is already
+        // ready AND general JS/hydration ran very recently, present the video frame
+        // immediately (<0.1 ms) and defer further hydration to the next tick so
+        // YouTube hydration never stalls video playback.
+        if playing_media
+            && self.layout.is_some()
+            && self
+                .last_full_js_tick_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(32))
+            && self.js.as_ref().is_some_and(JsRuntime::has_pending_video_frame)
+        {
+            let can_defer = self.can_defer_hydration_layout();
+            let mut bump_epoch = false;
+            if let Some(js) = &mut self.js {
+                let was_dirty = self.needs_repaint
+                    || (self.needs_style_and_layout && !can_defer)
+                    || self.hover_style_dirty
+                    || js.dom_mutated
+                    || js.focus_changed
+                    || js.pending_scroll.is_some()
+                    || !js.view.pending_elements.is_empty();
+                let media_ran = js.tick_media_only();
+                let dirty_media = js.take_dirty_media_nodes();
+                if !dirty_media.is_empty()
+                    && !was_dirty
+                    && !js.dom_mutated
+                    && !js.focus_changed
+                    && js.pending_scroll.is_none()
+                    && js.view.pending_elements.is_empty()
+                {
+                    for nid in dirty_media {
+                        if !self.video_only_nodes.contains(&nid) {
+                            self.video_only_nodes.push(nid);
+                        }
+                    }
+                    self.needs_repaint = true;
+                } else if media_ran || !dirty_media.is_empty() {
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
+                    self.needs_repaint = true;
+                }
+                if std::mem::take(&mut js.dom_mutated) {
+                    if !self.needs_style_and_layout {
+                        self.layout_deferrable = true;
+                    }
+                    self.needs_style_and_layout = true;
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
+            }
+            if bump_epoch {
+                self.bump_paint_epoch();
+            }
+            self.deferred_tick_work = true;
+            return TabAction::None;
+        }
+
+        let net_budget_ms: Option<u128> = if playing_media && self.layout.is_some() {
+            Some(6)
+        } else if playing_media {
+            Some(16)
+        } else if self.layout.is_some() {
+            Some(32)
+        } else {
+            None
+        };
+        let script_deadline =
+            net_budget_ms.map(|ms| tick_start + std::time::Duration::from_millis(ms as u64));
+
+        let recent_scroll = self
+            .wheel_retest_after
+            .is_some_and(|deadline| std::time::Instant::now() < deadline);
+        if self
+            .wheel_retest_after
+            .is_none_or(|deadline| std::time::Instant::now() >= deadline)
+        {
+            self.wheel_retest_after = None;
+            self.retest_pointer();
+        }
+        // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
         while let Ok(msg) = self.rx.try_recv() {
             if msg.generation != self.nav_generation {
                 continue;
             }
             self.pending_requests = self.pending_requests.saturating_sub(1);
+            self.active_downloads = self.active_downloads.saturating_sub(1);
+            self.pump_network();
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
             self.needs_repaint = true;
 
+            if let (Some(js), Ok(resp)) = (&mut self.js,&msg.result) {
+                let initiator=match &msg.kind {
+                    NetResourceKind::ExternalScript{..}=>Some("script"),
+                    NetResourceKind::Stylesheet{..}=>Some("link"),
+                    NetResourceKind::Image{..}=>Some("img"),
+                    NetResourceKind::WebFont=>Some("css"),
+                    _=>None,
+                };
+                if let Some(ty)=initiator {js.record_resource(&msg.req_url,resp,ty);}
+            }
             match (msg.kind, msg.result) {
-                (NetResourceKind::MainDocument { push_history }, Ok(resp)) => {
+                (NetResourceKind::MainDocument, Ok(resp)) => {
+                    if let Some(context) = &self.frames.context
+                        && (!context.policy.check_response(&resp)
+                            || resp.header("content-disposition").is_some_and(|v| v.to_ascii_lowercase().contains("attachment")))
+                    {
+                        self.frames.denied = true;
+                        self.js = None;
+                        self.needs_repaint = true;
+                        continue;
+                    }
                     self.record_net_log(&msg.req_method, &resp);
                     self.tls_info = resp.tls_info.clone();
+                    self.http_version = resp.version;
                     self.loaded_from_cache = resp.from_cache;
                     let final_url = resp.final_url.clone();
-                    if push_history
-                        && let Some(last) = self.history.get_mut(self.history_idx)
-                    {
-                        *last = final_url.clone();
-                    }
-
+                    self.allow_fullscreen = resp.headers.iter()
+                        .filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
+                        .all(|(_,v)|ferrum_js::fullscreen::allowed_by_header(v,&final_url));
+                    self.http.embedder_policy = ferrum_net::EmbedderPolicy::from_response(&resp);
+                    self.cross_origin_isolated = self.frames.context.is_none()
+                        && resp.requests_isolated_group()
+                        && resp.headers.iter().filter(|(k,_)|k.eq_ignore_ascii_case("Permissions-Policy"))
+                            .all(|(_,v)|ferrum_js::fullscreen::feature_allowed(v,&final_url,"cross-origin-isolated"));
+                    self.http.referrer_policy = resp.header("referrer-policy")
+                        .and_then(ferrum_net::ReferrerPolicy::parse)
+                        .unwrap_or_default();
                     // Check for `Content-Disposition: attachment` download!
                     if let Some(cd) = resp.header("content-disposition")
                         && let Some(fname) = extract_attachment_filename(cd, &final_url)
                     {
-                        if let Some(rec) = storage.save_download(&fname, &final_url.to_string(), &resp.body) {
+                        #[cfg(windows)]
+                        let record=if let Some(renderer)=&self.http.renderer{
+                            renderer.peer.request(ferrum_platform::ipc::Service::Attachment,&renderer.document).ok().flatten()
+                        }else{
+                            storage.save_download(&fname,&final_url.to_string(),&resp.body)
+                        };
+                        #[cfg(not(windows))]
+                        let record=storage.save_download(&fname,&final_url.to_string(),&resp.body);
+                        if let Some(rec)=record {
                             let dl_html = format!(
                                 "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Загрузка завершена</title></head>\
                                 <body style='font-family:Segoe UI,sans-serif;padding:32px;background:#0f1117;color:#f1f5f9;'>\
@@ -812,28 +1646,60 @@ impl Tab {
                                 crate::pages::escape_html(&rec.saved_rel_path)
                             );
                             self.install_html_document(final_url, dl_html, None, None, storage);
-                            action = TabAction::TitleOrUrlChanged;
-                            continue;
+                        } else {
+                            // An attachment must never execute as a web page
+                            // when writing it to disk was denied or failed.
+                            let html = String::from("<!doctype html><meta charset=utf-8><title>Загрузка не сохранена</title><main style='font:18px Segoe UI;padding:40px'><h1>Загрузка не сохранена</h1><p>Проверьте доступ к папке загрузок и свободное место на диске.</p></main>");
+                            self.install_html_document(final_url, html, None, None, storage);
                         }
+                        action = TabAction::TitleOrUrlChanged;
+                        continue;
                     }
 
                     let ctype = resp.content_type().unwrap_or("").to_ascii_lowercase();
-                    if ctype.starts_with("image/") {
+                    let mime = ctype.split(';').next().unwrap_or("").trim();
+                    if matches!(mime, "text/xml" | "application/xml") || mime.ends_with("+xml") {
+                        // Validate the original bytes before executing any XML scripts.
+                        let doc = ferrum_html::parse_xml_strict(&resp.body).unwrap_or_else(|error| {
+                            let mut doc = Document::new();
+                            let element = doc.create_element_ns(None, "parsererror", Vec::new());
+                            let text = doc.create_text(&error);
+                            doc.append_child(element, text);
+                            doc.append_child(doc.root(), element);
+                            doc
+                        });
+                        self.install_document(final_url, resp.text(), doc, None, resp.csp, storage);
+                    } else if mime.starts_with("image/") {
                         if let Ok(img) = decode_image(&resp.body) {
                             let u_str = final_url.to_string();
-                            self.images.insert(u_str.clone(), img);
+                            self.images.insert(u_str.clone(), img.into());
+                            let u_str = crate::pages::escape_html(&u_str);
                             let html = format!(
                                 "<html><body style=\"margin:0;display:flex;justify-content:center;align-items:center;background:#0f1117;min-height:100vh;\"><img src=\"{u_str}\"></body></html>"
                             );
                             self.install_html_document(final_url, html, None, resp.csp, storage);
+                        } else {
+                            self.install_html_document(final_url, "<!doctype html><p>Не удалось декодировать изображение.</p>".into(), None, resp.csp, storage);
                         }
                     } else {
-                        let html = resp.text();
+                        let html = if ctype.starts_with("text/plain") || ctype.starts_with("application/json")
+                            || ctype.starts_with("text/javascript") || ctype.starts_with("application/javascript")
+                            || ctype.starts_with("text/css")
+                        {
+                            format!("<!doctype html><meta charset=utf-8><pre style='white-space:pre-wrap'>{}</pre>",
+                                crate::pages::escape_html(&resp.text()))
+                        } else { resp.text() };
                         self.install_html_document(final_url, html, None, resp.csp, storage);
                     }
                     action = TabAction::TitleOrUrlChanged;
                 }
-                (NetResourceKind::MainDocument { .. }, Err(err)) => {
+                (NetResourceKind::MainDocument, Err(err)) => {
+                    if self.frames.context.is_some() {
+                        self.frames.denied = true;
+                        self.js = None;
+                        self.needs_repaint = true;
+                        continue;
+                    }
                     self.net_logs.push(NetLogEntry {
                         method: msg.req_method,
                         url: msg.req_url.clone(),
@@ -873,31 +1739,45 @@ impl Tab {
                     let u = self.url.clone();
                     self.install_html_document(u, err_html, None, None, storage);
                 }
-                (NetResourceKind::Stylesheet { order_idx, link_nid }, css_res) => {
+                (NetResourceKind::Stylesheet { order_idx, link_nid,owner }, css_res) => {
                     let mut loaded_ok = false;
-                    if let Ok(resp) = css_res {
-                        self.record_net_log(&msg.req_method, &resp);
-                        if resp.status < 400 {
-                            // Standards Mode / MIME security: ignore stylesheets served as non-CSS (e.g. `text/html` like Acid3 `empty.css`)
-                            let ct = resp.content_type().unwrap_or("").to_ascii_lowercase();
-                            let blocked_mime = !ct.is_empty()
-                                && !ct.contains("css")
-                                && (ct.contains("html")
-                                    || ct.contains("javascript")
-                                    || ct.contains("json")
-                                    || ct.contains("text/plain")
-                                    || ct.contains("xml")
-                                    || ct.contains("image/")
-                                    || resp.nosniff);
-                            if !blocked_mime {
-                                let css_text = resp.text();
-                                let sheet = parse_stylesheet(&css_text);
-                                self.external_stylesheets.push((order_idx, sheet));
+                    let pre_sheet = msg.stylesheet;
+                    match css_res {
+                        Ok(resp) => {
+                            self.record_net_log(&msg.req_method, &resp);
+                            if Self::css_response_allowed(&resp) {
+                                let mut sheet = pre_sheet.unwrap_or_else(|| {
+                                    let css_text = resp.text();
+                                    let mut s = parse_stylesheet(&css_text);
+                                    for face in &mut s.font_faces {
+                                        face.sources = face
+                                            .sources
+                                            .iter()
+                                            .filter_map(|src| {
+                                                resp.final_url
+                                                    .join(src)
+                                                    .ok()
+                                                    .map(|url| url.to_string())
+                                            })
+                                            .collect();
+                                    }
+                                    rewrite_stylesheet_urls(&mut s, &resp.final_url);
+                                    s
+                                });
+                                sheet.scope = self.js.as_ref().and_then(|js| js.doc.shadow_scope(owner.0));
+                                sheet.owner = Some(owner);
+                                self.external_stylesheets.push((order_idx, Rc::new(sheet)));
                                 self.external_stylesheets.sort_by_key(|(ord, _)| *ord);
+                                if let Some(js)=&mut self.js {
+                                    js.view.sources.external.clone_from(&self.external_stylesheets);
+                                    js.view.invalidate();
+                                }
+                                self.layout_deferrable = false;
                                 self.needs_style_and_layout = true;
                                 loaded_ok = true;
                             }
                         }
+                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
                     }
                     if self.js_enabled
                         && let Some(lnid) = link_nid
@@ -913,31 +1793,51 @@ impl Tab {
                             },
                         );
                         if js.dom_mutated {
-                            js.dom_mutated = false;
                             self.needs_style_and_layout = true;
                             self.needs_repaint = true;
                         }
                     }
                 }
                 (NetResourceKind::ExternalScript { order_id, script_nid }, script_res) => {
-                    let code_res = match script_res {
+                    let pre_parsed = msg.parsed_script;
+                    let ready_script = match script_res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);
-                            if resp.status < 400 {
-                                Ok(resp.text())
+                            if Self::script_response_allowed(&resp) {
+                                match pre_parsed {
+                                    Some(parsed) => ReadyScript::PreParsed(parsed),
+                                    None => ReadyScript::Source(resp.text()),
+                                }
                             } else {
-                                Err(())
+                                ReadyScript::Failed
                             }
                         }
-                        Err(_) => Err(()),
+                        Err(err) => {
+                            self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
+                            ReadyScript::Failed
+                        }
                     };
                     if self.js_enabled {
                         if let Some(seq) = order_id {
-                            self.scripts_ready.insert(seq, code_res);
-                            self.flush_ordered_scripts();
+                            self.scripts_ready.insert(seq, ready_script);
+                            self.flush_ordered_scripts_budgeted(script_deadline);
                         } else if let Some(js) = &mut self.js {
-                            match code_res {
-                                Ok(code) => {
+                            match ready_script {
+                                ReadyScript::PreParsed(parsed) => {
+                                    js.current_script = Some(script_nid);
+                                    let _ = js.eval_pre_parsed_result(parsed);
+                                    js.current_script = None;
+                                    let _ = dispatch_dom_event(
+                                        js,
+                                        Some(script_nid),
+                                        DomEventInit {
+                                            event_type: String::from("load"),
+                                            bubbles: false,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                ReadyScript::Source(code) => {
                                     js.current_script = Some(script_nid);
                                     let _ = js.eval_script(&code);
                                     js.current_script = None;
@@ -951,7 +1851,7 @@ impl Tab {
                                         },
                                     );
                                 }
-                                Err(()) => {
+                                ReadyScript::Failed => {
                                     let _ = dispatch_dom_event(
                                         js,
                                         Some(script_nid),
@@ -970,7 +1870,6 @@ impl Tab {
                                 self.needs_repaint = true;
                             }
                             if js.dom_mutated {
-                                js.dom_mutated = false;
                                 self.needs_style_and_layout = true;
                                 self.needs_repaint = true;
                             }
@@ -978,112 +1877,182 @@ impl Tab {
                     }
                 }
                 (NetResourceKind::Image { raw_src }, img_res) => {
-                    let mut decoded_ok = false;
-                    if let Ok(resp) = img_res {
-                        self.record_net_log(&msg.req_method, &resp);
-                        if resp.status < 400
-                            && let Ok(img) = decode_image(&resp.body)
-                        {
-                            if let Some(js) = &mut self.js {
-                                js.images.insert(raw_src.clone(), img.clone());
+                    match img_res {
+                        Ok(resp) => {
+                            self.record_net_log(&msg.req_method, &resp);
+                            if (resp.status >= 400 || msg.decoded.is_none())
+                                && let Some(js) = &mut self.js
+                                && js.console.len() < 512
+                            {
+                                js.console.push(ConsoleEntry {
+                                    level: LogLevel::Warn,
+                                    text: format!(
+                                        "Image failed ({}): HTTP {}, type={:?}, {} B",
+                                        resp.final_url,
+                                        resp.status,
+                                        resp.content_type(),
+                                        resp.body.len()
+                                    ),
+                                });
                             }
-                            self.images.insert(raw_src.clone(), img);
-                            self.needs_style_and_layout = true;
-                            self.needs_repaint = true;
-                            decoded_ok = true;
                         }
+                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
                     }
-                    if self.js_enabled
-                        && let Some(js) = &mut self.js
-                    {
-                        let targets: Vec<NodeId> = js
-                            .doc
-                            .descendants(js.doc.root())
-                            .into_iter()
-                            .filter(|&nid| {
-                                js.doc.as_element(nid).is_some_and(|el| {
-                                    el.tag_name == "img"
-                                        && (el.get_attr("src") == Some(raw_src.as_str())
-                                            || el
-                                                .get_attr("srcset")
-                                                .and_then(first_srcset_url)
-                                                == Some(raw_src.as_str()))
-                                })
-                            })
-                            .collect();
-                        let ev_name = if decoded_ok { "load" } else { "error" };
-                        for tid in targets {
-                            let _ = dispatch_dom_event(
-                                js,
-                                Some(tid),
-                                DomEventInit {
-                                    event_type: String::from(ev_name),
-                                    bubbles: false,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        if js.dom_mutated {
-                            js.dom_mutated = false;
-                            self.needs_style_and_layout = true;
-                            self.needs_repaint = true;
-                        }
-                    }
+                    self.decoded_image(raw_src, msg.decoded);
                 }
-                (NetResourceKind::WebFont { family }, Ok(resp)) => {
-                    self.record_net_log(&msg.req_method, &resp);
-                    if resp.status < 400 && !resp.body.is_empty() {
-                        self.pending_webfonts.push((family, resp.body));
+                (NetResourceKind::WebFont, response) => {
+                    match response {
+                        Ok(resp) => self.record_net_log(&msg.req_method, &resp),
+                        Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                    }
+                    if let Some(js) = &mut self.js {
+                        self.font_set.finish(&msg.req_url,msg.font,js);
+                        self.layout_deferrable = false;
                         self.needs_style_and_layout = true;
                         self.needs_repaint = true;
                     }
                 }
                 (NetResourceKind::Favicon, Ok(resp)) => {
-                    if resp.status < 400
-                        && let Ok(img) = decode_image(&resp.body)
-                    {
-                        self.favicon = Some(img);
-                        self.needs_repaint = true;
+                    if resp.status < 400 {
+                        if let Some(img) = msg.favicon.or_else(|| decode_image(&resp.body).ok()) {
+                            self.favicon = Some(img);
+                            self.needs_repaint = true;
+                        }
                     }
                 }
                 _ => {}
+            }
+            if let Some(limit_ms) = net_budget_ms
+                && tick_start.elapsed().as_millis() >= limit_ms
+            {
+                self.deferred_tick_work = true;
+                break;
+            }
+        }
+
+        self.nearby_images();
+        if let Some(js) = &mut self.js { js.flush_image_events(); }
+        self.tick_frames(storage);
+        if self.js_enabled && !self.deferred_tick_work {
+            self.flush_ordered_scripts_budgeted(script_deadline);
+            let dynamic = self.js.as_mut().map(|js| std::mem::take(&mut js.pending_scripts)).unwrap_or_default();
+            for (script_nid, request) in dynamic {
+                self.spawn_net_task(
+                    request,
+                    NetResourceKind::ExternalScript { order_id: None, script_nid },
+                );
             }
         }
 
         // 2. Tick JS timers, 60 FPS `requestAnimationFrame`, GC & `localStorage` persistence
         let mut js_nav: Option<String> = None;
+        let mut form_request = None;
         let mut js_reload = false;
+        let mut js_replace = false;
         let mut js_scroll: Option<(f32, f32)> = None;
+        let can_defer = self.can_defer_hydration_layout();
+        let mut bump_epoch = false;
         if let Some(js) = &mut self.js {
+            js.suppress_idle = recent_scroll || self.pointer.has_pending_retest();
             js.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
-            js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            if js.pending_scroll.is_none() {
+                js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            }
             js.dark_mode = self.dark_mode;
 
-            if js.tick_timers_and_raf() {
+            let was_dirty = self.needs_repaint
+                || (self.needs_style_and_layout && !can_defer)
+                || self.hover_style_dirty
+                || js.dom_mutated
+                || js.focus_changed
+                || js.pending_scroll.is_some()
+                || !js.view.pending_elements.is_empty();
+            let old_fs_len = js.doc.fullscreen.len();
+            let before_dirty_gen = js.doc.dirty_generation;
+            let js_ran = if self.deferred_tick_work && playing_media && self.layout.is_some() {
+                // Network/script budget already hit while video is playing: only tick media
+                // on this slice so the next video frame presents on time; timers resume next tick.
+                js.tick_media_only()
+            } else {
+                self.last_full_js_tick_at = Some(tick_start);
+                js.tick_timers_and_raf()
+            };
+            let anim_changed = js.animation_changed();
+            let dirty_media = js.take_dirty_media_nodes();
+            let fs_changed = js.doc.fullscreen.len() != old_fs_len;
+            let js_visual_change = js.dom_mutated
+                || js.focus_changed
+                || fs_changed
+                || js.doc.dirty_generation != before_dirty_gen
+                || js.pending_scroll.is_some()
+                || !js.view.pending_elements.is_empty()
+                || (js_ran && !js.doc.canvas_surfaces.is_empty());
+            let defer_hydration_dom = js.dom_mutated
+                && !fs_changed
+                && !js.focus_changed
+                && playing_media
+                && self.layout.is_some()
+                && (!self.needs_style_and_layout || self.layout_deferrable)
+                && self
+                    .last_full_layout_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(90));
+            let overlay_video_only = !dirty_media.is_empty()
+                && self.promoted_video_node.is_some()
+                && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node);
+            if !dirty_media.is_empty()
+                && !was_dirty
+                && !anim_changed
+                && (!js.dom_mutated || (defer_hydration_dom && overlay_video_only))
+                && !js.focus_changed
+                && !fs_changed
+                && js.pending_scroll.is_none()
+                && js.view.pending_elements.is_empty()
+            {
+                for nid in dirty_media {
+                    if !self.video_only_nodes.contains(&nid) {
+                        self.video_only_nodes.push(nid);
+                    }
+                }
+                self.needs_repaint = true;
+            } else if js_visual_change || anim_changed || !dirty_media.is_empty() {
+                self.video_only_nodes.clear();
+                bump_epoch = true;
                 self.needs_repaint = true;
             }
+            self.net_logs.extend(js.transfers.drain(..).map(|r| NetLogEntry {
+                method: r.method, url: r.url, status: r.status, from_cache: false,
+                content_type: r.content_type, size_bytes: r.size_bytes, duration_ms: r.duration_ms,
+            }));
             for (&fnid, full_url) in &js.loaded_frame_urls {
                 self.interaction.visited_hrefs.insert(full_url.clone());
                 if let Some(raw_src) = js.doc.get_attribute(fnid, "src") {
                     self.interaction.visited_hrefs.insert(raw_src);
                 }
             }
-            if js.local_storage_dirty {
-                let orig = js.base_url.origin();
-                storage.save_origin_local_storage(&orig, &js.local_storage);
-                js.local_storage_dirty = false;
-            }
+            storage.flush_local_storage();
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
                     self.interaction.focused = js.focused_node;
+                    self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
                     self.needs_repaint = true;
                 }
             }
-            if js.dom_mutated {
-                js.dom_mutated = false;
+            if std::mem::take(&mut js.dom_mutated) {
+                if defer_hydration_dom {
+                    self.layout_deferrable = true;
+                    self.deferred_tick_work = true;
+                } else {
+                    self.layout_deferrable = false;
+                }
                 self.needs_style_and_layout = true;
+                if !(defer_hydration_dom && overlay_video_only && !was_dirty) {
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
+                }
                 self.needs_repaint = true;
                 if let Some(new_t) = js.doc.title()
                     && new_t != self.title
@@ -1092,27 +2061,67 @@ impl Tab {
                     action = TabAction::TitleOrUrlChanged;
                 }
             }
+            for id in std::mem::take(&mut js.view.pending_elements) {
+                let next = js.view.offsets.get(&id).copied().unwrap_or_default();
+                if (self.elem_scroll_y.get(&id).copied().unwrap_or_default() - next).abs() > 0.01 {
+                    self.elem_scroll_y.insert(id, next);
+                    self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                    self.video_only_nodes.clear();
+                    bump_epoch = true;
+                    self.needs_repaint = true;
+                    view::notify(js, Some(id));
+                }
+            }
             js_scroll = js.pending_scroll.take();
             js_nav = js.pending_navigation.take();
+            form_request = js.pending_form.take();
+            js_replace = std::mem::take(&mut js.replace_navigation);
             if js.pending_reload {
                 js.pending_reload = false;
                 js_reload = true;
             }
         }
+        if bump_epoch {
+            self.bump_paint_epoch();
+        }
+        if self.apply_history_changes() {
+            action = TabAction::TitleOrUrlChanged;
+        }
+        let history_delta = self.js.as_mut().and_then(JsRuntime::take_history_delta);
         if let Some((sx, sy)) = js_scroll {
+            let old = (self.scroll_x, self.scroll_y);
             self.scroll_x = sx * self.zoom;
             self.scroll_y = sy * self.zoom;
             self.clamp_scroll();
-            self.needs_repaint = true;
+            if old != (self.scroll_x, self.scroll_y) {
+                self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                self.video_only_nodes.clear();
+                self.needs_repaint = true;
+                if let Some(js) = &mut self.js {
+                    js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+                    view::notify(js, None);
+                }
+            }
         }
 
         if let Some(nav_str) = js_nav {
-            if let Ok(target) = self.resolve_base_url.join(&nav_str) {
-                self.navigate(target, true, storage);
+            if let Ok(target) = self.resolve_base_url.join(&nav_str)
+                && self.url.allows_navigation_to(&target)
+            {
+                let mut req = HttpRequest::get(target);
+                req.initiator_url = Some(self.url.clone());
+                self.send_request(req, !js_replace, storage);
                 action = TabAction::TitleOrUrlChanged;
             }
+        } else if let Some(req) = form_request {
+            self.send_request(req, true, storage);
+            action = TabAction::TitleOrUrlChanged;
         } else if js_reload {
             self.reload(storage);
+        } else if let Some(delta) = history_delta
+            && self.step_history(delta, storage)
+        {
+            action = TabAction::TitleOrUrlChanged;
         }
 
         action
@@ -1136,24 +2145,51 @@ impl Tab {
         });
     }
 
+    fn record_failed_net_log(&mut self, method: &str, url: &str, err: &str) {
+        if err == "Navigation cancelled" {
+            return;
+        }
+        self.net_logs.push(NetLogEntry {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            status: 0,
+            from_cache: false,
+            content_type: err.to_owned(),
+            size_bytes: 0,
+            duration_ms: 0,
+        });
+        if let Some(js) = &mut self.js
+            && js.console.len() < 512
+        {
+            js.console.push(ConsoleEntry {
+                level: LogLevel::Warn,
+                text: format!("Network warning ({url}): {err}"),
+            });
+        }
+    }
+
     pub fn set_viewport(&mut self, w: f32, h: f32, dark_mode: bool) {
-        let nw = w.max(120.0);
-        let nh = h.max(120.0);
+        if let Some(worker) = &self.worker {worker.viewport(w,h,dark_mode);}
+        let min = if self.frames.context.is_some() { 1.0 } else { 120.0 };
+        let nw = w.max(min);
+        let nh = h.max(min);
         if (self.viewport_w - nw).abs() > 0.5
             || (self.viewport_h - nh).abs() > 0.5
             || self.dark_mode != dark_mode
         {
+            let resized=(self.viewport_w - nw).abs() > 0.5
+                || (self.viewport_h - nh).abs() > 0.5;
             self.viewport_w = nw;
             self.viewport_h = nh;
-            let theme_changed = self.dark_mode != dark_mode;
             self.dark_mode = dark_mode;
+            self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            self.bump_paint_epoch();
             self.needs_repaint = true;
 
-            if !theme_changed
-                && let Some(js) = &mut self.js
-            {
-                js.viewport_size = (nw / self.zoom, nh / self.zoom);
+            if let Some(js) = &mut self.js {
+                js.resize_viewport((nw / self.zoom,nh / self.zoom),dark_mode);
+                if !resized {return;}
                 let _ = dispatch_dom_event(
                     js,
                     None,
@@ -1168,174 +2204,554 @@ impl Tab {
     }
 
     pub fn set_zoom(&mut self, new_zoom: f32) {
+        if let Some(w) = &self.worker {w.post(Command::Zoom(new_zoom));}
         let z = (new_zoom * 20.0).round() / 20.0;
         let z = z.clamp(0.5, 3.0);
         if (self.zoom - z).abs() > 0.01 {
             self.zoom = z;
+            if let Some(js) = &mut self.js {
+                js.resize_viewport((self.viewport_w/z,self.viewport_h/z),self.dark_mode);
+                dispatch_dom_event(js,None,DomEventInit{event_type:"resize".into(),..Default::default()});
+            }
+            self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            self.bump_paint_epoch();
             self.needs_repaint = true;
         }
     }
 
-    pub fn ensure_layout(&mut self, fonts: &mut FontSystem) {
-        if !self.pending_webfonts.is_empty() {
-            for (fam, bytes) in std::mem::take(&mut self.pending_webfonts) {
-                fonts.register_web_font(&fam, bytes);
+    fn refresh_animated_layers(&mut self) -> bool {
+        let (Some(js), Some(tree)) = (&mut self.js, &mut self.layout) else { return false; };
+        if js.dom_mutated || js.view.layout.as_ref().is_none_or(|previous| !Rc::ptr_eq(previous, tree))
+            || !Rc::ptr_eq(&js.view.styles, &self.styles)
+            || Rc::strong_count(tree) != 2 || Rc::strong_count(&self.styles) != 2
+        {
+            return false;
+        }
+        let Some((layers,paint_only)) = js.animation_sample() else { return false; };
+        if !paint_only && js.view.cascade.has_sizes() {
+            return false;
+        }
+        // Release the script snapshot while updating the same allocations.
+        js.view.layout = None;
+        js.view.styles = Rc::default();
+        if paint_only { Rc::make_mut(tree).update_layers(&layers); }
+        Rc::make_mut(&mut self.styles).extend(layers);
+        if !paint_only {
+            // Geometry changes need a new box tree, but the unchanged DOM,
+            // stylesheets, viewport and interaction still have the same cascade.
+            self.svg_cache.clear();
+            ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
+            *tree=Rc::new(build_layout_tree(LayoutContext{
+                doc:&js.doc,styles:&self.styles,fonts:&mut js.fonts,images:&self.images,
+                viewport_w:(self.viewport_w/self.zoom).max(120.),
+                viewport_h:(self.viewport_h/self.zoom).max(120.),
+            }));
+        }
+        js.acknowledge_animation();
+        view::publish(js, tree, &self.styles, &mut self.elem_scroll_y);
+        js.view.layout = Some(Rc::clone(tree));
+        self.bump_paint_epoch();
+        true
+    }
+
+    fn paint_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+        if old.color != new.color
+            || old.background_color != new.background_color
+            || old.border_top_color != new.border_top_color
+            || old.border_right_color != new.border_right_color
+            || old.border_bottom_color != new.border_bottom_color
+            || old.border_left_color != new.border_left_color
+            || old.border_radius != new.border_radius
+            || old.opacity != new.opacity
+            || old.visibility_hidden != new.visibility_hidden
+            || old.underline != new.underline
+            || old.line_through != new.line_through
+            || old.text_shadow != new.text_shadow
+            || old.fill != new.fill
+            || old.stroke != new.stroke
+            || old.cursor_pointer != new.cursor_pointer
+            || old.cursor != new.cursor
+            || old.outline_none != new.outline_none
+            || old.pointer_events_none != new.pointer_events_none
+            || old.background_clip_text != new.background_clip_text
+            || old.background_image_url != new.background_image_url
+            || old.background_layers.len() != new.background_layers.len()
+            || old.background_no_repeat != new.background_no_repeat
+            || old.background_fixed != new.background_fixed
+            || old.background_size != new.background_size
+            || old.background_pos_x != new.background_pos_x
+            || old.background_pos_y != new.background_pos_y
+            || old.appearance_none != new.appearance_none
+            || old.content_url != new.content_url
+            || old.object_fit != new.object_fit
+            || old.object_position != new.object_position
+            || old.dark_color_scheme != new.dark_color_scheme
+            || old.box_shadows.len() != new.box_shadows.len()
+            || old.placeholder.is_some() != new.placeholder.is_some()
+        {
+            return true;
+        }
+        let grad_same = match (&old.background_gradient, &new.background_gradient) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        };
+        if !grad_same {
+            return true;
+        }
+        for (a, b) in old.background_layers.iter().zip(&new.background_layers) {
+            if a.no_repeat != b.no_repeat
+                || a.fixed != b.fixed
+                || a.size != b.size
+                || a.pos_x != b.pos_x
+                || a.pos_y != b.pos_y
+            {
+                return true;
             }
+            let img_same = match (&a.image, &b.image) {
+                (
+                    ferrum_css::BackgroundLayerImage::None,
+                    ferrum_css::BackgroundLayerImage::None,
+                ) => true,
+                (
+                    ferrum_css::BackgroundLayerImage::Url(u1),
+                    ferrum_css::BackgroundLayerImage::Url(u2),
+                ) => u1 == u2,
+                _ => false,
+            };
+            if !img_same {
+                return true;
+            }
+        }
+        for (a, b) in old.box_shadows.iter().zip(&new.box_shadows) {
+            if a.offset_x != b.offset_x
+                || a.offset_y != b.offset_y
+                || a.blur != b.blur
+                || a.spread != b.spread
+                || a.color != b.color
+                || a.inset != b.inset
+            {
+                return true;
+            }
+        }
+        old.placeholder.is_some()
+    }
+
+    /// Fast path for `:hover`-only changes: runs O(|changed_path|) localized cascade
+    /// (`StyleCache::compute_hover_delta`) and diffs only affected nodes against `self.styles`.
+    /// Unchanged nodes skip layout/repaint completely (<0.1 ms on Wikipedia); paint-only
+    /// changes update `LayoutTree` in-place via `update_paint_styles` without relayout.
+    pub(super) fn apply_hover_styles(&mut self) {
+        if !self.hover_style_dirty {
+            return;
+        }
+        self.hover_style_dirty = false;
+        let changed_hover = std::mem::take(&mut self.hover_changed_nodes);
+        if self.needs_style_and_layout {
+            return;
+        }
+        let (Some(js), Some(tree)) = (&mut self.js, &mut self.layout) else {
+            self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+            return;
+        };
+        if js.dom_mutated
+            || js.view.layout.as_ref().is_none_or(|prev| !Rc::ptr_eq(prev, tree))
+            || !Rc::ptr_eq(&js.view.styles, &self.styles)
+            || Rc::strong_count(tree) != 2
+            || Rc::strong_count(&self.styles) != 2
+        {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.video_only_nodes.clear();
+            self.needs_repaint = true;
+            return;
+        }
+
+        let combined_sheets: Vec<Rc<Stylesheet>> =
+            self.stylesheets.iter().map(|(_, s)| Rc::clone(s)).collect();
+        let css_vp = MediaViewport {
+            width: (self.viewport_w / self.zoom).max(120.0),
+            height: (self.viewport_h / self.zoom).max(120.0),
+            dark_mode: self.dark_mode,
+            reduced_motion: js.reduced_motion,
+        };
+        js.view.sources.interaction.clone_from(&self.interaction);
+
+        // Try O(|changed_path|) localized hover recomputation first (<0.1 ms on 15,000-node pages).
+        let localized = if !changed_hover.is_empty() {
+            js.view.cascade.compute_hover_delta(
+                &js.doc,
+                &combined_sheets,
+                css_vp,
+                &self.interaction,
+                &changed_hover,
+                &self.styles,
+            )
+        } else {
+            Some(HashMap::new())
+        };
+
+        let mut delta_styles = if let Some(delta) = localized {
+            delta
+        } else {
+            let mut full = js
+                .view
+                .cascade
+                .compute(&js.doc, &combined_sheets, css_vp, &self.interaction);
+            js.sample_animations(&mut full, &combined_sheets);
+            if full.len() != self.styles.len() {
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+                self.needs_repaint = true;
+                return;
+            }
+            full
+        };
+
+        let mut changed: HashMap<NodeId, ComputedStyle> = HashMap::new();
+        let mut svg_affected = false;
+        let mut need_full = false;
+        for (&nid, new_st) in &mut delta_styles {
+            let Some(old_st) = self.styles.get(&nid) else {
+                need_full = true;
+                break;
+            };
+            let new_ref: &ComputedStyle = new_st;
+            if std::ptr::eq(&**old_st, &**new_ref) {
+                continue;
+            }
+            if new_st.has_normal_line_height() {
+                let lh = if old_st.has_normal_line_height()
+                    && old_st.font_family == new_st.font_family
+                    && old_st.font_size == new_st.font_size
+                    && old_st.font_weight == new_st.font_weight
+                    && old_st.italic == new_st.italic
+                {
+                    old_st.line_height
+                } else {
+                    js.fonts.normal_line_height(
+                        &new_st.font_family,
+                        new_st.font_size,
+                        new_st.font_weight,
+                        new_st.italic,
+                    )
+                };
+                if new_st.line_height != lh {
+                    new_st.line_height = lh;
+                }
+            }
+            if !ferrum_layout::is_paint_only_change(old_st, new_st) {
+                need_full = true;
+                break;
+            }
+            if Self::paint_style_differs(old_st, new_st) {
+                if old_st.color != new_st.color
+                    || old_st.fill != new_st.fill
+                    || old_st.stroke != new_st.stroke
+                    || old_st.opacity != new_st.opacity
+                    || old_st.dark_color_scheme != new_st.dark_color_scheme
+                {
+                    svg_affected = true;
+                }
+                changed.insert(nid, new_st.clone());
+            }
+        }
+
+        if need_full {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+            return;
+        }
+        if changed.is_empty() {
+            return;
+        }
+
+        let svg_changed = svg_affected
+            && !self.svg_cache.is_empty()
+            && self.svg_cache.keys().any(|&(svg_id, _, _)| {
+                let mut cur = Some(svg_id);
+                while let Some(c) = cur {
+                    if changed.contains_key(&c) {
+                        return true;
+                    }
+                    cur = js.doc.nodes.get(c.0).and_then(|n| n.parent);
+                }
+                false
+            });
+        // Localized hover repaint eligibility: avoid clearing `retained_scroll_bufs`
+        // (and forcing a 220 ms full-page repaint on Wikipedia!) when only simple
+        // paint-only nodes (e.g. `a:hover` color/underline) changed.
+        let localized_hover_ok = !svg_changed
+            && !self.retained_scroll_bufs.is_empty()
+            && self.pending_hover_nodes.len() + changed.len() <= 32
+            && changed.iter().all(|(&nid, new_st)| {
+                let old_ok = self.styles.get(&nid).is_some_and(|old_st| {
+                    !old_st.transforms.active()
+                        && old_st.filters.is_none()
+                        && old_st.text_shadow.is_none()
+                        && old_st.box_shadows.is_empty()
+                });
+                old_ok
+                    && !new_st.transforms.active()
+                    && new_st.filters.is_none()
+                    && new_st.text_shadow.is_none()
+                    && new_st.box_shadows.is_empty()
+            });
+        let changed_ids: Vec<NodeId> = if localized_hover_ok {
+            changed.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
+
+        // Release script snapshots so `Rc::make_mut` patches in place with zero clone.
+        js.view.layout = None;
+        js.view.styles = Rc::default();
+        Rc::make_mut(tree).update_paint_styles(&changed);
+        Rc::make_mut(&mut self.styles).extend(changed);
+        if svg_changed {
+            self.svg_cache.clear();
+        }
+        js.acknowledge_animation();
+        js.view.styles = Rc::clone(&self.styles);
+        js.view.layout = Some(Rc::clone(tree));
+        self.video_only_nodes.clear();
+        if localized_hover_ok {
+            let new_styles_ptr = Rc::as_ptr(&self.styles) as usize;
+            let new_layout_ptr = Rc::as_ptr(tree) as usize;
+            for entry in &mut self.retained_scroll_bufs {
+                entry.styles_ptr = new_styles_ptr;
+                entry.layout_ptr = new_layout_ptr;
+            }
+            for nid in changed_ids {
+                if !self.pending_hover_nodes.contains(&nid) {
+                    self.pending_hover_nodes.push(nid);
+                }
+            }
+        } else {
+            self.bump_paint_epoch();
+        }
+        self.needs_repaint = true;
+    }
+
+    pub fn ensure_layout(&mut self, _fonts: &mut FontSystem) {
+        if !self.needs_style_and_layout && self.hover_style_dirty {
+            self.apply_hover_styles();
+        }
+        if self.needs_style_and_layout && self.can_defer_hydration_layout() {
+            self.deferred_tick_work = true;
+            return;
         }
         if !self.needs_style_and_layout && self.layout.is_some() {
-            return;
+            if !self.js.as_ref().is_some_and(|rt| rt.animation_changed()) {
+                return;
+            }
+            if self.refresh_animated_layers() {
+                self.clamp_scroll();
+                return;
+            }
         }
         let Some(js) = &mut self.js else {
             return;
         };
 
         // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
-        let ext_map: HashMap<usize, &Stylesheet> = self
-            .external_stylesheets
-            .iter()
-            .map(|(ord, s)| (*ord, s))
-            .collect();
-        let mut combined_sheets: Vec<Stylesheet> = Vec::new();
-        let mut dom_order = 0usize;
-        let mut used_ext_orders: HashSet<usize> = HashSet::new();
-        for nid in js.doc.descendants(js.doc.root()) {
-            if is_inside_inert_subtree(&js.doc, nid, self.js_enabled) {
-                continue;
-            }
-            let Some(el) = js.doc.as_element(nid) else {
-                continue;
-            };
-            if el.tag_name == "style" {
-                let txt = js.doc.text_content(nid);
-                if !txt.trim().is_empty() {
-                    dom_order += 1;
-                    let sheet = parse_stylesheet(&txt);
-                    let import_cnt = sheet.imports.len();
-                    combined_sheets.push(sheet);
-                    for _ in 0..import_cnt {
-                        dom_order += 1;
-                        if let Some(s) = ext_map.get(&dom_order) {
-                            combined_sheets.push((*s).clone());
-                            used_ext_orders.insert(dom_order);
-                        }
-                    }
-                }
-            } else if el.tag_name == "link"
-                && el
-                    .get_attr("rel")
-                    .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
-                && el.get_attr("href").is_some()
-            {
-                dom_order += 1;
-                if let Some(s) = ext_map.get(&dom_order) {
-                    combined_sheets.push((*s).clone());
-                    used_ext_orders.insert(dom_order);
-                }
-            }
-        }
-        for (ord, s) in &self.external_stylesheets {
-            if !used_ext_orders.contains(ord) {
-                combined_sheets.push(s.clone());
-            }
-        }
+        js.view.sources.external.clone_from(&self.external_stylesheets);
+        let combined_sheets = js.view.sources.collect(&js.doc, self.js_enabled, js.csp.as_ref());
         self.stylesheets = combined_sheets
             .iter()
             .enumerate()
             .map(|(i, s)| (i, s.clone()))
             .collect();
+        self.has_hover_rules = Self::compute_stylesheets_use_hover(&self.stylesheets);
+        self.hover_style_dirty = false;
+        self.hover_changed_nodes.clear();
 
         let css_vp = MediaViewport {
             width: (self.viewport_w / self.zoom).max(120.0),
             height: (self.viewport_h / self.zoom).max(120.0),
             dark_mode: self.dark_mode,
+            reduced_motion: js.reduced_motion,
         };
 
-        self.styles = compute_styles(&js.doc, &combined_sheets, css_vp, &self.interaction);
+        // SVG cache keys include size but the cascade can change on hover,
+        // color-scheme changes and DOM mutations without resizing the image.
+        self.svg_cache.clear();
+        let mut measured = js.view.take_prepared(
+            &js.doc, &combined_sheets, css_vp, &self.interaction,
+        );
+        js.view.sources.interaction.clone_from(&self.interaction);
+        self.styles = if measured.is_some() {
+            Rc::clone(&js.view.styles)
+        } else {
+            let mut styles = js.view.cascade.compute(
+                &js.doc, &combined_sheets, css_vp, &self.interaction,
+            );
+            js.sample_animations(&mut styles, &combined_sheets);
+            Rc::new(styles)
+        };
+        let measured_faces = measured.as_ref().map(|_| js.fonts.web_faces().clone());
+        let pending_font_fetches = self.font_set.resolve(
+            js, &self.styles, &combined_sheets, css_vp, &self.resolve_base_url,
+        );
 
-        // Fetch CSS `@font-face` TrueType webfonts
-        let mut pending_font_fetches: Vec<(String, Url)> = Vec::new();
-        for sheet in &combined_sheets {
-            for (fam, raw_url) in &sheet.font_faces {
-                let key = format!("font:{fam}:{raw_url}");
-                if self.fetched_bg_urls.insert(key)
-                    && let Ok(u) = self.resolve_base_url.join(raw_url)
-                    && matches!(u.scheme.as_str(), "http" | "https")
-                {
-                    pending_font_fetches.push((fam.clone(), u));
-                }
+        // Resource selection must still run on every new cascade. A font
+        // may have just become available or stopped matching a CSS range.
+        if measured_faces.is_some_and(|faces| &faces != js.fonts.web_faces()) {
+            measured = None;
+        }
+
+        if measured.is_none() {
+            ferrum_layout::resolve_line_heights(Rc::make_mut(&mut self.styles), &mut js.fonts);
+            if js.view.cascade.has_sizes() || self.styles.values().any(|st|
+                st.container_type != ferrum_css::ContainerType::Normal
+            ) {
+                // Select background and mask resources from the *matching*
+                // container rules, not a provisional viewport-only style.
+                measured = Some(js.layout_with_containers(
+                    &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
+                ));
             }
         }
 
-        // Fetch CSS `background-image: url(...)` and `mask-image: url(...)` assets
-        // (including `::before` / `::after` icon masks, HN `triangle.svg`, and `data:` URIs)
+        // Fetch CSS `background-image: url(...)` (all layers), `mask-image: url(...)`,
+        // and generated `content: url(...)` assets (including `::before` / `::after` and `data:`/`blob:` URIs).
         let mut pending_bg_fetches: Vec<(String, Url)> = Vec::new();
         let mut css_img_urls: Vec<String> = Vec::new();
+        let mut collect_style_urls = |s: &ComputedStyle| {
+            for u in s.background_image_urls() {
+                css_img_urls.push(u.to_owned());
+            }
+            if let Some(ref u) = s.mask_image_url {
+                css_img_urls.push(u.clone());
+            }
+            if let Some(ref u) = s.content_url {
+                css_img_urls.push(u.clone());
+            }
+        };
         for st in self.styles.values() {
-            if let Some(ref u) = st.background_image_url {
-                css_img_urls.push(u.clone());
-            }
-            if let Some(ref u) = st.mask_image_url {
-                css_img_urls.push(u.clone());
-            }
+            collect_style_urls(st);
             if let Some(ref b) = st.before_block {
-                if let Some(ref u) = b.background_image_url {
-                    css_img_urls.push(u.clone());
-                }
-                if let Some(ref u) = b.mask_image_url {
-                    css_img_urls.push(u.clone());
-                }
+                collect_style_urls(b);
             }
             if let Some(ref a) = st.after_block {
-                if let Some(ref u) = a.background_image_url {
-                    css_img_urls.push(u.clone());
-                }
-                if let Some(ref u) = a.mask_image_url {
-                    css_img_urls.push(u.clone());
-                }
+                collect_style_urls(a);
             }
         }
+        let mut pending_inline_imgs: Vec<(String, Vec<u8>, Option<String>)> = Vec::new();
         for bg_raw in css_img_urls {
-            if self.fetched_bg_urls.len() >= 96 {
+            if self.fetched_bg_urls.len() >= 512 {
                 break;
             }
             if !self.images.contains_key(&bg_raw) && self.fetched_bg_urls.insert(bg_raw.clone()) {
-                let parsed = if bg_raw.starts_with("data:") {
-                    Url::parse(&bg_raw).ok()
+                let low_bg = bg_raw.trim_start().to_ascii_lowercase();
+                let parsed = if low_bg.starts_with("data:") || low_bg.starts_with("blob:") {
+                    Url::parse_subresource(&bg_raw)
                 } else {
-                    self.resolve_base_url.join(&bg_raw).ok()
+                    self.resolve_base_url.join_subresource(&bg_raw)
                 };
-                if let Some(u) = parsed {
-                    let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
-                        && self
-                            .csp
-                            .as_ref()
-                            .map(|p| p.allows_url("img-src", &self.url, &u))
-                            .unwrap_or(true);
-                    if allowed {
-                        if u.scheme == "data" {
-                            if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                && let Ok(img) = decode_image(&resp.body)
-                            {
-                                self.images.insert(bg_raw, img);
+                match parsed {
+                    Ok(u) => {
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && self
+                                .csp
+                                .as_ref()
+                                .map(|p| p.allows_url("img-src", &self.url, &u))
+                                .unwrap_or(true);
+                        if allowed {
+                            if u.scheme == "data" {
+                                match self.http.send(HttpRequest::get(u)) {
+                                    Ok(resp) => pending_inline_imgs.push((bg_raw, resp.body, None)),
+                                    Err(err) if js.console.len() < 512 => {
+                                        js.console.push(ConsoleEntry {
+                                            level: LogLevel::Warn,
+                                            text: format!("CSS data: URL load failed: {err}"),
+                                        });
+                                    }
+                                    Err(_) => {}
+                                }
+                            } else if u.scheme == "blob" {
+                                match js.lookup_blob_bytes(&u) {
+                                    Some(bytes) => {
+                                        pending_inline_imgs.push((bg_raw, bytes, Some(u.to_string())));
+                                    }
+                                    None if js.console.len() < 512 => {
+                                        js.console.push(ConsoleEntry {
+                                            level: LogLevel::Warn,
+                                            text: format!("CSS blob: image not found: {u}"),
+                                        });
+                                    }
+                                    None => {}
+                                }
+                            } else {
+                                pending_bg_fetches.push((bg_raw, u));
                             }
-                        } else {
-                            pending_bg_fetches.push((bg_raw, u));
+                        } else if js.console.len() < 512 {
+                            js.console.push(ConsoleEntry {
+                                level: LogLevel::Warn,
+                                text: format!("CSP blocked img-src: {u}"),
+                            });
                         }
                     }
+                    Err(err) if js.console.len() < 512 => {
+                        js.console.push(ConsoleEntry {
+                            level: LogLevel::Warn,
+                            text: format!(
+                                "CSS image URL parse failed ({}): {err}",
+                                bg_raw.chars().take(120).collect::<String>()
+                            ),
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if !pending_inline_imgs.is_empty() {
+            let decoded_inline = if pending_inline_imgs.len() >= 2 {
+                pool::TabPool::global().parallel_map(pending_inline_imgs, |(key, bytes, blob_url)| {
+                    let res = decode_image(&bytes);
+                    (key, blob_url, res)
+                })
+            } else {
+                pending_inline_imgs
+                    .into_iter()
+                    .map(|(key, bytes, blob_url)| {
+                        let res = decode_image(&bytes);
+                        (key, blob_url, res)
+                    })
+                    .collect()
+            };
+            for (bg_raw, blob_url, res) in decoded_inline {
+                match res {
+                    Ok(img) => {
+                        let img = ImageResource::from(img);
+                        js.images.insert(bg_raw.clone(), img.clone());
+                        self.images.insert(bg_raw, img);
+                        measured = None;
+                    }
+                    Err(err) if js.console.len() < 512 => {
+                        let text = match blob_url {
+                            Some(u) => format!("CSS blob: image decode failed ({u}): {err}"),
+                            None => format!("CSS data: image decode failed: {err}"),
+                        };
+                        js.console.push(ConsoleEntry {
+                            level: LogLevel::Warn,
+                            text,
+                        });
+                    }
+                    Err(_) => {}
                 }
             }
         }
 
         // Scan DOM for dynamically inserted `<link rel="stylesheet">`, `<img>`, `<object>`, and `<script src>` elements
-        let mut pending_css_fetches: Vec<(usize, Url, NodeId)> = Vec::new();
+        let mut pending_css_fetches = Vec::new();
         let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
-        let mut pending_script_fetches: Vec<(NodeId, Url)> = Vec::new();
-        for nid in js.doc.descendants(js.doc.root()) {
-            if is_inside_inert_subtree(&js.doc, nid, self.js_enabled) {
-                continue;
-            }
+        let mut image_nodes = Vec::new();
+        for (nid,_) in js.doc.active_elements(self.js_enabled) {
             let Some(el) = js.doc.as_element(nid) else {
                 continue;
             };
@@ -1348,7 +2764,7 @@ impl Tab {
                         && let Ok(u) = self.resolve_base_url.join(href)
                     {
                         let key = u.to_string();
-                        if self.fetched_css_urls.len() < 160 && self.fetched_css_urls.insert(key) {
+                        if self.fetched_css_urls.len() < 160 && self.fetched_css_urls.insert((nid,key)) {
                             let allowed = self
                                 .csp
                                 .as_ref()
@@ -1356,44 +2772,93 @@ impl Tab {
                                 .unwrap_or(true);
                             if allowed {
                                 self.next_dynamic_style_order += 1;
-                                pending_css_fetches.push((self.next_dynamic_style_order, u, nid));
+                                pending_css_fetches.push((self.next_dynamic_style_order, u, nid, href.to_owned()));
                             }
                         }
                     }
                 }
-                "img" => {
-                    let raw_src_opt = el
-                        .get_attr("src")
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| el.get_attr("srcset").and_then(first_srcset_url));
-                    if let Some(raw_src) = raw_src_opt
-                        && !self.images.contains_key(raw_src)
-                        && self.fetched_img_urls.len() < 160
-                        && self.fetched_img_urls.insert(raw_src.to_owned())
+                "img" => image_nodes.push(nid),
+                "input"
+                    if el
+                        .get_attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+                {
+                    if let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
+                        && !self.images.contains_key(src)
+                        && self.fetched_img_urls.len() < 1024
+                        && self.fetched_img_urls.insert(src.to_owned())
+                        && let Ok(u) = self.resolve_base_url.join_subresource(src)
                     {
-                        let parsed = if raw_src.starts_with("data:") {
-                            Url::parse(raw_src).ok()
-                        } else {
-                            self.resolve_base_url.join(raw_src).ok()
-                        };
-                        if let Some(u) = parsed {
-                            let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
-                                && self
-                                    .csp
-                                    .as_ref()
-                                    .map(|p| p.allows_url("img-src", &self.url, &u))
-                                    .unwrap_or(true);
-                            if allowed {
-                                if u.scheme == "data" {
-                                    if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                        && let Ok(img) = decode_image(&resp.body)
-                                    {
-                                        js.images.insert(raw_src.to_owned(), img.clone());
-                                        self.images.insert(raw_src.to_owned(), img);
-                                    }
-                                } else {
-                                    pending_img_fetches.push((raw_src.to_owned(), u));
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && self
+                                .csp
+                                .as_ref()
+                                .is_none_or(|p| p.allows_url("img-src", &self.url, &u));
+                        if allowed {
+                            if u.scheme == "data" {
+                                if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                    && let Ok(img) = decode_image(&resp.body)
+                                {
+                                    let img = ImageResource::from(img);
+                                    measured = None;
+                                    js.images.insert(src.to_owned(), img.clone());
+                                    self.images.insert(src.to_owned(), img);
                                 }
+                            } else if u.scheme == "blob" {
+                                if let Some(bytes) = js.lookup_blob_bytes(&u)
+                                    && let Ok(img) = decode_image(&bytes)
+                                {
+                                    let img = ImageResource::from(img);
+                                    measured = None;
+                                    js.images.insert(src.to_owned(), img.clone());
+                                    self.images.insert(src.to_owned(), img);
+                                }
+                            } else if matches!(u.scheme.as_str(), "http" | "https")
+                                || (u.scheme == "file" && self.url.allows_navigation_to(&u))
+                            {
+                                pending_img_fetches.push((src.to_owned(), u));
+                            }
+                        }
+                    }
+                }
+                "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                    if let Some(href) = el
+                        .get_attr("href")
+                        .or_else(|| el.get_attr("xlink:href"))
+                        .filter(|s| !s.trim().is_empty())
+                        && !self.images.contains_key(href)
+                        && self.fetched_img_urls.len() < 1024
+                        && self.fetched_img_urls.insert(href.to_owned())
+                        && let Ok(u) = self.resolve_base_url.join_subresource(href)
+                    {
+                        let allowed = !u.scheme.eq_ignore_ascii_case("javascript")
+                            && self
+                                .csp
+                                .as_ref()
+                                .is_none_or(|p| p.allows_url("img-src", &self.url, &u));
+                        if allowed {
+                            if u.scheme == "data" {
+                                if let Ok(resp) = self.http.send(HttpRequest::get(u))
+                                    && let Ok(img) = decode_image(&resp.body)
+                                {
+                                    let img = ImageResource::from(img);
+                                    measured = None;
+                                    js.images.insert(href.to_owned(), img.clone());
+                                    self.images.insert(href.to_owned(), img);
+                                }
+                            } else if u.scheme == "blob" {
+                                if let Some(bytes) = js.lookup_blob_bytes(&u)
+                                    && let Ok(img) = decode_image(&bytes)
+                                {
+                                    let img = ImageResource::from(img);
+                                    measured = None;
+                                    js.images.insert(href.to_owned(), img.clone());
+                                    self.images.insert(href.to_owned(), img);
+                                }
+                            } else if matches!(u.scheme.as_str(), "http" | "https")
+                                || (u.scheme == "file" && self.url.allows_navigation_to(&u))
+                            {
+                                pending_img_fetches.push((href.to_owned(), u));
                             }
                         }
                     }
@@ -1414,6 +2879,17 @@ impl Tab {
                                     .starts_with("image/")
                                 && let Ok(img) = decode_image(&resp.body)
                             {
+                                let img = ImageResource::from(img);
+                                measured=None;
+                                js.images.insert(data.to_owned(), img.clone());
+                                self.images.insert(data.to_owned(), img);
+                            }
+                        } else if u.scheme == "blob" {
+                            if let Some(bytes) = js.lookup_blob_bytes(&u)
+                                && let Ok(img) = decode_image(&bytes)
+                            {
+                                let img = ImageResource::from(img);
+                                measured=None;
                                 js.images.insert(data.to_owned(), img.clone());
                                 self.images.insert(data.to_owned(), img);
                             }
@@ -1422,98 +2898,79 @@ impl Tab {
                         }
                     }
                 }
-                "script" if self.js_enabled => {
-                    let stype = el.get_attr("type").unwrap_or("").to_ascii_lowercase();
-                    let is_js = stype.is_empty()
-                        || stype.contains("javascript")
-                        || stype.contains("ecmascript")
-                        || stype == "module";
-                    if is_js
-                        && let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
-                        && let Ok(u) = self.resolve_base_url.join(src)
-                    {
-                        let key = u.to_string();
-                        if self.fetched_script_urls.len() < 64
-                            && self.fetched_script_urls.insert(key)
-                        {
-                            let nonce = el.get_attr("nonce");
-                            let allowed = self
-                                .csp
-                                .as_ref()
-                                .map(|p| p.allows_script_url_with_nonce(&self.url, &u, nonce))
-                                .unwrap_or(true);
-                            if allowed {
-                                pending_script_fetches.push((nid, u));
-                            }
-                        }
-                    }
-                }
                 _ => {}
             }
         }
 
-        let tree = build_layout_tree(LayoutContext {
-            doc: &js.doc,
-            styles: &self.styles,
-            fonts,
-            images: &self.images,
-            viewport_w: css_vp.width,
-            viewport_h: css_vp.height,
-        });
-
-        js.node_bounds.clear();
-        for (&nid, &r) in &tree.node_bounds {
-            js.node_bounds.insert(nid, (r.x, r.y, r.width, r.height));
-        }
-
+        let tree = measured.unwrap_or_else(|| js.layout_with_containers(
+            &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
+        ));
+        js.acknowledge_animation();
+        view::publish(js, &tree, &self.styles, &mut self.elem_scroll_y);
+        js.view.layout = Some(Rc::clone(&tree));
         self.layout = Some(tree);
+        self.has_fixed_bg = self.styles.values().any(|s| {
+            s.background_fixed || s.background_layers.iter().any(|l| l.fixed)
+        });
+        self.pointer.request_retest();
         self.needs_style_and_layout = false;
+        self.layout_deferrable = false;
+        self.last_full_layout_at = Some(std::time::Instant::now());
+        self.bump_paint_epoch();
         self.clamp_scroll();
-        if let Some(frag) = self.pending_fragment.take() {
+        if let Some((x, y)) = self.restore_scroll.take() {
+            self.pending_fragment = None;
+            self.scroll_x = x * self.zoom;
+            self.scroll_y = y * self.zoom;
+            self.clamp_scroll();
+        } else if let Some(frag) = self.pending_fragment.take() {
             self.scroll_to_fragment(&frag);
         }
         let referrer = self.url.clone();
-        for (order_idx, css_url, link_nid) in pending_css_fetches {
+        for (order_idx, css_url, link_nid,href) in pending_css_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(css_url, &referrer),
                 NetResourceKind::Stylesheet {
                     order_idx,
                     link_nid: Some(link_nid),
+                    owner: (link_nid,href),
                 },
             );
         }
-        for (family, font_url) in pending_font_fetches {
+        for font_url in pending_font_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(font_url, &referrer),
-                NetResourceKind::WebFont { family },
+                NetResourceKind::WebFont,
             );
         }
         for (raw_src, img_url) in pending_bg_fetches {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(img_url, &referrer),
-                NetResourceKind::Image { raw_src },
-            );
+            let mut req = HttpRequest::subresource_get(img_url, &referrer);
+            req.headers.push((
+                String::from("Accept"),
+                String::from("image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+            ));
+            self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
+        self.select_images(image_nodes);
+        self.nearby_images();
         for (raw_src, img_url) in pending_img_fetches {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(img_url, &referrer),
-                NetResourceKind::Image { raw_src },
-            );
+            let mut req = HttpRequest::subresource_get(img_url, &referrer);
+            req.headers.push((
+                String::from("Accept"),
+                String::from("image/webp,image/png,image/jpeg,image/gif,image/svg+xml,image/*;q=0.8,*/*;q=0.5"),
+            ));
+            self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
-        for (script_nid, script_url) in pending_script_fetches {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(script_url, &referrer),
-                NetResourceKind::ExternalScript {
-                    order_id: None,
-                    script_nid,
-                },
-            );
-        }
+
     }
 
     /// Executes ready parser-inserted blocking & deferred `<script>` elements in strict HTML5 document order,
     /// firing `script.onload` / `script.onerror` on each and `DOMContentLoaded` + `window.load` once drained.
     fn flush_ordered_scripts(&mut self) {
+        self.flush_ordered_scripts_budgeted(None);
+    }
+
+    fn flush_ordered_scripts_budgeted(&mut self, deadline: Option<std::time::Instant>) {
         let Some(js) = &mut self.js else {
             return;
         };
@@ -1526,16 +2983,44 @@ impl Tab {
             if !ready {
                 break;
             }
+            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                self.deferred_tick_work = true;
+                break;
+            }
             match self.ordered_scripts.pop_front().unwrap() {
-                PendingScript::Inline { nid, code } => {
+                PendingScript::Inline {
+                    nid,
+                    code,
+                    pre_parsed,
+                } => {
                     js.current_script = Some(nid);
-                    let _ = js.eval_script(&code);
+                    if let Some(rx) = pre_parsed
+                        && let Ok(parsed) = rx.recv()
+                    {
+                        let _ = js.eval_pre_parsed_result(parsed);
+                    } else {
+                        let _ = js.eval_script(&code);
+                    }
                     js.current_script = None;
                     ran_any = true;
                 }
                 PendingScript::External { seq, nid } => {
                     match self.scripts_ready.remove(&seq) {
-                        Some(Ok(code)) => {
+                        Some(ReadyScript::PreParsed(parsed)) => {
+                            js.current_script = Some(nid);
+                            let _ = js.eval_pre_parsed_result(parsed);
+                            js.current_script = None;
+                            let _ = dispatch_dom_event(
+                                js,
+                                Some(nid),
+                                DomEventInit {
+                                    event_type: String::from("load"),
+                                    bubbles: false,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        Some(ReadyScript::Source(code)) => {
                             js.current_script = Some(nid);
                             let _ = js.eval_script(&code);
                             js.current_script = None;
@@ -1567,13 +3052,46 @@ impl Tab {
         }
 
         if self.ordered_scripts.is_empty() {
-            while let Some(&(seq, _)) = self.defer_scripts.front() {
+            if !self.document_interactive {
+                self.document_interactive = true;
+                js.set_ready_state("interactive");
+                ran_any = true;
+            }
+            while let Some(&(seq, nid)) = self.defer_scripts.front() {
+                if js.module_is_deferred(nid) {
+                    if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    if !js.execute_deferred_module(nid) { break; }
+                    self.defer_scripts.pop_front();
+                    ran_any = true;
+                    continue;
+                }
                 if !self.scripts_ready.contains_key(&seq) {
+                    break;
+                }
+                if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    self.deferred_tick_work = true;
                     break;
                 }
                 let (seq, nid) = self.defer_scripts.pop_front().unwrap();
                 match self.scripts_ready.remove(&seq) {
-                    Some(Ok(code)) => {
+                    Some(ReadyScript::PreParsed(parsed)) => {
+                        js.current_script = Some(nid);
+                        let _ = js.eval_pre_parsed_result(parsed);
+                        js.current_script = None;
+                        let _ = dispatch_dom_event(
+                            js,
+                            Some(nid),
+                            DomEventInit {
+                                event_type: String::from("load"),
+                                bubbles: false,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Some(ReadyScript::Source(code)) => {
                         js.current_script = Some(nid);
                         let _ = js.eval_script(&code);
                         js.current_script = None;
@@ -1608,16 +3126,28 @@ impl Tab {
             && !self.dom_load_events_fired
         {
             self.dom_load_events_fired = true;
+            js.navigation_event("domContentLoadedEventStart");
             let doc_root = js.doc.root();
             let _ = dispatch_dom_event(
                 js,
                 Some(doc_root),
                 DomEventInit {
                     event_type: String::from("DOMContentLoaded"),
-                    bubbles: false,
+                    bubbles: true,
                     ..Default::default()
                 },
             );
+            js.navigation_event("domContentLoadedEventEnd");
+            ran_any = true;
+        }
+
+        if self.dom_load_events_fired && !self.window_load_fired
+            && self.pending_requests == 0 && js.pending_scripts.is_empty() && !js.modules_pending()
+            && js.frames.waiting == 0 && js.pending_frame_count == 0
+        {
+            self.window_load_fired = true;
+            js.set_ready_state("complete");
+            js.navigation_event("loadEventStart");
             let _ = dispatch_dom_event(
                 js,
                 None,
@@ -1627,6 +3157,7 @@ impl Tab {
                     ..Default::default()
                 },
             );
+            js.navigation_event("loadEventEnd");
             ran_any = true;
         }
 
@@ -1635,17 +3166,14 @@ impl Tab {
                 js.focus_changed = false;
                 self.interaction.focused = js.focused_node;
             }
-            if js.dom_mutated {
-                js.dom_mutated = false;
-            }
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
         }
     }
 
     pub fn max_scroll_y(&self) -> f32 {
-        if let Some(lt) = &self.layout {
-            (lt.content_height * self.zoom - self.viewport_h).max(0.0)
+        if let Some(height) = self.page_height() {
+            (height * self.zoom - self.viewport_h).max(0.0)
         } else {
             0.0
         }
@@ -1663,16 +3191,9 @@ impl Tab {
         let Some(js) = &self.js else {
             return false;
         };
-        for nid_opt in [js.doc.body(), js.doc.document_element()] {
-            if let Some(nid) = nid_opt
-                && let Some(st) = self.styles.get(&nid)
-                && st.overflow_hidden
-                && !st.overflow_y_scrollable
-            {
-                return true;
-            }
-        }
-        false
+        ferrum_layout::layout::viewport_overflow_element(&js.doc,&self.styles)
+            .and_then(|n|self.styles.get(&n))
+            .is_some_and(|s|matches!(s.overflow_y,ferrum_css::style::Overflow::Hidden | ferrum_css::style::Overflow::Clip))
     }
 
     /// Scrolls the deepest scrollable (`overflow-y: auto | scroll`) container under
@@ -1685,6 +3206,17 @@ impl Tab {
         dx: f32,
         dy: f32,
     ) {
+        if let Some(w)=&self.worker {return w.wheel(vp_rect,screen_x,screen_y,dx,dy);}
+        if let Some((id, vp, x, y)) = self.frame_at(vp_rect,screen_x,screen_y) {
+            let child = self.child(id);
+            let old = (child.scroll_x, child.scroll_y);
+            let old_scrollers = child.elem_scroll_y.clone();
+            child.scroll_at(vp,x,y,dx,dy);
+            if old != (child.scroll_x,child.scroll_y) || old_scrollers != child.elem_scroll_y {
+                self.needs_repaint = true;
+                return;
+            }
+        }
         if dy.abs() > 0.1
             && let Some(layout) = &self.layout
             && let Some((cid, max_s)) = find_scrollable_container_at(
@@ -1702,6 +3234,15 @@ impl Tab {
             let next = (cur + dy / self.zoom.max(0.1)).clamp(0.0, max_s);
             if (next - cur).abs() > 0.1 {
                 self.elem_scroll_y.insert(cid, next);
+                self.pointer.defer_retest(std::time::Duration::from_millis(200));
+                self.wheel_retest_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+                if let Some(js) = &mut self.js {
+                    js.view.offsets.insert(cid, next);
+                    view::notify(js, Some(cid));
+                }
+                self.video_only_nodes.clear();
+                self.bump_paint_epoch();
                 self.needs_repaint = true;
                 return;
             }
@@ -1713,10 +3254,19 @@ impl Tab {
                 return;
             }
         }
+        let prev_scroll = (self.scroll_x, self.scroll_y);
         self.scroll_by(dx, dy);
+        if (self.scroll_x, self.scroll_y) != prev_scroll {
+            self.wheel_retest_after =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        }
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
+        if let Some(w) = &self.worker {
+            w.post(Command::ScrollBy(dx,dy));
+            return;
+        }
         if self.root_scroll_locked() {
             return;
         }
@@ -1725,6 +3275,8 @@ impl Tab {
         self.scroll_y += dy;
         self.clamp_scroll();
         if (self.scroll_y - old_y).abs() > 0.1 {
+            self.pointer.defer_retest(std::time::Duration::from_millis(200));
+            self.video_only_nodes.clear();
             self.needs_repaint = true;
             if let Some(js) = &mut self.js {
                 js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
@@ -1742,7 +3294,12 @@ impl Tab {
     }
 
     fn scroll_to_fragment(&mut self, frag: &str) {
+        let decoded = ferrum_net::url::percent_decode(frag);
+        let frag = std::str::from_utf8(&decoded).unwrap_or(frag);
         if frag.is_empty() {
+            self.scroll_y = 0.0;
+            self.scroll_x = 0.0;
+            self.needs_repaint = true;
             return;
         }
         let target_node = self.js.as_ref().and_then(|js| {
@@ -1762,6 +3319,11 @@ impl Tab {
     }
 
     pub fn update_find_query(&mut self, query: &str) {
+        if let Some(w) = &self.worker {
+            let query=query.to_owned();
+            w.post(Command::Find(query));
+            return;
+        }
         if let Some(lt) = &self.layout {
             self.search_matches = lt.find_text_matches(query);
             self.active_match = if self.search_matches.is_empty() {
@@ -1775,6 +3337,10 @@ impl Tab {
     }
 
     pub fn step_find_match(&mut self, forward: bool) {
+        if let Some(w) = &self.worker {
+            w.post(Command::Step(forward));
+            return;
+        }
         let n = self.search_matches.len();
         if n == 0 {
             return;
@@ -1790,14 +3356,81 @@ impl Tab {
     }
 
     fn scroll_to_active_match(&mut self) {
-        if let Some(idx) = self.active_match
-            && let Some(m) = self.search_matches.get(idx)
-            && !m.is_fixed
-        {
-            let target_y = m.rect.y * self.zoom - self.viewport_h * 0.35;
-            self.scroll_y = target_y.max(0.0);
+        let Some(m) = self.active_match.and_then(|i| self.search_matches.get(i)) else { return };
+        let mut top = m.rect.y;
+        for id in m.containers.iter().rev() {
+            if let Some(js) = &mut self.js
+                && let Some(rect) = js.node_bounds.get(id)
+                && let Some(metrics) = js.view.boxes.get(id)
+            {
+                let max = (metrics.scroll_height - metrics.client_height).max(0.);
+                let y = (top - rect.1 - metrics.client_height * 0.35).clamp(0., max);
+                self.elem_scroll_y.insert(*id, y);
+                js.view.offsets.insert(*id, y);
+                top -= y;
+            }
+        }
+        if !m.is_fixed {
+            self.scroll_y = (top * self.zoom - self.viewport_h * 0.35).max(0.0);
             self.clamp_scroll();
         }
+    }
+
+    /// Returns `Some(dirty_px_rect)` in painter pixel coordinates when this tab's
+    /// pending repaint is strictly limited to `<video>`/`<audio>` surface updates
+    /// (empty rect when all dirty media elements are off-screen / zero-sized),
+    /// or `None` when a full viewport repaint is required.
+    pub(super) fn video_dirty_rect(&self, vp_rect: Rect) -> Option<Rect> {
+        if self.video_only_nodes.is_empty()
+            || self.needs_style_and_layout
+            || self.hover_style_dirty
+            || !self.frames.surfaces.is_empty()
+            || !self.search_matches.is_empty()
+            || !self.sel_rects.is_empty()
+            || self.inspected_node.is_some()
+        {
+            return None;
+        }
+        if self.js.as_ref().is_some_and(|js| js.animation_changed()) {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let scale = self.zoom.max(0.1);
+        let sx = self.scroll_x / scale;
+        let sy = self.scroll_y / scale;
+        let mut union: Option<Rect> = None;
+        for &nid in &self.video_only_nodes {
+            let vr = layout.node_viewport_rect(nid, sx, sy, Some(&self.elem_scroll_y))?;
+            if vr.width <= 0.0 || vr.height <= 0.0 {
+                continue;
+            }
+            let x0 = (vp_rect.x + vr.x * scale).floor();
+            let y0 = (vp_rect.y + vr.y * scale).floor();
+            let x1 = (vp_rect.x + (vr.x + vr.width) * scale).ceil();
+            let y1 = (vp_rect.y + (vr.y + vr.height) * scale).ceil();
+            let px_rect = Rect {
+                x: x0,
+                y: y0,
+                width: (x1 - x0).max(0.0),
+                height: (y1 - y0).max(0.0),
+            };
+            union = Some(match union {
+                None => px_rect,
+                Some(acc) => {
+                    let ux0 = acc.x.min(px_rect.x);
+                    let uy0 = acc.y.min(px_rect.y);
+                    let ux1 = (acc.x + acc.width).max(px_rect.x + px_rect.width);
+                    let uy1 = (acc.y + acc.height).max(px_rect.y + px_rect.height);
+                    Rect {
+                        x: ux0,
+                        y: uy0,
+                        width: (ux1 - ux0).max(0.0),
+                        height: (uy1 - uy0).max(0.0),
+                    }
+                }
+            });
+        }
+        Some(union.unwrap_or_default())
     }
 
     pub fn paint(
@@ -1807,19 +3440,362 @@ impl Tab {
         vp_rect: Rect,
         caret_visible: bool,
     ) {
+        let _ = self.paint_ex(painter, fonts, vp_rect, caret_visible, None);
+    }
+
+    /// Paints the tab, optionally clipping to `dirty_rect` (painter pixel coordinates).
+    /// Performs retained vertical scroll-blit (`Painter::scroll_rect_y` + repainting only
+    /// the newly exposed strip and `position: fixed`/`sticky` overlay rects) when rendering
+    /// a pure vertical scroll delta into a clean retained framebuffer.
+    /// Returns `true` if a clipped partial repaint (`dirty_rect`) was actually performed.
+    pub(super) fn paint_ex(
+        &mut self,
+        painter: &mut Painter,
+        fonts: &mut FontSystem,
+        vp_rect: Rect,
+        caret_visible: bool,
+        dirty_rect: Option<Rect>,
+    ) -> bool {
+        if let Some(worker) = &self.worker {
+            self.viewport_w = vp_rect.width;
+            self.viewport_h = vp_rect.height;
+            worker.paint(painter, fonts, vp_rect, caret_visible, self.dark_mode);
+            return false;
+        }
+        self.video_only_nodes.clear();
+        let prev_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
+        self.render_frames(fonts, caret_visible);
 
-        if let (Some(js), Some(layout)) = (&self.js, &self.layout) {
-            paint_webpage(
+        // Synchronize GPU NV12 video overlay surfaces so only a single eligible visible
+        // `<video>` punches a transparent hole while non-eligible videos paint CPU RGBA.
+        let promoted = self.resolve_gpu_video_overlay(vp_rect).map(|(id, _)| id);
+        let overlay_toggled = if let Some(js) = &mut self.js {
+            js.sync_video_overlay_surfaces(promoted) || self.promoted_video_node != promoted
+        } else {
+            self.promoted_video_node.is_some()
+        };
+        self.promoted_video_node = promoted;
+        if overlay_toggled {
+            self.bump_paint_epoch();
+        }
+
+        let cur_layout_ptr = self.layout.as_ref().map(|l| Rc::as_ptr(l) as usize);
+        let effective_dirty = if prev_layout_ptr.is_some()
+            && prev_layout_ptr == cur_layout_ptr
+            && self.frames.surfaces.is_empty()
+            && !overlay_toggled
+        {
+            dirty_rect
+        } else {
+            None
+        };
+
+        let buf_ptr = painter.pixels.as_ptr() as usize;
+        let styles_ptr = Rc::as_ptr(&self.styles) as usize;
+        let focused_hash = self.focused_control_hash();
+        // Caret blink phase only affects visual output when a page control is focused.
+        let eff_caret = caret_visible && self.interaction.focused.is_some();
+        let hover_dirty_nodes = std::mem::take(&mut self.pending_hover_nodes);
+
+        if let (Some(js), Some(layout)) = (&mut self.js, &self.layout) {
+            let doc_dirty_gen = js.doc.dirty_generation;
+            let images_len = self.images.len();
+            let fullscreen_len = js.doc.fullscreen.len();
+            let scale = self.zoom.max(0.1);
+
+            let vp_x = vp_rect.x.round() as i32;
+            let vp_y = vp_rect.y.round() as i32;
+            let vp_w = vp_rect.width.round() as i32;
+            let vp_h = vp_rect.height.round() as i32;
+            let exact_vp = vp_x >= 0
+                && vp_y >= 0
+                && vp_w > 0
+                && vp_h > 0
+                && vp_x + vp_w <= painter.width as i32
+                && vp_y + vp_h <= painter.height as i32
+                && (vp_rect.x - vp_x as f32).abs() < 1e-3
+                && (vp_rect.y - vp_y as f32).abs() < 1e-3
+                && (vp_rect.width - vp_w as f32).abs() < 1e-3
+                && (vp_rect.height - vp_h as f32).abs() < 1e-3;
+
+            let scroll_blit_eligible = effective_dirty.is_none()
+                && exact_vp
+                && prev_layout_ptr.is_some()
+                && prev_layout_ptr == cur_layout_ptr
+                && !self.has_fixed_bg
+                && self.elem_scroll_y.is_empty()
+                && self.frames.surfaces.is_empty()
+                && self.search_matches.is_empty()
+                && self.sel_rects.is_empty()
+                && self.inspected_node.is_none();
+
+            if scroll_blit_eligible
+                && let Some(slot_idx) = self.retained_scroll_bufs.iter().position(|e| {
+                    e.buf_ptr == buf_ptr
+                        && e.painter_w == painter.width
+                        && e.painter_h == painter.height
+                        && (e.vp_x, e.vp_y, e.vp_w, e.vp_h) == (vp_x, vp_y, vp_w, vp_h)
+                        && e.nav_gen == self.nav_generation
+                        && e.layout_ptr == cur_layout_ptr.unwrap()
+                        && e.styles_ptr == styles_ptr
+                        && e.paint_epoch == self.paint_epoch
+                        && e.doc_dirty_gen == doc_dirty_gen
+                        && e.images_len == images_len
+                        && e.fullscreen_len == fullscreen_len
+                        && e.focused_hash == focused_hash
+                        && e.active == self.interaction.active
+                        && e.zoom_bits == self.zoom.to_bits()
+                        && e.dark_mode == self.dark_mode
+                        && e.caret_visible == eff_caret
+                        && e.scroll_x_bits == self.scroll_x.to_bits()
+                })
+            {
+                let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
+                let raw_dy = self.scroll_y - old_scroll_y;
+                let dy = raw_dy.round() as i32;
+                let max_shift = (vp_h * 3) / 4;
+                // A GPU-promoted video punches a transparent hole into the CPU frame;
+                // the retained scroll blit is safe only while that hole translates by
+                // exactly the same device-pixel delta as the rest of the page.
+                let video_matches_scroll = self.promoted_video_node.is_none_or(|nid| {
+                    let sx = self.scroll_x / scale;
+                    let (Some(old_vr), Some(new_vr)) = (
+                        layout.node_viewport_rect(nid, sx, old_scroll_y / scale, Some(&self.elem_scroll_y)),
+                        layout.node_viewport_rect(nid, sx, self.scroll_y / scale, Some(&self.elem_scroll_y)),
+                    ) else {
+                        return false;
+                    };
+                    (old_vr.x - new_vr.x).abs() < 0.01
+                        && (old_vr.width - new_vr.width).abs() < 0.01
+                        && (old_vr.height - new_vr.height).abs() < 0.01
+                        && ((old_vr.y - new_vr.y) * scale - dy as f32).abs() <= 1.5
+                });
+                let push_clamped =
+                    |list: &mut Vec<Rect>, x0: f32, y0: f32, x1: f32, y1: f32| {
+                        let cx0 = x0.floor().max(vp_rect.x);
+                        let cy0 = y0.floor().max(vp_rect.y);
+                        let cx1 = x1.ceil().min(vp_rect.right());
+                        let cy1 = y1.ceil().min(vp_rect.bottom());
+                        if cx1 > cx0 && cy1 > cy0 {
+                            list.push(Rect {
+                                x: cx0,
+                                y: cy0,
+                                width: cx1 - cx0,
+                                height: cy1 - cy0,
+                            });
+                        }
+                    };
+                let vp_area = (vp_w as u64) * (vp_h as u64);
+
+                if dy == 0 && !hover_dirty_nodes.is_empty() && raw_dy.abs() < 1e-3 {
+                    // Localized pure-hover clipped repaint (<2 ms on Wikipedia) without
+                    // disturbing `retained_scroll_bufs`.
+                    let mut dirty_rects: Vec<Rect> = Vec::with_capacity(hover_dirty_nodes.len());
+                    let mut all_resolved = true;
+                    let sx = self.scroll_x / scale;
+                    let sy = self.scroll_y / scale;
+                    for &nid in &hover_dirty_nodes {
+                        if let Some(vr) = layout.node_viewport_rect(nid, sx, sy, None) {
+                            if vr.width > 0.0 && vr.height > 0.0 {
+                                push_clamped(
+                                    &mut dirty_rects,
+                                    vp_rect.x + vr.x * scale - 6.0,
+                                    vp_rect.y + vr.y * scale - 6.0,
+                                    vp_rect.x + vr.right() * scale + 6.0,
+                                    vp_rect.y + vr.bottom() * scale + 6.0,
+                                );
+                            }
+                        } else {
+                            all_resolved = false;
+                            break;
+                        }
+                    }
+                    if all_resolved {
+                        let merged = merge_dirty_rects(dirty_rects);
+                        let dirty_area: u64 = merged
+                            .iter()
+                            .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
+                            .sum();
+                        if dirty_area * 4 <= vp_area * 3 {
+                            for dr in merged {
+                                paint_webpage_clipped(
+                                    painter,
+                                    &mut js.fonts,
+                                    PaintWebpageParams {
+                                        doc: &js.doc,
+                                        layout,
+                                        styles: &self.styles,
+                                        images: &self.images,
+                                        svg_cache: &mut self.svg_cache,
+                                        frame_surfaces: Some(&self.frames.surfaces),
+                                        viewport_rect: vp_rect,
+                                        scroll_x: self.scroll_x,
+                                        scroll_y: self.scroll_y,
+                                        zoom: self.zoom,
+                                        focused_node: self.interaction.focused,
+                                        caret_visible: eff_caret,
+                                        search_matches: &self.search_matches,
+                                        active_match_idx: self.active_match,
+                                        selection_rects: &self.sel_rects,
+                                        inspected_node: self.inspected_node,
+                                        elem_scroll_y: Some(&self.elem_scroll_y),
+                                    },
+                                    Some(dr),
+                                );
+                            }
+                            js.record_paint();
+                            return false;
+                        }
+                    }
+                } else if dy != 0
+                    && video_matches_scroll
+                    && dy.abs() <= max_shift
+                    && (raw_dy - dy as f32).abs() < 1e-3
+                    && let Some(new_fs) = layout.fixed_and_sticky_viewport_rects(
+                        self.scroll_x / scale,
+                        self.scroll_y / scale,
+                        None,
+                    )
+                {
+                    let mut dirty_rects: Vec<Rect> = Vec::with_capacity(
+                        1 + self.retained_scroll_bufs[slot_idx].fixed_sticky_rects.len()
+                            + new_fs.len()
+                            + hover_dirty_nodes.len() * 2,
+                    );
+                    // 1. Newly exposed scroll strip (+2 px inward margin for AA seams).
+                    if dy > 0 {
+                        push_clamped(
+                            &mut dirty_rects,
+                            vp_rect.x,
+                            vp_rect.bottom() - dy as f32 - 2.0,
+                            vp_rect.right(),
+                            vp_rect.bottom(),
+                        );
+                    } else {
+                        push_clamped(
+                            &mut dirty_rects,
+                            vp_rect.x,
+                            vp_rect.y,
+                            vp_rect.right(),
+                            vp_rect.y + (-dy) as f32 + 2.0,
+                        );
+                    }
+                    // 2. Shifted ghosts of prior fixed/sticky overlays.
+                    for old_r in &self.retained_scroll_bufs[slot_idx].fixed_sticky_rects {
+                        push_clamped(
+                            &mut dirty_rects,
+                            vp_rect.x + old_r.x * scale,
+                            vp_rect.y + old_r.y * scale - dy as f32,
+                            vp_rect.x + old_r.right() * scale,
+                            vp_rect.y + old_r.bottom() * scale - dy as f32,
+                        );
+                    }
+                    // 3. New positions of fixed/sticky overlays.
+                    for new_r in &new_fs {
+                        push_clamped(
+                            &mut dirty_rects,
+                            vp_rect.x + new_r.x * scale,
+                            vp_rect.y + new_r.y * scale,
+                            vp_rect.x + new_r.right() * scale,
+                            vp_rect.y + new_r.bottom() * scale,
+                        );
+                    }
+                    // 4. Any localized hover-style nodes changed alongside the scroll.
+                    let mut hover_ok = true;
+                    if !hover_dirty_nodes.is_empty() {
+                        let sx = self.scroll_x / scale;
+                        let old_sy = old_scroll_y / scale;
+                        let new_sy = self.scroll_y / scale;
+                        for &nid in &hover_dirty_nodes {
+                            if let (Some(or), Some(nr)) = (
+                                layout.node_viewport_rect(nid, sx, old_sy, None),
+                                layout.node_viewport_rect(nid, sx, new_sy, None),
+                            ) {
+                                if or.width > 0.0 && or.height > 0.0 {
+                                    push_clamped(
+                                        &mut dirty_rects,
+                                        vp_rect.x + or.x * scale - 6.0,
+                                        vp_rect.y + or.y * scale - dy as f32 - 6.0,
+                                        vp_rect.x + or.right() * scale + 6.0,
+                                        vp_rect.y + or.bottom() * scale - dy as f32 + 6.0,
+                                    );
+                                }
+                                if nr.width > 0.0 && nr.height > 0.0 {
+                                    push_clamped(
+                                        &mut dirty_rects,
+                                        vp_rect.x + nr.x * scale - 6.0,
+                                        vp_rect.y + nr.y * scale - 6.0,
+                                        vp_rect.x + nr.right() * scale + 6.0,
+                                        vp_rect.y + nr.bottom() * scale + 6.0,
+                                    );
+                                }
+                            } else {
+                                hover_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if hover_ok {
+                        let merged = merge_dirty_rects(dirty_rects);
+                        let dirty_area: u64 = merged
+                            .iter()
+                            .map(|r| (r.width.ceil() as u64) * (r.height.ceil() as u64))
+                            .sum();
+                        if !merged.is_empty() && dirty_area * 4 <= vp_area * 3 {
+                            painter.scroll_rect_y(
+                                vp_x as usize,
+                                vp_y as usize,
+                                vp_w as usize,
+                                vp_h as usize,
+                                dy as isize,
+                            );
+                            for dr in merged {
+                                paint_webpage_clipped(
+                                    painter,
+                                    &mut js.fonts,
+                                    PaintWebpageParams {
+                                        doc: &js.doc,
+                                        layout,
+                                        styles: &self.styles,
+                                        images: &self.images,
+                                        svg_cache: &mut self.svg_cache,
+                                        frame_surfaces: Some(&self.frames.surfaces),
+                                        viewport_rect: vp_rect,
+                                        scroll_x: self.scroll_x,
+                                        scroll_y: self.scroll_y,
+                                        zoom: self.zoom,
+                                        focused_node: self.interaction.focused,
+                                        caret_visible: eff_caret,
+                                        search_matches: &self.search_matches,
+                                        active_match_idx: self.active_match,
+                                        selection_rects: &self.sel_rects,
+                                        inspected_node: self.inspected_node,
+                                        elem_scroll_y: Some(&self.elem_scroll_y),
+                                    },
+                                    Some(dr),
+                                );
+                            }
+                            self.retained_scroll_bufs[slot_idx].scroll_y = self.scroll_y;
+                            self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = new_fs;
+                            js.record_paint();
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            paint_webpage_clipped(
                 painter,
-                fonts,
+                &mut js.fonts,
                 PaintWebpageParams {
                     doc: &js.doc,
                     layout,
                     styles: &self.styles,
                     images: &self.images,
                     svg_cache: &mut self.svg_cache,
+                    frame_surfaces: Some(&self.frames.surfaces),
                     viewport_rect: vp_rect,
                     scroll_x: self.scroll_x,
                     scroll_y: self.scroll_y,
@@ -1832,20 +3808,83 @@ impl Tab {
                     inspected_node: self.inspected_node,
                     elem_scroll_y: Some(&self.elem_scroll_y),
                 },
+                effective_dirty,
             );
+            js.record_paint();
+
+            // Record clean retained scroll state for this buffer slot after full paint.
+            if effective_dirty.is_none()
+                && exact_vp
+                && !self.has_fixed_bg
+                && self.elem_scroll_y.is_empty()
+                && self.frames.surfaces.is_empty()
+                && self.search_matches.is_empty()
+                && self.sel_rects.is_empty()
+                && self.inspected_node.is_none()
+                && let Some(fs_rects) = layout.fixed_and_sticky_viewport_rects(
+                    self.scroll_x / scale,
+                    self.scroll_y / scale,
+                    None,
+                )
+            {
+                let entry = RetainedScrollBuf {
+                    buf_ptr: painter.pixels.as_ptr() as usize,
+                    painter_w: painter.width,
+                    painter_h: painter.height,
+                    vp_x,
+                    vp_y,
+                    vp_w,
+                    vp_h,
+                    nav_gen: self.nav_generation,
+                    layout_ptr: cur_layout_ptr.unwrap(),
+                    styles_ptr,
+                    paint_epoch: self.paint_epoch,
+                    doc_dirty_gen: js.doc.dirty_generation,
+                    images_len: self.images.len(),
+                    fullscreen_len: js.doc.fullscreen.len(),
+                    focused_hash,
+                    active: self.interaction.active,
+                    zoom_bits: self.zoom.to_bits(),
+                    dark_mode: self.dark_mode,
+                    caret_visible: eff_caret,
+                    scroll_x_bits: self.scroll_x.to_bits(),
+                    scroll_y: self.scroll_y,
+                    fixed_sticky_rects: fs_rects,
+                };
+                if let Some(pos) = self
+                    .retained_scroll_bufs
+                    .iter()
+                    .position(|e| e.buf_ptr == entry.buf_ptr)
+                {
+                    self.retained_scroll_bufs[pos] = entry;
+                } else {
+                    if self.retained_scroll_bufs.len() >= 4 {
+                        self.retained_scroll_bufs.remove(0);
+                    }
+                    self.retained_scroll_bufs.push(entry);
+                }
+            } else if effective_dirty.is_some() {
+                self.retained_scroll_bufs.retain(|e| e.buf_ptr != buf_ptr);
+            }
+
+            effective_dirty.is_some()
         } else {
+            self.retained_scroll_bufs.clear();
             let bg = if self.dark_mode {
                 [15, 17, 23, 255]
             } else {
                 [255, 255, 255, 255]
             };
             painter.fill_rect(vp_rect.x, vp_rect.y, vp_rect.width, vp_rect.height, bg);
+            false
         }
     }
 
     // --- Webpage Mouse & Keyboard Interaction ---
 
     pub fn hit_test(&self, vp_rect: Rect, screen_x: f32, screen_y: f32) -> Option<HitResult> {
+        if !vp_rect.contains(screen_x,screen_y) {return None;}
+        if let Some(w)=&self.worker {return w.hit(screen_x,screen_y);}
         let (Some(js), Some(layout)) = (&self.js, &self.layout) else {
             return None;
         };
@@ -1868,7 +3907,36 @@ impl Tab {
         sx: f32,
         sy: f32,
         mods: Modifiers,
+        fonts: &mut FontSystem,
     ) -> CursorIcon {
+        if let Some(w) = &self.worker {
+            return w.motion(vp_rect, sx, sy, mods);
+        }
+        self.handle_mouse_move_with_hit(vp_rect, sx, sy, mods, fonts).0
+    }
+
+    pub(super) fn handle_mouse_move_with_hit(
+        &mut self,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+        fonts: &mut FontSystem,
+    ) -> (CursorIcon, Option<HitResult>) {
+        if !vp_rect.contains(sx, sy) {
+            self.leave_pointer();
+            return (CursorIcon::Default, None);
+        }
+        let loc = pointer::Location { vp: vp_rect, x: sx, y: sy, mods };
+        let hit = self.hit_test(vp_rect, sx, sy);
+        let frame = self.frame_at(vp_rect, sx, sy);
+        self.point(loc, hit.as_ref(), frame.map(|f| f.0), true);
+        if let Some((id, vp, x, y)) = frame {
+            let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
+            self.hovered_link = self.child(id).hovered_link.clone();
+            self.needs_repaint = true;
+            return (cursor, hit);
+        }
         // Handle webpage drag text selection
         if self.selecting_text
             && let (Some(anchor), Some(lt)) = (self.sel_anchor_page, &self.layout)
@@ -1886,74 +3954,26 @@ impl Tab {
             }
         }
 
-        let hit = self.hit_test(vp_rect, sx, sy);
-
-        let mut new_hovered = std::collections::HashSet::new();
-        if let (Some(h), Some(js)) = (&hit, &self.js) {
-            new_hovered.insert(h.node);
-            for anc in js.doc.ancestors(h.node) {
-                new_hovered.insert(anc);
-            }
-        }
-        if new_hovered != self.interaction.hovered {
-            self.interaction.hovered = new_hovered;
-            if self.stylesheets_use_hover() {
-                self.needs_style_and_layout = true;
-            }
+        if self.mouse_buttons_mask & 1 != 0 && let Some(h) = &hit
+            && Some(h.node) == self.interaction.focused && self.interaction.active == Some(h.node)
+            && let (Some(layout), Some(js)) = (&self.layout, &mut self.js)
+            && let Some(el) = js.doc.as_element_mut(h.node).filter(|e| e.is_text_control())
+            && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, h.node, el,
+                (h.offset_x, h.offset_y), self.zoom, true)
+        {
+            el.selection = Some((el.selection_ends().0, pos));
             self.needs_repaint = true;
-        }
-
-        let next_link = hit.as_ref().and_then(|h| h.link_href.as_ref()).map(|href| {
-            self.resolve_base_url
-                .join(href)
-                .map(|u| u.to_string())
-                .unwrap_or_else(|_| href.clone())
-        });
-        if next_link != self.hovered_link {
-            self.hovered_link = next_link;
-            self.needs_repaint = true;
-        }
-
-        if let Some(js) = &mut self.js {
-            let client_x = (sx - vp_rect.x) / self.zoom;
-            let client_y = (sy - vp_rect.y) / self.zoom;
-            let (target, ox, oy) = match &hit {
-                Some(h) => (Some(h.node), h.offset_x, h.offset_y),
-                None => (None, client_x, client_y),
-            };
-            let _ = dispatch_dom_event(
-                js,
-                target,
-                DomEventInit {
-                    event_type: String::from("mousemove"),
-                    client_x,
-                    client_y,
-                    offset_x: ox,
-                    offset_y: oy,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
-            if js.dom_mutated {
-                js.dom_mutated = false;
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-            }
         }
 
         if self.selecting_text {
-            return CursorIcon::Text;
+            return (CursorIcon::Text, hit);
         }
 
-        if let Some(h) = hit {
+        let mut cursor = CursorIcon::Default;
+        if let Some(ref h) = hit {
             if h.cursor_pointer {
-                return CursorIcon::Pointer;
-            }
-            if let (Some(fid), Some(js)) = (h.form_input, &self.js)
+                cursor = CursorIcon::Pointer;
+            } else if let (Some(fid), Some(js)) = (h.form_input, &self.js)
                 && let Some(el) = js.doc.as_element(fid)
             {
                 let it = el.get_attr("type").unwrap_or("text");
@@ -1961,11 +3981,11 @@ impl Tab {
                     || (el.tag_name == "input"
                         && !matches!(it, "submit" | "button" | "reset" | "checkbox" | "radio"))
                 {
-                    return CursorIcon::Text;
+                    cursor = CursorIcon::Text;
                 }
             }
         }
-        CursorIcon::Default
+        (cursor, hit)
     }
 
     pub fn handle_mouse_down(
@@ -1975,15 +3995,40 @@ impl Tab {
         sx: f32,
         sy: f32,
         mods: Modifiers,
+        fonts: &mut FontSystem,
     ) {
+        if let Some(w) = &self.worker {
+            w.post(Command::MouseDown(vp_rect,button,sx,sy,mods));
+            return;
+        }
+        if let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy) {
+            self.frames.focus = Some(id);
+            self.frames.pressed = Some(id);
+            if let Some(js) = &mut self.js {
+                input::move_focus(js, Some(id), &mut self.edited_field);
+                self.interaction.focused = js.focused_node;
+            }
+            self.in_frame(id, |child| child.handle_mouse_down(vp, button, x, y, mods, fonts));
+            self.needs_repaint = true;
+            return;
+        }
+        if let Some(id) = self.frames.focus.take() {
+            let child = self.child(id);
+            if let Some(js) = &mut child.js {
+                input::move_focus(js, None, &mut child.edited_field);
+            }
+        }
         let bit = match button {
             MouseButton::Left => 1,
             MouseButton::Right => 2,
             MouseButton::Middle => 4,
         };
-        self.mouse_buttons_mask |= bit;
-
         let hit = self.hit_test(vp_rect, sx, sy);
+        self.point(pointer::Location {vp: vp_rect, x: sx, y: sy, mods}, hit.as_ref(), None, false);
+        let start = self.mouse_buttons_mask == 0;
+        self.mouse_buttons_mask |= bit;
+        if button==MouseButton::Left && let Some(js)=&mut self.js {js.note_user_input();}
+
         if button == MouseButton::Left {
             self.clear_selection();
             let is_canvas = hit
@@ -1992,7 +4037,7 @@ impl Tab {
                 .is_some_and(|e| e.tag_name == "canvas");
             let is_interactive = hit
                 .as_ref()
-                .is_some_and(|h| h.form_input.is_some() || h.link_href.is_some() || is_canvas);
+                .is_some_and(|h| h.form_input.is_some() || h.link_href.is_some() || is_canvas || h.media_action.is_some());
             if !is_interactive {
                 let page_pt = (
                     (sx - vp_rect.x + self.scroll_x) / self.zoom.max(0.1),
@@ -2002,57 +4047,6 @@ impl Tab {
                 self.sel_anchor_page = Some(page_pt);
             }
 
-            let prev_focus = self.interaction.focused;
-            let next_focus = hit.as_ref().and_then(|h| h.form_input);
-            if prev_focus != next_focus {
-                self.interaction.focused = next_focus;
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-                if let Some(js) = &mut self.js {
-                    js.focused_node = next_focus;
-                    js.focus_changed = false;
-                    if let Some(pf) = prev_focus {
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(pf),
-                            DomEventInit {
-                                event_type: String::from("blur"),
-                                bubbles: false,
-                                ..Default::default()
-                            },
-                        );
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(pf),
-                            DomEventInit {
-                                event_type: String::from("focusout"),
-                                bubbles: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    if let Some(nf) = next_focus {
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(nf),
-                            DomEventInit {
-                                event_type: String::from("focus"),
-                                bubbles: false,
-                                ..Default::default()
-                            },
-                        );
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(nf),
-                            DomEventInit {
-                                event_type: String::from("focusin"),
-                                bubbles: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-            }
             self.interaction.active = hit.as_ref().map(|h| h.node);
         }
 
@@ -2064,11 +4058,12 @@ impl Tab {
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
             };
-            let _ = dispatch_dom_event(
+            js.view.sources.interaction.active = self.interaction.active;
+            let pointer_cancelled = dispatch_dom_event(
                 js,
                 hit.as_ref().map(|h| h.node),
                 DomEventInit {
-                    event_type: String::from("pointerdown"),
+                    event_type: if start {"pointerdown"} else {"pointermove"}.into(),
                     client_x,
                     client_y,
                     offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
@@ -2079,10 +4074,12 @@ impl Tab {
                     shift_key: mods.shift,
                     alt_key: mods.alt,
                     bubbles: true,
+                    cancelable: true,
                     ..Default::default()
                 },
             );
-            let _ = dispatch_dom_event(
+            if start { self.pointer.suppress_mouse = pointer_cancelled; }
+            let mouse_cancelled = self.pointer.suppress_mouse || dispatch_dom_event(
                 js,
                 hit.as_ref().map(|h| h.node),
                 DomEventInit {
@@ -2097,20 +4094,41 @@ impl Tab {
                     shift_key: mods.shift,
                     alt_key: mods.alt,
                     bubbles: true,
+                    cancelable: true,
                     ..Default::default()
                 },
             );
+            if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
+                let next = hit.as_ref().and_then(|h| h.form_input.or_else(|| {
+                    std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
+                        js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
+                            || (e.tag_name == "a" && e.get_attr("href").is_some()))
+                    })
+                })).filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                if let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
+                    && id == h.node
+                    && let Some(el) = js.doc.as_element_mut(id).filter(|e| e.is_text_control())
+                    && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, id, el,
+                        (h.offset_x, h.offset_y), self.zoom, self.interaction.focused == Some(id))
+                {
+                    let start = if mods.shift { el.selection_ends().0 } else { pos };
+                    el.selection = Some((start, pos));
+                }
+                input::move_focus(js, next, &mut self.edited_field);
+            }
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
                     self.interaction.focused = js.focused_node;
+                    self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                 }
             }
             if js.dom_mutated {
-                js.dom_mutated = false;
+                self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
+            self.bump_paint_epoch();
             self.needs_repaint = true;
         }
     }
@@ -2124,17 +4142,52 @@ impl Tab {
         mods: Modifiers,
         storage: &mut BrowserStorage,
     ) -> TabAction {
+        if let Some(w) = &self.worker {
+            if button==MouseButton::Left && w.retry_hit(vp_rect,sx,sy){
+                self.reload(storage);
+                return TabAction::TitleOrUrlChanged;
+            }
+            w.post(Command::MouseUp(vp_rect,button,sx,sy,mods));
+            return TabAction::None;
+        }
+        if let Some(id) = self.frames.pressed.take() {
+            self.needs_repaint = true;
+            if let Some((hit, vp, x, y)) = self.frame_at(vp_rect, sx, sy) && hit == id {
+                let action = self.in_frame(id, |child| child.handle_mouse_up(vp,button,x,y,mods,storage));
+                if let TabAction::OpenNewTab(url) = action
+                    && matches!(url.scheme.as_str(), "http" | "https")
+                {
+                    return TabAction::OpenNewTab(url);
+                }
+            } else {
+                self.child(id).cancel_pointer_drag();
+            }
+            return TabAction::None;
+        }
         let bit = match button {
             MouseButton::Left => 1,
             MouseButton::Right => 2,
             MouseButton::Middle => 4,
         };
-        self.mouse_buttons_mask &= !bit;
-        self.interaction.active = None;
-        self.selecting_text = false;
-
         let hit = self.hit_test(vp_rect, sx, sy);
-        let mut default_prevented = false;
+        if vp_rect.contains(sx,sy) {
+            self.point(pointer::Location {vp: vp_rect, x: sx, y: sy, mods}, hit.as_ref(), None, false);
+        } else {
+            self.leave_pointer();
+        }
+        let pressed = self.mouse_buttons_mask & bit != 0;
+        self.mouse_buttons_mask &= !bit;
+        let release = self.mouse_buttons_mask == 0;
+        let suppress_mouse = self.pointer.suppress_mouse;
+        if release { self.pointer.suppress_mouse = false; }
+        let active = self.interaction.active;
+        if button == MouseButton::Left {
+            self.interaction.active = None;
+            self.selecting_text = false;
+        }
+
+        let mut default_prevented = !pressed || (button == MouseButton::Left
+            && active != hit.as_ref().map(|h| h.node));
 
         if let Some(js) = &mut self.js {
             let client_x = (sx - vp_rect.x) / self.zoom;
@@ -2144,6 +4197,7 @@ impl Tab {
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
             };
+            js.view.sources.interaction.active = self.interaction.active;
             let target = hit.as_ref().map(|h| h.node);
             let ox = hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x);
             let oy = hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y);
@@ -2152,7 +4206,8 @@ impl Tab {
                 js,
                 target,
                 DomEventInit {
-                    event_type: String::from("pointerup"),
+                    event_type: if release {"pointerup"} else {"pointermove"}.into(),
+                    cancelable: true,
                     client_x,
                     client_y,
                     offset_x: ox,
@@ -2166,11 +4221,12 @@ impl Tab {
                     ..Default::default()
                 },
             );
-            let _ = dispatch_dom_event(
+            let _ = !suppress_mouse && dispatch_dom_event(
                 js,
                 target,
                 DomEventInit {
                     event_type: String::from("mouseup"),
+                    cancelable: true,
                     client_x,
                     client_y,
                     offset_x: ox,
@@ -2185,12 +4241,13 @@ impl Tab {
                 },
             );
 
-            if button == MouseButton::Left && self.selected_text.is_empty() {
-                default_prevented = dispatch_dom_event(
+            if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty()
+                && let Some(id) = target
+            {
+                default_prevented = ferrum_js::forms::click(
                     js,
-                    target,
+                    id,
                     DomEventInit {
-                        event_type: String::from("click"),
                         client_x,
                         client_y,
                         offset_x: ox,
@@ -2206,17 +4263,26 @@ impl Tab {
                 );
             }
 
+            if !default_prevented && button == MouseButton::Left
+                && let Some(ref h) = hit && let Some(media) = h.media_action
+            {
+                input::move_focus(js, Some(h.node), &mut self.edited_field);
+                js.media_action(h.node,media);
+                default_prevented = true;
+            }
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
                     self.interaction.focused = js.focused_node;
+                    self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                 }
             }
             if js.dom_mutated {
-                js.dom_mutated = false;
+                self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
+            self.bump_paint_epoch();
             self.needs_repaint = true;
         }
 
@@ -2231,6 +4297,8 @@ impl Tab {
         if (button == MouseButton::Middle || (button == MouseButton::Left && mods.ctrl))
             && let Some(href) = &h.link_href
             && let Ok(target_url) = self.resolve_base_url.join(href)
+            && self.url.allows_navigation_to(&target_url)
+            && target_url.scheme != "javascript"
         {
             return TabAction::OpenNewTab(target_url);
         }
@@ -2238,57 +4306,26 @@ impl Tab {
         if button == MouseButton::Left {
             if let Some(href) = &h.link_href
                 && let Ok(target_url) = self.resolve_base_url.join(href)
+                && self.url.allows_navigation_to(&target_url)
             {
                 self.interaction.visited_hrefs.insert(href.clone());
-                self.navigate(target_url, true, storage);
+                let mut request = HttpRequest::get(target_url);
+                request.initiator_url = Some(self.url.clone());
+                if let Some(anchor) = h.link_node.and_then(|id| self.doc()?.as_element(id)) {
+                    request.referrer_policy = if anchor.get_attr("rel").is_some_and(|v|
+                        v.split_ascii_whitespace().any(|token|token.eq_ignore_ascii_case("noreferrer")))
+                    {
+                        Some(ferrum_net::ReferrerPolicy::NoReferrer)
+                    } else {
+                        anchor.get_attr("referrerpolicy").and_then(ferrum_net::ReferrerPolicy::parse)
+                    };
+                }
+                self.send_request(request, true, storage);
                 return TabAction::TitleOrUrlChanged;
             }
 
-            let mut submit_form_node: Option<NodeId> = None;
-            if let Some(js) = &mut self.js {
-                let mut check_chain = vec![h.node];
-                check_chain.extend(js.doc.ancestors(h.node));
-                for nid in check_chain {
-                    let Some(el) = js.doc.as_element(nid).cloned() else {
-                        continue;
-                    };
-                    if el.tag_name == "input" {
-                        let it = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
-                        if it == "checkbox" {
-                            if let Some(em) = js.doc.as_element_mut(nid) {
-                                em.checked = !em.checked;
-                            }
-                            let _ = dispatch_dom_event(
-                                js,
-                                Some(nid),
-                                DomEventInit {
-                                    event_type: String::from("change"),
-                                    bubbles: true,
-                                    ..Default::default()
-                                },
-                            );
-                            self.needs_repaint = true;
-                        } else if it == "radio" {
-                            if let Some(em) = js.doc.as_element_mut(nid) {
-                                em.checked = true;
-                            }
-                            self.needs_repaint = true;
-                        } else if it == "submit" {
-                            submit_form_node = find_enclosing_form(&js.doc, nid);
-                        }
-                        break;
-                    } else if el.tag_name == "button" {
-                        let btype = el.get_attr("type").unwrap_or("submit").to_ascii_lowercase();
-                        if btype == "submit" {
-                            submit_form_node = find_enclosing_form(&js.doc, nid);
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if let Some(form_id) = submit_form_node {
-                self.submit_html_form(form_id, storage);
+            if let Some(request) = self.js.as_mut().and_then(|js| js.pending_form.take()) {
+                self.send_request(request, true, storage);
                 return TabAction::TitleOrUrlChanged;
             }
         }
@@ -2296,304 +4333,12 @@ impl Tab {
         TabAction::None
     }
 
-    pub fn handle_char_input(&mut self, ch: char) -> bool {
-        let Some(focused_id) = self.interaction.focused else {
-            return false;
-        };
-        let Some(js) = &mut self.js else {
-            return false;
-        };
-        if let Some(el) = js.doc.as_element_mut(focused_id) {
-            let it = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
-            if el.tag_name == "textarea"
-                || (el.tag_name == "input"
-                    && !matches!(it.as_str(), "checkbox" | "radio" | "submit" | "button"))
-            {
-                el.input_value.push(ch);
-                let _ = dispatch_dom_event(
-                    js,
-                    Some(focused_id),
-                    DomEventInit {
-                        event_type: String::from("input"),
-                        bubbles: true,
-                        ..Default::default()
-                    },
-                );
-                self.needs_repaint = true;
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn handle_key_down(
-        &mut self,
-        key: Key,
-        code: &str,
-        key_code: u32,
-        mods: Modifiers,
-        storage: &mut BrowserStorage,
-    ) -> bool {
-        // `Ctrl+C` copies selected webpage text!
-        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text.is_empty() {
-            let _ = self.copy_selected_text();
-            return true;
-        }
-
-        if let Some(fid) = self.interaction.focused {
-            let mut submit_form = None;
-            let mut handled = false;
-            if let Some(js) = &mut self.js {
-                let is_search_textarea_enter = key == Key::Enter
-                    && !mods.shift
-                    && js.doc.as_element(fid).is_some_and(|el| {
-                        el.tag_name == "textarea"
-                            && (el.get_attr("role") == Some("combobox")
-                                || el.get_attr("rows") == Some("1"))
-                    });
-                let enclosing_form = if key == Key::Enter {
-                    find_enclosing_form(&js.doc, fid)
-                } else {
-                    None
-                };
-                let mut blurred_escape = false;
-                if let Some(el) = js.doc.as_element_mut(fid) {
-                    match key {
-                        Key::Backspace => {
-                            el.input_value.pop();
-                            handled = true;
-                        }
-                        Key::Enter if el.tag_name == "textarea" => {
-                            if is_search_textarea_enter && enclosing_form.is_some() {
-                                submit_form = enclosing_form;
-                            } else {
-                                el.input_value.push('\n');
-                            }
-                            handled = true;
-                        }
-                        Key::Enter if el.tag_name == "input" => {
-                            submit_form = enclosing_form;
-                            handled = true;
-                        }
-                        Key::Char('c') if mods.ctrl => {
-                            if !el.input_value.is_empty() {
-                                let _ = Clipboard::set_text(&el.input_value);
-                            }
-                            return true;
-                        }
-                        Key::Char('v') if mods.ctrl => {
-                            if let Some(clip) = Clipboard::get_text() {
-                                el.input_value.push_str(&clip);
-                                handled = true;
-                            }
-                        }
-                        Key::Escape => {
-                            blurred_escape = true;
-                            handled = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if blurred_escape {
-                    self.interaction.focused = None;
-                    js.focused_node = None;
-                    js.focus_changed = false;
-                    let _ = dispatch_dom_event(
-                        js,
-                        Some(fid),
-                        DomEventInit {
-                            event_type: String::from("blur"),
-                            bubbles: false,
-                            ..Default::default()
-                        },
-                    );
-                    let _ = dispatch_dom_event(
-                        js,
-                        Some(fid),
-                        DomEventInit {
-                            event_type: String::from("focusout"),
-                            bubbles: true,
-                            ..Default::default()
-                        },
-                    );
-                    self.needs_style_and_layout = true;
-                } else if handled && submit_form.is_none() {
-                    let _ = dispatch_dom_event(
-                        js,
-                        Some(fid),
-                        DomEventInit {
-                            event_type: String::from("input"),
-                            bubbles: true,
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-            if let Some(form_id) = submit_form {
-                self.submit_html_form(form_id, storage);
-                return true;
-            }
-            if handled {
-                self.needs_repaint = true;
-                return true;
-            }
-        }
-
-        if let Some(js) = &mut self.js {
-            let prevented = dispatch_dom_event(
-                js,
-                self.interaction.focused,
-                DomEventInit {
-                    event_type: String::from("keydown"),
-                    key: format!("{key:?}"),
-                    code: code.to_owned(),
-                    key_code,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
-            if js.focus_changed {
-                js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
-                    self.needs_style_and_layout = true;
-                    self.needs_repaint = true;
-                }
-            }
-            if js.dom_mutated {
-                js.dom_mutated = false;
-                self.needs_style_and_layout = true;
-                self.needs_repaint = true;
-            }
-            if prevented {
-                return true;
-            }
-        }
-
-        if !mods.ctrl && !mods.alt {
-            match key {
-                Key::Down => {
-                    self.scroll_by(0.0, 56.0);
-                    return true;
-                }
-                Key::Up => {
-                    self.scroll_by(0.0, -56.0);
-                    return true;
-                }
-                Key::PageDown | Key::Space => {
-                    let dir = if mods.shift && key == Key::Space { -1.0 } else { 1.0 };
-                    self.scroll_by(0.0, dir * self.viewport_h * 0.85);
-                    return true;
-                }
-                Key::PageUp => {
-                    self.scroll_by(0.0, -self.viewport_h * 0.85);
-                    return true;
-                }
-                Key::Home => {
-                    self.scroll_y = 0.0;
-                    self.needs_repaint = true;
-                    return true;
-                }
-                Key::End => {
-                    self.scroll_y = self.max_scroll_y();
-                    self.needs_repaint = true;
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn submit_html_form(&mut self, form_id: NodeId, storage: &mut BrowserStorage) {
-        let mut req_opt = None;
-        if let Some(js) = &mut self.js {
-            let prevented = dispatch_dom_event(
-                js,
-                Some(form_id),
-                DomEventInit {
-                    event_type: String::from("submit"),
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
-            if prevented {
-                if js.dom_mutated {
-                    js.dom_mutated = false;
-                    self.needs_style_and_layout = true;
-                }
-                self.needs_repaint = true;
-                return;
-            }
-
-            let action_attr = js.doc.get_attribute(form_id, "action").unwrap_or_default();
-            let method = js
-                .doc
-                .get_attribute(form_id, "method")
-                .unwrap_or_else(|| String::from("GET"))
-                .to_ascii_uppercase();
-
-            let Ok(mut target_url) = (if action_attr.is_empty() {
-                Ok(self.url.clone())
-            } else {
-                self.resolve_base_url.join(&action_attr)
-            }) else {
-                return;
-            };
-
-            let mut pairs = Vec::new();
-            for nid in js.doc.descendants(form_id) {
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                if !matches!(el.tag_name.as_str(), "input" | "textarea" | "select") || el.disabled {
-                    continue;
-                }
-                let Some(name) = el.get_attr("name").filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                let it = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
-                if matches!(it.as_str(), "checkbox" | "radio") && !el.checked {
-                    continue;
-                }
-                if matches!(it.as_str(), "submit" | "button" | "reset") {
-                    continue;
-                }
-                let enc_k = ferrum_net::url::percent_encode_query(name);
-                let enc_v = ferrum_net::url::percent_encode_query(&el.input_value);
-                pairs.push(format!("{enc_k}={enc_v}"));
-            }
-            let encoded = pairs.join("&");
-
-            if method == "POST" {
-                let mut post_req = HttpRequest::post(
-                    target_url,
-                    "application/x-www-form-urlencoded",
-                    encoded.into_bytes(),
-                );
-                post_req.initiator_url = Some(self.url.clone());
-                req_opt = Some(post_req);
-            } else {
-                target_url.query = if encoded.is_empty() {
-                    None
-                } else {
-                    Some(encoded)
-                };
-                let mut get_req = HttpRequest::get(target_url);
-                get_req.initiator_url = Some(self.url.clone());
-                req_opt = Some(get_req);
-            }
-        }
-
-        if let Some(req) = req_opt {
-            self.send_request(req, true, storage);
-        }
-    }
-
     pub fn eval_console_repl(&mut self, expr: &str) {
+        if let Some(w) = &self.worker {
+            let expr=expr.to_owned();
+            w.post(Command::Console(expr));
+            return;
+        }
         let Some(js) = &mut self.js else {
             return;
         };
@@ -2608,25 +4353,41 @@ impl Tab {
                 text: format!("<- {formatted}"),
             });
             if js.dom_mutated {
-                js.dom_mutated = false;
                 self.needs_style_and_layout = true;
             }
         }
         self.needs_repaint = true;
     }
 
+    #[inline]
     fn stylesheets_use_hover(&self) -> bool {
-        for (_, sheet) in &self.stylesheets {
+        self.has_hover_rules
+    }
+
+    fn compute_stylesheets_use_hover(stylesheets: &[(usize, Rc<Stylesheet>)]) -> bool {
+        fn pseudo_uses_hover(ps: &ferrum_css::selector::PseudoClass) -> bool {
+            use ferrum_css::selector::PseudoClass;
+            match ps {
+                PseudoClass::Hover => true,
+                PseudoClass::Not(list)
+                | PseudoClass::Is(list)
+                | PseudoClass::Where(list)
+                | PseudoClass::Host(list)
+                | PseudoClass::HostContext(list)
+                | PseudoClass::Slotted(list) => list.iter().any(complex_uses_hover),
+                PseudoClass::Has(rel) => rel.iter().any(|r| complex_uses_hover(&r.selector)),
+                _ => false,
+            }
+        }
+        fn complex_uses_hover(sel: &ferrum_css::selector::ComplexSelector) -> bool {
+            sel.parts
+                .iter()
+                .any(|p| p.pseudos.iter().any(pseudo_uses_hover))
+        }
+        for (_, sheet) in stylesheets {
             for r in &sheet.rules {
-                for s in &r.selectors {
-                    for p in &s.parts {
-                        if p.pseudos
-                            .iter()
-                            .any(|ps| matches!(ps, ferrum_css::selector::PseudoClass::Hover))
-                        {
-                            return true;
-                        }
-                    }
+                if r.selectors.iter().any(complex_uses_hover) {
+                    return true;
                 }
             }
         }
@@ -2634,22 +4395,473 @@ impl Tab {
     }
 }
 
-fn is_inside_inert_subtree(doc: &Document, node: NodeId, skip_noscript: bool) -> bool {
-    for anc in doc.ancestors(node) {
-        if let Some(el) = doc.as_element(anc) {
-            if el.tag_name == "template" || (skip_noscript && el.tag_name == "noscript") {
-                return true;
+/// Merges overlapping or adjacent dirty rectangles to minimize clipped paint passes
+/// during retained scroll-blit.
+fn merge_dirty_rects(mut rects: Vec<Rect>) -> Vec<Rect> {
+    let mut merged: Vec<Rect> = Vec::with_capacity(rects.len());
+    while let Some(mut cur) = rects.pop() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut i = 0;
+            while i < merged.len() {
+                let r = merged[i];
+                let overlaps = cur.x <= r.right() + 2.0
+                    && cur.right() >= r.x - 2.0
+                    && cur.y <= r.bottom() + 2.0
+                    && cur.bottom() >= r.y - 2.0;
+                if overlaps {
+                    let nx0 = cur.x.min(r.x);
+                    let ny0 = cur.y.min(r.y);
+                    let nx1 = cur.right().max(r.right());
+                    let ny1 = cur.bottom().max(r.bottom());
+                    cur = Rect {
+                        x: nx0,
+                        y: ny0,
+                        width: nx1 - nx0,
+                        height: ny1 - ny0,
+                    };
+                    merged.swap_remove(i);
+                    changed = true;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        merged.push(cur);
+    }
+    merged
+}
+
+
+
+fn rewrite_stylesheet_urls(sheet: &mut ferrum_css::Stylesheet, base: &Url) {
+    for rule in &mut sheet.rules {
+        for decl in &mut rule.declarations {
+            let prop = decl.property.as_str();
+            let relevant = matches!(
+                prop,
+                "background"
+                    | "background-image"
+                    | "mask"
+                    | "mask-image"
+                    | "-webkit-mask"
+                    | "-webkit-mask-image"
+                    | "content"
+            ) || prop.starts_with("--");
+            if relevant
+                && (decl
+                    .value
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| w.eq_ignore_ascii_case(b"url("))
+                    || decl
+                        .value
+                        .as_bytes()
+                        .windows(10)
+                        .any(|w| w.eq_ignore_ascii_case(b"image-set(")))
+            {
+                decl.value = rewrite_css_urls(&decl.value, base);
             }
         }
     }
-    false
 }
 
-fn find_enclosing_form(doc: &Document, start: NodeId) -> Option<NodeId> {
-    for anc in doc.ancestors(start) {
-        if doc.as_element(anc).map(|e| e.tag_name.as_str()) == Some("form") {
-            return Some(anc);
+fn rewrite_relative_url_str(raw_u: &str, base: &Url) -> Option<String> {
+    let low = raw_u.to_ascii_lowercase();
+    let skip = raw_u.is_empty()
+        || raw_u.starts_with('#')
+        || low.starts_with("data:")
+        || low.starts_with("blob:")
+        || low.starts_with("http:")
+        || low.starts_with("https:")
+        || low.starts_with("javascript:");
+    if skip {
+        return None;
+    }
+    base.join_subresource(raw_u).ok().map(|u| u.to_string())
+}
+
+fn rewrite_image_set_inner(inner: &str, base: &Url) -> String {
+    let bytes = inner.as_bytes();
+    let mut out = String::with_capacity(inner.len());
+    let mut i = 0usize;
+    let mut after_type_fn = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric()
+                || bytes[i - 1] == b'-'
+                || bytes[i - 1] == b'_');
+        if !prev_ident
+            && i + 5 <= bytes.len()
+            && bytes[i..i + 5].eq_ignore_ascii_case(b"type(")
+        {
+            after_type_fn = true;
+            out.push_str(&inner[i..i + 5]);
+            i += 5;
+            continue;
+        }
+        if b == b')' {
+            after_type_fn = false;
+            out.push(')');
+            i += 1;
+            continue;
+        }
+        if !prev_ident
+            && i + 4 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+        {
+            let mut j = i + 4;
+            let mut inner_quote: Option<u8> = None;
+            let mut close: Option<usize> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = inner_quote {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        inner_quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    inner_quote = Some(c);
+                } else if c == b')' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close {
+                out.push_str(&rewrite_css_urls(&inner[i..=end], base));
+                i = end + 1;
+                continue;
+            }
+        }
+        if !after_type_fn && (b == b'"' || b == b'\'') {
+            let q = b;
+            let mut j = i + 1;
+            let mut end_q = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == q {
+                    end_q = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end_q {
+                let raw_u = &inner[i + 1..end];
+                if let Some(resolved) = rewrite_relative_url_str(raw_u, base) {
+                    out.push('"');
+                    for ch in resolved.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push('"');
+                } else {
+                    out.push_str(&inner[i..=end]);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = inner[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rewrite_css_urls(val: &str, base: &Url) -> String {
+    let bytes = val.as_bytes();
+    let mut out = String::with_capacity(val.len());
+    let mut i = 0usize;
+    let mut outer_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = outer_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                let ch = val[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                let ch2 = val[i..].chars().next().unwrap();
+                out.push(ch2);
+                i += ch2.len_utf8();
+                continue;
+            }
+            if b == q {
+                outer_quote = None;
+            }
+            let ch = val[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            outer_quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        let prev_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_');
+        let is_webkit_img_set = !prev_ident
+            && i + 18 <= bytes.len()
+            && bytes[i..i + 18].eq_ignore_ascii_case(b"-webkit-image-set(");
+        let is_img_set = !prev_ident
+            && i + 10 <= bytes.len()
+            && bytes[i..i + 10].eq_ignore_ascii_case(b"image-set(");
+        if is_webkit_img_set || is_img_set {
+            let prefix_len = if is_webkit_img_set { 18 } else { 10 };
+            let mut j = i + prefix_len;
+            let mut depth = 1i32;
+            let mut iq: Option<u8> = None;
+            let mut close = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = iq {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        iq = None;
+                    }
+                } else {
+                    match c {
+                        b'"' | b'\'' => iq = Some(c),
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end) = close {
+                out.push_str(&val[i..i + prefix_len]);
+                out.push_str(&rewrite_image_set_inner(&val[i + prefix_len..end], base));
+                out.push(')');
+                i = end + 1;
+                continue;
+            }
+        }
+        if !prev_ident
+            && i + 4 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"url(")
+        {
+            let mut j = i + 4;
+            let mut inner_quote: Option<u8> = None;
+            let mut close: Option<usize> = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if let Some(q) = inner_quote {
+                    if c == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if c == q {
+                        inner_quote = None;
+                    }
+                } else if c == b'"' || c == b'\'' {
+                    inner_quote = Some(c);
+                } else if c == b')' {
+                    close = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close {
+                let inner = val[i + 4..end].trim();
+                let raw_u = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+                    || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+                {
+                    &inner[1..inner.len() - 1]
+                } else {
+                    inner
+                };
+                if let Some(resolved) = rewrite_relative_url_str(raw_u, base) {
+                    out.push_str("url(\"");
+                    for ch in resolved.chars() {
+                        if ch == '"' || ch == '\\' {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                    out.push_str("\")");
+                } else {
+                    out.push_str(&val[i..=end]);
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = val[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn get_clipboard(http:&HttpClient)->Option<String>{
+    if let Some(renderer)=&http.renderer{
+        return renderer.peer.request(ferrum_platform::ipc::Service::Clipboard,&(renderer.document,None::<String>)).ok().flatten();
+    }
+    Clipboard::get_text()
+}
+fn set_clipboard(http:&HttpClient,text:&str)->bool{
+    if let Some(renderer)=&http.renderer{
+        return text.len()<=4*1024*1024&&renderer.peer.request::<Option<String>>(
+            ferrum_platform::ipc::Service::Clipboard,&(renderer.document,Some(text.to_owned()))).ok().flatten().is_some();
+    }
+    Clipboard::set_text(text)
+}
+
+#[cfg(test)]
+mod scroll_blit_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_blit_with_fixed_and_sticky_overlays_matches_full_paint_exactly() {
+        let mut html = String::from(
+            "<!doctype html><html><head><style>\
+            html,body{margin:0;padding:0;background:#f4f6fa;}\
+            .hdr{position:fixed;top:0;left:0;right:0;height:44px;background:#1e3a8a;color:#fff;z-index:10;box-shadow:0 2px 6px rgba(0,0,0,0.25);}\
+            .sec{padding:60px 16px 16px 16px;}\
+            .stick{position:sticky;top:44px;height:32px;background:#0f766e;color:#fff;z-index:5;}\
+            .card{height:56px;margin:10px 0;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;}\
+            </style></head><body>\
+            <div class='hdr'>Fixed Header</div>\
+            <div class='sec'><div class='stick'>Sticky Banner</div>",
+        );
+        for i in 0..30 {
+            html.push_str(&format!("<div class='card'>Row {i} content</div>"));
+        }
+        html.push_str("</div></body></html>");
+
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/scroll").unwrap();
+        let mut blitted_tab = Tab::empty(1, url.clone(), http.clone(), &storage, 420.0, 320.0);
+        blitted_tab.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+
+        let mut reference_tab = Tab::empty(2, url.clone(), http, &storage, 420.0, 320.0);
+        reference_tab.install_html_document(url, html, None, None, &mut storage);
+
+        let vp = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 420.0,
+            height: 320.0,
+        };
+        let mut fonts = FontSystem::new();
+        let mut blitted = Painter::new(420, 320);
+        let mut reference = Painter::new(420, 320);
+
+        // Initial full paint populates retained scroll buffer state and builds layout for both tabs.
+        blitted_tab.paint(&mut blitted, &mut fonts, vp, false);
+        reference_tab.paint(&mut reference, &mut fonts, vp, false);
+        assert_eq!(blitted_tab.retained_scroll_bufs.len(), 1);
+        assert_eq!(blitted.pixels, reference.pixels);
+        let initial_epoch = blitted_tab.paint_epoch;
+
+        // Consecutive multi-step scroll-blit (down across sticky activation, further down, then up)
+        // WITHOUT clearing `retained_scroll_bufs` between steps.
+        for dy in [80.0f32, 110.0, 95.0, -70.0, -120.0] {
+            blitted_tab.scroll_by(0.0, dy);
+            blitted_tab.paint(&mut blitted, &mut fonts, vp, false);
+
+            reference_tab.scroll_by(0.0, dy);
+            reference_tab.bump_paint_epoch();
+            reference_tab.paint(&mut reference, &mut fonts, vp, false);
+            assert_eq!(blitted_tab.scroll_y, reference_tab.scroll_y);
+            assert_eq!(blitted_tab.paint_epoch, initial_epoch);
+            assert_eq!(blitted_tab.retained_scroll_bufs.len(), 1);
+            assert_eq!(
+                blitted_tab.retained_scroll_bufs[0].scroll_y,
+                blitted_tab.scroll_y
+            );
+            assert_eq!(
+                blitted.pixels, reference.pixels,
+                "consecutive scroll-blit pixel mismatch after dy={dy} at scroll_y={}",
+                blitted_tab.scroll_y
+            );
         }
     }
-    None
+
+    #[test]
+    fn caret_blink_without_focused_control_and_localized_hover_preserve_scroll_blit() {
+        let html = String::from(
+            "<!doctype html><html><head><style>\
+            html,body{margin:0;padding:0;background:#fff;}\
+            a{display:block;height:40px;color:#1d4ed8;text-decoration:none;}\
+            a:hover{color:#dc2626;text-decoration:underline;background:#fef2f2;}\
+            </style></head><body>\
+            <a id='l1' href='#1'>First Link</a>\
+            <a id='l2' href='#2'>Second Link</a>\
+            <div style='height:1200px'>Spacer</div></body></html>",
+        );
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/hover-scroll").unwrap();
+        let mut fast = Tab::empty(10, url.clone(), http.clone(), &storage, 360.0, 240.0);
+        fast.install_html_document(url.clone(), html.clone(), None, None, &mut storage);
+        let mut ref_tab = Tab::empty(11, url.clone(), http, &storage, 360.0, 240.0);
+        ref_tab.install_html_document(url, html, None, None, &mut storage);
+
+        let vp = Rect { x: 0.0, y: 0.0, width: 360.0, height: 240.0 };
+        let mut fonts = FontSystem::new();
+        let mut fast_p = Painter::new(360, 240);
+        let mut ref_p = Painter::new(360, 240);
+
+        // 1. Initial paint with caret_visible = false.
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+        ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
+        let epoch0 = fast.paint_epoch;
+        assert_eq!(fast.retained_scroll_bufs.len(), 1);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+
+        // 2. Scroll with caret_visible flipped to true while no control is focused:
+        //    must STILL hit retained scroll-blit without invalidating `paint_epoch`!
+        fast.scroll_by(0.0, 60.0);
+        fast.paint(&mut fast_p, &mut fonts, vp, true);
+        ref_tab.scroll_by(0.0, 60.0);
+        ref_tab.bump_paint_epoch();
+        ref_tab.paint(&mut ref_p, &mut fonts, vp, true);
+        assert_eq!(fast.paint_epoch, epoch0);
+        assert_eq!(fast.retained_scroll_bufs.len(), 1);
+        assert_eq!(fast_p.pixels, ref_p.pixels);
+
+        // 3. Apply a paint-only :hover change on #l2: must preserve `retained_scroll_bufs`
+        //    and pixel-match a full repaint!
+        let l2 = fast.doc().unwrap().get_element_by_id("l2").unwrap();
+        let ref_l2 = ref_tab.doc().unwrap().get_element_by_id("l2").unwrap();
+        fast.interaction.hovered.insert(l2);
+        fast.hover_changed_nodes.push(l2);
+        fast.hover_style_dirty = true;
+        fast.apply_hover_styles();
+        assert_eq!(fast.paint_epoch, epoch0, "localized hover must not nuke retained_scroll_bufs");
+        assert!(!fast.pending_hover_nodes.is_empty());
+        fast.paint(&mut fast_p, &mut fonts, vp, false);
+
+        ref_tab.interaction.hovered.insert(ref_l2);
+        ref_tab.hover_changed_nodes.push(ref_l2);
+        ref_tab.hover_style_dirty = true;
+        ref_tab.apply_hover_styles();
+        ref_tab.bump_paint_epoch();
+        ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
+        assert_eq!(fast_p.pixels, ref_p.pixels, "localized hover repaint must pixel-match full paint");
+    }
 }

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ferrum-browser"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrum_css",
  "ferrum_html",
@@ -33,6 +33,8 @@ version = "0.1.0"
 name = "ferrum_image"
 version = "0.1.0"
 dependencies = [
+ "ferrum_css",
+ "ferrum_html",
  "ferrum_net",
 ]
 
@@ -43,7 +45,10 @@ dependencies = [
  "ferrum_css",
  "ferrum_html",
  "ferrum_image",
+ "ferrum_layout",
+ "ferrum_media",
  "ferrum_net",
+ "ferrum_platform",
  "ferrum_render",
  "ferrum_wasm",
  "ferrum_webgl",
@@ -56,7 +61,16 @@ dependencies = [
  "ferrum_css",
  "ferrum_html",
  "ferrum_image",
+ "ferrum_platform",
  "ferrum_render",
+]
+
+[[package]]
+name = "ferrum_media"
+version = "0.1.0"
+dependencies = [
+ "ferrum_net",
+ "ferrum_platform",
 ]
 
 [[package]]
@@ -74,7 +88,9 @@ version = "0.1.0"
 name = "ferrum_render"
 version = "0.1.0"
 dependencies = [
+ "ferrum_css",
  "ferrum_image",
+ "ferrum_net",
  "ferrum_platform",
 ]
 

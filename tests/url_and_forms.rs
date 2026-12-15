@@ -1,0 +1,300 @@
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_net::{HttpClient, Url};
+
+fn runtime() -> JsRuntime {
+    let html = r#"<!doctype html><body><form id="f" action="/send">
+       <input name="x" value="1"><input name="x" value="2">
+       <input name="ignored" disabled><button name="go" value="on">Send</button></form>
+       <a href="sub?q=1#here">link</a></body>"#;
+    JsRuntime::new(
+        parse_html(html),
+        Url::parse("https://example.org/dir/page").unwrap(),
+        HttpClient::new(),
+    )
+}
+fn eval(rt: &mut JsRuntime, code: &str) -> String {
+    match rt.eval_script(code) {
+        Ok(v) => rt.val_to_string(&v),
+        Err(e) => panic!("Unexpected JS error: {e:?} in {code}"),
+    }
+}
+#[test]
+fn url_fields_and_live_search_parameters() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var url=new URL('../sort?z=2&x=1&x=a+b#hi',location);
+        var p=url.searchParams;
+        p.append('a','x ~+*&');
+        p.sort();
+        [p.size,p.getAll('x').join('|'),url.href].join(',')
+    "#
+        ),
+        "4,1|a b,https://example.org/sort?a=x+%7E%2B*%26&x=1&x=a+b&z=2#hi"
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        url.search='?x=one&x=two&x=three';
+        p.delete('x','two');
+        url.port='8443'; url.hostname='WWW.example.com'; url.hash='two words';
+        url.pathname='path?a#b';
+        [p===url.searchParams, p.has('x','two'), url.origin,url.toString()].join('|')
+    "#
+        ),
+        "true|false|https://www.example.com:8443|https://www.example.com:8443/path%3Fa%23b?x=one&x=three#two%20words"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "url.href='https://host:443/path';p.set('q','я +&'); JSON.stringify(url)"
+        ),
+        r#""https://host/path?q=%D1%8F+%2B%26""#
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "[URL.parse('bad'),URL.canParse('bad',location),p instanceof URLSearchParams].join()"
+        ),
+        ",true,true"
+    );
+}
+#[test]
+fn ordered_pairs_iteration_records_and_headers() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var q=new URLSearchParams([['s','abc'],['y','?'],['s','def']]);
+        var it=q.values(),one=it.next().value;
+        q.append('z',5); q.set('s','123');
+        [one,[...it].join('|'),String(new URLSearchParams(q)),new URLSearchParams({a:null,b:'y z'}).toString()].join('/')
+    "#
+        ),
+        "abc/?|5/s=123&y=%3F&z=5/a=null&b=y+z"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var h=new Headers([['X-Test','  1 '],['x-test',' 2'],['Accept','*/*']]);
+        h.append('set-cookie','a');h.append('set-cookie','b');
+        var f=[]; h.forEach((v,k,o)=>{if(o===h)f.push(k+'='+v)});
+        [h instanceof Headers,h.get('X-TEST'),h.getSetCookie().join(':'),f.join('|')].join('/')
+    "#
+        ),
+        "true/1, 2/a:b/accept=*/*|set-cookie=a|set-cookie=b|x-test=1, 2"
+    );
+}
+#[test]
+fn formdata_event_alters_the_real_submission() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var form=document.querySelector('form'),btn=document.querySelector('button'),count=0;
+        form.addEventListener('formdata', e=>{
+           e.formData.append('extra','a&b'); count++;
+        });
+        var fd=new FormData(form,btn);
+        [fd instanceof FormData, fd.getAll('x').join(':'), String(new URLSearchParams(fd))].join('/')
+    "#
+        ),
+        "true/1:2/x=1&x=2&go=on&extra=a%26b"
+    );
+    assert_eq!(eval(&mut rt, "form.requestSubmit(btn);count"), "2");
+    assert_eq!(
+        rt.pending_form.take().unwrap().url.to_string(),
+        "https://example.org/send?x=1&x=2&go=on&extra=a%26b"
+    );
+}
+#[test]
+fn uri_codecs_hyperlinks_and_exceptions() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var a=document.querySelector('a');
+        a.hash='a#b';a.search='?q=a#b';
+        [String(a),a.hostname,a.pathname,a.hash].join('|')
+    "#
+        ),
+        "https://example.org/dir/sub?q=a%23b#a#b|example.org|/dir/sub|#a#b"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        [encodeURIComponent("a +/?#*'!~"), encodeURI("a +/?#*'!~"), decodeURI('%2f%3F%23%20%2B'), decodeURIComponent('a+%F0%9F%A6%80')].join('|')
+    "#
+        ),
+        "a%20%2B%2F%3F%23*'!~|a%20+/?#*'!~|%2f%3F%23 %2B|a+🦀"
+    );
+    assert_eq!(eval(&mut rt,r#"
+        var hi=String.fromCharCode(0xd800),lo=String.fromCharCode(0xdd00);
+        var encoded=hi+'%2f%F0%9F%A6%80'+lo;
+        var output=[decodeURI(encoded)===hi+'%2f🦀'+lo,decodeURIComponent(encoded)===hi+'/🦀'+lo,
+            unescape(escape(hi))===hi];
+        for(var f of [encodeURI,encodeURIComponent]){
+            try{f(lo)}catch(e){output.push(e.name)}
+        }
+        try{decodeURI('%F0%90'+lo+'%80%80')}catch(e){output.push(e.name)}
+        try{decodeURI(Symbol())}catch(e){output.push(e.name)}
+        output.join()
+    "#),"true,true,true,URIError,URIError,URIError,TypeError");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var errors=[];
+        try{decodeURIComponent('%ff')}catch(e){errors.push(e instanceof URIError,e.name)}
+        try{new Headers({'bad name':1})}catch(e){errors.push(e instanceof TypeError,e.name)}
+        try{new URL('bad')}catch(e){errors.push(e instanceof Error,e.name)}
+        errors.join()
+    "#
+        ),
+        "true,URIError,true,TypeError,true,TypeError"
+    );
+}
+
+#[test]
+fn binary_blob_slicing_stream_and_formdata_roundtrip() {
+    let mut rt = runtime();
+    rt.eval_script(r#"
+        var data=new Uint8Array([0,1,255,128,65]);
+        var b=new Blob([data.subarray(1,4),'x'],{type:'TeXT/Test'});
+        data[1]=42;
+        var part=b.slice(-3,-1,'App/Bin');
+        var f=new File([part,'\0'], 'name; 1.bin',{type:'Test/File',lastModified:3});
+        var fd=new FormData(); fd.append('a','x\ny'); fd.append('upload',f); fd.append('second',b,'clone.txt');
+        var req=new Request('/post',{method:'post',body:fd}), raw=req.clone();
+        var trace=[], failure='';
+        (async function(){
+            trace.push(b.size,b.type,part.size,part.type,f.name,f.lastModified,f instanceof Blob,fd.get('upload')===f);
+            let parsed=await req.formData(), item=parsed.get('upload');
+            trace.push(req.bodyUsed, parsed.get('a')==='x\r\ny', item instanceof File, item.type,item.name,
+              [...await item.bytes()].join(','), parsed.get('second').name);
+            let reader=b.stream().getReader();
+            trace.push([...(await reader.read()).value].join(','),(await reader.read()).done);
+            reader.releaseLock();
+            let arr=await raw.arrayBuffer();
+            trace.push(arr instanceof ArrayBuffer,arr.byteLength>40);
+        })().catch(e=>{failure=String(e)});
+    "#).unwrap();
+    assert_eq!(eval(&mut rt, "failure"), "");
+    assert_eq!(
+        eval(&mut rt, "trace.join('|')"),
+        "4|text/test|2|app/bin|name; 1.bin|3|true|true|true|true|true|test/file|name; 1.bin|255,128,0|clone.txt|1,255,128,120|true|true|true"
+    );
+}
+#[test]
+fn response_clone_one_use_read_lock_and_exceptions() {
+    let mut rt = runtime();
+    rt.eval_script(r#"
+        var trace=[],failure='';
+        var r=Response.json({ok:7},{status:201,statusText:'Saved',headers:{'X-Test':'val','Set-Cookie':'blocked'}});
+        var c=r.clone();
+        c.headers.set('x-test','different');
+        var reader=c.body.getReader();
+    "#).unwrap();
+    rt.collect_garbage();
+    rt.eval_script(r#"
+        (async function(){
+            trace.push(r instanceof Response,r.ok,r.status,r.statusText,r.headers.get('x-test'),r.headers.get('content-type'),r.headers.has('set-cookie'));
+            trace.push((await r.json()).ok,r.bodyUsed,c.bodyUsed,c.body.locked);
+            try {await r.text()}catch(e){ trace.push(e.name) }
+            try {r.clone()}catch(e){ trace.push(e.name) }
+            try {await c.blob()}catch(e){ trace.push(e.name) }
+            reader.releaseLock();
+            trace.push(c.body.locked,await c.text(),Response.error().type,Response.redirect('/done').headers.get('location'));
+            try{await new Response('bad').json()}catch(e){trace.push(e.name)}
+            try{new Response('bad',{status:204})}catch(e){trace.push(e.name)}
+            try{new Request('/go',{method:'TRACE'})}catch(e){trace.push(e.name)}
+            let ec=new DOMException('late','TimeoutError');
+            trace.push(ec instanceof DOMException,ec instanceof Error,ec.code);
+        })().catch(e=>{failure=String(e)});
+    "#).unwrap();
+    assert_eq!(eval(&mut rt, "failure"), "");
+    assert_eq!(
+        eval(&mut rt, "trace.join('|')"),
+        r#"true|true|201|Saved|val|application/json|false|7|true|false|true|TypeError|TypeError|TypeError|false|{"ok":7}|error|https://example.org/done|SyntaxError|TypeError|TypeError|true|true|23"#
+    );
+}
+
+#[test]
+fn validation_state_is_live_and_prevents_invalid_submit() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var form=document.getElementById("f"), field=form.querySelector("input"), saved=field.validity, log=[];
+        field.addEventListener("invalid",e=>{log.push(e.type);e.preventDefault()});
+        form.addEventListener("submit", e=>{log.push(e.type);e.preventDefault()});
+        field.setCustomValidity("Check this value");
+        form.requestSubmit();
+        [field.willValidate,saved instanceof ValidityState,saved.customError,saved.valid,field.validationMessage,log.join()].join("|")
+    "#
+        ),
+        "true|true|true|false|Check this value|invalid"
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        field.setCustomValidity("");
+        field.pattern="[0-9]{3}";
+        var errors=[saved===field.validity,saved.patternMismatch,form.checkValidity()];
+        field.value="012";
+        form.requestSubmit();
+        [errors.join(),log.join(),saved.valid,field.validationMessage].join("|")
+    "#
+        ),
+        "true,true,false|invalid,invalid,submit|true|"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        field.type="number";field.min="2";field.max="10";field.step="2";
+        field.value="1";var limit=[saved.rangeUnderflow,saved.stepMismatch];
+        field.value="12"; limit.push(saved.rangeOverflow,saved.stepMismatch);
+        field.disabled=true;limit.push(field.willValidate,form.checkValidity());
+        limit.join()
+    "#
+        ),
+        "true,true,true,false,false,true"
+    );
+}
+
+#[test]
+fn required_groups_multivalue_email_and_novalidate() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var f=document.getElementById("f");
+        f.innerHTML='<input type=radio name=A required><input type=radio name=A><input type=email multiple required>';
+        var list=f.querySelectorAll("input"), r=list[0], s=list[1], mail=list[2];
+        var report=[r.validity.valueMissing,s.validity.valueMissing,mail.validity.valueMissing];
+        s.checked=true;mail.value='first@example.org,broken';
+        report.push(r.validity.valid,mail.validity.typeMismatch,f.checkValidity());
+        mail.value='one@example.org, two@example.org';report.push(f.checkValidity());
+        mail.setCustomValidity('rejected'); f.noValidate=true;
+        f.onsubmit=e=>{report.push("submitted");e.preventDefault()}; f.requestSubmit();
+        report.join()
+    "#
+        ),
+        "true,true,true,true,true,false,true,submitted"
+    );
+}

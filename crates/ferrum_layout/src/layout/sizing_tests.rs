@@ -1,0 +1,143 @@
+//! Sizing rules for definite containers and intrinsic media.
+use super::*;
+use ferrum_html::parse_html;
+use ferrum_image::RgbaImage;
+
+fn boxes(html: &str, css: &str, ids: &[&str]) -> Vec<Rect> {
+    let doc = parse_html(html);
+    let styles = compute_styles(
+        &doc,
+        &[parse_stylesheet(css)],
+        MediaViewport {
+            width: 800.,
+            height: 600.,
+            ..Default::default()
+        },
+        &InteractionState::default(),
+    );
+    let mut fonts = FontSystem::new();
+    let images = HashMap::from([(
+        "banner.png".to_string(),
+        ImageResource::from(RgbaImage::new(360, 40)),
+    )]);
+    let tree = build_layout_tree(LayoutContext {
+        doc: &doc,
+        styles: &styles,
+        fonts: &mut fonts,
+        images: &images,
+        viewport_w: 800.,
+        viewport_h: 600.,
+    });
+    ids.iter()
+        .map(|id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()])
+        .collect()
+}
+
+#[test]
+fn definite_container_transfers_percentage_height_into_flex_base_width() {
+    let b = boxes(
+        r#"<section><div><header id=slot><img id=banner src=banner.png></header></div></section>"#,
+        r#"body{margin:0}section{height:56px;position:relative}
+            div{display:contents}
+            header{display:flex;align-items:center;justify-content:center;aspect-ratio:9/1;height:100%;margin:auto;overflow:hidden}
+            img{height:100%;object-fit:contain}"#,
+        &["slot", "banner"],
+    );
+    for r in b {
+        assert_eq!((r.x, r.width, r.height), (148., 504., 56.));
+    }
+}
+
+#[test]
+fn constrained_ratio_respects_box_model_and_min_overrides_max() {
+    let b = boxes(
+        r#"<div id=a></div><div id=b></div><div id=c></div>"#,
+        r#"body{margin:0}div{aspect-ratio:2/1;height:70px;max-height:50px;border:3px solid;padding:7px}
+            #b{box-sizing:border-box}
+            #c{min-width:150px;max-width:120px}"#,
+        &["a", "b", "c"],
+    );
+    assert_eq!((b[0].width, b[0].height), (120., 70.));
+    assert_eq!((b[1].width, b[1].height), (100., 50.));
+    assert_eq!((b[2].width, b[2].height), (170., 70.));
+}
+
+#[test]
+fn auto_flex_item_image_can_shrink_to_the_transferred_size() {
+    let b = boxes(
+        "<div><img id=image src=banner.png><span id=text></span></div>",
+        "body{margin:0}div{display:flex;height:20px;width:600px;}img{height:100%}span{flex:1}",
+        &["image", "text"],
+    );
+    assert_eq!((b[0].width, b[0].height), (180., 20.));
+    assert_eq!((b[1].x, b[1].width), (180., 420.));
+}
+
+#[test]
+fn nowrap_line_clamps_to_min_and_max_before_alignment_and_reflow() {
+    let b = boxes(
+        r#"<section><div id=first></div><div id=auto></div><div id=stretch><article id=half></article></div></section><section id=small><div id=big></div></section>"#,
+        r#"body{margin:0}section{display:flex;align-items:center;min-height:100px;padding:10px;border:2px solid;box-sizing:border-box}
+        div{width:50px;height:20px}#auto{margin-top:auto}#stretch{height:auto;align-self:stretch;padding:3px}
+        article{height:50%}#small{min-height:0;max-height:60px}#big{height:80px;padding:4px}"#,
+        &["first", "auto", "stretch", "half", "small", "big"],
+    );
+    assert_eq!((b[0].y, b[1].y, b[2].y), (40., 68., 12.));
+    assert_eq!((b[2].height, b[3].height), (76., 35.));
+    assert_eq!(
+        (b[4].y, b[4].height, b[5].y, b[5].height),
+        (100., 60., 86., 88.)
+    );
+}
+
+#[test]
+fn wrapping_rows_distribute_cross_space_even_with_only_one_line() {
+    let b = boxes(
+        r#"<section><div id=a></div><div id=b></div><div id=c></div></section><section id=single><div id=d></div></section><section id=no><div id=e></div></section>"#,
+        r#"body{margin:0}section{display:flex;flex-flow:wrap row-reverse;width:100px;height:90px;gap:10px;place-content:space-between flex-start;align-items:flex-start}
+        div{width:42px;height:20px}#single,#no{align-content:center}#no{flex-wrap:nowrap}"#,
+        &["a", "b", "c", "d", "e"],
+    );
+    assert_eq!((b[0].x, b[0].y, b[1].x, b[1].y), (58., 0., 6., 0.));
+    assert_eq!((b[2].x, b[2].y), (58., 70.));
+    assert_eq!((b[3].x, b[3].y, b[4].y), (58., 125., 180.));
+}
+
+#[test]
+fn reverse_wrap_stretches_lines_and_keeps_auto_margins_physical() {
+    let b = boxes(
+        r#"<section><div id=a></div><div id=b></div><div id=c></div><div id=d></div></section>"#,
+        r#"body{margin:0}section{display:flex;flex-flow:row wrap-reverse;width:110px;min-height:120px;gap:8px 10px}
+        div{width:50px}#a,#d{height:20px}#d{margin-bottom:auto}"#,
+        &["a", "b", "c", "d"],
+    );
+    assert_eq!((b[0].y, b[1].y, b[1].height), (100., 64., 56.));
+    assert_eq!((b[2].y, b[2].height, b[3].y), (0., 56., 0.));
+}
+
+#[test]
+fn reverse_columns_wrap_by_logical_order_and_align_auto_margins() {
+    let b = boxes(
+        r#"<section><div id=a></div><div id=b></div><div id=c></div><div id=d></div></section>"#,
+        r#"body{margin:0}section{display:flex;flex-flow:column-reverse wrap-reverse;
+            width:160px;height:110px;gap:10px;align-content:space-around}
+        div{height:40px;width:16px}#a,#d{width:40px}#b{margin-right:auto}"#,
+        &["a", "b", "c", "d"],
+    );
+    assert_eq!((b[0].x, b[0].y, b[1].x, b[1].y), (102.5, 70., 102.5, 20.));
+    assert_eq!((b[2].x, b[2].y, b[3].x, b[3].y), (41.5, 70., 17.5, 20.));
+}
+
+#[test]
+fn column_lines_stretch_before_resolving_descendant_widths() {
+    let b = boxes(
+        r#"<section><div id=a><main id=child></main></div><div id=b></div></section>"#,
+        r#"body{margin:0}section{display:flex;flex-flow:wrap column;width:230px;max-height:80px;gap:10px}
+        div{height:50px;min-width:30px}main{width:50%}"#,
+        &["a", "b", "child"],
+    );
+    assert_eq!(
+        (b[0].x, b[0].width, b[1].x, b[1].width, b[2].width),
+        (0., 110., 120., 110., 55.)
+    );
+}

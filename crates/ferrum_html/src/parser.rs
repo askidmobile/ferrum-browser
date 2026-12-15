@@ -15,6 +15,12 @@ const MAX_DOM_DEPTH: usize = 512;
 const HEAD_ONLY_TAGS: &[&str] = &["base", "link", "meta", "title"];
 
 pub fn parse_html(source: &str) -> Document {
+    let mut doc=parse_inert_html(source);
+    doc.materialize_declarative(doc.root());
+    doc
+}
+
+pub fn parse_inert_html(source: &str) -> Document {
     let tokens = tokenize_html(source);
     let mut doc = Document::new();
 
@@ -43,7 +49,7 @@ pub fn parse_html(source: &str) -> Document {
             HtmlToken::Comment(c) => {
                 let cid = doc.create_comment(&c);
                 let parent = *open_stack.last().unwrap_or(&body_id);
-                doc.append_child(parent, cid);
+                doc.append_from_parser(parent, cid);
             }
             HtmlToken::Text(t) => {
                 if t.trim().is_empty() && open_stack.len() <= 1 {
@@ -59,13 +65,15 @@ pub fn parse_html(source: &str) -> Document {
                 }
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let tid = doc.create_text(&t);
-                doc.append_child(parent, tid);
+                doc.append_from_parser(parent, tid);
             }
             HtmlToken::StartTag {
                 name,
                 attrs,
                 self_closing,
             } => {
+                let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
+                if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
                 if name == "html" {
                     copy_missing_attrs(&mut doc, html_id, attrs);
                     continue;
@@ -92,9 +100,9 @@ pub fn parse_html(source: &str) -> Document {
                 let current_ns = current_namespace(&doc, &open_stack, Namespace::Html);
 
                 if current_ns == Namespace::Html {
-                    if in_head {
+                    if !in_template && in_head {
                         let allowed_in_head = HEAD_ONLY_TAGS.contains(&name.as_str())
-                            || matches!(name.as_str(), "style" | "script" | "noscript" | "template");
+                            || matches!(name.as_str(), "style" | "script" | "noscript" | "noframes" | "template");
                         if allowed_in_head {
                             if !open_stack.contains(&head_id) {
                                 open_stack.push(head_id);
@@ -107,7 +115,7 @@ pub fn parse_html(source: &str) -> Document {
                             }
                             body_opened = true;
                         }
-                    } else if !open_stack.contains(&body_id) {
+                    } else if !in_template && !open_stack.contains(&body_id) {
                         if HEAD_ONLY_TAGS.contains(&name.as_str()) {
                             let el = doc.create_element(&name, Namespace::Html, attrs);
                             doc.append_child(head_id, el);
@@ -131,7 +139,7 @@ pub fn parse_html(source: &str) -> Document {
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 let el_id = doc.create_element(&name, elem_ns, attrs);
-                doc.append_child(parent, el_id);
+                doc.append_from_parser(parent, el_id);
 
                 let is_leaf = if elem_ns == Namespace::Html {
                     is_void_element(&name) || (self_closing && name == "svg")
@@ -143,7 +151,7 @@ pub fn parse_html(source: &str) -> Document {
                 }
             }
             HtmlToken::EndTag(name) => {
-                if name == "head" {
+                if name == "head" && !open_stack.iter().any(|&id|doc.template_contents(id).is_some()) {
                     pop_to_node(&mut open_stack, head_id);
                     in_head = false;
                     continue;
@@ -155,7 +163,7 @@ pub fn parse_html(source: &str) -> Document {
                     if name == "br" {
                         let parent = *open_stack.last().unwrap_or(&body_id);
                         let br = doc.create_element("br", Namespace::Html, Vec::new());
-                        doc.append_child(parent, br);
+                        doc.append_from_parser(parent, br);
                     }
                     continue;
                 }
@@ -194,12 +202,12 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
             HtmlToken::Comment(c) => {
                 let cid = doc.create_comment(&c);
                 let parent = *open_stack.last().unwrap();
-                doc.append_child(parent, cid);
+                doc.append_from_parser(parent, cid);
             }
             HtmlToken::Text(t) => {
                 let tid = doc.create_text(&t);
                 let parent = *open_stack.last().unwrap();
-                doc.append_child(parent, tid);
+                doc.append_from_parser(parent, tid);
             }
             HtmlToken::StartTag {
                 name,
@@ -217,7 +225,7 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
                 };
                 let parent = *open_stack.last().unwrap();
                 let el = doc.create_element(&name, elem_ns, attrs);
-                doc.append_child(parent, el);
+                doc.append_from_parser(parent, el);
 
                 let is_leaf = if elem_ns == Namespace::Html {
                     is_void_element(&name)
@@ -274,7 +282,7 @@ fn close_matching_tag(doc: &Document, stack: &mut Vec<NodeId>, tag: &str, min_de
                 return;
             }
             // Don't cross table / html boundaries accidentally
-            if matches!(el.tag_name.as_str(), "table" | "body" | "html") && tag != el.tag_name {
+            if matches!(el.tag_name.as_str(), "template" | "table" | "body" | "html") && tag != "template" {
                 break;
             }
         }
@@ -284,6 +292,7 @@ fn close_matching_tag(doc: &Document, stack: &mut Vec<NodeId>, tag: &str, min_de
 fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: &str) {
     if P_CLOSERS.contains(&new_tag) {
         for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
             if let Some(el) = doc.as_element(stack[idx]) {
                 if el.tag_name == "p" {
                     stack.truncate(idx);
@@ -302,6 +311,7 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
     match new_tag {
         "li" => {
             for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "li" {
                         stack.truncate(idx);
@@ -315,6 +325,7 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "dt" | "dd" => {
             for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "dt" || el.tag_name == "dd" {
                         stack.truncate(idx);
@@ -335,6 +346,7 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "tr" => {
             for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if matches!(el.tag_name.as_str(), "tr" | "td" | "th") {
                         stack.truncate(idx);
@@ -354,6 +366,7 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "td" | "th" => {
             for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if el.tag_name == "td" || el.tag_name == "th" {
                         stack.truncate(idx);
@@ -381,6 +394,7 @@ fn apply_auto_close_rules(doc: &mut Document, stack: &mut Vec<NodeId>, new_tag: 
         }
         "thead" | "tbody" | "tfoot" => {
             for idx in (1..stack.len()).rev() {
+            if doc.template_contents(stack[idx]).is_some() {break;}
                 if let Some(el) = doc.as_element(stack[idx]) {
                     if matches!(
                         el.tag_name.as_str(),

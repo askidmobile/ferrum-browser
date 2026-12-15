@@ -1,0 +1,454 @@
+//! Tab process protocol. All UI inputs are browser-to-renderer only.
+//! Replies contain render data, never native window or object handles.
+use super::{surface::Delta, *};
+use ferrum_layout::MediaAction;
+use ferrum_platform::ipc::{self, Decoder, Encoder, Wire};
+use ferrum_platform::{wire_enum, wire_fields};
+
+pub(super) const HELLO: u8 = 1;
+pub(super) const INIT: u8 = 2;
+pub(super) const WORK: u8 = 3;
+pub(super) const UPDATE: u8 = 4;
+pub(super) const CALL: u8 = 5;
+pub(super) const REPLY: u8 = 6;
+pub(super) const CLOSE: u8 = 7;
+pub(super) const PROGRESS: u8 = 8;
+pub(super) const ABANDON: u8 = 9;
+pub(super) const SHM_ATTACH: u8 = 10;
+pub(super) const SHM_RELEASE: u8 = 11;
+pub(super) const VIDEO_FRAME: u8 = 12;
+
+pub(super) const SHM_KIND_FRAME: u8 = 0;
+pub(super) const SHM_KIND_VIDEO: u8 = 1;
+
+pub(super) struct ShmAttach {
+    pub kind: u8,
+    pub shm_id: u32,
+    pub handle: u64,
+    pub slot_bytes: u32,
+    pub slot_count: u8,
+}
+wire_fields!(ShmAttach {
+    kind,
+    shm_id,
+    handle,
+    slot_bytes,
+    slot_count
+});
+
+pub(super) struct ShmRelease {
+    pub kind: u8,
+    pub shm_id: u32,
+    pub slot: u8,
+}
+wire_fields!(ShmRelease { kind, shm_id, slot });
+
+#[derive(Clone, Debug)]
+pub(super) struct ShmFrameRef {
+    pub shm_id: u32,
+    pub slot: u8,
+    pub w: u32,
+    pub h: u32,
+    pub dirty_y0: u32,
+    pub dirty_y1: u32,
+}
+wire_fields!(ShmFrameRef {
+    shm_id,
+    slot,
+    w,
+    h,
+    dirty_y0,
+    dirty_y1
+});
+
+#[derive(Clone, Debug)]
+pub(super) struct ShmVideoRef {
+    pub shm_id: u32,
+    pub slot: u8,
+    pub y_len: u32,
+    pub uv_offset: u32,
+    pub uv_len: u32,
+}
+wire_fields!(ShmVideoRef {
+    shm_id,
+    slot,
+    y_len,
+    uv_offset,
+    uv_len
+});
+
+#[derive(Clone, Debug)]
+pub(super) struct VideoOverlayWire {
+    pub dst_rect: Rect,
+    pub clip_rect: Rect,
+    pub width: u32,
+    pub height: u32,
+    pub stride_y: u32,
+    pub stride_uv: u32,
+    pub bt709: bool,
+    pub full_range: bool,
+    pub serial: u64,
+    pub shm: Option<ShmVideoRef>,
+    pub inline_uv_offset: u32,
+    pub inline_data: Vec<u8>,
+}
+wire_fields!(VideoOverlayWire {
+    dst_rect,
+    clip_rect,
+    width,
+    height,
+    stride_y,
+    stride_uv,
+    bt709,
+    full_range,
+    serial,
+    shm,
+    inline_uv_offset,
+    inline_data
+});
+
+/// Out-of-band direct NV12 video frame pumped straight from `ferrum-media` to
+/// the broker D3D11 compositor without waiting for the JS/layout/paint thread.
+pub(super) struct DirectVideoPacket {
+    pub video: VideoOverlayWire,
+    pub request_video_shm_bytes: u32,
+}
+wire_fields!(DirectVideoPacket {
+    video,
+    request_video_shm_bytes
+});
+
+pub(super) struct Init {
+    pub tab: u32,
+    pub url: Url,
+    pub view: View,
+    pub js: bool,
+    pub zoom: f32,
+    pub seed: process::Seed,
+    pub search_template: String,
+    pub user_activated: bool,
+}
+wire_fields!(Init {
+    tab,
+    url,
+    view,
+    js,
+    zoom,
+    seed,
+    search_template,
+    user_activated
+});
+wire_enum!(DevToolsTab{0=>Elements,1=>Console,2=>Network});
+wire_fields!(View {
+    w,
+    h,
+    dark,
+    caret,
+    visible,
+    focused,
+    panel,
+    gpu_video
+});
+wire_enum!(Input{0=>Task(command),1=>Move(view,x,y,mods),2=>Wheel(view,x,y,dx,dy),3=>Scroll(y),4=>Leave});
+wire_fields!(Work {
+    view,
+    input,
+    version,
+    serial
+});
+wire_fields!(Status {
+    title,
+    url,
+    base,
+    tls,
+    version,
+    from_cache,
+    has_csp,
+    generation,
+    back,
+    forward,
+    loading,
+    busy,
+    height,
+    scroll,
+    zoom,
+    focused,
+    top_layer,
+    link,
+    selected,
+    matches,
+    active_match
+});
+wire_fields!(NetLogEntry {
+    method,
+    url,
+    status,
+    from_cache,
+    content_type,
+    size_bytes,
+    duration_ms
+});
+wire_fields!(Inspector {
+    rows,
+    node,
+    computed,
+    console,
+    network
+});
+wire_fields!(crate::storage::DownloadItem {
+    filename,
+    url,
+    size_bytes,
+    saved_rel_path
+});
+
+impl Wire for Cursor {
+    fn write(&self, out: &mut Encoder) -> ipc::Result<()> {
+        self.x.write(out)?;
+        self.y.write(out)?;
+        self.icon.write(out)?;
+        self.hit.is_some().write(out)?;
+        if let Some(hit) = &self.hit {
+            hit.node.0.write(out)?;
+            hit.link_href.write(out)?;
+            hit.link_node.map(|n| n.0).write(out)?;
+            hit.form_input.map(|n| n.0).write(out)?;
+            hit.cursor_pointer.write(out)?;
+            match hit.media_action {
+                None => 0u8.write(out)?,
+                Some(MediaAction::PlayPause) => 1u8.write(out)?,
+                Some(MediaAction::Mute) => 2u8.write(out)?,
+                Some(MediaAction::Seek(t)) => {
+                    3u8.write(out)?;
+                    t.write(out)?;
+                }
+            }
+            hit.offset_x.write(out)?;
+            hit.offset_y.write(out)?;
+        }
+        Ok(())
+    }
+    fn read(d: &mut Decoder<'_>) -> ipc::Result<Self> {
+        let x = d.read()?;
+        let y = d.read()?;
+        let icon = d.read()?;
+        let hit = if d.read::<bool>()? {
+            Some(HitResult {
+                node: NodeId(d.read()?),
+                link_href: d.read()?,
+                link_node: d.read::<Option<usize>>()?.map(NodeId),
+                form_input: d.read::<Option<usize>>()?.map(NodeId),
+                cursor_pointer: d.read()?,
+                media_action: match d.read::<u8>()? {
+                    0 => None,
+                    1 => Some(MediaAction::PlayPause),
+                    2 => Some(MediaAction::Mute),
+                    3 => {
+                        let x = d.read::<f64>()?;
+                        if !x.is_finite() {
+                            return Err(ipc::invalid());
+                        }
+                        Some(MediaAction::Seek(x))
+                    }
+                    _ => return Err(ipc::invalid()),
+                },
+                offset_x: d.read()?,
+                offset_y: d.read()?,
+            })
+        } else {
+            None
+        };
+        Ok(Self { x, y, icon, hit })
+    }
+}
+struct Icon {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+}
+wire_fields!(Icon {
+    width,
+    height,
+    data
+});
+
+pub(super) struct Update {
+    /// Renderer-wide live encoded bytes and cumulative MSE input bytes.
+    /// A cumulative count survives a dropped frame or interrupted batch.
+    pub segments: (usize, u64),
+    pub status: Option<Status>,
+    pub delta: Option<Delta>,
+    pub frame_shm: Option<ShmFrameRef>,
+    pub video: Option<Option<VideoOverlayWire>>,
+    pub request_video_shm_bytes: u32,
+    icon: Option<Option<Icon>>,
+    pointer: Option<Cursor>,
+    inspector: Option<Inspector>,
+    pub opened: VecDeque<(Url, bool)>,
+    pub ack: u64,
+}
+wire_fields!(Update {
+    segments,
+    status,
+    delta,
+    frame_shm,
+    video,
+    request_video_shm_bytes,
+    icon,
+    pointer,
+    inspector,
+    opened,
+    ack
+});
+impl Update {
+    pub fn from_output(
+        out: Output,
+        previous: Option<&Frame>,
+        segments: (usize, u64),
+        frame_shm: Option<ShmFrameRef>,
+        video: Option<Option<VideoOverlayWire>>,
+        request_video_shm_bytes: u32,
+    ) -> (Self, Option<Frame>) {
+        let delta = if frame_shm.is_some() {
+            None
+        } else {
+            out.frame.as_ref().map(|f| Delta::between(f, previous))
+        };
+        let icon = out.icon.map(|o| {
+            o.map(|i| Icon {
+                width: i.width,
+                height: i.height,
+                data: i.data,
+            })
+        });
+        (
+            Self {
+                segments,
+                status: out.status,
+                delta,
+                frame_shm,
+                video,
+                request_video_shm_bytes,
+                icon,
+                pointer: out.pointer,
+                inspector: out.inspector,
+                opened: out.opened,
+                ack: out.ack,
+            },
+            out.frame,
+        )
+    }
+    pub fn checked(self) -> ipc::Result<Output> {
+        if let Some(Some(icon)) = &self.icon
+            && (icon.width == 0
+                || icon.height == 0
+                || icon.data.len() > 4 * 1024 * 1024
+                || (icon.width as usize)
+                    .saturating_mul(icon.height as usize)
+                    .saturating_mul(4)
+                    != icon.data.len())
+        {
+            return Err(ipc::invalid());
+        }
+        if let Some(panel) = &self.inspector
+            && (panel.rows.len() > 320
+                || panel.console.len() > 320
+                || panel.network.len() > 28
+                || panel
+                    .rows
+                    .iter()
+                    .any(|(depth, _, label)| *depth > 9 || label.len() > 8192))
+        {
+            return Err(ipc::invalid());
+        }
+        if let Some(s) = &self.status
+            && (!(0.1..=10.0).contains(&s.zoom)
+                || s.title.len() > 16384
+                || s.matches > u32::MAX as usize
+                || s.active_match.is_some_and(|i| i >= s.matches))
+        {
+            return Err(ipc::invalid());
+        }
+        let has_frame = self.delta.is_some() || self.frame_shm.is_some();
+        if self.opened.len() > MAX_INPUT
+            || (self.delta.is_some() && self.frame_shm.is_some())
+            || (has_frame && self.status.is_none())
+        {
+            return Err(ipc::invalid());
+        }
+        let icon = self.icon.map(|o| {
+            o.map(|i| RgbaImage {
+                width: i.width,
+                height: i.height,
+                data: i.data,
+            })
+        });
+        Ok(Output {
+            status: self.status,
+            frame: None,
+            video: None,
+            icon,
+            pointer: self.pointer,
+            inspector: self.inspector,
+            opened: self.opened,
+            ack: self.ack,
+        })
+    }
+}
+
+impl Output {
+    pub(super) fn merge(&mut self, mut other: Output) -> (Option<Frame>, Option<Option<VideoLayer>>) {
+        let mut spare_frame = None;
+        let mut spare_video = None;
+        if let Some(status) = other.status {
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|old| old.generation != status.generation)
+            {
+                spare_frame = self.frame.take();
+                spare_video = self.video.replace(None);
+                self.inspector = None;
+                self.pointer = None;
+                self.icon = None;
+            }
+            self.status = Some(status);
+        }
+        if let Some(mut incoming) = other.frame.take() {
+            if let Some(prev) = self.frame.take() {
+                if (prev.w, prev.h) == (incoming.w, incoming.h) {
+                    incoming.dirty_y0 = incoming.dirty_y0.min(prev.dirty_y0);
+                    incoming.dirty_y1 = incoming.dirty_y1.max(prev.dirty_y1);
+                } else {
+                    incoming.dirty_y0 = 0;
+                    incoming.dirty_y1 = incoming.h;
+                }
+                spare_frame = Some(prev).or(spare_frame);
+            }
+            self.frame = Some(incoming);
+        }
+        if let Some(video) = other.video.take() {
+            let displaced = self.video.replace(video);
+            if displaced.is_some() {
+                spare_video = displaced;
+            }
+        }
+        if other.icon.is_some() {
+            self.icon = other.icon;
+        }
+        if other.pointer.is_some() {
+            self.pointer = other.pointer;
+        }
+        if other.inspector.is_some() {
+            self.inspector = other.inspector;
+        }
+        self.opened.extend(
+            other
+                .opened
+                .into_iter()
+                .take(MAX_INPUT.saturating_sub(self.opened.len())),
+        );
+        self.ack = other.ack;
+        (spare_frame, spare_video)
+    }
+}

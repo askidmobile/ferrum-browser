@@ -1,0 +1,963 @@
+use super::permissions::Permissions;
+use super::*;
+use ferrum_js::{StorageBroker, channels::ChannelBroker};
+use ferrum_net::broker::{Network, Sockets};
+use ferrum_platform::shm::{MAX_SHM_TOTAL_BYTES, ShmBrokerRegion, align_up};
+use std::fs::File;
+
+const MEMORY_LIMIT: usize = 3 * 1024 * 1024 * 1024;
+const SHM_SLOTS: usize = 3;
+const MAX_VIDEO_SHM_SLOT: usize = 48 * 1024 * 1024;
+type Writer = Arc<Mutex<File>>;
+type Gate = Arc<Mutex<Permissions>>;
+
+#[derive(Default)]
+struct ShmRegistry {
+    next_id: u32,
+    frames: VecDeque<(u32, Arc<ShmBrokerRegion>)>,
+    videos: VecDeque<(u32, Arc<ShmBrokerRegion>)>,
+}
+
+impl ShmRegistry {
+    fn get_frame(&self, id: u32) -> Option<Arc<ShmBrokerRegion>> {
+        self.frames
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == id)
+            .map(|(_, r)| Arc::clone(r))
+    }
+    fn get_video(&self, id: u32) -> Option<Arc<ShmBrokerRegion>> {
+        self.videos
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == id)
+            .map(|(_, r)| Arc::clone(r))
+    }
+    fn current_frame_slot_bytes(&self) -> usize {
+        self.frames.back().map_or(0, |(_, r)| r.slot_bytes())
+    }
+    fn current_video_slot_bytes(&self) -> usize {
+        self.videos.back().map_or(0, |(_, r)| r.slot_bytes())
+    }
+    fn allocate(
+        &mut self,
+        kind: u8,
+        slot_bytes: usize,
+        process: &sandbox::Process,
+    ) -> io::Result<ShmAttach> {
+        let region = Arc::new(ShmBrokerRegion::new(slot_bytes, SHM_SLOTS)?);
+        let handle = process.duplicate_shm(&region)?;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        let list = if kind == SHM_KIND_FRAME {
+            &mut self.frames
+        } else {
+            &mut self.videos
+        };
+        list.push_back((id, Arc::clone(&region)));
+        while list.len() > 2 {
+            list.pop_front();
+        }
+        Ok(ShmAttach {
+            kind,
+            shm_id: id,
+            handle,
+            slot_bytes: region.slot_bytes() as u32,
+            slot_count: region.slot_count() as u8,
+        })
+    }
+}
+
+fn ensure_frame_shm(
+    reg: &Mutex<ShmRegistry>,
+    process: &sandbox::Process,
+    writer: &Writer,
+    w: u32,
+    h: u32,
+) {
+    let Some(needed) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if needed == 0 {
+        return;
+    }
+    let max_slot = MAX_SHM_TOTAL_BYTES / SHM_SLOTS;
+    if needed > max_slot {
+        return;
+    }
+    let mut table = lock(reg);
+    if table.current_frame_slot_bytes() >= needed {
+        return;
+    }
+    let with_headroom = needed
+        .max(2 * 1024 * 1024)
+        .saturating_add(needed / 4)
+        .min(max_slot);
+    let Some(slot_bytes) = align_up(with_headroom, 65536).filter(|&b| b <= max_slot) else {
+        return;
+    };
+    if let Ok(attach) = table.allocate(SHM_KIND_FRAME, slot_bytes, process) {
+        drop(table);
+        if let Ok(pkt) = Packet::new(SHM_ATTACH, 0, &attach) {
+            let _ = write_packet(writer, pkt);
+        }
+    }
+}
+
+fn ensure_video_shm(
+    reg: &Mutex<ShmRegistry>,
+    process: &sandbox::Process,
+    writer: &Writer,
+    needed: usize,
+) {
+    if needed == 0 || needed > MAX_VIDEO_SHM_SLOT {
+        return;
+    }
+    let mut table = lock(reg);
+    if table.current_video_slot_bytes() >= needed {
+        return;
+    }
+    let with_headroom = needed
+        .max(2 * 1024 * 1024)
+        .saturating_add(needed / 4)
+        .min(MAX_VIDEO_SHM_SLOT);
+    let Some(slot_bytes) = align_up(with_headroom, 65536).filter(|&b| b <= MAX_VIDEO_SHM_SLOT)
+    else {
+        return;
+    };
+    if let Ok(attach) = table.allocate(SHM_KIND_VIDEO, slot_bytes, process) {
+        drop(table);
+        if let Ok(pkt) = Packet::new(SHM_ATTACH, 0, &attach) {
+            let _ = write_packet(writer, pkt);
+        }
+    }
+}
+
+struct Document {
+    network: Network,
+    requested: Url,
+    internal: Option<Url>,
+    alive: Arc<()>,
+    visited: bool,
+}
+#[derive(Default)]
+struct Flights {
+    // Cancelled jobs still consume a slot until their worker has exited.
+    active: HashMap<u64, Option<Arc<()>>>,
+    bytes: usize,
+}
+
+struct Host {
+    pipe: Arc<Pipe>,
+    gate: Gate,
+    writer: Writer,
+    session: Session,
+    http: HttpClient,
+    current: Document,
+    sockets: Sockets,
+    channels: ChannelBroker,
+    inflight: Arc<Mutex<Flights>>,
+    shm: Arc<Mutex<ShmRegistry>>,
+    surface: Frame,
+    surface_seq: u64,
+    prev_ranges: Vec<(u32, u32)>,
+    scratch: Vec<u8>,
+    last_save: Instant,
+    // One owner per renderer process. Drop removes just its live bytes,
+    // including on a crash, while the session's input counter persists.
+    segments: ferrum_net::cache::SegmentCounter,
+    segment_input: u64,
+    segment_live: usize,
+}
+
+impl Host {
+    fn handoff(&self, nav: Navigation) -> io::Result<Vec<u8>> {
+        if self.pipe.replace_document(nav, None) {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        } else {
+            false.encode()
+        }
+    }
+    fn begin(&self, data: &[u8]) -> io::Result<Vec<u8>> {
+        let begin = Begin::decode(data)?;
+        let nav = lock(&self.gate).from_page(
+            begin,
+            &self.current.network,
+            self.session.history.address(),
+        );
+        match nav {
+            Some(next) => self.handoff(next),
+            None => false.encode(),
+        }
+    }
+    fn fetch(&self, id: u64, bytes: Vec<u8>) -> io::Result<()> {
+        let doc = &self.current;
+        let network = doc.network.clone();
+        let live = Arc::downgrade(&doc.alive);
+        let writer = self.writer.clone();
+        let permits = self.inflight.clone();
+        let size = bytes.len();
+        let alive = {
+            let mut used = lock(&permits);
+            if used.active.contains_key(&id) {
+                return Err(ipc::invalid());
+            }
+            if used.active.len() >= 64 || used.bytes + size > 128 * 1024 * 1024 {
+                drop(used);
+                let error =
+                    Err::<HttpResponse, _>(String::from("NetworkError: too many pending requests"));
+                return write_packet(&writer, Packet::new(REPLY, id, &error)?);
+            }
+            let token = Arc::new(());
+            let alive = Arc::downgrade(&token);
+            used.active.insert(id, Some(token));
+            used.bytes += size;
+            alive
+        };
+        let progress_writer = writer.clone();
+        ferrum_net::dispatch_http(
+            move || {
+                if live.upgrade().is_none() {
+                    return Err("Navigation cancelled".into());
+                }
+                network.fetch_streaming(
+                    &bytes,
+                    Arc::new(move |part| {
+                        live.upgrade().is_some()
+                            && alive.upgrade().is_some()
+                            && Packet::new(PROGRESS, id, &part)
+                                .and_then(|packet| write_packet(&progress_writer, packet))
+                                .is_ok()
+                    }),
+                )
+            },
+            move |response| {
+                let payload = Packet::new(REPLY, id, &response).or_else(|_| {
+                    let error =
+                        Err::<HttpResponse, _>(String::from("NetworkError: response too large"));
+                    Packet::new(REPLY, id, &error)
+                });
+                if let Ok(packet) = payload {
+                    let _ = write_packet(&writer, packet);
+                }
+                let mut used = lock(&permits);
+                used.active.remove(&id);
+                used.bytes -= size;
+            },
+        );
+        Ok(())
+    }
+    fn service(&mut self, mut packet: Packet) -> io::Result<()> {
+        let tag = Service::decode(&[packet.bytes.pop().ok_or_else(ipc::invalid)?])?;
+        let data = &packet.bytes;
+        let reply = match tag {
+            Service::Begin => self.begin(data)?,
+            Service::Http => return self.fetch(packet.id, packet.bytes),
+            Service::History => {
+                let version = lock(&self.gate).version;
+                let (reply, next) =
+                    self.session
+                        .history
+                        .handle(data, &self.current.network, version)?;
+                if let Some(next) = next {
+                    self.handoff(next)?
+                } else {
+                    reply
+                }
+            }
+            _ => {
+                let current = &mut self.current;
+                let net = &current.network;
+                match tag {
+                    Service::Cookie => net.cookie(data)?,
+                    Service::Socket => self.sockets.handle(net, data)?,
+                    Service::Indexed => self.session.storage.indexed(
+                        &self.session.profile.origin_storage,
+                        net,
+                        data,
+                    )?,
+                    Service::Storage => {
+                        let reply = self.session.storage.handle(
+                            &self.session.profile.origin_storage,
+                            net,
+                            data,
+                        )?;
+                        if self.last_save.elapsed() >= Duration::from_millis(800) {
+                            self.session.profile.flush_local_storage();
+                            self.last_save = Instant::now();
+                        }
+                        reply
+                    }
+                    Service::Channel => {
+                        self.channels
+                            .handle(&self.session.profile.channels, net, data)?
+                    }
+                    Service::Internal => {
+                        let (id, url, dark) = <(u64, Url, bool)>::decode(data)?;
+                        if net.document != id || current.internal.as_ref() != Some(&url) {
+                            return Err(ipc::invalid());
+                        }
+                        self.session.profile.refresh_internal_pages();
+                        generate_internal_page(
+                            &url.to_string(),
+                            url.opaque.as_deref().unwrap_or("home"),
+                            &self.session.profile,
+                            &self.http,
+                            dark,
+                        )
+                        .encode()?
+                    }
+                    Service::Visit => {
+                        let (id, title, url) = <(u64, String, Url)>::decode(data)?;
+                        let ok = net.document == id
+                            && !current.visited
+                            && net.top() == url
+                            && title.len() <= 16384;
+                        if ok {
+                            current.visited = true;
+                            let address = url.to_string();
+                            if address.len() <= 64 * 1024 {
+                                self.session.profile.record_visit(&title, &address);
+                            }
+                        }
+                        ok.encode()?
+                    }
+                    Service::Clipboard => {
+                        let (id, value) = <(u64, Option<String>)>::decode(data)?;
+                        let text = if id == net.document {
+                            lock(&self.gate).clipboard(value)
+                        } else {
+                            None
+                        };
+                        text.encode()?
+                    }
+                    Service::Attachment => {
+                        let id = u64::decode(data)?;
+                        let record = if id == net.document {
+                            net.attachment().and_then(|a| {
+                                self.session.profile.save_download(
+                                    &a.filename,
+                                    &a.url.to_string(),
+                                    &a.data,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        record.encode()?
+                    }
+                    _ => return Err(ipc::invalid()),
+                }
+            }
+        };
+        write_packet(
+            &self.writer,
+            Packet {
+                tag: REPLY,
+                id: packet.id,
+                bytes: reply,
+            },
+        )
+    }
+    fn materialize_video(&self, vw: VideoOverlayWire) -> io::Result<VideoLayer> {
+        if !(1..=4096).contains(&vw.width)
+            || !(1..=4096).contains(&vw.height)
+            || vw.stride_y < vw.width
+            || vw.stride_uv < vw.width.div_ceil(2).saturating_mul(2)
+        {
+            return Err(ipc::invalid());
+        }
+        let min_y = (vw.stride_y as usize)
+            .checked_mul(vw.height as usize)
+            .ok_or_else(ipc::invalid)?;
+        let min_uv = (vw.stride_uv as usize)
+            .checked_mul(vw.height.div_ceil(2) as usize)
+            .ok_or_else(ipc::invalid)?;
+        let planes = if let Some(vref) = vw.shm {
+            let Some(region) = lock(&self.shm).get_video(vref.shm_id) else {
+                return Err(ipc::invalid());
+            };
+            let y_len = vref.y_len as usize;
+            let uv_off = vref.uv_offset as usize;
+            let uv_len = vref.uv_len as usize;
+            let end = uv_off.checked_add(uv_len).ok_or_else(ipc::invalid)?;
+            if (vref.slot as usize) >= region.slot_count()
+                || y_len < min_y
+                || uv_len < min_uv
+                || y_len > region.slot_bytes()
+                || end > region.slot_bytes()
+            {
+                return Err(ipc::invalid());
+            }
+            let lease = Arc::new(ShmLease::new(
+                region,
+                SHM_KIND_VIDEO,
+                vref.shm_id,
+                vref.slot,
+                Arc::downgrade(&self.pipe),
+            ));
+            VideoPlanes::Shm {
+                lease,
+                width: vw.width,
+                height: vw.height,
+                stride_y: vw.stride_y,
+                stride_uv: vw.stride_uv,
+                y_len,
+                uv_offset: uv_off,
+                uv_len,
+                bt709: vw.bt709,
+                full_range: vw.full_range,
+                serial: vw.serial,
+            }
+        } else {
+            let uv_off = vw.inline_uv_offset as usize;
+            let end = uv_off.checked_add(min_uv).ok_or_else(ipc::invalid)?;
+            if vw.inline_data.len() > MAX_VIDEO_SHM_SLOT
+                || min_y > vw.inline_data.len()
+                || end > vw.inline_data.len()
+            {
+                return Err(ipc::invalid());
+            }
+            VideoPlanes::Owned(ferrum_platform::Nv12Frame {
+                width: vw.width,
+                height: vw.height,
+                stride_y: vw.stride_y,
+                stride_uv: vw.stride_uv,
+                uv_offset: uv_off,
+                bt709: vw.bt709,
+                full_range: vw.full_range,
+                serial: vw.serial,
+                data: Arc::from(vw.inline_data),
+            })
+        };
+        Ok(VideoLayer {
+            dst_rect: vw.dst_rect,
+            clip_rect: vw.clip_rect,
+            planes,
+        })
+    }
+
+    fn direct_video(&mut self, packet: Packet) -> io::Result<()> {
+        let pkt = DirectVideoPacket::decode(&packet.bytes)?;
+        if pkt.request_video_shm_bytes > 0 {
+            let clamped = pkt.request_video_shm_bytes.min(MAX_VIDEO_SHM_SLOT as u32);
+            self.pipe.request_video_shm(clamped);
+        }
+        // Materialize SHM lease unconditionally so any early return releases the slot cleanly.
+        let layer = self.materialize_video(pkt.video)?;
+        if packet.id != self.pipe.interrupt.version() {
+            drop(layer);
+            return Ok(());
+        }
+        let mut dropped_video: Option<Option<VideoLayer>> = None;
+        let mut rejected_layer: Option<VideoLayer> = None;
+        let should_wake = {
+            let mut state = self.pipe.lock();
+            if state.closed
+                || state.next_document.is_some()
+                || packet.id != self.pipe.interrupt.version()
+            {
+                rejected_layer = Some(layer);
+                false
+            } else {
+                dropped_video = state.output.video.replace(Some(layer));
+                true
+            }
+        };
+        drop(dropped_video);
+        drop(rejected_layer);
+        if should_wake {
+            self.pipe.wake_ui();
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, packet: Packet, stream: &mut File) -> io::Result<()> {
+        let mut update = Update::decode(&packet.bytes)?;
+        if update.request_video_shm_bytes > 0 {
+            let clamped = update.request_video_shm_bytes.min(MAX_VIDEO_SHM_SLOT as u32);
+            self.pipe.request_video_shm(clamped);
+        }
+
+        let frame_shm_ref = update.frame_shm.take();
+        let frame_delta = update.delta.take();
+        let video_wire = update.video.take();
+
+        if frame_shm_ref.is_some() && frame_delta.is_some() {
+            return Err(ipc::invalid());
+        }
+
+        // Materialize SHM leases immediately so any early return releases slots cleanly.
+        let shm_frame = if let Some(fref) = frame_shm_ref {
+            if !lock(&self.gate).accepts_size(fref.w, fref.h)
+                || fref.dirty_y0 > fref.dirty_y1
+                || fref.dirty_y1 > fref.h
+            {
+                return Err(ipc::invalid());
+            }
+            let Some(region) = lock(&self.shm).get_frame(fref.shm_id) else {
+                return Err(ipc::invalid());
+            };
+            let byte_len = (fref.w as usize)
+                .checked_mul(fref.h as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(ipc::invalid)?;
+            if (fref.slot as usize) >= region.slot_count() || byte_len > region.slot_bytes() {
+                return Err(ipc::invalid());
+            }
+            let lease = ShmLease::new(
+                region,
+                SHM_KIND_FRAME,
+                fref.shm_id,
+                fref.slot,
+                Arc::downgrade(&self.pipe),
+            );
+            Some((lease, fref))
+        } else {
+            None
+        };
+
+        let materialized_video: Option<Option<VideoLayer>> = match video_wire {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(vw)) => Some(Some(self.materialize_video(vw)?)),
+        };
+
+        if let Some(delta) = &frame_delta {
+            if !lock(&self.gate).accepts_size(delta.w, delta.h) {
+                return Err(ipc::invalid());
+            }
+            let resized = (self.surface.w, self.surface.h) != (delta.w, delta.h);
+            delta.receive(&mut self.surface, stream, &mut self.scratch)?;
+            self.surface_seq = self.surface_seq.wrapping_add(1).max(1);
+            if resized {
+                self.prev_ranges.clear();
+            }
+        }
+        let save_ranges = |prev_ranges: &mut Vec<(u32, u32)>, delta: Option<&surface::Delta>| {
+            if let Some(d) = delta {
+                prev_ranges.clear();
+                prev_ranges.extend_from_slice(d.ranges());
+            }
+        };
+        if packet.id != self.pipe.interrupt.version() {
+            save_ranges(&mut self.prev_ranges, frame_delta.as_ref());
+            return Ok(());
+        }
+        let doc = &self.current;
+        if let Some(status) = &mut update.status {
+            if status.url != *self.session.history.address() {
+                save_ranges(&mut self.prev_ranges, frame_delta.as_ref());
+                return Ok(());
+            }
+            self.session.history.status(status);
+            if (0.1..=10.).contains(&status.zoom) {
+                self.session.zoom = status.zoom;
+            }
+        }
+        if !lock(&self.gate).validate(&mut update, &doc.network, &doc.requested) {
+            save_ranges(&mut self.prev_ranges, frame_delta.as_ref());
+            return Ok(());
+        }
+        let (live, total) = update.segments;
+        if (shm_frame.is_some() || frame_delta.is_some()) && update.status.is_none() {
+            return Err(ipc::invalid());
+        }
+        let mut other = update.checked()?;
+        if self.segment_live != live || self.segment_input != total {
+            // Counters are informational. Never use a child-supplied size to
+            // allocate buffers or count implausible/backwards reports.
+            const MAX: u64 = 3 << 30;
+            if let Some(delta) = total.checked_sub(self.segment_input)
+                && delta <= MAX
+                && live as u64 <= total.min(MAX)
+            {
+                self.segments.update(live, delta as usize);
+                self.segment_input = total;
+                self.segment_live = live;
+            }
+        }
+        if let Some((lease, fref)) = shm_frame {
+            self.surface_seq = self.surface_seq.wrapping_add(1).max(1);
+            other.frame = Some(Frame::from_shm(
+                lease,
+                fref.w,
+                fref.h,
+                self.surface_seq,
+                fref.dirty_y0,
+                fref.dirty_y1,
+            ));
+        } else if let Some(delta) = &frame_delta {
+            // Pipe fallback path: no window state lock is held during IPC or pixel copy.
+            let (mut pixels, spare_meta) = {
+                let mut state = self.pipe.lock();
+                (
+                    std::mem::take(&mut state.spare),
+                    std::mem::take(&mut state.spare_meta),
+                )
+            };
+            delta.copy_dirty_to(
+                &self.surface,
+                self.surface_seq,
+                &self.prev_ranges,
+                &mut pixels,
+                spare_meta,
+            );
+            let (dy0, dy1) = delta.dirty_row_bounds();
+            other.frame = Some(Frame::from_owned_dirty(
+                self.surface.w,
+                self.surface.h,
+                pixels,
+                self.surface_seq,
+                dy0,
+                dy1,
+            ));
+        }
+        other.video = materialized_video;
+        save_ranges(&mut self.prev_ranges, frame_delta.as_ref());
+
+        // Hold displaced SHM leases outside `self.pipe.lock()` so `ShmLease::drop`
+        // never re-enters the same mutex!
+        let mut dropped_frame: Option<Frame> = None;
+        let mut dropped_video: Option<Option<VideoLayer>> = None;
+        let mut rejected_other: Option<Output> = None;
+        let should_wake = {
+            let mut state = self.pipe.lock();
+            if state.closed
+                || state.next_document.is_some()
+                || packet.id != self.pipe.interrupt.version()
+            {
+                rejected_other = Some(other);
+                false
+            } else if other.ack > state.serial {
+                rejected_other = Some(other);
+                drop(state);
+                drop(rejected_other);
+                return Err(ipc::invalid());
+            } else {
+                let interesting = other.frame.is_some()
+                    || other.video.is_some()
+                    || other.status.is_some()
+                    || other.icon.is_some()
+                    || other.pointer.is_some()
+                    || other.inspector.is_some()
+                    || !other.opened.is_empty();
+                let (old_frame, old_video) = state.output.merge(other);
+                dropped_frame = old_frame;
+                dropped_video = old_video;
+                interesting
+            }
+        };
+        if let Some(old) = dropped_frame {
+            let (seq, w, h) = (old.seq, old.w, old.h);
+            if let Some(pixels) = old.into_owned_pixels() {
+                let mut state = self.pipe.lock();
+                state.spare_meta = (seq, w, h);
+                state.spare = pixels;
+            }
+        }
+        drop(dropped_video);
+        drop(rejected_other);
+        if should_wake {
+            self.pipe.wake_ui();
+        }
+        Ok(())
+    }
+    fn receive(&mut self, mut input: File, pid: u32) -> io::Result<()> {
+        let first = Packet::receive(&mut input)?;
+        if first.tag != HELLO || u32::decode(&first.bytes)? != pid {
+            return Err(ipc::invalid());
+        }
+        self.pipe.lock().starting = None;
+        loop {
+            let message = Packet::receive(&mut input)?;
+            match message.tag {
+                UPDATE => self.update(message, &mut input)?,
+                VIDEO_FRAME => self.direct_video(message)?,
+                CALL => self.service(message)?,
+                ABANDON if message.bytes.is_empty() => {
+                    if let Some(token) = lock(&self.inflight).active.get_mut(&message.id) {
+                        *token = None;
+                    }
+                }
+                _ => return Err(ipc::invalid()),
+            }
+        }
+    }
+}
+// Request a hand-off on the tab's supervisor. No IPC or wait occurs on
+// the native window thread, including when the old page is unresponsive.
+impl Pipe {
+    fn replace_document(&self, next: Navigation, tail: Option<VecDeque<Input>>) -> bool {
+        let old_output = {
+            let mut state = self.lock();
+            if state.closed || state.next_document.is_some() || next.version != self.interrupt.version()
+            {
+                return false;
+            }
+            state.next_document = Some(next);
+            if let Some(mut tail) = tail {
+                tail.append(&mut state.input);
+                state.input = tail;
+            } else {
+                // Unconsumed input belongs to the outgoing page.
+                state.input.clear();
+            }
+            state.tick = true;
+            state.shm_releases.clear();
+            state.request_video_shm_bytes = 0;
+            let old_out = std::mem::take(&mut state.output);
+            state.starting = None;
+            if let Some(process) = state.process.take().and_then(|p| p.upgrade()) {
+                process.stop();
+            }
+            self.wake.notify_one();
+            old_out
+        };
+        drop(old_output);
+        true
+    }
+}
+
+struct Session {
+    profile: BrowserStorage,
+    storage: StorageBroker,
+    history: session::Ledger,
+    zoom: f32,
+    user_activated: bool,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.profile.flush_local_storage();
+    }
+}
+
+fn initial_command(input: &mut VecDeque<Input>, version: u64) -> Option<Navigation> {
+    if !matches!(input.front(), Some(Input::Task(Command::Navigate(..)))) {
+        return None;
+    }
+    let Some(Input::Task(Command::Navigate(req, push))) = input.pop_front() else {
+        unreachable!()
+    };
+    Some(Navigation {
+        request: *req,
+        push,
+        traversal: None,
+        version,
+    })
+}
+
+fn work_activates_media(work: &Work) -> bool {
+    if !(work.view.visible && work.view.focused) {
+        return false;
+    }
+    work.input.iter().any(|input| match input {
+        Input::Task(Command::MouseDown(_, MouseButton::Left, ..)) => true,
+        Input::Task(Command::KeyDown(key, _, _, mods, _)) => {
+            !mods.ctrl && !mods.alt && *key != Key::Escape
+        }
+        _ => false,
+    })
+}
+
+pub(super) fn launch(
+    pipe: Arc<Pipe>,
+    http: HttpClient,
+    profile: BrowserStorage,
+    mut init: Init,
+) -> io::Result<()> {
+    let Some(mut work) = pipe.work() else {
+        return Ok(());
+    };
+    let mut next = initial_command(&mut work.input, work.version).unwrap_or_else(|| Navigation {
+        request: HttpRequest::get(init.url.clone()),
+        push: true,
+        traversal: None,
+        version: work.version,
+    });
+    let mut session = Session {
+        profile,
+        storage: StorageBroker::default(),
+        history: session::Ledger::default(),
+        zoom: init.zoom,
+        user_activated: init.user_activated,
+    };
+    loop {
+        if pipe.lock().closed {
+            return Ok(());
+        }
+        init.seed = session.history.start(&mut next, init.tab);
+        init.url = next.request.url.clone();
+        init.zoom = session.zoom;
+        init.view = work.view;
+        init.user_activated = session.user_activated;
+        // Do not expose the previous URL, a form's body or the addresses
+        // behind the Back/Forward buttons to this fresh process.
+        work.input.push_front(Input::Task(Command::Navigate(
+            Box::new(HttpRequest::get(init.url.clone())),
+            false,
+        )));
+        let Some(old) = run_document(&pipe, &http, session, &init, next.request, work)? else {
+            return Ok(());
+        };
+        session = old;
+        session.storage.navigate();
+        session.profile.flush_local_storage();
+        let mut state = pipe.lock();
+        if state.closed {
+            return Ok(());
+        }
+        let version = pipe.interrupt.version();
+        next = state.next_document.take().ok_or_else(ipc::invalid)?;
+        if let Some(newer) = initial_command(&mut state.input, version) {
+            next = newer;
+        }
+        work = Work {
+            version,
+            serial: state.serial,
+            view: state.view,
+            input: std::mem::take(&mut state.input),
+        };
+        state.tick = false;
+    }
+}
+
+fn run_document(
+    pipe: &Arc<Pipe>,
+    http: &HttpClient,
+    session: Session,
+    init: &Init,
+    request: HttpRequest,
+    first: Work,
+) -> io::Result<Option<Session>> {
+    let child = sandbox::spawn(MEMORY_LIMIT)?;
+    let pid = child.process.id();
+    let job = Arc::new(child.process);
+    {
+        let mut state = pipe.lock();
+        if state.closed {
+            return Ok(None);
+        }
+        state.process = Some(Arc::downgrade(&job));
+        state.starting = Some(Instant::now());
+    }
+    let gate: Gate = Arc::default();
+    let writer = Arc::new(Mutex::new(child.send));
+    let resource = if request.url.scheme == "view-source" {
+        HttpRequest::get(Url::from_user_input(
+            request.url.opaque.as_deref().unwrap_or("about:home"),
+            &init.search_template,
+        ))
+    } else {
+        request
+    };
+    let internal = (resource.url.scheme == "about").then(|| resource.url.clone());
+    let main =
+        matches!(resource.url.scheme.as_str(), "http" | "https" | "file").then_some(resource);
+    let mut activated = session.user_activated;
+    let shm_reg: Arc<Mutex<ShmRegistry>> = Arc::default();
+    let mut host = Host {
+        pipe: pipe.clone(),
+        gate: gate.clone(),
+        writer: writer.clone(),
+        session,
+        http: http.clone(),
+        current: Document {
+            network: Network::new(
+                http.clone(),
+                init.tab,
+                init.seed.generation,
+                init.url.clone(),
+                main,
+            ),
+            requested: init.url.clone(),
+            internal,
+            alive: Arc::new(()),
+            visited: false,
+        },
+        sockets: Sockets::default(),
+        channels: ChannelBroker::default(),
+        inflight: Arc::default(),
+        shm: Arc::clone(&shm_reg),
+        surface: Frame::default(),
+        surface_seq: 0,
+        prev_ranges: Vec::new(),
+        scratch: Vec::new(),
+        last_save: Instant::now(),
+        segments: http.cache.track_segments(),
+        segment_input: 0,
+        segment_live: 0,
+    };
+    let reader = thread::Builder::new()
+        .name(format!("Ferrum broker {}", init.tab))
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.receive(child.receive, pid)
+            }))
+            .unwrap_or_else(|_| Err(ipc::invalid()));
+            {
+                let mut state = host.pipe.lock();
+                if !state.closed && state.next_document.is_none() {
+                    state.failed = true;
+                    drop(state);
+                    host.pipe.stop();
+                    host.pipe.wake_ui();
+                }
+            }
+            (host.session, result)
+        })?;
+    let result = (|| {
+        write_packet(&writer, Packet::new(INIT, 0, init)?)?;
+        ensure_frame_shm(&shm_reg, &job, &writer, first.view.w, first.view.h);
+        activated |= work_activates_media(&first);
+        lock(&gate).observe(&first);
+        write_packet(&writer, Packet::new(WORK, 0, &first)?)?;
+        while let Some(ev) = pipe.next_supervisor_event() {
+            for (kind, shm_id, slot) in ev.shm_releases {
+                write_packet(
+                    &writer,
+                    Packet::new(SHM_RELEASE, 0, &ShmRelease { kind, shm_id, slot })?,
+                )?;
+            }
+            if ev.request_video_shm_bytes > 0 {
+                ensure_video_shm(&shm_reg, &job, &writer, ev.request_video_shm_bytes as usize);
+            }
+            if let Some(mut work) = ev.work {
+                activated |= work_activates_media(&work);
+                if let Some(Input::Task(Command::Navigate(req, push))) = work.input.front()
+                    && !lock(&gate).retain_document(req, *push)
+                {
+                    let nav = initial_command(&mut work.input, work.version).unwrap();
+                    if pipe.replace_document(nav, Some(work.input)) {
+                        break;
+                    }
+                    continue;
+                }
+                ensure_frame_shm(&shm_reg, &job, &writer, work.view.w, work.view.h);
+                lock(&gate).observe(&work);
+                write_packet(&writer, Packet::new(WORK, 0, &work)?)?;
+            }
+        }
+        Ok::<_, io::Error>(())
+    })();
+    {
+        let mut state = pipe.lock();
+        if state.next_document.is_none() && !state.closed {
+            state.failed = true;
+            drop(state);
+            pipe.stop();
+        }
+    }
+    let (mut session, read) = reader.join().map_err(|_| ipc::invalid())?;
+    session.user_activated |= activated;
+    let _ = job.wait(Duration::from_secs(1));
+    let state = pipe.lock();
+    if state.failed {
+        result.and(read)?;
+        return Err(ipc::invalid());
+    }
+    Ok((!state.closed).then_some(session))
+}

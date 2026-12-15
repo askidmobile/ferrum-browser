@@ -1,0 +1,411 @@
+//! Resolve CSS-wide keywords after variable substitution. Explicit
+//! inheritance copies computed values, even for non-inherited properties.
+//! Shorthands must copy only their longhands (e.g. border excludes radii).
+use super::*;
+
+thread_local! {
+    static INITIAL: ComputedStyle = ComputedStyle::default();
+}
+
+fn inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "color"
+            | "color-scheme"
+            | "fill"
+            | "stroke"
+            | "visibility"
+            | "font"
+            | "font-family"
+            | "font-kerning"
+            | "font-variant-ligatures"
+            | "font-feature-settings"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "letter-spacing"
+            | "text-align"
+            | "text-shadow"
+            | "white-space"
+            | "text-transform"
+            | "list-style"
+            | "list-style-type"
+            | "border-collapse"
+            | "border-spacing"
+            | "caption-side"
+            | "cursor"
+            | "pointer-events"
+            | "accent-color"
+    )
+}
+
+pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, value: &str) {
+    let unset = value.eq_ignore_ascii_case("unset");
+    let inherit = value.eq_ignore_ascii_case("inherit") || unset && inherited(name);
+    if name == "all" {
+        let mut reset = if inherit {
+            parent.clone()
+        } else if unset {
+            ComputedStyle::inherit_from(parent)
+        } else {
+            ComputedStyle::default()
+        };
+        // Custom properties are excluded. Generated content belongs to
+        // the pseudo-elements and is cascaded separately.
+        reset.custom_props = st.custom_props.clone();
+        reset.before_content = st.before_content.take();
+        reset.after_content = st.after_content.take();
+        reset.before_out_of_flow = st.before_out_of_flow;
+        reset.after_out_of_flow = st.after_out_of_flow;
+        reset.after_positioned = None;
+        reset.before_block = None;
+        reset.after_block = None;
+        *st = reset;
+        return;
+    }
+    if inherit {
+        copy(st, parent, name);
+    } else {
+        INITIAL.with(|initial| copy(st, initial, name));
+    }
+}
+
+fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
+    macro_rules! fields {
+        ($($field:ident),+) => {{ $(st.$field=from.$field.clone();)+ }};
+    }
+    match name {
+        "display" => fields!(display),
+        "box-sizing" => fields!(box_sizing),
+        "position" => fields!(position),
+        "top" | "inset-block-start" => fields!(top),
+        "right" | "inset-inline-end" => fields!(right),
+        "bottom" | "inset-block-end" => fields!(bottom),
+        "left" | "inset-inline-start" => fields!(left),
+        "inset" => fields!(top, right, bottom, left),
+        "inset-inline" => fields!(left, right),
+        "inset-block" => fields!(top, bottom),
+        "z-index" => fields!(has_z_index, z_index),
+        "isolation" => fields!(isolate),
+        "backdrop-filter" | "-webkit-backdrop-filter" => fields!(has_backdrop_filter),
+        "clip" => fields!(clip_rect),
+        "clip-path" | "-webkit-clip-path" => fields!(has_clip_path, clip_inset),
+        "mix-blend-mode" => fields!(mix_blend_mode_non_normal),
+        "perspective" | "-webkit-perspective" => fields!(has_perspective),
+        "transform-style" | "-webkit-transform-style" => fields!(preserve_3d),
+        "contain" => fields!(contain_layout, contain_paint),
+        "will-change" => fields!(will_change_stacking, will_change_containing_block),
+        "float" => fields!(float),
+        "clear" => fields!(clear),
+        "transform" | "-webkit-transform" | "translate" | "rotate" | "scale" => {
+            st.transforms.set(name, from.transforms.get(name).clone());
+        }
+        "transform-origin" | "-webkit-transform-origin" => st.transforms.origin = from.transforms.origin.clone(),
+        "width" | "inline-size" => fields!(width, width_fit_content),
+        "min-width" | "min-inline-size" => fields!(min_width),
+        "max-width" | "max-inline-size" => fields!(max_width),
+        "height" | "block-size" => fields!(height, height_fit_content),
+        "min-height" | "min-block-size" => fields!(min_height),
+        "max-height" | "max-block-size" => fields!(max_height),
+        "aspect-ratio" => fields!(aspect_ratio),
+        "object-fit" => fields!(object_fit),
+        "object-position" => fields!(object_position),
+        "margin" => fields!(margin_top, margin_right, margin_bottom, margin_left),
+        "margin-inline" => fields!(margin_right, margin_left),
+        "margin-block" => fields!(margin_top, margin_bottom),
+        "margin-top" | "margin-block-start" => fields!(margin_top),
+        "margin-right" | "margin-inline-end" => fields!(margin_right),
+        "margin-bottom" | "margin-block-end" => fields!(margin_bottom),
+        "margin-left" | "margin-inline-start" => fields!(margin_left),
+        "padding" => fields!(padding_top, padding_right, padding_bottom, padding_left),
+        "padding-inline" => fields!(padding_right, padding_left),
+        "padding-block" => fields!(padding_top, padding_bottom),
+        "padding-top" | "padding-block-start" => fields!(padding_top),
+        "padding-right" | "padding-inline-end" => fields!(padding_right),
+        "padding-bottom" | "padding-block-end" => fields!(padding_bottom),
+        "padding-left" | "padding-inline-start" => fields!(padding_left),
+        "border-radius" | "-webkit-border-radius" => fields!(border_radius),
+        "border-top-left-radius" => st.border_radius[0] = from.border_radius[0],
+        "border-top-right-radius" => st.border_radius[1] = from.border_radius[1],
+        "border-bottom-right-radius" => st.border_radius[2] = from.border_radius[2],
+        "border-bottom-left-radius" => st.border_radius[3] = from.border_radius[3],
+        "border" => fields!(
+            raw_border_width,
+            border_style_none,
+            border_top_color,
+            border_right_color,
+            border_bottom_color,
+            border_left_color
+        ),
+        "border-width" => fields!(raw_border_width),
+        "border-color" => fields!(
+            border_top_color,
+            border_right_color,
+            border_bottom_color,
+            border_left_color
+        ),
+        "border-style" => fields!(border_style_none),
+        "border-top-color" => fields!(border_top_color),
+        "border-right-color" => fields!(border_right_color),
+        "border-bottom-color" => fields!(border_bottom_color),
+        "border-left-color" => fields!(border_left_color),
+        "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "border-top-style"
+        | "border-right-style"
+        | "border-bottom-style"
+        | "border-left-style" => {
+            let side = name.split('-').nth(1).unwrap();
+            let index = match side {
+                "top" => 0,
+                "right" => 1,
+                "bottom" => 2,
+                _ => 3,
+            };
+            if !name.ends_with("-style") {
+                st.raw_border_width[index] = from.raw_border_width[index];
+            }
+            if !name.ends_with("-width") {
+                st.border_style_none[index] = from.border_style_none[index];
+            }
+            match name {
+                "border-top" => fields!(border_top_color),
+                "border-right" => fields!(border_right_color),
+                "border-bottom" => fields!(border_bottom_color),
+                "border-left" => fields!(border_left_color),
+                _ => {}
+            }
+        }
+        "background" => fields!(
+            background_color,
+            background_gradient,
+            background_image_url,
+            background_layers,
+            background_no_repeat,
+            background_fixed,
+            background_size,
+            background_pos_x,
+            background_pos_y,
+            background_clip_text
+        ),
+        "background-color" => fields!(background_color),
+        "background-image" => fields!(background_gradient, background_image_url, background_layers),
+        "background-position" => fields!(background_pos_x, background_pos_y),
+        "background-position-x" => fields!(background_pos_x),
+        "background-position-y" => fields!(background_pos_y),
+        "background-repeat" => fields!(background_no_repeat),
+        "background-attachment" => fields!(background_fixed),
+        "background-size" => fields!(background_size),
+        "background-clip" | "-webkit-background-clip" => fields!(background_clip_text),
+        "box-shadow" | "-webkit-box-shadow" => fields!(box_shadows),
+        "text-shadow" => fields!(text_shadow),
+        "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => {
+            fields!(has_mask_image, mask_image_url)
+        }
+        "appearance" | "-webkit-appearance" | "-moz-appearance" => fields!(appearance_none),
+        "accent-color" => fields!(accent_color),
+        "color" => fields!(color),
+        "fill" => fields!(fill),
+        "stroke" => fields!(stroke),
+        "color-scheme" => fields!(dark_color_scheme),
+        "opacity" => fields!(opacity),
+        "filter" | "-webkit-filter" => fields!(filters),
+        "visibility" => fields!(visibility_hidden),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            if name != "overflow-y" {
+                st.overflow_x = from.overflow_x
+            }
+            if name != "overflow-x" {
+                st.overflow_y = from.overflow_y
+            }
+            st.overflow_hidden =
+                st.overflow_x != Overflow::Visible || st.overflow_y != Overflow::Visible;
+            st.overflow_y_scrollable = matches!(
+                st.overflow_y.computed(st.overflow_x),
+                Overflow::Auto | Overflow::Scroll
+            );
+        }
+        "text-overflow" => fields!(text_overflow_ellipsis),
+        "line-clamp" | "-webkit-line-clamp" => fields!(line_clamp),
+        "font" => {
+            fields!(
+                font_family,
+                font_size,
+                font_weight,
+                font_features,
+                italic,
+                leading,
+                line_height
+            );
+        }
+        "font-family" => fields!(font_family),
+        "font-size" => fields!(font_size),
+        "font-weight" => fields!(font_weight),
+        "font-kerning" => st.font_features.kerning = from.font_features.kerning,
+        "font-variant-ligatures" => st.font_features.common = from.font_features.common,
+        "font-feature-settings" => st.font_features.settings = from.font_features.settings,
+        "font-style" => fields!(italic),
+        "line-height" => {
+            fields!(leading, line_height);
+        }
+        "letter-spacing" => fields!(letter_spacing),
+        "text-align" => fields!(text_align),
+        "text-decoration" | "text-decoration-line" => fields!(underline, line_through),
+        "text-transform" => fields!(text_transform),
+        "white-space" => fields!(white_space),
+        "vertical-align" => fields!(cell_align, vertical_align),
+        "flex" => fields!(flex_grow, flex_shrink, flex_basis),
+        "flex-grow" => fields!(flex_grow),
+        "flex-shrink" => fields!(flex_shrink),
+        "flex-basis" => fields!(flex_basis),
+        "container" => fields!(container_name,container_type),
+        "container-name" => fields!(container_name),
+        "container-type" => fields!(container_type),
+        "flex-direction" => fields!(flex_direction),
+        "flex-wrap" => fields!(flex_wrap),
+        "flex-flow" => fields!(flex_direction, flex_wrap),
+        "order" => fields!(order),
+        "align-items" => fields!(align_items),
+        "justify-items" => fields!(justify_items),
+        "place-items" => fields!(align_items, justify_items),
+        "align-self" => fields!(align_self),
+        "justify-self" => fields!(justify_self),
+        "place-self" => fields!(align_self, justify_self),
+        "justify-content" => fields!(justify_content),
+        "align-content" => fields!(align_content),
+        "place-content" => fields!(align_content, justify_content),
+        "gap" | "grid-gap" => fields!(row_gap, column_gap),
+        "column-gap" | "grid-column-gap" => fields!(column_gap),
+        "row-gap" | "grid-row-gap" => fields!(row_gap),
+        "grid-auto-flow" => fields!(grid_auto_flow_column, grid_auto_flow_dense),
+        "grid-auto-rows" => fields!(grid_auto_rows),
+        "grid-auto-columns" => fields!(grid_auto_columns),
+        "grid-template" => fields!(
+            grid_template_columns,
+            grid_col_line_names,
+            grid_auto_fit_min,
+            grid_template_rows,
+            grid_row_line_names,
+            grid_template_areas
+        ),
+        "grid" => fields!(
+            grid_template_columns,
+            grid_col_line_names,
+            grid_auto_fit_min,
+            grid_template_rows,
+            grid_row_line_names,
+            grid_template_areas,
+            grid_auto_flow_column,
+            grid_auto_flow_dense,
+            grid_auto_rows,
+            grid_auto_columns
+        ),
+        "grid-template-columns" => fields!(
+            grid_template_columns,
+            grid_col_line_names,
+            grid_auto_fit_min
+        ),
+        "grid-template-rows" => fields!(grid_template_rows, grid_row_line_names),
+        "grid-template-areas" => fields!(grid_template_areas),
+        "grid-area" => fields!(grid_column, grid_row),
+        "grid-row" => fields!(grid_row),
+        "grid-column" => fields!(grid_column),
+        "grid-row-start" => st.grid_row.start = from.grid_row.start.clone(),
+        "grid-row-end" => st.grid_row.end = from.grid_row.end.clone(),
+        "grid-column-start" => st.grid_column.start = from.grid_column.start.clone(),
+        "grid-column-end" => st.grid_column.end = from.grid_column.end.clone(),
+        "list-style-type" | "list-style" => fields!(list_style_type),
+        "caption-side" => fields!(caption_bottom),
+        "border-spacing" => fields!(border_spacing, border_spacing_y),
+        "border-collapse" => fields!(border_collapse),
+        "table-layout" => fields!(table_fixed),
+        "cursor" => fields!(cursor_pointer, cursor),
+        "pointer-events" => fields!(pointer_events_none),
+        "outline" | "outline-style" => fields!(outline_none),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Display, InteractionState, LengthVal, MediaViewport, compute_styles, parse_stylesheet,
+    };
+    use ferrum_html::parse_html;
+    #[test]
+    fn an_inner_background_follows_each_parent_corner() {
+        let doc = parse_html("<section><div id=inner></div><div id=sibling></div></section>");
+        let sheet = parse_stylesheet(
+            r#"
+            section { display:flex; border-radius:26px; border-bottom-left-radius:0; border-bottom-right-radius:4px;
+                      background:#373737; width:20em; padding:2px 4px; }
+            #inner { display:inherit; border-radius: inherit; border-top-left-radius:initial;
+                     background:inherit; padding:inherit; width:inherit; }
+        "#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 900.,
+                height: 600.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let inner = &styles[&doc.get_element_by_id("inner").unwrap()];
+        let section = &styles[&doc.nodes[doc.get_element_by_id("inner").unwrap().0]
+            .parent
+            .unwrap()];
+        let sibling = &styles[&doc.get_element_by_id("sibling").unwrap()];
+        assert_eq!(inner.border_radius, [0., 26., 4., 0.]);
+        assert_eq!(section.border_radius, [26., 26., 4., 0.]);
+        assert_eq!(sibling.border_radius, [0.; 4]);
+        assert_eq!(inner.background_color, section.background_color);
+        assert_eq!(inner.width, section.width);
+        assert_eq!(inner.display, Display::Flex);
+        assert_eq!(inner.padding_right, LengthVal::Px(4.));
+    }
+    #[test]
+    fn unset_restores_inherited_and_initial_values_but_all_preserves_variables() {
+        let doc = parse_html("<section><div id=a></div><div id=b></div></section>");
+        let sheet = parse_stylesheet(
+            r#"
+            section { font-size:24px; color:red; }
+            div {display:block; font-size:10px; color:green; opacity:.5; width:50%; border-radius:18px; --unit:2em}
+            #a {color:unset; opacity:unset; border-top-right-radius:unset; font-size:unset; height:var(--unit)}
+            #b {all:unset; height:var(--unit)}
+        "#,
+        );
+        let styles = compute_styles(
+            &doc,
+            &[sheet],
+            MediaViewport {
+                width: 900.,
+                height: 600.,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let a = &styles[&doc.get_element_by_id("a").unwrap()];
+        let b = &styles[&doc.get_element_by_id("b").unwrap()];
+        assert_eq!(a.opacity, 1.);
+        assert_eq!(a.border_radius, [18., 0., 18., 18.]);
+        assert_eq!(a.color, crate::CssColor::rgb(255, 0, 0));
+        assert_eq!(a.height, LengthVal::Px(48.));
+        assert_eq!(b.height, a.height);
+        assert_eq!(b.color, a.color);
+        assert_eq!(b.width, LengthVal::Auto);
+        assert_eq!(b.border_radius, [0.; 4]);
+        assert_eq!(b.display, Display::Inline);
+    }
+}

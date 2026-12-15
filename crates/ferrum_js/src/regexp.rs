@@ -1,24 +1,81 @@
 //! Scratch-built ECMAScript (ES3/ES5+) Regular Expression Parser & Backtracking Matcher.
 //!
-//! Supports full ECMA-262 syntax validation (empty classes `[]`, unmatched `)` SyntaxError),
+//! Includes syntax validation (empty classes `[]`, unmatched `)` SyntaxError),
 //! capturing/non-capturing groups, positive/negative lookaheads `(?=...)`/`(?!...)`,
 //! forward & unmatched backreferences (`\1`..`\99`), NUL (`\0`) & octal escapes,
 //! character classes `[a-z\d\s\W]`, anchors `^ $ \b \B`, greedy/lazy quantifiers,
 //! and bounded backtracking to prevent ReDoS hangs.
 
+mod machine;
+mod properties;
+
+// Use the same Unicode version for source identifiers and named captures.
+pub(crate) fn identifier_char(ch: char, first: bool) -> bool {
+    use std::sync::LazyLock;
+    static START: LazyLock<properties::Property> =
+        LazyLock::new(|| properties::Property::parse("ID_Start").unwrap());
+    static CONTINUE: LazyLock<properties::Property> =
+        LazyLock::new(|| properties::Property::parse("ID_Continue").unwrap());
+    matches!(ch, '$' | '_') || if first {
+        START.contains(ch)
+    } else {
+        CONTINUE.contains(ch) || matches!(ch, '\u{200c}' | '\u{200d}')
+    }
+}
+pub(crate) fn soft_dotted(c:char)->bool {
+    static SET:std::sync::OnceLock<properties::Property>=std::sync::OnceLock::new();
+    SET.get_or_init(||properties::Property::parse("Soft_Dotted").unwrap()).contains(c)
+}
+mod sets;
+use crate::value::JsString;
+
 #[derive(Debug, Clone)]
-pub struct RegexMatch {
+pub struct RegexMatch<S = String> {
     pub start_byte: usize,
     pub end_byte: usize,
+    pub start: usize,
+    pub end: usize,
+    pub indices: Vec<Option<(usize, usize)>>,
     /// `captures[0]` is the full match; `captures[1..]` are capturing groups `1..=N`.
-    pub captures: Vec<Option<String>>,
+    pub captures: Vec<Option<S>>,
+}
+
+/// Parsed literal metadata is immutable. Every evaluation still creates
+/// a distinct RegExp object with its own mutable lastIndex.
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    pub(crate) source: String,
+    pub(crate) flags: String,
+    pub(crate) code: CompiledRegex,
+}
+impl Pattern {
+    pub(crate) fn new(source: String, flags: String) -> Result<std::sync::Arc<Self>, String> {
+        let code = CompiledRegex::compile(&source, &flags)?;
+        let flags = "dgimsuvy".chars().filter(|c| flags.contains(*c)).collect();
+        Ok(std::sync::Arc::new(Self {
+            source,
+            flags,
+            code,
+        }))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct CompiledRegex {
-    root: Node,
+    program: machine::Program,
+    sticky: bool,
+    unicode: bool,
     num_captures: usize,
+    pub(crate) names: Vec<(String, usize)>,
+    pub(crate) indices: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mode {
+    dot_all: bool,
     ignore_case: bool,
+    unicode: bool,
+    sets: bool,
     multiline: bool,
 }
 
@@ -38,7 +95,12 @@ enum Node {
         index: Option<usize>, // Some(1..=N) for capturing, None for (?:...)
         inner: Box<Node>,
     },
+    Modified {
+        mode: Mode,
+        inner: Box<Node>,
+    },
     Lookahead {
+        behind: bool,
         positive: bool,
         inner: Box<Node>,
         cap_start: usize,
@@ -50,31 +112,92 @@ enum Node {
         negated: bool,
     },
     Dot,
-    Literal(char),
+    Literal(u32),
     CharClass {
         negated: bool,
         items: Vec<ClassItem>,
     },
-    BackRef(usize),
+    Words(Vec<Vec<char>>),
+    Named(String),
+    BackRef(Box<[usize]>),
 }
 
 #[derive(Debug, Clone)]
 enum ClassItem {
-    Char(char),
-    Range(char, char),
+    Char(u32),
+    Range(u32, u32),
     Digit(bool),
     Word(bool),
     Space(bool),
+    Singles(Box<[char]>),
+    Expression(std::sync::Arc<sets::Expression>),
+    Property(properties::Property, bool),
 }
 
 impl CompiledRegex {
     pub fn compile(pattern: &str, flags: &str) -> Result<Self, String> {
-        let chars: Vec<char> = pattern.chars().collect();
-        let total_captures = count_capturing_groups(&chars);
+        if pattern.len() > 262_144 {
+            return Err("SyntaxError: Regular expression exceeds the size limit".into());
+        }
+        for (i, c) in flags.char_indices() {
+            if !"dgimsuyv".contains(c)
+                || flags[..i].contains(c)
+                || flags.contains('u') && flags.contains('v')
+            {
+                return Err("SyntaxError: Invalid regular expression flags".into());
+            }
+        }
+        // In non-Unicode patterns, two code units form two atoms. Expanding
+        // literals to fixed-width escapes preserves quantifier binding.
+        let expanded;
+        let source = if !flags.contains(['u', 'v']) && pattern.chars().any(|c| c.len_utf16() == 2) {
+            use std::fmt::Write;
+            let mut out = String::with_capacity(pattern.len());
+            let mut escaped = false;
+            for c in pattern.chars() {
+                if c.len_utf16() == 2 {
+                    if escaped {
+                        out.pop();
+                    }
+                    for u in c.encode_utf16(&mut [0; 2]) {
+                        let _ = write!(out, "\\u{u:04x}");
+                    }
+                } else {
+                    out.push(c)
+                }
+                escaped = !escaped && c == '\\';
+            }
+            expanded = out;
+            expanded.as_str()
+        } else {
+            pattern
+        };
+        let chars: Vec<char> = source.chars().collect();
+        let (total_captures, named) = count_capturing_groups(&chars);
+        if total_captures > 1024 {
+            return Err("SyntaxError: Too many capture groups".into());
+        }
+        let unicode = flags.contains(['u', 'v']);
+        let sets = flags.contains('v');
+        let mode = Mode {
+            dot_all: flags.contains('s'),
+            multiline: flags.contains('m'),
+            ignore_case: flags.contains('i'),
+            unicode,
+            sets,
+        };
         let mut parser = RegexParser {
+            mode,
+            named,
+            names: Vec::new(),
+            active_names: Vec::new(),
+            unicode,
+            sets,
+            depth: 0,
             chars: &chars,
             pos: 0,
             next_capture: 1,
+            expansion: 1024 * 1024,
             total_captures,
         };
         let root = parser.parse_alt()?;
@@ -85,69 +208,94 @@ impl CompiledRegex {
             ));
         }
         Ok(Self {
-            root,
+            program: machine::Program::new(&root, parser.next_capture, mode, false, &parser.names)?,
+            sticky: flags.contains('y'),
+            unicode,
             num_captures: parser.next_capture - 1,
-            ignore_case: flags.contains('i'),
-            multiline: flags.contains('m'),
+            names: parser.names,
+            indices: flags.contains('d'),
         })
     }
 
     pub fn exec(&self, text: &str, start_byte: usize) -> Option<RegexMatch> {
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        let start_char = chars
-            .iter()
-            .position(|&(b, _)| b >= start_byte)
-            .unwrap_or(chars.len());
-        let text_chars: Vec<char> = chars.iter().map(|&(_, c)| c).collect();
-
-        for pos in start_char..=text_chars.len() {
-            let mut caps: Vec<Option<(usize, usize)>> = vec![None; self.num_captures + 1];
-            let mut steps = 0usize;
-            if let Some(end_pos) = self.match_node(&self.root, &text_chars, pos, &mut caps, &mut steps) {
-                let b_start = char_to_byte(&chars, text.len(), pos);
-                let b_end = char_to_byte(&chars, text.len(), end_pos);
-                let mut out_caps = Vec::with_capacity(self.num_captures + 1);
-                out_caps.push(Some(text[b_start..b_end].to_owned()));
-                for c in caps.iter().skip(1) {
-                    out_caps.push(c.map(|(cs, ce)| {
-                        let bs = char_to_byte(&chars, text.len(), cs);
-                        let be = char_to_byte(&chars, text.len(), ce);
-                        text[bs..be].to_owned()
-                    }));
-                }
-                return Some(RegexMatch {
-                    start_byte: b_start,
-                    end_byte: b_end,
-                    captures: out_caps,
-                });
-            }
-        }
-        None
+        self.search(text, None, start_byte, false, self.sticky, |s| {
+            s.to_string()
+        })
+        .into_iter()
+        .next()
     }
-
     pub fn find_all(&self, text: &str) -> Vec<RegexMatch> {
-        let mut out = Vec::new();
-        let mut offset = 0usize;
-        while offset <= text.len() {
-            let Some(m) = self.exec(text, offset) else {
-                break;
-            };
-            let next_off = if m.end_byte > m.start_byte {
-                m.end_byte
-            } else {
-                // Zero-width match: advance by one char to avoid infinite loop
-                match text[m.end_byte..].chars().next() {
-                    Some(ch) => m.end_byte + ch.len_utf8(),
-                    None => text.len() + 1,
+        self.search(text, None, 0, true, self.sticky, |s| s.to_string())
+    }
+    pub(crate) fn matches(
+        &self,
+        text: &JsString,
+        start: usize,
+        all: bool,
+        split: bool,
+    ) -> Vec<RegexMatch<JsString>> {
+        self.search(text, Some(text), start, all, self.sticky && !split, |s| s)
+    }
+    fn search<S>(
+        &self,
+        text: &str,
+        js: Option<&JsString>,
+        offset: usize,
+        global: bool,
+        sticky: bool,
+        capture: impl Fn(JsString) -> S,
+    ) -> Vec<RegexMatch<S>> {
+        let mut results = Vec::new();
+        if offset > js.map_or(text.len(), JsString::utf16_len) || text.len() > 16 * 1024 * 1024 {
+            return results;
+        }
+        let raw = js.and_then(JsString::raw_units);
+        let chars = Input::new(text, raw, self.unicode);
+        let mut pos = chars.position(offset, js.is_some());
+        let mut matcher = machine::Matcher {
+            text: &chars,
+            remaining: (chars.len() * 96).clamp(500_000, 16_000_000),
+        };
+        let mut size = 0usize;
+        while pos <= chars.len() && results.len() < 100_000 {
+            match matcher.run(&self.program, pos, &[], 0) {
+                Ok(Some((end, mut caps))) => {
+                    let (start_byte, start) = chars.offsets(pos);
+                    let (end_byte, finish) = chars.offsets(end);
+                    let mut indices = Vec::new();
+                    caps[0] = Some((pos, end));
+                    let mut captures = Vec::with_capacity(self.num_captures + 1);
+                    for reg in &caps[..=self.num_captures] {
+                        let substr = reg.map(|(a, b)| chars.slice(text, raw, a, b));
+                        if self.indices {
+                            indices
+                                .push(reg.map(|(a, b)| (chars.offsets(a).1, chars.offsets(b).1)));
+                            size += 24;
+                        }
+                        size += 32 + substr.as_ref().map_or(0, |s| s.len());
+                        if size > 64 * 1024 * 1024 {
+                            return results;
+                        }
+                        captures.push(substr.map(&capture));
+                    }
+                    results.push(RegexMatch {
+                        start_byte,
+                        start,
+                        end: finish,
+                        indices,
+                        end_byte,
+                        captures,
+                    });
+                    if !global {
+                        break;
+                    }
+                    pos = end.max(pos + 1);
                 }
-            };
-            out.push(m);
-            offset = next_off;
-            if out.len() >= 100_000 {
-                break;
+                Ok(None) if !sticky => pos += 1,
+                _ => break,
             }
         }
-        out
+        results
     }
 
     pub fn replace(&self, text: &str, rep: &str, global: bool) -> String {
@@ -169,338 +317,146 @@ impl CompiledRegex {
         out.push_str(&text[last..]);
         out
     }
-
-    fn match_node(
-        &self,
-        node: &Node,
-        text: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        self.match_with_cont(node, &[], text, pos, caps, steps)
-    }
-
-    fn match_seq(
-        &self,
-        nodes: &[Node],
-        text: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        let Some((first, rest)) = nodes.split_first() else {
-            return Some(pos);
-        };
-        self.match_with_cont(first, rest, text, pos, caps, steps)
-    }
-
-    fn match_with_cont(
-        &self,
-        node: &Node,
-        cont: &[Node],
-        text: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        *steps += 1;
-        if *steps > 200_000 {
-            return None;
-        }
-
-        match node {
-            Node::Alt(branches) => {
-                for b in branches {
-                    let saved = caps.clone();
-                    if let Some(end) = self.match_with_cont(b, cont, text, pos, caps, steps) {
-                        return Some(end);
-                    }
-                    *caps = saved;
-                }
-                None
-            }
-            Node::Seq(items) => {
-                if items.is_empty() {
-                    return self.match_seq(cont, text, pos, caps, steps);
-                }
-                let mut combined = Vec::with_capacity(items.len() + cont.len());
-                combined.extend_from_slice(items);
-                combined.extend_from_slice(cont);
-                self.match_seq(&combined, text, pos, caps, steps)
-            }
-            Node::Group { index, inner } => {
-                if let Some(cap_idx) = *index {
-                    // Try matching inner, recording capture, then continuation.
-                    // For simple backtracking inside groups with alternations/quantifiers:
-                    self.match_group_capture(inner, cap_idx, cont, text, pos, caps, steps)
-                } else {
-                    self.match_with_cont(inner, cont, text, pos, caps, steps)
-                }
-            }
-            Node::Quant {
-                inner,
-                min,
-                max,
-                lazy,
-                cap_start,
-                cap_end,
-            } => self.match_quant(
-                inner, *min, *max, *lazy, *cap_start, *cap_end, 0, cont, text, pos, caps, steps,
-            ),
-            Node::Lookahead {
-                positive,
-                inner,
-                cap_start,
-                cap_end,
-            } => {
-                let saved = caps.clone();
-                let matched = self.match_node(inner, text, pos, caps, steps).is_some();
-                if *positive {
-                    if matched {
-                        self.match_seq(cont, text, pos, caps, steps)
-                    } else {
-                        *caps = saved;
-                        None
-                    }
-                } else {
-                    // Negative lookahead NEVER keeps captures made during speculative test
-                    *caps = saved;
-                    for c in *cap_start..*cap_end {
-                        if c < caps.len() {
-                            caps[c] = None;
-                        }
-                    }
-                    if !matched {
-                        self.match_seq(cont, text, pos, caps, steps)
-                    } else {
-                        None
-                    }
-                }
-            }
-            Node::AnchorStart => {
-                let ok = pos == 0 || (self.multiline && pos > 0 && is_line_terminator(text[pos - 1]));
-                if ok {
-                    self.match_seq(cont, text, pos, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::AnchorEnd => {
-                let ok = pos == text.len()
-                    || (self.multiline && pos < text.len() && is_line_terminator(text[pos]));
-                if ok {
-                    self.match_seq(cont, text, pos, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::WordBoundary { negated } => {
-                let left_w = pos > 0 && is_word_char(text[pos - 1]);
-                let right_w = pos < text.len() && is_word_char(text[pos]);
-                let is_b = left_w != right_w;
-                if is_b != *negated {
-                    self.match_seq(cont, text, pos, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::Dot => {
-                if pos < text.len() && !is_line_terminator(text[pos]) {
-                    self.match_seq(cont, text, pos + 1, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::Literal(ch) => {
-                if pos < text.len() && chars_eq(text[pos], *ch, self.ignore_case) {
-                    self.match_seq(cont, text, pos + 1, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::CharClass { negated, items } => {
-                if pos >= text.len() {
-                    return None;
-                }
-                let ch = text[pos];
-                let hit = items.iter().any(|it| class_item_matches(it, ch, self.ignore_case));
-                if hit != *negated {
-                    self.match_seq(cont, text, pos + 1, caps, steps)
-                } else {
-                    None
-                }
-            }
-            Node::BackRef(idx) => {
-                let Some((cs, ce)) = caps.get(*idx).copied().flatten() else {
-                    // Per ECMA-262 15.10.2.9, unmatched/forward backref matches empty string
-                    return self.match_seq(cont, text, pos, caps, steps);
-                };
-                let len = ce - cs;
-                if pos + len > text.len() {
-                    return None;
-                }
-                for k in 0..len {
-                    if !chars_eq(text[pos + k], text[cs + k], self.ignore_case) {
-                        return None;
-                    }
-                }
-                self.match_seq(cont, text, pos + len, caps, steps)
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn match_group_capture(
-        &self,
-        inner: &Node,
-        cap_idx: usize,
-        cont: &[Node],
-        text: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        match inner {
-            Node::Alt(branches) => {
-                for b in branches {
-                    let saved = caps.clone();
-                    if let Some(end) =
-                        self.match_group_capture(b, cap_idx, cont, text, pos, caps, steps)
-                    {
-                        return Some(end);
-                    }
-                    *caps = saved;
-                }
-                None
-            }
-            _ => {
-                let saved = caps.clone();
-                if let Some(inner_end) = self.match_node(inner, text, pos, caps, steps) {
-                    if cap_idx < caps.len() {
-                        caps[cap_idx] = Some((pos, inner_end));
-                    }
-                    if let Some(final_end) = self.match_seq(cont, text, inner_end, caps, steps) {
-                        return Some(final_end);
-                    }
-                }
-                *caps = saved;
-                None
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn match_quant(
-        &self,
-        inner: &Node,
-        min: usize,
-        max: Option<usize>,
-        lazy: bool,
-        cap_start: usize,
-        cap_end: usize,
-        count: usize,
-        cont: &[Node],
-        text: &[char],
-        pos: usize,
-        caps: &mut Vec<Option<(usize, usize)>>,
-        steps: &mut usize,
-    ) -> Option<usize> {
-        *steps += 1;
-        if *steps > 200_000 {
-            return None;
-        }
-        let can_more = max.map(|m| count < m).unwrap_or(true);
-        let can_stop = count >= min;
-
-        if lazy && can_stop {
-            let saved = caps.clone();
-            if let Some(end) = self.match_seq(cont, text, pos, caps, steps) {
-                return Some(end);
-            }
-            *caps = saved;
-        }
-
-        if can_more {
-            let saved = caps.clone();
-            // Reset inner captures on each repetition per ECMA-262 15.10.2.5
-            for c in cap_start..cap_end {
-                if c < caps.len() {
-                    caps[c] = None;
-                }
-            }
-            if let Some(next_pos) = self.match_node(inner, text, pos, caps, steps) {
-                // Guard against zero-width repetition infinite loop once past `min`
-                if next_pos > pos || count < min {
-                    if let Some(end) = self.match_quant(
-                        inner,
-                        min,
-                        max,
-                        lazy,
-                        cap_start,
-                        cap_end,
-                        count + 1,
-                        cont,
-                        text,
-                        next_pos,
-                        caps,
-                        steps,
-                    ) {
-                        return Some(end);
-                    }
-                }
-            }
-            *caps = saved;
-        }
-
-        if !lazy && can_stop {
-            return self.match_seq(cont, text, pos, caps, steps);
-        }
-
-        None
-    }
 }
 
-fn char_to_byte(chars: &[(usize, char)], total_bytes: usize, char_idx: usize) -> usize {
-    chars.get(char_idx).map(|&(b, _)| b).unwrap_or(total_bytes)
+// Most patterns run on ASCII URLs, property names or short identifiers.
+// In that case byte, code-point and JS UTF-16 offsets coincide. Borrow the
+// original bytes and do not allocate a character vector on every test.
+enum Input<'a> {
+    Ascii(&'a [u8]),
+    Mapped(Vec<(u32, u32, u32)>, usize, usize),
 }
-
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn is_js_whitespace(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\u{000B}' | '\u{000C}' | '\u{00A0}' | '\u{FEFF}')
-}
-
-fn chars_eq(a: char, b: char, ci: bool) -> bool {
-    if ci {
-        a.to_ascii_lowercase() == b.to_ascii_lowercase()
-    } else {
-        a == b
-    }
-}
-
-fn class_item_matches(item: &ClassItem, ch: char, ci: bool) -> bool {
-    match *item {
-        ClassItem::Char(c) => chars_eq(ch, c, ci),
-        ClassItem::Range(lo, hi) => {
-            if ci {
-                let lc = ch.to_ascii_lowercase();
-                let llo = lo.to_ascii_lowercase();
-                let lhi = hi.to_ascii_lowercase();
-                (lc >= llo && lc <= lhi) || (ch >= lo && ch <= hi)
+impl<'a> Input<'a> {
+    fn new(text: &'a str, raw: Option<&[u16]>, unicode: bool) -> Self {
+        if text.is_ascii() {
+            return Self::Ascii(text.as_bytes());
+        }
+        let mut u = 0usize;
+        let mut chars = Vec::with_capacity(text.chars().count());
+        for (b, c) in text.char_indices() {
+            if !unicode && c.len_utf16() == 2 {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    chars.push((b as u32, *unit as u32, u as u32));
+                    u += 1;
+                }
             } else {
-                ch >= lo && ch <= hi
+                let value = if c == char::REPLACEMENT_CHARACTER {
+                    raw.map_or(c as u32, |units| units[u] as u32)
+                } else {
+                    c as u32
+                };
+                chars.push((b as u32, value, u as u32));
+                u += c.len_utf16()
             }
         }
-        ClassItem::Digit(neg) => ch.is_ascii_digit() != neg,
-        ClassItem::Word(neg) => is_word_char(ch) != neg,
-        ClassItem::Space(neg) => is_js_whitespace(ch) != neg,
+        Self::Mapped(chars, text.len(), u)
+    }
+    fn slice(&self, text: &str, raw: Option<&[u16]>, from: usize, to: usize) -> JsString {
+        let (a, i) = self.offsets(from);
+        let (b, j) = self.offsets(to);
+        if let Some(units) = raw {
+            return JsString::from_units(&units[i..j]);
+        }
+        if from < to
+            && ((from > 0 && self.offsets(from - 1).0 == a)
+                || (to < self.len() && self.offsets(to - 1).0 == b))
+        {
+            // Only a non-Unicode match can split a valid surrogate pair.
+            // These programs read exactly one UTF-16 unit at each step.
+            let units = (from..to).map(|k| self.at(k) as u16).collect::<Vec<_>>();
+            return JsString::from_units(&units);
+        }
+        JsString::from(&text[a..b])
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Ascii(b) => b.len(),
+            Self::Mapped(v, ..) => v.len(),
+        }
+    }
+    fn at(&self, i: usize) -> u32 {
+        match self {
+            Self::Ascii(b) => b[i] as u32,
+            Self::Mapped(v, ..) => v[i].1,
+        }
+    }
+    fn offsets(&self, i: usize) -> (usize, usize) {
+        match self {
+            Self::Ascii(_) => (i, i),
+            Self::Mapped(v, b, u) => v.get(i).map_or((*b, *u), |x| (x.0 as usize, x.2 as usize)),
+        }
+    }
+    fn position(&self, index: usize, by_unit: bool) -> usize {
+        match self {
+            Self::Ascii(_) => index,
+            Self::Mapped(v, ..) if by_unit => {
+                let pos = v.partition_point(|x| x.2 < index as u32);
+                if v.get(pos).is_some_and(|x| x.2 > index as u32)
+                    || pos == v.len() && index < self.offsets(pos).1
+                {
+                    pos.saturating_sub(1)
+                } else {
+                    pos
+                }
+            }
+            Self::Mapped(v, ..) => v.partition_point(|x| x.0 < index as u32),
+        }
+    }
+}
+fn is_line_terminator(c: u32) -> bool {
+    matches!(c, 10 | 13 | 0x2028 | 0x2029)
+}
+fn is_word_char(c: u32, re: &Mode) -> bool {
+    (c < 128 && ((c as u8).is_ascii_alphanumeric() || c == 95))
+        || (re.unicode && re.ignore_case && matches!(c, 0x17f | 0x212a))
+}
+
+pub(crate) fn is_js_whitespace(c: char) -> bool {
+    (c != '\u{85}' && c.is_whitespace()) || c == '\u{FEFF}'
+}
+fn chars_eq(a: u32, b: u32, re: &Mode) -> bool {
+    a == b
+        || re.ignore_case
+            && if a < 128 && b < 128 {
+                (a as u8).eq_ignore_ascii_case(&(b as u8))
+            } else {
+                char::from_u32(a)
+                    .is_some_and(|ch| properties::folded(ch, re.unicode, |v| v as u32 == b))
+            }
+}
+fn class_item_matches(item: &ClassItem, ch: u32, re: &Mode) -> bool {
+    match *item {
+        ClassItem::Char(c) => chars_eq(ch, c, re),
+        ClassItem::Range(lo, hi) => {
+            if re.ignore_case
+                && let Some(c) = char::from_u32(ch)
+            {
+                properties::folded(c, re.unicode, |v| (lo..=hi).contains(&(v as u32)))
+            } else {
+                (lo..=hi).contains(&ch)
+            }
+        }
+        ClassItem::Expression(ref set) => set.test(ch, re),
+        ClassItem::Singles(ref chars) => {
+            char::from_u32(ch).is_some_and(|c| chars.binary_search(&sets::canonical(c, re)).is_ok())
+        }
+        ClassItem::Property(p, neg) => {
+            if re.ignore_case
+                && let Some(c) = char::from_u32(ch)
+            {
+                // /iu complements before canonicalization, /iv after.
+                if re.sets {
+                    properties::folded(c, true, |v| p.contains(v)) != neg
+                } else {
+                    properties::folded(c, true, |v| p.contains(v) != neg)
+                }
+            } else {
+                p.contains_point(ch) != neg
+            }
+        }
+        ClassItem::Digit(neg) => (48..=57).contains(&ch) != neg,
+        ClassItem::Word(neg) => is_word_char(ch, re) != neg,
+        ClassItem::Space(neg) => char::from_u32(ch).is_some_and(is_js_whitespace) != neg,
     }
 }
 
@@ -547,7 +503,8 @@ fn expand_replacement(rep: &str, text: &str, m: &RegexMatch, out: &mut String) {
     }
 }
 
-fn count_capturing_groups(chars: &[char]) -> usize {
+fn count_capturing_groups(chars: &[char]) -> (usize, bool) {
+    let mut named = false;
     let mut count = 0usize;
     let mut in_class = false;
     let mut i = 0usize;
@@ -562,19 +519,32 @@ fn count_capturing_groups(chars: &[char]) -> usize {
             '(' if !in_class => {
                 if !(i + 1 < chars.len() && chars[i + 1] == '?') {
                     count += 1;
+                } else if chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=' | '!'))
+                {
+                    count += 1;
+                    named = true;
                 }
             }
             _ => {}
         }
         i += 1;
     }
-    count
+    (count, named)
 }
 
 struct RegexParser<'a> {
+    mode: Mode,
+    named: bool,
+    names: Vec<(String, usize)>,
+    active_names: Vec<usize>,
+    unicode: bool,
+    sets: bool,
     chars: &'a [char],
     pos: usize,
     next_capture: usize,
+    expansion: usize,
+    depth: usize,
     total_captures: usize,
 }
 
@@ -590,11 +560,23 @@ impl<'a> RegexParser<'a> {
     }
 
     fn parse_alt(&mut self) -> Result<Node, String> {
+        if self.depth >= 512 || ferrum_platform::stack_is_low() {
+            return Err("SyntaxError: Regular expression nesting limit".into());
+        }
+        self.depth += 1;
+        let initial = self.active_names.len();
+        let before = self.names.len();
         let mut branches = vec![self.parse_seq()?];
         while self.peek() == Some('|') {
             self.bump();
+            self.active_names.truncate(initial);
             branches.push(self.parse_seq()?);
         }
+        // A name may appear in distinct disjunction branches, provided
+        // they cannot both participate in one match.
+        self.active_names.truncate(initial);
+        self.active_names.extend(before..self.names.len());
+        self.depth -= 1;
         if branches.len() == 1 {
             Ok(branches.pop().unwrap())
         } else {
@@ -629,73 +611,146 @@ impl<'a> RegexParser<'a> {
             '^' => Ok(Node::AnchorStart),
             '$' => Ok(Node::AnchorEnd),
             '.' => Ok(Node::Dot),
+            '{' if {
+                let save = self.pos;
+                let is_range = self.try_parse_brace_quant().is_some();
+                self.pos = save;
+                is_range
+            } =>
+            {
+                Err("SyntaxError: Nothing to repeat".into())
+            }
             '*' | '+' | '?' => Err(format!(
                 "SyntaxError: Nothing to repeat before '{c}' in regular expression"
             )),
-            '(' => {
-                if self.peek() == Some('?') {
-                    self.bump();
-                    match self.bump() {
-                        Some(':') => {
-                            let inner = self.parse_alt()?;
-                            if self.bump() != Some(')') {
-                                return Err(String::from("SyntaxError: Unterminated group"));
-                            }
-                            Ok(Node::Group {
-                                index: None,
-                                inner: Box::new(inner),
-                            })
-                        }
-                        Some('=') => {
-                            let cap_start = self.next_capture;
-                            let inner = self.parse_alt()?;
-                            let cap_end = self.next_capture;
-                            if self.bump() != Some(')') {
-                                return Err(String::from("SyntaxError: Unterminated lookahead"));
-                            }
-                            Ok(Node::Lookahead {
-                                positive: true,
-                                inner: Box::new(inner),
-                                cap_start,
-                                cap_end,
-                            })
-                        }
-                        Some('!') => {
-                            let cap_start = self.next_capture;
-                            let inner = self.parse_alt()?;
-                            let cap_end = self.next_capture;
-                            if self.bump() != Some(')') {
-                                return Err(String::from("SyntaxError: Unterminated lookahead"));
-                            }
-                            Ok(Node::Lookahead {
-                                positive: false,
-                                inner: Box::new(inner),
-                                cap_start,
-                                cap_end,
-                            })
-                        }
-                        _ => Err(String::from("SyntaxError: Invalid group in regular expression")),
-                    }
-                } else {
-                    let idx = self.next_capture;
-                    self.next_capture += 1;
-                    let inner = self.parse_alt()?;
-                    if self.bump() != Some(')') {
-                        return Err(String::from("SyntaxError: Unterminated capturing group"));
-                    }
-                    Ok(Node::Group {
-                        index: Some(idx),
-                        inner: Box::new(inner),
-                    })
-                }
-            }
+            '(' => self.parse_group(),
             '[' => self.parse_char_class(),
             '\\' => self.parse_escape_atom(),
-            other => Ok(Node::Literal(other)),
+            ']' | '{' | '}' if self.unicode => {
+                Err("SyntaxError: invalid regular expression punctuation".into())
+            }
+            other => Ok(Node::Literal(other as u32)),
         }
     }
 
+    fn group_name(&mut self) -> Result<String, String> {
+        const BAD: &str = "SyntaxError: Invalid capture group name";
+        let mut name = String::new();
+        loop {
+            let c = match self.bump() {
+                Some('>') if !name.is_empty() => return Ok(name),
+                Some('\\') if self.bump() == Some('u') => {
+                    let save = std::mem::replace(&mut self.unicode, true);
+                    let value = self
+                        .parse_unicode_escape()
+                        .and_then(char::from_u32)
+                        .ok_or(BAD)?;
+                    self.unicode = save;
+                    value
+                }
+                Some(c) => c,
+                _ => return Err(BAD.into()),
+            };
+            if !identifier_char(c, name.is_empty()) {
+                return Err(BAD.into());
+            }
+            name.push(c);
+        }
+    }
+    fn parse_group(&mut self) -> Result<Node, String> {
+        let mut name = None;
+        let mut capture = true;
+        let mut assertion = None;
+        let original = self.mode;
+        let mut modified = false;
+        let cap_start = self.next_capture;
+        if self.peek() == Some('?') {
+            self.bump();
+            capture = false;
+            match self.peek() {
+                Some(':') => {
+                    self.bump();
+                }
+                Some('=' | '!') => assertion = Some((self.bump() == Some('='), false)),
+                Some('<') => {
+                    self.bump();
+                    if matches!(self.peek(), Some('=' | '!')) {
+                        assertion = Some((self.bump() == Some('='), true))
+                    } else {
+                        name = Some(self.group_name()?);
+                        capture = true;
+                    }
+                }
+                Some('i' | 'm' | 's' | '-') => {
+                    let mut plus = true;
+                    let mut seen = 0u8;
+
+                    loop {
+                        let (bit, flag) = match self.bump() {
+                            Some('i') => (1, &mut self.mode.ignore_case),
+                            Some('m') => (2, &mut self.mode.multiline),
+                            Some('s') => (4, &mut self.mode.dot_all),
+                            Some('-') if plus => {
+                                plus = false;
+
+                                continue;
+                            }
+                            Some(':') if seen != 0 => break,
+                            _ => {
+                                return Err(
+                                    "SyntaxError: Invalid regular expression modifiers".into()
+                                );
+                            }
+                        };
+                        if seen & bit != 0 {
+                            return Err("SyntaxError: Duplicate regular expression modifier".into());
+                        }
+
+                        seen |= bit;
+                        *flag = plus;
+                    }
+                    modified = true;
+                }
+                _ => return Err("SyntaxError: Invalid group in regular expression".into()),
+            }
+        }
+        if let Some(name) = name {
+            if self.active_names.iter().any(|&i| self.names[i].0 == name) {
+                return Err("SyntaxError: Duplicate capture group name".into());
+            }
+            self.active_names.push(self.names.len());
+            self.names.push((name, self.next_capture));
+        }
+        if capture {
+            self.next_capture += 1;
+        }
+        let inner = Box::new(self.parse_alt()?);
+        if self.bump() != Some(')') {
+            return Err("SyntaxError: Unterminated group".into());
+        }
+        let mode = std::mem::replace(&mut self.mode, original);
+        Ok(if let Some((positive, behind)) = assertion {
+            Node::Lookahead {
+                behind,
+                positive,
+                inner,
+                cap_start,
+                cap_end: self.next_capture,
+            }
+        } else if modified {
+            Node::Modified { mode, inner }
+        } else {
+            Node::Group {
+                index: capture.then_some(cap_start),
+                inner,
+            }
+        })
+    }
+
     fn parse_char_class(&mut self) -> Result<Node, String> {
+        if self.sets {
+            return self.set_class();
+        }
         let negated = if self.peek() == Some('^') {
             self.bump();
             true
@@ -724,11 +779,20 @@ impl<'a> RegexParser<'a> {
                     }
                     items.push(ClassItem::Range(lo, hi));
                 } else {
+                    if self.unicode {
+                        return Err("SyntaxError: invalid character range endpoint".into());
+                    }
                     items.push(ClassItem::Char(lo));
-                    items.push(ClassItem::Char('-'));
+                    items.push(ClassItem::Char('-' as u32));
                     items.push(second);
                 }
             } else {
+                if self.unicode
+                    && self.peek() == Some('-')
+                    && self.chars.get(self.pos + 1) != Some(&']')
+                {
+                    return Err("SyntaxError: invalid character range endpoint".into());
+                }
                 items.push(first);
             }
         }
@@ -742,7 +806,7 @@ impl<'a> RegexParser<'a> {
             .bump()
             .ok_or_else(|| String::from("SyntaxError: Unterminated character class"))?;
         if c != '\\' {
-            return Ok(ClassItem::Char(c));
+            return Ok(ClassItem::Char(c as u32));
         }
         let esc = self
             .bump()
@@ -754,25 +818,14 @@ impl<'a> RegexParser<'a> {
             'W' => Ok(ClassItem::Word(true)),
             's' => Ok(ClassItem::Space(false)),
             'S' => Ok(ClassItem::Space(true)),
-            'b' => Ok(ClassItem::Char('\u{0008}')),
-            'n' => Ok(ClassItem::Char('\n')),
-            'r' => Ok(ClassItem::Char('\r')),
-            't' => Ok(ClassItem::Char('\t')),
-            'f' => Ok(ClassItem::Char('\u{000C}')),
-            'v' => Ok(ClassItem::Char('\u{000B}')),
-            '0' => Ok(ClassItem::Char(self.parse_octal_from('0'))),
-            'x' => Ok(ClassItem::Char(self.parse_hex(2).unwrap_or('x'))),
-            'u' => Ok(ClassItem::Char(self.parse_unicode_escape().unwrap_or('u'))),
-            'p' | 'P' => {
-                let neg = esc == 'P';
-                if self.peek() == Some('{') {
-                    let prop = self.parse_braced_name();
-                    Ok(self.unicode_prop_class_item(&prop, neg))
-                } else {
-                    Ok(ClassItem::Char(esc))
-                }
-            }
-            other => Ok(ClassItem::Char(other)),
+            'b' => Ok(ClassItem::Char('\u{0008}' as u32)),
+            'n' => Ok(ClassItem::Char('\n' as u32)),
+            'r' => Ok(ClassItem::Char('\r' as u32)),
+            't' => Ok(ClassItem::Char('\t' as u32)),
+            'f' => Ok(ClassItem::Char('\u{000C}' as u32)),
+            'v' => Ok(ClassItem::Char('\u{000B}' as u32)),
+            'p' | 'P' if self.unicode => self.property(esc == 'P'),
+            other => self.escaped_char(other, true).map(ClassItem::Char),
         }
     }
 
@@ -807,44 +860,79 @@ impl<'a> RegexParser<'a> {
             }),
             'b' => Ok(Node::WordBoundary { negated: false }),
             'B' => Ok(Node::WordBoundary { negated: true }),
-            'n' => Ok(Node::Literal('\n')),
-            'r' => Ok(Node::Literal('\r')),
-            't' => Ok(Node::Literal('\t')),
-            'f' => Ok(Node::Literal('\u{000C}')),
-            'v' => Ok(Node::Literal('\u{000B}')),
-            '0' => Ok(Node::Literal(self.parse_octal_from('0'))),
+            'n' => Ok(Node::Literal('\n' as u32)),
+            'r' => Ok(Node::Literal('\r' as u32)),
+            't' => Ok(Node::Literal('\t' as u32)),
+            'f' => Ok(Node::Literal('\u{000C}' as u32)),
+            'v' => Ok(Node::Literal('\u{000B}' as u32)),
             '1'..='9' => {
-                let mut num = (esc as u32 - '0' as u32) as usize;
+                let saved = self.pos;
+                let mut num = (esc as u8 - b'0') as usize;
                 while let Some(d) = self.peek().filter(|c| c.is_ascii_digit()) {
-                    let cand = num * 10 + (d as u32 - '0' as u32) as usize;
-                    if cand <= self.total_captures {
-                        num = cand;
-                        self.bump();
-                    } else {
-                        break;
-                    }
+                    num = num
+                        .saturating_mul(10)
+                        .saturating_add((d as u8 - b'0') as usize);
+                    self.bump();
                 }
                 if num <= self.total_captures {
-                    Ok(Node::BackRef(num))
-                } else {
-                    Ok(Node::Literal(char::from_u32(num as u32).unwrap_or('\0')))
+                    return Ok(Node::BackRef(Box::new([num])));
                 }
-            }
-            'x' => Ok(Node::Literal(self.parse_hex(2).unwrap_or('x'))),
-            'u' => Ok(Node::Literal(self.parse_unicode_escape().unwrap_or('u'))),
-            'p' | 'P' => {
-                let neg = esc == 'P';
-                if self.peek() == Some('{') {
-                    let prop = self.parse_braced_name();
-                    Ok(Node::CharClass {
-                        negated: false,
-                        items: vec![self.unicode_prop_class_item(&prop, neg)],
-                    })
-                } else {
-                    Ok(Node::Literal(esc))
+                if self.unicode {
+                    return Err("SyntaxError: invalid regular expression backreference".into());
                 }
+                self.pos = saved;
+                Ok(Node::Literal(
+                    (if esc <= '7' {
+                        self.parse_octal_from(esc)
+                    } else {
+                        esc
+                    }) as u32,
+                ))
             }
-            other => Ok(Node::Literal(other)),
+            'k' if self.unicode || self.named => {
+                if self.bump() != Some('<') {
+                    return Err("SyntaxError: Invalid named reference".into());
+                }
+                Ok(Node::Named(self.group_name()?))
+            }
+            'p' | 'P' if self.sets => self.string_property(esc == 'P'),
+            'p' | 'P' if self.unicode => Ok(Node::CharClass {
+                negated: false,
+                items: vec![self.property(esc == 'P')?],
+            }),
+            other => self.escaped_char(other, false).map(Node::Literal),
+        }
+    }
+
+    fn escaped_char(&mut self, c: char, in_class: bool) -> Result<u32, String> {
+        let escape = match c {
+            '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => Some('\0'),
+            '0'..='7' if !self.unicode => Some(self.parse_octal_from(c)),
+            'c' if self.peek().is_some_and(|v| {
+                v.is_ascii_alphabetic()
+                    || !self.unicode && in_class && (v == '_' || v.is_ascii_digit())
+            }) =>
+            {
+                Some(((self.bump().unwrap() as u8) % 32) as char)
+            }
+            'x' => self.parse_hex(2),
+            'u' => {
+                return self
+                    .parse_unicode_escape()
+                    .or_else(|| (!self.unicode).then_some('u' as u32))
+                    .ok_or_else(|| "SyntaxError: invalid Unicode escape".into());
+            }
+            c if r"^$\.*+?()[]{}|/".contains(c)
+                || in_class && (c == '-' || self.sets && "!#%&,:;<=>@~`".contains(c)) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        };
+        match escape {
+            Some(value) => Ok(value as u32),
+            None if !self.unicode => Ok(c as u32),
+            _ => Err("SyntaxError: invalid regular expression escape".into()),
         }
     }
 
@@ -884,8 +972,8 @@ impl<'a> RegexParser<'a> {
         Some(val)
     }
 
-    fn parse_unicode_escape(&mut self) -> Option<char> {
-        if self.peek() == Some('{') {
+    fn parse_unicode_escape(&mut self) -> Option<u32> {
+        if self.unicode && self.peek() == Some('{') {
             let saved = self.pos;
             self.bump(); // '{'
             let mut val = 0u32;
@@ -894,7 +982,7 @@ impl<'a> RegexParser<'a> {
                 if c == '}' {
                     self.bump();
                     if digits > 0 {
-                        return char::from_u32(val).or(Some('\u{FFFD}'));
+                        return (val <= 0x10ffff).then_some(val);
                     }
                     break;
                 }
@@ -910,7 +998,8 @@ impl<'a> RegexParser<'a> {
             return None;
         }
         let hi = self.parse_hex_u32(4)?;
-        if (0xD800..=0xDBFF).contains(&hi)
+        if self.unicode
+            && (0xD800..=0xDBFF).contains(&hi)
             && self.chars.get(self.pos) == Some(&'\\')
             && self.chars.get(self.pos + 1) == Some(&'u')
         {
@@ -920,39 +1009,37 @@ impl<'a> RegexParser<'a> {
                 && (0xDC00..=0xDFFF).contains(&lo)
             {
                 let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-                if let Some(ch) = char::from_u32(cp) {
-                    return Some(ch);
-                }
+                return Some(cp);
             }
             self.pos = saved;
         }
-        if (0xD800..=0xDFFF).contains(&hi) {
-            // Unpaired UTF-16 surrogate in JS regex: map to adjacent valid scalar preserving range order
-            return Some(if hi <= 0xDBFF { '\u{D7FF}' } else { '\u{E000}' });
-        }
-        char::from_u32(hi)
+        Some(hi)
     }
 
-    fn parse_braced_name(&mut self) -> String {
-        self.bump(); // '{'
-        let mut s = String::new();
-        while let Some(c) = self.bump() {
-            if c == '}' {
-                break;
-            }
-            s.push(c);
+    fn property_name(&mut self) -> Result<String, String> {
+        const INVALID: &str = "SyntaxError: invalid Unicode property";
+        if self.bump() != Some('{') {
+            return Err(INVALID.into());
         }
-        s
+        let start = self.pos;
+        while self
+            .peek()
+            .is_some_and(|v| v.is_ascii_alphanumeric() || matches!(v, '=' | '_'))
+        {
+            self.bump();
+        }
+        let end = self.pos;
+        if end == start || self.bump() != Some('}') {
+            return Err(INVALID.into());
+        }
+        Ok(self.chars[start..end].iter().collect::<String>())
     }
-
-    fn unicode_prop_class_item(&self, prop: &str, negated: bool) -> ClassItem {
-        match prop {
-            "Nd" | "Number" | "N" => ClassItem::Digit(negated),
-            "White_Space" | "Space_Separator" | "Zs" | "Z" => ClassItem::Space(negated),
-            "Alphabetic" | "Letter" | "L" | "Lu" | "Ll" | "Lt" | "Lm" | "Lo" | "ID_Start"
-            | "ID_Continue" => ClassItem::Word(negated),
-            _ => ClassItem::Word(negated),
-        }
+    fn property(&mut self, neg: bool) -> Result<ClassItem, String> {
+        const INVALID: &str = "SyntaxError: invalid Unicode property";
+        let raw = self.property_name()?;
+        properties::Property::parse(&raw)
+            .map(|p| ClassItem::Property(p, neg))
+            .ok_or_else(|| INVALID.into())
     }
 
     fn parse_quantifier(
@@ -986,6 +1073,17 @@ impl<'a> RegexParser<'a> {
             }
             _ => return Ok(atom),
         };
+        if matches!(
+            atom,
+            Node::AnchorStart | Node::AnchorEnd | Node::WordBoundary { .. }
+        ) || matches!(atom, Node::Lookahead { behind: true, .. })
+            || self.unicode && matches!(atom, Node::Lookahead { .. })
+        {
+            return Err("SyntaxError: quantified assertion".into());
+        }
+        if max.is_some_and(|limit| limit < min) {
+            return Err("SyntaxError: Invalid quantifier range".into());
+        }
         let lazy = if self.peek() == Some('?') {
             self.bump();
             true
@@ -1032,5 +1130,165 @@ impl<'a> RegexParser<'a> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn groups_backtrack_over_the_suffix() {
+        let re = CompiledRegex::compile(r"^(open|close) \[(.*?)\] (.+?)( optional)?$", "").unwrap();
+        let m = re.exec("open [panel] /nested/content optional", 0).unwrap();
+        assert_eq!(m.captures[2].as_deref(), Some("panel"));
+        assert_eq!(m.captures[3].as_deref(), Some("/nested/content"));
+        assert_eq!(m.captures[4].as_deref(), Some(" optional"));
+        let re = CompiledRegex::compile(r"^(ab|a)+b$", "").unwrap();
+        assert_eq!(
+            re.exec("abab", 0).unwrap().captures[1].as_deref(),
+            Some("a")
+        );
+        assert!(
+            CompiledRegex::compile(r"^(a*)ab\1$", "")
+                .unwrap()
+                .exec("aaabaa", 0)
+                .is_some()
+        );
+        assert!(
+            CompiledRegex::compile(r"^(?=(a+))a*b\1$", "")
+                .unwrap()
+                .exec("aaabaa", 0)
+                .is_none()
+        );
+    }
+    #[test]
+    fn lookbehind_disjoint_names_and_scoped_flags() {
+        let re = CompiledRegex::compile(r"(?<=([ab]+)([bc]+))$", "u").unwrap();
+        let got = re.exec("abc", 0).unwrap();
+        assert_eq!(got.captures[1].as_deref(), Some("a"));
+        assert_eq!(got.captures[2].as_deref(), Some("bc"));
+        for (pattern, text) in [
+            (r"(?<!ba)c", "abc"),
+            (r"(?s-:.)", "\n"),
+            (r"(?<=(?<слово>\w+)-)\k<слово>", "abc-abc"),
+            (r"(?<=\1(\w))x", "aax"),
+            (r"(?<=(?=ab)ab)c", "abc"),
+            (r"^(?:(?<a>one)|(?<a>two))\k<a>$", "twotwo"),
+            (r"^(?i:ya(?-i:nd))ex$", "YAndex"),
+            (r"(?s:(?m:^a).b)", "\na\nb"),
+        ] {
+            assert!(
+                CompiledRegex::compile(pattern, "u")
+                    .unwrap()
+                    .exec(text, 0)
+                    .is_some(),
+                "{pattern}"
+            )
+        }
+        for (pattern, text) in [
+            (r"(?<!ba)c", "bac"),
+            (r"(?<=\1(\w))x", "abx"),
+            (r"^(?i:ya(?-i:nd))ex$", "YAndEX"),
+        ] {
+            assert!(
+                CompiledRegex::compile(pattern, "u")
+                    .unwrap()
+                    .exec(text, 0)
+                    .is_none(),
+                "{pattern}"
+            )
+        }
+        for pattern in [
+            r"(?<x>a)(?<x>b)",
+            r"(?<1>a)",
+            r"(?<x>a)\k<y>",
+            r"(?i-i:)",
+            r"(?<=y)*",
+            r"(?-:)",
+        ] {
+            assert!(CompiledRegex::compile(pattern, "u").is_err(), "{pattern}")
+        }
+    }
+    #[test]
+    fn unicode_property_escapes_and_case_closure() {
+        let check =
+            |p: &str, f: &str, t: &str| CompiledRegex::compile(p, f).unwrap().exec(t, 0).is_some();
+        for (p, f, t) in [
+            (r"^\p{Script_Extensions=Cyrillic}+$", "u", "Привет"),
+            (r"^[\p{L}\p{M}]+$", "u", "яйα"),
+            (r"^\P{Lowercase_Letter}$", "iu", "a"),
+            (r"^\p{Number}+$", "v", "٧८½"),
+            (r"^\p{Extended_Pictographic}+$", "u", "🦀☀"),
+            (r"^[A-Z]+$", "iu", "ſKK"),
+            (r"^\b\w+\b$", "ui", "ſK"),
+            (r"^([А-ЯЁ]+)-\1$", "i", "ёж-ЁЖ"),
+            (r"^\u{1F980}$", "u", "🦀"),
+            (r"^\p{Lu}$", "", "p{Lu}"),
+            (r"^\s$", "u", "\u{FEFF}"),
+        ] {
+            assert!(check(p, f, t), "{p}/{f} {t}");
+        }
+        for (p, f, t) in [
+            (r"^\P{Lowercase_Letter}$", "iv", "a"),
+            (r"\p{L}", "u", "1"),
+            (r"\s", "u", "\u{85}"),
+            (r"\w", "i", "K"),
+            (r"\p{Script=Cyrillic}", "u", "x"),
+            (r"^[A-z]$", "i", "0"),
+        ] {
+            assert!(!check(p, f, t), "{p}/{f} {t}");
+        }
+        for p in [
+            r"\p",
+            r"\p{}",
+            r"\p{Foo}",
+            r"\P{Script=latin}",
+            r"[\p{Ll}-f]",
+            r"\p{gc=Lu",
+            r"\p{lu}",
+            r"\x",
+            r"\u{110000}",
+            r"\xA",
+            r"\8",
+            r"\09",
+            r"\q",
+            r"\-",
+        ] {
+            assert!(CompiledRegex::compile(p, "u").is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn long_simple_runs_keep_one_backtracking_range() {
+        let s = "а".repeat(1_100_000);
+        let found = CompiledRegex::compile(r"^(\p{L}+)(а{2,4})$", "u")
+            .unwrap()
+            .exec(&s, 0)
+            .unwrap();
+        assert_eq!(found.captures[1].as_ref().unwrap().len(), s.len() - 4);
+        assert_eq!(found.captures[2].as_deref(), Some("аа"));
+        let found = CompiledRegex::compile(r"^(a+)(b|a)\1$", "")
+            .unwrap()
+            .exec("aaaaa", 0)
+            .unwrap();
+        assert_eq!(found.captures[1].as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn repetitions_use_a_bounded_heap_stack() {
+        let input = format!("{}!", "a".repeat(70_000));
+        let re = CompiledRegex::compile("^(a+)!$", "").unwrap();
+        assert_eq!(
+            re.exec(&input, 0).unwrap().captures[1]
+                .as_ref()
+                .unwrap()
+                .len(),
+            70_000
+        );
+        let re = CompiledRegex::compile("a*", "g").unwrap();
+        assert_eq!(re.find_all("!б!").len(), 4);
+        assert!(CompiledRegex::compile(&"(".repeat(2500), "").is_err());
+        assert!(CompiledRegex::compile("x{3,2}", "").is_err());
+        assert!(CompiledRegex::compile("a", "gg").is_err());
     }
 }

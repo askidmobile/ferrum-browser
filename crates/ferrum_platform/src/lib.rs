@@ -3,14 +3,76 @@
 //! Isolates all OS-specific calls (windowing, High-DPI, clipboard, TLS/HTTPS,
 //! and in-memory system font loading) behind clean safe Rust interfaces.
 
+#[cfg(target_os = "windows")]
+pub mod d3d11;
+pub mod files;
 pub mod headless;
+pub mod ipc;
+pub mod media;
+pub mod pixels;
+pub mod quic_crypto;
+pub mod worker;
+pub mod time_zone;
+#[cfg(windows)]
+pub mod sandbox;
 #[cfg(target_os = "windows")]
 pub mod schannel;
+#[cfg(windows)]
+pub mod shm;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+
+/// Fill a buffer using only operating system entropy. Callers must handle
+/// failure instead of silently substituting a non-cryptographic PRNG.
+pub fn secure_random(bytes: &mut [u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows::secure_random(bytes)
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = bytes;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no system RNG"))
+    }
+}
+
+/// A failed query must not overwrite a preference already received.
+pub fn reduced_motion() -> Option<bool> {
+    #[cfg(windows)]
+    { windows::reduced_motion() }
+    #[cfg(not(windows))]
+    { None }
+}
+
+/// GUI builds on Windows have no stderr when opened from Explorer.
+pub fn report_startup_error(message: &str) {
+    #[cfg(windows)]
+    windows::report_startup_error(message);
+    #[cfg(not(windows))]
+    eprintln!("{message}");
+}
+
+/// Reserve enough space to report an exception and unwind the interpreter.
+/// Native frame sizes vary with optimization level and with the script.
+#[inline]
+pub fn stack_is_low() -> bool {
+    #[cfg(windows)]
+    {
+        windows::stack_remaining() < 256 * 1024
+    }
+    #[cfg(not(windows))]
+    {
+        // Other platforms use the interpreter's explicit nesting limits.
+        false
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WindowConfig {
@@ -139,6 +201,96 @@ pub enum WindowEvent {
     },
     CharInput(char),
     FocusChanged(bool),
+    VisibilityChanged(bool),
+}
+
+/// Pixel-space rectangle `(x, y, width, height)` in window/viewport coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VideoRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Zero-copy shared NV12 planar video buffer (Y plane at offset `0`, interleaved UV
+/// plane at `uv_offset`, with byte pitches `stride_y` and `stride_uv`).
+#[derive(Clone, Debug)]
+pub struct Nv12Frame {
+    pub width: u32,
+    pub height: u32,
+    pub stride_y: u32,
+    pub stride_uv: u32,
+    pub uv_offset: usize,
+    pub bt709: bool,
+    pub full_range: bool,
+    pub serial: u64,
+    pub data: std::sync::Arc<[u8]>,
+}
+
+impl Nv12Frame {
+    /// Returns the raw Y luma plane slice (`stride_y * height` bytes) if valid.
+    pub fn y_plane(&self) -> Option<&[u8]> {
+        if self.width == 0 || self.height == 0 || self.stride_y < self.width {
+            return None;
+        }
+        let len = (self.stride_y as usize).checked_mul(self.height as usize)?;
+        self.data.get(..len)
+    }
+
+    /// Returns the raw interleaved UV chroma plane slice (`stride_uv * height.div_ceil(2)` bytes) if valid.
+    pub fn uv_plane(&self) -> Option<&[u8]> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let min_stride = self.width.div_ceil(2).checked_mul(2)?;
+        if self.stride_uv < min_stride {
+            return None;
+        }
+        let uv_h = self.height.div_ceil(2) as usize;
+        let len = (self.stride_uv as usize).checked_mul(uv_h)?;
+        let end = self.uv_offset.checked_add(len)?;
+        self.data.get(self.uv_offset..end)
+    }
+
+    /// True if dimensions, strides, and backing buffer bounds are self-consistent.
+    pub fn is_valid(&self) -> bool {
+        self.y_plane().is_some() && self.uv_plane().is_some()
+    }
+}
+
+/// Borrowed NV12 video layer descriptor for Direct3D 11 hardware YUV->BGRA compositing.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuVideoOverlay<'a> {
+    pub dst_rect: VideoRect,
+    pub clip_rect: VideoRect,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub stride_y: u32,
+    pub stride_uv: u32,
+    pub bt709: bool,
+    pub full_range: bool,
+    pub serial: u64,
+    pub y_plane: &'a [u8],
+    pub uv_plane: &'a [u8],
+}
+
+/// Cross-platform thread-safe wakeup handle for [`PlatformWindow::wait_events_timeout`].
+#[derive(Clone, Default)]
+pub struct WindowWaker {
+    #[cfg(target_os = "windows")]
+    inner: Option<windows::WindowWaker>,
+}
+
+impl WindowWaker {
+    /// Wakes the owning UI thread event loop immediately if a native window is attached.
+    #[inline]
+    pub fn wake(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &self.inner {
+            w.wake();
+        }
+    }
 }
 
 /// Platform window handle dispatching to native Win32 x64 on Windows or Headless elsewhere.
@@ -180,11 +332,84 @@ impl PlatformWindow {
         }
     }
 
+    pub fn waker(&self) -> WindowWaker {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => WindowWaker {
+                inner: Some(w.waker()),
+            },
+            PlatformWindow::Headless(_) => WindowWaker::default(),
+        }
+    }
+
     pub fn present(&mut self, pixels_bgra: &[u32], width: u32, height: u32) {
         match self {
             #[cfg(target_os = "windows")]
             PlatformWindow::Win32(w) => w.present(pixels_bgra, width, height),
             PlatformWindow::Headless(w) => w.present(pixels_bgra, width, height),
+        }
+    }
+
+    pub fn present_rows(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+    ) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.present_rows(pixels_bgra, width, height, y0, y1),
+            PlatformWindow::Headless(w) => {
+                let _ = (y0, y1);
+                w.present(pixels_bgra, width, height);
+            }
+        }
+    }
+
+    /// True when the native window backend supports hardware GPU NV12 video compositing.
+    pub fn supports_gpu_video_overlay(&self) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.supports_gpu_video_overlay(),
+            PlatformWindow::Headless(_) => false,
+        }
+    }
+
+    /// Uploads dirty rows `[y0, y1)` of the BGRA UI/webpage framebuffer and optionally
+    /// composites an NV12 GPU video layer underneath punched transparent `<video>` holes.
+    pub fn present_with_video(
+        &mut self,
+        pixels_bgra: &[u32],
+        width: u32,
+        height: u32,
+        y0: u32,
+        y1: u32,
+        video: Option<GpuVideoOverlay<'_>>,
+    ) {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => {
+                w.present_with_video(pixels_bgra, width, height, y0, y1, video)
+            }
+            PlatformWindow::Headless(w) => {
+                let _ = (y0, y1, video);
+                w.present(pixels_bgra, width, height);
+            }
+        }
+    }
+
+    /// Fast-path video-only presentation updating ONLY the NV12 GPU textures against
+    /// the already-resident UI texture. Returns `false` if a full UI+video present is needed.
+    pub fn present_video_only(&mut self, video: GpuVideoOverlay<'_>) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.present_video_only(video),
+            PlatformWindow::Headless(_) => {
+                let _ = video;
+                false
+            }
         }
     }
 
@@ -244,6 +469,14 @@ impl PlatformWindow {
         }
     }
 
+    pub fn set_fullscreen(&mut self, enter: bool) -> bool {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.set_fullscreen(enter),
+            PlatformWindow::Headless(_) => { let _ = enter; true },
+        }
+    }
+
     pub fn toggle_maximize(&mut self) {
         match self {
             #[cfg(target_os = "windows")]
@@ -299,19 +532,34 @@ pub struct TlsStream {
 
 impl TlsStream {
     pub fn connect(host: &str, stream: TcpStream) -> io::Result<Self> {
+        Self::connect_alpn(host, stream, &[])
+    }
+
+    pub fn connect_alpn(host: &str, stream: TcpStream, protocols: &[&[u8]]) -> io::Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            let inner = schannel::SchannelStream::connect(host, stream)?;
+            let inner = schannel::SchannelStream::connect_alpn(host, stream, protocols)?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (host, stream);
+            let _ = (host, stream, protocols);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Native TLS backend is not yet wired for this non-Windows platform",
             ))
         }
+    }
+
+    pub fn negotiated_protocol(&self) -> &[u8] {
+        #[cfg(target_os = "windows")]
+        { self.inner.negotiated_protocol() }
+        #[cfg(not(target_os = "windows"))]
+        { &[] }
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(timeout)
     }
 
     pub fn connection_summary(&self) -> String {

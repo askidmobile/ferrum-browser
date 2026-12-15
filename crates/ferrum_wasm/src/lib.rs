@@ -1,13 +1,17 @@
 //! Scratch-built WebAssembly 1.0 + extensions binary decoder, validator, and VM.
 
 pub mod decoder;
+pub mod shared;
 pub mod types;
 pub mod vm;
+mod validate;
 
 pub use decoder::{decode_module, validate_wasm};
+pub use shared::{MAX_PENDING_WAITERS, MAX_SHARED_BYTES, SharedBlock, WaitList, Waiter};
 pub use types::{
-    ExportEntry, ExportKind, FuncType, GlobalType, ImportEntry, ImportKind, Limits, TableType,
-    ValType, WasmGlobal, WasmMemory, WasmModule, WasmTable, WasmVal, WASM_PAGE_SIZE,
+    AtomicRmwOp, MAX_TABLE_SLOTS, MAX_MEMORY_PAGES, ExportEntry, ExportKind, FuncType, GlobalType,
+    ImportEntry, ImportKind, Limits, TableType, ValType, WasmGlobal, WasmMemory, WasmModule,
+    WasmTable, WasmVal, WASM_PAGE_SIZE,
 };
 pub use vm::{ExportValue, HostFunc, WasmImports, WasmInstance};
 
@@ -79,7 +83,7 @@ mod tests {
             Ok(Vec::new())
         });
 
-        let mut instance =
+        let instance =
             WasmInstance::instantiate(module, imports).expect("Should instantiate Wasm module");
 
         let fib10 = instance
@@ -94,7 +98,8 @@ mod tests {
         assert_eq!(*logged.borrow(), vec![420]);
 
         let mem = instance.primary_memory().unwrap();
-        let mem_buf = mem.data.borrow();
+        let bytes=mem.data();
+        let mem_buf = bytes.borrow();
         assert_eq!(
             i32::from_le_bytes([mem_buf[0], mem_buf[1], mem_buf[2], mem_buf[3]]),
             420

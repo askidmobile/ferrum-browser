@@ -5,6 +5,8 @@
 //! `rect`, `closePath`, `fill`, `stroke`), linear/radial gradients, text rendering, and
 //! `getImageData` / `putImageData` / `drawImage` / `toDataURL`.
 
+mod bitmap;
+
 use crate::text::FontSystem;
 use ferrum_image::RgbaImage;
 use std::f32::consts::PI;
@@ -37,6 +39,7 @@ pub struct CanvasState {
     pub stroke_style: PaintStyle,
     pub line_width: f32,
     pub global_alpha: f32,
+    pub image_smoothing: bool,
     pub font_family: String,
     pub font_size: f32,
     pub font_weight: u16,
@@ -52,6 +55,7 @@ impl Default for CanvasState {
             stroke_style: PaintStyle::Solid([0, 0, 0, 255]),
             line_width: 1.0,
             global_alpha: 1.0,
+            image_smoothing: true,
             font_family: String::from("Segoe UI"),
             font_size: 14.0,
             font_weight: 400,
@@ -72,7 +76,7 @@ pub struct Canvas2dContext {
 impl Canvas2dContext {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
-            surface: RgbaImage::new(width.max(1), height.max(1)),
+            surface: RgbaImage::new(width, height),
             state: CanvasState::default(),
             state_stack: Vec::new(),
             subpaths: Vec::new(),
@@ -81,7 +85,7 @@ impl Canvas2dContext {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.surface = RgbaImage::new(width.max(1), height.max(1));
+        self.surface = RgbaImage::new(width, height);
         self.state = CanvasState::default();
         self.state_stack.clear();
         self.subpaths.clear();
@@ -407,47 +411,125 @@ impl Canvas2dContext {
         }
     }
 
-    pub fn put_image_data(&mut self, rgba: &[u8], w: u32, h: u32, dx: i32, dy: i32) {
-        for sy in 0..(h as i32) {
-            let ty = dy + sy;
-            if ty < 0 || ty >= self.surface.height as i32 {
-                continue;
-            }
-            for sx in 0..(w as i32) {
-                let tx = dx + sx;
-                if tx < 0 || tx >= self.surface.width as i32 {
-                    continue;
-                }
-                let si = ((sy as usize) * (w as usize) + (sx as usize)) * 4;
-                if si + 4 <= rgba.len() {
-                    self.surface.set_pixel(
-                        tx as u32,
-                        ty as u32,
-                        [rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]],
-                    );
-                }
-            }
+    pub fn stroke_text(
+        &mut self,
+        fonts: &mut FontSystem,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: Option<f32>,
+    ) {
+        if text.is_empty() || !x.is_finite() || !y.is_finite() {
+            return;
         }
-    }
+        let bounded_max = match max_width {
+            Some(mw) if mw.is_nan() || mw <= 0.0 => return,
+            Some(mw) if mw.is_finite() => Some(mw),
+            _ => None,
+        };
+        let (mut px, py) = self.tx(x, y);
+        let scale = ((self.state.transform[0].powi(2) + self.state.transform[1].powi(2)).sqrt())
+            .max(0.25);
+        let size_px = self.state.font_size * scale;
+        let nat_w = fonts.measure_text(
+            text,
+            &self.state.font_family,
+            size_px,
+            self.state.font_weight,
+            self.state.font_italic,
+            0.0,
+        );
+        let x_scale = match bounded_max {
+            Some(mw) => {
+                let max_px = mw * scale;
+                if nat_w > max_px && nat_w > 0.0 {
+                    (max_px / nat_w).clamp(0.05, 1.0)
+                } else {
+                    1.0
+                }
+            }
+            None => 1.0,
+        };
+        let draw_w = nat_w * x_scale;
+        if self.state.text_align == "center" {
+            px -= draw_w * 0.5;
+        } else if self.state.text_align == "right" || self.state.text_align == "end" {
+            px -= draw_w;
+        }
 
-    pub fn get_image_data(&self, sx: i32, sy: i32, sw: u32, sh: u32) -> Vec<u8> {
-        let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
-        for y in 0..(sh as i32) {
-            let py = sy + y;
-            if py < 0 || py >= self.surface.height as i32 {
-                continue;
-            }
-            for x in 0..(sw as i32) {
-                let px = sx + x;
-                if px < 0 || px >= self.surface.width as i32 {
-                    continue;
+        let r = (self.state.line_width * scale * 0.5).clamp(0.5, 16.0);
+        let eff_r = r.max(0.7);
+        let ir = eff_r.ceil() as i32;
+        let r2 = (eff_r + 0.35).powi(2);
+        let mut offsets = Vec::new();
+        for oy in -ir..=ir {
+            for ox in -ir..=ir {
+                if ((ox * ox + oy * oy) as f32) <= r2 {
+                    offsets.push((ox, oy));
                 }
-                let c = self.surface.get_pixel(px as u32, py as u32);
-                let di = ((y as usize) * (sw as usize) + (x as usize)) * 4;
-                out[di..di + 4].copy_from_slice(&c);
             }
         }
-        out
+
+        let base_y = py.round() as i32;
+        let surf_w = self.surface.width as i32;
+        let surf_h = self.surface.height as i32;
+        for ch in text.chars() {
+            let g = fonts.get_glyph(
+                ch,
+                &self.state.font_family,
+                size_px,
+                self.state.font_weight,
+                self.state.font_italic,
+            );
+            if g.width > 0 && g.height > 0 {
+                let gw = ((g.width as f32) * x_scale).round().max(1.0) as i32;
+                let gh = g.height as i32;
+                let gx0 = px.round() as i32 + ((g.xmin as f32) * x_scale).round() as i32;
+                let gy0 = base_y + g.ymin;
+                let src_w = g.width as usize;
+                let sample = |lx: i32, ly: i32| -> f32 {
+                    if lx < 0 || ly < 0 || lx >= gw || ly >= gh {
+                        return 0.0;
+                    }
+                    let sx_g = if x_scale < 0.999 {
+                        (((lx as f32 + 0.5) / x_scale) as usize).min(src_w - 1)
+                    } else {
+                        lx as usize
+                    };
+                    g.bitmap[(ly as usize) * src_w + sx_g] as f32 / 255.0
+                };
+                for ly in -ir..(gh + ir) {
+                    let sy = gy0 + ly;
+                    if sy < 0 || sy >= surf_h {
+                        continue;
+                    }
+                    for lx in -ir..(gw + ir) {
+                        let sx = gx0 + lx;
+                        if sx < 0 || sx >= surf_w {
+                            continue;
+                        }
+                        let mut max_a = 0.0f32;
+                        let mut min_a = 1.0f32;
+                        for &(ox, oy) in &offsets {
+                            let a = sample(lx + ox, ly + oy);
+                            if a > max_a {
+                                max_a = a;
+                            }
+                            if a < min_a {
+                                min_a = a;
+                            }
+                        }
+                        let contour = (max_a - min_a).clamp(0.0, 1.0);
+                        if contour > 0.004 {
+                            let col =
+                                self.eval_paint(&self.state.stroke_style, sx as f32, sy as f32);
+                            self.blend_surface(sx, sy, col, contour);
+                        }
+                    }
+                }
+            }
+            px += g.advance_width * x_scale;
+        }
     }
 
     fn eval_paint(&self, paint: &PaintStyle, px: f32, py: f32) -> [u8; 4] {

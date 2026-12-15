@@ -1,0 +1,718 @@
+//! A small register machine for hot, numeric for-loops. It interprets Rust
+//! data, never writes executable memory. Each iteration reads a stable set
+//! of bindings and commits its stores only after all guards succeed. A
+//! failed guard replays *that iteration* in the ordinary interpreter.
+use super::*;
+mod compiler;
+
+const WARMUP: u8 = 12;
+const REGISTERS: usize = 128;
+const MAX_CODE: usize = 384;
+const MAX_STORES: usize = 8;
+type Reg = u8;
+
+enum Op {
+    Arithmetic(JsBinOp, Reg, Reg, Reg),
+    Unary(JsUnaryOp, Reg, Reg),
+    Copy(Reg, Reg),
+    Read(usize, Reg, Reg),
+    Forward(usize, Reg, Reg, u8),
+    CheckIndex(usize, Reg),
+    Test(Reg),
+    SideExit(Reg),
+}
+struct Scalar<'a> {
+    name: &'a str,
+    env: EnvId,
+    global: bool,
+    entry: Reg,
+    current: Reg,
+    writable: bool,
+}
+enum Elements {
+    Dense(ObjId),
+    Properties(Vec<f64>),
+    Typed(TypedKind, Storage, usize, usize),
+}
+enum BorrowedBuf<'a> {
+    Read(std::cell::Ref<'a, Vec<u8>>),
+    Write(std::cell::RefMut<'a, Vec<u8>>),
+}
+impl BorrowedBuf<'_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Read(r) => r,
+            Self::Write(w) => w,
+        }
+    }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Write(w) => w,
+            Self::Read(_) => unreachable!("validated writable typed buffer"),
+        }
+    }
+}
+struct Sequence {
+    id: ObjId,
+    elements: Elements,
+    length: usize,
+    writable: bool,
+    /// Empty dense array that the loop appends to; stores may grow it.
+    growable: bool,
+}
+struct Store {
+    sequence: usize,
+    index: Reg,
+    value: Reg,
+}
+enum Completion {
+    Empty,
+    Undefined,
+    Number(Reg),
+}
+struct Plan<'a> {
+    scalars: Vec<Scalar<'a>>,
+    arrays: Vec<Sequence>,
+    buffers: Vec<Rc<std::cell::RefCell<Vec<u8>>>>,
+    buffer_written: Vec<bool>,
+    code: Vec<Op>,
+    const_regs: Vec<(f64, Reg)>,
+    stores: Vec<Store>,
+    regs: Box<[f64; REGISTERS]>,
+    count: usize,
+    inspected: usize,
+    completion: Completion,
+}
+
+#[inline]
+fn truth(v: f64) -> bool {
+    v != 0. && !v.is_nan()
+}
+#[inline]
+fn eval(op: JsBinOp, l: f64, r: f64) -> f64 {
+    use JsBinOp::*;
+    match op {
+        // These operations only feed predicates. Numeric expressions
+        // cannot observe the internal 0 / 1 representation of a boolean.
+        Eq | StrictEq => f64::from(l == r),
+        Ne | StrictNe => f64::from(l != r),
+        Lt => f64::from(l < r),
+        Gt => f64::from(l > r),
+        Le => f64::from(l <= r),
+        Ge => f64::from(l >= r),
+        And => f64::from(truth(l) && truth(r)),
+        Or => f64::from(truth(l) || truth(r)),
+        _ => bigints::numeric(op, l, r),
+    }
+}
+impl Sequence {
+    #[inline]
+    fn index(&self, n: f64) -> Option<usize> {
+        let i = n as usize;
+        (i < self.length && i as f64 == n).then_some(i)
+    }
+    #[inline]
+    fn load(&self, rt: &JsRuntime, bufs: &[BorrowedBuf<'_>], n: f64) -> Option<f64> {
+        let i = self.index(n)?;
+        match &self.elements {
+            Elements::Properties(data) => Some(data[i]),
+            Elements::Dense(id) => {
+                let ObjectKind::Array(a) = &rt.heap[id.0].kind else {
+                    return None;
+                };
+                if let JsVal::Number(value) = a[i] {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Elements::Typed(kind, _, offset, slot) => {
+                Some(kind.read_elem(bufs[*slot].as_slice(), *offset, i))
+            }
+        }
+    }
+    #[inline]
+    fn save(&self, rt: &mut JsRuntime, bufs: &mut [BorrowedBuf<'_>], i: usize, n: f64) {
+        match &self.elements {
+            Elements::Dense(id) => {
+                let obj = &mut rt.heap[id.0];
+                let ObjectKind::Array(a) = &mut obj.kind else {
+                    unreachable!()
+                };
+                if i >= a.len() {
+                    let old = a.len();
+                    a.resize(i + 1, JsVal::Undefined);
+                    for h in old..i {
+                        if let Err(at) = obj.array_holes.binary_search(&h) {
+                            obj.array_holes.insert(at, h);
+                        }
+                    }
+                }
+                a[i] = JsVal::Number(n);
+                if !obj.array_holes.is_empty()
+                    && let Ok(at) = obj.array_holes.binary_search(&i)
+                {
+                    obj.array_holes.remove(at);
+                }
+                if a.len() >= obj.sparse_len as usize {
+                    obj.sparse_len = 0;
+                }
+            }
+            Elements::Typed(kind, _, offset, slot) => {
+                kind.write_elem(bufs[*slot].as_mut_slice(), *offset, i, n)
+            }
+            Elements::Properties(_) => unreachable!(),
+        }
+    }
+    fn aliases(&self, other: &Self) -> bool {
+        match (&self.elements, &other.elements) {
+            (Elements::Typed(_, a, _, _), Elements::Typed(_, b, _, _)) => a.aliases(b),
+            _ => self.id == other.id,
+        }
+    }
+}
+impl Plan<'_> {
+    // Only the stores preceding this read are visible. For typed views
+    // overlay their byte intersections in program order. This gives precisely
+    // the conversion and rounding of an ordinary write, even if the reader
+    // has a different element size, type or byte offset.
+    fn forwarded(
+        &self,
+        rt: &JsRuntime,
+        bufs: &[BorrowedBuf<'_>],
+        array: usize,
+        at: f64,
+        pending: u8,
+    ) -> Option<f64> {
+        let a = &self.arrays[array];
+        let index = a.index(at)?;
+        let reg = |r: Reg| self.regs[r as usize];
+        match &a.elements {
+            Elements::Dense(_) => {
+                for (j, s) in self.stores.iter().enumerate().rev() {
+                    if pending & (1 << j) != 0 && reg(s.index) == at {
+                        return Some(reg(s.value));
+                    }
+                }
+                a.load(rt, bufs, at)
+            }
+            Elements::Typed(kind, _, offset, slot) => {
+                let width = kind.bytes_per_element();
+                let start = offset + width * index;
+                let mut value = [0u8; 8];
+                value[..width].copy_from_slice(bufs[*slot].as_slice().get(start..start + width)?);
+                for (j, s) in self.stores.iter().enumerate() {
+                    if pending & (1 << j) == 0 {
+                        continue;
+                    }
+                    let Elements::Typed(writer, _, base, _) = &self.arrays[s.sequence].elements else {
+                        return None;
+                    };
+                    let size = writer.bytes_per_element();
+                    let first = base + size * (reg(s.index) as usize);
+                    let low = first.max(start);
+                    let high = (first + size).min(start + width);
+                    if low < high {
+                        let mut bytes = [0u8; 8];
+                        writer.write_elem(&mut bytes, 0, 0, reg(s.value));
+                        value[low - start..high - start]
+                            .copy_from_slice(&bytes[low - first..high - first]);
+                    }
+                }
+                Some(kind.read_elem(&value, 0, 0))
+            }
+            Elements::Properties(_) => None,
+        }
+    }
+    // None -> deoptimize. Some(false) -> the test finished the loop.
+    #[inline]
+    fn one(
+        &mut self,
+        rt: &mut JsRuntime,
+        bufs: &mut [BorrowedBuf<'_>],
+        last: &mut JsVal,
+    ) -> Option<bool> {
+        for op in &self.code {
+            let r = &mut self.regs;
+            match *op {
+                Op::Arithmetic(op, l, b, d) => {
+                    r[d as usize] = eval(op, r[l as usize], r[b as usize])
+                }
+                Op::Unary(op, a, d) => {
+                    let a = r[a as usize];
+                    r[d as usize] = match op {
+                        JsUnaryOp::Minus => -a,
+                        JsUnaryOp::BitNot => (!integer_bits(a) as i32) as f64,
+                        JsUnaryOp::Not => f64::from(!truth(a)),
+                        _ => unreachable!(),
+                    }
+                }
+                Op::Copy(a, d) => r[d as usize] = r[a as usize],
+                Op::Read(array, i, d) => {
+                    r[d as usize] = self.arrays[array].load(rt, bufs, r[i as usize])?
+                }
+                Op::Forward(array, i, d, mask) => {
+                    let index = r[i as usize];
+                    self.regs[d as usize] = self.forwarded(rt, bufs, array, index, mask)?;
+                }
+                Op::CheckIndex(array, i) => {
+                    let n = r[i as usize];
+                    if self.arrays[array].growable {
+                        if !(n >= 0. && n.is_finite() && n.fract() == 0. && n <= 1_000_000.) {
+                            return None;
+                        }
+                    } else {
+                        self.arrays[array].index(n)?;
+                    }
+                }
+                Op::Test(v) => {
+                    if !truth(r[v as usize]) {
+                        return Some(false);
+                    }
+                }
+                Op::SideExit(v) => {
+                    if truth(r[v as usize]) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let r = &mut self.regs;
+        // Register sources are immutable until the back edge. All array
+        // writes have been bounds checked, including the last one.
+        for s in &self.stores {
+            self.arrays[s.sequence].save(
+                rt,
+                bufs,
+                r[s.index as usize] as usize,
+                r[s.value as usize],
+            );
+        }
+        match self.completion {
+            Completion::Empty => {}
+            Completion::Undefined => *last = JsVal::Undefined,
+            Completion::Number(n) => *last = JsVal::Number(r[n as usize]),
+        }
+        for scalar in &self.scalars {
+            if scalar.entry != scalar.current {
+                r[scalar.entry as usize] = r[scalar.current as usize];
+            }
+        }
+        Some(true)
+    }
+    fn try_run_asm_x64(
+        &mut self,
+        rt: &mut JsRuntime,
+        bufs: &mut [BorrowedBuf<'_>],
+        last: &mut JsVal,
+        cost: usize,
+    ) -> Option<(bool, bool, u32)> {
+        use super::asm_x64::*;
+        if self.arrays.iter().any(|a| a.growable) {
+            return None;
+        }
+
+        // 1. Prepare contiguous `SeqDesc` descriptors (snapshotting small dense numeric arrays).
+        let mut dense_snapshots: Vec<(usize, ObjId, Vec<f64>, bool, Option<Vec<u8>>)> =
+            Vec::new();
+        let mut seq_kinds: Vec<u32> = Vec::with_capacity(self.arrays.len());
+        let mut array_written = vec![false; self.arrays.len()];
+        for s in &self.stores {
+            array_written[s.sequence] = true;
+        }
+        for (idx, arr) in self.arrays.iter().enumerate() {
+            match &arr.elements {
+                Elements::Properties(_) => seq_kinds.push(SEQ_F64),
+                Elements::Dense(id) => {
+                    if arr.length > 8192 {
+                        return None;
+                    }
+                    let ObjectKind::Array(items) = &rt.heap[id.0].kind else {
+                        return None;
+                    };
+                    let mut snap = Vec::with_capacity(items.len());
+                    let mut bits = vec![0u8; items.len().div_ceil(8)];
+                    let mut any_missing = false;
+                    for (i, item) in items.iter().enumerate() {
+                        match *item {
+                            JsVal::Number(v) => {
+                                snap.push(v);
+                                bits[i >> 3] |= 1 << (i & 7);
+                            }
+                            _ => {
+                                snap.push(0.0);
+                                any_missing = true;
+                            }
+                        }
+                    }
+                    let defined = any_missing.then_some(bits);
+                    dense_snapshots.push((idx, *id, snap, array_written[idx], defined));
+                    seq_kinds.push(SEQ_F64);
+                }
+                Elements::Typed(kind, _, _, _) => {
+                    let sk = match kind {
+                        TypedKind::Float64 => SEQ_F64,
+                        TypedKind::Uint8 => SEQ_U8,
+                        TypedKind::Int8 => SEQ_I8,
+                        TypedKind::Uint8Clamped => SEQ_U8_CLAMPED,
+                        TypedKind::Uint16 => SEQ_U16,
+                        TypedKind::Int16 => SEQ_I16,
+                        TypedKind::Uint32 => SEQ_U32,
+                        TypedKind::Int32 => SEQ_I32,
+                        TypedKind::Float32 => SEQ_F32,
+                        TypedKind::Float16 | TypedKind::BigInt64 | TypedKind::BigUint64 => {
+                            return None;
+                        }
+                    };
+                    seq_kinds.push(sk);
+                }
+            }
+        }
+
+        // 2. Lower SSA `Op` stream into flat 8-byte `BcInst` bytecode.
+        let mut code: Vec<BcInst> = Vec::with_capacity(self.code.len() + self.scalars.len() + 4);
+        let mut next_reg = self.count;
+        for op in &self.code {
+            match *op {
+                Op::Test(v) => code.push(BcInst::new(OP_TEST_EXIT, 0, v, 0, 0)),
+                Op::SideExit(v) => code.push(BcInst::new(OP_SIDE_EXIT, 0, v, 0, 0)),
+                Op::Copy(a, d) => code.push(BcInst::new(OP_MOVE, d, a, 0, 0)),
+                Op::Unary(uop, a, d) => {
+                    let opc = match uop {
+                        JsUnaryOp::Minus => OP_NEG,
+                        JsUnaryOp::BitNot => OP_BIT_NOT,
+                        JsUnaryOp::Not => OP_NOT,
+                        _ => return None,
+                    };
+                    code.push(BcInst::new(opc, d, a, 0, 0));
+                }
+                Op::Arithmetic(bop, l, r, d) => {
+                    use JsBinOp::*;
+                    match bop {
+                        And => {
+                            code.push(BcInst::new(OP_MOVE, d, l, 0, 0));
+                            let j = code.len();
+                            code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, l, 0, 0));
+                            code.push(BcInst::new(OP_MOVE, d, r, 0, 0));
+                            code[j].imm = code.len() as i32;
+                        }
+                        Or => {
+                            if next_reg >= REGISTERS {
+                                return None;
+                            }
+                            let tmp = next_reg as u8;
+                            next_reg += 1;
+                            code.push(BcInst::new(OP_MOVE, d, l, 0, 0));
+                            code.push(BcInst::new(OP_NOT, tmp, l, 0, 0));
+                            let j = code.len();
+                            code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, tmp, 0, 0));
+                            code.push(BcInst::new(OP_MOVE, d, r, 0, 0));
+                            code[j].imm = code.len() as i32;
+                        }
+                        _ => {
+                            let opc = match bop {
+                                Add => OP_ADD,
+                                Sub => OP_SUB,
+                                Mul => OP_MUL,
+                                Div => OP_DIV,
+                                Rem => OP_REM,
+                                Pow => OP_POW,
+                                BitAnd => OP_BIT_AND,
+                                BitOr => OP_BIT_OR,
+                                BitXor => OP_BIT_XOR,
+                                Shl => OP_SHL,
+                                Shr => OP_SHR,
+                                UShr => OP_USHR,
+                                Lt => OP_LT,
+                                Le => OP_LE,
+                                Gt => OP_GT,
+                                Ge => OP_GE,
+                                Eq | StrictEq => OP_EQ,
+                                Ne | StrictNe => OP_NE,
+                                _ => return None,
+                            };
+                            code.push(BcInst::new(opc, d, l, r, 0));
+                        }
+                    }
+                }
+                Op::CheckIndex(arr, i) => code.push(BcInst::new(OP_CHECK_INDEX, 0, arr as u8, i, 0)),
+                Op::Read(arr, i, d) => code.push(BcInst::new(OP_LOAD_SEQ, d, arr as u8, i, 0)),
+                Op::Forward(arr, i, d, mask) => {
+                    if !matches!(self.arrays[arr].elements, Elements::Dense(_)) {
+                        return None;
+                    }
+                    code.push(BcInst::new(
+                        OP_FORWARD_F64,
+                        d,
+                        arr as u8,
+                        i,
+                        mask as i32,
+                    ));
+                }
+            }
+        }
+
+        let stores: Vec<DeferredStore> = self
+            .stores
+            .iter()
+            .map(|s| DeferredStore {
+                seq: s.sequence as u32,
+                idx_reg: s.index,
+                val_reg: s.value,
+                _pad: 0,
+            })
+            .collect();
+        if !stores.is_empty() {
+            code.push(BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0));
+        }
+
+        let completion_reg: i32 = match self.completion {
+            Completion::Number(n) => {
+                if next_reg >= REGISTERS {
+                    return None;
+                }
+                let comp = next_reg as u8;
+                code.push(BcInst::new(OP_MOVE, comp, n, 0, 0));
+                comp as i32
+            }
+            Completion::Empty | Completion::Undefined => -1,
+        };
+
+        for scalar in &self.scalars {
+            if scalar.entry != scalar.current {
+                code.push(BcInst::new(OP_MOVE, scalar.entry, scalar.current, 0, 0));
+            }
+        }
+        code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
+
+        // 3. Build `SeqDesc` pointer table (borrowing `bufs`, `Properties`, and `dense_snapshots`).
+        let mut seqs: Vec<SeqDesc> = Vec::with_capacity(self.arrays.len());
+        let mut snap_cursor = 0usize;
+        for (idx, arr) in self.arrays.iter().enumerate() {
+            let kind = seq_kinds[idx];
+            let (ptr, defined) = match &arr.elements {
+                Elements::Properties(data) => (data.as_ptr() as *mut u8, 0usize),
+                Elements::Dense(_) => {
+                    let (_, _, snap, _, bits) = &mut dense_snapshots[snap_cursor];
+                    snap_cursor += 1;
+                    let defined = match bits {
+                        Some(bits) => bits.as_mut_ptr() as usize,
+                        None => 0,
+                    };
+                    (snap.as_mut_ptr().cast::<u8>(), defined)
+                }
+                Elements::Typed(_, _, offset, slot) => {
+                    let p = match &mut bufs[*slot] {
+                        BorrowedBuf::Read(r) => r.as_ptr().wrapping_add(*offset) as *mut u8,
+                        BorrowedBuf::Write(w) => w.as_mut_ptr().wrapping_add(*offset),
+                    };
+                    (p, 0usize)
+                }
+            };
+            seqs.push(SeqDesc {
+                ptr,
+                len: arr.length,
+                kind,
+                _pad: 0,
+                defined,
+            });
+        }
+
+        // 4. Execute in 4096-iteration chunks inside x86-64 direct-threaded asm so
+        //    interrupts remain responsive within microseconds with zero per-iter overhead.
+        let mut total_iters = 0u32;
+        let mut last_comp = 0.0f64;
+        let (finished, interrupted) = loop {
+            if crate::interrupt::requested() {
+                break (false, true);
+            }
+            let max_iters = (rt.step_budget / cost) as u64;
+            if max_iters == 0 {
+                break (false, false);
+            }
+            let chunk = max_iters.min(4096);
+            let mut ctx = VmExecCtx {
+                code: code.as_ptr(),
+                regs: self.regs.as_mut_ptr(),
+                seqs: seqs.as_ptr(),
+                consts: std::ptr::null(),
+                stores: stores.as_ptr(),
+                store_count: stores.len() as u32,
+                exit_status: EXIT_DEOPT,
+                budget_iters: chunk,
+                iters_done: 0,
+                completion_val: 0.0,
+                completion_reg,
+                _pad: 0,
+            };
+            // SAFETY: All pointers, register indices (< 128), sequence bounds, and jump
+            // targets were validated during lowering above and live across this call.
+            unsafe { exec_bytecode(&mut ctx) };
+            let done = ctx.iters_done as usize;
+            if done > 0 {
+                rt.step_budget = rt.step_budget.saturating_sub(done * cost);
+                total_iters = total_iters.saturating_add(done as u32);
+                last_comp = ctx.completion_val;
+            }
+            match ctx.exit_status {
+                EXIT_FINISHED => {
+                    rt.step_budget = rt.step_budget.saturating_sub(1);
+                    break (true, false);
+                }
+                EXIT_BUDGET => continue,
+                _ => break (false, false),
+            }
+        };
+
+        // 5. Commit written dense array snapshots & completion value back to VM heap.
+        if total_iters > 0 {
+            for (_, id, snap, written, bits) in dense_snapshots {
+                if written && let ObjectKind::Array(items) = &mut rt.heap[id.0].kind {
+                    match bits {
+                        None => {
+                            for (dst, v) in items.iter_mut().zip(snap) {
+                                *dst = JsVal::Number(v);
+                            }
+                        }
+                        Some(bits) => {
+                            for (i, v) in snap.into_iter().enumerate() {
+                                if bits[i >> 3] & (1 << (i & 7)) != 0
+                                    && let Some(dst) = items.get_mut(i)
+                                {
+                                    *dst = JsVal::Number(v);
+                                }
+                            }
+                            let len = items.len();
+                            rt.heap[id.0].array_holes.retain(|&h| {
+                                h >= len || bits[h >> 3] & (1 << (h & 7)) == 0
+                            });
+                        }
+                    }
+                }
+            }
+            match self.completion {
+                Completion::Empty => {}
+                Completion::Undefined => *last = JsVal::Undefined,
+                Completion::Number(_) => *last = JsVal::Number(last_comp),
+            }
+        }
+
+        Some((finished, interrupted, total_iters))
+    }
+
+    fn flush(&self, rt: &mut JsRuntime) {
+        for s in &self.scalars {
+            if s.current == s.entry {
+                continue;
+            }
+            let n = self.regs[s.entry as usize];
+            let binding = rt.envs[s.env.0].bindings.get_mut(s.name).unwrap();
+            binding.val = JsVal::Number(n);
+            if s.global {
+                rt.heap[rt.global_obj.0]
+                    .props
+                    .get_mut(s.name)
+                    .unwrap()
+                    .value = JsVal::Number(n);
+            }
+        }
+    }
+}
+
+impl JsRuntime {
+    /// Enter after the ordinary initializer and increment, before the
+    /// condition. The current per-iteration lexical environment is fresh.
+    pub(super) fn numeric_loop(
+        &mut self,
+        env: EnvId,
+        test: &JsExpr,
+        body: &JsStmt,
+        step: Option<&JsExpr>,
+        this_val: &JsVal,
+        loop_key: usize,
+        last: &mut JsVal,
+        warm: &mut u8,
+    ) -> Result<bool, JsVal> {
+        *warm = u8::MAX;
+        if self.step_budget < 64 || ferrum_platform::stack_is_low() {
+            return Ok(false);
+        }
+        let Some(mut plan) = Plan::compile(self, env, test, body, step, this_val) else {
+            return Ok(false);
+        };
+        if self.hot_loops.len() >= 4096 {
+            self.hot_loops.clear();
+        }
+        self.hot_loops.insert(loop_key);
+        let owned_buffers = std::mem::take(&mut plan.buffers);
+        let mut bufs = Vec::with_capacity(owned_buffers.len());
+        for (buf, &written) in owned_buffers.iter().zip(&plan.buffer_written) {
+            if written {
+                let Ok(m) = buf.try_borrow_mut() else {
+                    return Ok(false);
+                };
+                bufs.push(BorrowedBuf::Write(m));
+            } else {
+                let Ok(r) = buf.try_borrow() else {
+                    return Ok(false);
+                };
+                bufs.push(BorrowedBuf::Read(r));
+            }
+        }
+        self.step_budget = self.step_budget.saturating_sub(plan.inspected.div_ceil(8));
+        let cost = plan.code.len().div_ceil(16).max(1);
+        let (finished, interrupted, iters) = if let Some(res) =
+            plan.try_run_asm_x64(self, &mut bufs, last, cost)
+        {
+            res
+        } else {
+            let mut iters = 0u32;
+            let (finished, interrupted) = loop {
+                if iters & 255 == 0 && crate::interrupt::requested() {
+                    break (false, true);
+                }
+                if self.step_budget < cost {
+                    break (false, false);
+                }
+                match plan.one(self, &mut bufs, last) {
+                    Some(true) => {
+                        self.step_budget -= cost;
+                        iters += 1;
+                    }
+                    Some(false) => {
+                        self.step_budget -= 1;
+                        break (true, false);
+                    }
+                    None => break (false, false),
+                }
+            };
+            (finished, interrupted, iters)
+        };
+        drop(bufs);
+        drop(owned_buffers);
+        if iters != 0 {
+            plan.flush(self);
+        }
+        if interrupted {
+            self.step_budget = 0;
+            return Err(self.throw_str("AbortError: Script interrupted"));
+        }
+        if iters >= u32::from(WARMUP) {
+            *warm = 0;
+        }
+        Ok(finished)
+    }
+}
+
+#[inline]
+pub(super) fn warm_start(hot: bool) -> u8 {
+    if hot { WARMUP - 1 } else { 0 }
+}
+
+#[inline]
+pub(super) fn hot(warm: &mut u8) -> bool {
+    *warm = warm.saturating_add(1);
+    *warm == WARMUP
+}

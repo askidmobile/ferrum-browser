@@ -1,11 +1,87 @@
 //! Cross-platform `FontSystem`: family/weight/style matching, in-memory system `.ttf` loading,
 //! multi-font Unicode glyph fallback, and fast `GlyphCache` measurement & layout.
 
+pub(crate) mod shape;
+
+/// Pair scalar offsets used by glyph runs with UTF-8 offsets used by the
+/// document. Caret hit testing and soft wraps share the same boundaries.
+pub fn caret_stops(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut i = 0;
+    let mut previous = 0;
+    ferrum_net::unicode::breaks::grapheme_boundaries(text).map(move |at| {
+        i += text[previous..at].chars().count();
+        previous = at;
+        (i, at)
+    })
+}
+
 use crate::fallback_font::rasterize_fallback;
 use crate::ttf::{RasterizedGlyph, TrueTypeFont};
 use ferrum_platform::SystemFonts;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+/// Fast non-cryptographic hasher for internal bounded font/glyph lookup caches
+/// (replaces SipHash-1-3 on hot per-character and per-word shaping/raster queries).
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let w = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+            self.mix(w);
+            i += 8;
+        }
+        if i + 4 <= bytes.len() {
+            let w = u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()) as u64;
+            self.mix(w);
+            i += 4;
+        }
+        while i < bytes.len() {
+            self.mix(u64::from(bytes[i]));
+            i += 1;
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GenericFamily {
@@ -22,20 +98,112 @@ struct FontKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct GlyphCacheKey {
-    font_slot: u16,
-    glyph_or_char: u32,
-    size_q4: u16,
+pub(crate) struct GlyphCacheKey {
+    pub(crate) font_slot: u16,
+    pub(crate) glyph_or_char: u32,
+    pub(crate) size_q4: u16,
+    pub(crate) weight: u16,
+    pub(crate) italic: bool,
+}
+
+/// Separate font table & rasterized glyph cache store so `shape::Cache` word
+/// placements can be borrowed immutably while rasterizing glyphs mutably with
+/// zero `Arc::clone` refcount traffic per word.
+pub(crate) struct GlyphStore {
+    pub(super) fonts: Vec<TrueTypeFont>,
+    glyph_bytes: usize,
+    pub(super) glyph_cache: FxMap<GlyphCacheKey, Arc<RasterizedGlyph>>,
+}
+
+impl GlyphStore {
+    fn new() -> Self {
+        Self {
+            fonts: Vec::new(),
+            glyph_bytes: 0,
+            glyph_cache: FxMap::with_capacity_and_hasher(2048, Default::default()),
+        }
+    }
+
+    fn remember(&mut self, key: GlyphCacheKey, glyph: &Arc<RasterizedGlyph>) {
+        if self.glyph_cache.len() >= 16384
+            || self.glyph_bytes + glyph.bitmap.len() > 32 * 1024 * 1024
+        {
+            self.glyph_cache.clear();
+            self.glyph_bytes = 0;
+        }
+        self.glyph_bytes += glyph.bitmap.len();
+        self.glyph_cache.insert(key, Arc::clone(glyph));
+    }
+
+    #[inline]
+    pub(crate) fn raster_with<R>(
+        &mut self,
+        key: GlyphCacheKey,
+        f: impl FnOnce(&RasterizedGlyph) -> R,
+    ) -> R {
+        if let Some(g) = self.glyph_cache.get(&key) {
+            return f(g);
+        }
+        let g = self.raster(key);
+        f(&g)
+    }
+
+    pub(super) fn raster(&mut self, key: GlyphCacheKey) -> Arc<RasterizedGlyph> {
+        if let Some(g) = self.glyph_cache.get(&key) {
+            return Arc::clone(g);
+        }
+        let size = key.size_q4 as f32 * 0.25;
+        let g = Arc::new(if key.font_slot == u16::MAX {
+            rasterize_fallback(
+                char::from_u32(key.glyph_or_char).unwrap_or(char::REPLACEMENT_CHARACTER),
+                size,
+            )
+        } else {
+            let font = &self.fonts[key.font_slot as usize];
+            let id = key.glyph_or_char as u16;
+            if key.weight == 0 {
+                font.rasterize_glyph(id, size)
+            } else {
+                font.rasterize_style(id, size, key.weight, key.italic)
+            }
+        });
+        self.remember(key, &g);
+        g
+    }
+}
+
+/// A stylesheet may expose a single decoded resource under several names,
+/// with different Unicode ranges and weight/style descriptors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebFace {
+    pub slot: u16,
+    pub weights: (u16, u16),
+    pub italic: bool,
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl WebFace {
+    /// CSS Fonts matching order (including the special 400..500 interval).
+    pub fn score(weight: u16, italic: bool, weights: (u16, u16), oblique: bool) -> (bool, u8, u16) {
+        let chosen = weight.clamp(weights.0.min(weights.1), weights.0.max(weights.1));
+        let group = match weight {
+            400..=500 if chosen > 500 => 2,
+            400..=500 => u8::from(chosen < weight),
+            0..=399 => u8::from(chosen > weight),
+            _ => u8::from(chosen < weight),
+        };
+        (italic != oblique, group, chosen.abs_diff(weight))
+    }
 }
 
 pub struct FontSystem {
-    fonts: Vec<TrueTypeFont>,
-    slot_map: HashMap<FontKey, Option<u16>>,
-    named_slot_map: HashMap<(&'static str, bool, bool), Option<u16>>,
-    custom_fonts: HashMap<String, u16>,
+    shaping: shape::Cache,
+    store: GlyphStore,
+    slot_map: FxMap<FontKey, Option<u16>>,
+    named_slot_map: FxMap<(&'static str, bool, bool), Option<u16>>,
+    custom_fonts: HashMap<String, Vec<WebFace>>,
     symbol_slot: Option<Option<u16>>,
     cjk_slot: Option<Option<u16>>,
-    glyph_cache: HashMap<GlyphCacheKey, Arc<RasterizedGlyph>>,
 }
 
 impl Default for FontSystem {
@@ -47,13 +215,13 @@ impl Default for FontSystem {
 impl FontSystem {
     pub fn new() -> Self {
         Self {
-            fonts: Vec::new(),
-            slot_map: HashMap::new(),
-            named_slot_map: HashMap::new(),
+            shaping: Default::default(),
+            store: GlyphStore::new(),
+            slot_map: FxMap::default(),
+            named_slot_map: FxMap::default(),
             custom_fonts: HashMap::new(),
             symbol_slot: None,
             cjk_slot: None,
-            glyph_cache: HashMap::with_capacity(2048),
         }
     }
 
@@ -78,17 +246,56 @@ impl FontSystem {
     }
 
     pub fn register_web_font(&mut self, family: &str, ttf_bytes: Vec<u8>) -> bool {
-        let key = family.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+        let key = family
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
         if key.is_empty() || self.custom_fonts.contains_key(&key) {
             return false;
         }
-        if let Ok(ttf) = TrueTypeFont::from_bytes(ttf_bytes) {
-            let slot = self.fonts.len() as u16;
-            self.fonts.push(ttf);
-            self.custom_fonts.insert(key, slot);
+        if let Ok(ttf) = TrueTypeFont::from_bytes(ttf_bytes)
+            && let Some(slot) = self.add_font(ttf)
+        {
+            self.expose_face(
+                &key,
+                WebFace {
+                    slot,
+                    weights: (1, 1000),
+                    italic: false,
+                    ranges: Vec::new(),
+                },
+            );
             return true;
         }
         false
+    }
+
+    pub fn add_font(&mut self, font: TrueTypeFont) -> Option<u16> {
+        if self.store.fonts.len() >= 512 {
+            return None;
+        }
+        let slot = self.store.fonts.len() as u16;
+        self.store.fonts.push(font);
+        Some(slot)
+    }
+
+    pub fn web_faces(&self) -> &HashMap<String, Vec<WebFace>> {
+        &self.custom_fonts
+    }
+
+    pub fn clear_web_faces(&mut self) {
+        if !self.custom_fonts.is_empty() {
+            self.shaping.invalidate();
+        }
+        self.custom_fonts.clear();
+    }
+
+    pub fn expose_face(&mut self, family: &str, face: WebFace) {
+        if (face.slot as usize) < self.store.fonts.len() {
+            let key = family.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+            self.shaping.invalidate();
+            self.custom_fonts.entry(key).or_default().push(face);
+        }
     }
 
     fn map_known_system_face(name_lower: &str) -> Option<&'static str> {
@@ -118,15 +325,21 @@ impl FontSystem {
         if let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic)
             && let Ok(ttf) = TrueTypeFont::from_bytes(bytes)
         {
-            let slot = self.fonts.len() as u16;
-            self.fonts.push(ttf);
+            let slot = self.store.fonts.len() as u16;
+            self.store.fonts.push(ttf);
             loaded = Some(slot);
         }
         self.named_slot_map.insert(key, loaded);
         loaded
     }
 
-    fn resolve_slot(&mut self, family: &str, weight: u16, italic: bool) -> Option<u16> {
+    fn resolve_slot(
+        &mut self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        ch: Option<char>,
+    ) -> Option<(u16, u16, bool)> {
         let bold = weight >= 600;
         // Walk the CSS `font-family` fallback stack in priority order
         let mut fallback_generic: Option<GenericFamily> = None;
@@ -138,12 +351,36 @@ impl FontSystem {
             if clean.is_empty() {
                 continue;
             }
-            if let Some(&slot) = self.custom_fonts.get(&clean) {
-                return Some(slot);
+            if let Some(faces) = self.custom_fonts.get(&clean) {
+                let selected = faces
+                    .iter()
+                    .rev()
+                    .filter(|face| {
+                        ch.is_none_or(|ch| {
+                            (face.ranges.is_empty()
+                                || face
+                                    .ranges
+                                    .iter()
+                                    .any(|&(a, b)| (a..=b).contains(&(ch as u32))))
+                                && self.store.fonts[face.slot as usize].glyph_index(ch) != 0
+                        })
+                    })
+                    .min_by_key(|face| WebFace::score(weight, italic, face.weights, face.italic));
+                if let Some(face) = selected {
+                    let (a, b) = face.weights;
+                    return Some((
+                        face.slot,
+                        weight.clamp(a.min(b), a.max(b)),
+                        italic && face.italic,
+                    ));
+                }
+                continue;
             }
             if let Some(sys_face) = Self::map_known_system_face(&clean) {
-                if let Some(slot) = self.load_named_slot(sys_face, bold, italic) {
-                    return Some(slot);
+                if let Some(slot) = self.load_named_slot(sys_face, bold, italic)
+                    && ch.is_none_or(|ch| self.store.fonts[slot as usize].glyph_index(ch) != 0)
+                {
+                    return Some((slot, 0, false));
                 }
             }
             match clean.as_str() {
@@ -169,7 +406,7 @@ impl FontSystem {
             italic,
         };
         if let Some(&cached) = self.slot_map.get(&key) {
-            return cached;
+            return cached.map(|slot| (slot, 0, false));
         }
 
         let candidates: &[&str] = match generic {
@@ -182,15 +419,15 @@ impl FontSystem {
         for &face in candidates {
             if let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic) {
                 if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let slot = self.fonts.len() as u16;
-                    self.fonts.push(ttf);
+                    let slot = self.store.fonts.len() as u16;
+                    self.store.fonts.push(ttf);
                     loaded_slot = Some(slot);
                     break;
                 }
             }
         }
         self.slot_map.insert(key, loaded_slot);
-        loaded_slot
+        loaded_slot.map(|slot| (slot, 0, false))
     }
 
     fn resolve_symbol_slot(&mut self) -> Option<u16> {
@@ -201,8 +438,8 @@ impl FontSystem {
         for face in ["Segoe UI Symbol", "Arial Unicode MS", "Segoe UI"] {
             if let Some(bytes) = SystemFonts::load_font_ttf(face, false, false) {
                 if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let s = self.fonts.len() as u16;
-                    self.fonts.push(ttf);
+                    let s = self.store.fonts.len() as u16;
+                    self.store.fonts.push(ttf);
                     slot = Some(s);
                     break;
                 }
@@ -217,11 +454,17 @@ impl FontSystem {
             return cached;
         }
         let mut slot = None;
-        for face in ["Microsoft YaHei", "SimSun", "Yu Gothic", "Malgun Gothic", "Meiryo"] {
+        for face in [
+            "Microsoft YaHei",
+            "SimSun",
+            "Yu Gothic",
+            "Malgun Gothic",
+            "Meiryo",
+        ] {
             if let Some(bytes) = SystemFonts::load_font_ttf(face, false, false) {
                 if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let s = self.fonts.len() as u16;
-                    self.fonts.push(ttf);
+                    let s = self.store.fonts.len() as u16;
+                    self.store.fonts.push(ttf);
                     slot = Some(s);
                     break;
                 }
@@ -229,6 +472,47 @@ impl FontSystem {
         }
         self.cjk_slot = Some(slot);
         slot
+    }
+
+    /// Cached primary slot lookup (`ch == None`) avoiding per-call family string
+    /// splitting and lowercase heap allocations during layout & metric queries.
+    fn resolve_primary_slot(
+        &mut self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<(u16, u16, bool)> {
+        let fid = self.shaping.family(family);
+        if fid == u16::MAX {
+            return self.resolve_slot(family, weight, italic, None);
+        }
+        let key = (fid, weight, italic);
+        if let Some(&cached) = self.shaping.primary_slots.get(&key) {
+            return cached;
+        }
+        let resolved = self.resolve_slot(family, weight, italic, None);
+        if self.shaping.primary_slots.len() >= 4096 {
+            self.shaping.primary_slots.clear();
+        }
+        self.shaping.primary_slots.insert(key, resolved);
+        resolved
+    }
+
+    /// Use the primary face's ascent, descent and line gap in CSS pixels.
+    /// Round the two sides of the baseline independently. Limit pathological
+    /// font metrics without imposing a minimum line height on small text.
+    pub fn normal_line_height(&mut self, family: &str, size: f32, weight: u16, italic: bool) -> f32 {
+        if size <= 0.0 {
+            return 0.0;
+        }
+        if let Some((slot, _, _)) = self.resolve_primary_slot(family, weight, italic) {
+            let (ascent, descent, gap) = self.store.fonts[slot as usize].line_metrics(size);
+            let height = ascent.round() - descent.round() + gap.max(0.0).round();
+            if height > 0.0 && height <= 4.0 * size {
+                return height;
+            }
+        }
+        size * 1.2
     }
 
     /// Returns `(ascent_px, descent_px)` where `ascent_px > 0` and `descent_px < 0`.
@@ -242,149 +526,11 @@ impl FontSystem {
         if size_px <= 0.1 {
             return (0.0, 0.0);
         }
-        if let Some(slot) = self.resolve_slot(family, weight, italic) {
-            let (asc, desc, _) = self.fonts[slot as usize].line_metrics(size_px);
+        if let Some((slot, _, _)) = self.resolve_primary_slot(family, weight, italic) {
+            let (asc, desc, _) = self.store.fonts[slot as usize].line_metrics(size_px);
             (asc.max(size_px * 0.78), desc.min(-size_px * 0.2))
         } else {
             (size_px * 0.8, -size_px * 0.2)
         }
-    }
-
-    /// Rasterizes (or retrieves from `GlyphCache`) the glyph for `ch`.
-    pub fn get_glyph(
-        &mut self,
-        ch: char,
-        family: &str,
-        size_px: f32,
-        weight: u16,
-        italic: bool,
-    ) -> Arc<RasterizedGlyph> {
-        if self.glyph_cache.len() > 8192 {
-            self.glyph_cache.clear();
-        }
-        let size_clamped = size_px.clamp(4.0, 256.0);
-        let size_q4 = (size_clamped * 4.0).round() as u16;
-        let snapped_px = (size_q4 as f32) * 0.25;
-
-        if let Some(slot) = self.resolve_slot(family, weight, italic) {
-            let gid = self.fonts[slot as usize].glyph_index(ch);
-            if gid != 0 || ch == ' ' {
-                let key = GlyphCacheKey {
-                    font_slot: slot,
-                    glyph_or_char: gid as u32,
-                    size_q4,
-                };
-                if let Some(g) = self.glyph_cache.get(&key) {
-                    return Arc::clone(g);
-                }
-                let g = Arc::new(self.fonts[slot as usize].rasterize_glyph(gid, snapped_px));
-                self.glyph_cache.insert(key, Arc::clone(&g));
-                return g;
-            }
-        }
-
-        // Try symbol fallback font if primary font lacked this Unicode codepoint
-        if let Some(sym_slot) = self.resolve_symbol_slot() {
-            let gid = self.fonts[sym_slot as usize].glyph_index(ch);
-            if gid != 0 {
-                let key = GlyphCacheKey {
-                    font_slot: sym_slot,
-                    glyph_or_char: gid as u32,
-                    size_q4,
-                };
-                if let Some(g) = self.glyph_cache.get(&key) {
-                    return Arc::clone(g);
-                }
-                let g = Arc::new(self.fonts[sym_slot as usize].rasterize_glyph(gid, snapped_px));
-                self.glyph_cache.insert(key, Arc::clone(&g));
-                return g;
-            }
-        }
-
-        // Try CJK fallback font (Chinese/Japanese/Korean) if primary & symbol fonts lacked this glyph
-        if (ch as u32) >= 0x2E80
-            && let Some(cjk_slot) = self.resolve_cjk_slot()
-        {
-            let gid = self.fonts[cjk_slot as usize].glyph_index(ch);
-            if gid != 0 {
-                let key = GlyphCacheKey {
-                    font_slot: cjk_slot,
-                    glyph_or_char: gid as u32,
-                    size_q4,
-                };
-                if let Some(g) = self.glyph_cache.get(&key) {
-                    return Arc::clone(g);
-                }
-                let g = Arc::new(self.fonts[cjk_slot as usize].rasterize_glyph(gid, snapped_px));
-                self.glyph_cache.insert(key, Arc::clone(&g));
-                return g;
-            }
-        }
-
-        // Built-in pure-Rust fallback font
-        let key = GlyphCacheKey {
-            font_slot: u16::MAX,
-            glyph_or_char: ch as u32,
-            size_q4,
-        };
-        if let Some(g) = self.glyph_cache.get(&key) {
-            return Arc::clone(g);
-        }
-        let g = Arc::new(rasterize_fallback(ch, snapped_px));
-        self.glyph_cache.insert(key, Arc::clone(&g));
-        g
-    }
-
-    pub fn measure_text(
-        &mut self,
-        text: &str,
-        family: &str,
-        size_px: f32,
-        weight: u16,
-        italic: bool,
-        letter_spacing: f32,
-    ) -> f32 {
-        if size_px <= 0.1 {
-            return 0.0;
-        }
-        let mut w = 0.0f32;
-        for ch in text.chars() {
-            if ch == '\r' || ch == '\n' {
-                continue;
-            }
-            if ch == '\t' {
-                let g = self.get_glyph(' ', family, size_px, weight, italic);
-                w += g.advance_width * 4.0 + letter_spacing;
-                continue;
-            }
-            let g = self.get_glyph(ch, family, size_px, weight, italic);
-            w += g.advance_width + letter_spacing;
-        }
-        w.max(0.0)
-    }
-
-    /// Computes cumulative X offsets after each character (starting with `0.0` at index 0)
-    /// for accurate caret placement and mouse drag text selection.
-    pub fn char_x_positions(
-        &mut self,
-        text: &str,
-        family: &str,
-        size_px: f32,
-        weight: u16,
-        italic: bool,
-        letter_spacing: f32,
-    ) -> Vec<f32> {
-        if size_px <= 0.1 {
-            return vec![0.0; text.chars().count() + 1];
-        }
-        let mut positions = Vec::with_capacity(text.chars().count() + 1);
-        let mut x = 0.0f32;
-        positions.push(0.0);
-        for ch in text.chars() {
-            let g = self.get_glyph(ch, family, size_px, weight, italic);
-            x += g.advance_width + letter_spacing;
-            positions.push(x);
-        }
-        positions
     }
 }

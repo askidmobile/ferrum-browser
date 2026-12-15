@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ferrum CSS Stacking, Layering &amp; Image Overlay Compatibility Suite</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 8px 10px;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background: #e2e8f0;
+    color: #0f172a;
+  }
+  h1 {
+    margin: 0 0 6px 0;
+    font-size: 14px;
+    font-weight: 700;
+    color: #0f172a;
+  }
+  .row-top {
+    display: grid;
+    grid-template-columns: 396px 344px 1fr;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .row-bot {
+    display: grid;
+    grid-template-columns: 396px 468px 1fr;
+    gap: 8px;
+  }
+  .panel {
+    background: #f8fafc;
+    border: 1px solid #94a3b8;
+    border-radius: 8px;
+    padding: 7px 9px;
+  }
+  .panel h2 {
+    margin: 0 0 3px 0;
+    font-size: 11.5px;
+    color: #1e293b;
+    border-bottom: 1px solid #cbd5e1;
+    padding-bottom: 2px;
+  }
+  .sub {
+    font-size: 9.5px;
+    color: #475569;
+    margin-bottom: 5px;
+    line-height: 1.25;
+  }
+
+  /* =====================================================================
+     CARD 1: White modal cards with stacking-context properties + z:-1 img
+     ===================================================================== */
+  .modal-backdrop {
+    background: #94a3b8;
+    border-radius: 6px;
+    padding: 6px;
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+  }
+  .modal-card {
+    background: #ffffff;
+    border-radius: 10px;
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.25);
+    padding: 4px 6px 6px 6px;
+  }
+  .sc-translate3d { transform: translate3d(0, 0, 0); }
+  .sc-willchange  { will-change: transform; }
+  .sc-contain     { contain: layout paint; }
+  .sc-isolate     { isolation: isolate; }
+  .mini-label {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 3px;
+    text-align: center;
+  }
+  .modal-stage {
+    position: relative;
+    width: 114px;
+    height: 114px;
+    margin: 0 auto;
+    border: 1px solid #475569;
+  }
+  .modal-stage img.neg-z-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    z-index: -1;
+    display: block;
+  }
+  .sel-grid {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+  }
+  .sel-cell {
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    background: transparent;
+    cursor: pointer;
+  }
+  .sel-cell.selected {
+    background: rgba(59, 130, 246, 0.42);
+    border: 2px solid #2563eb;
+  }
+
+  /* =====================================================================
+     CARD 2: 288x288 rel container + abs inset:0 img + 3x3 <button> grid
+     ===================================================================== */
+  .card2-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .card2-stage {
+    position: relative;
+    width: 288px;
+    height: 288px;
+    background: #ffffff;
+    border: 2px solid #334155;
+  }
+  .card2-stage > img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .btn-grid-3x3 {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+  }
+  .btn-grid-3x3 button {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    cursor: pointer;
+    display: block;
+  }
+  .btn-row0 { background: transparent; }
+  .btn-row1 { background: none; }
+  .btn-row2 { background-color: transparent; appearance: none; -webkit-appearance: none; }
+  .btn-grid-3x3 button.selected {
+    background: rgba(59, 130, 246, 0.40);
+    border: 2px solid #2563eb;
+  }
+
+  /* =====================================================================
+     CARD 3: ::before / ::after z-index:-1 inside 5 stacking-context cards
+     ===================================================================== */
+  .pseudo-backdrop {
+    background: #94a3b8;
+    border-radius: 6px;
+    padding: 6px;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .pseudo-card {
+    position: relative;
+    height: 132px;
+    background: #ffffff;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 4px;
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
+  }
+  .pc-z0        { z-index: 0; }
+  .pc-transz    { transform: translateZ(0); }
+  .pc-container { container-type: inline-size; }
+  .pc-clippath  { clip-path: inset(0 round 8px); }
+  .pc-backdrop  { backdrop-filter: blur(2px); }
+
+  .pc-before::before {
+    content: "";
+    position: absolute;
+    inset: 20px 6px 6px 6px;
+    z-index: -1;
+    background-image: url('/assets/grid_3x3.png');
+    background-size: cover;
+    background-position: center;
+    border: 1px solid #475569;
+  }
+  .pc-after::after {
+    content: "";
+    position: absolute;
+    inset: 20px 6px 6px 6px;
+    z-index: -1;
+    background-image: url('/assets/grid_3x3.png');
+    background-size: cover;
+    background-position: center;
+    border: 1px solid #475569;
+  }
+  .pseudo-sel {
+    position: absolute;
+    right: 10px;
+    top: 56px;
+    width: 34px;
+    height: 34px;
+    background: rgba(59, 130, 246, 0.42);
+    border: 2px solid #2563eb;
+  }
+  .pseudo-note {
+    background: #e2e8f0;
+    border: 1px dashed #475569;
+    border-radius: 8px;
+    padding: 6px;
+    font-size: 9.5px;
+    color: #1e293b;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    line-height: 1.3;
+  }
+
+  /* =====================================================================
+     CARD 4: JPEG (SOF2, DRI, Gray, SOF0) + RGBA/Palette PNG + WebP 3x3
+     ===================================================================== */
+  .card4-body {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+  }
+  .fmt-stage {
+    position: relative;
+    width: 216px;
+    height: 216px;
+    flex: 0 0 216px;
+    border: 2px solid #334155;
+    background: repeating-conic-gradient(#cbd5e1 0% 25%, #64748b 0% 50%) 50% / 14px 14px;
+    background-color: #64748b;
+  }
+  .fmt-img-grid {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+    gap: 3px;
+    padding: 3px;
+  }
+  .fmt-img-grid img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    border: 1px solid #1e293b;
+  }
+  .fmt-overlay {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+    gap: 3px;
+    padding: 3px;
+  }
+  .fmt-cell {
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    cursor: pointer;
+  }
+  .fmt-cell.selected {
+    background: rgba(59, 130, 246, 0.42);
+    border: 2px solid #2563eb;
+  }
+  .fmt-legend {
+    font-size: 9.5px;
+    line-height: 1.4;
+    color: #1e293b;
+  }
+  .fmt-legend code {
+    font-family: Consolas, monospace;
+    font-size: 9.5px;
+    background: #e2e8f0;
+    padding: 0 3px;
+    border-radius: 3px;
+  }
+  .status-pill {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: #0f172a;
+    color: #f8fafc;
+    font-size: 9.5px;
+    font-family: Consolas, monospace;
+  }
+
+  /* =====================================================================
+     CARD 5: Flex & Grid Appendix E z-index:-1, auto, 0, 1, 2 + overflow:hidden
+     ===================================================================== */
+  .card5-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .stack-backdrop {
+    background: #94a3b8;
+    border-radius: 6px;
+    padding: 5px;
+  }
+  .stack-title {
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 3px;
+  }
+  .grid-stack-box {
+    display: grid;
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+    position: relative;
+    isolation: isolate;
+    background: #ffffff;
+    border: 2px solid #334155;
+    border-radius: 12px;
+    overflow: hidden;
+    height: 196px;
+  }
+  .g-item {
+    grid-column: 1;
+    grid-row: 1;
+    width: 84px;
+    height: 62px;
+    border-radius: 7px;
+    border: 2px solid #0f172a;
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 4px 5px;
+  }
+  /* Reverse DOM order: z:2 first, z:-1 last — Appendix E MUST paint PURPLE on top, RED on bottom! */
+  .g-z2    { z-index: 2;  background: #7c3aed; margin-left: 112px; margin-top: 116px; }
+  .g-z1    { z-index: 1;  background: #2563eb; margin-left: 86px;  margin-top: 89px; }
+  .g-z0    { z-index: 0;  background: #16a34a; margin-left: 60px;  margin-top: 62px; }
+  .g-auto  {              background: #d97706; margin-left: 34px;  margin-top: 35px; }
+  .g-zm1   { z-index: -1; background: #dc2626; margin-left: 8px;   margin-top: 8px; }
+
+  .flex-stack-box {
+    display: flex;
+    align-items: flex-start;
+    padding: 8px 6px;
+    transform: translate3d(0, 0, 0);
+    background: #ffffff;
+    border: 2px solid #334155;
+    border-radius: 12px;
+    overflow: hidden;
+    height: 196px;
+  }
+  .f-item {
+    flex: 0 0 64px;
+    height: 66px;
+    border-radius: 7px;
+    border: 2px solid #0f172a;
+    color: #ffffff;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 4px 5px;
+  }
+  /* Reverse DOM order in Flex container (z:2 -> z:1 -> z:0 -> auto -> z:-1) */
+  .f-z2   { z-index: 2;  background: #7c3aed; margin-top: 0px; }
+  .f-z1   { z-index: 1;  background: #2563eb; margin-left: -30px; margin-top: 26px; }
+  .f-z0   { z-index: 0;  background: #16a34a; margin-left: -30px; margin-top: 52px; }
+  .f-auto {              background: #d97706; margin-left: -30px; margin-top: 78px; }
+  .f-zm1  { z-index: -1; background: #dc2626; margin-left: -30px; margin-top: 104px; }
+
+  /* =====================================================================
+     CARD 6: appearance:none checkbox 3x3 over img + <body> bg vs z:-1
+     ===================================================================== */
+  .card6-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .c6-box {
+    background: #94a3b8;
+    border-radius: 6px;
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .chk-stage {
+    position: relative;
+    width: 174px;
+    height: 174px;
+    border: 2px solid #334155;
+    background: #ffffff;
+  }
+  .chk-stage > img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .chk-grid {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(3, 1fr);
+  }
+  .chk-grid input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.7);
+    cursor: pointer;
+    display: block;
+  }
+  .chk-grid input[type="checkbox"]:checked {
+    background: rgba(59, 130, 246, 0.42);
+    border: 2px solid #2563eb;
+  }
+  .body-z-iframe {
+    width: 174px;
+    height: 174px;
+    border: 2px solid #334155;
+    display: block;
+    background: #ffffff;
+  }
+</style>
+</head>
+<body>
+  <h1>Ferrum CSS Stacking Context, Layering &amp; Image-Overlay Compat Suite (6 Cards — Ref: 3x3 Blank-Under-Selection Bug)</h1>
+
+  <div class="row-top">
+    <!-- CARD 1: White modal card stacking contexts + z-index: -1 3x3 image -->
+    <div class="panel" id="card1">
+      <h2>1. White Modal Stacking Contexts + z-index:-1 3x3 Image</h2>
+      <div class="sub">All 4 modals MUST show colorful 3x3 mosaic under translucent-blue (1,2) tile (NOT white!).</div>
+      <div class="modal-backdrop">
+        <div class="modal-card sc-translate3d" id="c1-translate3d">
+          <div class="mini-label">1A: translate3d(0,0,0)</div>
+          <div class="modal-stage">
+            <img class="neg-z-img" src="/assets/grid_3x3.png" alt="3x3">
+            <div class="sel-grid" data-grid="1A">
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell selected"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-card sc-willchange" id="c1-willchange">
+          <div class="mini-label">1B: will-change:transform</div>
+          <div class="modal-stage">
+            <img class="neg-z-img" src="/assets/grid_3x3.png" alt="3x3">
+            <div class="sel-grid" data-grid="1B">
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell selected"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-card sc-contain" id="c1-contain">
+          <div class="mini-label">1C: contain:layout paint</div>
+          <div class="modal-stage">
+            <img class="neg-z-img" src="/assets/grid_3x3.png" alt="3x3">
+            <div class="sel-grid" data-grid="1C">
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell selected"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-card sc-isolate" id="c1-isolate">
+          <div class="mini-label">1D: isolation:isolate</div>
+          <div class="modal-stage">
+            <img class="neg-z-img" src="/assets/grid_3x3.png" alt="3x3">
+            <div class="sel-grid" data-grid="1D">
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell selected"></div>
+              <div class="sel-cell"></div><div class="sel-cell"></div><div class="sel-cell"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CARD 2: position:relative + abs inset:0 <img> under 3x3 <button> overlay -->
+    <div class="panel" id="card2">
+      <h2>2. abs inset:0 &lt;img&gt; Under 3x3 &lt;button&gt; Grid</h2>
+      <div class="sub">R0: bg:transparent | R1: bg:none | R2: appearance:none. All 9 tiles MUST show image!</div>
+      <div class="card2-wrap">
+        <div class="card2-stage" id="c2-stage">
+          <img src="/assets/grid_3x3.png" alt="3x3 base">
+          <div class="btn-grid-3x3" id="c2-grid">
+            <button type="button" class="btn-row0" data-idx="0"></button>
+            <button type="button" class="btn-row0" data-idx="1"></button>
+            <button type="button" class="btn-row0" data-idx="2"></button>
+            <button type="button" class="btn-row1" data-idx="3"></button>
+            <button type="button" class="btn-row1" data-idx="4"></button>
+            <button type="button" class="btn-row1 selected" data-idx="5"></button>
+            <button type="button" class="btn-row2" data-idx="6"></button>
+            <button type="button" class="btn-row2" data-idx="7"></button>
+            <button type="button" class="btn-row2" data-idx="8"></button>
+          </div>
+        </div>
+        <div class="status-pill" id="c2-status">Card2 clicks: 0 (tile 5 pre-selected)</div>
+      </div>
+    </div>
+
+    <!-- CARD 3: ::before / ::after z-index:-1 inside 5 stacking-context cards -->
+    <div class="panel" id="card3">
+      <h2>3. ::before / ::after z-index:-1 in 5 Stacking Contexts</h2>
+      <div class="sub">3A, 3B, 3D, 3E MUST show 3x3 bg under blue badge (3C container-type:inline-size matches Chrome 158 blank per CSS Containment 3).</div>
+      <div class="pseudo-backdrop">
+        <div class="pseudo-card pc-z0 pc-before" id="c3-z0">
+          <div class="mini-label">3A: z-index:0 ::before</div>
+          <div class="pseudo-sel"></div>
+        </div>
+        <div class="pseudo-card pc-transz pc-before" id="c3-transz">
+          <div class="mini-label">3B: translateZ(0) ::before</div>
+          <div class="pseudo-sel"></div>
+        </div>
+        <div class="pseudo-card pc-container pc-before" id="c3-container">
+          <div class="mini-label">3C: container-type ::before</div>
+          <div class="pseudo-sel"></div>
+        </div>
+        <div class="pseudo-card pc-clippath pc-after" id="c3-clippath">
+          <div class="mini-label">3D: clip-path ::after</div>
+          <div class="pseudo-sel"></div>
+        </div>
+        <div class="pseudo-card pc-backdrop pc-after" id="c3-backdrop">
+          <div class="mini-label">3E: backdrop-filter ::after</div>
+          <div class="pseudo-sel"></div>
+        </div>
+        <div class="pseudo-note">
+          <strong>PASS Criteria:</strong>
+          <span>3A, 3B, 3D, 3E show vivid 3x3 mosaic inside white card.</span>
+          <span>3C matches Chrome 158 (no layout containment).</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="row-bot">
+    <!-- CARD 4: Progressive SOF2, DRI/RST, Grayscale JPEG + RGBA/Palette PNG + WebP -->
+    <div class="panel" id="card4">
+      <h2>4. Image Formats (SOF2, DRI, Gray, PNG, WebP) + 3x3</h2>
+      <div class="sub">All 9 tiles MUST decode cleanly under clickable 3x3 overlay.</div>
+      <div class="card4-body">
+        <div class="fmt-stage" id="c4-stage">
+          <div class="fmt-img-grid" id="c4-imgs">
+            <img data-fmt="SOF2" src="/assets/prog_sof2.jpg" alt="SOF2">
+            <img data-fmt="DRI"  src="/assets/restart_dri.jpg" alt="DRI">
+            <img data-fmt="GRAY" src="/assets/gray_sof0.jpg" alt="GRAY">
+            <img data-fmt="P+D"  src="/assets/prog_dri.jpg" alt="SOF2+DRI">
+            <img data-fmt="RGBA" src="/assets/rgba_alpha.png" alt="RGBA">
+            <img data-fmt="PLTE" src="/assets/palette_trns.png" alt="PLTE+tRNS">
+            <img data-fmt="VP8L" src="/webp/vp8l.webp" alt="VP8L">
+            <img data-fmt="VP8X" src="/webp/vp8x_alpha.webp" alt="VP8X">
+            <img data-fmt="SOF0" src="/assets/base_sof0.jpg" alt="SOF0">
+          </div>
+          <div class="fmt-overlay" id="c4-overlay">
+            <div class="fmt-cell" data-idx="0"></div>
+            <div class="fmt-cell" data-idx="1"></div>
+            <div class="fmt-cell" data-idx="2"></div>
+            <div class="fmt-cell" data-idx="3"></div>
+            <div class="fmt-cell" data-idx="4"></div>
+            <div class="fmt-cell selected" data-idx="5"></div>
+            <div class="fmt-cell" data-idx="6"></div>
+            <div class="fmt-cell" data-idx="7"></div>
+            <div class="fmt-cell" data-idx="8"></div>
+          </div>
+        </div>
+        <div class="fmt-legend">
+          <div><strong>R0:</strong> <code>P</code> SOF2 | <code>R</code> DRI | <code>G</code> Gray</div>
+          <div><strong>R1:</strong> <code>D</code> P+DRI | <code>A</code> RGBA | <code>T</code> PLTE</div>
+          <div><strong>R2:</strong> <code>W</code> VP8L | <code>●</code> VP8X | <code>B</code> SOF0</div>
+          <div style="margin-top:4px;">Alpha tiles: <code>A</code>, <code>T</code>, <code>●</code>.</div>
+          <div class="status-pill" id="c4-decode">Decoded: ...</div>
+          <div class="status-pill" id="c4-click">Clicks: 0</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CARD 5: Flex/Grid z-index:-1, auto, 0, 1, 2 + overflow:hidden; border-radius:12px -->
+    <div class="panel" id="card5">
+      <h2>5. Appendix E (z: -1, auto, 0, 1, 2) + radius:12px</h2>
+      <div class="sub">Reverse DOM order: PURPLE(2) &gt; BLUE(1) &gt; GREEN(0) &gt; AMBER(auto) &gt; RED(-1) &gt; WHITE!</div>
+      <div class="card5-pair">
+        <div class="stack-backdrop">
+          <div class="stack-title">5A: CSS Grid (isolation:isolate)</div>
+          <div class="grid-stack-box" id="c5-grid">
+            <div class="g-item g-z2">z: 2 TOP</div>
+            <div class="g-item g-z1">z: 1</div>
+            <div class="g-item g-z0">z: 0</div>
+            <div class="g-item g-auto">auto</div>
+            <div class="g-item g-zm1">z: -1</div>
+          </div>
+        </div>
+        <div class="stack-backdrop">
+          <div class="stack-title">5B: CSS Flex (translate3d)</div>
+          <div class="flex-stack-box" id="c5-flex">
+            <div class="f-item f-z2">z: 2<br>TOP</div>
+            <div class="f-item f-z1">z: 1</div>
+            <div class="f-item f-z0">z: 0</div>
+            <div class="f-item f-auto">auto</div>
+            <div class="f-item f-zm1">z: -1<br>BOT</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CARD 6: appearance:none checkbox 3x3 over image + <body> bg vs z-index:-1 -->
+    <div class="panel" id="card6">
+      <h2>6. appearance:none Checkbox 3x3 &amp; &lt;body&gt; bg vs z:-1</h2>
+      <div class="sub">6A: transparent checkboxes (NO UA white!). 6B: propagated &lt;body&gt; #fff MUST stay BEHIND z:-1 img!</div>
+      <div class="card6-pair">
+        <div class="c6-box">
+          <div class="stack-title">6A: appearance:none checkbox 3x3</div>
+          <div class="chk-stage" id="c6-chk-stage">
+            <img src="/assets/grid_3x3.png" alt="3x3 checkbox base">
+            <div class="chk-grid" id="c6-chk-grid">
+              <input type="checkbox"><input type="checkbox"><input type="checkbox">
+              <input type="checkbox"><input type="checkbox"><input type="checkbox" checked>
+              <input type="checkbox"><input type="checkbox"><input type="checkbox">
+            </div>
+          </div>
+        </div>
+        <div class="c6-box">
+          <div class="stack-title">6B: &lt;body&gt; #fff vs z-index:-1 img</div>
+          <iframe class="body-z-iframe" id="c6-body-iframe" title="body bg vs z-1" src="/body_z_frame.html"></iframe>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+  // Card 1 clickable selection cells
+  document.querySelectorAll('.sel-cell').forEach(function(cell) {
+    cell.addEventListener('click', function() {
+      cell.classList.toggle('selected');
+    });
+  });
+
+  // Card 2 clickable button overlay
+  var c2Clicks = 0;
+  document.querySelectorAll('#c2-grid button').forEach(function(btn) {
+    btn.addEventListener('click', function() {
+      btn.classList.toggle('selected');
+      c2Clicks += 1;
+      document.getElementById('c2-status').textContent =
+        'Card2 clicks: ' + c2Clicks + ' (last tile #' + btn.getAttribute('data-idx') + ')';
+    });
+  });
+
+  // Card 4 clickable format overlay + decode verification
+  var c4Clicks = 0;
+  document.querySelectorAll('#c4-overlay .fmt-cell').forEach(function(cell) {
+    cell.addEventListener('click', function() {
+      cell.classList.toggle('selected');
+      c4Clicks += 1;
+      document.getElementById('c4-click').textContent =
+        'Clicks: ' + c4Clicks + ' (tile #' + cell.getAttribute('data-idx') + ')';
+    });
+  });
+
+  function updateDecodeStatus() {
+    var imgs = document.querySelectorAll('#c4-imgs img');
+    var ok = 0;
+    var bad = [];
+    imgs.forEach(function(im) {
+      if (im.complete && im.naturalWidth > 0 && im.naturalHeight > 0) {
+        ok += 1;
+      } else {
+        bad.push(im.getAttribute('data-fmt'));
+      }
+    });
+    document.getElementById('c4-decode').textContent =
+      'Decoded: ' + ok + '/' + imgs.length + (bad.length ? ' FAIL:' + bad.join(',') : ' ALL OK');
+  }
+  document.querySelectorAll('#c4-imgs img').forEach(function(im) {
+    im.addEventListener('load', updateDecodeStatus);
+    im.addEventListener('error', updateDecodeStatus);
+  });
+  setTimeout(updateDecodeStatus, 400);
+  setTimeout(updateDecodeStatus, 1200);
+</script>
+</body>
+</html>
