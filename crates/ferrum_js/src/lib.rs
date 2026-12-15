@@ -731,6 +731,537 @@ mod tests {
     }
 
     #[test]
+    fn test_join_dense_fast_path_semantics() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            out.push([1, "a", true, null, undefined, 2.5, ""].join("-"));
+            out.push([1, 2, 3].join());
+            out.push([].join("|"));
+            out.push(new Array(3).join("x"));
+            out.push([1, , 3].join(","));
+            out.push(["😀", "é", "x"].join("|"));
+
+            var extra = [1, 2, 3];
+            extra.note = "kept";
+            out.push(extra.join("|"));
+
+            var mutated = [1, 2];
+            mutated[0] = { toString() { mutated[1] = "changed"; return "first"; } };
+            out.push(mutated.join("-"));
+
+            var getter = ["a"];
+            Object.defineProperty(getter, "1", {
+                get() { getter.push("pushed"); return "b"; },
+                enumerable: true,
+                configurable: true
+            });
+            getter.push("c");
+            out.push(getter.join(","));
+            out.push(getter.length);
+
+            var cyclic = [1];
+            cyclic.push(cyclic);
+            out.push(cyclic.join(","));
+
+            var nested = [1, [2, 3], 4];
+            out.push(nested.join(","));
+
+            out.push("ok");
+            out.join(";");
+        "#;
+        let res = rt.eval_script(script).expect("join semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "1-a-true---2.5-;1,2,3;;xx;1,,3;😀|é|x;1|2|3;first-changed;a,b,c;4;1,;1,2,3,4;ok"
+        );
+    }
+
+    #[test]
+    fn test_map_set_order_and_fxhash_table() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var m = new Map([["a", 1], ["b", 2]]);
+            m.set("a", 3);
+            var keys1 = Array.from(m.keys()).join(",");
+            var vals1 = Array.from(m.values()).join(",");
+            m.delete("b");
+            m.set("c", 4);
+            var entries = Array.from(m.entries()).map(function(e) { return e[0] + ":" + e[1]; }).join(",");
+            var s = new Set([1, 2, 3]);
+            s.delete(2);
+            s.add(2);
+            var order = Array.from(s.values()).join(",");
+            [keys1, vals1, entries, order].join("|");
+        "#;
+        let res = rt.eval_script(script).expect("Map/Set table semantics");
+        assert_eq!(rt.val_to_string(&res), "a,b|3,2|a:3,c:4|1,3,2");
+    }
+
+    #[test]
+    fn test_loop_header_and_lexical_env_reuse() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var closures = [];
+            for (let i = 0; i < 3; i++) closures.push(function() { return i; });
+            out.push(closures.map(function(f) { return f(); }).join(","));
+
+            var evalClosures = [];
+            for (let i = 0; i < 3; i++) evalClosures.push(eval("(function(){return i})"));
+            out.push(evalClosures.map(function(f) { return f(); }).join(","));
+
+            var ofClosures = [];
+            for (const x of [1, 2, 3]) ofClosures.push(function() { return x; });
+            out.push(ofClosures.map(function(f) { return f(); }).join(","));
+
+            var sum = 0;
+            for (const x of [4, 5, 6]) sum += x;
+            out.push(sum);
+
+            var blockClosures = [];
+            for (var b = 0; b < 3; b++) {
+                let q = b * 2;
+                blockClosures.push(function() { return q; });
+            }
+            out.push(blockClosures.map(function(f) { return f(); }).join(","));
+
+            var count = 0;
+            for (var i = 0; i < 5; i++) { if (i === 2) i = "x"; count++; }
+            out.push(count);
+
+            var arr = [1, 2, 3], total = 0;
+            for (var i = 0; i < arr.length; i++) {
+                total += arr[i];
+                if (i === 1) arr = [1, 2, 3, 4, 5];
+            }
+            out.push(total);
+
+            var down = 0;
+            for (var i = 3; i !== 0; i--) down += i;
+            out.push(down);
+
+            var up = 0;
+            for (var i = 0; i <= 3; i += 1) up += i;
+            out.push(up);
+
+            var step = 0;
+            for (var i = 5; i > 0; i -= 2) step += i;
+            out.push(step);
+
+            var varClosures = [];
+            for (var i = 0; i < 3; i++) varClosures.push(function() { return i; });
+            out.push(varClosures.map(function(f) { return f(); }).join(","));
+
+            function outer() {
+                var n = 3;
+                function inner() {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) {
+                        if (i === 0) n = 1;
+                        s++;
+                    }
+                    return s;
+                }
+                return inner();
+            }
+            out.push(outer());
+
+            var codes = 0;
+            for (var i = 0; i < "abc".length; i++) codes += "abc".charCodeAt(i);
+            out.push(codes);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("loop semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "0,1,2|0,1,2|1,2,3|15|0,2,4|3|15|6|6|9|3,3,3|1|294"
+        );
+    }
+
+    #[test]
+    fn test_ident_cache_leaf_functions_and_global_bindings() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var gv = 1;
+            function readGv() { return gv; }
+            gv = 2;
+            window.gv = 3;
+            out.push(readGv());
+            window.gv = 4;
+            out.push(readGv());
+
+            implicitGlobal = 5;
+            function readImplicit() { return implicitGlobal; }
+            out.push(readImplicit());
+            Object.defineProperty(window, "implicitGlobal", {
+                get: function() { return 9; },
+                configurable: true
+            });
+            out.push(readImplicit());
+            delete window.implicitGlobal;
+            out.push(typeof implicitGlobal);
+
+            function leaf(x) { return x * 2; }
+            out.push(leaf(21));
+
+            function mkAdder(x) { return function(y) { return x + y; }; }
+            var add5 = mkAdder(5);
+            out.push(add5(3));
+
+            function retThis() { return this; }
+            var obj = { f: retThis, x: 42 };
+            out.push(obj.f() === obj);
+            out.push(retThis() === globalThis);
+
+            var arrow = (v) => v + 1;
+            out.push(arrow(41));
+
+            function withArgs() { return arguments.length; }
+            out.push(withArgs(1, 2, 3));
+
+            function fact(n) { return n <= 1 ? 1 : n * fact(n - 1); }
+            out.push(fact(6));
+
+            function withLocal(a) { var z = (a + 1) | 0; return z; }
+            out.push(withLocal(10));
+
+            var loopSum = 0;
+            for (var li = 0; li < 5; li++) loopSum += li;
+            out.push(loopSum);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("ident/leaf/global semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "3|4|5|9|undefined|42|8|true|true|42|3|720|11|10"
+        );
+    }
+
+    #[test]
+    fn test_parser_backtracking_arrows_and_destructuring() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            const add = (a, b = 1) => a + b;
+            out.push(add(2));
+            out.push(add(2, 3));
+            const dbl = x => x * 2;
+            out.push(dbl(4));
+            var mk = (a) => (b) => a + b;
+            out.push(mk(1)(2));
+            out.push(((1 + 2) * 3));
+
+            var obj = { a: 1, b: 2 }, a = 0, b = 0;
+            ({ a, b } = obj);
+            out.push(a + b);
+            var arr = [1, 2, 3], first = 0, rest = [];
+            [first, ...rest] = arr;
+            out.push(first + ":" + rest.join(","));
+
+            var sum = 0;
+            for (const [x, y] of [[1, 2], [3, 4]]) sum += x * y;
+            out.push(sum);
+            var k = 0;
+            for (var i = 0; i < 3; i++) {}
+            out.push(i);
+            var t = 0;
+            for (let i2 = 0; i2 < 3; i2++) { let q = i2 * 2; t += q; }
+            out.push(t);
+            function destruct({ a = 5, b }, [c, d]) { return a + b + c + d; }
+            out.push(destruct({ b: 2 }, [1, 1]));
+            function* gen() { yield 1; yield* [2, 3]; }
+            out.push(Array.from(gen()).join(""));
+            class C { static x = 2; y = 3; m() { return this.y; } }
+            out.push(C.x + new C().m());
+            var outer = 0;
+            loop: for (var i3 = 0; i3 < 3; i3++) {
+                for (var j3 = 0; j3 < 3; j3++) {
+                    if (j3 === 1) continue loop;
+                    outer++;
+                }
+            }
+            out.push(outer);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("parser backtracking semantics");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "3|5|8|3|9|3|1:2,3|14|3|6|9|123|5|3"
+        );
+        assert!(super::parser::parse_script("var f = x
+=> x;").is_err());
+        assert!(super::parser::parse_script("[...a, b] = [1, 2];").is_err());
+        assert!(super::parser::parse_script("({ a }) = 1;").is_err());
+    }
+
+    #[test]
+    fn test_global_cache_redefinition_and_slot_index_stability() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var gx = 1;
+            function rgx() { return gx; }
+            out.push(rgx());
+            Object.defineProperty(window, "gx", { value: 7, writable: true });
+            out.push(rgx());
+            gx = 8;
+            out.push(rgx());
+
+            ig1 = 1; ig2 = 2; ig3 = 3;
+            function rig() { return ig2 + "," + ig3; }
+            out.push(rig());
+            delete window.ig1;
+            out.push(rig());
+            out.push(typeof ig1);
+
+            var big = { };
+            for (var n = 0; n < 64; n++) big["k" + n] = n;
+            var sum = 0;
+            for (var k in big) sum += big[k];
+            out.push(sum);
+            delete big.k10;
+            out.push(big.k63);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("global cache + promoted slots");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "1|7|8|2,3|2,3|undefined|2016|63"
+        );
+    }
+
+    #[test]
+    fn test_tiny_functions_native_fast_path_and_ascii_join() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            function noop() {}
+            out.push(String(noop()));
+            function side(x) { sideResult = x + 1; }
+            var sideReturn = side(4);
+            out.push(String(sideReturn));
+            out.push(sideResult);
+            function mk(y) { return function() { return y; }; }
+            var getter = mk(7);
+            out.push(getter());
+            var calls = 0;
+            function touch(x) { calls += x; }
+            touch(3);
+            out.push(calls);
+            var ev = eval;
+            out.push(ev("2+3"));
+            out.push(parseInt("42"));
+            var threw = false;
+            try { Map(); } catch (e) { threw = /requires new/.test(String(e)); }
+            out.push(threw);
+            out.push(["a", "b", "c"].join("|"));
+            out.push(["", "", ""].join("-"));
+            out.push(["a", "b"].join(""));
+            out.push(["é", "b"].join("-"));
+            out.join(";");
+        "#;
+        let res = rt.eval_script(script).expect("tiny functions and native dispatch");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "undefined;undefined;5;7;3;5;42;true;a|b|c;--;ab;é-b"
+        );
+    }
+
+    #[test]
+    fn test_json_fast_integer_and_string_paths() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            out.push(Object.is(JSON.parse("-0"), -0));
+            out.push(JSON.parse("18446744073709551615") === 18446744073709552000);
+            out.push(JSON.parse("9007199254740993") === 9007199254740992);
+            out.push(JSON.parse("1.5e3"));
+            var bs = String.fromCharCode(92);
+            out.push(JSON.parse('"plain' + bs + 'u0041"') === "plainA");
+            out.push(JSON.parse('"a' + bs + 'tb"').charCodeAt(1) === 9);
+            var bad1 = false;
+            try { JSON.parse("01"); } catch (e) { bad1 = true; }
+            var bad2 = false;
+            try { JSON.parse("1e"); } catch (e) { bad2 = true; }
+            var bad3 = false;
+            try { JSON.parse('"bad' + String.fromCharCode(10) + 'line"'); } catch (e) { bad3 = true; }
+            out.push(bad1, bad2, bad3);
+            out.push(JSON.stringify(JSON.parse('{"a":[1,2,3],"b":"x"}')));
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("JSON fast paths");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "true|true|true|1500|true|true|true|true|true|{\"a\":[1,2,3],\"b\":\"x\"}"
+        );
+    }
+
+    #[test]
+    fn test_dom_member_ic_invalidation() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var el = document.createElement("div");
+            el.className = "item 1";
+            document.body.appendChild(el);
+            function read() { return el.className; }
+            function readMethod() { return el.getAttribute("class"); }
+            for (var i = 0; i < 50; i++) { read(); readMethod(); }
+            out.push(read(), readMethod());
+
+            Object.defineProperty(Element.prototype, "className", {
+                get: function() { return "patched"; },
+                configurable: true
+            });
+            out.push(read());
+
+            Element.prototype.getAttribute = function() { return "custom"; };
+            out.push(readMethod());
+
+            Object.defineProperty(el, "className", { value: "own", configurable: true });
+            out.push(el.className);
+
+            var el2 = document.createElement("div");
+            el2.className = "orig";
+            document.body.appendChild(el2);
+            function read2() { return el2.className; }
+            for (i = 0; i < 50; i++) read2();
+            Object.setPrototypeOf(el2, { get className() { return "changed"; } });
+            out.push(read2());
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("DOM member cache invalidation");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "item 1|item 1|patched|custom|own|changed"
+        );
+    }
+
+    #[test]
+    fn test_json_simd_string_scan_paths() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var long = "x".repeat(200);
+            var parsed = JSON.parse('"' + long + '"');
+            out.push(parsed.length, parsed === long);
+            var bs = String.fromCharCode(92);
+            var text = "a".repeat(100) + bs + "u0042" + "b".repeat(100);
+            var escaped = JSON.parse('"' + text + '"');
+            out.push(escaped.length, escaped.charCodeAt(100), escaped.length === 201);
+            var badControl = false;
+            try {
+                JSON.parse('"' + "a".repeat(100) + String.fromCharCode(1) + "b".repeat(100) + '"');
+            } catch (e) { badControl = true; }
+            out.push(badControl);
+            var badQuote = false;
+            try {
+                JSON.parse('"' + "a".repeat(100) + '"' + 'tail"');
+            } catch (e) { badQuote = true; }
+            out.push(badQuote);
+            // Long string with a trailing escape after the 32-byte vector loop.
+            var tail = "z".repeat(97) + bs + "n";
+            var tailParsed = JSON.parse('"' + tail + '"');
+            out.push(tailParsed.length, tailParsed.charCodeAt(97));
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("JSON SIMD string scanning");
+        assert_eq!(rt.val_to_string(&res), "200|true|201|66|true|true|true|98|10");
+    }
+
+    #[test]
+    fn test_for_of_bindings_and_deep_postfix_chains() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var total = 0;
+            for (var v of [1, 2, 3, 4]) total += v;
+            out.push(total, v);
+            var fns = [];
+            for (let x of [5, 6, 7]) fns.push(function() { return x; });
+            out.push(fns.map(function(f) { return f(); }).join(","));
+            var pairs = 0;
+            for (const [a, b] of [[1, 2], [3, 4]]) pairs += a * 10 + b;
+            out.push(pairs);
+            var obj = { f: function() { return obj; } };
+            var cur = obj;
+            var chain = obj;
+            for (var i = 0; i < 120; i++) chain = chain.f();
+            out.push(chain === obj);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("for-of bindings");
+        assert_eq!(rt.val_to_string(&res), "10|4|5,6,7|46|true");
+
+        let mut deep = String::from("var o={}; o.x=o; var r=o");
+        for _ in 0..1200 {
+            deep.push_str(".x");
+        }
+        deep.push_str("; r=o===r; r;");
+        let res = rt.eval_script(&deep).expect("deep member chain");
+        assert_eq!(rt.val_to_string(&res), "true");
+    }
+
+    #[test]
+    fn test_loop_header_hot_paths_with_closures_and_mutations() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var out = [];
+            var fns = [];
+            for (let i = 0; i < 40; i++) {
+                let q = i * 2;
+                fns.push(function() { return q; });
+            }
+            out.push(fns[0]() + "," + fns[20]() + "," + fns[39]());
+
+            var shared = [];
+            for (var k = 0; k < 40; k++) shared.push(function() { return k; });
+            out.push(shared[0]() + "," + shared[39]());
+
+            var count = 0;
+            for (var i = 0; i < 100; i++) { if (i === 50) i = "x"; count++; }
+            out.push(count);
+
+            var arr = [];
+            for (var j = 0; j < 20; j++) arr.push(j);
+            var sum = 0;
+            for (var t = 0; t < arr.length; t++) {
+                sum += arr[t];
+                if (t === 5) arr.length = 10;
+            }
+            out.push(sum);
+
+            var total = 0;
+            for (let z = 0; z < 40; z++) {
+                if (z === 20) continue;
+                total += z;
+            }
+            out.push(total);
+
+            var g = 0;
+            for (g = 0; g < 30; g++) {
+                if (g === 15) {
+                    Object.defineProperty(window, "g", { value: 100, writable: true });
+                }
+            }
+            out.push(g, window.g);
+
+            var text = "abcdefghij".repeat(5);
+            var bits = 0;
+            for (var b = 0; b < text.length; b++) bits += text.charCodeAt(b) & 1;
+            out.push(bits, text.length);
+            out.join("|");
+        "#;
+        let res = rt.eval_script(script).expect("hot loop header paths");
+        assert_eq!(
+            rt.val_to_string(&res),
+            "0,40,78|40,40|51|45|760|101|101|25|50"
+        );
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

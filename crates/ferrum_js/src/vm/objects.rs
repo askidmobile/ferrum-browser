@@ -215,6 +215,7 @@ impl JsRuntime {
         if id == self.object_proto || !self.heap[id.0].extensible {
             return false;
         }
+        self.dom_version = self.dom_version.wrapping_add(1);
         let mut cur = p;
         for _ in 0..256 {
             let Some(oid) = cur else {
@@ -291,6 +292,9 @@ impl JsRuntime {
         k: &str,
         d: &Descriptor,
     ) -> Result<bool, JsVal> {
+        if self.heap[id.0].dom_proto {
+            self.dom_version = self.dom_version.wrapping_add(1);
+        }
         if let ObjectKind::Storage { persistent } = self.heap[id.0].kind
             && !k.starts_with("@@")
         {
@@ -350,9 +354,6 @@ impl JsRuntime {
             // The object environment reads the new descriptor directly.
             // Never discard an independent global let/const binding.
             self.envs[self.global_env.0].bindings.remove(k);
-        }
-        if id == self.global_obj {
-            self.global_epoch = self.global_epoch.wrapping_add(1);
         }
         self.heap[id.0].put(k, slot);
         Ok(true)

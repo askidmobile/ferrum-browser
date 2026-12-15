@@ -671,6 +671,7 @@ impl Compiler {
                 cond,
                 step,
                 body,
+                ..
             } => {
                 let label = label.take();
                 let init = init.take();
@@ -687,6 +688,7 @@ impl Compiler {
                 pattern,
                 iterable,
                 body,
+                ..
             } => {
                 let label = label.take();
                 let is_of = *is_of;

@@ -116,8 +116,11 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
     }
     let bytes = src.as_bytes();
     let mut braces = 0usize;
+    // Minified bundles average ~2-3 bytes per token; reserving half the
+    // source length avoids a large mid-parse token vector reallocation
+    // while keeping the overhead modest for whitespace-heavy sources.
     let init_cap = if template_depth == 0 {
-        (bytes.len() / 3).max(16)
+        (bytes.len() / 2 + 16).max(16)
     } else {
         16
     };

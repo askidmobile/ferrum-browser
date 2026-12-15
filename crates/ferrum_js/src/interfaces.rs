@@ -307,6 +307,10 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     for (&id, &obj) in &rt.dom_wrappers {
         rt.heap[obj.0].proto = Some(prototype_for(rt, id));
     }
+    let prototypes: Vec<_> = rt.dom_interfaces.values().copied().collect();
+    for proto in prototypes {
+        rt.heap[proto.0].dom_proto = true;
+    }
 }
 
 pub(crate) fn prototype_for(rt: &JsRuntime, node: NodeId) -> ObjId {

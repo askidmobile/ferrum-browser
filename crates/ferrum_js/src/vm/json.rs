@@ -58,6 +58,61 @@ impl Wide {
     }
 }
 
+/// Scan forward from `start` until a JSON string terminator (`"`), escape
+/// (`\`) or control byte (< 0x20). AVX2 processes 32 bytes per iteration with
+/// a scalar fallback for tail bytes and non-x86_64 targets.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_json_string_avx2(bytes: &[u8], start: usize) -> usize {
+    use core::arch::x86_64::*;
+    let ptr = bytes.as_ptr();
+    let quote = _mm256_set1_epi8(b'"' as i8);
+    let slash = _mm256_set1_epi8(b'\\' as i8);
+    let max_ctrl = _mm256_set1_epi8(31);
+    let zero = _mm256_setzero_si256();
+    let mut i = start;
+    while i + 32 <= bytes.len() {
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let q = _mm256_cmpeq_epi8(v, quote);
+        let s = _mm256_cmpeq_epi8(v, slash);
+        let c = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, max_ctrl), zero);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(q, s), c)) as u32;
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 32 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn scan_json_string(bytes: &[u8], start: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if bytes.len().saturating_sub(start) >= 32
+            && crate::lexer::asm_x64::has_avx2()
+        {
+            // SAFETY: AVX2 verified; the kernel stays within `bytes[start..]`.
+            return unsafe { scan_json_string_avx2(bytes, start) };
+        }
+    }
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' || b == b'\\' || b < 32 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 // Capture offsets only if a reviver is present. The same primitive at a
 // different key need not have the same spelling (1e1, 10.00, 10).
 struct Record {
@@ -102,8 +157,49 @@ impl Reader<'_> {
             Ok(())
         }
     }
+    fn fast_integer(&mut self, start: usize) -> Option<f64> {
+        let bytes = self.src.as_bytes();
+        let mut i = start;
+        let negative = bytes.get(i) == Some(&b'-');
+        if negative {
+            i += 1;
+        }
+        let first = *bytes.get(i)?;
+        let mut acc = 0u64;
+        if first == b'0' {
+            i += 1;
+            if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        } else if first.is_ascii_digit() {
+            while let Some(&b) = bytes.get(i) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+                i += 1;
+            }
+        } else {
+            return None;
+        }
+        // Only commit the fast path when the token ends exactly here; a
+        // fractional/exponent suffix or any other character falls back to the
+        // general scanner so error messages and rounding stay identical.
+        if bytes.get(i).is_some_and(|b| {
+            !matches!(b, b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+        }) {
+            return None;
+        }
+        self.pos = i;
+        let value = acc as f64;
+        Some(if negative { -value } else { value })
+    }
     fn number(&mut self) -> Result<JsVal, &'static str> {
         let start = self.pos;
+        if let Some(value) = self.fast_integer(start) {
+            return Ok(JsVal::Number(value));
+        }
+        self.pos = start;
         self.take(b'-');
         if !self.take(b'0') {
             self.digits()?;
@@ -135,10 +231,20 @@ impl Reader<'_> {
         Ok(value)
     }
     fn string(&mut self) -> Result<JsString, &'static str> {
-        let mut units = Vec::new();
-        if !self.take(b'"') {
+        if self.peek() != Some(b'"') {
             return Err("Expected a JSON string");
         }
+        // Unescaped string fast path: copy straight from the source slice so
+        // short keys/values never allocate a temporary String.
+        let start = self.pos + 1;
+        let bytes = self.src.as_bytes();
+        let i = scan_json_string(bytes, start);
+        if bytes.get(i) == Some(&b'"') {
+            self.pos = i + 1;
+            return Ok(self.wide.slice(self.src, start, i));
+        }
+        let mut units = Vec::new();
+        self.pos = start;
         let mut text = String::new();
         loop {
             let begin = self.pos;
