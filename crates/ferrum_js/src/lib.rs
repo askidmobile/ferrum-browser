@@ -1262,6 +1262,43 @@ mod tests {
     }
 
     #[test]
+    fn test_using_disposal_and_eval_ident_cache_invalidation() {
+        let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
+        let script = r#"
+            var log = [];
+            function cleanup() {
+                using a = { [Symbol.dispose]() { log.push("a"); } };
+                using b = { [Symbol.dispose]() { log.push("b"); } };
+                return "ok";
+            }
+            var r = cleanup();
+            var x = 10;
+            function shadow(flag) {
+                if (flag) eval("var x=1");
+                return x;
+            }
+            var first = shadow(false);
+            var second = shadow(true);
+            [r, log.join(""), first, second].join(",");
+        "#;
+        let res = rt.eval_script(script).expect("using disposal + eval shadow");
+        assert_eq!(rt.val_to_string(&res), "ok,ba,10,1");
+
+        // Repeated top-level parses exercise pointer-keyed identifier caches
+        // whose AST nodes are freed and potentially reused by later scripts.
+        for _ in 0..64 {
+            let v = rt
+                .eval_script("var a = Object.freeze([3,1,2]); a.join('')")
+                .unwrap();
+            assert_eq!(rt.val_to_string(&v), "312");
+            let v = rt
+                .eval_script("var keys = a => Object.keys(a).join(''); keys([9,8,7,6])")
+                .unwrap();
+            assert_eq!(rt.val_to_string(&v), "0123");
+        }
+    }
+
+    #[test]
     fn test_x64_threaded_vm_loops_and_deopt_correctness() {
         let mut rt = new_test_rt("<!doctype html><html><body></body></html>");
         let script = r#"

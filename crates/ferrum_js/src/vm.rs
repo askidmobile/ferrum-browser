@@ -1672,6 +1672,9 @@ impl JsRuntime {
     }
 
     pub fn eval_script(&mut self, source: &str) -> Result<JsVal, String> {
+        // Pointer-keyed identifier caches must not retain entries for ASTs
+        // that are about to be dropped and whose addresses can be reused.
+        self.ident_cache.clear();
         let stmts = match parse_script(source) {
             Ok(s) => s,
             Err(e) => {
@@ -1727,6 +1730,7 @@ impl JsRuntime {
     }
 
     fn run_parsed(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
+        self.ident_cache.clear();
         if self.call_depth == 0 {
             self.step_budget = budget;
         }
@@ -1744,6 +1748,8 @@ impl JsRuntime {
         if self.call_depth == 0 {
             self.drain_microtasks();
         }
+        // The caller may drop this script's AST as soon as we return.
+        self.ident_cache.clear();
         res
     }
 
@@ -3749,7 +3755,9 @@ impl JsRuntime {
                 Some(e) => self.binding_init(e, pat, env, this_val)?,
                 None => JsVal::Undefined,
             };
-            if let BindingPattern::Ident(name) = pat {
+            if let BindingPattern::Ident(name) = pat
+                && !kind.resource()
+            {
                 if kind == VarKind::Var {
                     let mut target = env;
                     while !self.envs[target.0].is_function_scope {
