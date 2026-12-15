@@ -1379,6 +1379,13 @@ fn measure_intrinsic_width_inner(
                 if ctx.styles.get(&child).is_none_or(|s| s.display == Display::None || is_out_of_flow(s)) {
                     continue;
                 }
+                if ctx.doc.as_element(child).is_some_and(|e| e.tag_name == "br") {
+                    max_block = max_block.max(sum_inline);
+                    sum_inline = 0.;
+                    leading = 0.;
+                    pending = 0.;
+                    continue;
+                }
                 let cw = measure_intrinsic_width_inner(ctx, child, false);
                 // A column's flex items are blockified. Adding the widths
                 // of inline siblings would make a shrink-to-fit dialog as wide
@@ -1676,10 +1683,19 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
         return measure_intrinsic_width_inner(ctx, id, false);
     }
     let (pad, border, margin) = resolve_edges(&style, 0.);
-    let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
+    let horizontal_pb = pad.horizontal() + border.horizontal();
+    let edges = horizontal_pb + margin.horizontal();
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         ctx.depth += 1;
-        let value = measure_grid_intrinsic_width(ctx, id, &style, true) + edges;
+        let mut value = measure_grid_intrinsic_width(ctx, id, &style, true) + edges;
+        if let Some(min_w) = style.min_width.resolve(0.0) {
+            let floor = if style.box_sizing == BoxSizing::BorderBox {
+                (min_w - horizontal_pb).max(0.0) + edges
+            } else {
+                min_w.max(0.0) + edges
+            };
+            value = value.max(floor);
+        }
         ctx.depth -= 1;
         ctx.min_cache.insert(id, value);
         return value;
@@ -1712,7 +1728,19 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
         }
     }
     ctx.depth -= 1;
-    let value = width.max(row_sum) + edges;
+    let mut content = width.max(row_sum);
+    // The automatic minimum size of a flex/grid item includes its own
+    // min-width constraint (e.g. Market footer columns rely on a 280px
+    // minimum so flex shrinking never squeezes a grid below its columns).
+    if let Some(min_w) = style.min_width.resolve(0.0) {
+        let floor = if style.box_sizing == BoxSizing::BorderBox {
+            (min_w - horizontal_pb).max(0.0)
+        } else {
+            min_w.max(0.0)
+        };
+        content = content.max(floor);
+    }
+    let value = content + edges;
     ctx.min_cache.insert(id, value);
     value
 }
@@ -3901,6 +3929,41 @@ mod overlay_and_scroll_tests {
         assert!((btn.width - 49.04).abs() < 1.0, "min-width must size submit input: {btn:?}");
         assert!((btn.height - 44.0).abs() < 1.0, "abs top/bottom must stretch input: {btn:?}");
         assert!((sel.height - 31.68).abs() < 1.0, "tall line-height must size select: {sel:?}");
+    }
+
+    #[test]
+    fn br_resets_max_content_line_width() {
+        let (doc, tree) = layout_for(
+            "<div id='a'>Hello<br>World</div><div id='b' style='white-space:nowrap'>Hello</div><div id='c' style='white-space:nowrap'>World</div>",
+            "body{margin:0;width:600px;font-size:20px}#a,#b,#c{display:inline-block}",
+            600.0,
+            300.0,
+        );
+        let a = tree.node_bounds[&doc.get_element_by_id("a").unwrap()];
+        let b = tree.node_bounds[&doc.get_element_by_id("b").unwrap()];
+        let c = tree.node_bounds[&doc.get_element_by_id("c").unwrap()];
+        assert!(
+            a.width <= b.width.max(c.width) + 1.5,
+            "max-content width must be the widest line, not the sum: a={a:?} b={b:?} c={c:?}"
+        );
+        assert!(a.width >= b.width.min(c.width) - 1.5, "widest line must size the box: {a:?}");
+    }
+
+    #[test]
+    fn flex_shrink_respects_grid_min_width_columns() {
+        let (doc, tree) = layout_for(
+            "<div id='row'><div id='promo'>Promo</div>             <div id='c1'><div id='g1'><div class='item'>Категории</div></div></div>             <div id='c2'><div id='g2'><div class='item'>A</div><div class='item'>B</div><div class='item'>C</div><div class='item'>D</div></div></div></div>",
+            "body{margin:0}#row{display:flex;justify-content:space-between;width:970px;padding:0 8px;box-sizing:border-box}             #c1,#c2{display:flex}#g1{display:grid;grid-template-columns:auto;gap:36px 72px}             #g2{display:grid;grid-template-columns:repeat(2,1fr);gap:36px 72px}             .item{min-width:280px}",
+            1000.0,
+            300.0,
+        );
+        let c1 = tree.node_bounds[&doc.get_element_by_id("c1").unwrap()];
+        let c2 = tree.node_bounds[&doc.get_element_by_id("c2").unwrap()];
+        let promo = tree.node_bounds[&doc.get_element_by_id("promo").unwrap()];
+        assert!(c1.width >= 279.5, "single grid column must keep min-width 280: {c1:?}");
+        assert!(c2.width >= 631.5, "two 280px columns + 72px gap must keep 632: {c2:?}");
+        assert!(promo.width > 0.0 && promo.width < 80.0, "promo column absorbs shrink: {promo:?}");
+        assert!(promo.x + promo.width <= c1.x + 0.5 && c1.x + c1.width <= c2.x + 0.5, "columns must not overlap");
     }
 
     #[test]
