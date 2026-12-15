@@ -68,7 +68,7 @@ impl JsRuntime {
             JsExpr::Super => (self.super_base(this_val)?, this_val.clone()),
             JsExpr::Ident(name) => {
                 let mut base = None;
-                let value = self.lookup_receiver(env, name, &mut base, false)?;
+                let value = self.lookup_receiver_impl(env, name, &mut base, false, Some(callee as *const JsExpr as usize))?;
                 (value, base.map_or(JsVal::Undefined, JsVal::Object))
             }
             other => (self.eval_expr(other, env, this_val)?, JsVal::Undefined),
@@ -118,7 +118,7 @@ impl JsRuntime {
         result.map(Prepared::Value)
     }
 
-    fn not_callable(&mut self, callee: &JsExpr) -> JsVal {
+    pub(super) fn not_callable(&mut self, callee: &JsExpr) -> JsVal {
         let hint = match callee {
             JsExpr::Ident(n) => n.clone(),
             JsExpr::Member { prop, .. } => format!(".{prop}"),

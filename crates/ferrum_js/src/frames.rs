@@ -3,7 +3,7 @@
 use crate::{
     JsRuntime, JsVal, ObjId,
     value::{JsFunction, ObjectKind},
-    web_apis::{throw_dom_exception, wrap_sub_document},
+    web_apis::{create_blank_html_subdoc, throw_dom_exception, wrap_sub_document},
 };
 use ferrum_html::{Document, NodeId, NodeKind};
 use ferrum_net::Url;
@@ -193,6 +193,11 @@ pub(crate) fn proxy(rt: &mut JsRuntime, target: Endpoint) -> JsVal {
     if let Some(&id) = rt.frames.proxies.get(&target) {
         return JsVal::Object(id);
     }
+    if let Endpoint::Child(frame) = target {
+        if !rt.frames.restricted.contains(&frame) {
+            return child_window_proxy(rt, frame);
+        }
+    }
     let win = rt.alloc_plain_obj();
     rt.frames.proxies.insert(target, win);
     rt.set_native_method(win, "postMessage", post);
@@ -206,6 +211,145 @@ pub(crate) fn proxy(rt: &mut JsRuntime, target: Endpoint) -> JsVal {
         let val = wrap_sub_document(rt, doc);
         rt.set_prop_raw(win, "document", val);
     }
+    JsVal::Object(win)
+}
+
+fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let handler = match this {
+        JsVal::Object(id) => id,
+        _ => return Err(rt.throw_str("TypeError: invalid frame window receiver")),
+    };
+    let target = match args.first() {
+        Some(JsVal::Object(id)) => *id,
+        _ => return Ok(JsVal::Undefined),
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let receiver = args.get(2).cloned().unwrap_or(JsVal::Object(handler));
+    let frame = match rt.get_prop(&JsVal::Object(handler), "__frame")? {
+        JsVal::Number(n) => NodeId(n as usize),
+        _ => return Ok(JsVal::Undefined),
+    };
+    let proxy_val = match &receiver {
+        JsVal::Object(_) => receiver.clone(),
+        _ => rt
+            .frames
+            .proxies
+            .get(&Endpoint::Child(frame))
+            .map(|&id| JsVal::Object(id))
+            .unwrap_or(JsVal::Undefined),
+    };
+    match key.as_str() {
+        "window" | "self" | "frames" => return Ok(proxy_val),
+        "top" | "parent" => return Ok(JsVal::Object(rt.global_obj)),
+        "closed" => return Ok(JsVal::Bool(false)),
+        "postMessage" => {
+            if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(handler), "__post")? {
+                return Ok(JsVal::Object(id));
+            }
+            let id = rt.alloc_native_fn("postMessage", post);
+            rt.heap[id.0].constructible = false;
+            rt.set_hidden(handler, "__post", JsVal::Object(id));
+            return Ok(JsVal::Object(id));
+        }
+        "document" => {
+            let sub = if let Some(&doc) = rt.iframe_docs.get(&frame) {
+                doc
+            } else {
+                let doc = create_blank_html_subdoc(rt, "");
+                rt.iframe_docs.insert(frame, doc);
+                doc
+            };
+            let doc_val = wrap_sub_document(rt, sub);
+            if let JsVal::Object(doc_obj) = doc_val {
+                rt.set_prop_raw(doc_obj, "defaultView", proxy_val);
+                return Ok(JsVal::Object(doc_obj));
+            }
+            return Ok(doc_val);
+        }
+        "location" => return Ok(JsVal::Object(rt.location)),
+        _ => {}
+    }
+    if rt.heap[target.0].props.contains_key(key.as_str()) {
+        return rt.get_prop(&JsVal::Object(target), &key);
+    }
+    let global = rt.global_obj;
+    let val = rt.get_prop(&JsVal::Object(global), &key)?;
+    if let JsVal::Object(fid) = val {
+        if rt.is_callable(fid) {
+            let wrappers = match rt.get_prop(&JsVal::Object(handler), "__wrappers")? {
+                JsVal::Object(id) => id,
+                _ => return Ok(JsVal::Object(fid)),
+            };
+            let existing = rt.get_prop(&JsVal::Object(wrappers), &key)?;
+            if let JsVal::Object(id) = existing {
+                return Ok(JsVal::Object(id));
+            }
+            let wrapper = frame_function_wrapper(rt, fid);
+            rt.set_prop_raw(wrappers, &key, JsVal::Object(wrapper));
+            return Ok(JsVal::Object(wrapper));
+        }
+    }
+    Ok(val)
+}
+
+fn frame_function_wrapper(rt: &mut JsRuntime, target: ObjId) -> ObjId {
+    let wrapper = rt.alloc_obj(
+        Some(rt.function_proto),
+        ObjectKind::Function(JsFunction::Bound {
+            target,
+            bound_this: JsVal::Undefined,
+            bound_args: Vec::new(),
+        }),
+    );
+    rt.heap[wrapper.0].constructible = rt.heap[target.0].constructible;
+    for prop in ["name", "length", "prototype"] {
+        if let Ok(val) = rt.get_prop(&JsVal::Object(target), prop)
+            && !matches!(val, JsVal::Undefined)
+        {
+            rt.set_prop_raw(wrapper, prop, val);
+        }
+    }
+    wrapper
+}
+
+fn frame_window_set(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(JsVal::Object(target)) = args.first() else {
+        return Ok(JsVal::Bool(true));
+    };
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let val = args.get(2).cloned().unwrap_or(JsVal::Undefined);
+    if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
+        return Ok(JsVal::Bool(true));
+    }
+    rt.set_prop_raw(*target, &key, val);
+    Ok(JsVal::Bool(true))
+}
+
+fn frame_window_has(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
+        return Ok(JsVal::Bool(true));
+    }
+    if rt.has_property(rt.global_obj, &key)? {
+        return Ok(JsVal::Bool(true));
+    }
+    Ok(JsVal::Bool(false))
+}
+
+fn child_window_proxy(rt: &mut JsRuntime, frame: NodeId) -> JsVal {
+    let target = rt.alloc_plain_obj();
+    let handler = rt.alloc_plain_obj();
+    let wrappers = rt.alloc_plain_obj();
+    rt.set_hidden(handler, "__frame", JsVal::Number(frame.0 as f64));
+    rt.set_hidden(handler, "__wrappers", JsVal::Object(wrappers));
+    rt.set_native_method(handler, "get", frame_window_get);
+    rt.set_native_method(handler, "set", frame_window_set);
+    rt.set_native_method(handler, "has", frame_window_has);
+    let win = rt.alloc_obj(
+        Some(rt.object_proto),
+        ObjectKind::Proxy { target, handler },
+    );
+    rt.frames.proxies.insert(Endpoint::Child(frame), win);
     JsVal::Object(win)
 }
 pub fn embedded(rt: &mut JsRuntime, depth: usize, opaque: bool, disable_forms: bool) {

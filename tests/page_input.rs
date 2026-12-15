@@ -2121,7 +2121,7 @@ fn svg_presentation_opacity_participates_in_the_css_cascade() {
 }
 
 #[test]
-fn simple_button_text_is_centered_even_with_excess_leading() {
+fn simple_button_text_centers_when_it_fits_and_stays_top_aligned_when_leading_overflows() {
     let p = Page::new(
         r#"<style>button{display:block;background:black;color:white;border:0;padding:0;
         width:140px;height:44px;font:600 15px/44px 'Segoe UI'}</style>
@@ -2129,13 +2129,13 @@ fn simple_button_text_is_centered_even_with_excess_leading() {
         <button id="b" style="line-height:62px">Найти</button>
         <button id="c" style="line-height:12px">Найти</button>"#,
     );
-    for id in ["a", "b", "c"] {
+    for (id, target) in [("a", 43i32), ("c", 43i32), ("b", 62i32)] {
         let ink = (0..44)
             .filter(|y| (16..124).any(|x| local_pixel(&p, id, x as f32, *y as f32) & 255 > 70))
             .collect::<Vec<_>>();
         assert!(ink.len() >= 7, "{id}: {ink:?}");
         assert!(
-            (ink[0] + ink[ink.len() - 1] - 43i32).abs() <= 6,
+            (ink[0] + ink[ink.len() - 1] - target).abs() <= 6,
             "{id}: {ink:?}"
         );
     }

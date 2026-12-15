@@ -56,6 +56,10 @@ impl CacheMode {
     }
 }
 
+/// Full Chrome build version reported in User-Agent Client Hints. The
+/// reduced User-Agent carries only the major version, matching Chromium.
+pub const CHROME_FULL_VERSION: &str = "158.0.8127.108";
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: String,

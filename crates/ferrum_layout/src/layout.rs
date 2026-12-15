@@ -1210,12 +1210,18 @@ fn measure_intrinsic_width_inner(
     };
     let st_intr = if indefinite(&st.width) || indefinite(&st.height)
         || indefinite(&st.max_width) || indefinite(&st.max_height)
+        || indefinite(&st.min_width) || indefinite(&st.min_height)
     {
         let mut s = st.clone();
         if indefinite(&st.width) { s.width = LengthVal::Auto; }
         if indefinite(&st.height) { s.height = LengthVal::Auto; }
         if indefinite(&st.max_width) { s.max_width = LengthVal::None; }
         if indefinite(&st.max_height) { s.max_height = LengthVal::None; }
+        // Cyclic percentage min constraints contribute zero while the
+        // containing block is being sized intrinsically (e.g. a text input
+        // with `min-width: calc(100% + 32px)` inside a shrink-to-fit dialog).
+        if indefinite(&st.min_width) { s.min_width = LengthVal::Auto; }
+        if indefinite(&st.min_height) { s.min_height = LengthVal::Auto; }
         s
     } else {
         st.clone()
@@ -1837,15 +1843,16 @@ fn layout_normal_flow(
         effective_auto_h,
     );
 
-    // HTML/Blink `<button>` vertically centers its normal-flow contents inside its content box
-    // (including negative offset when single-line `line-height` exceeds explicit button height).
+    // HTML/Blink `<button>` vertically centers its normal-flow contents inside its content box.
+    // When single-line content is taller than the explicit button height (e.g. line-height
+    // inherited from the page), Blink keeps the content at the top instead of shifting it up.
     if let Some(dom_id) = ln.dom_node
         && matches!(ln.style.display, Display::InlineBlock | Display::Block)
         && ctx.doc.as_element(dom_id).map(|e| e.tag_name.as_str()) == Some("button")
         && auto_h > 0.0
-        && (ln.dims.content.height - auto_h).abs() > 0.5
+        && ln.dims.content.height > auto_h + 0.5
     {
-        let dy = (ln.dims.content.height - auto_h) * 0.5;
+        let dy = ((ln.dims.content.height - auto_h) * 0.5).max(0.0);
         for c in &mut ln.children {
             c.translate_subtree(0.0, dy);
         }
@@ -3231,12 +3238,7 @@ fn layout_inline_fragments(
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
     let strut = Strut::new(ctx.fonts, &parent.style);
-    // Blink/Chrome do not expand a line box with the block's strut when the line
-    // contains only inline boxes with a different line-height (e.g. a snippet
-    // link with `line-height:1.45` inside a block with `line-height:1.6`).
-    // Direct text atoms carry the parent line-height themselves; an empty line
-    // produced by `<br>` still uses the parent strut.
-    let mut metrics = line_box::Metrics::empty();
+    let mut metrics = strut.metrics();
 
     let finish_line = |lines: &mut Vec<Line>,
                        area: &mut (f32, f32, f32),
@@ -3251,13 +3253,12 @@ fn layout_inline_fragments(
         *area = band(area.0 + height, 1.);
         *pen_x = 0.0;
         *pending_sp = 0.0;
-        *metrics = line_box::Metrics::empty();
+        *metrics = strut.metrics();
     };
 
     for atom in atoms {
         match atom {
             InlineAtom::LineBreak => {
-                strut.include_metrics(&mut metrics);
                 finish_line(
                     &mut lines,
                     &mut area,
@@ -3775,7 +3776,7 @@ mod overlay_and_scroll_tests {
     }
 
     #[test]
-    fn inline_child_line_height_does_not_inherit_block_strut() {
+    fn block_strut_sizes_line_with_smaller_inline_line_height() {
         let (doc, tree) = layout_for(
             "<div id='p'><span id='s'>Hello</span></div><div id='q'>Hello</div>",
             "body{margin:0}#p{line-height:50px;font-size:20px;width:200px}\
@@ -3785,7 +3786,7 @@ mod overlay_and_scroll_tests {
         );
         let p = tree.node_bounds[&doc.get_element_by_id("p").unwrap()];
         let q = tree.node_bounds[&doc.get_element_by_id("q").unwrap()];
-        assert!(p.height < 25.0, "inline span line-height must size the line: {p:?}");
+        assert!(p.height > 45.0, "block strut must size the line: {p:?}");
         assert!(q.height > 45.0, "direct text uses the block line-height: {q:?}");
     }
 
@@ -3808,5 +3809,18 @@ mod overlay_and_scroll_tests {
         assert!((btn.width - 49.04).abs() < 1.0, "min-width must size submit input: {btn:?}");
         assert!((btn.height - 44.0).abs() < 1.0, "abs top/bottom must stretch input: {btn:?}");
         assert!((sel.height - 31.68).abs() < 1.0, "tall line-height must size select: {sel:?}");
+    }
+
+    #[test]
+    fn centered_flex_dialog_ignores_cyclic_input_min_width() {
+        let (doc, tree) = layout_for(
+            "<div id='overlay'><div class='popup'><div class='content'>             <div id='box'><input id='inp'></div></div></div></div>",
+            "body{margin:0}             #overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}             .popup{display:flex;flex-direction:column;position:relative;overflow:hidden}             .content{display:flex;flex-direction:column}             #box{display:flex;flex-direction:column;min-width:380px;padding:20px 8px 8px;box-sizing:border-box}             #inp{width:100%;min-width:calc(100% + 32px);box-sizing:border-box}",
+            800.0,
+            600.0,
+        );
+        let dialog = tree.node_bounds[&doc.get_element_by_id("box").unwrap()];
+        assert!((dialog.width - 380.0).abs() < 1.0, "dialog must shrink to min-width, got {dialog:?}");
+        assert!((dialog.x - 210.0).abs() < 1.0, "dialog must be centered, got {dialog:?}");
     }
 }

@@ -515,6 +515,7 @@ impl JsRuntime {
                 has_declarations: false,
                 simple_params,
                 fast_num: None,
+                simple_hoists: std::sync::OnceLock::new(),
             });
             let JsVal::Object(f) = self.instantiate_user_fn(ast, scope, None, Some(home)) else {
                 unreachable!()
@@ -613,6 +614,7 @@ impl JsRuntime {
                 has_declarations: false,
                 simple_params: true,
                 fast_num: None,
+                simple_hoists: std::sync::OnceLock::new(),
             })
         });
         let ctor_val = self.instantiate_user_fn(ast, scope, None, Some(proto));

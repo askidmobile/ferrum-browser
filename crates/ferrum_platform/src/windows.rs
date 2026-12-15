@@ -310,6 +310,7 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(hwnd: HWND, text: *const u16, caption: *const u16, flags: UINT) -> i32;
+    fn GetSystemMetrics(nIndex: i32) -> i32;
     fn SystemParametersInfoW(action: UINT, param: UINT, value: *mut c_void, flags: UINT) -> BOOL;
     fn SetProcessDPIAware() -> BOOL;
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -2120,4 +2121,25 @@ pub(super) fn reduced_motion() -> Option<bool> {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
     };
     (ok != 0).then_some(enabled == 0)
+}
+
+/// Physical screen size and work area in CSS pixels.
+pub(super) fn screen_metrics() -> Option<(f64, f64, f64, f64)> {
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    const SPI_GETWORKAREA: UINT = 0x0030;
+    // SAFETY: GetSystemMetrics queries session metrics; no pointers are involved.
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut work = RECT::default();
+    // SAFETY: SPI_GETWORKAREA writes a RECT for the duration of the synchronous call.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) };
+    let (aw, ah) = if ok != 0 && work.right > work.left && work.bottom > work.top {
+        ((work.right - work.left) as f64, (work.bottom - work.top) as f64)
+    } else {
+        (w as f64, h as f64)
+    };
+    Some((w as f64, h as f64, aw, ah))
 }

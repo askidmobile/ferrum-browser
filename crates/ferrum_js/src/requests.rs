@@ -577,6 +577,19 @@ pub(crate) fn prepare_fetch(
             )?))
         }
     }
+    if !constructing
+        && !req
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("sec-ch-viewport-width"))
+        && rt.viewport_size.0.is_finite()
+        && rt.viewport_size.0 >= 1.0
+    {
+        req.headers.push((
+            "Sec-CH-Viewport-Width".into(),
+            (rt.viewport_size.0.round() as u32).to_string(),
+        ));
+    }
     Ok((req, credentials, signal, supplied))
 }
 pub(crate) fn fetch(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {

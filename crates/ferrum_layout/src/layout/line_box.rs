@@ -29,8 +29,13 @@ impl Strut {
         }
     }
 
-    pub fn include_metrics(self, metrics: &mut Metrics) {
-        metrics.include(Placement::Baseline(self.baseline), self.height);
+    pub fn metrics(self) -> Metrics {
+        Metrics {
+            above: self.baseline,
+            below: self.height - self.baseline,
+            top: 0.,
+            bottom: 0.,
+        }
     }
 
     pub fn position(self, style: &ComputedStyle, natural: f32, height: f32) -> Placement {
@@ -76,15 +81,6 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
-    pub fn empty() -> Self {
-        Self {
-            above: 0.,
-            below: 0.,
-            top: 0.,
-            bottom: 0.,
-        }
-    }
-
     pub fn include(&mut self, position: Placement, height: f32) {
         match position {
             Placement::Top => self.top = self.top.max(height),

@@ -116,8 +116,21 @@ mod tests {
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 use std::io::{Read, Write};
-                let mut req_buf = [0u8; 1024];
-                let _ = stream.read(&mut req_buf);
+                // Chrome-style request headers can exceed 1 KiB; read until the
+                // header terminator so the request is not cut off mid-write.
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let body = b"<!DOCTYPE html><html><head><title>Live HTTP OK</title></head>\
                     <body><h1 id='h'>Hello</h1><script>document.getElementById('h').textContent = 'HTTP+JS OK';</script></body></html>";
                 let hdr = format!(

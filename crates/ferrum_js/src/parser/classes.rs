@@ -286,6 +286,7 @@ impl Parser {
                 has_declarations,
                 simple_params,
                 fast_num,
+                simple_hoists: std::sync::OnceLock::new(),
             });
             if ctor {
                 constructor = Some(func);

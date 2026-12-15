@@ -10,12 +10,12 @@ use std::sync::Arc;
 /// Lock-free monomorphic inline cache slot embedded in `JsExpr::Member`.
 /// Packed layout: `(shape_id: u32) << 32 | (runtime_id: u16) << 16 | (slot_idx: u16)`.
 /// `0` means uncached / miss. Safe to read/write across cloned/shared ASTs.
-pub struct MemberIc(AtomicU64);
+pub struct MemberIc(AtomicU64, AtomicU64);
 
 impl MemberIc {
     #[inline]
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self(AtomicU64::new(0), AtomicU64::new(0))
     }
 
     #[inline]
@@ -28,6 +28,17 @@ impl MemberIc {
         let packed =
             ((shape_id as u64) << 32) | ((runtime_id as u64) << 16) | (slot_idx as u64);
         self.0.store(packed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn load_proto(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn store_proto(&self, tag: u8, runtime_id: u16, slot_idx: u16) {
+        let packed = ((tag as u64) << 32) | ((runtime_id as u64) << 16) | (slot_idx as u64);
+        self.1.store(packed, Ordering::Relaxed);
     }
 }
 
@@ -152,13 +163,28 @@ pub struct FunctionAst {
     pub simple_params: bool,
     /// Parsed pure numeric expression body for allocation-free helper calls.
     pub fast_num: Option<crate::fastnum::NumCode>,
+    /// Cached pre-order list of simple `var` bindings hoisted on every call.
+    pub simple_hoists: std::sync::OnceLock<Option<Vec<crate::value::JsString>>>,
 }
 
 impl FunctionAst {
     pub(crate) fn compute_simple_params(params: &[ParamSpec]) -> bool {
-        params.iter().all(|p| {
-            !p.is_rest && p.default.is_none() && matches!(p.pattern, BindingPattern::Ident(_))
-        })
+        let mut names: Vec<&str> = Vec::with_capacity(params.len());
+        for p in params {
+            if p.is_rest || p.default.is_some() {
+                return false;
+            }
+            let BindingPattern::Ident(name) = &p.pattern else {
+                return false;
+            };
+            // Duplicate sloppy-mode parameters map to the last occurrence;
+            // let the general binder handle that uncommon case.
+            if names.contains(&name.as_str()) {
+                return false;
+            }
+            names.push(name.as_str());
+        }
+        true
     }
 
     /// Iterative check whether any statement in `body` requires declaration hoisting or

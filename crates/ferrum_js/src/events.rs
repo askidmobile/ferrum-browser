@@ -287,6 +287,9 @@ pub(crate) fn methods(rt: &mut JsRuntime, proto: ObjId) {
     rt.set_native_method(proto, "removeEventListener", remove);
     rt.set_native_method(proto, "dispatchEvent", dispatch_from_script);
 }
+pub(crate) fn is_event(rt: &JsRuntime, id: ObjId) -> bool {
+    rt.events.events.contains(&id)
+}
 pub(crate) fn install_window(rt: &mut JsRuntime) {
     rt.set_global_fn("addEventListener", add);
     rt.set_global_fn("removeEventListener", remove);

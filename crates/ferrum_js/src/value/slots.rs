@@ -9,7 +9,7 @@ use std::collections::hash_map;
 use std::hash::Hash;
 use std::ops::Index;
 
-pub(crate) const SMALL: usize = 8;
+pub(crate) const SMALL: usize = 40;
 
 #[derive(Clone, Debug)]
 pub struct Slots<V, K = String>(Store<V, K>);
@@ -127,6 +127,14 @@ impl<V, K: Borrow<str> + Eq + Hash> Slots<V, K> {
         match &self.0 {
             Store::Small(_, v) => v.iter().find(|(key, _)| key.borrow() == k).map(|(_, v)| v),
             Store::Large(h) => h.get(k),
+        }
+    }
+
+    #[inline]
+    pub fn get_with_index(&self, k: &str) -> Option<(Option<usize>, &V)> {
+        match &self.0 {
+            Store::Small(_, v) => v.iter().enumerate().find(|(_, (key, _))| key.borrow() == k).map(|(i, (_, v))| (Some(i), v)),
+            Store::Large(h) => h.get(k).map(|v| (None, v)),
         }
     }
 

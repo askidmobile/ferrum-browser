@@ -123,6 +123,7 @@ impl JsRuntime {
         let object = primitives::object(self, JsVal::Undefined, &[value])?;
         let env = self.alloc_env(Some(parent), false);
         self.envs[env.0].with_object = true;
+        self.envs[env.0].with_active = true;
         self.define_var(env, WITH, object, VarKind::Const);
         Ok(env)
     }

@@ -51,6 +51,14 @@ pub fn reduced_motion() -> Option<bool> {
     { None }
 }
 
+/// Physical screen size and work area in CSS pixels (`None` if unavailable).
+pub fn screen_metrics() -> Option<(f64, f64, f64, f64)> {
+    #[cfg(windows)]
+    { windows::screen_metrics() }
+    #[cfg(not(windows))]
+    { None }
+}
+
 /// GUI builds on Windows have no stderr when opened from Explorer.
 pub fn report_startup_error(message: &str) {
     #[cfg(windows)]

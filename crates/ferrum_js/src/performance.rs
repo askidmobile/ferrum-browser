@@ -580,6 +580,24 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_prop_raw(nav.id, "initiatorType", JsVal::str("navigation"));
     rt.set_prop_raw(nav.id, "nextHopProtocol", JsVal::str(""));
     rt.set_prop_raw(perf, "timing", JsVal::Object(legacy));
+    let mem = rt.alloc_plain_obj();
+    rt.set_prop_raw(mem, "jsHeapSizeLimit", JsVal::Number(4395630592.0));
+    rt.set_prop_raw(mem, "totalJSHeapSize", JsVal::Number(84000000.0));
+    rt.set_prop_raw(mem, "usedJSHeapSize", JsVal::Number(77000000.0));
+    rt.set_native_method(mem, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(mem, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(mem, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
+    rt.set_prop_raw(perf, "memory", JsVal::Object(mem));
+    rt.set_native_method(perf, "toJSON", |rt, this, _| {
+        let o = rt.alloc_plain_obj();
+        if let Ok(v) = rt.get_prop(&this, "timing") {
+            rt.set_prop_raw(o, "timing", v);
+        }
+        if let Ok(v) = rt.get_prop(&this, "timeOrigin") {
+            rt.set_prop_raw(o, "timeOrigin", v);
+        }
+        Ok(JsVal::Object(o))
+    });
     let oldnav = rt.alloc_plain_obj();
     rt.set_prop_raw(oldnav, "type", JsVal::Number(0.));
     rt.set_prop_raw(oldnav, "redirectCount", JsVal::Number(0.));

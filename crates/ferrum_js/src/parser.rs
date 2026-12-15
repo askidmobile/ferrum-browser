@@ -115,7 +115,7 @@ pub(crate) fn dynamic_function(
     Ok(FunctionAst {
         constructor:None, implicit:false, strict, source:p.function_source(0),
         name:None, params, body, is_arrow:false, is_method:false, is_async, is_generator,
-        has_declarations, simple_params, fast_num,
+        has_declarations, simple_params, fast_num, simple_hoists: std::sync::OnceLock::new(),
     })
 }
 
@@ -1005,6 +1005,7 @@ impl Parser {
             has_declarations,
             simple_params,
             fast_num,
+            simple_hoists: std::sync::OnceLock::new(),
         })
     }
 
@@ -1125,6 +1126,7 @@ impl Parser {
             has_declarations,
             simple_params,
             fast_num,
+            simple_hoists: std::sync::OnceLock::new(),
         })))
     }
 
@@ -1925,6 +1927,7 @@ impl Parser {
                     has_declarations,
                     simple_params,
                     fast_num,
+                    simple_hoists: std::sync::OnceLock::new(),
                 }));
                 props.push(PropDef::KeyVal {
                     key,

@@ -780,6 +780,9 @@ pub struct LexEnv {
     pub is_function_scope: bool,
     pub(crate) strict: bool,
     pub(crate) with_object: bool,
+    // True when this env or any ancestor is a `with` scope; cached identifier
+    // lookups are bypassed there because the with object can shadow globals.
+    pub(crate) with_active: bool,
     pub(crate) parameters: bool,
     pub(crate) catch_parameter: bool,
     pub(crate) resources: Option<ObjId>,

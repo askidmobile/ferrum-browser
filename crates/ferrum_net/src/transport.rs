@@ -141,7 +141,7 @@ impl HttpClient {
         push("User-Agent", &self.user_agent);
         if !has("accept") {
             let accept = if req.is_top_level_nav {
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8"
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
             } else {
                 match req.resource.as_ref().map(|r| r.kind) {
                     Some(crate::ResourceKind::Image) => {
@@ -167,6 +167,9 @@ impl HttpClient {
         }
         if !has("accept-language") {
             push("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
+        }
+        if req.is_top_level_nav && !has("upgrade-insecure-requests") {
+            push("Upgrade-Insecure-Requests", "1");
         }
         if let Some(referrer) = &req.referrer
             && !has("referer")
@@ -207,6 +210,102 @@ impl HttpClient {
                 Some(_) => "cross-site",
             },
         );
+        let is_nav = req.is_top_level_nav;
+        if !has("sec-fetch-mode") {
+            push(
+                "Sec-Fetch-Mode",
+                if is_nav {
+                    "navigate"
+                } else if req.no_cors {
+                    "no-cors"
+                } else {
+                    "cors"
+                },
+            );
+        }
+        if !has("sec-fetch-dest") {
+            let dest = if is_nav {
+                "document"
+            } else {
+                match req.resource.as_ref().map(|r| r.kind) {
+                    Some(crate::ResourceKind::Image) => "image",
+                    Some(crate::ResourceKind::Style) => "style",
+                    Some(crate::ResourceKind::Script) => "script",
+                    Some(crate::ResourceKind::Worker) => "worker",
+                    Some(crate::ResourceKind::Media) => "video",
+                    _ => "empty",
+                }
+            };
+            push("Sec-Fetch-Dest", dest);
+        }
+        if is_nav && !has("sec-fetch-user") {
+            push("Sec-Fetch-User", "?1");
+        }
+        let is_cross_site = req.initiator_url.as_ref().is_some_and(|init| !init.is_same_site(&req.url));
+        if is_cross_site && !is_nav && !has("sec-fetch-storage-access") {
+            push("Sec-Fetch-Storage-Access", "active");
+        }
+        if !has("device-memory") {
+            push("Device-Memory", "32");
+        }
+        if !has("sec-ch-dpr") {
+            push("Sec-CH-DPR", "1");
+        }
+        // Chromium sends User-Agent Client Hints alongside a Chrome UA string.
+        // Sites compare them with the UA to distinguish real browsers from bots.
+        if self.user_agent.contains("Chrome/")
+            && let Some(version) = self
+                .user_agent
+                .split("Chrome/")
+                .nth(1)
+                .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit() && c != '.').next())
+        {
+            let major = version.split('.').next().unwrap_or(version);
+            if !has("sec-ch-ua") {
+                push(
+                    "Sec-CH-UA",
+                    &format!("\"Chromium\";v=\"{major}\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"{major}\""),
+                );
+            }
+            if !has("sec-ch-ua-mobile") {
+                push("Sec-CH-UA-Mobile", "?0");
+            }
+            if !has("sec-ch-ua-model") {
+                push("Sec-CH-UA-Model", "\"\"");
+            }
+            if !has("sec-ch-ua-platform") {
+                push("Sec-CH-UA-Platform", "\"Windows\"");
+            }
+            if !has("sec-ch-ua-arch") {
+                push("Sec-CH-UA-Arch", "\"x86\"");
+            }
+            if !has("sec-ch-ua-bitness") {
+                push("Sec-CH-UA-Bitness", "\"64\"");
+            }
+            let full_version = if major == "158" {
+                crate::http::CHROME_FULL_VERSION
+            } else {
+                version
+            };
+            if !has("sec-ch-ua-full-version") {
+                push("Sec-CH-UA-Full-Version", &format!("\"{full_version}\""));
+            }
+            if !has("sec-ch-ua-full-version-list") {
+                push(
+                    "Sec-CH-UA-Full-Version-List",
+                    &format!("\"Chromium\";v=\"{full_version}\", \"Not.A/Brand\";v=\"24.0.0.0\", \"Google Chrome\";v=\"{full_version}\""),
+                );
+            }
+            if !has("sec-ch-ua-form-factors") {
+                push("Sec-CH-UA-Form-Factors", "\"Desktop\"");
+            }
+            if !has("sec-ch-ua-wow64") {
+                push("Sec-CH-UA-WoW64", "?0");
+            }
+            if !has("sec-ch-ua-platform-version") {
+                push("Sec-CH-UA-Platform-Version", "\"19.0.0\"");
+            }
+        }
         for (k, v) in &req.headers {
             if matches!(
                 k.to_ascii_lowercase().as_str(),

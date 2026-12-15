@@ -231,16 +231,19 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     }
 
     // `window.screen` (CSSOM View)
+    let (sw, sh, saw, sah) = rt.screen_size;
     let scr = rt.alloc_plain_obj();
-    rt.set_prop_raw(scr, "width", JsVal::Number(1920.0));
-    rt.set_prop_raw(scr, "height", JsVal::Number(1080.0));
-    rt.set_prop_raw(scr, "availWidth", JsVal::Number(1920.0));
-    rt.set_prop_raw(scr, "availHeight", JsVal::Number(1040.0));
+    rt.set_prop_raw(scr, "width", JsVal::Number(sw as f64));
+    rt.set_prop_raw(scr, "height", JsVal::Number(sh as f64));
+    rt.set_prop_raw(scr, "availWidth", JsVal::Number(saw as f64));
+    rt.set_prop_raw(scr, "availHeight", JsVal::Number(sah as f64));
+    rt.set_prop_raw(scr, "availLeft", JsVal::Number(0.0));
+    rt.set_prop_raw(scr, "availTop", JsVal::Number(0.0));
     rt.set_prop_raw(scr, "colorDepth", JsVal::Number(24.0));
     rt.set_prop_raw(scr, "pixelDepth", JsVal::Number(24.0));
     let orient = rt.alloc_plain_obj();
-    rt.set_prop_raw(orient, "type", JsVal::str("landscape-primary"));
-    rt.set_prop_raw(orient, "angle", JsVal::Number(0.0));
+    rt.set_prop_raw(orient, "type", JsVal::str(if sw >= sh { "landscape-primary" } else { "portrait-primary" }));
+    rt.set_prop_raw(orient, "angle", JsVal::Number(if sw >= sh { 0.0 } else { 90.0 }));
     rt.set_prop_raw(scr, "orientation", JsVal::Object(orient));
     rt.set_global("screen", JsVal::Object(scr));
 
@@ -558,6 +561,73 @@ fn css_supports_prop_val(prop: &str, val: &str) -> bool {
 // 2. Window, Location, Navigator, Storage & Fetch
 // ============================================================================
 
+fn ua_brand(rt: &mut JsRuntime, brand: &str, version: &str) -> JsVal {
+    let b = rt.alloc_plain_obj();
+    rt.set_prop_raw(b, "brand", JsVal::str(brand));
+    rt.set_prop_raw(b, "version", JsVal::str(version));
+    JsVal::Object(b)
+}
+
+fn event_target_stub(rt: &mut JsRuntime, obj: ObjId) {
+    rt.set_native_method(obj, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(obj, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(obj, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
+}
+
+fn collection_length(rt: &mut JsRuntime, this: &JsVal) -> u32 {
+    rt.get_prop(this, "length").map(|v| v.to_u32()).unwrap_or(0)
+}
+
+fn collection_item(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let idx = args.first().map(JsVal::to_u32).unwrap_or(0);
+    let len = collection_length(rt, this);
+    if idx >= len {
+        return Ok(JsVal::Null);
+    }
+    rt.get_prop(this, &idx.to_string())
+}
+
+fn collection_named_item(
+    rt: &mut JsRuntime,
+    this: &JsVal,
+    args: &[JsVal],
+    field: &str,
+) -> Result<JsVal, JsVal> {
+    let name = args
+        .first()
+        .map(|v| rt.val_to_string(v))
+        .unwrap_or_default();
+    let len = collection_length(rt, this);
+    for i in 0..len {
+        let item = rt.get_prop(this, &i.to_string())?;
+        if let Ok(v) = rt.get_prop(&item, field)
+            && rt.val_to_string(&v) == name
+        {
+            return Ok(item);
+        }
+    }
+    Ok(JsVal::Null)
+}
+
+fn make_mime_type_list(rt: &mut JsRuntime) -> Vec<JsVal> {
+    let mut out = Vec::new();
+    for (kind, desc) in [
+        ("application/pdf", "Portable Document Format"),
+        ("text/pdf", "Portable Document Format"),
+    ] {
+        let m = rt.alloc_plain_obj();
+        rt.set_prop_raw(m, "type", JsVal::str(kind));
+        rt.set_prop_raw(m, "suffixes", JsVal::str("pdf"));
+        rt.set_prop_raw(m, "description", JsVal::str(desc));
+        out.push(JsVal::Object(m));
+    }
+    out
+}
+
+fn resolved(rt: &mut JsRuntime, value: JsVal) -> JsVal {
+    JsVal::Object(rt.create_promise(PromiseState::Fulfilled(value)))
+}
+
 fn install_navigator(rt: &mut JsRuntime) {
     let class = if rt.workers.dedicated() { "WorkerNavigator" } else { "Navigator" };
     let (_, proto) = crate::channels::interface(rt, class,
@@ -572,13 +642,214 @@ fn install_navigator(rt: &mut JsRuntime) {
         JsVal::str("en"),
     ]);
     rt.set_prop_raw(nav, "languages", JsVal::Object(langs));
-    rt.set_prop_raw(nav, "platform", JsVal::str("Win64"));
-    rt.set_prop_raw(nav, "vendor", JsVal::str(""));
+    rt.set_prop_raw(nav, "platform", JsVal::str("Win32"));
+    rt.set_prop_raw(nav, "vendor", JsVal::str("Google Inc."));
     rt.set_prop_raw(nav, "vendorSub", JsVal::str(""));
+    rt.set_prop_raw(nav, "appName", JsVal::str("Netscape"));
+    rt.set_prop_raw(nav, "appVersion", JsVal::str(rt.http_client.user_agent.strip_prefix("Mozilla/").unwrap_or(&rt.http_client.user_agent)));
+    rt.set_prop_raw(nav, "product", JsVal::str("Gecko"));
     rt.set_prop_raw(nav, "maxTouchPoints", JsVal::Number(0.0));
+    rt.set_prop_raw(nav, "deviceMemory", JsVal::Number(32.0));
     rt.set_prop_raw(nav, "hardwareConcurrency", JsVal::Number(std::thread::available_parallelism().map_or(1,usize::from).min(16) as f64));
     rt.set_prop_raw(nav, "cookieEnabled", JsVal::Bool(true));
     rt.set_prop_raw(nav, "onLine", JsVal::Bool(true));
+    rt.set_prop_raw(nav, "appCodeName", JsVal::str("Mozilla"));
+    rt.set_prop_raw(nav, "productSub", JsVal::str("20030107"));
+    rt.set_prop_raw(nav, "webdriver", JsVal::Bool(false));
+    rt.set_prop_raw(nav, "doNotTrack", JsVal::Null);
+    rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(true));
+    rt.set_prop_raw(nav, "globalPrivacyControl", JsVal::Bool(false));
+    let uad = rt.alloc_plain_obj();
+    let b1 = ua_brand(rt, "Chromium", "158");
+    let b2 = ua_brand(rt, "Not.A/Brand", "24");
+    let b3 = ua_brand(rt, "Google Chrome", "158");
+    let brands = rt.alloc_array(vec![b1, b2, b3]);
+    rt.set_prop_raw(uad, "brands", JsVal::Object(brands));
+    rt.set_prop_raw(uad, "mobile", JsVal::Bool(false));
+    rt.set_prop_raw(uad, "platform", JsVal::str("Windows"));
+    rt.set_native_method(uad, "getHighEntropyValues", |rt, _, _| {
+        let f1 = ua_brand(rt, "Chromium", "158.0.8127.108");
+        let f2 = ua_brand(rt, "Not.A/Brand", "24.0.0.0");
+        let f3 = ua_brand(rt, "Google Chrome", "158.0.8127.108");
+        let full = rt.alloc_array(vec![f1, f2, f3]);
+        let b1 = ua_brand(rt, "Chromium", "158");
+        let b2 = ua_brand(rt, "Not.A/Brand", "24");
+        let b3 = ua_brand(rt, "Google Chrome", "158");
+        let brands = rt.alloc_array(vec![b1, b2, b3]);
+        let forms = rt.alloc_array(vec![JsVal::str("Desktop")]);
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "architecture", JsVal::str("x86"));
+        rt.set_prop_raw(o, "bitness", JsVal::str("64"));
+        rt.set_prop_raw(o, "brands", JsVal::Object(brands));
+        rt.set_prop_raw(o, "formFactors", JsVal::Object(forms));
+        rt.set_prop_raw(o, "fullVersionList", JsVal::Object(full));
+        rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
+        rt.set_prop_raw(o, "model", JsVal::str(""));
+        rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
+        rt.set_prop_raw(o, "platformVersion", JsVal::str("19.0.0"));
+        rt.set_prop_raw(o, "uaFullVersion", JsVal::str("158.0.8127.108"));
+        rt.set_prop_raw(o, "wow64", JsVal::Bool(false));
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
+    rt.set_native_method(uad, "toJSON", |rt, this, _| {
+        let o = rt.alloc_plain_obj();
+        for k in ["brands", "mobile", "platform"] {
+            if let Ok(v) = rt.get_prop(&this, k) {
+                rt.set_prop_raw(o, k, v);
+            }
+        }
+        Ok(JsVal::Object(o))
+    });
+    rt.set_prop_raw(nav, "userAgentData", JsVal::Object(uad));
+    let mimes = make_mime_type_list(rt);
+    let mime_arr = rt.alloc_plain_obj();
+    rt.set_prop_raw(mime_arr, "length", JsVal::Number(mimes.len() as f64));
+    for (i, m) in mimes.iter().enumerate() {
+        rt.set_prop_raw(mime_arr, &i.to_string(), m.clone());
+    }
+    rt.set_native_method(mime_arr, "item", |rt, this, args| collection_item(rt, &this, args));
+    rt.set_native_method(mime_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
+    rt.set_prop_raw(nav, "mimeTypes", JsVal::Object(mime_arr));
+    let plugin_names = [
+        "PDF Viewer",
+        "Chrome PDF Viewer",
+        "Chromium PDF Viewer",
+        "Microsoft Edge PDF Viewer",
+        "WebKit built-in PDF",
+    ];
+    let mut plugins = Vec::new();
+    for name in plugin_names {
+        let p = rt.alloc_plain_obj();
+        rt.set_prop_raw(p, "name", JsVal::str(name));
+        rt.set_prop_raw(p, "filename", JsVal::str("internal-pdf-viewer"));
+        rt.set_prop_raw(p, "description", JsVal::str("Portable Document Format"));
+        rt.set_prop_raw(p, "length", JsVal::Number(mimes.len() as f64));
+        for (i, m) in mimes.iter().enumerate() {
+            rt.set_prop_raw(p, &i.to_string(), m.clone());
+        }
+        rt.set_native_method(p, "item", |rt, this, args| collection_item(rt, &this, args));
+        rt.set_native_method(p, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
+        event_target_stub(rt, p);
+        plugins.push(JsVal::Object(p));
+    }
+    let plug_arr = rt.alloc_plain_obj();
+    rt.set_prop_raw(plug_arr, "length", JsVal::Number(plugins.len() as f64));
+    for (i, p) in plugins.iter().enumerate() {
+        rt.set_prop_raw(plug_arr, &i.to_string(), p.clone());
+    }
+    rt.set_native_method(plug_arr, "item", |rt, this, args| collection_item(rt, &this, args));
+    rt.set_native_method(plug_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "name"));
+    rt.set_native_method(plug_arr, "refresh", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_prop_raw(nav, "plugins", JsVal::Object(plug_arr));
+    let conn = rt.alloc_plain_obj();
+    rt.set_prop_raw(conn, "effectiveType", JsVal::str("4g"));
+    rt.set_prop_raw(conn, "rtt", JsVal::Number(100.0));
+    rt.set_prop_raw(conn, "downlink", JsVal::Number(10.0));
+    rt.set_prop_raw(conn, "saveData", JsVal::Bool(false));
+    rt.set_prop_raw(conn, "type", JsVal::str("wifi"));
+    event_target_stub(rt, conn);
+    rt.set_prop_raw(nav, "connection", JsVal::Object(conn));
+    let mc = rt.alloc_plain_obj();
+    rt.set_native_method(mc, "decodingInfo", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "supported", JsVal::Bool(true));
+        rt.set_prop_raw(o, "smooth", JsVal::Bool(true));
+        rt.set_prop_raw(o, "powerEfficient", JsVal::Bool(true));
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
+    rt.set_native_method(mc, "encodingInfo", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "supported", JsVal::Bool(true));
+        rt.set_prop_raw(o, "smooth", JsVal::Bool(true));
+        rt.set_prop_raw(o, "powerEfficient", JsVal::Bool(true));
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
+    rt.set_prop_raw(nav, "mediaCapabilities", JsVal::Object(mc));
+    let locks = rt.alloc_plain_obj();
+    rt.set_native_method(locks, "request", |rt, _, args| {
+        let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        let mode = args
+            .get(1)
+            .and_then(|v| rt.get_prop(v, "mode").ok())
+            .map(|v| rt.val_to_string(&v))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| String::from("exclusive"));
+        let lock = rt.alloc_plain_obj();
+        rt.set_prop_raw(lock, "name", JsVal::str(&name));
+        rt.set_prop_raw(lock, "mode", JsVal::str(&mode));
+        Ok(resolved(rt, JsVal::Object(lock)))
+    });
+    rt.set_native_method(locks, "query", |rt, _, _| {
+        let held = rt.alloc_array(vec![]);
+        let pending = rt.alloc_array(vec![]);
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "held", JsVal::Object(held));
+        rt.set_prop_raw(o, "pending", JsVal::Object(pending));
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
+    rt.set_prop_raw(nav, "locks", JsVal::Object(locks));
+    let keyboard = rt.alloc_plain_obj();
+    rt.set_native_method(keyboard, "getLayoutMap", |rt, _, _| { let obj = rt.alloc_plain_obj(); Ok(resolved(rt, JsVal::Object(obj))) });
+    rt.set_native_method(keyboard, "lock", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_native_method(keyboard, "unlock", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_prop_raw(nav, "keyboard", JsVal::Object(keyboard));
+    let bluetooth = rt.alloc_plain_obj();
+    rt.set_native_method(bluetooth, "getAvailability", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
+    rt.set_native_method(bluetooth, "requestDevice", |rt, _, _| { let obj = rt.alloc_plain_obj(); Ok(resolved(rt, JsVal::Object(obj))) });
+    rt.set_prop_raw(nav, "bluetooth", JsVal::Object(bluetooth));
+    let creds = rt.alloc_plain_obj();
+    rt.set_native_method(creds, "get", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
+    rt.set_native_method(creds, "store", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_native_method(creds, "create", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
+    rt.set_native_method(creds, "preventSilentAccess", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_prop_raw(nav, "credentials", JsVal::Object(creds));
+    let perms = rt.alloc_plain_obj();
+    rt.set_native_method(perms, "query", |rt, _, _| {
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "state", JsVal::str("prompt"));
+        rt.set_prop_raw(o, "onchange", JsVal::Null);
+        event_target_stub(rt, o);
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
+    rt.set_prop_raw(nav, "permissions", JsVal::Object(perms));
+    let clipboard = rt.alloc_plain_obj();
+    rt.set_native_method(clipboard, "readText", |rt, _, _| Ok(resolved(rt, JsVal::str(""))));
+    rt.set_native_method(clipboard, "writeText", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_native_method(clipboard, "read", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
+    rt.set_native_method(clipboard, "write", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_prop_raw(nav, "clipboard", JsVal::Object(clipboard));
+    let geo = rt.alloc_plain_obj();
+    rt.set_native_method(geo, "getCurrentPosition", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(geo, "watchPosition", |_, _, _| Ok(JsVal::Number(0.0)));
+    rt.set_native_method(geo, "clearWatch", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_prop_raw(nav, "geolocation", JsVal::Object(geo));
+    let usb = rt.alloc_plain_obj();
+    rt.set_native_method(usb, "getDevices", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
+    rt.set_prop_raw(nav, "usb", JsVal::Object(usb));
+    let xr = rt.alloc_plain_obj();
+    rt.set_native_method(xr, "isSessionSupported", |rt, _, _| Ok(resolved(rt, JsVal::Bool(false))));
+    rt.set_prop_raw(nav, "xr", JsVal::Object(xr));
+    let wake = rt.alloc_plain_obj();
+    rt.set_native_method(wake, "request", |rt, _, _| {
+        let lock = rt.alloc_plain_obj();
+        let f = rt.alloc_native_fn("release", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+        rt.set_prop_raw(lock, "release", JsVal::Object(f));
+        Ok(resolved(rt, JsVal::Object(lock)))
+    });
+    rt.set_prop_raw(nav, "wakeLock", JsVal::Object(wake));
+    rt.set_native_method(nav, "share", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_native_method(nav, "canShare", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(nav, "vibrate", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(nav, "getGamepads", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    rt.set_native_method(nav, "getBattery", |rt, _, _| {
+        let b = rt.alloc_plain_obj();
+        rt.set_prop_raw(b, "charging", JsVal::Bool(true));
+        rt.set_prop_raw(b, "chargingTime", JsVal::Number(0.0));
+        rt.set_prop_raw(b, "dischargingTime", JsVal::Number(f64::INFINITY));
+        rt.set_prop_raw(b, "level", JsVal::Number(1.0));
+        event_target_stub(rt, b);
+        Ok(resolved(rt, JsVal::Object(b)))
+    });
     if !rt.workers.dedicated() {
         rt.set_native_method(proto, "sendBeacon", crate::requests::beacon);
         rt.set_native_method(proto, "javaEnabled", |_,_,_| Ok(JsVal::Bool(false)));
@@ -586,13 +857,92 @@ fn install_navigator(rt: &mut JsRuntime) {
     }
     idl::finish(rt, class, None, 0, "sendBeacon", "");
     rt.set_global("navigator", JsVal::Object(nav));
+    if !rt.workers.dedicated() {
+        rt.set_global("clientInformation", JsVal::Object(nav));
+    }
 }
 
 fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_global("devicePixelRatio", JsVal::Number(1.0));
     let win_ref = JsVal::Object(rt.global_obj);
     rt.set_global("parent", win_ref.clone());
-    rt.set_global("top", win_ref);
+    rt.set_global("top", win_ref.clone());
+    rt.set_global("frames", win_ref);
+    rt.set_global("name", JsVal::str(""));
+    rt.set_global("status", JsVal::str(""));
+    rt.set_global("closed", JsVal::Bool(false));
+    rt.set_global("opener", JsVal::Null);
+    rt.set_global("length", JsVal::Number(0.0));
+    let chrome = rt.alloc_plain_obj();
+    rt.set_native_method(chrome, "loadTimes", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
+    rt.set_native_method(chrome, "csi", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
+    let capp = rt.alloc_plain_obj();
+    rt.set_prop_raw(capp, "isInstalled", JsVal::Bool(false));
+    rt.set_native_method(capp, "getDetails", |_, _, _| Ok(JsVal::Null));
+    rt.set_native_method(capp, "getIsInstalled", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(capp, "installState", |_, _, _| Ok(JsVal::str("disabled")));
+    rt.set_native_method(capp, "runningState", |_, _, _| Ok(JsVal::str("cannot_run")));
+    rt.set_prop_raw(chrome, "app", JsVal::Object(capp));
+    let cast = rt.alloc_plain_obj();
+    rt.set_prop_raw(cast, "isAvailable", JsVal::Bool(false));
+    for name in [
+        "addReceiverActionListener",
+        "removeReceiverActionListener",
+        "setPageContext",
+        "logMessage",
+        "initialize",
+        "joinSession",
+        "endSession",
+    ] {
+        rt.set_native_method(cast, name, |_, _, _| Ok(JsVal::Undefined));
+    }
+    rt.set_native_method(cast, "getSessions", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    rt.set_native_method(cast, "requestSession", |rt, _, _| {
+        let err = rt.alloc_plain_obj();
+        rt.set_prop_raw(err, "code", JsVal::str("session_error"));
+        rt.set_prop_raw(err, "description", JsVal::str("Cast is not available"));
+        Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(JsVal::Object(err)))))
+    });
+    rt.set_native_method(cast, "requestSessionById", |rt, _, _| {
+        let err = rt.alloc_plain_obj();
+        rt.set_prop_raw(err, "code", JsVal::str("session_error"));
+        rt.set_prop_raw(err, "description", JsVal::str("Cast is not available"));
+        Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(JsVal::Object(err)))))
+    });
+    let cast_media = rt.alloc_plain_obj();
+    rt.set_prop_raw(cast, "media", JsVal::Object(cast_media));
+    rt.set_prop_raw(cast, "VERSION", JsVal::str("3.0.0"));
+    rt.set_prop_raw(chrome, "cast", JsVal::Object(cast));
+    rt.set_global("chrome", JsVal::Object(chrome));
+    let vv = rt.alloc_plain_obj();
+    rt.native_getter(vv, "width", "get width", |rt, _, _| Ok(JsVal::Number(rt.viewport_size.0 as f64)));
+    rt.native_getter(vv, "height", "get height", |rt, _, _| Ok(JsVal::Number(rt.viewport_size.1 as f64)));
+    rt.set_prop_raw(vv, "scale", JsVal::Number(1.0));
+    rt.set_prop_raw(vv, "offsetLeft", JsVal::Number(0.0));
+    rt.set_prop_raw(vv, "offsetTop", JsVal::Number(0.0));
+    rt.set_prop_raw(vv, "pageLeft", JsVal::Number(0.0));
+    rt.set_prop_raw(vv, "pageTop", JsVal::Number(0.0));
+    rt.set_prop_raw(vv, "onresize", JsVal::Null);
+    rt.set_prop_raw(vv, "onscroll", JsVal::Null);
+    event_target_stub(rt, vv);
+    rt.visual_viewport = Some(vv);
+    rt.set_global("visualViewport", JsVal::Object(vv));
+    let scheduler = rt.alloc_plain_obj();
+    rt.set_native_method(scheduler, "yield", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_native_method(scheduler, "postTask", |rt, _, _args| Ok(resolved(rt, JsVal::Undefined)));
+    rt.set_global("scheduler", JsVal::Object(scheduler));
+    rt.set_global_fn("reportError", |_, _, _| Ok(JsVal::Undefined));
+    let speech = rt.alloc_plain_obj();
+    rt.set_prop_raw(speech, "speaking", JsVal::Bool(false));
+    rt.set_prop_raw(speech, "pending", JsVal::Bool(false));
+    rt.set_prop_raw(speech, "paused", JsVal::Bool(false));
+    rt.set_native_method(speech, "speak", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(speech, "cancel", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(speech, "pause", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(speech, "resume", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(speech, "getVoices", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    event_target_stub(rt, speech);
+    rt.set_global("speechSynthesis", JsVal::Object(speech));
     crate::frames::install(rt);
 
     let svg_len = rt.alloc_plain_obj();
@@ -861,17 +1211,72 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
             rt.set_native_method(node, "stop", |_, _, _| Ok(JsVal::Undefined));
             rt.set_native_method(node, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
             rt.set_native_method(node, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
-            let gain = rt.alloc_plain_obj();
-            rt.set_prop_raw(gain, "value", JsVal::Number(1.0));
-            rt.set_native_method(gain, "setValueAtTime", |_, _, _| Ok(JsVal::Undefined));
+            let mk_param = |rt: &mut JsRuntime, value: f64| {
+                let param = rt.alloc_plain_obj();
+                rt.set_prop_raw(param, "value", JsVal::Number(value));
+                rt.set_prop_raw(param, "defaultValue", JsVal::Number(value));
+                rt.set_prop_raw(param, "minValue", JsVal::Number(-3.4028235e38));
+                rt.set_prop_raw(param, "maxValue", JsVal::Number(3.4028235e38));
+                for name in [
+                    "setValueAtTime",
+                    "linearRampToValueAtTime",
+                    "exponentialRampToValueAtTime",
+                    "setTargetAtTime",
+                    "setValueCurveAtTime",
+                    "cancelScheduledValues",
+                    "cancelAndHoldAtTime",
+                ] {
+                    rt.set_native_method(param, name, |_, _, _| Ok(JsVal::Undefined));
+                }
+                param
+            };
+            let gain = mk_param(rt, 1.0);
+            let frequency = mk_param(rt, 440.0);
+            let detune = mk_param(rt, 0.0);
+            let playback_rate = mk_param(rt, 1.0);
+            let q = mk_param(rt, 1.0);
             rt.set_prop_raw(node, "gain", JsVal::Object(gain));
+            rt.set_prop_raw(node, "frequency", JsVal::Object(frequency));
+            rt.set_prop_raw(node, "detune", JsVal::Object(detune));
+            rt.set_prop_raw(node, "playbackRate", JsVal::Object(playback_rate));
+            rt.set_prop_raw(node, "Q", JsVal::Object(q));
+            rt.set_prop_raw(node, "type", JsVal::str("sine"));
             rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
             rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
+            rt.set_prop_raw(node, "channelCount", JsVal::Number(2.0));
+            rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(1.0));
+            rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(1.0));
+            rt.set_prop_raw(node, "buffer", JsVal::Null);
+            rt.set_prop_raw(node, "onended", JsVal::Null);
             rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
             rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getFloatTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getFloatFrequencyData", |_, _, _| Ok(JsVal::Undefined));
             Ok(JsVal::Object(node))
         });
     }
+    rt.set_native_method(ac_proto, "createBuffer", |rt, _, args| {
+        let channels = args.first().map_or(1, JsVal::to_u32).max(1);
+        let length = args.get(1).map_or(1, JsVal::to_u32).max(0);
+        let rate = args.get(2).map_or(44100.0, |v| v.to_number() as f32) as f64;
+        let buf = rt.alloc_plain_obj();
+        rt.set_prop_raw(buf, "numberOfChannels", JsVal::Number(channels as f64));
+        rt.set_prop_raw(buf, "length", JsVal::Number(length as f64));
+        rt.set_prop_raw(buf, "sampleRate", JsVal::Number(rate));
+        rt.set_prop_raw(buf, "duration", JsVal::Number(length as f64 / rate.max(1.0)));
+        let mut data = Vec::with_capacity(channels as usize);
+        for _ in 0..channels {
+            data.push(JsVal::Object(rt.alloc_array(vec![JsVal::Number(0.0); length as usize])));
+        }
+        let chans = rt.alloc_array(data);
+        rt.set_native_method(buf, "getChannelData", |rt, t, args| {
+            let i = args.first().map(JsVal::to_u32).unwrap_or(0);
+            let arr = rt.get_prop(&t, "__channels")?;
+            rt.get_prop(&arr, &i.to_string())
+        });
+        rt.set_prop_raw(buf, "__channels", JsVal::Object(chans));
+        Ok(JsVal::Object(buf))
+    });
     rt.set_native_method(ac_proto, "decodeAudioData", |rt, _, _| {
         let buf = rt.alloc_plain_obj();
         rt.set_prop_raw(buf, "duration", JsVal::Number(0.0));
@@ -880,13 +1285,18 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         let p = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(buf)));
         Ok(JsVal::Object(p))
     });
-    let ac_ctor = rt.alloc_native_fn("AudioContext", |rt, this, _| {
+    let ac_ctor = rt.alloc_native_fn("AudioContext", |rt, this, args| {
         let o = match this {
             JsVal::Object(oid) => oid,
             _ => rt.alloc_plain_obj(),
         };
+        let rate = if args.len() >= 3 {
+            args[2].to_number() as f64
+        } else {
+            44100.0
+        };
         rt.set_prop_raw(o, "state", JsVal::str("suspended"));
-        rt.set_prop_raw(o, "sampleRate", JsVal::Number(48000.0));
+        rt.set_prop_raw(o, "sampleRate", JsVal::Number(rate));
         rt.set_prop_raw(o, "currentTime", JsVal::Number(0.0));
         rt.set_prop_raw(o, "baseLatency", JsVal::Number(0.01));
         let dest = rt.alloc_plain_obj();
@@ -1816,6 +2226,30 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     };
     rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
     rt.set_prop_raw(doc_obj, "compatMode", JsVal::str("CSS1Compat"));
+    rt.set_prop_raw(doc_obj, "characterSet", JsVal::str("UTF-8"));
+    rt.set_prop_raw(doc_obj, "defaultCharset", JsVal::str("UTF-8"));
+    rt.set_prop_raw(doc_obj, "charset", JsVal::str("UTF-8"));
+    rt.set_prop_raw(doc_obj, "contentType", JsVal::str("text/html"));
+    rt.set_prop_raw(doc_obj, "referrer", JsVal::str(""));
+    let doc_host = rt.base_url.host.clone();
+    rt.set_prop_raw(doc_obj, "domain", JsVal::str(&doc_host));
+    rt.set_prop_raw(doc_obj, "pictureInPictureEnabled", JsVal::Bool(true));
+    let fonts = rt.alloc_plain_obj();
+    rt.set_prop_raw(fonts, "status", JsVal::str("loaded"));
+    rt.set_prop_raw(fonts, "size", JsVal::Number(0.0));
+    rt.set_native_method(fonts, "check", |_, _, _| Ok(JsVal::Bool(true)));
+    rt.set_native_method(fonts, "load", |rt, _, _| { let arr = rt.alloc_array(vec![]); Ok(resolved(rt, JsVal::Object(arr))) });
+    rt.set_native_method(fonts, "add", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(fonts, "delete", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(fonts, "clear", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(fonts, "forEach", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(fonts, "entries", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    rt.set_native_method(fonts, "keys", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    rt.set_native_method(fonts, "values", |rt, _, _| Ok(JsVal::Object(rt.alloc_array(vec![]))));
+    event_target_stub(rt, fonts);
+    let fonts_ready = rt.create_promise(PromiseState::Fulfilled(JsVal::Object(fonts)));
+    rt.set_prop_raw(fonts, "ready", JsVal::Object(fonts_ready));
+    rt.set_prop_raw(doc_obj, "fonts", JsVal::Object(fonts));
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Object(rt.global_obj));
     // W3C Selection API (`window.getSelection()` / `document.getSelection()`)
     let get_sel_fn = rt.alloc_native_fn("getSelection", |rt, _, _| {
@@ -2803,7 +3237,7 @@ pub(crate) fn collect_form_controls(doc: &ferrum_html::Document, form: NodeId) -
 
 use crate::forms::options as collect_select_options;
 
-fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
+pub(crate) fn create_blank_html_subdoc(rt: &mut JsRuntime, title: &str) -> NodeId {
     let sub_doc = rt.doc.alloc_node(NodeKind::Document);
     let html = rt.doc.create_element("html", Namespace::Html, Vec::new());
     let head = rt.doc.create_element("head", Namespace::Html, Vec::new());
@@ -2970,6 +3404,8 @@ impl JsRuntime {
 fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
     let tag=rt.doc.as_element(nid)?.tag_name.as_str();
     match key {
+        "align" => Some("align"),
+        "hrefTranslate" if tag=="a" => Some("hreftranslate"),
         "slot" => Some("slot"),
         "name" if tag=="slot"=>Some("name"),
         "integrity" if matches!(tag,"link"|"script") => Some("integrity"),
@@ -3444,20 +3880,32 @@ pub fn get_dom_node_prop(
         "disabled" => Some(Ok(JsVal::Bool(
             rt.doc.as_element(nid).map(|e| e.disabled).unwrap_or(false),
         ))),
-        "contentWindow" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "iframe") =>
-            Some(Ok(crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid)))),
+        "contentWindow" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "iframe") => {
+            if !is_connected_to_main_doc(&rt.doc, nid) {
+                return Some(Ok(JsVal::Null));
+            }
+            Some(Ok(crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid))))
+        }
         "contentDocument" => {
-            if rt.frames.restricted.contains(&nid) {
+            if rt.frames.restricted.contains(&nid) || !is_connected_to_main_doc(&rt.doc, nid) {
                 return Some(Ok(JsVal::Null));
             }
             let tag = rt.doc.as_element(nid).map(|e| e.tag_name.as_str());
             if tag == Some("iframe") {
-                if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
-                    return Some(Ok(wrap_sub_document(rt, sub_id)));
+                let sub_id = if let Some(&sub_id) = rt.iframe_docs.get(&nid) {
+                    sub_id
+                } else {
+                    let sub_id = create_blank_html_subdoc(rt, "");
+                    rt.iframe_docs.insert(nid, sub_id);
+                    sub_id
+                };
+                let doc = wrap_sub_document(rt, sub_id);
+                if let JsVal::Object(doc_obj) = doc {
+                    let view = crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid));
+                    rt.set_prop_raw(doc_obj, "defaultView", view);
+                    return Some(Ok(JsVal::Object(doc_obj)));
                 }
-                let sub_id = create_blank_html_subdoc(rt, "");
-                rt.iframe_docs.insert(nid, sub_id);
-                return Some(Ok(wrap_sub_document(rt, sub_id)));
+                return Some(Ok(doc));
             }
             if tag == Some("object")
                 && let Some(&sub_id) = rt.iframe_docs.get(&nid)
@@ -4517,8 +4965,9 @@ fn install_webgl_prototype(rt: &mut JsRuntime) {
     let gp = rt.webgl_proto;
 
     // Attach all standard WebGL GL_* constants onto prototype AND global constructors
-    let gl_ctor = rt.alloc_plain_obj();
+    let gl_ctor = rt.alloc_native_fn("WebGLRenderingContext", |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")));
     rt.set_prop_raw(gl_ctor, "prototype", JsVal::Object(gp));
+    rt.set_hidden(gp, "constructor", JsVal::Object(gl_ctor));
     for &(cname, cval) in ALL_WEBGL_CONSTANTS {
         rt.set_prop_raw(gp, cname, JsVal::Number(cval as f64));
         rt.set_prop_raw(gl_ctor, cname, JsVal::Number(cval as f64));
@@ -4563,6 +5012,12 @@ fn install_webgl_prototype(rt: &mut JsRuntime) {
                 });
                 Ok(JsVal::Object(ext))
             }
+            "WEBGL_debug_renderer_info" => {
+                let ext = rt.alloc_plain_obj();
+                rt.set_prop_raw(ext, "UNMASKED_VENDOR_WEBGL", JsVal::Number(0x9245 as f64));
+                rt.set_prop_raw(ext, "UNMASKED_RENDERER_WEBGL", JsVal::Number(0x9246 as f64));
+                Ok(JsVal::Object(ext))
+            }
             _ => Ok(JsVal::Null),
         }
     });
@@ -4571,16 +5026,19 @@ fn install_webgl_prototype(rt: &mut JsRuntime) {
             JsVal::str("OES_element_index_uint"),
             JsVal::str("OES_vertex_array_object"),
             JsVal::str("OES_texture_float"),
+            JsVal::str("WEBGL_debug_renderer_info"),
         ];
         Ok(JsVal::Object(rt.alloc_array(exts)))
     });
     rt.set_native_method(gp, "getParameter", |rt, this, a| {
         let pname = u_arg(a, 0);
         match pname {
-            ferrum_webgl::VENDOR => Ok(JsVal::str("Ferrum Browser Project")),
-            ferrum_webgl::RENDERER => Ok(JsVal::str("Ferrum Pure-Rust x64 Programmable WebGL 2.0")),
-            ferrum_webgl::VERSION => Ok(JsVal::str("WebGL 2.0 (Ferrum 0.1 x64)")),
-            ferrum_webgl::SHADING_LANGUAGE_VERSION => Ok(JsVal::str("WebGL GLSL ES 3.00")),
+            ferrum_webgl::VENDOR => Ok(JsVal::str("WebKit")),
+            ferrum_webgl::RENDERER => Ok(JsVal::str("WebKit WebGL")),
+            ferrum_webgl::VERSION => Ok(JsVal::str("WebGL 1.0 (OpenGL ES 2.0 Chromium)")),
+            ferrum_webgl::SHADING_LANGUAGE_VERSION => Ok(JsVal::str("WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)")),
+            0x9245 => Ok(JsVal::str("Google Inc. (NVIDIA)")),
+            0x9246 => Ok(JsVal::str("ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)")),
             ferrum_webgl::MAX_TEXTURE_SIZE => Ok(JsVal::Number(4096.0)),
             ferrum_webgl::MAX_VERTEX_ATTRIBS => Ok(JsVal::Number(16.0)),
             ferrum_webgl::MAX_TEXTURE_IMAGE_UNITS => Ok(JsVal::Number(32.0)),
