@@ -227,34 +227,42 @@ impl JsRuntime {
             (_, Some(code)) | (JsVal::Str(code), None) => code,
             _ => return Ok(value.clone()),
         };
-        crate::trusted::compile(self, code, "eval", branded.is_some())?;
-        if self.call_depth >= 512 || ferrum_platform::stack_is_low() {
-            return Err(self.throw_str("RangeError: eval nesting limit"));
-        }
-        let parent = caller.map_or(self.global_env, |p| p.0);
-        let inherited = caller.is_some() && self.envs[parent.0].strict;
-        let context = self.eval_context(parent);
-        let stmts = crate::parser::parse_eval(code, inherited, context).map_err(|e| {
-            self.throw_str(if e.starts_with("SyntaxError:") {
-                e
-            } else {
-                format!("SyntaxError: {e}")
+        // Both the compiled eval AST and its lexical declarations are
+        // transient: cached identifier slots from this call must not leak
+        // into later lookups (and pointer keys are reused after the drop).
+        self.ident_cache.clear();
+        let outcome = (|| -> Result<JsVal, JsVal> {
+            crate::trusted::compile(self, code, "eval", branded.is_some())?;
+            if self.call_depth >= 512 || ferrum_platform::stack_is_low() {
+                return Err(self.throw_str("RangeError: eval nesting limit"));
+            }
+            let parent = caller.map_or(self.global_env, |p| p.0);
+            let inherited = caller.is_some() && self.envs[parent.0].strict;
+            let context = self.eval_context(parent);
+            let stmts = crate::parser::parse_eval(code, inherited, context).map_err(|e| {
+                self.throw_str(if e.starts_with("SyntaxError:") {
+                    e
+                } else {
+                    format!("SyntaxError: {e}")
+                })
+            })?;
+            let strict = matches!(stmts.first(), Some(JsStmt::Strict));
+            if !strict {
+                self.eval_declarations(parent, &stmts)?;
+            }
+            let env = self.alloc_env(Some(parent), strict);
+            self.envs[env.0].strict = strict;
+            self.hoist_declarations(&stmts, env);
+            let this = caller.map_or(JsVal::Object(self.global_obj), |c| c.1.clone());
+            self.call_depth += 1;
+            let result = self.exec_stmt_list(&stmts, env, this);
+            self.call_depth -= 1;
+            Ok(match result? {
+                StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
+                _ => JsVal::Undefined,
             })
-        })?;
-        let strict = matches!(stmts.first(), Some(JsStmt::Strict));
-        if !strict {
-            self.eval_declarations(parent, &stmts)?;
-        }
-        let env = self.alloc_env(Some(parent), strict);
-        self.envs[env.0].strict = strict;
-        self.hoist_declarations(&stmts, env);
-        let this = caller.map_or(JsVal::Object(self.global_obj), |c| c.1.clone());
-        self.call_depth += 1;
-        let result = self.exec_stmt_list(&stmts, env, this);
-        self.call_depth -= 1;
-        Ok(match result? {
-            StmtFlow::Normal(v) | StmtFlow::Return(v) => v,
-            _ => JsVal::Undefined,
-        })
+        })();
+        self.ident_cache.clear();
+        outcome
     }
 }

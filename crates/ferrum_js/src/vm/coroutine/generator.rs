@@ -172,6 +172,7 @@ pub(in crate::vm) fn dynamic(
             params.push_str(&text);
         }
     }
+    rt.ident_cache.clear();
     let (source, close) = crate::parser::function_source(&params, &body, asynchronous, generator);
     if rt.csp.is_some() {
         crate::trusted::compile(
