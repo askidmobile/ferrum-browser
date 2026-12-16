@@ -2698,9 +2698,10 @@ def run_live_page(args: argparse.Namespace) -> dict:
 
 
 def main() -> int:
-    default_out = Path(r"C:\Users\Askid\.gemini\antigravity\brain\9e941df3-ad13-43a2-9f6b-67c690464502")
-    default_exe = Path(r"X:\BrowserRust\target\release\ferrum-browser.exe")
-    default_fixtures = Path(r"X:\BrowserRust\tools\visual_fixtures")
+    root = Path(__file__).resolve().parents[1]
+    default_out = root / "target" / "visual-qa"
+    default_exe = root / "target" / "release" / "ferrum-browser.exe"
+    default_fixtures = root / "tools" / "visual_fixtures"
 
     parser = argparse.ArgumentParser(description="Ferrum Browser Windows Desktop Visual QA Automation")
     parser.add_argument("--exe", default=str(default_exe), help="Path to ferrum-browser.exe")
