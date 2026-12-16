@@ -547,6 +547,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         }
         || old.fill != new.fill
         || old.stroke != new.stroke
+        || old.vector != new.vector
         || old.opacity != new.opacity
         || old.filters.is_some() != new.filters.is_some()
         || old.visibility_hidden != new.visibility_hidden

@@ -544,6 +544,41 @@ fn child_window_functions_return_local_wrappers_and_expire_on_navigation() {
 }
 
 #[test]
+fn child_event_relay_respects_the_phase_and_target_where_propagation_stops() {
+    let (base, server) = parent(r#"<!doctype html>
+      <iframe id="f" srcdoc="<div><button>child</button></div><script>
+        const b = document.querySelector('button'), d = document.querySelector('div');
+        b.addEventListener('halt', e => e.stopPropagation());
+        b.addEventListener('now', e => e.stopImmediatePropagation());
+        d.addEventListener('early', e => e.stopPropagation(), true);
+        d.addEventListener('late', e => e.stopPropagation());
+        function send(type) { return b.dispatchEvent(new Event(type,{bubbles:true,cancelable:true})); }
+      </script>"></iframe>
+      <script>
+        var f=document.getElementById('f'), audit=[];
+        f.onload=()=>{
+          const doc=f.contentDocument, b=doc.querySelector('button'), d=doc.querySelector('div');
+          for (const type of ['halt','now','early','late','normal']) {
+            doc.addEventListener(type,()=>audit.push('C'),true);
+            d.addEventListener(type,()=>audit.push('c'),true);
+            b.addEventListener(type,e=>{audit.push('b'); if(e.type==='halt') e.preventDefault()});
+            d.addEventListener(type,()=>audit.push('d'));
+            doc.addEventListener(type,()=>audit.push('D'));
+            audit.push(f.contentWindow.send(type));
+          }
+          const ev=new Event('halt',{bubbles:true,cancelable:true});
+          audit.push(b.dispatchEvent(ev), ev.cancelBubble);
+        };
+      </script>"#.into());
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    assert_eq!(
+        p.eval("audit.join()"),
+        "C,c,b,false,C,c,true,C,c,true,C,c,b,d,true,C,c,b,d,D,true,C,c,b,false,false"
+    );
+}
+
+#[test]
 fn parent_listeners_observe_child_script_and_real_input_once() {
     let (base, server) = parent(
         r#"<!doctype html><iframe id="frame" style="width:320px;height:140px;border:0"

@@ -2884,6 +2884,27 @@ fn local_pixel(p: &Page, node_id: &str, x: f32, y: f32) -> u32 {
 }
 
 #[test]
+fn hover_updates_inherited_and_direct_svg_paint_in_the_raster_cache() {
+    let mut p = Page::new(
+        r##"<style>body{margin:0;background:#000}
+        #p{width:160px;height:100px;padding:20px;background:#000}
+        #p:hover{fill-opacity:0.5}
+        #icon:hover rect{fill-opacity:0}
+        </style><div id="p"><svg id="icon" width="80" height="60" viewBox="0 0 80 60">
+          <rect x="0" y="0" width="80" height="60" fill="#ffffff"/>
+        </svg></div>"##,
+    );
+    p.hover(300., 200.);
+    assert_eq!(local_pixel(&p, "icon", 30., 30.), 0xffffff);
+    p.hover(5., 5.);
+    assert!(matches!(local_pixel(&p, "icon", 30., 30.), 0x7f7f7f | 0x808080));
+    p.hover(50., 50.);
+    assert_eq!(local_pixel(&p, "icon", 30., 30.), 0);
+    p.hover(300., 200.);
+    assert_eq!(local_pixel(&p, "icon", 30., 30.), 0xffffff);
+}
+
+#[test]
 fn svg_presentation_opacity_participates_in_the_css_cascade() {
     let p = Page::new(
         r##"<style>body{background:#000}#solid {opacity:1}</style>

@@ -4,7 +4,7 @@
 use super::{ComputedStyle, LengthVal, UnitContext, parse_length};
 use std::rc::Rc;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct VectorStyle {
     pub fill_opacity: Option<f32>,
     pub stroke_opacity: Option<f32>,

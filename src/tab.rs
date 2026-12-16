@@ -2544,6 +2544,7 @@ impl Tab {
             || old.text_shadow != new.text_shadow
             || old.fill != new.fill
             || old.stroke != new.stroke
+            || old.vector != new.vector
             || old.cursor_pointer != new.cursor_pointer
             || old.cursor != new.cursor
             || old.outline_none != new.outline_none
@@ -2730,6 +2731,7 @@ impl Tab {
                 if old_st.color != new_st.color
                     || old_st.fill != new_st.fill
                     || old_st.stroke != new_st.stroke
+                    || old_st.vector != new_st.vector
                     || old_st.opacity != new_st.opacity
                     || old_st.dark_color_scheme != new_st.dark_color_scheme
                 {
@@ -2751,7 +2753,7 @@ impl Tab {
 
         let svg_changed = svg_affected
             && !self.svg_cache.is_empty()
-            && self.svg_cache.keys().any(|&(svg_id, _, _)| {
+            && (self.svg_cache.keys().any(|&(svg_id, _, _)| {
                 let mut cur = Some(svg_id);
                 while let Some(c) = cur {
                     if changed.contains_key(&c) {
@@ -2760,7 +2762,18 @@ impl Tab {
                     cur = js.doc.nodes.get(c.0).and_then(|n| n.parent);
                 }
                 false
-            });
+            }) || changed.keys().any(|&id| {
+                // A selector can change a shape while leaving its SVG root
+                // unchanged. The cached raster is stored on the root.
+                let mut cur = js.doc.nodes.get(id.0).and_then(|n| n.parent);
+                while let Some(node) = cur {
+                    if js.doc.as_element(node).is_some_and(|el| el.tag_name == "svg") {
+                        return true;
+                    }
+                    cur = js.doc.nodes.get(node.0).and_then(|n| n.parent);
+                }
+                false
+            }));
         // Localized hover repaint eligibility: avoid clearing `retained_scroll_bufs`
         // (and forcing a 220 ms full-page repaint on Wikipedia!) when only simple
         // paint-only nodes (e.g. `a:hover` color/underline) changed.
