@@ -1087,6 +1087,15 @@ fn event_number_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64,
         Some(other) => rt.number_checked(other),
     }
 }
+fn event_long_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok(JsVal::Number(event_number_arg(rt, args, i)?).to_i32() as f64)
+}
+fn event_short_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok((JsVal::Number(event_number_arg(rt, args, i)?).to_i32() as i16) as f64)
+}
+fn event_unsigned_long_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok(JsVal::Number(event_number_arg(rt, args, i)?).to_u32() as f64)
+}
 fn sync_mouse_aliases(rt: &mut JsRuntime, ev: ObjId) {
     let cx = match own(rt, ev, "clientX") {
         JsVal::Number(n) => n,
@@ -1108,7 +1117,7 @@ fn init_ui_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
-    let detail = event_number_arg(rt, args, 4)?;
+    let detail = event_long_arg(rt, args, 4)?;
     if let Some(id) = object(this)
         && rt.events.events.contains(&id)
         && !rt.events.dispatching.contains(&id)
@@ -1124,16 +1133,16 @@ fn init_mouse_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueRes
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
-    let detail = event_number_arg(rt, args, 4)?;
-    let screen_x = event_number_arg(rt, args, 5)?;
-    let screen_y = event_number_arg(rt, args, 6)?;
-    let client_x = event_number_arg(rt, args, 7)?;
-    let client_y = event_number_arg(rt, args, 8)?;
+    let detail = event_long_arg(rt, args, 4)?;
+    let screen_x = event_long_arg(rt, args, 5)?;
+    let screen_y = event_long_arg(rt, args, 6)?;
+    let client_x = event_long_arg(rt, args, 7)?;
+    let client_y = event_long_arg(rt, args, 8)?;
     let mut modifiers = [false; 4];
     for (slot, i) in modifiers.iter_mut().zip(9..=12) {
         *slot = args.get(i).is_some_and(JsVal::to_bool);
     }
-    let button = event_number_arg(rt, args, 13)?;
+    let button = event_short_arg(rt, args, 13)?;
     let related_target = args.get(14).cloned().unwrap_or(JsVal::Null);
     if let Some(id) = object(this)
         && rt.events.events.contains(&id)
@@ -1166,7 +1175,7 @@ fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
     let key = event_string_arg(rt, args, 4)?;
-    let location = event_number_arg(rt, args, 5)? as u32 as f64;
+    let location = event_unsigned_long_arg(rt, args, 5)?;
     let mut modifiers = [false; 4];
     for (slot, i) in modifiers.iter_mut().zip(6..=9) {
         *slot = args.get(i).is_some_and(JsVal::to_bool);

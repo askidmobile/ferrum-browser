@@ -450,6 +450,32 @@ fn message_event_ports_sequence_is_converted_and_snapshotted() {
 }
 
 #[test]
+fn legacy_event_numeric_arguments_use_webidl_integer_conversion() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = document.createEvent('MouseEvents');
+            e.initMouseEvent('move',false,false,null,1.9,2147483648,-1.5,1.9,Infinity,false,false,false,false,32768,null);
+            var ui = document.createEvent('UIEvent');
+            ui.initUIEvent('u',false,false,null,4294967297.9);
+            var k = document.createEvent('KeyboardEvent');
+            k.initKeyboardEvent('k',false,false,null,'a',-1);
+            var threw = false, m = document.createEvent('MouseEvents');
+            try{m.initMouseEvent('m',false,false,null,0,{valueOf:function(){throw new RangeError('x')}})}
+            catch(err){threw = err instanceof RangeError}
+            [
+                e.detail,e.screenX,e.screenY,e.clientX,e.clientY,e.x,e.button,
+                ui.detail,k.location,threw
+            ].join('|')
+        "#
+        ),
+        "1|-2147483648|-1|1|0|1|-32768|1|4294967295|true"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(
