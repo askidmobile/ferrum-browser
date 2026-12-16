@@ -314,6 +314,9 @@ pub struct JsRuntime {
     gc_last_live: usize,
     rng_state: u64,
     ident_cache: IdentCache,
+    /// Annex B.3.3 eligibility per block-level FunctionDeclaration AST.
+    /// Weak references guard against pointer reuse after a dynamic script is dropped.
+    annex_b_functions: HashMap<usize, (std::sync::Weak<FunctionAst>, bool)>,
     pub(crate) dom_version: u64,
 }
 
@@ -326,6 +329,19 @@ enum IdentCacheEntry {
     // Cached indices are validated against the slot's key on every use; a
     // delete/redefine that reorders slots simply misses and falls back.
     Global(JsString, u16, u16),
+}
+
+enum IdentAssign {
+    With(ObjId),
+    Import,
+    Binding {
+        env: EnvId,
+        idx: Option<usize>,
+        hops: u16,
+        cached: bool,
+    },
+    Global,
+    Unresolvable,
 }
 
 // Direct-mapped pointer cache keyed by AST node address. Linear probing or
@@ -600,6 +616,7 @@ impl JsRuntime {
             gc_last_time: None,
             gc_last_live: 0,
             ident_cache: IdentCache::new(),
+            annex_b_functions: HashMap::new(),
             dom_version: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15
                 ^ (SystemTime::now()
@@ -1348,7 +1365,7 @@ impl JsRuntime {
             EnvEntry {
                 val,
                 is_const: false,
-                uninitialized:false, lexical:false,
+                uninitialized:false, lexical:false, deletable:false,
                 readonly_silent: false,
             },
         );
@@ -1738,6 +1755,9 @@ impl JsRuntime {
         let global_env = self.global_env;
         let strict=matches!(stmts.first(),Some(JsStmt::Strict));
         let previous=std::mem::replace(&mut self.envs[global_env.0].strict, strict);
+        if !strict {
+            self.mark_annex_b_functions(stmts, false, None);
+        }
         self.hoist_declarations(stmts, global_env);
         let res = self.exec_stmt_list(stmts, global_env, JsVal::Object(self.global_obj))
             .map(|flow| match flow {
@@ -1994,6 +2014,7 @@ impl JsRuntime {
                     is_const,
                     uninitialized: false,
                     lexical,
+                    deletable: false,
                     readonly_silent: false,
                 },
             );
@@ -2184,6 +2205,169 @@ impl JsRuntime {
 
     fn assign_ident(&mut self, env: EnvId, name: &str, val: JsVal) -> Result<(), JsVal> {
         self.assign_resolved(env,name,val,self.envs[env.0].strict)
+    }
+
+    /// Identifier reference resolved before evaluating the right-hand side of
+    /// an assignment (ResolveBinding). The base stays fixed even if the RHS
+    /// adds, deletes or shadows names, and unresolvable strict references still
+    /// throw in PutValue after the RHS has run.
+    fn resolve_ident_assign(
+        &mut self,
+        env: EnvId,
+        name: &str,
+        cache_key: Option<usize>,
+    ) -> Result<IdentAssign, JsVal> {
+        if !self.envs[env.0].with_active
+            && let Some(key) = cache_key
+        {
+            match self.ident_cache.get(key) {
+                Some(IdentCacheEntry::Local(hops, idx)) => {
+                    let (hops, idx) = (*hops, *idx);
+                    let mut eid = env;
+                    let mut ok = true;
+                    for _ in 0..hops {
+                        let e = &self.envs[eid.0];
+                        if e.with_object { ok = false; break; }
+                        match e.parent { Some(p) => eid = p, None => { ok = false; break; } }
+                    }
+                    if ok && !self.envs[eid.0].with_object
+                        && let Some((k, entry)) = self.envs[eid.0].bindings.small_at(idx as usize)
+                        && &**k == name && !entry.uninitialized
+                    {
+                        return Ok(IdentAssign::Binding {
+                            env: eid,
+                            idx: Some(idx as usize),
+                            hops: hops as u16,
+                            cached: true,
+                        });
+                    }
+                }
+                Some(IdentCacheEntry::Global(cached_name, env_idx, _))
+                    if &**cached_name == name && *env_idx != NO_CACHE_INDEX =>
+                {
+                    let env_idx = *env_idx as usize;
+                    if let Some((k, entry)) = self.envs[self.global_env.0].bindings.small_at(env_idx)
+                        && &**k == name && !entry.uninitialized
+                    {
+                        return Ok(IdentAssign::Binding {
+                            env: self.global_env,
+                            idx: Some(env_idx),
+                            hops: 0,
+                            cached: true,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut cur = Some(env);
+        let mut hops: u16 = 0;
+        while let Some(eid) = cur {
+            if self.envs[eid.0].with_object
+                && let Some(id) = self.with_binding(eid, name)?
+            {
+                return Ok(IdentAssign::With(id));
+            }
+            if self.modules.alias(eid, name) {
+                return Ok(IdentAssign::Import);
+            }
+            if let Some((idx, _)) = self.envs[eid.0].bindings.get_with_index(name) {
+                return Ok(IdentAssign::Binding { env: eid, idx, hops, cached: false });
+            }
+            cur = self.envs[eid.0].parent;
+            hops = hops.saturating_add(1);
+        }
+        if self.has_prop_on_chain(self.global_obj, name) {
+            Ok(IdentAssign::Global)
+        } else {
+            Ok(IdentAssign::Unresolvable)
+        }
+    }
+
+    fn write_ident_assign(
+        &mut self,
+        env: EnvId,
+        name: &str,
+        target: IdentAssign,
+        val: JsVal,
+        strict: bool,
+        cache_key: Option<usize>,
+    ) -> Result<(), JsVal> {
+        match target {
+            IdentAssign::With(obj) => {
+                self.write_property(&JsVal::Object(obj), name, val, true, strict)
+            }
+            IdentAssign::Import => {
+                Err(self.throw_str(format!("TypeError: Assignment to import '{name}'")))
+            }
+            IdentAssign::Global => {
+                self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict)
+            }
+            IdentAssign::Unresolvable => {
+                if strict {
+                    Err(self.throw_str(format!("ReferenceError: {name} is not defined")))
+                } else {
+                    self.write_property(&JsVal::Object(self.global_obj), name, val, true, false)
+                }
+            }
+            IdentAssign::Binding { env: binding_env, idx, hops, cached } => {
+                let (slot, uninitialized, lexical, readonly_silent, is_const) = if let Some(i) = idx
+                    && let Some((k, entry)) = self.envs[binding_env.0].bindings.small_at(i)
+                    && &**k == name
+                {
+                    (Some(i), entry.uninitialized, entry.lexical, entry.readonly_silent, entry.is_const)
+                } else if let Some((i, entry)) = self.envs[binding_env.0].bindings.get_with_index(name) {
+                    (i, entry.uninitialized, entry.lexical, entry.readonly_silent, entry.is_const)
+                } else {
+                    // The binding vanished after reference resolution; fall back
+                    // to a fresh lookup rather than touching a stale slot.
+                    return self.assign_resolved_cached(env, name, val, strict, cache_key);
+                };
+                if uninitialized {
+                    return Err(self.throw_str("ReferenceError: binding is not initialized"));
+                }
+                if binding_env == self.global_env && !lexical {
+                    let result = self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict);
+                    if result.is_ok()
+                        && !cached
+                        && let Some(key) = cache_key
+                        && !self.envs[env.0].with_active
+                    {
+                        let entry = self.global_cache_entry(name);
+                        self.ident_cache.insert(key, entry);
+                    }
+                    return result;
+                }
+                if readonly_silent && !strict {
+                    return Ok(());
+                }
+                if is_const {
+                    return Err(self.throw_str(format!("TypeError: Assignment to constant '{name}'")));
+                }
+                if let Some(i) = slot {
+                    if let Some((_, entry)) = self.envs[binding_env.0].bindings.small_at_mut(i) {
+                        entry.val = val;
+                    }
+                } else if let Some(entry) = self.envs[binding_env.0].bindings.get_mut(name) {
+                    entry.val = val;
+                }
+                if !cached
+                    && let Some(key) = cache_key
+                    && !self.envs[env.0].with_active
+                {
+                    if binding_env == self.global_env {
+                        let entry = self.global_cache_entry(name);
+                        self.ident_cache.insert(key, entry);
+                    } else if let Some(i) = slot
+                        && hops <= u8::MAX as u16
+                        && i <= u16::MAX as usize
+                    {
+                        self.ident_cache.insert(key, IdentCacheEntry::Local(hops as u8, i as u16));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
     fn assign_ident_cached(&mut self, key: usize, env: EnvId, name: &str, val: JsVal) -> Result<(), JsVal> {
         self.assign_resolved_cached(env,name,val,self.envs[env.0].strict,Some(key))
@@ -2411,9 +2595,13 @@ impl JsRuntime {
                     readonly_silent: false,
                     uninitialized: false,
                     lexical: false,
+                    deletable: false,
                 }, 0);
             }
         } else {
+            if !ast.strict {
+                self.mark_annex_b_functions(&ast.body, false, Some(ast));
+            }
             self.hoist_declarations(&ast.body, env);
         }
     }
@@ -2435,12 +2623,8 @@ impl JsRuntime {
                                 self.name_function(id, "default", MethodKind::Method);
                             }
                             self.define_var(env, name, fn_val, VarKind::Var);
-                        } else if !self.envs[env.0].strict
-                            && !ast.is_async
-                            && !ast.is_generator
-                            && !self.envs[env.0].bindings.contains_key(name)
-                        {
-                            self.define_var(env, name, JsVal::Undefined, VarKind::Var);
+                        } else if self.annex_b_is_eligible(ast) {
+                            self.hoist_annex_b_binding(env, name);
                         }
                     }
                 }
@@ -3121,10 +3305,13 @@ impl JsRuntime {
 
     fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
         let JsVal::Object(obj_id) = *target else {
-            if target.is_nullish() || strict {
-                return Err(self.throw_str("TypeError: cannot set properties of a primitive"));
+            if target.is_nullish() {
+                return Err(self.throw_str("TypeError: cannot set properties of null or undefined"));
             }
-            return Ok(());
+            // ToObject(base).[[Set]] with the original primitive as receiver.
+            let receiver = target.clone();
+            let boxed = self.box_primitive(receiver.clone());
+            return self.assign_through(boxed, key, val, &receiver, strict);
         };
 
         if matches!(self.heap[obj_id.0].kind,ObjectKind::Proxy{..}|ObjectKind::RevokedProxy{..}){
@@ -3310,7 +3497,7 @@ impl JsRuntime {
                 EnvEntry {
                     val,
                     is_const: false,
-                    uninitialized:false, lexical:false,
+                    uninitialized:false, lexical:false, deletable:false,
                     readonly_silent: false,
                 },
             );
@@ -3545,6 +3732,7 @@ impl JsRuntime {
                                             readonly_silent: false,
                                             uninitialized: false,
                                             lexical: false,
+                                            deletable: false,
                                         },
                                         0,
                                     );
@@ -3625,6 +3813,7 @@ impl JsRuntime {
                                     readonly_silent: false,
                                     uninitialized: false,
                                     lexical: false,
+                                    deletable: false,
                                 },
                                 0,
                             );
@@ -3741,15 +3930,9 @@ impl JsRuntime {
     ) -> Result<StmtFlow, JsVal> {
         for (pat, init_opt) in decls {
             if kind == VarKind::Var && init_opt.is_none() {
-                let mut target = env;
-                while !self.envs[target.0].is_function_scope {
-                    if let Some(p) = self.envs[target.0].parent {
-                        target = p;
-                    } else {
-                        break;
-                    }
-                }
-                self.hoist_var_pattern(pat, target);
+                // Var bindings are created during declaration instantiation;
+                // evaluating an initializer-less declaration has no effect
+                // (in particular, it must not recreate a deleted eval binding).
                 continue;
             }
             let val = match init_opt {
@@ -5198,7 +5381,7 @@ impl JsRuntime {
         // Iterative path for right-chained plain assignments (`a = b = c = ... = val`).
         if op == JsAssignOp::Assign && matches!(value, JsExpr::Assign { op: JsAssignOp::Assign, .. }) {
             enum PendingTarget<'a> {
-                Ident(&'a str),
+                Ident(&'a str, IdentAssign, Option<usize>),
                 Member(JsVal, &'a str, &'a MemberIc),
                 Index(JsVal, JsVal),
             }
@@ -5208,7 +5391,11 @@ impl JsRuntime {
             let mut supported = true;
             loop {
                 match cur_target {
-                    JsExpr::Ident(name) => chain.push(PendingTarget::Ident(name)),
+                    JsExpr::Ident(name) => {
+                        let key = cur_target as *const JsExpr as usize;
+                        let resolved = self.resolve_ident_assign(env, name, Some(key))?;
+                        chain.push(PendingTarget::Ident(name, resolved, Some(key)));
+                    }
                     JsExpr::Member {
                         object, prop, ic, ..
                     } if !classes::special(cur_target) => {
@@ -5240,7 +5427,7 @@ impl JsRuntime {
                 }
             }
             if supported {
-                let rhs = if let Some(PendingTarget::Ident(name)) = chain.last()
+                let rhs = if let Some(PendingTarget::Ident(name, ..)) = chain.last()
                     && infer_name
                 {
                     self.named_init(cur_value, name, env, this_val)?
@@ -5250,8 +5437,8 @@ impl JsRuntime {
                 let strict = self.envs[env.0].strict;
                 while let Some(pt) = chain.pop() {
                     match pt {
-                        PendingTarget::Ident(name) => {
-                            self.assign_ident(env, name, rhs.clone())?;
+                        PendingTarget::Ident(name, resolved, key) => {
+                            self.write_ident_assign(env, name, resolved, rhs.clone(), strict, key)?;
                         }
                         PendingTarget::Member(obj, prop, ic) => {
                             self.set_member_ic(&obj, prop, rhs.clone(), strict, ic)?;
@@ -5288,26 +5475,36 @@ impl JsRuntime {
                 Ok(next)
             }
             JsExpr::Ident(name) => {
-                let final_v = if op == JsAssignOp::Assign {
-                    if infer_name {
+                let key = target as *const JsExpr as usize;
+                if op == JsAssignOp::Assign {
+                    let resolved = self.resolve_ident_assign(env, name, Some(key))?;
+                    let final_v = if infer_name {
                         self.named_init(value, name, env, this_val)?
                     } else {
                         self.eval_expr(value, env, this_val)?
-                    }
+                    };
+                    self.write_ident_assign(
+                        env,
+                        name,
+                        resolved,
+                        final_v.clone(),
+                        self.envs[env.0].strict,
+                        Some(key),
+                    )?;
+                    return Ok(final_v);
+                }
+                let cur = self.lookup_ident_cached(key, env, name)?;
+                if skip(&cur) {
+                    return Ok(cur);
+                }
+                let final_v = if op == JsAssignOp::Add && matches!(cur, JsVal::Str(_)) {
+                    let rhs = self.eval_expr(value, env, this_val)?;
+                    let rhs = self.primitive(&rhs, "default")?;
+                    self.add_text(cur, rhs, Some((env, name)))?
                 } else {
-                    let cur = self.lookup_ident_cached(target as *const JsExpr as usize, env, name)?;
-                    if skip(&cur) {
-                        return Ok(cur);
-                    }
-                    if op == JsAssignOp::Add && matches!(cur, JsVal::Str(_)) {
-                        let rhs = self.eval_expr(value, env, this_val)?;
-                        let rhs = self.primitive(&rhs, "default")?;
-                        self.add_text(cur, rhs, Some((env, name)))?
-                    } else {
-                        self.compute_compound_assign(op, cur, value, env, this_val)?
-                    }
+                    self.compute_compound_assign(op, cur, value, env, this_val)?
                 };
-                self.assign_ident_cached(target as *const JsExpr as usize, env, name, final_v.clone())?;
+                self.assign_ident_cached(key, env, name, final_v.clone())?;
                 Ok(final_v)
             }
             JsExpr::Member {
@@ -5406,6 +5603,7 @@ impl JsRuntime {
                             is_const: true,
                             uninitialized: false,
                             lexical: false,
+                            deletable: false,
                             readonly_silent: true,
                         },
                     );
@@ -6333,6 +6531,16 @@ impl JsRuntime {
         self.set_native_method(sp, "trimEnd", |rt, this, _| {
             Ok(JsVal::str(rt.val_to_string(&this).trim_end().to_owned()))
         });
+        // Annex B aliases share the same function objects as their ES2019 names.
+        for (alias, target) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+            if let Some(value) = self.heap[sp.0]
+                .props
+                .get(target)
+                .map(|slot| slot.value.clone())
+            {
+                self.set_hidden(sp, alias, value);
+            }
+        }
         patterns::string_methods(self,sp);
         let str_ctor = self.alloc_native_fn("String", |rt, _, args| {
             match args.first(){

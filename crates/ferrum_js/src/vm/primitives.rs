@@ -95,7 +95,7 @@ impl JsRuntime {
             if crate::temporal::constructor_name(name) || matches!(name,"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator"){
                 return self.invoke(ctor,JsVal::Object(target),args,Some(target));
             }
-            if (crate::streams::constructor(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"Date"|"NumberFormat"|"Locale"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"DateTimeFormat"|"Collator"|"Segmenter"|"DisplayNames"|"DurationFormat"))
+            if (crate::streams::constructor(name) || matches!(name,"AsyncDisposableStack"|"DisposableStack"|"WeakRef"|"FinalizationRegistry"|"Date"|"NumberFormat"|"Locale"|"PluralRules"|"ListFormat"|"RelativeTimeFormat"|"DateTimeFormat"|"Collator"|"Segmenter"|"DisplayNames"|"DurationFormat"))
                 && let Some(&proto)=self.dom_interfaces.get(name) {
                 fallback=proto;
             }

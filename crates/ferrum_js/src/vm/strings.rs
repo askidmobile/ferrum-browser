@@ -450,6 +450,64 @@ fn pad(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], start: bool) -> Result<J
     Ok(JsVal::Str(out.into()))
 }
 
+// Annex B.2.3.2 CreateHTML: RequireObjectCoercible and ToString on the
+// receiver happen before the optional attribute value is coerced. Only
+// quotation marks are escaped in the attribute value.
+fn create_html(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+    tag: &'static str,
+    attribute: Option<&'static str>,
+) -> Result<JsVal, JsVal> {
+    let s = string(rt, this)?;
+    let mut out = JsString::from("<");
+    out.append_js(&JsString::from(tag));
+    if let Some(attribute) = attribute {
+        let value = as_text(rt, args.first().unwrap_or(&JsVal::Undefined))?;
+        let escaped = match value.raw_units() {
+            Some(units) => {
+                let mut escaped = Vec::with_capacity(units.len());
+                for &unit in units {
+                    if unit == b'"' as u16 {
+                        escaped.extend("&quot;".encode_utf16());
+                    } else {
+                        escaped.push(unit);
+                    }
+                }
+                JsString::from_units(&escaped)
+            }
+            None => JsString::from(value.replace('"', "&quot;")),
+        };
+        out.append_js(&JsString::from(" "));
+        out.append_js(&JsString::from(attribute));
+        out.append_js(&JsString::from("=\""));
+        out.append_js(&escaped);
+        out.append_js(&JsString::from("\""));
+    }
+    out.append_js(&JsString::from(">"));
+    out.append_js(&s);
+    out.append_js(&JsString::from("</"));
+    out.append_js(&JsString::from(tag));
+    out.append_js(&JsString::from(">"));
+    Ok(JsVal::Str(out))
+}
+
+// Built-in methods have a per-method `length`; setting it at installation
+// keeps the legacy HTML methods self-contained here.
+fn legacy_method(
+    rt: &mut JsRuntime,
+    sp: ObjId,
+    name: &'static str,
+    length: u8,
+    func: NativeFn,
+) {
+    let id = rt.alloc_native_fn(name, func);
+    rt.heap[id.0].constructible = false;
+    rt.heap[id.0].native_length = length;
+    rt.set_hidden(sp, name, JsVal::Object(id));
+}
+
 pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
     rt.set_native_method(sp, "concat", |rt, this, args| {
         let mut result = string(rt, this)?;
@@ -546,6 +604,45 @@ pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
             return Ok(JsVal::Number(scalar as f64));
         }
         Ok(JsVal::Number(a as f64))
+    });
+    legacy_method(rt, sp, "anchor", 1, |rt, this, args| {
+        create_html(rt, this, args, "a", Some("name"))
+    });
+    legacy_method(rt, sp, "big", 0, |rt, this, args| {
+        create_html(rt, this, args, "big", None)
+    });
+    legacy_method(rt, sp, "blink", 0, |rt, this, args| {
+        create_html(rt, this, args, "blink", None)
+    });
+    legacy_method(rt, sp, "bold", 0, |rt, this, args| {
+        create_html(rt, this, args, "b", None)
+    });
+    legacy_method(rt, sp, "fixed", 0, |rt, this, args| {
+        create_html(rt, this, args, "tt", None)
+    });
+    legacy_method(rt, sp, "fontcolor", 1, |rt, this, args| {
+        create_html(rt, this, args, "font", Some("color"))
+    });
+    legacy_method(rt, sp, "fontsize", 1, |rt, this, args| {
+        create_html(rt, this, args, "font", Some("size"))
+    });
+    legacy_method(rt, sp, "italics", 0, |rt, this, args| {
+        create_html(rt, this, args, "i", None)
+    });
+    legacy_method(rt, sp, "link", 1, |rt, this, args| {
+        create_html(rt, this, args, "a", Some("href"))
+    });
+    legacy_method(rt, sp, "small", 0, |rt, this, args| {
+        create_html(rt, this, args, "small", None)
+    });
+    legacy_method(rt, sp, "strike", 0, |rt, this, args| {
+        create_html(rt, this, args, "strike", None)
+    });
+    legacy_method(rt, sp, "sub", 0, |rt, this, args| {
+        create_html(rt, this, args, "sub", None)
+    });
+    legacy_method(rt, sp, "sup", 0, |rt, this, args| {
+        create_html(rt, this, args, "sup", None)
     });
 }
 

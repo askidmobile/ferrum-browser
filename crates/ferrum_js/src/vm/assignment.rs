@@ -8,7 +8,7 @@ pub(super) enum Destination<'a> {
     Property(JsVal, &'a str),
     Computed(JsVal, JsVal),
     Special(classes::Access),
-    Identifier(EnvId, &'a str),
+    Identifier(&'a str, IdentAssign),
 }
 
 impl JsRuntime {
@@ -36,24 +36,7 @@ impl JsRuntime {
                 _ => Err(self.throw_str("SyntaxError: invalid destructuring target")),
             },
             BindingPattern::Ident(name) if kind.is_none() => {
-                let mut scope = env;
-                loop {
-                    if self.envs[scope.0].with_object
-                        && let Some(obj) = self.with_binding(scope, name)?
-                    {
-                        return Ok(Property(JsVal::Object(obj), name));
-                    }
-                    if self.envs[scope.0].bindings.contains_key(name)
-                        || self.modules.alias(scope, name)
-                    {
-                        break;
-                    }
-                    let Some(next) = self.envs[scope.0].parent else {
-                        break;
-                    };
-                    scope = next;
-                }
-                Ok(Identifier(scope, name))
+                Ok(Identifier(name, self.resolve_ident_assign(env, name, None)?))
             }
             _ => Ok(Pattern(pat)),
         }
@@ -70,7 +53,9 @@ impl JsRuntime {
         let strict = self.envs[env.0].strict;
         match left {
             Pattern(pattern) => self.bind_pattern(env, pattern, value, kind, this),
-            Identifier(scope, name) => self.assign_resolved(scope, name, value, strict),
+            Identifier(name, target) => {
+                self.write_ident_assign(env, name, target, value, strict, None)
+            }
             Property(receiver, key) => self.write_property(&receiver, key, value, true, strict),
             Computed(receiver, index) => {
                 let key = self.reference_key(&receiver, index)?;

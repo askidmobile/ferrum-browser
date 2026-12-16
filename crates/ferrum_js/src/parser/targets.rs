@@ -32,7 +32,7 @@ impl Parser {
     pub(super) fn interpolation(&mut self, source: &str) -> Result<JsExpr, String> {
         let mut p = Parser {
             source: Arc::from(source),
-            tokens: tokenize_js(source)?,
+            tokens: tokenize_expr(source)?,
             pos: 0,
             depth: self.depth,
             in_async: self.in_async,

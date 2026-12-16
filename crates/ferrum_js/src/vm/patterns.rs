@@ -44,6 +44,158 @@ fn string_property(rt: &mut JsRuntime, v: &JsVal, key: &str) -> Result<JsString,
 fn arg(args: &[JsVal], n: usize) -> &JsVal {
     args.get(n).unwrap_or(&JsVal::Undefined)
 }
+
+const LEGACY_STATE_KEY: &str = "@@legacyRegExpStatics";
+const LEGACY_PAREN_KEYS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+fn legacy_state(rt: &JsRuntime) -> ObjId {
+    match rt.heap[rt.regexp_ctor.0]
+        .props
+        .get(LEGACY_STATE_KEY)
+        .map(|slot| &slot.value)
+    {
+        Some(JsVal::Object(id)) => *id,
+        _ => unreachable!("RegExp legacy state is installed with the constructor"),
+    }
+}
+fn legacy_check_receiver(rt: &mut JsRuntime, this: &JsVal) -> Result<(), JsVal> {
+    if matches!(this, JsVal::Object(id) if *id == rt.regexp_ctor) {
+        Ok(())
+    } else {
+        Err(rt.throw_str(
+            "TypeError: RegExp legacy static property requires the RegExp constructor",
+        ))
+    }
+}
+fn legacy_get(rt: &mut JsRuntime, this: JsVal, field: &str) -> Value {
+    legacy_check_receiver(rt, &this)?;
+    let state = legacy_state(rt);
+    Ok(rt.heap[state.0]
+        .props
+        .get(field)
+        .map_or(JsVal::Undefined, |slot| slot.value.clone()))
+}
+fn legacy_set(rt: &mut JsRuntime, this: JsVal, field: &str, value: &JsVal) -> Value {
+    legacy_check_receiver(rt, &this)?;
+    let value = text(rt, value)?;
+    let state = legacy_state(rt);
+    rt.set_prop_raw(state, field, JsVal::Str(value));
+    Ok(JsVal::Undefined)
+}
+fn legacy_update(rt: &mut JsRuntime, input: &JsString, m: &RegexMatch<JsString>) {
+    let state = legacy_state(rt);
+    let full = m
+        .captures
+        .first()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(|| JsString::from(""));
+    let len = input.utf16_len();
+    let left = rt.string_index.substring(input, 0, m.start.min(len));
+    let right = rt.string_index.substring(input, m.end.min(len), len);
+    rt.set_prop_raw(state, "input", JsVal::Str(input.clone()));
+    rt.set_prop_raw(state, "lastMatch", JsVal::Str(full));
+    rt.set_prop_raw(state, "leftContext", JsVal::Str(left));
+    rt.set_prop_raw(state, "rightContext", JsVal::Str(right));
+    let empty = JsVal::str("");
+    for (i, capture) in m.captures.iter().enumerate().skip(1).take(9) {
+        let value = capture
+            .as_ref()
+            .map_or_else(|| empty.clone(), |s| JsVal::Str(s.clone()));
+        rt.set_prop_raw(state, LEGACY_PAREN_KEYS[i - 1], value);
+    }
+    for i in m.captures.len().max(1)..=9 {
+        rt.set_prop_raw(state, LEGACY_PAREN_KEYS[i - 1], empty.clone());
+    }
+    let last_paren = if m.captures.len() > 1 {
+        m.captures
+            .last()
+            .cloned()
+            .flatten()
+            .map_or_else(|| JsVal::str(""), JsVal::Str)
+    } else {
+        JsVal::str("")
+    };
+    rt.set_prop_raw(state, "lastParen", last_paren);
+}
+
+macro_rules! legacy_getter {
+    ($name:ident, $field:literal) => {
+        fn $name(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
+            legacy_get(rt, this, $field)
+        }
+    };
+}
+legacy_getter!(legacy_input_get, "input");
+legacy_getter!(legacy_last_match_get, "lastMatch");
+legacy_getter!(legacy_last_paren_get, "lastParen");
+legacy_getter!(legacy_left_context_get, "leftContext");
+legacy_getter!(legacy_right_context_get, "rightContext");
+legacy_getter!(legacy_paren1_get, "1");
+legacy_getter!(legacy_paren2_get, "2");
+legacy_getter!(legacy_paren3_get, "3");
+legacy_getter!(legacy_paren4_get, "4");
+legacy_getter!(legacy_paren5_get, "5");
+legacy_getter!(legacy_paren6_get, "6");
+legacy_getter!(legacy_paren7_get, "7");
+legacy_getter!(legacy_paren8_get, "8");
+legacy_getter!(legacy_paren9_get, "9");
+
+fn legacy_input_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
+    legacy_set(rt, this, "input", arg(args, 0))
+}
+fn install_legacy_accessors(rt: &mut JsRuntime, ctor: ObjId) {
+    let state = rt.alloc_plain_obj();
+    for field in [
+        "input",
+        "lastMatch",
+        "lastParen",
+        "leftContext",
+        "rightContext",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+    ] {
+        rt.set_hidden(state, field, JsVal::str(""));
+    }
+    rt.set_hidden(ctor, LEGACY_STATE_KEY, JsVal::Object(state));
+    let getters: [(&str, &'static str, NativeFn); 19] = [
+        ("input", "get input", legacy_input_get),
+        ("$_", "get $_", legacy_input_get),
+        ("lastMatch", "get lastMatch", legacy_last_match_get),
+        ("$&", "get $&", legacy_last_match_get),
+        ("lastParen", "get lastParen", legacy_last_paren_get),
+        ("$+", "get $+", legacy_last_paren_get),
+        ("leftContext", "get leftContext", legacy_left_context_get),
+        ("$`", "get $`", legacy_left_context_get),
+        ("rightContext", "get rightContext", legacy_right_context_get),
+        ("$'", "get $'", legacy_right_context_get),
+        ("$1", "get $1", legacy_paren1_get),
+        ("$2", "get $2", legacy_paren2_get),
+        ("$3", "get $3", legacy_paren3_get),
+        ("$4", "get $4", legacy_paren4_get),
+        ("$5", "get $5", legacy_paren5_get),
+        ("$6", "get $6", legacy_paren6_get),
+        ("$7", "get $7", legacy_paren7_get),
+        ("$8", "get $8", legacy_paren8_get),
+        ("$9", "get $9", legacy_paren9_get),
+    ];
+    for (prop, name, func) in getters {
+        rt.native_getter(ctor, prop, name, func);
+    }
+    for (prop, name) in [("input", "set input"), ("$_", "set $_")] {
+        let setter = rt.alloc_native_fn(name, legacy_input_set);
+        rt.heap[setter.0].constructible = false;
+        rt.heap[setter.0].native_length = 1;
+        rt.heap[ctor.0].accessor(prop, setter, false, false);
+    }
+}
 fn write_index(rt: &mut JsRuntime, rx: &JsVal, value: JsVal) -> Result<(), JsVal> {
     let obj = object(rt, rx)?;
     if !rt.set_through(obj, "lastIndex", value, rx)? {
@@ -310,6 +462,9 @@ fn builtin(rt: &mut JsRuntime, obj: ObjId, input: &JsString, only_test: bool) ->
             JsVal::Number(found.as_ref().map_or(0, |m| m.end) as f64),
         )?
     }
+    if let Some(m) = &found {
+        legacy_update(rt, input, m);
+    }
     if only_test {
         return Ok(JsVal::Bool(found.is_some()));
     }
@@ -382,7 +537,11 @@ fn symbol_match(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     if let Some(rx) = quick(rt, &this)
         && rx.flags == flags.as_ref()
     {
-        for m in rx.code.matches(&input, 0, true, false) {
+        let found = rx.code.matches(&input, 0, true, false);
+        if let Some(last) = found.last() {
+            legacy_update(rt, &input, last);
+        }
+        for m in found {
             let val = m
                 .captures
                 .into_iter()
@@ -529,7 +688,11 @@ fn symbol_split(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     }
     let mut last = 0;
     if let Some(rx) = quick(rt, &split) {
-        for m in rx.code.matches(&s, 0, true, true) {
+        let found = rx.code.matches(&s, 0, true, true);
+        if let Some(last_match) = found.last() {
+            legacy_update(rt, &s, last_match);
+        }
+        for m in found {
             if m.end == last || m.start == s.utf16_len() {
                 continue;
             }
@@ -760,7 +923,11 @@ fn symbol_replace(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
         && let Some(rx) = quick(rt, &this)
         && rx.flags == flags.as_ref()
     {
-        for m in rx.code.matches(&s, 0, true, false) {
+        let found = rx.code.matches(&s, 0, true, false);
+        if let Some(last) = found.last() {
+            legacy_update(rt, &s, last);
+        }
+        for m in found {
             out.range(rt, &s, cursor, m.start)?;
             let captures: Vec<_> = m
                 .captures
@@ -1024,7 +1191,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
     });
     rt.set_native_method(p, "compile", |rt, this, args| {
         let id = object(rt, &this)?;
-        if !matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. }) {
+        if !matches!(rt.heap[id.0].kind, ObjectKind::Regex { .. })
+            || rt.heap[id.0].proto != Some(rt.regexp_proto)
+        {
             return Err(rt.throw_str("TypeError: invalid compile receiver"));
         }
         let rx = if let JsVal::Object(src) = arg(args, 0)
@@ -1062,6 +1231,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         .unwrap()
         .writable = false;
     rt.set_prop_raw(ctor, "prototype", JsVal::Object(p));
+    install_legacy_accessors(rt, ctor);
     rt.set_global("RegExp", JsVal::Object(ctor));
 }
 pub(super) fn string_methods(rt: &mut JsRuntime, sp: ObjId) {

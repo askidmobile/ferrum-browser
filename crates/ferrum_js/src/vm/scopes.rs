@@ -1,7 +1,242 @@
 //! Lexical operations shared by ordinary scripts and suspended functions.
 use super::*;
+use std::sync::Arc;
 
 const WITH: &str = "\0with";
+
+/// A statement-list lexical scope used while checking Annex B.3.3 eligibility.
+/// Names are stored with multiplicity so duplicate block functions conflict.
+fn lexical_names(list: &[JsStmt], include_functions: bool) -> Vec<JsString> {
+    let mut names = Vec::new();
+    for stmt in list {
+        match stmt {
+            JsStmt::VarDecl {
+                kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                decls,
+            } => {
+                for (pat, _) in decls {
+                    pat.visit_names(&mut |n| names.push(JsString::from(n)));
+                }
+            }
+            JsStmt::ClassDecl { name, .. } => {
+                if !name.is_empty() {
+                    names.push(JsString::from(name.as_str()));
+                }
+            }
+            JsStmt::FuncDecl(ast) if include_functions => {
+                if let Some(name) = &ast.name {
+                    names.push(JsString::from(name.as_str()));
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+enum AnnexTask<'a> {
+    Stmt(&'a JsStmt, bool),
+    EnterScope(Vec<JsString>),
+    ExitScope,
+}
+
+fn schedule_list<'a>(
+    stack: &mut Vec<AnnexTask<'a>>,
+    list: &'a [JsStmt],
+    extra: Option<Vec<JsString>>,
+) {
+    let scope = lexical_names(list, true);
+    if extra.is_some() {
+        stack.push(AnnexTask::ExitScope);
+    }
+    stack.push(AnnexTask::ExitScope);
+    for stmt in list.iter().rev() {
+        stack.push(AnnexTask::Stmt(stmt, true));
+    }
+    stack.push(AnnexTask::EnterScope(scope));
+    if let Some(extra) = extra {
+        stack.push(AnnexTask::EnterScope(extra));
+    }
+}
+
+/// Finds FunctionDeclarations directly contained in a Block, CaseClause or
+/// DefaultClause and decides whether replacing each with `var F;` would add
+/// an early error to the body. Optionally excludes function parameters.
+fn scan_annex_b(
+    body: &[JsStmt],
+    strict: bool,
+    function: Option<&FunctionAst>,
+) -> Vec<(Arc<FunctionAst>, bool)> {
+    let mut result = Vec::new();
+    if strict {
+        return result;
+    }
+    let mut skip_names: Vec<String> = Vec::new();
+    if let Some(ast) = function {
+        for param in &ast.params {
+            param.pattern.visit_names(&mut |n| skip_names.push(n.to_owned()));
+        }
+        if !ast.is_arrow {
+            skip_names.push(String::from("arguments"));
+        }
+    }
+    let mut scopes: Vec<Vec<JsString>> = Vec::new();
+    let mut stack: Vec<AnnexTask> = Vec::new();
+    scopes.push(lexical_names(body, false));
+    for stmt in body.iter().rev() {
+        stack.push(AnnexTask::Stmt(stmt, false));
+    }
+    while let Some(task) = stack.pop() {
+        match task {
+            AnnexTask::EnterScope(scope) => scopes.push(scope),
+            AnnexTask::ExitScope => {
+                scopes.pop();
+            }
+            AnnexTask::Stmt(stmt, candidate) => match stmt {
+                JsStmt::FuncDecl(ast) if candidate => {
+                    let Some(name) = &ast.name else { continue };
+                    let skip = skip_names.iter().any(|n| n == name);
+                    let mut conflict = false;
+                    if let Some((last, rest)) = scopes.split_last() {
+                        let same = last
+                            .iter()
+                            .filter(|n| n.as_ref() == name.as_str())
+                            .count();
+                        conflict = same > 1
+                            || rest
+                                .iter()
+                                .any(|scope| scope.iter().any(|n| n.as_ref() == name.as_str()));
+                    }
+                    let eligible = !ast.is_generator
+                        && !ast.is_async
+                        && !skip
+                        && !conflict;
+                    result.push((Arc::clone(ast), eligible));
+                }
+                JsStmt::Block(list) => schedule_list(&mut stack, list, None),
+                JsStmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    if let Some(eb) = else_branch {
+                        stack.push(AnnexTask::Stmt(eb, false));
+                    }
+                    stack.push(AnnexTask::Stmt(then_branch, false));
+                }
+                JsStmt::While { body, .. } | JsStmt::DoWhile { body, .. } => {
+                    stack.push(AnnexTask::Stmt(body, false));
+                }
+                JsStmt::For { init, body, .. } => {
+                    let mut scope = Vec::new();
+                    if let Some(init_stmt) = init
+                        && let JsStmt::VarDecl { kind, decls } = &**init_stmt
+                        && *kind != VarKind::Var
+                    {
+                        for (pat, _) in decls {
+                            pat.visit_names(&mut |n| scope.push(JsString::from(n)));
+                        }
+                    }
+                    if scope.is_empty() {
+                        stack.push(AnnexTask::Stmt(body, false));
+                    } else {
+                        stack.push(AnnexTask::ExitScope);
+                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::EnterScope(scope));
+                    }
+                }
+                JsStmt::ForInOf {
+                    var_kind,
+                    pattern,
+                    body,
+                    ..
+                } => {
+                    let mut scope = Vec::new();
+                    if matches!(
+                        var_kind,
+                        Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                    ) {
+                        pattern.visit_names(&mut |n| scope.push(JsString::from(n)));
+                    }
+                    if scope.is_empty() {
+                        stack.push(AnnexTask::Stmt(body, false));
+                    } else {
+                        stack.push(AnnexTask::ExitScope);
+                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::EnterScope(scope));
+                    }
+                }
+                JsStmt::Switch { cases, .. } => {
+                    let mut scope = Vec::new();
+                    for (_, list) in cases {
+                        for stmt in list {
+                            match stmt {
+                                JsStmt::VarDecl {
+                                    kind:
+                                        VarKind::Let
+                                        | VarKind::Const
+                                        | VarKind::Using
+                                        | VarKind::AwaitUsing,
+                                    decls,
+                                } => {
+                                    for (pat, _) in decls {
+                                        pat.visit_names(&mut |n| scope.push(JsString::from(n)));
+                                    }
+                                }
+                                JsStmt::ClassDecl { name, .. } => {
+                                    if !name.is_empty() {
+                                        scope.push(JsString::from(name.as_str()));
+                                    }
+                                }
+                                JsStmt::FuncDecl(ast) => {
+                                    if let Some(name) = &ast.name {
+                                        scope.push(JsString::from(name.as_str()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    stack.push(AnnexTask::ExitScope);
+                    for (_, list) in cases.iter().rev() {
+                        for stmt in list.iter().rev() {
+                            stack.push(AnnexTask::Stmt(stmt, true));
+                        }
+                    }
+                    stack.push(AnnexTask::EnterScope(scope));
+                }
+                JsStmt::Try {
+                    try_block,
+                    catch_param,
+                    catch_block,
+                    finally_block,
+                } => {
+                    if let Some(fb) = finally_block {
+                        schedule_list(&mut stack, fb, None);
+                    }
+                    if let Some(cb) = catch_block {
+                        let extra = catch_param.as_deref().and_then(|pat| {
+                            if matches!(pat, BindingPattern::Ident(_)) {
+                                None
+                            } else {
+                                let mut names = Vec::new();
+                                pat.visit_names(&mut |n| names.push(JsString::from(n)));
+                                Some(names)
+                            }
+                        });
+                        schedule_list(&mut stack, cb, extra);
+                    }
+                    schedule_list(&mut stack, try_block, None);
+                }
+                JsStmt::Labeled(_, inner) | JsStmt::With(_, inner) => {
+                    stack.push(AnnexTask::Stmt(inner, false));
+                }
+                _ => {}
+            },
+        }
+    }
+    result
+}
 
 impl JsRuntime {
     fn uninitialized(&mut self, env: EnvId, name: &str) {
@@ -13,6 +248,7 @@ impl JsRuntime {
                 readonly_silent: false,
                 uninitialized: true,
                 lexical: true,
+                deletable: false,
             },
         );
     }
@@ -82,6 +318,74 @@ impl JsRuntime {
             self.define_var(env, name, function, VarKind::Let);
         }
     }
+
+    /// Records Annex B.3.3 eligibility for every block-level function in a
+    /// body and returns the scanned declarations.
+    pub(super) fn mark_annex_b_functions(
+        &mut self,
+        body: &[JsStmt],
+        strict: bool,
+        function: Option<&FunctionAst>,
+    ) -> Vec<(Arc<FunctionAst>, bool)> {
+        let found = scan_annex_b(body, strict, function);
+        if !found.is_empty() {
+            if self.annex_b_functions.len() > 4096 {
+                self.annex_b_functions
+                    .retain(|_, (weak, _)| weak.strong_count() > 0);
+            }
+            for (ast, eligible) in &found {
+                let ptr = Arc::as_ptr(ast) as usize;
+                self.annex_b_functions
+                    .insert(ptr, (Arc::downgrade(ast), *eligible));
+            }
+        }
+        found
+    }
+
+    pub(super) fn annex_b_is_eligible(&self, ast: &Arc<FunctionAst>) -> bool {
+        let ptr = Arc::as_ptr(ast) as usize;
+        self.annex_b_functions.get(&ptr).is_some_and(|(weak, ok)| {
+            *ok && weak
+                .upgrade()
+                .is_some_and(|live| Arc::as_ptr(&live) as usize == ptr)
+        })
+    }
+
+    /// Declares the var-scoped binding for an Annex B block function while a
+    /// script or function body is being instantiated.
+    pub(super) fn hoist_annex_b_binding(&mut self, env: EnvId, name: &str) {
+        if env == self.global_env {
+            if self.envs[self.global_env.0]
+                .bindings
+                .get(name)
+                .is_some_and(|b| b.lexical)
+            {
+                return;
+            }
+            if self.own_slot(self.global_obj, name).is_some() {
+                return;
+            }
+            if self.can_declare_global_var(name) {
+                let _ = self.create_global_var_binding(name, false);
+            }
+        } else {
+            let bindings = &mut self.envs[env.0].bindings;
+            if !bindings.contains_key(name) {
+                bindings.insert(
+                    JsString::from(name),
+                    EnvEntry {
+                        val: JsVal::Undefined,
+                        is_const: false,
+                        readonly_silent: false,
+                        uninitialized: false,
+                        lexical: false,
+                        deletable: false,
+                    },
+                );
+            }
+        }
+    }
+
     pub(super) fn publish_block_function(&mut self, ast: &std::sync::Arc<FunctionAst>, env: EnvId) {
         // The web legacy binding is assigned at execution of the declaration.
         // The lexical function itself is created on entry to the block.
@@ -92,28 +396,151 @@ impl JsRuntime {
         {
             return;
         }
-        if let Some(name) = &ast.name {
-            let mut owner = env;
-            while !self.envs[owner.0].is_function_scope {
-                let Some(parent) = self.envs[owner.0].parent else {
-                    return;
-                };
-                owner = parent;
-            }
-            if self.envs[owner.0]
+        if !self.annex_b_is_eligible(ast) {
+            return;
+        }
+        let Some(name) = &ast.name else { return };
+        let mut owner = env;
+        while !self.envs[owner.0].is_function_scope {
+            let Some(parent) = self.envs[owner.0].parent else {
+                return;
+            };
+            owner = parent;
+        }
+        let value = self.envs[env.0]
+            .bindings
+            .get(name.as_str())
+            .map(|b| b.val.clone())
+            .unwrap_or_else(|| self.instantiate_user_fn(ast.clone(), env, None, None));
+        if owner == self.global_env {
+            if self.envs[self.global_env.0]
                 .bindings
-                .get(name)
-                .is_some_and(|b| b.is_const)
+                .get(name.as_str())
+                .is_some_and(|b| b.lexical)
             {
                 return;
             }
-            let value = self.envs[env.0]
-                .bindings
-                .get(name)
-                .map(|b| b.val.clone())
-                .unwrap_or_else(|| self.instantiate_user_fn(ast.clone(), env, None, None));
-            self.define_var(owner, name, value, VarKind::Var);
+            let _ = self.write_property(
+                &JsVal::Object(self.global_obj),
+                name,
+                value,
+                true,
+                false,
+            );
+            return;
         }
+        if let Some(entry) = self.envs[owner.0].bindings.get_mut(name.as_str()) {
+            if entry.lexical || entry.is_const || entry.uninitialized {
+                return;
+            }
+            entry.val = value;
+        } else {
+            self.envs[owner.0].bindings.insert(
+                JsString::from(name.as_str()),
+                EnvEntry {
+                    val: value,
+                    is_const: false,
+                    readonly_silent: false,
+                    uninitialized: false,
+                    lexical: false,
+                    deletable: false,
+                },
+            );
+        }
+    }
+
+    fn can_declare_global_var(&self, name: &str) -> bool {
+        self.own_slot(self.global_obj, name).is_some()
+            || self.heap[self.global_obj.0].extensible
+    }
+
+    fn can_declare_global_function(&self, name: &str) -> bool {
+        match self.own_slot(self.global_obj, name) {
+            None => self.heap[self.global_obj.0].extensible,
+            Some(slot) => {
+                slot.configurable || (!slot.accessor && slot.writable && slot.enumerable)
+            }
+        }
+    }
+
+    fn create_global_var_binding(&mut self, name: &str, deletable: bool) -> Result<(), JsVal> {
+        if self.own_slot(self.global_obj, name).is_some() {
+            return Ok(());
+        }
+        let desc = super::descriptor::Descriptor {
+            value: Some(JsVal::Undefined),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(deletable),
+            ..Default::default()
+        };
+        if self.checked_define(self.global_obj, name, &desc)? {
+            Ok(())
+        } else {
+            Err(self.throw_str("TypeError: global property cannot be declared"))
+        }
+    }
+
+    fn create_global_function_binding(
+        &mut self,
+        name: &str,
+        value: JsVal,
+        deletable: bool,
+    ) -> Result<(), JsVal> {
+        let existing = self.own_slot(self.global_obj, name);
+        let desc = match existing {
+            Some(ref slot) if !slot.configurable => super::descriptor::Descriptor {
+                value: Some(value),
+                ..Default::default()
+            },
+            _ => super::descriptor::Descriptor {
+                value: Some(value),
+                writable: Some(true),
+                enumerable: Some(true),
+                configurable: Some(deletable),
+                ..Default::default()
+            },
+        };
+        if self.checked_define(self.global_obj, name, &desc)? {
+            Ok(())
+        } else {
+            Err(self.throw_str(format!(
+                "TypeError: global function '{name}' cannot be defined"
+            )))
+        }
+    }
+
+    fn set_local_binding_value(
+        &mut self,
+        env: EnvId,
+        name: &str,
+        value: JsVal,
+        create_deletable: bool,
+    ) -> Result<(), JsVal> {
+        if self.envs[env.0]
+            .bindings
+            .get(name)
+            .is_some_and(|entry| entry.is_const)
+        {
+            return Err(self.throw_str(format!("TypeError: Assignment to constant '{name}'")));
+        }
+        if let Some(entry) = self.envs[env.0].bindings.get_mut(name) {
+            entry.val = value;
+            entry.uninitialized = false;
+            return Ok(());
+        }
+        self.envs[env.0].bindings.insert(
+            JsString::from(name),
+            EnvEntry {
+                val: value,
+                is_const: false,
+                readonly_silent: false,
+                uninitialized: false,
+                lexical: false,
+                deletable: create_deletable,
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn with_env(&mut self, parent: EnvId, value: JsVal) -> Result<EnvId, JsVal> {
@@ -157,6 +584,10 @@ impl JsRuntime {
                 // A global lexical declaration remains a separate binding.
                 if id == self.global_env && !entry.lexical {
                     return self.delete_reference(env, self.global_obj, name);
+                }
+                if entry.deletable {
+                    self.envs[id.0].bindings.remove(name);
+                    return Ok(JsVal::Bool(true));
                 }
                 return Ok(JsVal::Bool(false));
             }
@@ -214,6 +645,133 @@ impl JsRuntime {
         }
         Ok(())
     }
+
+    fn eval_instantiate(
+        &mut self,
+        body: &[JsStmt],
+        eval_env: EnvId,
+        var_env: EnvId,
+        strict: bool,
+        annex: &[(Arc<FunctionAst>, bool)],
+    ) -> Result<(), JsVal> {
+        self.lexical_declarations(body, eval_env);
+
+        // Top-level function declarations, last declaration winning.
+        let mut functions: Vec<(Arc<FunctionAst>, JsString)> = Vec::new();
+        let mut function_names: Vec<JsString> = Vec::new();
+        let mut seen_funcs = std::collections::HashSet::new();
+        for stmt in body.iter().rev() {
+            if let JsStmt::FuncDecl(ast) = stmt
+                && let Some(name) = &ast.name
+                && seen_funcs.insert(name.clone())
+            {
+                function_names.push(JsString::from(name.as_str()));
+                functions.push((Arc::clone(ast), JsString::from(name.as_str())));
+            }
+        }
+
+        if var_env == self.global_env {
+            for (_, name) in &functions {
+                if !self.can_declare_global_function(name.as_ref()) {
+                    return Err(self.throw_str(format!(
+                        "TypeError: global function '{}' cannot be defined",
+                        name.as_ref()
+                    )));
+                }
+            }
+        }
+
+        let mut raw_vars: Vec<String> = Vec::new();
+        for stmt in body {
+            stmt.visit_vars(&mut |name| raw_vars.push(name.to_owned()));
+        }
+        let mut declared_vars: Vec<JsString> = Vec::new();
+        for raw in raw_vars {
+            if function_names.iter().any(|n| n.as_ref() == raw.as_str()) {
+                continue;
+            }
+            if declared_vars.iter().any(|n| n.as_ref() == raw.as_str()) {
+                continue;
+            }
+            if var_env == self.global_env && !self.can_declare_global_var(&raw) {
+                return Err(self.throw_str(format!(
+                    "TypeError: global property '{raw}' cannot be declared"
+                )));
+            }
+            declared_vars.push(JsString::from(raw));
+        }
+
+        for (ast, name) in &functions {
+            let function = self.instantiate_user_fn(Arc::clone(ast), eval_env, None, None);
+            if var_env == self.global_env {
+                self.create_global_function_binding(name.as_ref(), function, true)?;
+            } else {
+                self.set_local_binding_value(var_env, name.as_ref(), function, true)?;
+            }
+        }
+
+        for name in &declared_vars {
+            if var_env == self.global_env {
+                self.create_global_var_binding(name.as_ref(), true)?;
+            } else if !self.envs[var_env.0].bindings.contains_key(name.as_ref()) {
+                self.envs[var_env.0].bindings.insert(
+                    JsString::from(name.as_ref()),
+                    EnvEntry {
+                        val: JsVal::Undefined,
+                        is_const: false,
+                        readonly_silent: false,
+                        uninitialized: false,
+                        lexical: false,
+                        deletable: true,
+                    },
+                );
+            }
+        }
+
+        if !strict {
+            let mut declared: Vec<JsString> = function_names.clone();
+            declared.extend(declared_vars.iter().cloned());
+            for (ast, eligible) in annex {
+                if !*eligible {
+                    continue;
+                }
+                let Some(name) = &ast.name else { continue };
+                if declared.iter().any(|n| n.as_ref() == name.as_str()) {
+                    continue;
+                }
+                if var_env == self.global_env {
+                    if self.envs[self.global_env.0]
+                        .bindings
+                        .get(name.as_str())
+                        .is_some_and(|b| b.lexical)
+                    {
+                        continue;
+                    }
+                    if !self.can_declare_global_var(name) {
+                        return Err(self.throw_str(format!(
+                            "TypeError: global property '{name}' cannot be declared"
+                        )));
+                    }
+                    self.create_global_var_binding(name, true)?;
+                } else if !self.envs[var_env.0].bindings.contains_key(name.as_str()) {
+                    self.envs[var_env.0].bindings.insert(
+                        JsString::from(name.as_str()),
+                        EnvEntry {
+                            val: JsVal::Undefined,
+                            is_const: false,
+                            readonly_silent: false,
+                            uninitialized: false,
+                            lexical: false,
+                            deletable: true,
+                        },
+                    );
+                }
+                declared.push(JsString::from(name.as_str()));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn perform_eval(
         &mut self,
         caller: Option<(EnvId, &JsVal)>,
@@ -252,7 +810,22 @@ impl JsRuntime {
             }
             let env = self.alloc_env(Some(parent), strict);
             self.envs[env.0].strict = strict;
-            self.hoist_declarations(&stmts, env);
+            // Strict eval uses its own environment as the variable environment;
+            // sloppy eval hoists into the running variable environment.
+            let var_env = if strict {
+                env
+            } else {
+                let mut current = parent;
+                while !self.envs[current.0].is_function_scope {
+                    let Some(next) = self.envs[current.0].parent else {
+                        break;
+                    };
+                    current = next;
+                }
+                current
+            };
+            let annex = self.mark_annex_b_functions(&stmts, strict, None);
+            self.eval_instantiate(&stmts, env, var_env, strict, &annex)?;
             let this = caller.map_or(JsVal::Object(self.global_obj), |c| c.1.clone());
             self.call_depth += 1;
             let result = self.exec_stmt_list(&stmts, env, this);

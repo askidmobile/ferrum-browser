@@ -115,6 +115,9 @@ impl Parser {
         self.plain_keyword(name) && self.eat_kw(name)
     }
     fn module_name(&mut self) -> Result<String, String> {
+        if matches!(self.peek(), JsTok::Str(_)) {
+            self.check_legacy_string()?;
+        }
         match self.bump() {
             JsTok::Ident(n) => Ok(n),
             JsTok::Str(n) if n.raw_units().is_none() => Ok(n.to_string()),
@@ -128,6 +131,7 @@ impl Parser {
         if from && !self.module_keyword("from") {
             return Err("Expected 'from'".into());
         }
+        self.check_legacy_string()?;
         let JsTok::Str(path) = self.bump() else {
             return Err("Expected a module specifier".into());
         };
@@ -139,6 +143,7 @@ impl Parser {
             while self.peek() != &JsTok::RBrace {
                 let name = self.module_name()?;
                 self.expect(&JsTok::Colon)?;
+                self.check_legacy_string()?;
                 let JsTok::Str(value) = self.bump() else {
                     return Err("Expected a string import attribute".into());
                 };
@@ -194,7 +199,7 @@ impl Parser {
         // "source" and "defer" remain valid ordinary default bindings.
         let phase = if self.plain_keyword("source")
             && matches!(self.peek_at(1), JsTok::Ident(_))
-            && matches!(self.peek_at(2),JsTok::Ident(n) if n=="from")
+            && self.is_kw_at(2, "from")
         {
             self.bump();
             let local = self.expect_ident()?;
@@ -239,7 +244,7 @@ impl Parser {
     fn export_decl(&mut self, m: &mut Module) -> Result<(), String> {
         if self.module_keyword("default") {
             let asynchronous = self.plain_keyword("async")
-                && matches!(self.peek_at(1),JsTok::Ident(n) if n=="function")
+                && self.is_kw_at(1, "function")
                 && !self.tokens[self.pos + 1].had_newline_before;
             let local = if self.plain_keyword("function") || asynchronous {
                 if asynchronous {

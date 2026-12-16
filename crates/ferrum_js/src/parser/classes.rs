@@ -132,7 +132,8 @@ impl Parser {
         self.bump();
         let name = if !self.is_kw("extends") && matches!(self.peek(), JsTok::Ident(_)) {
             let name = self.expect_ident()?;
-            if matches!(
+            if Self::reserved_word(&name)
+                || matches!(
                 name.as_str(),
                 "eval"
                     | "arguments"

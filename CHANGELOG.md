@@ -3,6 +3,16 @@
 Все заметные изменения проекта **Ferrum Browser** документируются в этом файле.
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/) и [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Соответствие ECMAScript (ECMA-262, по итогам Test262-аудита)
+- **Annex B String (`ferrum_js`)**: реализованы 13 legacy HTML-методов `String.prototype` (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`) по `CreateHTML` с корректными `length`/`name`/дескрипторами; добавлены алиасы `trimLeft`/`trimRight`, разделяющие функции с `trimStart`/`trimEnd`.
+- **Annex B RegExp (`ferrum_js`)**: добавлены legacy-аксессоры `RegExp.input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`, `leftContext`/``$` ``, `rightContext`/`$'`, `$1`..`$9` с проверкой receiver `%RegExp%` и обновлением состояния на матчах; `RegExp.prototype.compile` отклоняет экземпляры подклассов; исправлена legacy-обработка невалидных `\c`-экранирований.
+- **Annex B.3.3 и eval (`ferrum_js`)**: реализованы `EvalDeclarationInstantiation` (глобальные/локальные var- и function-декларации, `CanDeclareGlobalVar`/`CanDeclareGlobalFunction`, deletable-привязки, сохранение дескрипторов) и web-legacy хойстинг блочных function declarations для eval/function/global code (`scopes.rs`, `vm.rs`, `value.rs`).
+- **Лексер и парсер (`ferrum_js`)**: поддержка `HashbangComment` в Script/Module/eval (LF/CR/LS/PS и без завершающего перевода строки); early errors для экранированных ключевых слов/`new.target`/меток, унарного основания `**`, legacy octal/non-octal escapes в strict-строках; исправлен разбор `/` после объектного литерала (`2n / {...}`).
+- **Runtime-края (`ferrum_js`)**: корректные дескрипторы и `newTarget.prototype` у `WeakRef`/`FinalizationRegistry`; запрет добавления приватных элементов на non-extensible объект; `PutValue` через `ToObject` для примитивной базы; резолв идентификатора до RHS простого присваивания (strict unresolvable -> `ReferenceError`).
+- **Тесты**: добавлен `tests/ecma_conformance.rs` (6 регрессий); репозиторные JS-тесты 126 passed; точечные прогоны Test262: `language/eval-code` 452/452, `annexB/language` 763/763, `annexB/built-ins/String` 208/210 (только `instruction budget`), `annexB/built-ins/RegExp` 106/110 (только `instruction budget`), `built-ins/WeakRef` + `FinalizationRegistry` 148/148, private-fields 3373/3373, целевой parser-набор 1903/1915 (12 `instruction budget`, 0 семантических провалов).
+
 ## [0.3.0] - 2026-12-14
 
 ### Новые возможности и стандарты

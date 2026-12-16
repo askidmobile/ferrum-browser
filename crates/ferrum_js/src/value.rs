@@ -776,6 +776,7 @@ pub struct EnvEntry {
     pub readonly_silent: bool,
     pub(crate) uninitialized:bool,
     pub(crate) lexical:bool,
+    pub(crate) deletable:bool,
 }
 
 #[derive(Debug, Clone)]

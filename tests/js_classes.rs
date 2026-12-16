@@ -218,7 +218,7 @@ fn nested_classes_and_direct_eval_resolve_the_nearest_private_scope() {
 }
 
 #[test]
-fn private_fields_can_be_stamped_once_on_a_nonextensible_returned_object() {
+fn private_fields_cannot_be_stamped_on_a_nonextensible_returned_object() {
     let mut rt = runtime();
     assert_eq!(
         run(
@@ -226,13 +226,17 @@ fn private_fields_can_be_stamped_once_on_a_nonextensible_returned_object() {
             r#"
         class Parent{constructor(o){return o}}
         class Child extends Parent{#count=1;static next(o){return o.#count++}}
-        let o=Object.preventExtensions({}),e;
-        new Child(o);
-        try{new Child(o)}catch(err){e=err.name}
-        [Child.next(o),Child.next(o),e,Reflect.ownKeys(o).length].join()
+        let o=Object.preventExtensions({}),stamp,again,read,dup;
+        try{new Child(o)}catch(err){stamp=err.name}
+        try{new Child(o)}catch(err){again=err.name}
+        try{Child.next(o)}catch(err){read=err.name}
+        let x={};
+        new Child(x);
+        try{new Child(x)}catch(err){dup=err.name}
+        [Child.next(x),stamp,again,read,dup,Reflect.ownKeys(o).length,Reflect.ownKeys(x).length].join()
     "#
         ),
-        "1,2,TypeError,0"
+        "1,TypeError,TypeError,TypeError,TypeError,0,0"
     );
 }
 

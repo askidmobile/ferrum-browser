@@ -343,6 +343,22 @@
     - Финальный ZIP: `target/qa-ferrum/release/ferrum-browser-0.3.0-windows-x64.zip`, размер **`11 371 022` Б**, SHA-256 `56F363ED5804C871DFE23A417C5DA4F9F9EA4D4739EA7F9CDED6365BC1AE8E8A` (ровно 6 файлов под `ferrum-browser-0.3.0-windows-x64/`).
     - Проверка распакованного EXE (`gui_audit.py --verify-unpacked`): побитовое совпадение SHA-256, `start_ms=75.6`, `window_size=[1320, 860]`, `non_blank=true`, `console_windows=0`, `close_ms=84.2`, `orphans=0`, `local_profile_created=true`.
 
+---
+
+## Этап 20. Исправление соответствия ECMA-262 по итогам Test262-аудита — ЗАВЕРШЁН
+- Работа велась в ветке `fix/ecma-conformance` (worktree `.zcode/worktrees/ecma-conformance`, база `main` 85fcf8d); основное дерево с чужими незакоммиченными правками не изменялось.
+- **Annex B String** (`crates/ferrum_js/src/vm/strings.rs`, `vm.rs`): 13 legacy HTML-методов `String.prototype` по `CreateHTML` (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`) с `length`/`name`/дескрипторами; алиасы `trimLeft`/`trimRight` разделяют функции с `trimStart`/`trimEnd`.
+- **Annex B RegExp** (`crates/ferrum_js/src/vm/patterns.rs`, `regexp.rs`): legacy-аксессоры `RegExp.input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`, `leftContext`/``$` ``, `rightContext`/`$'`, `$1`..`$9` с проверкой receiver `%RegExp%`; `RegExp.prototype.compile` отклоняет подклассы; исправлены невалидные `\c`-экранирования.
+- **Eval и Annex B.3.3** (`crates/ferrum_js/src/vm.rs`, `vm/scopes.rs`, `value.rs`): реализованы `EvalDeclarationInstantiation` (глобальные/локальные декларации, `CanDeclareGlobalVar`/`CanDeclareGlobalFunction`, deletable-привязки, сохранение дескрипторов) и web-legacy хойстинг блочных function declarations для eval/function/global code.
+- **Лексер/парсер** (`lexer.rs`, `parser.rs`, `parser/{classes,modules,targets}.rs`): HashbangComment в Script/Module/eval (LF/CR/LS/PS и без завершающего перевода), early errors для экранированных keywords/`new.target`/меток, унарного основания `**`, strict legacy-экранирований; исправлен разбор `/` после объектного литерала (`2n / {...}`).
+- **Runtime-края** (`vm/intrinsics.rs`, `vm/primitives.rs`, `vm/classes.rs`, `vm.rs`, `vm/assignment.rs`): дескрипторы и `newTarget.prototype` у `WeakRef`/`FinalizationRegistry`; запрет приватных элементов на non-extensible объектах; `PutValue` через `ToObject` для примитивной базы; резолв идентификатора до RHS простого присваивания (strict unresolvable -> `ReferenceError`).
+- **Верификация**:
+  - `cargo build --locked --example test262` — PASS, 0 предупреждений.
+  - Test262: `language/eval-code` 452/452, `annexB/language` 763/763, `annexB/built-ins/String` 208/210 (2 `instruction budget`), `annexB/built-ins/RegExp` 106/110 (4 `instruction budget`), `built-ins/WeakRef` + `FinalizationRegistry` 148/148, `language/statements/class/{elements,subclass}` 3373/3373, `language/identifier-resolution` 22/22, `language/types/reference` 45/45, целевой parser-набор 1903/1915 (12 `instruction budget`, 0 семантических провалов).
+  - Полный прогон 20 базовых разделов на ветке: `64 752 / 65 951` до ретрая (944 `instruction budget`); новых семантических регрессий в целевых наборах не выявлено.
+  - Репозиторные JS-тесты (`ecma_conformance`, `js_classes`, `js_regexp`, `js_scopes`, `js_promises`, `js_iterators`, `js_async_iterators`, `js_intl`, `js_temporal`): **126 passed; 0 failed**.
+  - Ограничения: 12 режимов lone-surrogate/BMP упираются в бюджет/UTF-8 парсер; 5 файлов `property-escapes/generated` — расхождение Unicode 18.0 vs Test262 17.0.0; `staging/` и `$262.*` host hooks не прогонялись.
+
 
 
 

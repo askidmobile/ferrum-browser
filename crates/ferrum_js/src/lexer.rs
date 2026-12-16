@@ -96,21 +96,49 @@ pub enum JsTok {
 pub struct TokenItem {
     pub tok: JsTok,
     pub had_newline_before: bool,
+    pub flags: u8,
     pub start: u32,
     pub end: u32,
 }
 
+pub const TOK_ESCAPED: u8 = 1;
+pub const TOK_LEGACY_ESCAPE: u8 = 2;
+pub const TOK_BRACE_BLOCK: u8 = 4;
+pub const TOK_PAREN_CTRL: u8 = 8;
+
+impl TokenItem {
+    #[inline]
+    pub fn is_escaped(&self) -> bool {
+        self.flags & TOK_ESCAPED != 0
+    }
+    #[inline]
+    pub fn has_legacy_escape(&self) -> bool {
+        self.flags & TOK_LEGACY_ESCAPE != 0
+    }
+    #[inline]
+    fn brace_is_block(&self) -> bool {
+        self.flags & TOK_BRACE_BLOCK != 0
+    }
+    #[inline]
+    fn paren_is_ctrl(&self) -> bool {
+        self.flags & TOK_PAREN_CTRL != 0
+    }
+}
+
 pub fn tokenize_js(src: &str) -> Result<Vec<TokenItem>, String> {
-    tokenize(src, 0,false)
+    tokenize(src, 0,false,false)
+}
+pub(crate) fn tokenize_expr(src:&str)->Result<Vec<TokenItem>,String>{
+    tokenize(src,0,false,true)
 }
 pub(crate) fn tokenize_module(src:&str)->Result<Vec<TokenItem>,String>{
-    tokenize(src,0,true)
+    tokenize(src,0,true,false)
 }
 
 // Use the same lexical grammar inside template substitutions. In particular,
 // braces inside comments, strings, nested templates and regexps do not end
 // the enclosing substitution.
-fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenItem>, String> {
+fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Result<Vec<TokenItem>, String> {
     if template_depth > 512 || ferrum_platform::stack_is_low() {
         return Err("JavaScript template nesting limit exceeded".into());
     }
@@ -127,7 +155,25 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
     let mut out: Vec<TokenItem> = Vec::with_capacity(init_cap);
     let mut paren_is_ctrl: Vec<bool> = Vec::new();
     let mut last_rparen_was_ctrl = false;
+    let mut brace_stack: Vec<(bool, usize)> = Vec::new();
+    let mut ternary_depth = 0usize;
+    let mut colon_expr = false;
     let mut i = 0usize;
+    // HashbangComment is only recognized at the very start of Script/Module
+    // source text (not in eval templates or nested template substitutions).
+    if template_depth == 0 && src.starts_with("#!") {
+        i = 2;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\n'
+                || b == b'\r'
+                || matches!(bytes.get(i..i + 3), Some([0xe2, 0x80, 0xa8 | 0xa9]))
+            {
+                break;
+            }
+            i += 1;
+        }
+    }
     let mut had_nl = false;
 
     while i < bytes.len() {
@@ -199,11 +245,12 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
 
         // Strings `'...'` or `"..."`
         if b == b'\'' || b == b'"' {
-            let (s, next_i) = read_js_string(src, i, b)?;
+            let (s, next_i, legacy) = read_js_string(src, i, b)?;
             i = next_i;
             out.push(TokenItem {
                 tok: JsTok::Str(s),
                 had_newline_before: nl,
+                flags: if legacy { TOK_LEGACY_ESCAPE } else { 0 },
                 start,
                 end: i as u32,
             });
@@ -217,6 +264,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
             out.push(TokenItem {
                 tok,
                 had_newline_before: nl,
+                flags: 0,
                 start,
                 end: i as u32,
             });
@@ -232,6 +280,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
             out.push(TokenItem {
                 tok: num,
                 had_newline_before: nl,
+                flags: 0,
                 start,
                 end: i as u32,
             });
@@ -240,11 +289,12 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
 
         // Escapes in an IdentifierName are decoded before property lookup.
         if is_js_ident_start(b) || b == b'\\' || b == b'#' {
-            let (name, next) = read_identifier(src, i)?;
+            let (name, next, escaped) = read_identifier(src, i)?;
             i = next;
             out.push(TokenItem {
                 tok: if b==b'#' {JsTok::Private(name)}else{JsTok::Ident(name)},
                 had_newline_before: nl,
+                flags: if escaped { TOK_ESCAPED } else { 0 },
                 start,
                 end: i as u32,
             });
@@ -252,12 +302,13 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
         }
 
         // Regex literal `/pattern/flags` vs Division `/` or `/=`
-        if b == b'/' && can_precede_regex(out.last().map(|t| &t.tok), prev_rparen_ctrl) {
-            if let Some((pat, flags, next_i)) = try_read_regex(src, i) {
+        if b == b'/' && can_precede_regex(out.last(), prev_rparen_ctrl) {
+            if let Some((pat, regex_flags, next_i)) = try_read_regex(src, i) {
                 i = next_i;
                 out.push(TokenItem {
-                    tok: JsTok::Regex(Box::new((pat, flags))),
+                    tok: JsTok::Regex(Box::new((pat, regex_flags))),
                     had_newline_before: nl,
+                    flags: 0,
                     start,
                     end: i as u32,
                 });
@@ -270,6 +321,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
             out.push(TokenItem {
                 tok: JsTok::UShrEq,
                 had_newline_before: nl,
+                flags: 0,
                 start,
                 end: (i + 4) as u32,
             });
@@ -296,6 +348,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
                 out.push(TokenItem {
                     tok,
                     had_newline_before: nl,
+                    flags: 0,
                     start,
                     end: (i + 3) as u32,
                 });
@@ -337,6 +390,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
                 out.push(TokenItem {
                     tok,
                     had_newline_before: nl,
+                    flags: 0,
                     start,
                     end: (i + 2) as u32,
                 });
@@ -378,18 +432,48 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
                 ));
             }
         };
+        let mut tok_flags = 0u8;
         if b == b'(' {
             let is_ctrl = matches!(
-                out.last().map(|t| &t.tok),
-                Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "if" | "while" | "for" | "with")
+                out.last(),
+                Some(t) if !t.is_escaped()
+                    && matches!(&t.tok, JsTok::Ident(kw) if matches!(kw.as_str(), "if" | "while" | "for" | "with"))
             );
             paren_is_ctrl.push(is_ctrl);
+            if is_ctrl {
+                tok_flags |= TOK_PAREN_CTRL;
+            }
         } else if b == b')' {
             last_rparen_was_ctrl = paren_is_ctrl.pop().unwrap_or(false);
+            if last_rparen_was_ctrl {
+                tok_flags |= TOK_PAREN_CTRL;
+            }
+        } else if b == b'{' {
+            let block = classify_lbrace(&out, nl, prev_rparen_ctrl, colon_expr, expr_ctx);
+            if block {
+                tok_flags |= TOK_BRACE_BLOCK;
+            }
+            brace_stack.push((block, std::mem::replace(&mut ternary_depth, 0)));
+        } else if b == b'}' {
+            let (block, outer_ternary) = brace_stack.pop().unwrap_or((false, 0));
+            if block {
+                tok_flags |= TOK_BRACE_BLOCK;
+            }
+            ternary_depth = outer_ternary;
+        } else if b == b'?' {
+            ternary_depth += 1;
+        } else if b == b':' {
+            if ternary_depth > 0 {
+                ternary_depth -= 1;
+                colon_expr = true;
+            } else {
+                colon_expr = brace_stack.last().is_some_and(|&(block, _)| !block);
+            }
         }
         out.push(TokenItem {
             tok: single,
             had_newline_before: nl,
+            flags: tok_flags,
             start,
             end: (i + 1) as u32,
         });
@@ -399,6 +483,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool) -> Result<Vec<TokenIte
     out.push(TokenItem {
         tok: JsTok::Eof,
         had_newline_before: had_nl,
+        flags: 0,
         start: i as u32,
         end: i as u32,
     });
@@ -409,7 +494,7 @@ fn is_js_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
 }
 
-fn read_identifier(src: &str, start: usize) -> Result<(String, usize), String> {
+fn read_identifier(src: &str, start: usize) -> Result<(String, usize, bool), String> {
     let bytes = src.as_bytes();
     let mut i = start + usize::from(bytes[start] == b'#');
     let first = i;
@@ -421,11 +506,12 @@ fn read_identifier(src: &str, start: usize) -> Result<(String, usize), String> {
         i += 1 + asm_x64::scan_ascii_ident(&bytes[i + 1..]);
         let next_b = bytes.get(i).copied().unwrap_or(0);
         if next_b != b'\\' && next_b < 0x80 {
-            return Ok((src[start..i].to_owned(), i));
+            return Ok((src[start..i].to_owned(), i, false));
         }
     }
     let mut decoded = String::new();
     let mut raw = start;
+    let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') || i > first && b.is_ascii_digit() {
@@ -450,6 +536,7 @@ fn read_identifier(src: &str, start: usize) -> Result<(String, usize), String> {
             break;
         }
         if b == b'\\' {
+            escaped = true;
             decoded.push_str(&src[raw..i]);
             decoded.push(ch);
             raw = next;
@@ -460,7 +547,7 @@ fn read_identifier(src: &str, start: usize) -> Result<(String, usize), String> {
         return Err("Invalid identifier start".into());
     }
     decoded.push_str(&src[raw..i]);
-    Ok((decoded, i))
+    Ok((decoded, i, escaped))
 }
 
 fn unicode_escape(src: &str, i: usize) -> Result<(u32, usize), String> {
@@ -480,38 +567,172 @@ fn unicode_escape(src: &str, i: usize) -> Result<(u32, usize), String> {
     Ok((cp, end + usize::from(braced)))
 }
 
-fn can_precede_regex(prev: Option<&JsTok>, prev_rparen_ctrl: bool) -> bool {
-    match prev {
-        None => true,
-        Some(JsTok::Ident(kw)) => matches!(
-            kw.as_str(),
-            "return"
-                | "throw"
-                | "case"
-                | "delete"
-                | "void"
-                | "typeof"
-                | "instanceof"
-                | "in"
-                | "of"
-                | "new"
-                | "await"
-                | "yield"
-                | "else"
-                | "do"
+fn classify_lbrace(
+    out: &[TokenItem],
+    nl: bool,
+    prev_rparen_ctrl: bool,
+    colon_expr: bool,
+    expr_ctx: bool,
+) -> bool {
+    let Some(prev) = out.last() else { return !expr_ctx };
+    if !prev.is_escaped()
+        && let JsTok::Ident(kw) = &prev.tok
+    {
+        match kw.as_str() {
+            "else" | "do" | "try" | "finally" | "catch" => return true,
+            "return" | "throw" | "yield" => return nl,
+            "export" | "default" | "import" | "new" | "typeof" | "void" | "delete"
+            | "await" | "in" | "of" | "instanceof" | "case" | "extends" | "class"
+            | "function" | "switch" | "if" | "while" | "for" | "with" | "var" | "const" => {
+                return false
+            }
+            "let" => return nl,
+            _ => {}
+        }
+    }
+    match &prev.tok {
+        JsTok::Semi => true,
+        JsTok::LBrace | JsTok::RBrace => prev.brace_is_block() || nl,
+        JsTok::Colon => !colon_expr,
+        JsTok::RParen => {
+            if prev_rparen_ctrl {
+                true
+            } else {
+                function_body_is_block(out, colon_expr)
+            }
+        }
+        JsTok::Arrow => true,
+        JsTok::LParen | JsTok::LBracket | JsTok::Comma | JsTok::Question
+        | JsTok::QuestionQuestion
+        | JsTok::Plus | JsTok::Minus | JsTok::Star | JsTok::StarStar
+        | JsTok::Slash | JsTok::Percent | JsTok::PlusPlus | JsTok::MinusMinus
+        | JsTok::Amp | JsTok::Pipe | JsTok::Caret | JsTok::Tilde | JsTok::Bang
+        | JsTok::Shl | JsTok::Shr | JsTok::UShr
+        | JsTok::AmpAmp | JsTok::PipePipe
+        | JsTok::Eq | JsTok::PlusEq | JsTok::MinusEq | JsTok::StarEq | JsTok::StarStarEq
+        | JsTok::SlashEq | JsTok::PercentEq | JsTok::AmpEq | JsTok::PipeEq | JsTok::CaretEq
+        | JsTok::ShlEq | JsTok::ShrEq | JsTok::UShrEq | JsTok::AmpAmpEq
+        | JsTok::PipePipeEq | JsTok::QuestionQuestionEq
+        | JsTok::EqEq | JsTok::BangEq | JsTok::EqEqEq | JsTok::BangEqEq
+        | JsTok::Lt | JsTok::Le | JsTok::Gt | JsTok::Ge
+        | JsTok::Dot | JsTok::QuestionDot | JsTok::DotDotDot => false,
+        _ => true,
+    }
+}
+
+// Decide whether the `{` after a non-control `)` is a function body and
+// whether that function is a declaration (regex allowed after its `}`) or
+// an expression (division). Methods and other `)`-headed bodies are blocks.
+fn function_body_is_block(out: &[TokenItem], colon_expr: bool) -> bool {
+    let mut depth = 0usize;
+    let mut j = out.len();
+    let mut lparen = usize::MAX;
+    while j > 0 {
+        j -= 1;
+        match &out[j].tok {
+            JsTok::RParen => depth += 1,
+            JsTok::LParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                if depth == 0 {
+                    lparen = j;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if lparen == usize::MAX || lparen == 0 {
+        return true;
+    }
+    let mut kw = usize::MAX;
+    let p = lparen - 1;
+    if !out[p].is_escaped() && matches!(&out[p].tok, JsTok::Ident(s) if s == "function") {
+        kw = p;
+    } else if matches!(&out[p].tok, JsTok::Star) {
+        if p > 0
+            && !out[p - 1].is_escaped()
+            && matches!(&out[p - 1].tok, JsTok::Ident(s) if s == "function")
+        {
+            kw = p - 1;
+        }
+    } else if matches!(&out[p].tok, JsTok::Ident(_)) && p > 0 {
+        if !out[p - 1].is_escaped()
+            && matches!(&out[p - 1].tok, JsTok::Ident(s) if s == "function")
+        {
+            kw = p - 1;
+        } else if matches!(&out[p - 1].tok, JsTok::Star)
+            && p > 1
+            && !out[p - 2].is_escaped()
+            && matches!(&out[p - 2].tok, JsTok::Ident(s) if s == "function")
+        {
+            kw = p - 2;
+        }
+    }
+    if kw == usize::MAX {
+        return true;
+    }
+    let mut anchor = kw;
+    if anchor > 0
+        && !out[anchor - 1].is_escaped()
+        && matches!(&out[anchor - 1].tok, JsTok::Ident(s) if s == "async")
+        && !out[anchor].had_newline_before
+    {
+        anchor -= 1;
+    }
+    let Some(prev) = anchor.checked_sub(1).and_then(|i| out.get(i)) else {
+        return true;
+    };
+    if prev.is_escaped() {
+        return false;
+    }
+    match &prev.tok {
+        JsTok::Semi => true,
+        JsTok::LBrace | JsTok::RBrace => prev.brace_is_block(),
+        JsTok::RParen => prev.paren_is_ctrl(),
+        JsTok::Colon => !colon_expr,
+        JsTok::Ident(s) => matches!(
+            s.as_str(),
+            "else" | "do" | "try" | "finally" | "catch" | "export" | "default"
         ),
-        Some(JsTok::RParen) => prev_rparen_ctrl,
-        Some(JsTok::RBrace) => true,
-        Some(
-            JsTok::RBracket | JsTok::Private(_)
-            | JsTok::Number(_) | JsTok::LegacyNumber(_) | JsTok::BigInt(_)
-            | JsTok::Str(_)
-            | JsTok::Template(_)
-            | JsTok::Regex(_)
-            | JsTok::PlusPlus
-            | JsTok::MinusMinus,
-        ) => false,
-        Some(_) => true,
+        _ => false,
+    }
+}
+
+fn can_precede_regex(prev: Option<&TokenItem>, prev_rparen_ctrl: bool) -> bool {
+    let Some(prev) = prev else { return true };
+    match &prev.tok {
+        JsTok::Ident(kw) => {
+            !prev.is_escaped()
+                && matches!(
+                    kw.as_str(),
+                    "return"
+                        | "throw"
+                        | "case"
+                        | "delete"
+                        | "void"
+                        | "typeof"
+                        | "instanceof"
+                        | "in"
+                        | "of"
+                        | "new"
+                        | "await"
+                        | "yield"
+                        | "else"
+                        | "do"
+                )
+        }
+        JsTok::RParen => prev_rparen_ctrl,
+        JsTok::RBrace => prev.brace_is_block(),
+        JsTok::RBracket | JsTok::Private(_)
+        | JsTok::Number(_) | JsTok::LegacyNumber(_) | JsTok::BigInt(_)
+        | JsTok::Str(_)
+        | JsTok::Template(_)
+        | JsTok::Regex(_)
+        | JsTok::PlusPlus
+        | JsTok::MinusMinus => false,
+        _ => true,
     }
 }
 
@@ -564,7 +785,7 @@ fn try_read_regex(src: &str, start: usize) -> Option<(String, String, usize)> {
     None
 }
 
-fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString,usize),String>{
+fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString,usize,bool),String>{
     use crate::value::JsString;
     let bytes = src.as_bytes();
     let content_start = start + 1;
@@ -572,17 +793,18 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
     let mut i = content_start + first_run;
     if i < bytes.len() && bytes[i] == quote {
         // Fast path: unescaped string literal (zero heap allocation for <= 14 bytes!).
-        return Ok((JsString::from(&src[content_start..i]), i + 1));
+        return Ok((JsString::from(&src[content_start..i]), i + 1, false));
     }
 
     let mut units = Vec::new();
     let mut out = String::with_capacity(first_run + 16);
     out.push_str(&src[content_start..i]);
+    let mut legacy = false;
 
     while i < bytes.len() {
         let b = bytes[i];
         if b == quote {
-            return Ok((JsString::finish_literal(units,out),i+1));
+            return Ok((JsString::finish_literal(units,out),i+1,legacy));
         }
         if b == b'\n' || b == b'\r' {
             return Err("SyntaxError: newline in string literal".into());
@@ -599,7 +821,8 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
                 i=end;
                 continue
             }
-            let (esc, next_i) = decode_escape(src, i)?;
+            let (esc, next_i, is_legacy) = decode_escape(src, i)?;
+            legacy |= is_legacy;
             out.push_str(&esc);
             i = next_i;
             continue;
@@ -617,17 +840,19 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
     Err(String::from("Unterminated JavaScript string literal"))
 }
 
-fn decode_escape(src: &str, i: usize) -> Result<(String, usize), String> {
+fn decode_escape(src: &str, i: usize) -> Result<(String, usize, bool), String> {
     let bytes = src.as_bytes();
     let b = bytes[i];
     match b {
-        b'n' => Ok((String::from("\n"), i + 1)),
-        b'r' => Ok((String::from("\r"), i + 1)),
-        b't' => Ok((String::from("\t"), i + 1)),
-        b'b' => Ok((String::from("\u{0008}"), i + 1)),
-        b'f' => Ok((String::from("\u{000C}"), i + 1)),
-        b'v' => Ok((String::from("\u{000B}"), i + 1)),
+        b'n' => Ok((String::from("\n"), i + 1, false)),
+        b'r' => Ok((String::from("\r"), i + 1, false)),
+        b't' => Ok((String::from("\t"), i + 1, false)),
+        b'b' => Ok((String::from("\u{0008}"), i + 1, false)),
+        b'f' => Ok((String::from("\u{000C}"), i + 1, false)),
+        b'v' => Ok((String::from("\u{000B}"), i + 1, false)),
         b'0'..=b'7' => {
+            let legacy = b != b'0'
+                || bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit());
             let mut val = (b - b'0') as u32;
             let mut next = i + 1;
             let max_digits = if b <= b'3' { 3 } else { 2 };
@@ -638,26 +863,26 @@ fn decode_escape(src: &str, i: usize) -> Result<(String, usize), String> {
                 count += 1;
             }
             let ch = char::from_u32(val).unwrap_or('\0');
-            Ok((ch.to_string(), next))
+            Ok((ch.to_string(), next, legacy))
         }
-        b'\'' => Ok((String::from("'"), i + 1)),
-        b'"' => Ok((String::from("\""), i + 1)),
-        b'`' => Ok((String::from("`"), i + 1)),
-        b'\\' => Ok((String::from("\\"), i + 1)),
-        b'\n' => Ok((String::new(), i + 1)),
+        b'\'' => Ok((String::from("'"), i + 1, false)),
+        b'"' => Ok((String::from("\""), i + 1, false)),
+        b'`' => Ok((String::from("`"), i + 1, false)),
+        b'\\' => Ok((String::from("\\"), i + 1, false)),
+        b'\n' => Ok((String::new(), i + 1, false)),
         b'\r' => {
             let next = if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                 i + 2
             } else {
                 i + 1
             };
-            Ok((String::new(), next))
+            Ok((String::new(), next, false))
         }
         b'x' => {
             let digits = src.get(i+1..i+3).filter(|d| d.bytes().all(|b|b.is_ascii_hexdigit()))
                 .ok_or("Invalid hexadecimal escape")?;
             let code = u8::from_str_radix(digits, 16).map_err(|_| "Invalid hexadecimal escape")?;
-            Ok(((code as char).to_string(), i + 3))
+            Ok(((code as char).to_string(), i + 3, false))
         }
         b'u' => {
             let (mut cp, mut next) = unicode_escape(src, i)?;
@@ -668,12 +893,12 @@ fn decode_escape(src: &str, i: usize) -> Result<(String, usize), String> {
                     next = end;
                 }
             }
-            Ok((char::from_u32(cp).unwrap_or('\u{fffd}').to_string(), next))
+            Ok((char::from_u32(cp).unwrap_or('\u{fffd}').to_string(), next, false))
         }
         _ => {
             let ch = src[i..].chars().next().unwrap();
             let s=if matches!(ch,'\u{2028}'|'\u{2029}') {String::new()} else {ch.to_string()};
-            Ok((s, i + ch.len_utf8()))
+            Ok((s, i + ch.len_utf8(), matches!(b, b'8' | b'9')))
         }
     }
 }
@@ -736,7 +961,7 @@ fn read_template_literal(src: &str, start: usize, depth: usize) -> Result<(JsTok
                 bytes[i]==b'0' && bytes.get(i+1).is_some_and(u8::is_ascii_digit) {
                 valid=false;
                 i+1
-            }else if let Ok((esc,end))=decode_escape(src,i){
+            }else if let Ok((esc,end,_))=decode_escape(src,i){
                 cur.push_str(&esc);
                 end
             }else{
@@ -758,7 +983,7 @@ fn read_template_literal(src: &str, start: usize, depth: usize) -> Result<(JsTok
             raw_parts.push(std::mem::take(&mut raw_cur));
             i += 2;
             let expr_start = i;
-            let inner = tokenize(&src[i..], depth,false)?;
+            let inner = tokenize(&src[i..], depth,false,true)?;
             i += inner.last().unwrap().start as usize;
             if bytes.get(i) != Some(&b'}') {
                 return Err(format!("Unclosed substitution in template at byte {expr_start}"));

@@ -199,6 +199,9 @@ impl JsRuntime {
         if matches!(self.heap[receiver.0].kind,ObjectKind::ModuleNamespace{..}){
             return Err(self.throw_str("TypeError: private field on module namespace"))
         }
+        if !self.heap[receiver.0].extensible {
+            return Err(self.throw_str("TypeError: cannot add private element to non-extensible object"))
+        }
         if let std::collections::hash_map::Entry::Vacant(entry) =
             self.classes.slots.entry(receiver).or_default().entry(brand)
         {

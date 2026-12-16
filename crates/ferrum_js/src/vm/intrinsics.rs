@@ -186,7 +186,7 @@ impl JsRuntime {
             self.standard_attributes(id);
         }
         self.constants(global, "Infinity NaN undefined");
-        self.lengths(global,1,"Object Function Boolean Error EvalError RangeError ReferenceError SyntaxError TypeError URIError Number BigInt Array String ArrayBuffer SharedArrayBuffer DataView Promise eval isFinite isNaN parseFloat decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape");
+        self.lengths(global,1,"Object Function Boolean Error EvalError RangeError ReferenceError SyntaxError TypeError URIError Number BigInt Array String ArrayBuffer SharedArrayBuffer DataView Promise WeakRef FinalizationRegistry eval isFinite isNaN parseFloat decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape");
         self.lengths(global, 2, "parseInt RegExp Proxy AggregateError");
         self.lengths(global, 3, "SuppressedError");
         self.lengths(global, 7, "Date");
@@ -217,6 +217,8 @@ impl JsRuntime {
             "Iterator",
             "WeakMap",
             "WeakSet",
+            "WeakRef",
+            "FinalizationRegistry",
             "Promise",
             "ArrayBuffer",
             "SharedArrayBuffer",
@@ -292,6 +294,13 @@ impl JsRuntime {
                     self.lengths(c, 2, "groupBy");
                     self.lengths(p,1,"get has delete add forEach union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom");
                     self.lengths(p, 2, "set getOrInsert getOrInsertComputed");
+                }
+                "WeakRef" => {
+                    self.lengths(p, 0, "deref");
+                }
+                "FinalizationRegistry" => {
+                    self.lengths(p, 2, "register");
+                    self.lengths(p, 1, "unregister");
                 }
                 "Iterator" => {
                     self.lengths(c,1,"from zip zipKeyed");

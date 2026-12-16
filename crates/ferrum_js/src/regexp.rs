@@ -905,16 +905,25 @@ impl<'a> RegexParser<'a> {
     }
 
     fn escaped_char(&mut self, c: char, in_class: bool) -> Result<u32, String> {
+        if c == 'c' {
+            let valid = self.peek().is_some_and(|v| {
+                v.is_ascii_alphabetic()
+                    || !self.unicode && in_class && (v == '_' || v.is_ascii_digit())
+            });
+            if valid {
+                return Ok(((self.bump().unwrap() as u8) % 32) as u32);
+            }
+            if self.unicode {
+                return Err("SyntaxError: invalid regular expression escape".into());
+            }
+            // Annex B: an invalid \c escape is a literal backslash; the
+            // following c is parsed as the next character.
+            self.pos -= 1;
+            return Ok('\\' as u32);
+        }
         let escape = match c {
             '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => Some('\0'),
             '0'..='7' if !self.unicode => Some(self.parse_octal_from(c)),
-            'c' if self.peek().is_some_and(|v| {
-                v.is_ascii_alphabetic()
-                    || !self.unicode && in_class && (v == '_' || v.is_ascii_digit())
-            }) =>
-            {
-                Some(((self.bump().unwrap() as u8) % 32) as char)
-            }
             'x' => self.parse_hex(2),
             'u' => {
                 return self
