@@ -25,15 +25,19 @@ pub fn fill_solid(dst: &mut [u32], pixel: u32) {
     if dst.is_empty() {
         return;
     }
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 8 && use_avx2() {
-        done = dst.len() & !7;
+    let done = if dst.len() >= 8 && use_avx2() {
+        let done = dst.len() & !7;
         // SAFETY: AVX2 detected; `dst[..done]` is a non-empty multiple of 8 `u32`s.
         unsafe {
             asm_x64::fill_solid_u32_avx2_asm(&mut dst[..done], pixel);
         }
-    }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     for x in &mut dst[done..] {
         *x = pixel;
     }
@@ -59,16 +63,20 @@ pub fn overlay(row: &mut [u32], rgba: [u8; 4]) {
         fill_solid(row, u32::from_le_bytes([rgba[2], rgba[1], rgba[0], 255]));
         return;
     }
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if row.len() >= 8 && use_avx2() {
-        done = row.len() & !7;
+    let done = if row.len() >= 8 && use_avx2() {
+        let done = row.len() & !7;
         // SAFETY: CPU detection above. The nonempty prefix contains whole
         // groups of eight pixels, and is borrowed exclusively for this call.
         unsafe {
             asm_x64::fill_alpha_span_avx2_asm(&mut row[..done], rgba);
         }
-    }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     for x in &mut row[done..] {
         *x = blend(*x, rgba);
     }
@@ -76,15 +84,19 @@ pub fn overlay(row: &mut [u32], rgba: [u8; 4]) {
 
 pub fn composite(row: &mut [u32], rgba: &[u8]) {
     assert_eq!(rgba.len(), row.len() * 4);
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if row.len() >= 8 && use_avx2() {
-        done = row.len() & !7;
+    let done = if row.len() >= 8 && use_avx2() {
+        let done = row.len() & !7;
         // SAFETY: both non-aliasing slices contain at least done * 4 bytes.
         unsafe {
             asm_x64::composite_rgba_avx2_asm(&mut row[..done], &rgba[..done * 4]);
         }
-    }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     for (dst, c) in row[done..].iter_mut().zip(rgba[done * 4..].chunks_exact(4)) {
         *dst = blend(*dst, c.try_into().unwrap());
     }
@@ -120,16 +132,20 @@ pub fn composite_premul(dst: &mut [u32], src: &[u32], alpha: u8) {
     if alpha == 0 || dst.is_empty() {
         return;
     }
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 8 && use_avx2() {
-        done = dst.len() & !7;
+    let done = if dst.len() >= 8 && use_avx2() {
+        let done = dst.len() & !7;
         // SAFETY: AVX2 support verified above; both non-aliasing slices contain
         // exact groups of 8 pixels (`done` u32 elements).
         unsafe {
             asm_x64::composite_premul_avx2_asm(&mut dst[..done], &src[..done], alpha);
         }
-    }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     let a = u32::from(alpha);
     for (d, &s) in dst[done..].iter_mut().zip(&src[done..]) {
         if s != 0 {
@@ -147,15 +163,19 @@ pub fn scale_premul_row(row: &mut [u32], alpha: u8) {
         fill_solid(row, 0);
         return;
     }
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if row.len() >= 8 && use_avx2() {
-        done = row.len() & !7;
+    let done = if row.len() >= 8 && use_avx2() {
+        let done = row.len() & !7;
         // SAFETY: AVX2 verified; `row[..done]` is a non-empty multiple of 8 pixels.
         unsafe {
             asm_x64::scale_premul_row_avx2_asm(&mut row[..done], alpha);
         }
-    }
+        done
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     let a = u32::from(alpha);
     for p in &mut row[done..] {
         *p = scale_premul(*p, a);
@@ -182,9 +202,8 @@ pub fn resample(
     opacity: f32,
 ) {
     assert_eq!(out.len(), samples.len() * 4);
-    let mut done = 0;
     #[cfg(target_arch = "x86_64")]
-    if samples.len() >= 4
+    let done = if samples.len() >= 4
         && opacity.is_finite()
         && (0.0..=1.0).contains(&opacity)
         && (0.0..=1.0).contains(&ty)
@@ -196,21 +215,27 @@ pub fn resample(
             .iter()
             .all(|s| s.left < max_px && s.right < max_px)
         {
-            done = vec_n;
-            // SAFETY: AVX2 detected, `done` is a non-zero even count, and every
-            // `left`/`right` index in `samples[..done]` was verified `< max_px`.
+            // SAFETY: AVX2 detected, `vec_n` is a non-zero even count, and every
+            // `left`/`right` index in `samples[..vec_n]` was verified `< max_px`.
             unsafe {
                 asm_x64::resample_row_bilinear_avx2_asm(
-                    &mut out[..done * 4],
+                    &mut out[..vec_n * 4],
                     top,
                     bottom,
-                    &samples[..done],
+                    &samples[..vec_n],
                     ty,
                     opacity,
                 );
             }
+            vec_n
+        } else {
+            0
         }
-    }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
     scalar_sample(
         &mut out[done * 4..],
         top,
@@ -417,8 +442,6 @@ pub fn shift_rect_rows(
     let move_rows = height - shift;
     #[cfg(target_arch = "x86_64")]
     let use_vec = width >= 8 && use_avx2();
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_vec = false;
 
     if delta_y > 0 {
         for r in 0..move_rows {
@@ -492,10 +515,9 @@ pub fn box_blur_vertical(
         return;
     }
 
-    let mut done_x = 0;
     #[cfg(target_arch = "x86_64")]
-    if width >= 8 && radius <= 1024 && use_avx2() {
-        done_x = width & !7;
+    let done_x = if width >= 8 && radius <= 1024 && use_avx2() {
+        let done_x = width & !7;
         let mut x = 0;
         while x < done_x {
             // SAFETY: AVX2 detected; `(height - 1) * stride + x + 8 <= len` for both slices.
@@ -511,7 +533,12 @@ pub fn box_blur_vertical(
             }
             x += 8;
         }
-    }
+        done_x
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done_x = 0;
 
     for x in done_x..width {
         scalar_box_blur_col(
