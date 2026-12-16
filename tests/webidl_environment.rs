@@ -135,10 +135,30 @@ fn legacy_initializers_convert_arguments_and_modifiers() {
             catch(e){threw=e instanceof RangeError}
             var ke=document.createEvent('KeyboardEvent');
             ke.initKeyboardEvent('keydown',true,true,null,'a',0,true,false,true,true);
-            [threw,ke.ctrlKey,ke.altKey,ke.shiftKey,ke.metaKey,ke.getModifierState('Control')].join('|')
+            var m=new MouseEvent('move',{clientX:42,clientY:17});
+            var m2=document.createEvent('MouseEvents');
+            m2.initMouseEvent('move',true,true,null,0,5,6,42,17,false,false,false,false,0,null);
+            var bad=document.createEvent('MouseEvents'), blocked=false, disp='';
+            try{bad.initMouseEvent('go',true,true,null,0,{valueOf:function(){throw new RangeError('coord')}})}
+            catch(e){blocked=e instanceof RangeError}
+            try{document.body.dispatchEvent(bad)}catch(e){disp=e.name}
+            var badk=document.createEvent('KeyboardEvent'), blockedk=false, dispk='';
+            try{badk.initKeyboardEvent('keydown',true,true,null,'a',{valueOf:function(){throw new RangeError('loc')}})}
+            catch(e){blockedk=e instanceof RangeError}
+            try{document.body.dispatchEvent(badk)}catch(e){dispk=e.name}
+            var badu=document.createEvent('UIEvent'), blockedu=false, dispu='';
+            try{badu.initUIEvent('u',true,true,null,{valueOf:function(){throw new RangeError('detail')}})}
+            catch(e){blockedu=e instanceof RangeError}
+            try{document.body.dispatchEvent(badu)}catch(e){dispu=e.name}
+            [
+                threw,ke.ctrlKey,ke.altKey,ke.shiftKey,ke.metaKey,ke.getModifierState('Control'),
+                m.x,m.y,m.pageX,m.pageY,m.offsetX,m.offsetY,
+                m2.x,m2.y,m2.pageX,m2.offsetX,
+                blocked,bad.type,disp,blockedk,badk.type,dispk,blockedu,badu.type,dispu
+            ].join('|')
         "#
         ),
-        "true|true|false|true|true|true"
+        "true|true|false|true|true|true|42|17|42|17|42|17|42|17|42|42|true||InvalidStateError|true||InvalidStateError|true||InvalidStateError"
     );
 }
 
