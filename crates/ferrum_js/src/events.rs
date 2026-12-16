@@ -1236,20 +1236,15 @@ fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value
 fn message_ports_value(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsVal, JsVal> {
     let items = match value {
         None | Some(JsVal::Undefined) => Vec::new(),
-        Some(v) => {
-            let items = rt.collect_iterated(v)?;
-            let mut ports = Vec::with_capacity(items.len());
-            for item in items {
-                let JsVal::Object(oid) = item else {
-                    return Err(rt.throw_str("TypeError: expected MessagePort"));
-                };
-                if !matches!(rt.heap[oid.0].kind, ObjectKind::MessagePort(_)) {
-                    return Err(rt.throw_str("TypeError: expected MessagePort"));
-                }
-                ports.push(JsVal::Object(oid));
+        Some(v) => rt.collect_iterated_with(v, |rt, item| {
+            let JsVal::Object(oid) = item else {
+                return Err(rt.throw_str("TypeError: expected MessagePort"));
+            };
+            if !matches!(rt.heap[oid.0].kind, ObjectKind::MessagePort(_)) {
+                return Err(rt.throw_str("TypeError: expected MessagePort"));
             }
-            ports
-        }
+            Ok(JsVal::Object(oid))
+        })?,
     };
     Ok(JsVal::Object(rt.alloc_array(items)))
 }

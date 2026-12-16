@@ -511,6 +511,45 @@ fn legacy_initializers_enforce_interface_brands_before_conversion() {
 }
 
 #[test]
+fn message_event_ports_validate_items_before_advancing_iterator() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var returned = false;
+            var iterable = {};
+            iterable[Symbol.iterator] = function(){
+                var step = 0;
+                return {
+                    next:function(){
+                        step++;
+                        if(step===1) return {value:1,done:false};
+                        throw new RangeError('late');
+                    },
+                    return:function(){returned=true;return {done:true};}
+                };
+            };
+            var e = document.createEvent('MessageEvent'), typeName = '';
+            try{e.initMessageEvent('message',false,false,'hi','','',null,iterable)}
+            catch(err){typeName = err.name}
+            var ctorType = '', ctorReturned = false;
+            var iterable2 = {};
+            iterable2[Symbol.iterator] = function(){
+                return {
+                    next:function(){return {value:{},done:false};},
+                    return:function(){ctorReturned=true;return {done:true};}
+                };
+            };
+            try{new MessageEvent('m',{ports:iterable2})}catch(err){ctorType = err.name}
+            [e.type,typeName,returned,ctorType,ctorReturned].join('|')
+        "#
+        ),
+        "|TypeError|true|TypeError|true"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(

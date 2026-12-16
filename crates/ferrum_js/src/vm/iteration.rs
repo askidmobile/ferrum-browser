@@ -245,6 +245,26 @@ impl JsRuntime {
     pub(crate) fn collect_iterated(&mut self, v: &JsVal) -> Result<Vec<JsVal>, JsVal> {
         Record::get(self, v)?.rest(self)
     }
+    /// Convert iterable values one at a time, closing the iterator on failure.
+    pub(crate) fn collect_iterated_with<T>(
+        &mut self,
+        v: &JsVal,
+        mut convert: impl FnMut(&mut JsRuntime, JsVal) -> Result<T, JsVal>,
+    ) -> Result<Vec<T>, JsVal> {
+        let mut iter = Record::get(self, v)?;
+        let mut out = Vec::new();
+        while let Some(value) = iter.step(self, true)? {
+            if out.len() >= MAX_ITEMS {
+                let error = self.throw_str("RangeError: too many iterator values");
+                return iter.finish(self, Err(error));
+            }
+            match convert(self, value) {
+                Ok(item) => out.push(item),
+                Err(error) => return iter.finish(self, Err(error)),
+            }
+        }
+        Ok(out)
+    }
 
     /// Apply, array copy operations and array-like conversions index
     /// elements, even if a script has installed a custom iterator.
