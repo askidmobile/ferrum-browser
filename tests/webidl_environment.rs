@@ -198,6 +198,98 @@ fn legacy_initializers_convert_arguments_and_modifiers() {
 }
 
 #[test]
+fn explicit_event_property_definitions_are_reflectable() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('test');
+            Object.defineProperty(e,'type',{value:'custom',enumerable:true,writable:true,configurable:true});
+            var hidden = new Event('test');
+            Object.defineProperty(hidden,'type',{value:'custom'});
+            var dispatched = new Event('go');
+            Object.defineProperty(dispatched,'target',{value:'seed',enumerable:true,writable:true,configurable:true});
+            var node = document.createElement('div');
+            node.addEventListener('go',function(){});
+            node.dispatchEvent(dispatched);
+            [
+                e.type,
+                Object.keys(e).includes('type'),
+                e.hasOwnProperty('type'),
+                Object.getOwnPropertyDescriptor(e,'type').value,
+                Object.getOwnPropertyDescriptor(e,'type').enumerable,
+                Object.getOwnPropertyNames(e).includes('type'),
+                hidden.hasOwnProperty('type'),
+                Object.getOwnPropertyNames(hidden).includes('type'),
+                Object.keys(hidden).includes('type'),
+                hidden.bubbles,
+                hidden.hasOwnProperty('bubbles'),
+                Object.getOwnPropertyDescriptor(hidden,'bubbles')===undefined,
+                dispatched.target===node,
+                dispatched.hasOwnProperty('target'),
+                Object.keys(dispatched).includes('target')
+            ].join('|')
+        "#
+        ),
+        "custom|true|true|custom|true|true|true|true|false|false|false|true|true|true|true"
+    );
+}
+
+#[test]
+fn event_subclasses_inherit_interface_initialization() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            class MyMouse extends MouseEvent {}
+            var m = new MyMouse('move',{clientX:42,clientY:17});
+            class MyPointer extends PointerEvent {}
+            var p = new MyPointer('pointermove',{pointerId:7,clientX:35});
+            class MyCustom extends CustomEvent {}
+            var c = new MyCustom('c',{detail:9});
+            [
+                m.x,m.y,m.pageX,m.clientX,m.offsetX,
+                m.getModifierState('Control'),
+                m instanceof MyMouse,m instanceof MouseEvent,
+                p.pointerId,p.x,p instanceof PointerEvent,
+                c.detail,c.bubbles,c.cancelable
+            ].join('|')
+        "#
+        ),
+        "42|17|42|42|42|false|true|true|7|35|true|9|false|false"
+    );
+}
+
+#[test]
+fn frozen_and_sealed_mouse_dispatch_preserves_related_target() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var host = document.createElement('div'), rel = document.createElement('span');
+            document.body.appendChild(host);
+            host.appendChild(rel);
+            host.addEventListener('over',function(){});
+            var frozen = new MouseEvent('over',{relatedTarget:rel,cancelable:true});
+            Object.freeze(frozen);
+            host.dispatchEvent(frozen);
+            var sealed = new MouseEvent('over',{relatedTarget:rel});
+            Object.seal(sealed);
+            host.dispatchEvent(sealed);
+            [
+                Object.isFrozen(frozen),Object.isSealed(frozen),frozen.relatedTarget===rel,
+                Object.isSealed(sealed),Object.isFrozen(sealed),sealed.relatedTarget===rel
+            ].join('|')
+        "#
+        ),
+        "true|true|true|true|false|true"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(

@@ -32,6 +32,7 @@ pub(crate) struct State {
     passive: HashSet<ObjId>,
     events: HashSet<ObjId>,
     fields: HashMap<ObjId, HashSet<String>>,
+    exposed: HashMap<ObjId, HashSet<String>>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -89,6 +90,7 @@ impl State {
         self.signals.retain(|o, _| marked[o.0]);
         self.events.retain(|o| marked[o.0]);
         self.fields.retain(|o, _| marked[o.0]);
+        self.exposed.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -552,7 +554,8 @@ pub(crate) fn dispatch_checked(rt: &mut JsRuntime, id: ObjId, ev: ObjId) -> (boo
         set_event_field(rt, ev, "target", value.clone());
         set_event_field(rt, ev, "srcElement", value);
         if related.is_some() {
-            rt.set_hidden(
+            set_event_field(
+                rt,
                 ev,
                 "relatedTarget",
                 if clear { JsVal::Null } else { rel.clone() },
@@ -593,24 +596,41 @@ fn init(rt: &mut JsRuntime, ev: ObjId, name: &str, bubbles: bool, cancelable: bo
     }
 }
 
-/// Resolve the event interface name from the instance prototype.
+/// Resolve the event interface name through the prototype chain so subclasses
+/// inherit the native base interface defaults and initialization behavior.
 fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
-    let Some(proto) = rt.heap[ev.0].proto else {
-        return "Event";
-    };
-    for name in [
-        "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
-        "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
-        "StorageEvent", "MessageEvent", "Event",
-    ] {
-        if prototype(rt, name) == Some(proto) {
-            return name;
+    let mut proto = rt.heap[ev.0].proto;
+    for _ in 0..32 {
+        let Some(p) = proto else { break; };
+        for name in [
+            "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
+            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
+            "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
+            "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
+            "AnimationEvent", "FormDataEvent", "Event",
+        ] {
+            if prototype(rt, name) == Some(p) {
+                return name;
+            }
         }
+        proto = rt.heap[p.0].proto;
     }
     "Event"
 }
 
 fn set_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str, val: JsVal) {
+    if rt.events.exposed.get(&ev).is_some_and(|keys| keys.contains(key)) {
+        if let Some(slot) = rt.heap[ev.0].props.get_mut(key)
+            && !slot.accessor
+        {
+            slot.value = val;
+            return;
+        }
+        if !rt.heap[ev.0].props.contains_key(key) {
+            rt.set_hidden(ev, key, val);
+        }
+        return;
+    }
     rt.events.fields.entry(ev).or_default().insert(key.to_owned());
     if let Some(slot) = rt.heap[ev.0].props.get_mut(key)
         && !slot.accessor
@@ -622,6 +642,14 @@ fn set_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str, val: JsVal) {
 }
 pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> bool {
     rt.events.fields.get(&ev).is_some_and(|fields| fields.contains(key))
+}
+/// An explicit script definition owns this property now; keep it reflectable
+/// even when internal event updates later touch the same field name.
+pub(crate) fn expose_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str) {
+    if let Some(fields) = rt.events.fields.get_mut(&ev) {
+        fields.remove(key);
+    }
+    rt.events.exposed.entry(ev).or_default().insert(key.to_owned());
 }
 
 /// Initialise WebIDL event fields with their default values so legacy

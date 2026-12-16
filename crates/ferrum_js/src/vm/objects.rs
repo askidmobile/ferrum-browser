@@ -360,6 +360,9 @@ impl JsRuntime {
             self.envs[self.global_env.0].bindings.remove(k);
         }
         self.heap[id.0].put(k, slot);
+        if crate::events::is_event(self, id) {
+            crate::events::expose_event_field(self, id, k);
+        }
         Ok(true)
     }
     fn describe(&mut self, v: &JsVal, k: &str) -> Result<JsVal, JsVal> {
