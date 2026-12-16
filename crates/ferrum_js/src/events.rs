@@ -753,6 +753,9 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             }
         }
     }
+    if matches!(interface, "MouseEvent" | "PointerEvent" | "WheelEvent") {
+        sync_mouse_aliases(rt, ev);
+    }
     Ok(JsVal::Object(ev))
 }
 fn legacy_init(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
@@ -908,36 +911,128 @@ fn event_number_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64,
         Some(other) => rt.number_checked(other),
     }
 }
-fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    legacy_init(rt, this.clone(), args)?;
-    let location = event_number_arg(rt, args, 5)? as u32 as f64;
+fn sync_mouse_aliases(rt: &mut JsRuntime, ev: ObjId) {
+    let cx = match own(rt, ev, "clientX") {
+        JsVal::Number(n) => n,
+        _ => 0.,
+    };
+    let cy = match own(rt, ev, "clientY") {
+        JsVal::Number(n) => n,
+        _ => 0.,
+    };
+    for key in ["pageX", "x", "offsetX"] {
+        set_event_field(rt, ev, key, JsVal::Number(cx));
+    }
+    for key in ["pageY", "y", "offsetY"] {
+        set_event_field(rt, ev, key, JsVal::Number(cy));
+    }
+}
+fn init_ui_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let detail = event_number_arg(rt, args, 4)?;
     if let Some(id) = object(this)
+        && rt.events.events.contains(&id)
         && !rt.events.dispatching.contains(&id)
     {
-        set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-        let key = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "view", view);
+        set_event_field(rt, id, "detail", JsVal::Number(detail));
+    }
+    Ok(JsVal::Undefined)
+}
+fn init_mouse_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let detail = event_number_arg(rt, args, 4)?;
+    let screen_x = event_number_arg(rt, args, 5)?;
+    let screen_y = event_number_arg(rt, args, 6)?;
+    let client_x = event_number_arg(rt, args, 7)?;
+    let client_y = event_number_arg(rt, args, 8)?;
+    let mut modifiers = [false; 4];
+    for (slot, i) in modifiers.iter_mut().zip(9..=12) {
+        *slot = args.get(i).is_some_and(JsVal::to_bool);
+    }
+    let button = event_number_arg(rt, args, 13)?;
+    let related_target = args.get(14).cloned().unwrap_or(JsVal::Null);
+    if let Some(id) = object(this)
+        && rt.events.events.contains(&id)
+        && !rt.events.dispatching.contains(&id)
+    {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "screenX", JsVal::Number(screen_x));
+        set_event_field(rt, id, "screenY", JsVal::Number(screen_y));
+        set_event_field(rt, id, "clientX", JsVal::Number(client_x));
+        set_event_field(rt, id, "clientY", JsVal::Number(client_y));
+        for (key, value) in [
+            ("ctrlKey", modifiers[0]),
+            ("altKey", modifiers[1]),
+            ("shiftKey", modifiers[2]),
+            ("metaKey", modifiers[3]),
+        ] {
+            set_event_field(rt, id, key, JsVal::Bool(value));
+        }
+        set_event_field(rt, id, "button", JsVal::Number(button));
+        set_event_field(rt, id, "relatedTarget", related_target);
+        set_event_field(rt, id, "view", view);
+        set_event_field(rt, id, "detail", JsVal::Number(detail));
+        sync_mouse_aliases(rt, id);
+    }
+    Ok(JsVal::Undefined)
+}
+fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let key = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let location = event_number_arg(rt, args, 5)? as u32 as f64;
+    let mut modifiers = [false; 4];
+    for (slot, i) in modifiers.iter_mut().zip(6..=9) {
+        *slot = args.get(i).is_some_and(JsVal::to_bool);
+    }
+    if let Some(id) = object(this)
+        && rt.events.events.contains(&id)
+        && !rt.events.dispatching.contains(&id)
+    {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "view", view);
         set_event_field(rt, id, "key", JsVal::str(key));
         set_event_field(rt, id, "location", JsVal::Number(location));
-        for (i, key) in [
-            (6, "ctrlKey"), (7, "altKey"), (8, "shiftKey"), (9, "metaKey"),
+        for (key, value) in [
+            ("ctrlKey", modifiers[0]),
+            ("altKey", modifiers[1]),
+            ("shiftKey", modifiers[2]),
+            ("metaKey", modifiers[3]),
         ] {
-            set_event_field(rt, id, key, JsVal::Bool(args.get(i).is_some_and(JsVal::to_bool)));
+            set_event_field(rt, id, key, JsVal::Bool(value));
         }
     }
     Ok(JsVal::Undefined)
 }
 fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    legacy_init(rt, this.clone(), args)?;
+    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let data = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let origin = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let last_event_id = args.get(5).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let source = args.get(6).cloned().unwrap_or(JsVal::Null);
+    let ports = args.get(7).cloned().unwrap_or(JsVal::Null);
     if let Some(id) = object(this)
+        && rt.events.events.contains(&id)
         && !rt.events.dispatching.contains(&id)
     {
-        set_event_field(rt, id, "data", args.get(3).cloned().unwrap_or(JsVal::Null));
-        let origin = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "data", data);
         set_event_field(rt, id, "origin", JsVal::str(origin));
-        let last = args.get(5).map(|v| rt.val_to_string(v)).unwrap_or_default();
-        set_event_field(rt, id, "lastEventId", JsVal::str(last));
-        set_event_field(rt, id, "source", args.get(6).cloned().unwrap_or(JsVal::Null));
-        set_event_field(rt, id, "ports", args.get(7).cloned().unwrap_or(JsVal::Null));
+        set_event_field(rt, id, "lastEventId", JsVal::str(last_event_id));
+        set_event_field(rt, id, "source", source);
+        set_event_field(rt, id, "ports", ports);
     }
     Ok(JsVal::Undefined)
 }
@@ -1092,21 +1187,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             });
         } else if name == "UIEvent" {
             rt.set_prop_raw(proto, "detail", JsVal::Number(0.));
-            rt.set_native_method(proto, "initUIEvent", |rt, this, args| {
-                legacy_init(rt, this.clone(), args)?;
-                if let Some(id) = object(this)
-                    && !rt.events.dispatching.contains(&id)
-                {
-                    set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-                    set_event_field(
-                        rt,
-                        id,
-                        "detail",
-                        args.get(4).cloned().unwrap_or(JsVal::Number(0.)),
-                    );
-                }
-                Ok(JsVal::Undefined)
-            });
+            rt.set_native_method(proto, "initUIEvent", init_ui_event);
         }
         if matches!(name, "MouseEvent" | "KeyboardEvent") {
             rt.set_native_method(proto, "getModifierState", |rt, this, args| {
@@ -1125,31 +1206,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             });
         }
         if name == "MouseEvent" {
-            rt.set_native_method(proto, "initMouseEvent", |rt, this, args| {
-                legacy_init(rt, this.clone(), args)?;
-                if let Some(id) = object(this)
-                    && !rt.events.dispatching.contains(&id)
-                {
-                    for (i, key) in [
-                        (5, "screenX"), (6, "screenY"), (7, "clientX"), (8, "clientY"),
-                    ] {
-                        let v = event_number_arg(rt, args, i)?;
-                        set_event_field(rt, id, key, JsVal::Number(v));
-                    }
-                    for (i, key) in [
-                        (9, "ctrlKey"), (10, "altKey"), (11, "shiftKey"), (12, "metaKey"),
-                    ] {
-                        set_event_field(rt, id, key, JsVal::Bool(args.get(i).is_some_and(JsVal::to_bool)));
-                    }
-                    let button = event_number_arg(rt, args, 13)?;
-                    set_event_field(rt, id, "button", JsVal::Number(button));
-                    set_event_field(rt, id, "relatedTarget", args.get(14).cloned().unwrap_or(JsVal::Null));
-                    set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-                    let detail = event_number_arg(rt, args, 4)?;
-                    set_event_field(rt, id, "detail", JsVal::Number(detail));
-                }
-                Ok(JsVal::Undefined)
-            });
+            rt.set_native_method(proto, "initMouseEvent", init_mouse_event);
         }
     }
     normalize_event_members(rt);
