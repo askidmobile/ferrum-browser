@@ -150,15 +150,24 @@ fn legacy_initializers_convert_arguments_and_modifiers() {
             try{badu.initUIEvent('u',true,true,null,{valueOf:function(){throw new RangeError('detail')}})}
             catch(e){blockedu=e instanceof RangeError}
             try{document.body.dispatchEvent(badu)}catch(e){dispu=e.name}
+            var badm=document.createEvent('MessageEvent'), blockedm=false, dispm='';
+            try{badm.initMessageEvent('m',true,true,1,{toString:function(){throw new RangeError('origin')}})}
+            catch(e){blockedm=e instanceof RangeError}
+            try{document.body.dispatchEvent(badm)}catch(e){dispm=e.name}
+            var badk2=document.createEvent('KeyboardEvent'), blockedk2=false, dispk2='';
+            try{badk2.initKeyboardEvent('keydown',true,true,null,{toString:function(){throw new RangeError('key')}})}
+            catch(e){blockedk2=e instanceof RangeError}
+            try{document.body.dispatchEvent(badk2)}catch(e){dispk2=e.name}
             [
                 threw,ke.ctrlKey,ke.altKey,ke.shiftKey,ke.metaKey,ke.getModifierState('Control'),
                 m.x,m.y,m.pageX,m.pageY,m.offsetX,m.offsetY,
                 m2.x,m2.y,m2.pageX,m2.offsetX,
-                blocked,bad.type,disp,blockedk,badk.type,dispk,blockedu,badu.type,dispu
+                blocked,bad.type,disp,blockedk,badk.type,dispk,blockedu,badu.type,dispu,
+                blockedm,badm.type,dispm,blockedk2,badk2.type,dispk2
             ].join('|')
         "#
         ),
-        "true|true|false|true|true|true|42|17|42|17|42|17|42|17|42|42|true||InvalidStateError|true||InvalidStateError|true||InvalidStateError"
+        "true|true|false|true|true|true|42|17|42|17|42|17|42|17|42|42|true||InvalidStateError|true||InvalidStateError|true||InvalidStateError|true||InvalidStateError|true||InvalidStateError"
     );
 }
 
