@@ -1,0 +1,119 @@
+//! WebIDL surface expected by browser environment probes (BotGuard, page feature tests).
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_net::{HttpClient, Url};
+
+fn runtime() -> JsRuntime {
+    JsRuntime::new(
+        parse_html("<!doctype html><div id='host'></div>"),
+        Url::parse("https://event.test/").unwrap(),
+        HttpClient::new(),
+    )
+}
+
+fn eval(rt: &mut JsRuntime, script: &str) -> String {
+    let value = rt.eval_script(script).unwrap();
+    rt.val_to_string(&value)
+}
+
+#[test]
+fn legacy_mouse_event_defaults_and_enumeration() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e=document.createEvent('MouseEvents');
+            var fi=[]; for(var k in e) fi.push(k);
+            [
+                Object.keys(e).join(','),
+                Object.getOwnPropertyNames(e).join(','),
+                [e.metaKey,e.altKey,e.ctrlKey,e.shiftKey,e.button,e.buttons,
+                 e.clientX,e.clientY,e.pageX,e.relatedTarget,e.isTrusted].join('|'),
+                fi.length,
+                fi.slice(0,12).join(','),
+                fi.indexOf('constructor'),
+                fi.indexOf('NONE'),
+                Object.prototype.toString.call(e),
+                Object.prototype.hasOwnProperty.call(e,'isTrusted'),
+                Object.prototype.hasOwnProperty.call(e,'type'),
+                Object.getOwnPropertyDescriptor(e,'type')===undefined
+            ].join(';')
+        "#
+        ),
+        "isTrusted;isTrusted;false|false|false|false|0|0|0|0|0||false;53;\
+         isTrusted,screenX,screenY,clientX,clientY,ctrlKey,shiftKey,altKey,metaKey,button,buttons,relatedTarget;\
+         -1;44;[object MouseEvent];true;false;true"
+    );
+}
+
+#[test]
+fn event_prototypes_expose_webidl_enumerable_members() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            [
+                Object.keys(MouseEvent.prototype).length,
+                Object.keys(MouseEvent.prototype).slice(0,4).join(','),
+                Object.keys(MouseEvent.prototype).slice(-2).join(','),
+                Object.keys(UIEvent.prototype).join(','),
+                Object.keys(Event.prototype).length,
+                Object.prototype.propertyIsEnumerable.call(Event.prototype,'constructor'),
+                typeof document.createEvent('MouseEvents').getModifierState,
+                typeof document.createEvent('KeyboardEvent').initKeyboardEvent,
+                Object.prototype.toString.call(document.createEvent('Event'))
+            ].join(';')
+        "#
+        ),
+        "25;screenX,screenY,clientX,clientY;getModifierState,initMouseEvent;\
+         view,detail,sourceCapabilities,which,initUIEvent,pseudoTarget;21;false;function;function;[object Event]"
+    );
+}
+
+#[test]
+fn dom_interfaces_and_style_properties_match_webidl_surface() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var s=document.createElement('div').style;
+            [
+                Object.prototype.toString.call(window),
+                Object.prototype.toString.call(document.createElement('img')),
+                s.vectorEffect,
+                s.positionAnchor,
+                s.webkitLineClamp,
+                CSS.supports('-webkit-line-clamp','2')
+            ].join(';')
+        "#
+        ),
+        "[object Window];[object HTMLImageElement];;;;true"
+    );
+}
+
+#[test]
+fn media_brand_checks_and_v8_error_messages() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var brand='no', read='', write='', del='', radix='';
+            try{HTMLMediaElement.prototype.canPlayType.call({},'video/mp4')}
+            catch(e){brand=(e instanceof TypeError)&&/Illegal invocation/.test(e.message)}
+            try{null.x}catch(e){read=e.message}
+            try{(undefined).x=1}catch(e){write=e.message}
+            try{delete null.x}catch(e){del=e.message}
+            try{(1).toString(0)}catch(e){radix=e.message}
+            [brand,read,write,del,radix].join('|')
+        "#
+        ),
+        "true|Cannot read properties of null (reading 'x')|\
+         Cannot set properties of undefined (setting 'x')|\
+         Cannot convert undefined or null to object|\
+         toString() radix argument must be between 2 and 36"
+    );
+}

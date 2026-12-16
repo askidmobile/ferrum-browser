@@ -369,182 +369,209 @@ fn push_console(rt: &mut JsRuntime, level: LogLevel, args: &[JsVal]) {
     });
 }
 
+/// CSS properties exposed as WebIDL attributes on CSSStyleDeclaration.
+/// Chromium returns an empty string for recognised names even when unset.
+const CSS_PROPERTIES: &[&str] = &[
+    "accent-color", "additive-symbols", "align-content", "align-items",
+    "align-self", "alignment-baseline", "all", "anchor-name",
+    "anchor-scope", "animation", "animation-composition", "animation-delay",
+    "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
+    "animation-name", "animation-play-state", "animation-range", "animation-range-end",
+    "animation-range-start", "animation-timeline", "animation-timing-function", "animation-trigger",
+    "app-region", "appearance", "ascent-override", "aspect-ratio",
+    "backdrop-filter", "backface-visibility", "background", "background-attachment",
+    "background-blend-mode", "background-clip", "background-color", "background-image",
+    "background-origin", "background-position", "background-position-x", "background-position-y",
+    "background-repeat", "background-size", "base-palette", "baseline-shift",
+    "baseline-source", "block-size", "border", "border-block",
+    "border-block-color", "border-block-end", "border-block-end-color", "border-block-end-style",
+    "border-block-end-width", "border-block-start", "border-block-start-color", "border-block-start-style",
+    "border-block-start-width", "border-block-style", "border-block-width", "border-bottom",
+    "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style",
+    "border-bottom-width", "border-collapse", "border-color", "border-end-end-radius",
+    "border-end-start-radius", "border-image", "border-image-outset", "border-image-repeat",
+    "border-image-slice", "border-image-source", "border-image-width", "border-inline",
+    "border-inline-color", "border-inline-end", "border-inline-end-color", "border-inline-end-style",
+    "border-inline-end-width", "border-inline-start", "border-inline-start-color", "border-inline-start-style",
+    "border-inline-start-width", "border-inline-style", "border-inline-width", "border-left",
+    "border-left-color", "border-left-style", "border-left-width", "border-radius",
+    "border-right", "border-right-color", "border-right-style", "border-right-width",
+    "border-shape", "border-spacing", "border-start-end-radius", "border-start-start-radius",
+    "border-style", "border-top", "border-top-color", "border-top-left-radius",
+    "border-top-right-radius", "border-top-style", "border-top-width", "border-width",
+    "bottom", "box-decoration-break", "box-shadow", "box-sizing",
+    "break-after", "break-before", "break-inside", "buffered-rendering",
+    "caption-side", "caret-animation", "caret-color", "caret-shape",
+    "clear", "clip", "clip-path", "clip-rule",
+    "color", "color-interpolation", "color-interpolation-filters", "color-rendering",
+    "color-scheme", "column-count", "column-fill", "column-gap",
+    "column-height", "column-rule", "column-rule-break", "column-rule-color",
+    "column-rule-inset", "column-rule-inset-cap", "column-rule-inset-cap-end", "column-rule-inset-cap-start",
+    "column-rule-inset-end", "column-rule-inset-junction", "column-rule-inset-junction-end", "column-rule-inset-junction-start",
+    "column-rule-inset-start", "column-rule-style", "column-rule-visibility-items", "column-rule-width",
+    "column-span", "column-width", "column-wrap", "columns",
+    "contain", "contain-intrinsic-block-size", "contain-intrinsic-height", "contain-intrinsic-inline-size",
+    "contain-intrinsic-size", "contain-intrinsic-width", "container", "container-name",
+    "container-type", "content", "content-visibility", "corner-block-end-shape",
+    "corner-block-start-shape", "corner-bottom-left-shape", "corner-bottom-right-shape", "corner-bottom-shape",
+    "corner-end-end-shape", "corner-end-start-shape", "corner-inline-end-shape", "corner-inline-start-shape",
+    "corner-left-shape", "corner-right-shape", "corner-shape", "corner-start-end-shape",
+    "corner-start-start-shape", "corner-top-left-shape", "corner-top-right-shape", "corner-top-shape",
+    "counter-increment", "counter-reset", "counter-set", "cursor",
+    "cx", "cy", "d", "descent-override",
+    "direction", "display", "dominant-baseline", "dynamic-range-limit",
+    "empty-cells", "fallback", "field-sizing", "fill",
+    "fill-opacity", "fill-rule", "filter", "flex",
+    "flex-basis", "flex-direction", "flex-flow", "flex-grow",
+    "flex-line-count", "flex-shrink", "flex-wrap", "float",
+    "flood-color", "flood-opacity", "font", "font-display",
+    "font-family", "font-feature-settings", "font-kerning", "font-language-override",
+    "font-optical-sizing", "font-palette", "font-size", "font-size-adjust",
+    "font-stretch", "font-style", "font-synthesis", "font-synthesis-small-caps",
+    "font-synthesis-style", "font-synthesis-weight", "font-variant", "font-variant-alternates",
+    "font-variant-caps", "font-variant-east-asian", "font-variant-emoji", "font-variant-ligatures",
+    "font-variant-numeric", "font-variant-position", "font-variation-settings", "font-weight",
+    "forced-color-adjust", "frame-sizing", "gap", "grid",
+    "grid-area", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
+    "grid-column", "grid-column-end", "grid-column-gap", "grid-column-start",
+    "grid-gap", "grid-row", "grid-row-end", "grid-row-gap",
+    "grid-row-start", "grid-template", "grid-template-areas", "grid-template-columns",
+    "grid-template-rows", "height", "hyphenate-character", "hyphenate-limit-chars",
+    "hyphens", "image-orientation", "image-rendering", "inherits",
+    "initial-letter", "initial-value", "inline-size", "inset",
+    "inset-block", "inset-block-end", "inset-block-start", "inset-inline",
+    "inset-inline-end", "inset-inline-start", "interactivity", "interest-delay",
+    "interest-delay-end", "interest-delay-start", "interpolate-size", "isolation",
+    "justify-content", "justify-items", "justify-self", "left",
+    "letter-spacing", "lighting-color", "line-break", "line-gap-override",
+    "line-height", "list-style", "list-style-image", "list-style-position",
+    "list-style-type", "margin", "margin-block", "margin-block-end",
+    "margin-block-start", "margin-bottom", "margin-inline", "margin-inline-end",
+    "margin-inline-start", "margin-left", "margin-right", "margin-top",
+    "margin-trim", "marker", "marker-end", "marker-mid",
+    "marker-start", "mask", "mask-clip", "mask-composite",
+    "mask-image", "mask-mode", "mask-origin", "mask-position",
+    "mask-repeat", "mask-size", "mask-type", "math-depth",
+    "math-shift", "math-style", "max-block-size", "max-height",
+    "max-inline-size", "max-width", "min-block-size", "min-height",
+    "min-inline-size", "min-width", "mix-blend-mode", "navigation",
+    "negative", "object-fit", "object-position", "object-view-box",
+    "offset", "offset-anchor", "offset-distance", "offset-path",
+    "offset-position", "offset-rotate", "opacity", "order",
+    "orphans", "outline", "outline-color", "outline-offset",
+    "outline-style", "outline-width", "overflow", "overflow-anchor",
+    "overflow-block", "overflow-clip-margin", "overflow-inline", "overflow-wrap",
+    "overflow-x", "overflow-y", "overlay", "override-colors",
+    "overscroll-behavior", "overscroll-behavior-block", "overscroll-behavior-inline", "overscroll-behavior-x",
+    "overscroll-behavior-y", "pad", "padding", "padding-block",
+    "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline",
+    "padding-inline-end", "padding-inline-start", "padding-left", "padding-right",
+    "padding-top", "page", "page-break-after", "page-break-before",
+    "page-break-inside", "page-margin-safety", "page-orientation", "paint-order",
+    "perspective", "perspective-origin", "place-content", "place-items",
+    "place-self", "pointer-events", "position", "position-anchor",
+    "position-area", "position-try", "position-try-fallbacks", "position-try-order",
+    "position-visibility", "prefix", "print-color-adjust", "quotes",
+    "r", "range", "reading-flow", "reading-order",
+    "resize", "result", "right", "rotate",
+    "row-gap", "row-rule", "row-rule-break", "row-rule-color",
+    "row-rule-inset", "row-rule-inset-cap", "row-rule-inset-cap-end", "row-rule-inset-cap-start",
+    "row-rule-inset-end", "row-rule-inset-junction", "row-rule-inset-junction-end", "row-rule-inset-junction-start",
+    "row-rule-inset-start", "row-rule-style", "row-rule-visibility-items", "row-rule-width",
+    "ruby-align", "ruby-overhang", "ruby-position", "rule",
+    "rule-break", "rule-color", "rule-inset", "rule-inset-cap",
+    "rule-inset-end", "rule-inset-junction", "rule-inset-start", "rule-overlap",
+    "rule-style", "rule-visibility-items", "rule-width", "rx",
+    "ry", "scale", "scroll-axis-lock", "scroll-behavior",
+    "scroll-initial-target", "scroll-margin", "scroll-margin-block", "scroll-margin-block-end",
+    "scroll-margin-block-start", "scroll-margin-bottom", "scroll-margin-inline", "scroll-margin-inline-end",
+    "scroll-margin-inline-start", "scroll-margin-left", "scroll-margin-right", "scroll-margin-top",
+    "scroll-marker-group", "scroll-padding", "scroll-padding-block", "scroll-padding-block-end",
+    "scroll-padding-block-start", "scroll-padding-bottom", "scroll-padding-inline", "scroll-padding-inline-end",
+    "scroll-padding-inline-start", "scroll-padding-left", "scroll-padding-right", "scroll-padding-top",
+    "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scroll-target-group",
+    "scroll-timeline", "scroll-timeline-axis", "scroll-timeline-name", "scrollbar-color",
+    "scrollbar-gutter", "scrollbar-width", "shape-image-threshold", "shape-margin",
+    "shape-outside", "shape-rendering", "size", "size-adjust",
+    "speak", "speak-as", "src", "stop-color",
+    "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset",
+    "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
+    "stroke-width", "suffix", "symbols", "syntax",
+    "system", "tab-size", "table-layout", "text-align",
+    "text-align-last", "text-anchor", "text-autospace", "text-box",
+    "text-box-edge", "text-box-trim", "text-combine-upright", "text-decoration",
+    "text-decoration-color", "text-decoration-inset", "text-decoration-line", "text-decoration-skip-ink",
+    "text-decoration-style", "text-decoration-thickness", "text-emphasis", "text-emphasis-color",
+    "text-emphasis-position", "text-emphasis-style", "text-fit", "text-indent",
+    "text-justify", "text-orientation", "text-overflow", "text-rendering",
+    "text-shadow", "text-size-adjust", "text-spacing-trim", "text-transform",
+    "text-underline-offset", "text-underline-position", "text-wrap", "text-wrap-mode",
+    "text-wrap-style", "timeline-scope", "timeline-trigger", "timeline-trigger-activation-range",
+    "timeline-trigger-activation-range-end", "timeline-trigger-activation-range-start", "timeline-trigger-active-range", "timeline-trigger-active-range-end",
+    "timeline-trigger-active-range-start", "timeline-trigger-name", "timeline-trigger-source", "top",
+    "touch-action", "transform", "transform-box", "transform-origin",
+    "transform-style", "transition", "transition-behavior", "transition-delay",
+    "transition-duration", "transition-property", "transition-timing-function", "translate",
+    "trigger-scope", "types", "unicode-bidi", "unicode-range",
+    "user-select", "vector-effect", "vertical-align", "view-timeline",
+    "view-timeline-axis", "view-timeline-inset", "view-timeline-name", "view-transition-class",
+    "view-transition-group", "view-transition-name", "view-transition-scope", "visibility",
+    "webkit-align-content", "webkit-align-items", "webkit-align-self", "webkit-animation",
+    "webkit-animation-delay", "webkit-animation-direction", "webkit-animation-duration", "webkit-animation-fill-mode",
+    "webkit-animation-iteration-count", "webkit-animation-name", "webkit-animation-play-state", "webkit-animation-timing-function",
+    "webkit-app-region", "webkit-appearance", "webkit-backface-visibility", "webkit-background-clip",
+    "webkit-background-origin", "webkit-background-size", "webkit-border-after", "webkit-border-after-color",
+    "webkit-border-after-style", "webkit-border-after-width", "webkit-border-before", "webkit-border-before-color",
+    "webkit-border-before-style", "webkit-border-before-width", "webkit-border-bottom-left-radius", "webkit-border-bottom-right-radius",
+    "webkit-border-end", "webkit-border-end-color", "webkit-border-end-style", "webkit-border-end-width",
+    "webkit-border-horizontal-spacing", "webkit-border-image", "webkit-border-radius", "webkit-border-start",
+    "webkit-border-start-color", "webkit-border-start-style", "webkit-border-start-width", "webkit-border-top-left-radius",
+    "webkit-border-top-right-radius", "webkit-border-vertical-spacing", "webkit-box-align", "webkit-box-decoration-break",
+    "webkit-box-direction", "webkit-box-flex", "webkit-box-ordinal-group", "webkit-box-orient",
+    "webkit-box-pack", "webkit-box-reflect", "webkit-box-shadow", "webkit-box-sizing",
+    "webkit-clip-path", "webkit-column-break-after", "webkit-column-break-before", "webkit-column-break-inside",
+    "webkit-column-count", "webkit-column-gap", "webkit-column-rule", "webkit-column-rule-color",
+    "webkit-column-rule-style", "webkit-column-rule-width", "webkit-column-span", "webkit-column-width",
+    "webkit-columns", "webkit-filter", "webkit-flex", "webkit-flex-basis",
+    "webkit-flex-direction", "webkit-flex-flow", "webkit-flex-grow", "webkit-flex-shrink",
+    "webkit-flex-wrap", "webkit-font-feature-settings", "webkit-font-smoothing", "webkit-hyphenate-character",
+    "webkit-justify-content", "webkit-line-break", "webkit-line-clamp", "webkit-locale",
+    "webkit-logical-height", "webkit-logical-width", "webkit-margin-after", "webkit-margin-before",
+    "webkit-margin-end", "webkit-margin-start", "webkit-mask", "webkit-mask-box-image",
+    "webkit-mask-box-image-outset", "webkit-mask-box-image-repeat", "webkit-mask-box-image-slice", "webkit-mask-box-image-source",
+    "webkit-mask-box-image-width", "webkit-mask-clip", "webkit-mask-composite", "webkit-mask-image",
+    "webkit-mask-origin", "webkit-mask-position", "webkit-mask-position-x", "webkit-mask-position-y",
+    "webkit-mask-repeat", "webkit-mask-size", "webkit-max-logical-height", "webkit-max-logical-width",
+    "webkit-min-logical-height", "webkit-min-logical-width", "webkit-opacity", "webkit-order",
+    "webkit-padding-after", "webkit-padding-before", "webkit-padding-end", "webkit-padding-start",
+    "webkit-perspective", "webkit-perspective-origin", "webkit-perspective-origin-x", "webkit-perspective-origin-y",
+    "webkit-print-color-adjust", "webkit-rtl-ordering", "webkit-ruby-position", "webkit-shape-image-threshold",
+    "webkit-shape-margin", "webkit-shape-outside", "webkit-tap-highlight-color", "webkit-text-combine",
+    "webkit-text-decorations-in-effect", "webkit-text-emphasis", "webkit-text-emphasis-color", "webkit-text-emphasis-position",
+    "webkit-text-emphasis-style", "webkit-text-fill-color", "webkit-text-orientation", "webkit-text-security",
+    "webkit-text-size-adjust", "webkit-text-stroke", "webkit-text-stroke-color", "webkit-text-stroke-width",
+    "webkit-transform", "webkit-transform-origin", "webkit-transform-origin-x", "webkit-transform-origin-y",
+    "webkit-transform-origin-z", "webkit-transform-style", "webkit-transition", "webkit-transition-delay",
+    "webkit-transition-duration", "webkit-transition-property", "webkit-transition-timing-function", "webkit-user-drag",
+    "webkit-user-modify", "webkit-user-select", "webkit-writing-mode", "white-space",
+    "white-space-collapse", "widows", "width", "will-change",
+    "window-drag", "word-break", "word-spacing", "word-wrap",
+    "writing-mode", "x", "y", "z-index",
+    "zoom",
+];
+
 /// Honest `CSS.supports(property, value)` & `prop in element.style` check against Ferrum's CSS engine.
 pub fn is_supported_css_prop(prop: &str) -> bool {
     let raw = prop.trim();
-    if raw.is_empty() || raw.starts_with("webkit") || raw.starts_with("moz") || raw.starts_with("ms") || raw.starts_with("o") && raw.len() > 1 && raw.as_bytes()[1].is_ascii_uppercase() {
+    if raw.is_empty() {
         return false;
     }
     let p = camel_to_kebab(raw).to_ascii_lowercase();
     if p.starts_with("--") {
         return true;
     }
-    matches!(
-        p.as_str(),
-        "display"
-            | "position"
-            | "top"
-            | "right"
-            | "bottom"
-            | "left"
-            | "inset"
-            | "inset-inline-start"
-            | "inset-inline-end"
-            | "inset-block-start"
-            | "inset-block-end"
-            | "z-index"
-            | "float"
-            | "clear"
-            | "width"
-            | "min-width"
-            | "max-width"
-            | "height"
-            | "min-height"
-            | "max-height"
-            | "aspect-ratio"
-            | "inset-inline"
-            | "inset-block"
-            | "box-sizing"
-            | "margin"
-            | "margin-top"
-            | "margin-right"
-            | "margin-bottom"
-            | "margin-left"
-            | "margin-inline"
-            | "margin-block"
-            | "padding"
-            | "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "padding-inline"
-            | "padding-block"
-            | "border"
-            | "border-top"
-            | "border-right"
-            | "border-bottom"
-            | "border-left"
-            | "border-width"
-            | "border-top-width"
-            | "border-right-width"
-            | "border-bottom-width"
-            | "border-left-width"
-            | "border-style"
-            | "border-color"
-            | "border-top-color"
-            | "border-right-color"
-            | "border-bottom-color"
-            | "border-left-color"
-            | "border-radius"
-            | "border-top-left-radius"
-            | "border-top-right-radius"
-            | "border-bottom-right-radius"
-            | "border-bottom-left-radius"
-            | "border-collapse"
-            | "border-spacing"
-            | "color"
-            | "color-scheme"
-            | "background"
-            | "background-color"
-            | "background-image"
-            | "background-repeat"
-            | "background-position"
-            | "background-position-x"
-            | "background-position-y"
-            | "background-size"
-            | "background-attachment"
-            | "background-clip"
-            | "-webkit-background-clip"
-            | "mask"
-            | "mask-image"
-            | "-webkit-mask"
-            | "-webkit-mask-image"
-            | "filter"
-            | "-webkit-filter"
-            | "appearance"
-            | "-webkit-appearance"
-            | "-moz-appearance"
-            | "pointer-events"
-            | "outline"
-            | "outline-offset"
-            | "object-fit"
-            | "object-position"
-            | "isolation"
-            | "will-change"
-            | "text-overflow"
-            | "line-clamp"
-            | "-webkit-line-clamp"
-            | "fill"
-            | "stroke"
-            | "transform-origin"
-            | "animation"
-            | "transition"
-            | "box-shadow"
-            | "text-shadow"
-            | "opacity"
-            | "visibility"
-            | "overflow"
-            | "overflow-x"
-            | "overflow-y"
-            | "font"
-            | "font-family"
-            | "font-size"
-            | "font-weight"
-            | "font-style"
-            | "line-height"
-            | "letter-spacing"
-            | "text-align"
-            | "text-decoration"
-            | "text-transform"
-            | "white-space"
-            | "vertical-align"
-            | "list-style"
-            | "list-style-type"
-            | "cursor"
-            | "content"
-            | "transform"
-            | "flex"
-            | "container"
-            | "container-name"
-            | "container-type"
-            | "flex-direction"
-            | "flex-wrap"
-            | "flex-grow"
-            | "flex-shrink"
-            | "flex-basis"
-            | "justify-content"
-            | "align-content"
-            | "place-content"
-            | "place-items"
-            | "place-self"
-            | "justify-items"
-            | "justify-self"
-            | "order"
-            | "flex-flow"
-            | "align-items"
-            | "align-self"
-            | "gap"
-            | "row-gap"
-            | "column-gap"
-            | "grid"
-            | "grid-template"
-            | "grid-template-columns"
-            | "grid-template-rows"
-            | "grid-template-areas"
-            | "grid-auto-flow"
-            | "grid-auto-rows"
-            | "grid-auto-columns"
-            | "grid-area"
-            | "grid-column"
-            | "grid-column-start"
-            | "grid-column-end"
-            | "grid-row"
-            | "grid-row-start"
-            | "grid-row-end"
-            | "grid-gap"
-            | "grid-row-gap"
-            | "grid-column-gap"
-    )
+    let p = p.strip_prefix('-').unwrap_or(&p);
+    CSS_PROPERTIES.binary_search(&p).is_ok() || p == "moz-appearance"
 }
 
 fn css_supports_prop_val(prop: &str, val: &str) -> bool {
@@ -627,12 +654,38 @@ fn make_mime_type_list(rt: &mut JsRuntime) -> Vec<JsVal> {
 fn resolved(rt: &mut JsRuntime, value: JsVal) -> JsVal {
     JsVal::Object(rt.create_promise(PromiseState::Fulfilled(value)))
 }
+fn native_getter_enum(
+    rt: &mut JsRuntime,
+    proto: ObjId,
+    key: &str,
+    name: &'static str,
+    f: crate::value::NativeFn,
+) {
+    let getter = rt.alloc_native_fn(name, f);
+    rt.heap[getter.0].constructible = false;
+    rt.heap[proto.0].accessor(key, getter, true, true);
+}
+fn navigator_brand(rt: &JsRuntime, this: &JsVal) -> bool {
+    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.navigator") == Some(id))
+}
 
 fn install_navigator(rt: &mut JsRuntime) {
     let class = if rt.workers.dedicated() { "WorkerNavigator" } else { "Navigator" };
     let (_, proto) = crate::channels::interface(rt, class,
         |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")), false);
+    let (_, permissions_proto) = crate::channels::interface(rt, "Permissions",
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")), false);
+    let permissions = rt.alloc_obj(Some(permissions_proto), ObjectKind::Ordinary);
+    rt.dom_interfaces.insert("@nav.permissions", permissions);
+    rt.set_native_method(permissions_proto, "query", |rt, _this, _args| {
+        let o = rt.alloc_plain_obj();
+        rt.set_prop_raw(o, "state", JsVal::str("prompt"));
+        rt.set_prop_raw(o, "onchange", JsVal::Null);
+        event_target_stub(rt, o);
+        Ok(resolved(rt, JsVal::Object(o)))
+    });
     let nav = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+    rt.dom_interfaces.insert("@nav.navigator", nav);
     rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
     rt.set_prop_raw(nav, "language", JsVal::str("ru-RU"));
     let langs = rt.alloc_array(vec![
@@ -655,7 +708,12 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_prop_raw(nav, "onLine", JsVal::Bool(true));
     rt.set_prop_raw(nav, "appCodeName", JsVal::str("Mozilla"));
     rt.set_prop_raw(nav, "productSub", JsVal::str("20030107"));
-    rt.set_prop_raw(nav, "webdriver", JsVal::Bool(false));
+    native_getter_enum(rt, proto, "webdriver", "get webdriver", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Bool(false))
+    });
     rt.set_prop_raw(nav, "doNotTrack", JsVal::Null);
     rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(true));
     rt.set_prop_raw(nav, "globalPrivacyControl", JsVal::Bool(false));
@@ -709,7 +767,16 @@ fn install_navigator(rt: &mut JsRuntime) {
     }
     rt.set_native_method(mime_arr, "item", |rt, this, args| collection_item(rt, &this, args));
     rt.set_native_method(mime_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "type"));
-    rt.set_prop_raw(nav, "mimeTypes", JsVal::Object(mime_arr));
+    rt.dom_interfaces.insert("@nav.mimeTypes", mime_arr);
+    native_getter_enum(rt, proto, "mimeTypes", "get mimeTypes", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        match rt.dom_interfaces.get("@nav.mimeTypes").copied() {
+            Some(id) => Ok(JsVal::Object(id)),
+            None => Err(rt.throw_str("TypeError: Illegal invocation")),
+        }
+    });
     let plugin_names = [
         "PDF Viewer",
         "Chrome PDF Viewer",
@@ -740,7 +807,16 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_native_method(plug_arr, "item", |rt, this, args| collection_item(rt, &this, args));
     rt.set_native_method(plug_arr, "namedItem", |rt, this, args| collection_named_item(rt, &this, args, "name"));
     rt.set_native_method(plug_arr, "refresh", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_prop_raw(nav, "plugins", JsVal::Object(plug_arr));
+    rt.dom_interfaces.insert("@nav.plugins", plug_arr);
+    native_getter_enum(rt, proto, "plugins", "get plugins", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        match rt.dom_interfaces.get("@nav.plugins").copied() {
+            Some(id) => Ok(JsVal::Object(id)),
+            None => Err(rt.throw_str("TypeError: Illegal invocation")),
+        }
+    });
     let conn = rt.alloc_plain_obj();
     rt.set_prop_raw(conn, "effectiveType", JsVal::str("4g"));
     rt.set_prop_raw(conn, "rtt", JsVal::Number(100.0));
@@ -803,15 +879,15 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_native_method(creds, "create", |rt, _, _| Ok(resolved(rt, JsVal::Null)));
     rt.set_native_method(creds, "preventSilentAccess", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_prop_raw(nav, "credentials", JsVal::Object(creds));
-    let perms = rt.alloc_plain_obj();
-    rt.set_native_method(perms, "query", |rt, _, _| {
-        let o = rt.alloc_plain_obj();
-        rt.set_prop_raw(o, "state", JsVal::str("prompt"));
-        rt.set_prop_raw(o, "onchange", JsVal::Null);
-        event_target_stub(rt, o);
-        Ok(resolved(rt, JsVal::Object(o)))
+    native_getter_enum(rt, proto, "permissions", "get permissions", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        match rt.dom_interfaces.get("@nav.permissions").copied() {
+            Some(id) => Ok(JsVal::Object(id)),
+            None => Err(rt.throw_str("TypeError: Illegal invocation")),
+        }
     });
-    rt.set_prop_raw(nav, "permissions", JsVal::Object(perms));
     let clipboard = rt.alloc_plain_obj();
     rt.set_native_method(clipboard, "readText", |rt, _, _| Ok(resolved(rt, JsVal::str(""))));
     rt.set_native_method(clipboard, "writeText", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));

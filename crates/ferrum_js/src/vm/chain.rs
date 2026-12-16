@@ -99,7 +99,10 @@ impl JsRuntime {
                         return Ok(None);
                     }
                     let idx_val = self.eval_expr(index, env, this)?;
-                    let key = self.reference_key(&val, idx_val)?;
+                    if val.is_nullish() && delete && is_last {
+                        return Err(self.throw_str("TypeError: Cannot convert undefined or null to object"));
+                    }
+                    let key = self.reference_key(&val, idx_val, false)?;
                     if delete && is_last {
                         if let JsVal::Object(id) = val {
                             let del = self.delete_reference(env, id, &key)?;
