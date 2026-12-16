@@ -123,6 +123,9 @@ impl JsRuntime {
     }
     pub(super) fn checked_delete(&mut self, id: ObjId, key: &str) -> ResultOf<bool> {
         let Some((target, handler)) = self.proxy_pair(id)? else {
+            if crate::events::is_internal_event_field(self, id, key) {
+                return Ok(true);
+            }
             if matches!(self.heap[id.0].kind,ObjectKind::ModuleNamespace{deferred:Some(_)}){
                 self.trigger_deferred(id,Some(key))?;
             }

@@ -550,6 +550,96 @@ fn message_event_ports_validate_items_before_advancing_iterator() {
 }
 
 #[test]
+fn event_brands_survive_prototype_changes() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('x');
+            Object.setPrototypeOf(e,null);
+            Event.prototype.initEvent.call(e,'y');
+            var base = new Event('x');
+            Object.setPrototypeOf(base,MouseEvent.prototype);
+            var wrong = false;
+            try{MouseEvent.prototype.initMouseEvent.call(base,'m')}
+            catch(err){wrong = err instanceof TypeError}
+            [e.type,wrong,base.type].join('|')
+        "#
+        ),
+        "y|true|x"
+    );
+}
+
+#[test]
+fn get_modifier_state_validates_receiver_brand() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var converted = false, objConverted = false, wrong = false;
+            try{
+                MouseEvent.prototype.getModifierState.call({ctrlKey:123},{toString:function(){converted=true;return 'Control'}});
+            }catch(err){wrong = err instanceof TypeError}
+            var wrongKeyboard = false;
+            try{
+                MouseEvent.prototype.getModifierState.call(new KeyboardEvent('k'),{toString:function(){objConverted=true;return 'Control'}});
+            }catch(err){wrongKeyboard = err instanceof TypeError}
+            var wrongEvent = false;
+            try{MouseEvent.prototype.getModifierState.call(new Event('e'),'Control')}
+            catch(err){wrongEvent = err instanceof TypeError}
+            var wrongNull = false;
+            try{MouseEvent.prototype.getModifierState.call(null,'Control')}
+            catch(err){wrongNull = err instanceof TypeError}
+            var wrongReverse = false;
+            try{KeyboardEvent.prototype.getModifierState.call(new MouseEvent('m'),'Control')}
+            catch(err){wrongReverse = err instanceof TypeError}
+            var m = new MouseEvent('m',{ctrlKey:true});
+            var k = new KeyboardEvent('k',{altKey:true});
+            [
+                wrong,converted,wrongKeyboard,objConverted,
+                wrongEvent,wrongNull,wrongReverse,
+                m.getModifierState('Control'),k.getModifierState('Alt')
+            ].join('|')
+        "#
+        ),
+        "true|false|true|false|true|true|true|true|true"
+    );
+}
+
+#[test]
+fn deleting_hidden_event_fields_does_not_erase_state() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('x');
+            var deleted = Reflect.deleteProperty(e,'type');
+            var p = new Proxy(new Event('p'),{});
+            var deletedProxy = Reflect.deleteProperty(p,'type');
+            var f = new Event('f');
+            Object.freeze(f);
+            var frozenDeleted = Reflect.deleteProperty(f,'type');
+            var fp = new Proxy(new Event('fp'),{});
+            Object.freeze(fp);
+            var proxyFrozenDeleted = Reflect.deleteProperty(fp,'type');
+            var exposed = new Event('ex');
+            Object.defineProperty(exposed,'custom',{value:1,enumerable:true,configurable:true});
+            var exposedDeleted = Reflect.deleteProperty(exposed,'custom');
+            [
+                deleted,e.type,deletedProxy,p.type,frozenDeleted,f.type,
+                proxyFrozenDeleted,fp.type,exposedDeleted,
+                exposed.hasOwnProperty('custom')
+            ].join('|')
+        "#
+        ),
+        "true|x|true|p|true|f|true|fp|true|false"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(

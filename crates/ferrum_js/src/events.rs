@@ -33,6 +33,7 @@ pub(crate) struct State {
     events: HashSet<ObjId>,
     fields: HashMap<ObjId, HashSet<String>>,
     exposed: HashMap<ObjId, HashSet<String>>,
+    brands: HashMap<ObjId, &'static str>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -91,6 +92,7 @@ impl State {
         self.events.retain(|o| marked[o.0]);
         self.fields.retain(|o, _| marked[o.0]);
         self.exposed.retain(|o, _| marked[o.0]);
+        self.brands.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -852,6 +854,7 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let name = event_string_arg(rt, args, 0)?;
     init(rt, ev, &name, false, false);
     let interface = event_interface_for(rt, ev);
+    set_event_brand(rt, ev, interface);
     apply_event_defaults(rt, ev, interface);
     if let Some(opts @ JsVal::Object(_)) = args.get(1) {
         for k in [
@@ -931,22 +934,37 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     }
     Ok(JsVal::Object(ev))
 }
-fn event_is_brand(rt: &JsRuntime, id: ObjId, interface: &str) -> bool {
-    if !rt.events.events.contains(&id) {
-        return false;
+fn event_brand_parent(interface: &str) -> Option<&'static str> {
+    match interface {
+        "Event" => None,
+        "UIEvent" => Some("Event"),
+        "MouseEvent" | "KeyboardEvent" | "FocusEvent" | "InputEvent" => Some("UIEvent"),
+        "PointerEvent" | "WheelEvent" => Some("MouseEvent"),
+        _ => Some("Event"),
     }
-    let Some(target) = prototype(rt, interface) else {
-        return false;
-    };
-    let mut proto = rt.heap[id.0].proto;
-    for _ in 0..32 {
-        let Some(p) = proto else { break; };
-        if p == target {
+}
+fn event_brand_matches(mut actual: &str, expected: &str) -> bool {
+    for _ in 0..8 {
+        if actual == expected {
             return true;
         }
-        proto = rt.heap[p.0].proto;
+        match event_brand_parent(actual) {
+            Some(parent) => actual = parent,
+            None => return false,
+        }
     }
     false
+}
+fn event_is_brand(rt: &JsRuntime, id: ObjId, interface: &str) -> bool {
+    rt.events.events.contains(&id)
+        && rt
+            .events
+            .brands
+            .get(&id)
+            .is_some_and(|&actual| event_brand_matches(actual, interface))
+}
+pub(crate) fn set_event_brand(rt: &mut JsRuntime, ev: ObjId, interface: &'static str) {
+    rt.events.brands.insert(ev, interface);
 }
 fn require_event_brand(rt: &mut JsRuntime, this: JsVal, interface: &str) -> Result<ObjId, JsVal> {
     let Some(id) = object(this) else {
@@ -991,7 +1009,7 @@ pub(crate) fn prototype(rt: &JsRuntime, interface: &str) -> Option<ObjId> {
     let ctor = object(own(rt, rt.global_obj, interface))?;
     object(own(rt, ctor, "prototype"))
 }
-pub(crate) fn create_as(rt: &mut JsRuntime, interface: &str, ty: &str, trusted: bool) -> ObjId {
+pub(crate) fn create_as(rt: &mut JsRuntime, interface: &'static str, ty: &str, trusted: bool) -> ObjId {
     let proto = prototype(rt, interface)
         .or_else(|| prototype(rt, "Event"))
         .unwrap_or(rt.object_proto);
@@ -1001,6 +1019,7 @@ pub(crate) fn create_as(rt: &mut JsRuntime, interface: &str, ty: &str, trusted: 
         rt.events.storage.insert(ev, Default::default());
     }
     init(rt, ev, ty, false, false);
+    set_event_brand(rt, ev, interface);
     apply_event_defaults(rt, ev, interface);
     rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(trusted));
     ev
@@ -1233,6 +1252,30 @@ fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value
     }
     Ok(JsVal::Undefined)
 }
+fn get_modifier_state_as(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+    interface: &str,
+) -> ValueResult {
+    let id = require_event_brand(rt, this, interface)?;
+    let arg = args.first().cloned().unwrap_or(JsVal::Undefined);
+    let key = rt.checked_text(&arg)?.to_string();
+    let field = match key.as_str() {
+        "Alt" => "altKey",
+        "Control" => "ctrlKey",
+        "Meta" => "metaKey",
+        "Shift" => "shiftKey",
+        _ => return Ok(JsVal::Bool(false)),
+    };
+    Ok(own(rt, id, field))
+}
+fn get_modifier_state_mouse(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    get_modifier_state_as(rt, this, args, "MouseEvent")
+}
+fn get_modifier_state_keyboard(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    get_modifier_state_as(rt, this, args, "KeyboardEvent")
+}
 fn message_ports_value(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsVal, JsVal> {
     let items = match value {
         None | Some(JsVal::Undefined) => Vec::new(),
@@ -1408,22 +1451,11 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             rt.set_prop_raw(proto, "detail", JsVal::Number(0.));
             rt.set_native_method(proto, "initUIEvent", init_ui_event);
         }
-        if matches!(name, "MouseEvent" | "KeyboardEvent") {
-            rt.set_native_method(proto, "getModifierState", |rt, this, args| {
-                let arg = args.first().cloned().unwrap_or(JsVal::Undefined);
-                let key = rt.checked_text(&arg)?.to_string();
-                let field = match key.as_str() {
-                    "Alt" => "altKey",
-                    "Control" => "ctrlKey",
-                    "Meta" => "metaKey",
-                    "Shift" => "shiftKey",
-                    _ => return Ok(JsVal::Bool(false)),
-                };
-                Ok(match object(this) {
-                    Some(id) => own(rt, id, field),
-                    None => JsVal::Bool(false),
-                })
-            });
+        if name == "MouseEvent" {
+            rt.set_native_method(proto, "getModifierState", get_modifier_state_mouse);
+        }
+        if name == "KeyboardEvent" {
+            rt.set_native_method(proto, "getModifierState", get_modifier_state_keyboard);
         }
         if name == "MouseEvent" {
             rt.set_native_method(proto, "initMouseEvent", init_mouse_event);
