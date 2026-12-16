@@ -525,7 +525,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             rt.set_prop_raw(c, name, num(n));
         }
     }
-    rt.set_native_method(proto, "canPlayType", |rt, _, args| {
+    rt.set_native_method(proto, "canPlayType", |rt, this, args| {
+        if unwrap_dom_node(rt, &this).is_none_or(|id| !media(rt, id)) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
         let mime = args
             .first()
             .map(|v| rt.val_to_string(v))

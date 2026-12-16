@@ -114,7 +114,7 @@ impl JsRuntime {
             Identifier(binding, name) => binding.write(self, name, value, strict),
             Property(receiver, key) => self.write_property(&receiver, key, value, true, strict),
             Computed(receiver, index) => {
-                let key = self.reference_key(&receiver, index)?;
+                let key = self.reference_key(&receiver, index, true)?;
                 self.write_property(&receiver, &key, value, true, strict)
             }
             Special(access) => self.write_access(&access, value),

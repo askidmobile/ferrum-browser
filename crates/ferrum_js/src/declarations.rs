@@ -518,7 +518,7 @@ pub(crate) fn get(rt: &mut JsRuntime, n: NodeId, pseudo: Option<i8>, key: &str) 
     }
     let k = property(key);
     let value = read(rt, n, pseudo, &k);
-    if value.is_empty() && !crate::web_apis::is_supported_css_prop(key) {
+    if value.is_empty() && !crate::web_apis::is_css_property_name(key) {
         None
     } else {
         Some(JsVal::str(value))

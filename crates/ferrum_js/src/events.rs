@@ -31,6 +31,9 @@ pub(crate) struct State {
     paths: HashMap<ObjId, Vec<ObjId>>,
     passive: HashSet<ObjId>,
     events: HashSet<ObjId>,
+    fields: HashMap<ObjId, HashSet<String>>,
+    exposed: HashMap<ObjId, HashSet<String>>,
+    brands: HashMap<ObjId, &'static str>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -87,6 +90,9 @@ impl State {
         self.handlers.retain(|o, _| marked[o.0]);
         self.signals.retain(|o, _| marked[o.0]);
         self.events.retain(|o| marked[o.0]);
+        self.fields.retain(|o, _| marked[o.0]);
+        self.exposed.retain(|o, _| marked[o.0]);
+        self.brands.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -296,16 +302,16 @@ pub(crate) fn install_window(rt: &mut JsRuntime) {
     rt.set_global_fn("dispatchEvent", dispatch_from_script);
 }
 fn stop(rt: &mut JsRuntime, ev: ObjId, immediate: bool) {
-    rt.set_prop_raw(ev, "_stopped", JsVal::Bool(true));
-    rt.set_prop_raw(ev, "cancelBubble", JsVal::Bool(true));
+    set_event_field(rt, ev, "_stopped", JsVal::Bool(true));
+    set_event_field(rt, ev, "cancelBubble", JsVal::Bool(true));
     if immediate {
-        rt.set_prop_raw(ev, "_imm_stopped", JsVal::Bool(true));
+        set_event_field(rt, ev, "_imm_stopped", JsVal::Bool(true));
     }
 }
 fn cancel(rt: &mut JsRuntime, ev: ObjId) {
     if own(rt, ev, "cancelable").to_bool() && !rt.events.passive.contains(&ev) {
-        rt.set_prop_raw(ev, "defaultPrevented", JsVal::Bool(true));
-        rt.set_prop_raw(ev, "returnValue", JsVal::Bool(false));
+        set_event_field(rt, ev, "defaultPrevented", JsVal::Bool(true));
+        set_event_field(rt, ev, "returnValue", JsVal::Bool(false));
     }
 }
 
@@ -389,7 +395,8 @@ fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at
     if own(rt, ev, "_stopped").to_bool() {
         return;
     }
-    rt.set_prop_raw(
+    set_event_field(
+        rt,
         ev,
         "eventPhase",
         JsVal::Number(if at_target {
@@ -400,7 +407,7 @@ fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at
             3.
         }),
     );
-    rt.set_prop_raw(ev, "currentTarget", JsVal::Object(id));
+    set_event_field(rt, ev, "currentTarget", JsVal::Object(id));
     let callbacks = get_list(rt, id, name).cloned().unwrap_or_default();
     let mut handler = if capture {
         None
@@ -631,10 +638,10 @@ fn dispatch_inner(
         if !capture && !bubbles && !at_target {
             return;
         }
-        rt.set_prop_raw(ev, "target", target.clone());
-        rt.set_prop_raw(ev, "srcElement", target.clone());
+        set_event_field(rt, ev, "target", target.clone());
+        set_event_field(rt, ev, "srcElement", target.clone());
         if related.is_some() {
-            rt.set_prop_raw(ev, "relatedTarget", rel.clone());
+            set_event_field(rt, ev, "relatedTarget", rel.clone());
         }
         phase(rt, *o, &name, ev, capture, at_target);
     };
@@ -678,10 +685,11 @@ fn dispatch_inner(
             .and_then(|n| rt.doc.shadow_scope(n))
             .is_some();
         let value = if clear { JsVal::Null } else { target.clone() };
-        rt.set_prop_raw(ev, "target", value.clone());
-        rt.set_prop_raw(ev, "srcElement", value);
+        set_event_field(rt, ev, "target", value.clone());
+        set_event_field(rt, ev, "srcElement", value);
         if related.is_some() {
-            rt.set_prop_raw(
+            set_event_field(
+                rt,
                 ev,
                 "relatedTarget",
                 if clear { JsVal::Null } else { rel.clone() },
@@ -689,10 +697,10 @@ fn dispatch_inner(
         }
     }
     rt.set_prop_raw(rt.global_obj, "event", previous);
-    rt.set_prop_raw(ev, "eventPhase", JsVal::Number(0.0));
-    rt.set_prop_raw(ev, "currentTarget", JsVal::Null);
+    set_event_field(rt, ev, "eventPhase", JsVal::Number(0.0));
+    set_event_field(rt, ev, "currentTarget", JsVal::Null);
     for k in ["_stopped", "_imm_stopped", "cancelBubble"] {
-        rt.set_prop_raw(ev, k, JsVal::Bool(false));
+        set_event_field(rt, ev, k, JsVal::Bool(false));
     }
     rt.events.dispatching.remove(&ev);
     let prevented = own(rt, ev, "defaultPrevented").to_bool();
@@ -704,20 +712,138 @@ fn dispatch_inner(
 
 fn init(rt: &mut JsRuntime, ev: ObjId, name: &str, bubbles: bool, cancelable: bool) {
     rt.events.events.insert(ev);
-    rt.set_prop_raw(ev, "__initialized", JsVal::Bool(true));
-    rt.set_prop_raw(ev, "type", JsVal::str(name));
-    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(bubbles));
-    rt.set_prop_raw(ev, "cancelable", JsVal::Bool(cancelable));
-    rt.set_prop_raw(ev, "composed", JsVal::Bool(false));
-    rt.set_prop_raw(ev, "defaultPrevented", JsVal::Bool(false));
-    rt.set_prop_raw(ev, "returnValue", JsVal::Bool(true));
+    set_event_field(rt, ev, "__initialized", JsVal::Bool(true));
+    set_event_field(rt, ev, "type", JsVal::str(name));
+    set_event_field(rt, ev, "bubbles", JsVal::Bool(bubbles));
+    set_event_field(rt, ev, "cancelable", JsVal::Bool(cancelable));
+    set_event_field(rt, ev, "composed", JsVal::Bool(false));
+    set_event_field(rt, ev, "defaultPrevented", JsVal::Bool(false));
+    set_event_field(rt, ev, "returnValue", JsVal::Bool(true));
     rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(false));
-    rt.set_prop_raw(ev, "timeStamp", JsVal::Number(rt.now_ms()));
-    rt.set_prop_raw(ev, "eventPhase", JsVal::Number(0.0));
-    rt.set_prop_raw(ev, "target", JsVal::Null);
-    rt.set_prop_raw(ev, "currentTarget", JsVal::Null);
+    set_event_field(rt, ev, "timeStamp", JsVal::Number(rt.now_ms()));
+    set_event_field(rt, ev, "eventPhase", JsVal::Number(0.0));
+    set_event_field(rt, ev, "target", JsVal::Null);
+    set_event_field(rt, ev, "srcElement", JsVal::Null);
+    set_event_field(rt, ev, "currentTarget", JsVal::Null);
     for k in ["_stopped", "_imm_stopped", "cancelBubble"] {
-        rt.set_prop_raw(ev, k, JsVal::Bool(false));
+        set_event_field(rt, ev, k, JsVal::Bool(false));
+    }
+}
+
+/// Resolve the event interface name through the prototype chain so subclasses
+/// inherit the native base interface defaults and initialization behavior.
+fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
+    let mut proto = rt.heap[ev.0].proto;
+    for _ in 0..32 {
+        let Some(p) = proto else { break; };
+        for name in [
+            "MouseEvent", "KeyboardEvent", "PointerEvent", "WheelEvent", "FocusEvent",
+            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent", "ProgressEvent",
+            "StorageEvent", "MessageEvent", "MediaQueryListEvent", "CloseEvent",
+            "ErrorEvent", "HashChangeEvent", "PopStateEvent", "TransitionEvent",
+            "AnimationEvent", "FormDataEvent", "Event",
+        ] {
+            if prototype(rt, name) == Some(p) {
+                return name;
+            }
+        }
+        proto = rt.heap[p.0].proto;
+    }
+    "Event"
+}
+
+fn set_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str, val: JsVal) {
+    if rt.events.exposed.get(&ev).is_some_and(|keys| keys.contains(key)) {
+        if let Some(slot) = rt.heap[ev.0].props.get_mut(key)
+            && !slot.accessor
+        {
+            slot.value = val;
+            return;
+        }
+        if !rt.heap[ev.0].props.contains_key(key) {
+            rt.set_hidden(ev, key, val);
+        }
+        return;
+    }
+    rt.events.fields.entry(ev).or_default().insert(key.to_owned());
+    if let Some(slot) = rt.heap[ev.0].props.get_mut(key)
+        && !slot.accessor
+    {
+        slot.value = val;
+        return;
+    }
+    rt.set_hidden(ev, key, val);
+}
+pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> bool {
+    rt.events.fields.get(&ev).is_some_and(|fields| fields.contains(key))
+}
+/// An explicit script definition owns this property now; keep it reflectable
+/// even when internal event updates later touch the same field name.
+pub(crate) fn expose_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str) {
+    if let Some(fields) = rt.events.fields.get_mut(&ev) {
+        fields.remove(key);
+    }
+    rt.events.exposed.entry(ev).or_default().insert(key.to_owned());
+}
+
+/// Initialise WebIDL event fields with their default values so legacy
+/// `createEvent()` instances expose zero/false/null instead of `undefined`.
+fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
+    let mouse = matches!(interface, "MouseEvent" | "PointerEvent" | "WheelEvent");
+    let keyboard = interface == "KeyboardEvent";
+    if mouse || keyboard {
+        for key in ["altKey", "ctrlKey", "metaKey", "shiftKey"] {
+            set_event_field(rt, ev, key, JsVal::Bool(false));
+        }
+    }
+    if mouse {
+        for key in [
+            "button", "buttons", "screenX", "screenY", "clientX", "clientY",
+            "pageX", "pageY", "x", "y", "offsetX", "offsetY", "movementX",
+            "movementY", "which",
+        ] {
+            set_event_field(rt, ev, key, JsVal::Number(0.));
+        }
+        set_event_field(rt, ev, "relatedTarget", JsVal::Null);
+        set_event_field(rt, ev, "view", JsVal::Null);
+        set_event_field(rt, ev, "detail", JsVal::Number(0.));
+    }
+    if interface == "PointerEvent" {
+        for key in ["pointerId", "width", "height", "pressure", "tangentialPressure"] {
+            set_event_field(rt, ev, key, JsVal::Number(0.));
+        }
+        set_event_field(rt, ev, "pointerType", JsVal::str(""));
+        set_event_field(rt, ev, "isPrimary", JsVal::Bool(false));
+    }
+    if interface == "WheelEvent" {
+        for key in ["deltaX", "deltaY", "deltaZ", "deltaMode"] {
+            set_event_field(rt, ev, key, JsVal::Number(0.));
+        }
+    }
+    if keyboard {
+        for key in ["location", "keyCode", "charCode", "which"] {
+            set_event_field(rt, ev, key, JsVal::Number(0.));
+        }
+        for key in ["key", "code"] {
+            set_event_field(rt, ev, key, JsVal::str(""));
+        }
+        for key in ["repeat", "isComposing"] {
+            set_event_field(rt, ev, key, JsVal::Bool(false));
+        }
+    }
+    if interface == "FocusEvent" || interface == "UIEvent" {
+        set_event_field(rt, ev, "relatedTarget", JsVal::Null);
+    }
+    if interface == "UIEvent" {
+        set_event_field(rt, ev, "detail", JsVal::Number(0.));
+        set_event_field(rt, ev, "view", JsVal::Null);
+    }
+    if interface == "CustomEvent" {
+        set_event_field(rt, ev, "detail", JsVal::Null);
+    }
+    if interface == "MessageEvent" {
+        let ports = JsVal::Object(rt.alloc_array(Vec::new()));
+        set_event_field(rt, ev, "ports", ports);
     }
 }
 
@@ -725,11 +851,11 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let Some(ev) = object(this).filter(|&o| o != rt.global_obj) else {
         return Err(rt.throw_str("TypeError: Event requires new"));
     };
-    let name = args
-        .first()
-        .map(|v| rt.val_to_string(v))
-        .unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     init(rt, ev, &name, false, false);
+    let interface = event_interface_for(rt, ev);
+    set_event_brand(rt, ev, interface);
+    apply_event_defaults(rt, ev, interface);
     if let Some(opts @ JsVal::Object(_)) = args.get(1) {
         for k in [
             "bubbles",
@@ -746,7 +872,7 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         ] {
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
-                rt.set_prop_raw(ev, k, JsVal::Bool(v.to_bool()));
+                set_event_field(rt, ev, k, JsVal::Bool(v.to_bool()));
             }
         }
         for k in [
@@ -794,28 +920,88 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         ] {
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
-                rt.set_prop_raw(ev, k, v);
+                let v = if k == "ports" && interface == "MessageEvent" {
+                    message_ports_value(rt, Some(&v))?
+                } else {
+                    v
+                };
+                set_event_field(rt, ev, k, v);
             }
         }
     }
+    if matches!(interface, "MouseEvent" | "PointerEvent" | "WheelEvent") {
+        sync_mouse_aliases(rt, ev);
+    }
     Ok(JsVal::Object(ev))
 }
+fn event_brand_parent(interface: &str) -> Option<&'static str> {
+    match interface {
+        "Event" => None,
+        "UIEvent" => Some("Event"),
+        "MouseEvent" | "KeyboardEvent" | "FocusEvent" | "InputEvent" => Some("UIEvent"),
+        "PointerEvent" | "WheelEvent" => Some("MouseEvent"),
+        _ => Some("Event"),
+    }
+}
+fn event_brand_matches(mut actual: &str, expected: &str) -> bool {
+    for _ in 0..8 {
+        if actual == expected {
+            return true;
+        }
+        match event_brand_parent(actual) {
+            Some(parent) => actual = parent,
+            None => return false,
+        }
+    }
+    false
+}
+fn event_is_brand(rt: &JsRuntime, id: ObjId, interface: &str) -> bool {
+    rt.events.events.contains(&id)
+        && rt
+            .events
+            .brands
+            .get(&id)
+            .is_some_and(|&actual| event_brand_matches(actual, interface))
+}
+pub(crate) fn set_event_brand(rt: &mut JsRuntime, ev: ObjId, interface: &'static str) {
+    rt.events.brands.insert(ev, interface);
+}
+fn require_event_brand(rt: &mut JsRuntime, this: JsVal, interface: &str) -> Result<ObjId, JsVal> {
+    let Some(id) = object(this) else {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    };
+    if !event_is_brand(rt, id, interface) {
+        return Err(rt.throw_str("TypeError: Illegal invocation"));
+    }
+    Ok(id)
+}
+fn legacy_init_as(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+    interface: &str,
+) -> ValueResult {
+    let ev = require_event_brand(rt, this, interface)?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    if !rt.events.dispatching.contains(&ev) {
+        init(rt, ev, &name, bubbles, cancelable);
+    }
+    Ok(JsVal::Undefined)
+}
 fn legacy_init(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    if let Some(ev) = object(this)
-        && rt.events.events.contains(&ev)
-        && !rt.events.dispatching.contains(&ev)
-    {
-        let name = args
-            .first()
-            .map(|v| rt.val_to_string(v))
-            .unwrap_or_default();
-        init(
-            rt,
-            ev,
-            &name,
-            args.get(1).is_some_and(JsVal::to_bool),
-            args.get(2).is_some_and(JsVal::to_bool),
-        );
+    legacy_init_as(rt, this, args, "Event")
+}
+fn init_custom_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let id = require_event_brand(rt, this, "CustomEvent")?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let detail = args.get(3).cloned().unwrap_or(JsVal::Null);
+    if !rt.events.dispatching.contains(&id) {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "detail", detail);
     }
     Ok(JsVal::Undefined)
 }
@@ -823,7 +1009,7 @@ pub(crate) fn prototype(rt: &JsRuntime, interface: &str) -> Option<ObjId> {
     let ctor = object(own(rt, rt.global_obj, interface))?;
     object(own(rt, ctor, "prototype"))
 }
-pub(crate) fn create_as(rt: &mut JsRuntime, interface: &str, ty: &str, trusted: bool) -> ObjId {
+pub(crate) fn create_as(rt: &mut JsRuntime, interface: &'static str, ty: &str, trusted: bool) -> ObjId {
     let proto = prototype(rt, interface)
         .or_else(|| prototype(rt, "Event"))
         .unwrap_or(rt.object_proto);
@@ -833,6 +1019,8 @@ pub(crate) fn create_as(rt: &mut JsRuntime, interface: &str, ty: &str, trusted: 
         rt.events.storage.insert(ev, Default::default());
     }
     init(rt, ev, ty, false, false);
+    set_event_brand(rt, ev, interface);
+    apply_event_defaults(rt, ev, interface);
     rt.set_prop_raw(ev, "isTrusted", JsVal::Bool(trusted));
     ev
 }
@@ -851,7 +1039,7 @@ pub(crate) fn legacy_event(rt: &mut JsRuntime, args: &[JsVal]) -> JsVal {
         _ => "Event",
     };
     let ev = create_as(rt, interface, "", false);
-    rt.set_prop_raw(ev, "__initialized", JsVal::Bool(false));
+    set_event_field(rt, ev, "__initialized", JsVal::Bool(false));
     JsVal::Object(ev)
 }
 pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
@@ -883,6 +1071,300 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
 }
 pub(crate) use progress::create as progress;
 
+const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
+    ("Event", &[("type",0), ("target",0), ("currentTarget",0), ("eventPhase",0), ("bubbles",0), ("cancelable",0), ("defaultPrevented",0), ("composed",0), ("timeStamp",0), ("srcElement",0), ("returnValue",0), ("cancelBubble",0), ("NONE",2), ("CAPTURING_PHASE",2), ("AT_TARGET",2), ("BUBBLING_PHASE",2), ("composedPath",1), ("initEvent",1), ("preventDefault",1), ("stopImmediatePropagation",1), ("stopPropagation",1), ("constructor",3)]),
+    ("CustomEvent", &[("detail",0), ("initCustomEvent",1), ("constructor",3)]),
+    ("MediaQueryListEvent", &[("media",0), ("matches",0), ("constructor",3)]),
+    ("UIEvent", &[("view",0), ("detail",0), ("sourceCapabilities",0), ("which",0), ("initUIEvent",1), ("pseudoTarget",0), ("constructor",3)]),
+    ("MouseEvent", &[("screenX",0), ("screenY",0), ("clientX",0), ("clientY",0), ("ctrlKey",0), ("shiftKey",0), ("altKey",0), ("metaKey",0), ("button",0), ("buttons",0), ("relatedTarget",0), ("pageX",0), ("pageY",0), ("x",0), ("y",0), ("offsetX",0), ("offsetY",0), ("movementX",0), ("movementY",0), ("fromElement",0), ("toElement",0), ("layerX",0), ("layerY",0), ("getModifierState",1), ("initMouseEvent",1), ("constructor",3)]),
+    ("KeyboardEvent", &[("key",0), ("code",0), ("location",0), ("ctrlKey",0), ("shiftKey",0), ("altKey",0), ("metaKey",0), ("repeat",0), ("isComposing",0), ("charCode",0), ("keyCode",0), ("DOM_KEY_LOCATION_STANDARD",2), ("DOM_KEY_LOCATION_LEFT",2), ("DOM_KEY_LOCATION_RIGHT",2), ("DOM_KEY_LOCATION_NUMPAD",2), ("getModifierState",1), ("initKeyboardEvent",1), ("constructor",3)]),
+    ("PointerEvent", &[("pointerId",0), ("width",0), ("height",0), ("pressure",0), ("tiltX",0), ("tiltY",0), ("azimuthAngle",0), ("altitudeAngle",0), ("tangentialPressure",0), ("twist",0), ("pointerType",0), ("isPrimary",0), ("persistentDeviceId",0), ("constructor",3)]),
+    ("FocusEvent", &[("relatedTarget",0), ("constructor",3)]),
+    ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("constructor",3)]),
+    ("WheelEvent", &[("deltaX",0), ("deltaY",0), ("deltaZ",0), ("deltaMode",0), ("wheelDeltaX",0), ("wheelDeltaY",0), ("wheelDelta",0), ("DOM_DELTA_PIXEL",2), ("DOM_DELTA_LINE",2), ("DOM_DELTA_PAGE",2), ("momentum",0), ("constructor",3)]),
+    ("MessageEvent", &[("data",0), ("origin",0), ("lastEventId",0), ("source",0), ("ports",0), ("userActivation",0), ("initMessageEvent",1), ("constructor",3)]),
+    ("CloseEvent", &[("wasClean",0), ("code",0), ("reason",0), ("constructor",3)]),
+    ("ErrorEvent", &[("message",0), ("filename",0), ("lineno",0), ("colno",0), ("error",0), ("constructor",3)]),
+    ("HashChangeEvent", &[("oldURL",0), ("newURL",0), ("constructor",3)]),
+    ("PopStateEvent", &[("state",0), ("hasUAVisualTransition",0), ("constructor",3)]),
+    ("TransitionEvent", &[("propertyName",0), ("elapsedTime",0), ("pseudoElement",0), ("pseudoTarget",0), ("animation",0), ("constructor",3)]),
+    ("AnimationEvent", &[("animationName",0), ("elapsedTime",0), ("pseudoElement",0), ("pseudoTarget",0), ("animation",0), ("constructor",3)]),
+    ("SubmitEvent", &[("submitter",0), ("constructor",3)]),
+    ("FormDataEvent", &[("formData",0), ("constructor",3)]),
+];
+
+
+fn event_const(name: &str) -> f64 {
+    match name {
+        "NONE" => 0., "CAPTURING_PHASE" => 1., "AT_TARGET" => 2., "BUBBLING_PHASE" => 3.,
+        "DOM_KEY_LOCATION_STANDARD" => 0., "DOM_KEY_LOCATION_LEFT" => 1.,
+        "DOM_KEY_LOCATION_RIGHT" => 2., "DOM_KEY_LOCATION_NUMPAD" => 3.,
+        "DOM_DELTA_PIXEL" => 0., "DOM_DELTA_LINE" => 1., "DOM_DELTA_PAGE" => 2.,
+        _ => 0.,
+    }
+}
+fn event_attr_default(interface: &str, name: &str) -> JsVal {
+    match (interface, name) {
+        ("CustomEvent", "detail") => return JsVal::Null,
+        ("UIEvent", "detail") => return JsVal::Number(0.),
+        ("StorageEvent", "key" | "oldValue" | "newValue") => return JsVal::Null,
+        ("StorageEvent", "url") => return JsVal::str(""),
+        _ => {}
+    }
+    match name {
+        "target" | "currentTarget" | "srcElement" | "relatedTarget" | "view"
+        | "sourceCapabilities" | "pseudoTarget" | "fromElement" | "toElement"
+        | "data" | "source" | "userActivation" | "storageArea" | "error"
+        | "state" | "submitter" | "dataTransfer" | "formData" => JsVal::Null,
+        "bubbles" | "cancelable" | "defaultPrevented" | "composed" | "lengthComputable"
+        | "ctrlKey" | "shiftKey" | "altKey" | "metaKey" | "repeat" | "isComposing"
+        | "isPrimary" | "matches" => JsVal::Bool(false),
+        "type" | "key" | "code" | "pointerType" | "origin" | "lastEventId" | "inputType"
+        | "message" | "url" | "oldURL" | "newURL" | "media" | "propertyName"
+        | "pseudoElement" | "filename" | "reason" | "animationName" => JsVal::str(""),
+        "eventPhase" | "screenX" | "screenY" | "clientX" | "clientY" | "button" | "buttons"
+        | "pageX" | "pageY" | "x" | "y" | "offsetX" | "offsetY" | "movementX"
+        | "movementY" | "layerX" | "layerY" | "which" | "location" | "keyCode" | "charCode"
+        | "width" | "height" | "pressure" | "tiltX" | "tiltY" | "azimuthAngle"
+        | "altitudeAngle" | "tangentialPressure" | "twist" | "persistentDeviceId"
+        | "wheelDeltaX" | "wheelDeltaY" | "wheelDelta" | "deltaX" | "deltaY" | "deltaZ"
+        | "deltaMode" | "loaded" | "total" | "elapsedTime" | "lineno" | "colno"
+        | "port" | "ports" => JsVal::Number(0.),
+        _ => JsVal::Null,
+    }
+}
+fn event_string_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<String, JsVal> {
+    match args.get(i) {
+        None => Ok(String::new()),
+        Some(v) => Ok(rt.checked_text(v)?.to_string()),
+    }
+}
+fn event_number_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    match args.get(i) {
+        None | Some(JsVal::Undefined) => Ok(0.),
+        Some(JsVal::Number(n)) => Ok(*n),
+        Some(other) => rt.number_checked(other),
+    }
+}
+fn event_long_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok(JsVal::Number(event_number_arg(rt, args, i)?).to_i32() as f64)
+}
+fn event_short_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok((JsVal::Number(event_number_arg(rt, args, i)?).to_i32() as i16) as f64)
+}
+fn event_unsigned_long_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    Ok(JsVal::Number(event_number_arg(rt, args, i)?).to_u32() as f64)
+}
+fn sync_mouse_aliases(rt: &mut JsRuntime, ev: ObjId) {
+    let cx = match own(rt, ev, "clientX") {
+        JsVal::Number(n) => n,
+        _ => 0.,
+    };
+    let cy = match own(rt, ev, "clientY") {
+        JsVal::Number(n) => n,
+        _ => 0.,
+    };
+    for key in ["pageX", "x", "offsetX"] {
+        set_event_field(rt, ev, key, JsVal::Number(cx));
+    }
+    for key in ["pageY", "y", "offsetY"] {
+        set_event_field(rt, ev, key, JsVal::Number(cy));
+    }
+}
+fn init_ui_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let id = require_event_brand(rt, this, "UIEvent")?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let detail = event_long_arg(rt, args, 4)?;
+    if !rt.events.dispatching.contains(&id) {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "view", view);
+        set_event_field(rt, id, "detail", JsVal::Number(detail));
+    }
+    Ok(JsVal::Undefined)
+}
+fn init_mouse_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let id = require_event_brand(rt, this, "MouseEvent")?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let detail = event_long_arg(rt, args, 4)?;
+    let screen_x = event_long_arg(rt, args, 5)?;
+    let screen_y = event_long_arg(rt, args, 6)?;
+    let client_x = event_long_arg(rt, args, 7)?;
+    let client_y = event_long_arg(rt, args, 8)?;
+    let mut modifiers = [false; 4];
+    for (slot, i) in modifiers.iter_mut().zip(9..=12) {
+        *slot = args.get(i).is_some_and(JsVal::to_bool);
+    }
+    let button = event_short_arg(rt, args, 13)?;
+    let related_target = args.get(14).cloned().unwrap_or(JsVal::Null);
+    if !rt.events.dispatching.contains(&id) {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "screenX", JsVal::Number(screen_x));
+        set_event_field(rt, id, "screenY", JsVal::Number(screen_y));
+        set_event_field(rt, id, "clientX", JsVal::Number(client_x));
+        set_event_field(rt, id, "clientY", JsVal::Number(client_y));
+        for (key, value) in [
+            ("ctrlKey", modifiers[0]),
+            ("altKey", modifiers[1]),
+            ("shiftKey", modifiers[2]),
+            ("metaKey", modifiers[3]),
+        ] {
+            set_event_field(rt, id, key, JsVal::Bool(value));
+        }
+        set_event_field(rt, id, "button", JsVal::Number(button));
+        set_event_field(rt, id, "relatedTarget", related_target);
+        set_event_field(rt, id, "view", view);
+        set_event_field(rt, id, "detail", JsVal::Number(detail));
+        sync_mouse_aliases(rt, id);
+    }
+    Ok(JsVal::Undefined)
+}
+fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let id = require_event_brand(rt, this, "KeyboardEvent")?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let view = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let key = event_string_arg(rt, args, 4)?;
+    let location = event_unsigned_long_arg(rt, args, 5)?;
+    let mut modifiers = [false; 4];
+    for (slot, i) in modifiers.iter_mut().zip(6..=9) {
+        *slot = args.get(i).is_some_and(JsVal::to_bool);
+    }
+    if !rt.events.dispatching.contains(&id) {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "view", view);
+        set_event_field(rt, id, "key", JsVal::str(key));
+        set_event_field(rt, id, "location", JsVal::Number(location));
+        for (key, value) in [
+            ("ctrlKey", modifiers[0]),
+            ("altKey", modifiers[1]),
+            ("shiftKey", modifiers[2]),
+            ("metaKey", modifiers[3]),
+        ] {
+            set_event_field(rt, id, key, JsVal::Bool(value));
+        }
+    }
+    Ok(JsVal::Undefined)
+}
+fn get_modifier_state_as(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+    interface: &str,
+) -> ValueResult {
+    let id = require_event_brand(rt, this, interface)?;
+    let arg = args.first().cloned().unwrap_or(JsVal::Undefined);
+    let key = rt.checked_text(&arg)?.to_string();
+    let field = match key.as_str() {
+        "Alt" => "altKey",
+        "Control" => "ctrlKey",
+        "Meta" => "metaKey",
+        "Shift" => "shiftKey",
+        _ => return Ok(JsVal::Bool(false)),
+    };
+    Ok(own(rt, id, field))
+}
+fn get_modifier_state_mouse(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    get_modifier_state_as(rt, this, args, "MouseEvent")
+}
+fn get_modifier_state_keyboard(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    get_modifier_state_as(rt, this, args, "KeyboardEvent")
+}
+fn message_ports_value(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsVal, JsVal> {
+    let items = match value {
+        None | Some(JsVal::Undefined) => Vec::new(),
+        Some(v) => rt.collect_iterated_with(v, |rt, item| {
+            let JsVal::Object(oid) = item else {
+                return Err(rt.throw_str("TypeError: expected MessagePort"));
+            };
+            if !matches!(rt.heap[oid.0].kind, ObjectKind::MessagePort(_)) {
+                return Err(rt.throw_str("TypeError: expected MessagePort"));
+            }
+            Ok(JsVal::Object(oid))
+        })?,
+    };
+    Ok(JsVal::Object(rt.alloc_array(items)))
+}
+
+fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
+    let id = require_event_brand(rt, this, "MessageEvent")?;
+    let name = event_string_arg(rt, args, 0)?;
+    let bubbles = args.get(1).is_some_and(JsVal::to_bool);
+    let cancelable = args.get(2).is_some_and(JsVal::to_bool);
+    let data = args.get(3).cloned().unwrap_or(JsVal::Null);
+    let origin = event_string_arg(rt, args, 4)?;
+    let last_event_id = event_string_arg(rt, args, 5)?;
+    let source = args.get(6).cloned().unwrap_or(JsVal::Null);
+    let ports = message_ports_value(rt, args.get(7))?;
+    if !rt.events.dispatching.contains(&id) {
+        init(rt, id, &name, bubbles, cancelable);
+        set_event_field(rt, id, "data", data);
+        set_event_field(rt, id, "origin", JsVal::str(origin));
+        set_event_field(rt, id, "lastEventId", JsVal::str(last_event_id));
+        set_event_field(rt, id, "source", source);
+        set_event_field(rt, id, "ports", ports);
+    }
+    Ok(JsVal::Undefined)
+}
+
+fn normalize_event_members(rt: &mut JsRuntime) {
+    for (interface, members) in EVENT_MEMBERS {
+        let Some(proto) = prototype(rt, interface) else { continue; };
+        let old: Vec<(String, crate::value::PropSlot)> = rt.heap[proto.0]
+            .props
+            .iter()
+            .map(|(k, s)| (k.to_string(), s.clone()))
+            .collect();
+        let tag = old.iter().find(|(k, _)| k == "@@toStringTag").map(|(_, s)| s.value.clone());
+        rt.heap[proto.0].props.clear();
+        let old_map: std::collections::HashMap<String, crate::value::PropSlot> =
+            old.into_iter().filter(|(k, _)| k != "@@toStringTag").collect();
+        for &(name, kind) in *members {
+            match kind {
+                3 => {
+                    if let Some(slot) = old_map.get(name) {
+                        rt.set_hidden(proto, name, slot.value.clone());
+                    }
+                }
+                2 => {
+                    let v = old_map.get(name).map(|s| s.value.clone())
+                        .unwrap_or_else(|| JsVal::Number(event_const(name)));
+                    rt.set_prop_raw(proto, name, v);
+                }
+                1 => {
+                    let v = if let Some(slot) = old_map.get(name) {
+                        slot.value.clone()
+                    } else {
+                        let f = match name {
+                            "initKeyboardEvent" => rt.alloc_native_fn("initKeyboardEvent", init_keyboard_event),
+                            "initMessageEvent" => rt.alloc_native_fn("initMessageEvent", init_message_event),
+                            _ => continue,
+                        };
+                        rt.heap[f.0].constructible = false;
+                        JsVal::Object(f)
+                    };
+                    rt.set_prop_raw(proto, name, v);
+                }
+                _ => {
+                    let v = old_map.get(name).map(|s| s.value.clone())
+                        .unwrap_or_else(|| event_attr_default(interface, name));
+                    rt.set_prop_raw(proto, name, v);
+                }
+            }
+        }
+        if let Some(tag) = tag {
+            rt.set_hidden(proto, "@@toStringTag", tag);
+        }
+    }
+}
+
+
 pub(crate) fn install(rt: &mut JsRuntime) {
     for (name, parent) in [
         ("Event", "Object"),
@@ -907,6 +1389,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     ] {
         let base = prototype(rt, parent).unwrap_or(rt.object_proto);
         let proto = rt.alloc_obj(Some(base), ObjectKind::Ordinary);
+        rt.set_hidden(proto, "@@toStringTag", JsVal::str(name));
         let ctor = rt.alloc_native_fn(name, event_ctor);
         rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
         rt.set_prop_raw(proto, "constructor", JsVal::Object(ctor));
@@ -963,33 +1446,22 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             rt.set_prop_raw(proto, "matches", JsVal::Bool(false));
         } else if name == "CustomEvent" {
             rt.set_prop_raw(proto, "detail", JsVal::Null);
-            rt.set_native_method(proto, "initCustomEvent", |rt, this, args| {
-                legacy_init(rt, this.clone(), args)?;
-                if let Some(id) = object(this)
-                    && !rt.events.dispatching.contains(&id)
-                {
-                    rt.set_prop_raw(id, "detail", args.get(3).cloned().unwrap_or(JsVal::Null));
-                }
-                Ok(JsVal::Undefined)
-            });
+            rt.set_native_method(proto, "initCustomEvent", init_custom_event);
         } else if name == "UIEvent" {
             rt.set_prop_raw(proto, "detail", JsVal::Number(0.));
-            rt.set_native_method(proto, "initUIEvent", |rt, this, args| {
-                legacy_init(rt, this.clone(), args)?;
-                if let Some(id) = object(this)
-                    && !rt.events.dispatching.contains(&id)
-                {
-                    rt.set_prop_raw(id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-                    rt.set_prop_raw(
-                        id,
-                        "detail",
-                        args.get(4).cloned().unwrap_or(JsVal::Number(0.)),
-                    );
-                }
-                Ok(JsVal::Undefined)
-            });
+            rt.set_native_method(proto, "initUIEvent", init_ui_event);
+        }
+        if name == "MouseEvent" {
+            rt.set_native_method(proto, "getModifierState", get_modifier_state_mouse);
+        }
+        if name == "KeyboardEvent" {
+            rt.set_native_method(proto, "getModifierState", get_modifier_state_keyboard);
+        }
+        if name == "MouseEvent" {
+            rt.set_native_method(proto, "initMouseEvent", init_mouse_event);
         }
     }
+    normalize_event_members(rt);
     if !rt.workers.dedicated() {
         web_storage::install(rt);
     }

@@ -41,6 +41,7 @@ fn construct(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         counters.total = number(rt, options, "total")?;
     }
     init(rt, ev, &name, bubbles, cancelable);
+    crate::events::set_event_brand(rt, ev, "ProgressEvent");
     rt.set_prop_raw(ev, "type", JsVal::Str(name));
     rt.set_prop_raw(ev, "composed", JsVal::Bool(composed));
     rt.events.counters.insert(ev, counters);

@@ -78,6 +78,7 @@ fn construct(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         data.url = url(rt, &v)?;
     }
     init(rt, ev, &name, bubbles, cancelable);
+    crate::events::set_event_brand(rt, ev, "StorageEvent");
     rt.set_prop_raw(ev, "type", JsVal::Str(name));
     rt.set_prop_raw(ev, "composed", JsVal::Bool(composed));
     rt.events.storage.insert(ev, data);

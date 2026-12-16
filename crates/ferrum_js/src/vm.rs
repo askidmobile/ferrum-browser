@@ -1416,6 +1416,8 @@ impl JsRuntime {
         self.write_data(obj, key, val, true)
     }
 
+    /// Append a brand-new own data property with a known shape transition
+
     // An explicitly assigned .prototype on an arrow or a native method
     // is an ordinary property. Only predefined function prototypes have
     // the special non-configurable descriptor.
@@ -1564,9 +1566,30 @@ impl JsRuntime {
         })
     }
 
-    fn reference_key(&mut self, target:&JsVal, index:JsVal) -> Result<JsString, JsVal> {
+    fn nullish_property_error(&mut self, target: &JsVal, index: &JsVal, write: bool) -> JsVal {
+        let kind = if matches!(target, JsVal::Null) { "null" } else { "undefined" };
+        let key = match index {
+            JsVal::Str(s) => Some(s.to_string()),
+            JsVal::Number(n) => Some(format_js_number(*n)),
+            JsVal::Bool(b) => Some(if *b { "true" } else { "false" }.to_string()),
+            JsVal::Null => Some("null".to_string()),
+            JsVal::Undefined => Some("undefined".to_string()),
+            JsVal::BigInt(n) => Some(n.to_string()),
+            JsVal::Symbol(s) => Some(symbols::display(s).to_string()),
+            JsVal::Object(_) => None,
+        };
+        let action = if write { "set" } else { "read" };
+        let hole = if write { "setting" } else { "reading" };
+        let msg = match key {
+            Some(k) => format!("TypeError: Cannot {action} properties of {kind} ({hole} '{k}')"),
+            None => format!("TypeError: Cannot {action} properties of {kind}"),
+        };
+        self.throw_str(msg)
+    }
+
+    fn reference_key(&mut self, target:&JsVal, index:JsVal, write: bool) -> Result<JsString, JsVal> {
         if target.is_nullish() {
-            return Err(self.throw_str("TypeError: cannot access null or undefined"));
+            return Err(self.nullish_property_error(target, &index, write));
         }
         self.property_key(index)
     }
@@ -1601,7 +1624,7 @@ impl JsRuntime {
                 }
             }
         }
-        let key=self.reference_key(target,index)?;
+        let key=self.reference_key(target,index,false)?;
         self.get_prop(target,&key)
     }
 
@@ -1668,7 +1691,7 @@ impl JsRuntime {
                     // IdentifierNames. The native-function grammar permits
                     // an anonymous representation in that case.
                     let label = if name.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || matches!(c,b'_'|b'$'))
-                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'_'|b'$')) {
+                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'_'|b'$'|b' ')) {
                         name
                     } else { "" };
                     format!("function {label}() {{ [native code] }}")
@@ -3505,7 +3528,10 @@ impl JsRuntime {
     fn write_property(&mut self,target:&JsVal,key:&str,val:JsVal,walk_chain:bool,strict:bool)->Result<(),JsVal>{
         let JsVal::Object(obj_id) = *target else {
             if target.is_nullish() {
-                return Err(self.throw_str("TypeError: cannot set properties of null or undefined"));
+                let kind = if matches!(target, JsVal::Null) { "null" } else { "undefined" };
+                return Err(self.throw_str(format!(
+                    "TypeError: Cannot set properties of {kind} (setting '{key}')"
+                )));
             }
             // ToObject(base).[[Set]] with the original primitive as receiver.
             let receiver = target.clone();
@@ -5203,6 +5229,9 @@ impl JsRuntime {
             }
             JsExpr::Member { object, prop, .. } => {
                 let obj = self.eval_expr(object, env, this_val)?;
+                if obj.is_nullish() {
+                    return Err(self.throw_str("TypeError: Cannot convert undefined or null to object"));
+                }
                 let obj = array::species::receiver(self, obj)?;
                 if let JsVal::Object(oid) = obj {
                     return self.delete_reference(env, oid, prop);
@@ -5211,7 +5240,10 @@ impl JsRuntime {
             JsExpr::Index { object, index, .. } => {
                 let obj = self.eval_expr(object, env, this_val)?;
                 let idx = self.eval_expr(index, env, this_val)?;
-                let k = self.reference_key(&obj, idx)?;
+                if obj.is_nullish() {
+                    return Err(self.throw_str("TypeError: Cannot convert undefined or null to object"));
+                }
+                let k = self.reference_key(&obj, idx, true)?;
                 let obj = array::species::receiver(self, obj)?;
                 if let JsVal::Object(oid) = obj {
                     return self.delete_reference(env, oid, &k);
@@ -5261,7 +5293,7 @@ impl JsRuntime {
             JsExpr::Index { object, index, .. } => {
                 let obj = self.eval_expr(object, env, this_val)?;
                 let idx = self.eval_expr(index, env, this_val)?;
-                let k = self.reference_key(&obj, idx)?;
+                let k = self.reference_key(&obj, idx, false)?;
                 let old = self.get_prop(&obj, &k)?;
                 let (old, next) = self.increment(&old, delta)?;
                 self.write_property(&obj, &k, next.clone(), true, self.envs[env.0].strict)?;
@@ -5656,7 +5688,7 @@ impl JsRuntime {
                         self.set_member_ic(&obj, prop, rhs.clone(), strict, ic)?;
                     }
                     PendingTarget::Index(obj, idx) => {
-                        let k = self.reference_key(&obj, idx)?;
+                        let k = self.reference_key(&obj, idx, true)?;
                         self.write_property(&obj, &k, rhs.clone(), true, strict)?;
                     }
                     PendingTarget::Special(access) => self.write_access(&access, rhs.clone())?,
@@ -5739,9 +5771,9 @@ impl JsRuntime {
                 // the reference name. A read-modify-write converts once.
                 let (k, final_v) = if op == JsAssignOp::Assign {
                     let rhs = self.eval_expr(value, env, this_val)?;
-                    (self.reference_key(&obj, idx)?, rhs)
+                    (self.reference_key(&obj, idx, true)?, rhs)
                 } else {
-                    let k = self.reference_key(&obj, idx)?;
+                    let k = self.reference_key(&obj, idx, false)?;
                     let cur = self.get_prop(&obj, &k)?;
                     if skip(&cur) {
                         return Ok(cur);
@@ -5892,10 +5924,10 @@ impl JsRuntime {
                         }
                         JsExpr::Index { object, index, optional } if !*optional => {
                             let recv = self.eval_expr(object, env, this_val)?;
-                            if recv.is_nullish() {
-                                return Err(self.throw_str("TypeError: cannot access null or undefined"));
-                            }
                             let idx = self.eval_expr(index, env, this_val)?;
+                            if recv.is_nullish() {
+                                return Err(self.nullish_property_error(&recv, &idx, false));
+                            }
                             let v = self.get_computed(&recv, idx)?;
                             (Some(v), recv)
                         }
@@ -6428,7 +6460,7 @@ impl JsRuntime {
                     _ => {}
                 }
             }
-            Err(rt.throw_str("TypeError: Function.prototype.toString requires a function"))
+            Err(rt.throw_str("TypeError: Function.prototype.toString requires that 'this' be a Function"))
         });
         self.install_forward(fp,Forward::Call);
         self.install_forward(fp,Forward::Apply);

@@ -145,7 +145,7 @@ impl JsRuntime {
         }
         ran
     }
-    pub(super) fn run_idle(&mut self, now: f64) -> bool {
+    pub(super) fn run_idle(&mut self, _now: f64) -> bool {
         if self.scheduling.idle.is_empty() || self.suppress_idle {
             return false;
         }
@@ -157,7 +157,7 @@ impl JsRuntime {
             .values()
             .map(|t| t.fire_at_ms)
             .filter(|&t| t > start)
-            .fold(now + 12., f64::min);
+            .fold(start + 12., f64::min);
         // Expiry can fall *during* a previous callback or one of its
         // microtasks. Recheck the earliest timeout between independent
         // tasks rather than marking every handle at the start of the turn.

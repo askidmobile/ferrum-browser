@@ -146,6 +146,7 @@ impl JsRuntime {
                 break;
             }
         }
+        let event_instance = crate::events::is_event(self, id);
         let o = &self.heap[id.0];
         if matches!(o.kind,ObjectKind::ModuleNamespace{..}){
             let mut keys:Vec<_>=o.props.iter().filter(|(key,slot)|
@@ -201,6 +202,9 @@ impl JsRuntime {
 
         }
         for (k, s) in &o.props {
+            if event_instance && crate::events::is_internal_event_field(self, id, k) {
+                continue;
+            }
             if enumerable_only && !s.enumerable {
                 continue;
             }
@@ -250,6 +254,7 @@ impl JsRuntime {
                 return Ok(out);
             }
             if matches!(o.kind, ObjectKind::Ordinary)
+                && !crate::events::is_event(self, *id)
                 && let Some(keys) = ordered_names(o, enumerable)
             {
                 return Ok(keys);
@@ -385,7 +390,11 @@ impl JsRuntime {
         if k=="length" && matches!(self.heap[id.0].kind,ObjectKind::Array(_)){
             return array::define_length(self,id,d)
         }
-        let prior = self.own_slot(id, k);
+        let prior = if crate::events::is_internal_event_field(self, id, k) {
+            None
+        } else {
+            self.own_slot(id, k)
+        };
         let obj = &self.heap[id.0];
         if matches!(obj.kind,ObjectKind::ModuleNamespace{..}) && !k.starts_with("@@"){
             let Some(current)=self.namespace_value(id,k) else{return Ok(false)};
@@ -413,9 +422,17 @@ impl JsRuntime {
             self.envs[self.global_env.0].bindings.remove(k);
         }
         self.heap[id.0].put(k, slot);
+        if crate::events::is_event(self, id) {
+            crate::events::expose_event_field(self, id, k);
+        }
         Ok(true)
     }
     fn describe(&mut self, v: &JsVal, k: &str) -> Result<JsVal, JsVal> {
+        if let JsVal::Object(o) = v
+            && crate::events::is_internal_event_field(self, *o, k)
+        {
+            return Ok(JsVal::Undefined);
+        }
         let slot = match v {
             JsVal::Object(o) => self.checked_slot(*o, k)?,
             JsVal::Str(s) => {
@@ -489,9 +506,15 @@ impl JsRuntime {
         if freeze && self.typed_info(*id).is_some_and(|v| v.3 > 0 && !self.immutable(&v.1)) {
             return false;
         }
+        let event = crate::events::is_event(self, *id);
         obj.props
-            .values()
-            .all(|slot| !slot.configurable && (!freeze || slot.accessor || !slot.writable))
+            .iter()
+            .filter(|(k, _)| {
+                !event || !crate::events::is_internal_event_field(self, *id, k)
+            })
+            .all(|(_, slot)| {
+                !slot.configurable && (!freeze || slot.accessor || !slot.writable)
+            })
     }
     pub(super) fn lock_properties(&mut self, args: &[JsVal], freeze: bool) -> Result<JsVal, JsVal> {
         let value = args.first().cloned().unwrap_or(JsVal::Undefined);
@@ -565,6 +588,11 @@ fn has(
         return Err(rt.throw_str("TypeError: Cannot convert null or undefined to object"));
     }
     let result = match this {
+        JsVal::Object(id)
+            if crate::events::is_internal_event_field(rt, *id, &key) =>
+        {
+            false
+        }
         JsVal::Object(id) => rt
             .checked_slot(*id, &key)?
             .is_some_and(|slot| !enumerable || slot.enumerable),
