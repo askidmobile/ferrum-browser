@@ -63,12 +63,16 @@ fn event_prototypes_expose_webidl_enumerable_members() {
                 Object.prototype.propertyIsEnumerable.call(Event.prototype,'constructor'),
                 typeof document.createEvent('MouseEvents').getModifierState,
                 typeof document.createEvent('KeyboardEvent').initKeyboardEvent,
-                Object.prototype.toString.call(document.createEvent('Event'))
+                Object.prototype.toString.call(document.createEvent('Event')),
+                typeof PointerEvent.prototype.getCoalescedEvents,
+                typeof PointerEvent.prototype.getPredictedEvents,
+                typeof InputEvent.prototype.getTargetRanges
             ].join(';')
         "#
         ),
         "25;screenX,screenY,clientX,clientY;getModifierState,initMouseEvent;\
-         view,detail,sourceCapabilities,which,initUIEvent,pseudoTarget;21;false;function;function;[object Event]"
+         view,detail,sourceCapabilities,which,initUIEvent,pseudoTarget;21;false;function;function;[object Event];\
+         undefined;undefined;undefined"
     );
 }
 
