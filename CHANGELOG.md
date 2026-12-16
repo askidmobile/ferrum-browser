@@ -18,7 +18,7 @@
 - **DOM-интерфейсы (`interfaces.rs`)**: прототипы получили корректный `@@toStringTag` (`Window`, `HTMLImageElement`, `HTMLDivElement`, `EventTarget` и др.).
 - **CSSStyleDeclaration и Navigator (`web_apis.rs`)**: поверхность атрибутов `CSSStyleDeclaration` распознаёт все стандартные CSS-свойства, включая `vector-effect`/`position-anchor`, `line-clamp` и vendor-префиксы (`webkit-*`), с возвратом пустой строки для незаданных значений, как в Chromium; `CSS.supports()` по-прежнему проверяет только фактически поддерживаемый движком набор свойств. `Navigator.prototype` получил WebIDL-геттеры `plugins`, `mimeTypes`, `permissions`, `webdriver` с brand-check, `Permissions.prototype.query` работает без жёсткой проверки receiver.
 - **Медиа и JS-семантика (`media.rs`, `vm.rs`, `lexer.rs`, `vm/*.rs`)**: `HTMLMediaElement.prototype.canPlayType` проверяет brand (`Illegal invocation`); сообщения об ошибках чтения/записи/удаления свойств `null`/`undefined`, `toString(radix)`, незавершённых строк и `Function.prototype.toString` приведены к формату V8; порядок вычисления ключа и `delete` для `null`/`undefined` уточнён; исправлен дедлайн `requestIdleCallback` относительно `start`.
-- **Тесты**: добавлен `tests/webidl_environment.rs` (6 регрессий: дефолты и энумерация событий, WebIDL-члены прототипов, DOM-теги и CSS-свойства, пользовательские свойства событий, аргументы legacy-инициализаторов, brand-check медиа и V8-сообщения об ошибках).
+- **Тесты**: добавлен `tests/webidl_environment.rs` (7 регрессий: дефолты и энумерация событий, WebIDL-члены прототипов, DOM-теги и CSS-свойства, пользовательские свойства событий, аргументы legacy-инициализаторов, brand-check медиа и V8-сообщения об ошибках).
 
 ## [0.3.0] - 2026-12-14
 

@@ -586,6 +586,7 @@ fn init(rt: &mut JsRuntime, ev: ObjId, name: &str, bubbles: bool, cancelable: bo
     set_event_field(rt, ev, "timeStamp", JsVal::Number(rt.now_ms()));
     set_event_field(rt, ev, "eventPhase", JsVal::Number(0.0));
     set_event_field(rt, ev, "target", JsVal::Null);
+    set_event_field(rt, ev, "srcElement", JsVal::Null);
     set_event_field(rt, ev, "currentTarget", JsVal::Null);
     for k in ["_stopped", "_imm_stopped", "cancelBubble"] {
         set_event_field(rt, ev, k, JsVal::Bool(false));
@@ -611,6 +612,12 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
 
 fn set_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str, val: JsVal) {
     rt.events.fields.entry(ev).or_default().insert(key.to_owned());
+    if let Some(slot) = rt.heap[ev.0].props.get_mut(key)
+        && !slot.accessor
+    {
+        slot.value = val;
+        return;
+    }
     rt.set_hidden(ev, key, val);
 }
 pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> bool {
@@ -843,9 +850,9 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("UIEvent", &[("view",0), ("detail",0), ("sourceCapabilities",0), ("which",0), ("initUIEvent",1), ("pseudoTarget",0), ("constructor",3)]),
     ("MouseEvent", &[("screenX",0), ("screenY",0), ("clientX",0), ("clientY",0), ("ctrlKey",0), ("shiftKey",0), ("altKey",0), ("metaKey",0), ("button",0), ("buttons",0), ("relatedTarget",0), ("pageX",0), ("pageY",0), ("x",0), ("y",0), ("offsetX",0), ("offsetY",0), ("movementX",0), ("movementY",0), ("fromElement",0), ("toElement",0), ("layerX",0), ("layerY",0), ("getModifierState",1), ("initMouseEvent",1), ("constructor",3)]),
     ("KeyboardEvent", &[("key",0), ("code",0), ("location",0), ("ctrlKey",0), ("shiftKey",0), ("altKey",0), ("metaKey",0), ("repeat",0), ("isComposing",0), ("charCode",0), ("keyCode",0), ("DOM_KEY_LOCATION_STANDARD",2), ("DOM_KEY_LOCATION_LEFT",2), ("DOM_KEY_LOCATION_RIGHT",2), ("DOM_KEY_LOCATION_NUMPAD",2), ("getModifierState",1), ("initKeyboardEvent",1), ("constructor",3)]),
-    ("PointerEvent", &[("pointerId",0), ("width",0), ("height",0), ("pressure",0), ("tiltX",0), ("tiltY",0), ("azimuthAngle",0), ("altitudeAngle",0), ("tangentialPressure",0), ("twist",0), ("pointerType",0), ("isPrimary",0), ("persistentDeviceId",0), ("getPredictedEvents",1), ("constructor",3), ("getCoalescedEvents",1)]),
+    ("PointerEvent", &[("pointerId",0), ("width",0), ("height",0), ("pressure",0), ("tiltX",0), ("tiltY",0), ("azimuthAngle",0), ("altitudeAngle",0), ("tangentialPressure",0), ("twist",0), ("pointerType",0), ("isPrimary",0), ("persistentDeviceId",0), ("constructor",3)]),
     ("FocusEvent", &[("relatedTarget",0), ("constructor",3)]),
-    ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("getTargetRanges",1), ("constructor",3)]),
+    ("InputEvent", &[("data",0), ("isComposing",0), ("inputType",0), ("dataTransfer",0), ("constructor",3)]),
     ("WheelEvent", &[("deltaX",0), ("deltaY",0), ("deltaZ",0), ("deltaMode",0), ("wheelDeltaX",0), ("wheelDeltaY",0), ("wheelDelta",0), ("DOM_DELTA_PIXEL",2), ("DOM_DELTA_LINE",2), ("DOM_DELTA_PAGE",2), ("momentum",0), ("constructor",3)]),
     ("MessageEvent", &[("data",0), ("origin",0), ("lastEventId",0), ("source",0), ("ports",0), ("userActivation",0), ("initMessageEvent",1), ("constructor",3)]),
     ("CloseEvent", &[("wasClean",0), ("code",0), ("reason",0), ("constructor",3)]),
@@ -1036,9 +1043,6 @@ fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueR
     }
     Ok(JsVal::Undefined)
 }
-fn event_list_method(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> ValueResult {
-    Ok(JsVal::Object(rt.alloc_array(Vec::new())))
-}
 
 fn normalize_event_members(rt: &mut JsRuntime) {
     for (interface, members) in EVENT_MEMBERS {
@@ -1071,10 +1075,7 @@ fn normalize_event_members(rt: &mut JsRuntime) {
                         let f = match name {
                             "initKeyboardEvent" => rt.alloc_native_fn("initKeyboardEvent", init_keyboard_event),
                             "initMessageEvent" => rt.alloc_native_fn("initMessageEvent", init_message_event),
-                            "getTargetRanges" => rt.alloc_native_fn("getTargetRanges", event_list_method),
-                            "getCoalescedEvents" => rt.alloc_native_fn("getCoalescedEvents", event_list_method),
-                            "getPredictedEvents" => rt.alloc_native_fn("getPredictedEvents", event_list_method),
-                            _ => rt.alloc_native_fn("eventMethod", |_, _, _| Ok(JsVal::Undefined)),
+                            _ => continue,
                         };
                         rt.heap[f.0].constructible = false;
                         JsVal::Object(f)
