@@ -9,8 +9,8 @@
 <h1 align="center">Ferrum Browser</h1>
 
 <p align="center">
-  <strong>Полноценный 64-битный веб-браузер и модульный веб-движок, написанный с нуля на чистом Rust.</strong><br>
-  Без Chromium, WebView2, CEF, Gecko, WebKit и V8 — и с <strong>нулём внешних крейтов</strong>.
+  <strong>Браузер для Windows x64 с модульным веб-движком на Rust.</strong><br>
+  Собственные движки отрисовки и JavaScript. <strong>Без внешних Rust-крейтов.</strong>
 </p>
 
 <p align="center">
@@ -19,10 +19,10 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Лицензия: MIT" src="https://img.shields.io/badge/license-MIT-2ea44f"></a>
-  <img alt="Rust" src="https://img.shields.io/badge/Rust-1.85%2B%20%C2%B7%20Edition%202024-orange?logo=rust&amp;logoColor=white">
+  <img alt="Rust edition 2024" src="https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust&amp;logoColor=white">
   <img alt="Внешних крейтов: 0" src="https://img.shields.io/badge/external%20crates-0-blue">
   <img alt="Платформа: Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64%20(primary)-0078D6?logo=windows&amp;logoColor=white">
-  <img alt="Test262: 99.29%" src="https://img.shields.io/badge/Test262-99.29%25%20(65%2C484%2F65%2C951)-brightgreen">
+  <a href="docs/BENCHMARKS.md"><img alt="Отчёты Test262 и WPT" src="https://img.shields.io/badge/Test262%20%26%20WPT-reports-238636"></a>
 </p>
 
 <p align="center">
@@ -34,19 +34,18 @@
 
 ## Что такое Ferrum Browser?
 
-**Ferrum Browser** — полноценный 64-битный веб-браузер и браузерный движок, написанный **полностью с нуля на чистом Rust**. Он не оборачивает Chromium, WebView2, CEF, Gecko, WebKit или V8 и не зависит ни от одного стороннего крейта — все подсистемы живут в этом репозитории и собираются только со стандартной библиотекой Rust.
+**Ferrum Browser** — настольный браузер с собственным веб-движком. От получения ответа по HTTP до вывода на экран страница проходит через HTML-парсер, DOM, каскад CSS и расчёт вёрстки. Пока страница загружается, интерпретатор JavaScript может изменять тот же DOM.
 
-От HTTP/1.1, HTTP/2 и HTTP/3 (QUIC), TLS 1.2/1.3, потоковой распаковки `gzip`/`deflate`/`brotli`, 39 кодировок WHATWG, декодеров изображений (PNG, JPEG, GIF, BMP, ICO, SVG) и растеризатора шрифтов TrueType/WOFF/WOFF2 — до парсеров HTML5/CSS3, движка вёрстки, интерпретатора **ECMAScript 2026**, виртуальной машины **WebAssembly 1.0 + Threads/Atomics**, медиаконвейера **MSE/AV1/H.264/Opus/AAC** и 3D-конвейера **WebGL 1.0/2.0 (GLSL)**: всё это реализовано здесь с нуля.
+В репозитории находятся оболочка браузера и 11 библиотечных крейтов. В Windows Ferrum использует системные службы, в том числе Schannel для TLS, Media Foundation для декодирования и AppContainer для изоляции процессов отрисовки.
 
-## Чем Ferrum хорош
+## Особенности реализации
 
-- **Действительно ноль зависимостей.** Никакого графа `crates.io`, вендоренных C/C++-движков и скрытых динамических библиотек. `cargo build` работает офлайн, а весь код можно прочитать и проверить в одном workspace.
-- **Полный вертикальный стек.** Большинство проектов закрывают один слой (парсер HTML, JS-рантайм или рендерер). Ferrum связывает сетевой стек, песочницу браузера, DOM, CSS-каскад, вёрстку, растеризатор, JavaScript, WebAssembly, WebGL, медиа и настоящий десктопный интерфейс в один рабочий браузер.
-- **Модульность.** Каждая подсистема — отдельный Rust-крейт с небольшим публичным API. Можно взять браузер целиком, только `ferrum_html` + `ferrum_css` для разбора страницы, `ferrum_js` как встраиваемый JS-рантайм или `ferrum_net` как HTTP-клиент.
-- **Ориентация на стандарты.** Соответствие ECMAScript измеряется официальным набором Test262 (99,29% на 65 951 режиме в проверенных 20 разделах; 16 из 20 разделов — 100%), веб-API — наборами WPT, а производительность сравнивается с Chrome 158 в [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-- **Быстро там, где это важно.** Рукописный x86-64 AVX2 `asm!`-композитор с переносимым fallback, runtime-диспетчеризация SIMD, холодный старт 39,9 мс, потоковая распаковка без двойного буфера, быстрый путь числовых циклов в JS VM и компактная событийная оболочка браузера.
-- **Безопасность по построению.** Каждая вкладка работает в отдельном процессе Windows AppContainer с восстановлением после сбоя, за CSP, HSTS, COOP/COEP/CORP, SRI, cookie jar со списком Public Suffix, строгим TLS 1.2/1.3 с проверкой OCSP/CRL и усиленными бинарными декодерами.
-- **Маленькая команда — большая ответственность.** Один workspace, один язык, одна команда сборки. Проект легко изучать, форкать, встраивать и развивать.
+- **Локальные зависимости.** Все зависимости Rust входят в рабочее пространство. С установленными инструментами Rust MSVC и Windows SDK проект можно собрать без сети.
+- **Общий движок.** Настольное приложение, тесты без графического интерфейса и средства проверки стандартов используют одни и те же парсеры и исполняющую среду.
+- **Библиотеки.** Для запросов к DOM можно использовать `ferrum_html` и `ferrum_css`, для встраивания JS — `ferrum_js`, а для HTTP-клиента — `ferrum_net`.
+- **Воспроизводимые проверки.** [Test262 и Web Platform Tests](docs/BENCHMARKS.md) проверяют JavaScript и веб-API. В отчётах указан состав каждого прогона.
+- **Оптимизации для CPU.** Лексер и сканер строк JSON используют AVX2 при наличии поддержки. Для части числовых циклов в Windows x64 есть отдельный интерпретатор байткода. В [плане SIMD и ARM64](docs/JS_ASM_ARM_PLAN.md) перечислены проверки для новых реализаций.
+- **Изоляция процессов.** В настольной версии Windows вкладки отрисовываются в процессах AppContainer. Доступ к сети и локальным ресурсам проходит через брокер.
 
 ## Для чего он нужен
 
@@ -56,32 +55,36 @@
 - **Для изучения браузерных технологий** — понятная сквозная реализация того, из чего состоят браузеры: сетевые протоколы, парсеры, вёрстка, графика, сборка мусора, медиа и GPU-подобные конвейеры.
 - **Как основа для собственного браузера** — переиспользуйте крейты, заменяйте оболочку или расширяйте движок; лицензия MIT, ноль внешних зависимостей.
 
+## Последние изменения
+
+В [PR №5](https://github.com/askidmobile/ferrum-browser/pull/5) уточнили передачу событий между документами и сохранение ссылок на функции в дочерних фреймах с тем же источником. При наведении обновляются контуры, встроенный SVG и направление текста у потомков. Изменения в отрисовке, сети и медиаплеере описаны в [журнале изменений](CHANGELOG.md).
+
 ## Основные возможности
 
 ### Браузерный движок (HTML5, CSS3, вёрстка, графика)
 
-- **HTML5**: потоковый токенизатор, отказоустойчивое построение DOM-дерева (автозакрытие тегов, void-элементы, SVG-поддеревья, HTML-сущности), компактная индексная DOM-арена (`NodeId`) без утечек, живой `innerHTML`, Shadow DOM и Custom Elements.
-- **CSS3**: полноценный движок селекторов (`querySelector` / `querySelectorAll`, `:nth-child`, `:not`, `:hover`, `:focus`, атрибутные селекторы и другие), специфичность и каскад, CSS-переменные `var(--custom)`, выражения `calc()`, `@media`-запросы (`min-width`, `max-width`, `prefers-color-scheme`), UA-таблица стилей.
-- **Вёрстка**: Block, Inline (перенос строк по метрикам глифов), Flexbox, CSS Grid, HTML-таблицы (`colspan`, автоматическая ширина колонок), Float, позиционирование (`relative`, `absolute`, `fixed`), контексты наложения (`z-index`), hit-testing.
-- **2D-рендерер**: аналитическая SDF-растеризация скруглённых прямоугольников, рамок, мягких теней (`box-shadow`), линейных и радиальных градиентов, кривых Безье и SVG-путей; полный контекст HTML5 `<canvas>` 2D.
-- **Шрифты и SIMD**: собственный парсер и антиалиасинговый растеризатор TrueType (`.ttf`) / WOFF / WOFF2 (`cmap` форматы 4/12, простые и составные глифы, кернинг, LRU-кэш глифов, кириллица/латиница/спецсимволы, встроенный резервный шрифт); x86-64 AVX2 `asm!`-композитинг и преобразование NV12 → BGRA с runtime-выбором и fallback `--features portable-pixels`.
+- **HTML и DOM.** Парсер строит дерево узлов с идентификаторами `NodeId`. Движок обрабатывает изменения DOM, запросы по селекторам, текстовые диапазоны, Shadow DOM и Custom Elements.
+- **CSS.** Селекторы, специфичность, каскад, пользовательские свойства, `calc()`, медиазапросы, градиенты и многослойные фоны.
+- **Вёрстка.** Блочный и строчный потоки, Flexbox, Grid, таблицы, многоколоночный текст, позиционирование, контексты наложения и проверка попадания указателя.
+- **Отрисовка.** Движок обрабатывает контуры SVG. В Canvas 2D доступны отсечение, штриховые линии и преобразования текста.
+- **Шрифты и пиксели.** Поддерживаются TrueType, WOFF и WOFF2, кэширование глифов, композиция с AVX2 и преобразование NV12 → BGRA. Для проверки переносимых функций обработки пикселей используйте `--features ferrum_platform/portable-pixels`.
 
 ### JavaScript (`ferrum_js`)
 
-- Лексер, Pratt-парсер и интерпретатор **ECMAScript 2026**: классы и приватные элементы, ES-модули (`import`/`export`), `Promise` / `async` / `await`, асинхронные генераторы и итераторы, `Proxy` / `Reflect`, `Intl`, `Temporal`, Unicode `RegExp`, Mark-and-Sweep GC, ограничение бюджета исполнения для безопасных страниц.
+- Интерпретатор поддерживает классы и закрытые поля, ES-модули, промисы, `async`-функции, генераторы, `Proxy`, `Reflect`, `Intl` и `Temporal`. Для исполнения задан бюджет шагов. Между задачами обработчик сообщений и таймеров возвращает управление отрисовке.
 - **Веб-API**: `fetch`, `ReadableStream` / `WritableStream` / `TransformStream`, `XMLHttpRequest` (включая `responseXML`), `WebSocket`, `EventSource`, `IndexedDB`, `CacheStorage`, `StorageBuckets`, Origin Private File System (`fs`), `localStorage` / `sessionStorage`, Custom Elements / Shadow DOM, `MutationObserver` / `ResizeObserver` / `IntersectionObserver`, `TrustedTypes`, DOM-события, canvas, history, таймеры, воркеры.
-- **Бинарные данные и многопоточность**: `ArrayBuffer`, resizable-буферы, `SharedArrayBuffer`, `Atomics` (включая `waitAsync`), `DataView`, все `TypedArray`, включая `Float16Array`, `DedicatedWorker`, `MessageChannel` / `BroadcastChannel`, `TextEncoder` / `TextDecoder` (все 39 кодировок WHATWG).
-- Проверено официальным Test262 (ревизия декабря 2026): **65 484 / 65 951 режимов (99,29%)** в проверенных 20 разделах, 16 разделов — на 100%; точечные исправления соответствия закрывают Annex B, `EvalDeclarationInstantiation`, early errors парсера, legacy-семантику RegExp и дескрипторы WeakRef/FinalizationRegistry.
+- **Двоичные данные.** Движок поддерживает 12 видов типизированных массивов, включая `Float16Array`, `BigInt64Array` и `BigUint64Array`, буферы переменного размера, `SharedArrayBuffer`, `Atomics`, `DataView`, воркеры и обмен сообщениями. `TextEncoder` записывает UTF-8, а `TextDecoder` читает несколько кодировок WHATWG.
+- **Строки и RegExp.** Строковые операции учитывают позиции в UTF-16 и сохраняют одиночные суррогаты. Для подходящих шаблонов поиск пропускает невозможные начальные позиции с учётом бюджета работы.
 
 ### WebAssembly, WebGL и медиа
 
 - **WebAssembly 1.0 + Threads/Atomics (`ferrum_wasm`)**: полный декодер `.wasm` (`\0asm`), валидатор и стековая ВМ (`i32`, `i64`, `f32`, `f64`, `call_indirect`, `sign-ext`, `bulk-memory`, `trunc-sat`, полный набор атомарных инструкций `0xFE`, `memory.grow/copy/fill`); JS API `WebAssembly.Module` / `Instance` / `Memory` (включая `{ shared: true }` → Worker) / `Table` / `Global` / `instantiate` / `compile` / `compileStreaming` / `validate`.
 - **WebGL 1.0 / 2.0 (`ferrum_webgl`)**: собственный компилятор **GLSL ES 1.00 / 3.00** (`vec2/3/4`, `mat2/3/4`, `sampler2D`, swizzling, встроенные геометрические и тригонометрические функции, пользовательские функции и циклы), вершинные и фрагментные шейдеры, VBO/IBO/VAO, FBO-рендеринг в текстуру, перспективно-корректная барицентрическая интерполяция (`1/w`), Z-буфер, отсечение граней, альфа-блендинг, 2D-текстуры и мипмапы.
-- **Медиа (`ferrum_media`)**: `<video>` / `<audio>`, `MediaSource` / `SourceBuffer` с ABR, `remove()`, `timestampOffset`, `sequence`/`segments`; декодирование H.264/AVC, AV1, VP9/WebM, AAC, Opus и MP3 через Windows Media Foundation с ограничением памяти буфера и поддержкой `Range` / `If-Range`.
+- **Медиа (`ferrum_media`).** Аудио, видео и Media Source Extensions используют ограниченные буферы. Проигрыватель заранее планирует декодирование, обрабатывает перемотку, запросы диапазонов и переключение качества. Доступность кодеков зависит от Windows Media Foundation.
 
 ### Сеть, хранилища и безопасность
 
-- **Протоколы**: HTTP/1.1, HTTP/2 (ALPN `h2`) и HTTP/3 (QUIC), нативный HTTPS TLS 1.2 / 1.3 с SNI и OCSP/CRL через Windows Schannel, RFC 9111 HTTP-кэш (RAM LRU + диск, `ETag`/`If-None-Match`, `Last-Modified`, `If-Range` для файлов 96+ МиБ) и cookie jar по RFC 6265bis (`HttpOnly`, `Secure`, `SameSite`, `Partitioned`, `__Host-`/`__Secure-`, Public Suffix List).
+- **Соединения и кэш.** Ferrum повторно использует подходящие соединения HTTP/1.1 для GET-запросов и поддерживает HTTP/2 и HTTP/3. Кэши в памяти и на диске поддерживают повторную проверку и запросы диапазонов. В [описании сети](docs/NETWORKING_AND_SECURITY.md) разобраны пулы соединений, DNS, разделение кэша и Resource Timing.
 - **Защита транспорта**: потоковые `gzip` / `deflate` / Brotli с защитой от zip-бомб (64 МиБ), проверка Subresource Integrity (SRI) до выдачи данных, HSTS, CSP, COOP/COEP/CORP, CORS, cross-origin isolation, защита от CRLF-инъекций, строгие правила same-origin и редиректов схем.
 - **Изолированные вкладки**: каждая вкладка работает в отдельном процессе Windows AppContainer с восстановлением после сбоя и без консольных окон; профиль, кэш и загрузки хранятся локально.
 - **Декодеры изображений**: усиленные декодеры PNG, JPEG (baseline и progressive DCT), GIF (LZW), BMP, ICO и SVG.
@@ -90,12 +93,12 @@
 
 - Многовкладочный интерфейс с прокруткой вкладок и восстановлением недавно закрытых (`Ctrl+Shift+T`).
 - Омнибокс с URL/поиском и автодополнением, панель безопасности/TLS/кэша/куки, панель закладок, история, менеджер загрузок (`about:downloads`), поиск по странице, масштабирование 50–300%, тёмная и светлая темы.
-- Встроенные **DevTools** (`F12` / `Ctrl+Shift+I`): инспектор DOM и вычисленных CSS-стилей (`Elements` + «Исследовать элемент»), интерактивная JS-консоль (`Console`), монитор сети с индикацией кэша (`Network`).
+- Откройте **DevTools** клавишами `F12` или `Ctrl+Shift+I`. В Elements доступны дерево DOM и вычисленные стили, в Console — выполнение JavaScript, а в Network — статус, признак загрузки из кэша, размер ответа и длительность запроса.
 - Встроенные страницы: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings` и `view-source:`.
 
 ## Архитектура
 
-Workspace состоит из 11 Rust-крейтов — все с **нулём внешних зависимостей**:
+Оболочка браузера использует 11 библиотечных крейтов одного рабочего пространства Cargo.
 
 | Крейт | Ответственность |
 |---|---|
@@ -103,8 +106,8 @@ Workspace состоит из 11 Rust-крейтов — все с **нулём 
 | `ferrum_net` | URL-парсер, HTTP/1.1, HTTP/2, HTTP/3 (QUIC), TLS-клиент, HTTP-кэш, cookies, 39 кодировок WHATWG, DEFLATE/Gzip/Brotli |
 | `ferrum_html` | HTML5-токенизатор, отказоустойчивый построитель дерева, декодер сущностей, DOM-арена, мутации |
 | `ferrum_css` | CSS3-токенизатор/парсер, селекторы, специфичность и каскад, значения/математика, переменные, media queries, UA-стили |
-| `ferrum_layout` | Block, inline, flex, grid, таблицы, float, позиционирование, контексты наложения, отрисовка и hit-testing |
-| `ferrum_render` | 2D SDF-растеризатор, градиенты, тени, Безье/SVG-пути, шрифты TrueType/WOFF, Canvas 2D |
+| `ferrum_layout` | Блочная и строчная вёрстка, flex, grid, таблицы, колонки, float, позиционирование, отрисовка и проверка попадания |
+| `ferrum_render` | Растеризация, градиенты, тени, контуры, отрисовка шрифтов и Canvas 2D |
 | `ferrum_image` | Чистые Rust-декодеры PNG, JPEG, GIF, BMP, ICO и SVG |
 | `ferrum_js` | Движок ECMAScript 2026, DOM/Web API, воркеры, потоки, хранилища, fetch/XHR/WebSocket, привязки MSE/WebGL |
 | `ferrum_wasm` | Декодер, валидатор и ВМ WebAssembly 1.0 + Threads/Atomics |
@@ -115,30 +118,38 @@ Workspace состоит из 11 Rust-крейтов — все с **нулём 
 
 ## Стандарты и бенчмарки
 
-- **Test262 (официальный набор, ревизия декабря 2026, `e4a5a93b…`)**: `65 484 / 65 951` режимов (**99,29%**) в проверенных 20 разделах; 16 из 20 разделов — 100%, включая `Array`, `Object`, `JSON`, `Promise`, `Map`, `Set`, `Reflect`, `Math`, `Number`, `Date`.
-- **WPT (15 закреплённых наборов)**: 10 наборов на 100% (`webstorage`, `IndexedDB`, `fs`, `storage/buckets`, `cache-storage`, `streams` и связанные); частичное покрытие в `xhr` (73/74 файлов, 581/1), `fetch/api/*`, `streams/readable-streams`.
-- **Производительность**: AVX2 `asm!`-композитор до 11,76× быстрее переносимого пути; холодный старт GUI 39,9 мс; 20 вкладок при 717 МиБ working set; 30-минутный стресс-тест MSE + ABR прокачивает 42 МиБ, удерживая 1,86 МиБ в RAM.
-- Полная методика и таблицы: [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/NETWORKING_AND_SECURITY.md](docs/NETWORKING_AND_SECURITY.md), [docs/JS_WASM_WEBGL.md](docs/JS_WASM_WEBGL.md), [docs/RENDERING_AND_LAYOUT.md](docs/RENDERING_AND_LAYOUT.md).
+- **Test262.** В [отчёте по 20 разделам](docs/BENCHMARKS.md) для ревизии `e4a5a93b…` зафиксировано 65 484 успешных режима из 65 951 (99,29%). Это результат выбранных разделов. Один режим — одно исполнение теста, например в строгом или обычном режиме.
+- **Проверка изменений JavaScript.** В [18 выбранных разделах](docs/JS_ASM_ARM_PLAN.md) прошли 10 288 из 10 292 режимов. Четыре прежних сбоя относятся к одиночным суррогатам UTF-16 в `RegExp.source`. Выборка пересекается с предыдущим отчётом.
+- **Web Platform Tests.** В [отчёте WPT](docs/BENCHMARKS.md) перечислены 15 закреплённых наборов и известные сбои. По умолчанию запускается IndexedDB. Другой набор можно выбрать через `--suite`.
+- **Производительность.** [Бенчмарк JavaScript](examples/js_bench.rs) измеряет исполнение девяти заранее разобранных программ, в том числе индексацию ASCII и сборку строки. Разбор исходников, JSON, регулярные выражения и загрузку страниц нужно измерять отдельно.
+- [Методы проверки и план ARM64](docs/JS_ASM_ARM_PLAN.md) · [Сеть и безопасность](docs/NETWORKING_AND_SECURITY.md) · [JavaScript, Wasm и WebGL](docs/JS_WASM_WEBGL.md) · [Отрисовка и вёрстка](docs/RENDERING_AND_LAYOUT.md)
 
 ## Быстрый старт (Windows x64)
 
-Требуется Rust 1.85+ (`x86_64-pc-windows-msvc`, Edition 2024). Никакие внешние библиотеки и скачивание пакетов не нужны.
+Для сборки нужны актуальная стабильная версия Rust для `x86_64-pc-windows-msvc` (Edition 2024), средства сборки C++ Visual Studio и Windows SDK. Проверки из [плана JS](docs/JS_ASM_ARM_PLAN.md) выполнялись на Rust 1.100.0.
 
 ```bash
 git clone https://github.com/askidmobile/ferrum-browser.git
 cd ferrum-browser
 
-# Сборка и запуск браузера в release-режиме (рекомендуется для 60 FPS WebGL/Wasm)
-cargo run --release
+# Проверить рабочее пространство и запустить релизную сборку
+cargo check --workspace --locked
+cargo run --release --locked
 
-# Полный набор модульных, интеграционных и security-тестов
+# Запустить тесты и бенчмарк JavaScript
 cargo test --workspace --locked
+cargo run --release --locked --example js_bench
 
-# Опционально: живой аудит (BadSSL TLS + бенчмарк Wikipedia/GitHub/HN + HTTP-кэш)
-cargo test --release --test live_audit -- --ignored --nocapture
+# Необязательные тесты с обращениями к внешним сайтам
+cargo test --locked --release --test live_audit -- --ignored --nocapture
 ```
 
-Основная платформа: **Windows x64**. Слой `ferrum_platform` изолирован для портирования на Linux и macOS.
+Основная настольная платформа — **Windows x64**. Для проверки кода под Windows ARM64 сначала установите стандартную библиотеку целевой платформы.
+
+```bash
+rustup target add aarch64-pc-windows-msvc
+cargo check --workspace --locked --all-targets --target aarch64-pc-windows-msvc
+```
 
 ## Горячие клавиши
 
@@ -162,16 +173,16 @@ cargo test --release --test live_audit -- --ignored --nocapture
 
 ## Статус проекта и честные ограничения
 
-Ferrum — активный амбициозный проект, доказывающий, что полноценный браузерный движок можно собрать на чистом Rust без единой зависимости.
+Проект развивается. Совместимость зависит от сайта и используемых веб-стандартов.
 
-- **Пока не идеальный ежедневный браузер** для любого сайта; работа над совместимостью продолжается.
-- **Основная цель — Windows x64**; для Linux/macOS требуется портирование `ferrum_platform`.
-- Часть продвинутых веб-стандартов ещё в работе: формат Source Map (ECMA-426) и полноценный отладчик не реализованы; несколько краевых случаев ECMAScript и полное выравнивание версии Unicode остаются в планах (см. [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+- Для **Windows ARM64** пройдена кросс-проверка `cargo check`. Линковку, запуск и производительность на ARM-устройствах нужно проверить отдельно.
+- Для **Linux и macOS** предусмотрено окно с буфером в памяти. Нативный интерфейс, TLS, медиа и изоляция процессов требуют дальнейшей работы. Подробности приведены в [матрице платформ](docs/JS_ASM_ARM_PLAN.md).
+- Требуют доработки отдельные случаи ECMAScript и соответствие версиям Unicode. Поддержка карт исходного кода и полноценного отладчика ещё не реализована.
 - Встроенные QA-наборы и воспроизводимые бенчмарки входят в репозиторий — см. [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Участие в разработке
 
-Issues, идеи и pull requests приветствуются. Сначала прочитайте [CONTRIBUTING.md](CONTRIBUTING.md): проект держит правило **нуля внешних крейтов**, предпочитает стандартную библиотеку и платформенные API и просит тесты и измерения к изменениям поведения.
+Сначала прочитайте [CONTRIBUTING.md](CONTRIBUTING.md) и [AGENTS.md](AGENTS.md). Изменения проходят через PR в `main`. Запустите проверки, обработайте замечания и получите успешное ревью Codex для последнего коммита. После успешных проверок выполните слияние через GitHub и обновите локальную копию, сохранив незавершённую работу.
 
 ## Лицензия
 
