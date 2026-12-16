@@ -21,6 +21,7 @@ enum Event<T> {
     Done(T),
 }
 pub(crate) struct Sender<T> {
+    clock: crate::timing::Clock,
     tx: mpsc::Sender<Event<T>>,
     queued: Arc<AtomicUsize>,
     interested: bool,
@@ -37,6 +38,7 @@ pub(crate) fn channel<T>(req: &HttpRequest) -> (Sender<T>, Reply<T>) {
     let queued = Arc::new(AtomicUsize::new(0));
     (
         Sender {
+            clock: req.clock.clone(),
             tx,
             queued: queued.clone(),
             interested: req.progress.is_some(),
@@ -52,6 +54,9 @@ pub(crate) fn channel<T>(req: &HttpRequest) -> (Sender<T>, Reply<T>) {
 }
 
 impl<T> Sender<T> {
+    pub fn request(&self) {
+        self.clock.request();
+    }
     pub fn abandoned(&self) -> bool {
         Arc::strong_count(&self.queued) == 1
     }
@@ -65,6 +70,7 @@ impl<T> Sender<T> {
         }
     }
     pub fn headers(&mut self, head: &Head, method: &str, bits: Option<usize>) {
+        self.clock.headers();
         if self.interested && eligible(head, method) {
             self.offset = Some(0);
             let _ = self.tx.send(Event::Headers(head.clone(), bits));
@@ -103,11 +109,29 @@ impl<T> Reply<T> {
     ) -> Result<(T, usize), String> {
         let mut observer = None;
         let mut sent = 0;
+        let mut pending = None;
+        let cancellable = client.request_lifetime(req).is_some();
         loop {
-            let event = self
-                .rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| disconnected)?;
+            if cancellable && client.request_cancelled(req) {
+                // Dropping this receiver abandons just its stream. The
+                // connection owner performs HTTP/2 or HTTP/3 cancellation.
+                return Err("Request cancelled".into());
+            }
+            let event = if let Some(event) = pending.take() {
+                event
+            } else {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let wait = if cancellable {
+                    remaining.min(crate::resolver::RESPONSE_CANCEL_CHECK)
+                } else {
+                    remaining
+                };
+                match self.rx.recv_timeout(wait) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+                    Err(_) => return Err(disconnected.into()),
+                }
+            };
             match event {
                 Event::Uploaded(n) => {
                     if let Some(progress) = &req.progress {
@@ -119,11 +143,27 @@ impl<T> Reply<T> {
                     observer =
                         client.begin_download(req, &head, summary.as_deref().or(tls), start)?;
                 }
-                Event::Bytes(data) => {
+                Event::Bytes(mut data) => {
                     self.queued.fetch_sub(1, Ordering::Relaxed);
+                    // Merge only fragments already available, never wait for
+                    // a minimum size. An application may be waiting for one
+                    // byte before it lets the server continue the stream.
+                    while data.len() < BLOCK {
+                        match self.rx.try_recv() {
+                            Ok(Event::Bytes(next)) if data.len() + next.len() <= BLOCK => {
+                                self.queued.fetch_sub(1, Ordering::Relaxed);
+                                data.extend_from_slice(&next);
+                            }
+                            Ok(event) => {
+                                pending = Some(event);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     if let Some(progress) = observer {
-                        progress.bytes(&data)?;
                         sent += data.len();
+                        progress.owned_bytes(data)?;
                     }
                 }
                 Event::Done(value) => return Ok((value, sent)),
@@ -147,7 +187,7 @@ impl HttpClient {
         {
             progress.bytes(raw.get(sent..).ok_or("Invalid network stream offset")?)?;
             let decoded = progress.finish()?;
-            return self.finish_response_decoded(req, head, decoded, tls, start);
+            return self.finish_response_decoded(req, head, decoded, raw.len(), tls, start);
         }
         self.finish_response(req, head, raw, tls, start)
     }

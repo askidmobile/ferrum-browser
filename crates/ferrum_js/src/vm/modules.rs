@@ -683,6 +683,10 @@ impl JsRuntime {
         let mut changed = false;
         while let Ok((id, info, result)) = self.modules.rx.try_recv() {
             changed = true;
+            if let Ok(response) = &result {
+                let initial = self.modules.entries[id].base.to_string();
+                self.record_resource(&initial, response, "script");
+            }
             self.transfers.push(info);
             let evaluated = result
                 .map_err(|e| self.throw_str(format!("TypeError: {e}")))

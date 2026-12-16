@@ -13,6 +13,252 @@ fn run(rt: &mut JsRuntime, src: &str) -> String {
     let v = rt.eval_script(src).unwrap_or_else(|e| panic!("{e}"));
     rt.val_to_string(&v)
 }
+
+#[test]
+fn strict_assignment_rechecks_globals_deleted_before_the_write() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            Object.defineProperty(globalThis, 'lhsA', {configurable: true, value: 1});
+            Object.defineProperty(globalThis, 'lhsB', {
+                configurable: true, get() { delete this.lhsB; return 4; }
+            });
+            (function () {
+                "use strict";
+                const result = [];
+                try { lhsA = (delete globalThis.lhsA, 2); } catch (e) { result.push(e.name); }
+                try { lhsB ^= 1; } catch (e) { result.push(e.name); }
+                return result.concat('lhsA' in globalThis, 'lhsB' in globalThis).join('|');
+            })()
+        "#),
+        "ReferenceError|ReferenceError|false|false"
+    );
+}
+
+#[test]
+fn assignment_keeps_the_original_reference_when_the_rhs_changes_scope() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            let x = 9, scope = { x: 1 }, error = "";
+            with (scope) { x += (delete scope.x, 4); }
+            try {
+                (function () {
+                    "use strict";
+                    missingBeforeRhs = (globalThis.missingBeforeRhs = 7, 8);
+                })();
+            } catch (e) { error = e.name; }
+            [x, scope.x, error, globalThis.missingBeforeRhs].join("|")
+        "#),
+        "9|5|ReferenceError|7"
+    );
+}
+
+#[test]
+fn arguments_parameter_shadows_the_implicit_object_in_nested_closures() {
+    let mut rt = runtime();
+    run(
+        &mut rt,
+        r#"
+        function save(first, arguments) {
+            return () => [first, arguments.id].join();
+        }
+        const saved=save(8, {id:9});
+        function mapped(value) {
+            arguments[0]=value+1;
+            return [value,arguments.length].join();
+        }
+        "#,
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        run(
+            &mut rt,
+            "[saved(),mapped(5,1), (function(arguments){return [arguments].join()})(12)].join('|')"
+        ),
+        "8,9|6,2|12"
+    );
+}
+
+#[test]
+fn string_append_preserves_snapshots_global_slots_and_rhs_side_effects() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            var text='abcdefghijklmnop';
+            var before=text;
+            text += 'a';
+            let snapshot=text;
+            for (let i=0; i<80; i++) text += 'z';
+            let prefix=text;
+            text += {valueOf(){ window.text='replacement'; return '!'; }};
+            let lexical='ABCDEFGHIJKLMNOP';
+            let copy=lexical;
+            lexical+='B';
+            let descriptors=Object.getOwnPropertyDescriptor(window,'text');
+            [text===prefix+'!',window.text===text,descriptors.value===text,
+             before,snapshot,copy,lexical].join('|')
+            "#
+        ),
+        "true|true|true|abcdefghijklmnop|abcdefghijklmnopa|ABCDEFGHIJKLMNOP|ABCDEFGHIJKLMNOPB"
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            var fixed='abcdefghijklmnop';
+            Object.defineProperty(window,'fixed',{writable:false});
+            var returned=(fixed+='!');
+            let threw=false;
+            try { (function(){ 'use strict'; fixed+='?'; })() } catch (e) { threw=e instanceof TypeError; }
+            [returned,window.fixed,fixed,threw].join('|')
+            "#
+        ),
+        "abcdefghijklmnop!|abcdefghijklmnop|abcdefghijklmnop|true"
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            var broken='\ud83d';
+            const first=broken;
+            broken+='\ude80';
+            var odd='\ud800';
+            for(let i=0;i<100;i++)odd+='Ж';
+            var old=odd; odd+='\udfff';
+            [first.charCodeAt(0),broken.codePointAt(0),broken.length,
+             old.length,odd.length,odd.charCodeAt(101),odd.charCodeAt(99)].join()
+            "#
+        ),
+        "55357,128640,2,101,102,57343,1046"
+    );
+}
+
+#[test]
+fn assignment_keeps_the_original_reference_across_side_effects() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            function reroute() {
+              var x = 10;
+              const scope = {x:3, get y() { delete this.y; return 5 }, a: 7, b: 8};
+              let outer = {y:0};
+              with (outer) {
+                with (scope) {
+                  var x = (delete scope.x, 4);
+                  y *= 2;
+                  a = b = (delete scope.a, delete scope.b, 9);
+                }
+              }
+              return [x, scope.x, outer.y, scope.y, scope.a, scope.b].join();
+            }
+            let count = 0;
+            const changing = {
+              x: 4,
+              get [Symbol.unscopables]() { return {x: ++count > 1} }
+            };
+            let x = 0;
+            with (changing) { x++; }
+            [reroute(), changing.x, x, count].join('|')
+            "#
+        ),
+        "10,4,0,10,9,9|5|0|1"
+    );
+}
+
+#[test]
+fn direct_eval_can_shadow_the_binding_only_for_later_references() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            function outer() {
+              var value = 3;
+              function update(arg = 1) {
+                value += (eval('var value = 20'), arg);
+                return value;
+              }
+              const first = update(), second = update(5);
+              function escaped() {
+                value = (\u0065val("var value='local'"), 'outer');
+                return value;
+              }
+              return [first, second, value, escaped(), value].join('|');
+            }
+            outer()
+            "#
+        ),
+        "20|20|9|local|outer"
+    );
+}
+
+#[test]
+fn logical_assignment_infers_names_and_chained_targets_run_once() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            let view, build=false, callback=true, first, second;
+            view ??= class {};
+            build ||= () => {};
+            callback &&= function(){};
+            (first) = second = function(){};
+            let reads = 0, record = {};
+            function getRecord() { ++reads; return record }
+            class Carrier {
+              #field;
+              set(v) { getRecord().field = this.#field = v; return this.#field }
+            }
+            const result = new Carrier().set(7);
+            [view.name,build.name,callback.name,first.name,reads,record.field,result,
+             (null ?? 4) && 3, false || (null ?? 5), null ?? 4 | 1].join('|')
+            "#
+        ),
+        "view|build|callback|second|1|7|7|3|5|5"
+    );
+    for script in [
+        "true || 0 ?? 3",
+        "true && 0 ?? 3",
+        "null ?? false || 3",
+        "null ?? true && 3",
+    ] {
+        assert!(rt.eval_script(script).is_err(), "{script}");
+    }
+}
+
+#[test]
+fn property_names_and_binding_identifiers_have_distinct_early_errors() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            const value = {['__proto__']: 42};
+            let first, second;
+            const result = ({__proto__: first, '__proto__': second} = value);
+            class C { static { const {await: ok} = {await: 7}; this.answer = ok; } }
+            [first, second, result === value, C.answer].join('|')
+            "#
+        ),
+        "42|42|true|7"
+    );
+    for source in [
+        "({__proto__: null, __proto__: null})",
+        "({x = {__proto__: null, __proto__: null}} = {})",
+        "([x = {__proto__: null, __proto__: null}] = [])",
+        "class C { static { var {await} = {} } }",
+        "class C { static { var {nested: {await}} = {} } }",
+    ] {
+        assert!(rt.eval_script(source).is_err(), "{source}");
+    }
+}
+
 #[test]
 fn closure_blocks_exceptions_arguments_and_escaped_identifiers() {
     let mut rt = runtime();

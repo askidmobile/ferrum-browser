@@ -15,6 +15,27 @@ fn prop_key(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsString, JsVal
     rt.property_key(value.cloned().unwrap_or(JsVal::Undefined))
 }
 fn value_of_key(k: String) -> JsVal {symbols::key(&k)}
+
+fn ordered_names(o: &JsObject, enumerable: bool) -> Option<Vec<JsVal>> {
+    let mut out = Vec::with_capacity(o.props.len().min(4096));
+    let mut previous = 0;
+    for (name, slot) in &o.props {
+        if (enumerable && !slot.enumerable) || name.starts_with("@@") {
+            continue;
+        }
+        if slot.order < previous || array::index(name).is_some() {
+            return None;
+        }
+        previous = slot.order;
+        out.push(if name.starts_with('\0') {
+            symbols::key(name)
+        } else {
+            JsVal::Str(name.clone())
+        });
+    }
+    Some(out)
+}
+
 fn require(rt: &mut JsRuntime, args: &[JsVal]) -> Result<ObjId, JsVal> {
     if let Some(&JsVal::Object(id)) = args.first() {
         Ok(id)
@@ -209,6 +230,42 @@ impl JsRuntime {
         keys.extend(names.into_iter().chain(syms).map(|(_, k)| k.to_owned()));
         keys
     }
+
+    // Object.keys and Object.getOwnPropertyNames need a fresh array, but the
+    // immutable JS strings in a property table can be shared with that array.
+    // The general enumerator still handles indices, exotic objects, proxies
+    // and tables whose storage order changed after a deletion.
+    pub(super) fn string_key_values(
+        &mut self,
+        value: &JsVal,
+        enumerable: bool,
+    ) -> Result<Vec<JsVal>, JsVal> {
+        if let JsVal::Object(id) = value {
+            let o = &self.heap[id.0];
+            if let ObjectKind::Array(items) = &o.kind
+                && o.props.is_empty()
+                && o.array_holes.is_empty()
+            {
+                let mut out = Vec::with_capacity(items.len() + usize::from(!enumerable));
+                out.extend((0..items.len()).map(|i| JsVal::Str(JsString::index(i as u32))));
+                if !enumerable {
+                    out.push(JsVal::str("length"));
+                }
+                return Ok(out);
+            }
+            if matches!(o.kind, ObjectKind::Ordinary)
+                && let Some(keys) = ordered_names(o, enumerable)
+            {
+                return Ok(keys);
+            }
+        }
+        Ok(self
+            .checked_keys(value, enumerable, false)?
+            .into_iter()
+            .map(value_of_key)
+            .collect())
+    }
+
     pub fn enumerable_keys(&self, val: &JsVal) -> Vec<String> {
         self.own_keys(val, true, false)
     }
@@ -713,11 +770,7 @@ pub(super) fn install(rt: &mut JsRuntime, c: ObjId) {
         if v.is_nullish() {
             return Err(rt.throw_str("TypeError: Missing target"));
         }
-        let keys = rt
-            .checked_keys(v, false, false)?
-            .into_iter()
-            .map(|k| symbols::key(&k))
-            .collect();
+        let keys = rt.string_key_values(v, false)?;
         Ok(JsVal::Object(rt.alloc_array(keys)))
     });
     rt.set_native_method(c, "getOwnPropertySymbols", |rt, _, args| {

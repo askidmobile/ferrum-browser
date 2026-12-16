@@ -5,6 +5,39 @@ fn icon(xml: &str) -> RgbaImage {
 }
 
 #[test]
+fn inline_chart_styles_override_attributes_and_reach_the_rasterizer() {
+    let doc = ferrum_html::parse_html(
+        r##"<svg id="chart" width="80" height="40">
+            <g fill-opacity="1" class="bars" fill="#f00">
+                <rect width="9" height="8"/>
+                <rect x="10" width="9" height="8" style="fill-opacity:initial"/>
+                <rect x="20" width="9" height="8" fill-opacity="0.9" class="custom"/>
+            </g>
+            <line x1="34" x2="64" y1="5" y2="5" stroke="blue" stroke-width="1"/>
+            <text x="40" y="18" text-anchor="start" dominant-baseline="alphabetic">ABC</text>
+        </svg>"##,
+    );
+    let sheet = ferrum_css::parse_stylesheet(
+        ".bars{fill-opacity:25%}.custom{fill-opacity:.5}
+         line{stroke-width:4;stroke-opacity:50%}
+         text{font-size:12px;text-anchor:end;dominant-baseline:hanging}",
+    );
+    let styles = ferrum_css::compute_styles(&doc, &[sheet], Default::default(), &Default::default());
+    let root = doc.get_element_by_id("chart").unwrap();
+    let image = InlineSvg::new(&doc, &styles)
+        .image(root, 80, 40, [0, 0, 0, 255])
+        .unwrap();
+    assert_eq!(image.get_pixel(5, 4), [255, 0, 0, 64]);
+    assert_eq!(image.get_pixel(15, 4), [255, 0, 0, 255]);
+    assert_eq!(image.get_pixel(25, 4), [255, 0, 0, 128]);
+    assert_eq!(image.get_pixel(40, 3), [0, 0, 255, 128]);
+    let pixels = |x, y| image.get_pixel(x, y)[3] > 0;
+    assert!((18..30).any(|y| (16..40).any(|x| pixels(x, y))));
+    assert!((9..18).all(|y| (0..80).all(|x| !pixels(x, y))));
+    assert!((18..40).all(|y| (41..80).all(|x| !pixels(x, y))));
+}
+
+#[test]
 fn use_resolves_forward_reference_symbol_viewbox_and_inheritance() {
     let img = icon(
         r##"<svg width="24" height="12" color="#ff8000">

@@ -192,6 +192,13 @@ pub(super) fn length(rt: &mut JsRuntime, target: &JsVal) -> Result<usize, JsVal>
     valid_length(rt, n as f64)
 }
 pub(super) fn to_length(rt: &mut JsRuntime, target: &JsVal) -> Result<usize, JsVal> {
+    if let JsVal::Object(id) = target
+        && let o = &rt.heap[id.0]
+        && let ObjectKind::Array(items) = &o.kind
+        && o.props.is_empty()
+    {
+        return Ok(items.len().max(o.sparse_len as usize));
+    }
     let value = rt.get_prop(target, "length")?;
     Ok(rt
         .number_checked(&value)?

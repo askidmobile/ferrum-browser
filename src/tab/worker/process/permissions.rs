@@ -11,6 +11,8 @@ pub(super) struct Permissions {
     read: Option<Instant>,
     write: Option<Instant>,
     activation: Option<Instant>,
+    right_pressed: bool,
+    menu_release: Option<(u64, u64, f32, f32, Instant)>,
     fullscreen: bool,
     viewports: VecDeque<(u32, u32)>,
 }
@@ -64,15 +66,23 @@ impl Permissions {
         self.read = None;
         self.write = None;
         self.activation = None;
+        self.right_pressed = false;
+        self.menu_release = None;
         self.fullscreen = false;
     }
     pub fn observe(&mut self, work: &Work) {
+        if self.version != work.version {
+            self.right_pressed = false;
+            self.menu_release = None;
+        }
         self.version = work.version;
         self.active = work.view.visible && work.view.focused;
         if !self.active {
             self.read = None;
             self.write = None;
             self.activation = None;
+            self.right_pressed = false;
+            self.menu_release = None;
         }
         let size = (work.view.w, work.view.h);
         if self.viewports.back() != Some(&size) {
@@ -82,6 +92,28 @@ impl Permissions {
             }
         }
         for input in &work.input {
+            // A reply is meaningful only for an observed press and release
+            // in this focused document. This is not a user activation grant.
+            match input {
+                Input::Task(Command::MouseDown(vp, MouseButton::Right, x, y, _)) => {
+                    self.right_pressed = self.active && vp.contains(*x, *y);
+                    self.menu_release = None;
+                }
+                Input::Task(Command::MouseUp(vp, MouseButton::Right, x, y, _, Some(serial))) => {
+                    self.menu_release = (self.active && self.right_pressed && vp.contains(*x, *y))
+                        .then(|| (*serial, work.serial, *x, *y, Instant::now()));
+                    self.right_pressed = false;
+                }
+                Input::Move(_, x, y, _) => {
+                    if self.menu_release.is_some_and(|(_, _, px, py, _)| (*x, *y) != (px, py)) {
+                        self.menu_release = None;
+                    }
+                }
+                _ => {
+                    self.right_pressed = false;
+                    self.menu_release = None;
+                }
+            }
             if let Input::Leave = input {
                 self.fullscreen = false;
                 self.activation = None;
@@ -218,8 +250,64 @@ impl Permissions {
         if let Some(status) = &update.status {
             self.address = Some(status.url.clone());
         }
+        if let Some(reply) = &mut update.context {
+            if !self.active || !self.menu_release.take().is_some_and(|(id, sent, _, _, at)| {
+                id == reply.serial && update.ack >= sent && fresh(Some(at))
+            }) {
+                update.context = None;
+            } else if reply.link.as_ref().is_some_and(|link| {
+                link.len() > 64 * 1024 || link.contains(['\r', '\n', '\0'])
+                    || !Url::parse(link).is_ok_and(|target| content_target(&url, &target))
+            }) {
+                reply.link = None;
+            }
+        }
         update.opened.retain(|(u, _)| content_target(&url, u));
         update.opened.truncate(8);
         true
     }
+}
+
+#[test]
+fn context_reply_needs_one_current_active_press_and_release() {
+    let url = Url::parse("https://example.test/").unwrap();
+    let network = Network::new(HttpClient::new(), 1, 1, url.clone(), None);
+    let vp = Rect { x: 0., y: 60., width: 800., height: 500. };
+    let down = || Input::Task(Command::MouseDown(vp, MouseButton::Right, 20., 85., Modifiers::default()));
+    let up = || Input::Task(Command::MouseUp(vp, MouseButton::Right, 20., 85., Modifiers::default(), Some(7)));
+    let work = |input: VecDeque<Input>, focused| Work {
+        input, version: 1, serial: 3,
+        video_gaps: Vec::new(),
+        view: View { w: 800, h: 500, dark: false, caret: false, visible: true, focused, panel: None, gpu_video: false },
+    };
+    let accepts = |gate: &mut Permissions, serial, ack| {
+        let out = Output {
+            ack,
+            context: Some(ContextReply { serial, allowed: true, link: None, node: Some(1) }),
+            ..Default::default()
+        };
+        let (mut packet, _) = Update::from_output(out, None, (0, 0), None, None, 0);
+        assert!(gate.validate(&mut packet, &network, &url));
+        packet.context.is_some()
+    };
+    let mut gate = Permissions::default();
+    gate.observe(&work(VecDeque::new(), true));
+    assert!(!accepts(&mut gate, 7, 3));
+    gate.observe(&work([up()].into(), true));
+    assert!(!accepts(&mut gate, 7, 3));
+    gate.observe(&work([down(), up()].into(), false));
+    assert!(!accepts(&mut gate, 7, 3));
+    gate.observe(&work([down(), up()].into(), true));
+    assert!(!accepts(&mut gate, 9, 3));
+    gate.observe(&work([down(), up()].into(), true));
+    assert!(!accepts(&mut gate, 7, 2));
+    gate.observe(&work([down(), up(), Input::Scroll(12.)].into(), true));
+    assert!(!accepts(&mut gate, 7, 3));
+    gate.observe(&work([down(), up(), Input::Move(vp, 42., 80., Modifiers::default())].into(), true));
+    assert!(!accepts(&mut gate, 7, 3));
+    gate.observe(&work([down()].into(), true));
+    gate.observe(&work([up()].into(), true));
+    assert!(gate.activation.is_none() && gate.read.is_none() && gate.write.is_none());
+    assert!(accepts(&mut gate, 7, 3));
+    assert!(!accepts(&mut gate, 7, 3), "the reply is single-use");
 }

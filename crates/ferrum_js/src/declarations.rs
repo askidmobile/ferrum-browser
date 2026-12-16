@@ -18,9 +18,16 @@ const RESOLVED: &[&str] = &[
     "bottom",
     "box-sizing",
     "color",
+    "column-count",
+    "column-fill",
+    "column-width",
     "column-gap",
     "cursor",
     "display",
+    "direction",
+    "dominant-baseline",
+    "fill-opacity",
+    "fill-rule",
     "flex-basis",
     "container",
     "container-name",
@@ -67,7 +74,10 @@ const RESOLVED: &[&str] = &[
     "position",
     "right",
     "row-gap",
+    "stroke-opacity",
+    "stroke-width",
     "text-align",
+    "text-anchor",
     "vertical-align",
     "text-overflow",
     "text-transform",
@@ -237,7 +247,7 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
     }
 }
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
-    rt.flush_layout();
+    rt.flush_element_layout(n);
     let fallback = if rt.view.styles.contains_key(&n) {
         None
     } else {
@@ -293,8 +303,16 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         .and_then(|p| rt.view.boxes.get(&p))
         .map_or(rt.viewport_size.0, |m| m.content_width);
     let spacing = |v: &LengthVal| px(v.resolve_or(parent_width, 0.));
+    let margin = |v: &LengthVal, edge: fn(ferrum_layout::EdgeSizes) -> f32| {
+        if pseudo == 0 && v.is_auto() && let Some(m) = metrics {
+            px(edge(m.margin))
+        } else {
+            spacing(v)
+        }
+    };
     match k {
         "display" => keyword(s.display),
+        "direction" => if s.direction_rtl { "rtl" } else { "ltr" }.into(),
         "position" => keyword(s.position),
         "float" => keyword(s.float),
         "white-space" => keyword(s.white_space),
@@ -331,6 +349,16 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             }
         }
         "opacity" => s.opacity.to_string(),
+        "fill-opacity" => s.vector_style().fill_opacity.unwrap_or(1.).to_string(),
+        "stroke-opacity" => s.vector_style().stroke_opacity.unwrap_or(1.).to_string(),
+        "stroke-width" => s.vector_style().stroke_width.as_ref().map(length).unwrap_or_else(|| "1px".into()),
+        "fill-rule" => s.vector_style().fill_rule.unwrap_or("nonzero").into(),
+        "text-anchor" => s.vector_style().text_anchor.unwrap_or("start").into(),
+        "dominant-baseline" => s.vector_style().dominant_baseline.unwrap_or("auto").into(),
+        "column-count" if s.multicol.count != 0 => s.multicol.count.to_string(),
+        "column-count" => "auto".into(),
+        "column-width" => s.multicol.width.map(px).unwrap_or_else(|| "auto".into()),
+        "column-fill" => if s.multicol.fill_auto { "auto" } else { "balance" }.into(),
         "color" => color(s.color),
         "background-color" => color(s.background_color),
         "background-image" => s
@@ -387,10 +415,10 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "padding-right" => spacing(&s.padding_right),
         "padding-top" => spacing(&s.padding_top),
         "padding-bottom" => spacing(&s.padding_bottom),
-        "margin-left" => spacing(&s.margin_left),
-        "margin-right" => spacing(&s.margin_right),
-        "margin-top" => spacing(&s.margin_top),
-        "margin-bottom" => spacing(&s.margin_bottom),
+        "margin-left" => margin(&s.margin_left, |m| m.left),
+        "margin-right" => margin(&s.margin_right, |m| m.right),
+        "margin-top" => margin(&s.margin_top, |m| m.top),
+        "margin-bottom" => margin(&s.margin_bottom, |m| m.bottom),
         "border-top-width" => px(s.border_top_width),
         "border-left-width" => px(s.border_left_width),
         "border-bottom-width" => px(s.border_bottom_width),

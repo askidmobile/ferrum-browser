@@ -9,31 +9,15 @@ use std::time::Duration;
 mod imp {
     use core::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
+    use crate::deadline::Timer;
     use std::sync::Arc;
     use std::time::Duration;
 
-    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
-    const TIMER_ACCESS: u32 = 0x0010_0002; // SYNCHRONIZE | TIMER_MODIFY_STATE
     const INFINITE: u32 = 0xFFFF_FFFF;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateWaitableTimerExW(
-            attrs: *const c_void,
-            name: *const u16,
-            flags: u32,
-            access: u32,
-        ) -> RawHandle;
-        fn SetWaitableTimer(
-            timer: RawHandle,
-            due_time: *const i64,
-            period: i32,
-            completion: *const c_void,
-            arg: *const c_void,
-            resume: i32,
-        ) -> i32;
-        fn CancelWaitableTimer(timer: RawHandle) -> i32;
         fn CreateEventW(
             attrs: *const c_void,
             manual_reset: i32,
@@ -62,7 +46,7 @@ mod imp {
 
     pub struct Waiter {
         event: Arc<Signal>,
-        timer: Option<OwnedHandle>,
+        timer: Option<Timer>,
     }
     impl Waiter {
         pub fn pair() -> Option<(Self, Arc<Signal>)> {
@@ -73,19 +57,7 @@ mod imp {
                     return None;
                 }
                 let signal = Arc::new(Signal(OwnedHandle::from_raw_handle(raw_event)));
-                let raw_timer = CreateWaitableTimerExW(
-                    null(),
-                    null(),
-                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                    TIMER_ACCESS,
-                );
-                let raw_timer = if raw_timer.is_null() {
-                    // Fallback for Windows versions prior to 1803.
-                    CreateWaitableTimerExW(null(), null(), 0, TIMER_ACCESS)
-                } else {
-                    raw_timer
-                };
-                let timer = (!raw_timer.is_null()).then(|| OwnedHandle::from_raw_handle(raw_timer));
+                let timer = Timer::new();
                 Some((
                     Self {
                         event: Arc::clone(&signal),
@@ -112,24 +84,14 @@ mod imp {
                     }
                 }
                 Some(dur) => {
-                    if let Some(timer) = &self.timer {
-                        let ticks = dur
-                            .as_nanos()
-                            .div_ceil(100)
-                            .clamp(1, i64::MAX as u128) as i64;
-                        let due = -ticks;
-                        let th = timer.as_raw_handle();
+                    if let Some(timer) = &self.timer && let Some(th) = timer.arm(dur) {
+                        let handles = [ev, th];
                         // SAFETY: valid timer & event handles; handles array lives for call.
-                        unsafe {
-                            if SetWaitableTimer(th, &due, 0, null(), null_mut(), 0) != 0 {
-                                let handles = [ev, th];
-                                let res = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
-                                if res == 0 {
-                                    let _ = CancelWaitableTimer(th);
-                                }
-                                return;
-                            }
+                        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        if res == 0 {
+                            timer.cancel();
                         }
+                        return;
                     }
                     let ms = dur.as_millis().clamp(1, (INFINITE - 1) as u128) as u32;
                     // SAFETY: valid event handle.

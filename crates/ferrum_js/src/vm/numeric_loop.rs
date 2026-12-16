@@ -32,6 +32,8 @@ struct Scalar<'a> {
 enum Elements {
     Dense(ObjId),
     Properties(Vec<f64>),
+    Ascii(JsString),
+    Utf16(Box<[u16]>),
     Typed(TypedKind, Storage, usize, usize),
 }
 enum BorrowedBuf<'a> {
@@ -55,7 +57,7 @@ impl BorrowedBuf<'_> {
     }
 }
 struct Sequence {
-    id: ObjId,
+    id: Option<ObjId>,
     elements: Elements,
     length: usize,
     writable: bool,
@@ -66,6 +68,17 @@ struct Store {
     sequence: usize,
     index: Reg,
     value: Reg,
+}
+
+/// A loop with one append statement and no observable calls can build a
+/// UTF-16 suffix in one buffer. The old value stays intact until commit.
+struct Append<'a> {
+    name: &'a str,
+    env: EnvId,
+    global: bool,
+    original: JsString,
+    unit: Reg,
+    suffix: Vec<u16>,
 }
 enum Completion {
     Empty,
@@ -84,6 +97,7 @@ struct Plan<'a> {
     count: usize,
     inspected: usize,
     completion: Completion,
+    append: Option<Append<'a>>,
 }
 
 #[inline]
@@ -118,6 +132,8 @@ impl Sequence {
         let i = self.index(n)?;
         match &self.elements {
             Elements::Properties(data) => Some(data[i]),
+            Elements::Ascii(text) => Some(f64::from(text.as_bytes()[i])),
+            Elements::Utf16(units) => Some(f64::from(units[i])),
             Elements::Dense(id) => {
                 let ObjectKind::Array(a) = &rt.heap[id.0].kind else {
                     return None;
@@ -163,13 +179,13 @@ impl Sequence {
             Elements::Typed(kind, _, offset, slot) => {
                 kind.write_elem(bufs[*slot].as_mut_slice(), *offset, i, n)
             }
-            Elements::Properties(_) => unreachable!(),
+            Elements::Properties(_) | Elements::Ascii(_) | Elements::Utf16(_) => unreachable!(),
         }
     }
     fn aliases(&self, other: &Self) -> bool {
         match (&self.elements, &other.elements) {
             (Elements::Typed(_, a, _, _), Elements::Typed(_, b, _, _)) => a.aliases(b),
-            _ => self.id == other.id,
+            _ => self.id.is_some() && self.id == other.id,
         }
     }
 }
@@ -223,7 +239,7 @@ impl Plan<'_> {
                 }
                 Some(kind.read_elem(&value, 0, 0))
             }
-            Elements::Properties(_) => None,
+            Elements::Properties(_) | Elements::Ascii(_) | Elements::Utf16(_) => None,
         }
     }
     // None -> deoptimize. Some(false) -> the test finished the loop.
@@ -282,6 +298,16 @@ impl Plan<'_> {
         let r = &mut self.regs;
         // Register sources are immutable until the back edge. All array
         // writes have been bounds checked, including the last one.
+        if let Some(output) = &mut self.append {
+            // Limit transient storage and leave exact byte-length errors
+            // near the string limit to the interpreter.
+            if output.suffix.len() == 1 << 20
+                || output.original.len() + (output.suffix.len() + 1) * 3 > MAX_CONCAT
+            {
+                return None;
+            }
+            output.suffix.push(integer_bits(r[output.unit as usize]) as u16);
+        }
         for s in &self.stores {
             self.arrays[s.sequence].save(
                 rt,
@@ -310,7 +336,7 @@ impl Plan<'_> {
         cost: usize,
     ) -> Option<(bool, bool, u32)> {
         use super::asm_x64::*;
-        if self.arrays.iter().any(|a| a.growable) {
+        if self.append.is_some() || self.arrays.iter().any(|a| a.growable) {
             return None;
         }
 
@@ -325,6 +351,9 @@ impl Plan<'_> {
         for (idx, arr) in self.arrays.iter().enumerate() {
             match &arr.elements {
                 Elements::Properties(_) => seq_kinds.push(SEQ_F64),
+                Elements::Ascii(_) | Elements::Utf16(_) if array_written[idx] => return None,
+                Elements::Ascii(_) => seq_kinds.push(SEQ_U8),
+                Elements::Utf16(_) => seq_kinds.push(SEQ_U16),
                 Elements::Dense(id) => {
                     if arr.length > 8192 {
                         return None;
@@ -494,6 +523,10 @@ impl Plan<'_> {
             let kind = seq_kinds[idx];
             let (ptr, defined) = match &arr.elements {
                 Elements::Properties(data) => (data.as_ptr() as *mut u8, 0usize),
+                // Read-only. The plan retains every string until all chunks
+                // have completed, and only Op::Read can refer to these slots.
+                Elements::Ascii(text) => (text.as_ptr().cast_mut(), 0usize),
+                Elements::Utf16(units) => (units.as_ptr().cast::<u8>().cast_mut(), 0usize),
                 Elements::Dense(_) => {
                     let (_, _, snap, _, bits) = &mut dense_snapshots[snap_cursor];
                     snap_cursor += 1;
@@ -602,7 +635,16 @@ impl Plan<'_> {
         Some((finished, interrupted, total_iters))
     }
 
-    fn flush(&self, rt: &mut JsRuntime) {
+    fn flush(&mut self, rt: &mut JsRuntime, last: &mut JsVal) {
+        if let Some(mut output) = self.append.take() {
+            output.original.append_js(&JsString::from_units(&output.suffix));
+            let result = JsVal::Str(output.original);
+            rt.envs[output.env.0].bindings.get_mut(output.name).unwrap().val = result.clone();
+            if output.global {
+                rt.heap[rt.global_obj.0].props.get_mut(output.name).unwrap().value = result.clone();
+            }
+            *last = result;
+        }
         for s in &self.scalars {
             if s.current == s.entry {
                 continue;
@@ -693,7 +735,7 @@ impl JsRuntime {
         drop(bufs);
         drop(owned_buffers);
         if iters != 0 {
-            plan.flush(self);
+            plan.flush(self, last);
         }
         if interrupted {
             self.step_budget = 0;

@@ -67,6 +67,18 @@ fn main() {
         "sum(262144)",
         34359869440.,
     );
+    measure(
+        "indexed ASCII",
+        "function read(s){let sum=0;for(let i=0;i<65536;i++)sum+=s.charCodeAt((i*9)&15);return sum}",
+        "read('0123456789abcdef')",
+        4595712.,
+    );
+    measure(
+        "append characters",
+        "var key='0123456789abcdef',assembled='';",
+        "assembled='';for(var i=0;i<16384;i++)assembled+=key.charAt((i*9)&15);assembled.length+assembled.charCodeAt(16383)",
+        16439.,
+    );
     for (name, collection) in [
         ("dense array", "[]"),
         ("typed array", "new Uint32Array(1024)"),

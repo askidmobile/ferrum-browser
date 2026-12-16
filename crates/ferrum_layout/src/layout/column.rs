@@ -64,6 +64,7 @@ fn stretch(item: &ComputedStyle, parent: &ComputedStyle) -> bool {
         && !item.margin_left.is_auto()
         && !item.margin_right.is_auto()
         && item.width.is_auto()
+        && !item.width_fit_content
 }
 
 fn initial(
@@ -212,7 +213,7 @@ fn resize(
 pub(super) fn arrange(
     ctx: &mut LayoutSession<'_, '_>,
     parent: &mut LayoutNode,
-    ids: Vec<NodeId>,
+    ids: Vec<FlexChild>,
     cb: Rect,
     definite: Option<f32>,
     containing_height: f32,
@@ -222,7 +223,7 @@ pub(super) fn arrange(
     let width = parent.dims.content.width;
     let reverse = parent.style.flex_direction == FlexDirection::ColumnReverse;
     let single = parent.style.flex_wrap == FlexWrap::Nowrap;
-    let cross_reverse = parent.style.flex_wrap == FlexWrap::WrapReverse;
+    let cross_reverse = (parent.style.flex_wrap == FlexWrap::WrapReverse) ^ parent.style.direction_rtl;
     let limit = definite.unwrap_or_else(|| {
         apply_explicit_height_constraints(
             &parent.style,
@@ -234,8 +235,15 @@ pub(super) fn arrange(
     });
     let mut lines = Vec::new();
     let mut line = Line::new();
-    for id in ids {
-        let item = initial(ctx, parent, id, cb, single);
+    for child in ids {
+        let item = match child {
+            FlexChild::Node(id) => initial(ctx, parent, id, cb, single),
+            _ => {
+                let (style, _) = child.generated(&parent.style).unwrap();
+                let outer = (single && stretch(style, &parent.style)).then_some(width);
+                generated::flex_box(ctx, parent, child, outer, definite.unwrap_or(0.))
+            }
+        };
         let size = measure(&item, definite.unwrap_or(0.));
         let mb = item.dims.margin_box();
         if !single && !line.boxes.is_empty() && line.used + gap + size.hypothetical() > limit + 0.01
@@ -345,6 +353,12 @@ pub(super) fn arrange(
             );
             let y = parent.dims.content.y + physical(reverse, main, cursor, mb.height);
             item.translate_subtree(x + dx - mb.x, y - mb.y);
+            if top { item.dims.margin.top = unit; }
+            if bottom { item.dims.margin.bottom = unit; }
+            if item.style.margin_left.is_auto() { item.dims.margin.left = dx; }
+            if item.style.margin_right.is_auto() {
+                item.dims.margin.right = (line_width - mb.width - dx).max(0.);
+            }
             cursor += mb.height + gap + space.between;
             if if reverse { top } else { bottom } {
                 cursor += unit;

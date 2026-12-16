@@ -39,6 +39,13 @@ h1 {font:700 36px/44px var(--font-heading);margin:0 0 14px;color:var(--text)}
 h2 {font:700 20px/28px var(--font-heading);margin:30px 0 12px}
 p {margin:0 0 16px;color:var(--muted);font:400 14px/20px var(--font-ui)}
 .lead {display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 30px}
+#edit-preferences {
+  display:inline-block;padding:0 18px;height:40px;border:0;border-radius:9px;
+  color:var(--on-primary);background:var(--primary);font:600 14px/20px var(--font-ui);
+  cursor:pointer
+}
+#edit-preferences:hover {background:#bd1037}
+#edit-preferences:focus-visible {box-shadow:0 0 0 4px var(--focus-ring)}
 .mono {font:400 14px/20px var(--font-mono);color:var(--muted)}
 kbd {
   display:inline-block;white-space:nowrap;font:500 13px/18px var(--font-mono);
@@ -99,9 +106,16 @@ a.row:hover,a.entry:hover {background:var(--hover)}
 .amount {font:700 23px/32px var(--font-mono);margin:4px 0}
 .track {height:6px;background:var(--track);border-radius:3px;margin:14px 0 10px;overflow:hidden}
 .used {height:6px;background:var(--bar)}
+.refresh {font-weight:600}
+.refresh:hover {text-decoration:underline}
+.cache-counts {display:flex}
+.counter {flex:1;min-width:0;padding:16px 20px}
+.counter + .counter {border-left:1px solid var(--row-line)}
+.counter strong {display:block;font:700 23px/30px var(--font-mono)}
+.counter span {display:block;margin-top:3px;color:var(--muted);font:400 14px/20px var(--font-ui)}
 .note {
   padding:16px 20px;border-radius:12px;margin-top:18px;
-  background:var(--soft);color:var(--text);font:400 14px/20px var(--font-ui)
+  background:var(--surface);border-left:3px solid var(--bar);color:var(--text);font:400 14px/20px var(--font-ui)
 }
 .resources .entry {min-height:56px;padding:0 20px;gap:14px}
 .resources .badge {width:34px;height:34px;border-radius:10px}
@@ -112,13 +126,14 @@ a.row:hover,a.entry:hover {background:var(--hover)}
   .bar,main {padding-left:24px;padding-right:24px}
 }
 @media(max-width:780px){
-  .bar {height:auto;flex-direction:column;align-items:flex-start;padding-top:16px;padding-bottom:0;gap:6px}
-  nav {align-self:auto;gap:4px;flex-wrap:wrap}
-  nav a {padding:10px 8px;font-size:13px}
+  header .bar {height:auto;flex-direction:column;align-items:center;padding-top:16px;padding-bottom:0;gap:6px}
+  nav {width:100%;min-width:0;align-self:auto;justify-content:center;gap:4px;flex-wrap:wrap}
+  nav a {padding:10px 8px;font-size:13px;white-space:nowrap}
   main {padding-top:28px;padding-bottom:48px}
   h1 {font-size:30px;line-height:38px}
   .lead {margin-bottom:22px}
 }
+
 @media(max-width:570px){
   .bar,main {padding-left:14px;padding-right:14px}
   .entry {padding:0 14px;gap:11px}
@@ -128,9 +143,21 @@ a.row:hover,a.entry:hover {background:var(--hover)}
   .minor {font-size:13px}
   .meters {flex-direction:column;gap:10px}
   .meter {flex:none;padding:12px 16px}
+  .cache-counts {flex-direction:column}
+  .counter {flex:none;display:flex;align-items:center;gap:16px;padding:9px 16px}
+  .counter + .counter {border-left:none;border-top:1px solid var(--row-line)}
+  .counter strong {font-size:18px;min-width:56px}
   .amount {font-size:21px}
   h1 {font-size:27px;line-height:36px}
   .brand .logo {width:120px;height:28px}
+}
+@media(max-width:450px){
+  nav {max-width:306px}
+  nav a {padding:6px 7px}
+  .row {padding:8px 14px;gap:10px;flex-wrap:wrap}
+  .row strong {max-width:100%}
+  .row span {min-width:0}
+  .counter strong {min-width:36px}
 }
 
 @media (prefers-reduced-motion:reduce) {

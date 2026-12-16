@@ -7,7 +7,7 @@ impl Parser {
         if self.cover_inits == 0 {
             Ok(())
         } else {
-            Err("SyntaxError: shorthand initializer outside destructuring".into())
+            Err("SyntaxError: invalid shorthand initializer or duplicate __proto__ in object literal".into())
         }
     }
 

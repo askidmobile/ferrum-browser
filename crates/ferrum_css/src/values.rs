@@ -260,6 +260,7 @@ fn parse_hsl_fn(inner: &str) -> Option<CssColor> {
 }
 
 fn named_color(name: &str) -> Option<CssColor> {
+    // CSS Color 4 §6.1. System and contextual colors are handled separately.
     let (r, g, b) = match name {
         "black" => (0, 0, 0),
         "white" => (255, 255, 255),
@@ -333,6 +334,73 @@ fn named_color(name: &str) -> Option<CssColor> {
         "peru" => (205, 133, 63),
         "tan" => (210, 180, 140),
         "wheat" => (245, 222, 179),
+        "antiquewhite" => (250, 235, 215),
+        "bisque" => (255, 228, 196),
+        "blanchedalmond" => (255, 235, 205),
+        "burlywood" => (222, 184, 135),
+        "cadetblue" => (95, 158, 160),
+        "chartreuse" => (127, 255, 0),
+        "cornsilk" => (255, 248, 220),
+        "darkcyan" => (0, 139, 139),
+        "darkgoldenrod" => (184, 134, 11),
+        "darkgreen" => (0, 100, 0),
+        "darkkhaki" => (189, 183, 107),
+        "darkmagenta" => (139, 0, 139),
+        "darkolivegreen" => (85, 107, 47),
+        "darkorchid" => (153, 50, 204),
+        "darksalmon" => (233, 150, 122),
+        "darkseagreen" => (143, 188, 143),
+        "darkslateblue" => (72, 61, 139),
+        "darkturquoise" => (0, 206, 209),
+        "darkviolet" => (148, 0, 211),
+        "floralwhite" => (255, 250, 240),
+        "ghostwhite" => (248, 248, 255),
+        "goldenrod" => (218, 165, 32),
+        "greenyellow" => (173, 255, 47),
+        "honeydew" => (240, 255, 240),
+        "indianred" => (205, 92, 92),
+        "lavenderblush" => (255, 240, 245),
+        "lawngreen" => (124, 252, 0),
+        "lemonchiffon" => (255, 250, 205),
+        "lightblue" => (173, 216, 230),
+        "lightcoral" => (240, 128, 128),
+        "lightcyan" => (224, 255, 255),
+        "lightgoldenrodyellow" => (250, 250, 210),
+        "lightpink" => (255, 182, 193),
+        "lightsalmon" => (255, 160, 122),
+        "lightseagreen" => (32, 178, 170),
+        "lightsteelblue" => (176, 196, 222),
+        "lightyellow" => (255, 255, 224),
+        "limegreen" => (50, 205, 50),
+        "linen" => (250, 240, 230),
+        "mediumaquamarine" => (102, 205, 170),
+        "mediumblue" => (0, 0, 205),
+        "mediumorchid" => (186, 85, 211),
+        "mediumpurple" => (147, 112, 219),
+        "mediumslateblue" => (123, 104, 238),
+        "mediumspringgreen" => (0, 250, 154),
+        "mediumturquoise" => (72, 209, 204),
+        "mediumvioletred" => (199, 21, 133),
+        "mintcream" => (245, 255, 250),
+        "mistyrose" => (255, 228, 225),
+        "moccasin" => (255, 228, 181),
+        "navajowhite" => (255, 222, 173),
+        "oldlace" => (253, 245, 230),
+        "olivedrab" => (107, 142, 35),
+        "palegoldenrod" => (238, 232, 170),
+        "palegreen" => (152, 251, 152),
+        "paleturquoise" => (175, 238, 238),
+        "palevioletred" => (219, 112, 147),
+        "papayawhip" => (255, 239, 213),
+        "peachpuff" => (255, 218, 185),
+        "powderblue" => (176, 224, 230),
+        "rosybrown" => (188, 143, 143),
+        "salmon" => (250, 128, 114),
+        "sandybrown" => (244, 164, 96),
+        "seashell" => (255, 245, 238),
+        "slateblue" => (106, 90, 205),
+        "thistle" => (216, 191, 216),
+        "yellowgreen" => (154, 205, 50),
         _ => return None,
     };
     Some(CssColor::rgb(r, g, b))
@@ -568,13 +636,16 @@ pub fn parse_linear_gradient(raw: &str, current_color: CssColor) -> Option<Linea
     Some(LinearGradient { angle_deg, stops })
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: f32,
     pub offset_y: f32,
     pub blur: f32,
     pub spread: f32,
     pub color: CssColor,
+    /// Explicit and omitted currentColor both follow the element that
+    /// ultimately paints the shadow, including after explicit inheritance.
+    pub current_color: bool,
     pub inset: bool,
 }
 
@@ -604,6 +675,7 @@ fn parse_single_shadow(
     let tokens = split_top_level_spaces(s);
     let mut inset = false;
     let mut color: Option<CssColor> = None;
+    let mut uses_current_color = true;
     let mut nums = Vec::new();
 
     for tok in tokens {
@@ -613,6 +685,7 @@ fn parse_single_shadow(
             nums.push(px);
         } else if let Some(c) = parse_color(tok, current_color) {
             color = Some(c);
+            uses_current_color = tok.eq_ignore_ascii_case("currentcolor");
         }
     }
 
@@ -624,7 +697,8 @@ fn parse_single_shadow(
         offset_y: nums[1],
         blur: nums.get(2).copied().unwrap_or(0.0).max(0.0),
         spread: nums.get(3).copied().unwrap_or(0.0),
-        color: color.unwrap_or(CssColor::rgba(0, 0, 0, 64)),
+        color: color.unwrap_or(current_color),
+        current_color: uses_current_color,
         inset,
     })
 }

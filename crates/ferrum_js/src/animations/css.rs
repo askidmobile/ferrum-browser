@@ -220,6 +220,29 @@ fn transitions(
         }
     }
 }
+// CSS Animations §2: display:none ends CSS animations on the entire
+// subtree. The cascade also contains styles for descendants without boxes.
+// Follow the flattened tree so slots and shadow hosts obey the same rule.
+fn displayed(
+    doc: &ferrum_html::Document,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    mut node: NodeId,
+) -> bool {
+    for _ in 0..doc.nodes.len() {
+        if styles.get(&node).is_some_and(|style| style.display == Display::None) {
+            return false;
+        }
+        let Some(parent) = doc.assigned_slot(node)
+            .or(doc.nodes[node.0].parent)
+            .or_else(|| doc.shadow(node).map(|root| root.host))
+        else {
+            return node == doc.root();
+        };
+        node = parent;
+    }
+    false
+}
+
 pub(super) fn sync(
     rt: &mut JsRuntime,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -231,10 +254,8 @@ pub(super) fn sync(
     let mut nodes: Vec<_> = styles
         .iter()
         .filter_map(|(&node, s)| {
-            if s.display == Display::None {
-                return None;
-            }
-            s.motion.as_ref().map(|m| (node, s, m))
+            let m = s.motion.as_ref()?;
+            displayed(&rt.doc, styles, node).then_some((node, s, m))
         })
         .collect();
     if !nodes.is_empty() {

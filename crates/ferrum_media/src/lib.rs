@@ -16,6 +16,26 @@ pub use ferrum_platform::Nv12Frame;
 use std::sync::Arc;
 pub use types::*;
 
+/// Shared monotonic origin for opt-in process-local media diagnostics.
+/// Set FERRUM_MEDIA_TRACE=1 before starting the process.
+pub fn trace_start() -> Option<std::time::Instant> {
+    static START: std::sync::OnceLock<Option<std::time::Instant>> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        (std::env::var_os("FERRUM_MEDIA_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")))
+            .then(std::time::Instant::now)
+    })
+}
+
+/// Only pass fixed event names, numeric counters and short state labels.
+/// Do not include source URLs, network payloads, or script-supplied strings.
+pub fn trace(fields: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Some(start) = trace_start() {
+        let _ = writeln!(std::io::stderr().lock(), "MEDIA_TRACE us={} pid={} {fields}",
+            start.elapsed().as_micros(), std::process::id());
+    }
+}
+
 pub type Res<T> = Result<T, String>;
 const INVALID: &str = "Malformed media container";
 const LIMIT: &str = "Media resource limit exceeded";

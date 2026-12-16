@@ -93,8 +93,9 @@ impl Renderer {
             Mode::Element
         };
         req.referrer_policy.get_or_insert(client.referrer_policy);
+        let lifetime = client.request_lifetime(&req).cloned();
         self.peer
-            .request_with_progress(
+            .request_with_options(
                 Service::Http,
                 &Request {
                     document: self.document,
@@ -102,7 +103,7 @@ impl Renderer {
                     req,
                     mode,
                 },
-                progress,
+                ipc::RequestOptions { progress, lifetime },
             )
             .map_err(|_| DISCONNECTED.to_owned())?
     }
@@ -254,6 +255,11 @@ impl Network {
     pub fn fetch(&self, bytes: &[u8]) -> Reply {
         self.fetch_impl(bytes, None)
     }
+    pub fn with_request_lifetime(mut self, document: std::sync::Weak<()>, request: std::sync::Weak<()>) -> Self {
+        self.client = self.client.with_request_lifetime(request);
+        self.client.resolver.document = Some(document);
+        self
+    }
     pub fn fetch_streaming(&self, bytes: &[u8], receive: crate::ResponseReceiver) -> Reply {
         self.fetch_impl(bytes, Some(receive))
     }
@@ -371,7 +377,21 @@ impl Network {
         } else if element && (req.method != "GET" || req.body.is_some() || req.resource.is_none()) {
             return Err(DENIED.into());
         }
-        let resp = match r.mode {
+        // An opaque document cannot claim its container URL as the
+        // recipient of a timing grant, including on an early streamed head.
+        let hide_timing = r.anonymous && frame.is_none();
+        let receive = receive.map(|send| {
+            if !hide_timing {
+                return send;
+            }
+            Arc::new(move |mut part| {
+                if let crate::ResponsePart::Headers(response) = &mut part {
+                    response.timing.mask();
+                }
+                send(part)
+            }) as crate::ResponseReceiver
+        });
+        let mut resp = match r.mode {
             Mode::Element => {
                 if let Some(resource) = &mut req.resource {
                     combine(&mut resource.csp, policy);
@@ -402,6 +422,9 @@ impl Network {
                 )
             }
         }?;
+        if hide_timing {
+            resp.timing.mask();
+        }
         if let Some(policy) = frame {
             if !policy.check_response(&resp)
                 || resp
@@ -638,6 +661,106 @@ mod tests {
         assert!(matches!(poll(&c),Event::Message{data,id,..} if data=="привет"&&id=="3"));
         drop(c);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn timing_grants_cross_ipc_without_removing_canvas_taint_or_opaque_filtering() {
+        let (asset, peer) = server(3, |_, _, mut socket| {
+            write!(socket, "HTTP/1.1 200 OK\r\nTiming-Allow-Origin: *\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/javascript\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+        let origin = Url::parse("http://page.example/").unwrap();
+        let different = Url::parse("http://elsewhere.example/").unwrap();
+        let (_, client) = pair(&origin, false);
+        let request = HttpRequest::subresource_get(asset.clone(), &origin);
+        let mut script = request.clone();
+        script.resource = Some(crate::ResourcePolicy::new(
+            crate::ResourceKind::Script,
+            None,
+        ));
+        let resource = client.send(script).unwrap();
+        assert!(resource.origin_tainted);
+        assert_eq!(resource.body, b"ok");
+        let exposure = resource.resource_timing_access(&origin, &asset).unwrap();
+        assert!(!exposure.readable);
+        assert_eq!(exposure.protocol, Some(HttpVersion::Http11));
+        assert!(
+            resource
+                .resource_timing_access(&different, &asset)
+                .is_none()
+        );
+
+        let mut opaque = request.clone();
+        opaque.no_cors = true;
+        let hidden = client
+            .send_for_script(opaque, &origin, None, Credentials::Omit)
+            .unwrap();
+        assert!(hidden.body.is_empty() && hidden.headers.is_empty());
+        assert_eq!(hidden.status, 0);
+        assert_eq!(hidden.encoded_body_size, 0);
+        assert!(hidden.version.is_none());
+        assert_eq!(hidden.final_url.to_string(), "about:blank");
+        assert!(
+            !hidden
+                .resource_timing_access(&origin, &asset)
+                .unwrap()
+                .readable
+        );
+
+        let cors = client
+            .send_for_script(request, &origin, None, Credentials::Omit)
+            .unwrap();
+        assert!(cors.header("timing-allow-origin").is_none());
+        assert!(
+            cors.resource_timing_access(&origin, &asset)
+                .unwrap()
+                .readable
+        );
+        assert!(cors.timing.response_start.is_some());
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn streamed_headers_and_completion_use_same_timing_policy_for_sandbox() {
+        let (asset, peer) = server(3, |i, _, mut socket| {
+            let tao = if i == 2 {
+                ""
+            } else {
+                "Timing-Allow-Origin: *\r\n"
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\n{tao}Access-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+        });
+        let origin = Url::parse("http://page.example/").unwrap();
+        let (net, _) = pair(&origin, false);
+        for (anonymous, visible) in [(false, true), (true, false), (false, false)] {
+            let request = Request {
+                document: 7,
+                anonymous,
+                req: HttpRequest::subresource_get(asset.clone(), &origin),
+                mode: Mode::Connect(Credentials::Omit, None, true),
+            };
+            let heads = Arc::new(Mutex::new(Vec::new()));
+            let captured = heads.clone();
+            let completion = net
+                .fetch_streaming(
+                    &request.encode().unwrap(),
+                    Arc::new(move |part| {
+                        if let crate::ResponsePart::Headers(header) = part {
+                            captured.lock().unwrap().push(header);
+                        }
+                        true
+                    }),
+                )
+                .unwrap();
+            let mut heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 1);
+            for r in [heads.pop().unwrap(), completion] {
+                assert!(r.header("timing-allow-origin").is_none());
+                assert_eq!(r.timing.masked, !visible);
+                assert_eq!(r.timing.response_start.is_some(), visible);
+                assert_eq!(r.resource_timing_access(&origin, &asset).is_some(), visible);
+            }
+        }
+        peer.join().unwrap();
     }
 
     #[test]

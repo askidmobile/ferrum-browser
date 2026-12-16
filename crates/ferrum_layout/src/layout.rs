@@ -23,10 +23,23 @@ struct LayoutSession<'a, 'b> {
     inline_spaces: HashMap<NodeId, (f32,f32)>,
     inline_insets: bool,
     min_cache: HashMap<NodeId, f32>,
-    positioned: HashMap<NodeId, Vec<(NodeId, f32)>>,
+    static_positions: HashMap<NodeId, StaticPosition>,
+    inline_containers: HashMap<NodeId, Rect>,
+    inline_pieces: HashMap<NodeId, Vec<Rect>>,
+    // Bound the total generated fragments across nested multi-column spans.
+    fragment_count: usize,
+    positioned: HashMap<NodeId, Vec<(NodeId, StaticPosition)>>,
     depth: usize,
     flex_pass: u8,
     viewport_overflow: NodeId,
+}
+
+/// Relative to the formatting parent's content box. The parent can still
+/// move during flex/grid alignment before we resolve the final insets.
+#[derive(Clone, Copy, Default)]
+struct StaticPosition {
+    x: f32,
+    y: f32,
 }
 
 impl<'a, 'b> std::ops::Deref for LayoutSession<'a, 'b> {
@@ -78,6 +91,10 @@ pub fn build_layout_tree(mut ctx: LayoutContext<'_>) -> LayoutTree {
         inline_spaces: HashMap::new(),
         inline_insets: false,
         min_cache: HashMap::new(),
+        static_positions: HashMap::new(),
+        inline_containers: HashMap::new(),
+        inline_pieces: HashMap::new(),
+        fragment_count: 0,
         positioned: HashMap::new(),
         flex_pass: 0,
         depth: 0,
@@ -177,6 +194,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.line_height == new.line_height
         && old.letter_spacing == new.letter_spacing
         && old.text_align == new.text_align
+        && old.direction_rtl == new.direction_rtl
         && old.text_transform == new.text_transform
         && old.white_space == new.white_space
         && old.container_type == new.container_type
@@ -195,6 +213,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.order == new.order
         && old.row_gap == new.row_gap
         && old.column_gap == new.column_gap
+        && old.multicol == new.multicol
         && old.grid_template_columns == new.grid_template_columns
         && old.grid_template_rows == new.grid_template_rows
         && old.grid_col_line_names == new.grid_col_line_names
@@ -348,7 +367,7 @@ impl LayoutTree {
         &self,
         scroll_x: f32,
         scroll_y: f32,
-        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+        elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Vec<Rect>> {
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
         let n = self.static_nodes.len();
@@ -379,6 +398,7 @@ impl LayoutTree {
             }
             let mut box_r = sn.border_box;
             if let Some(mut tb) = ln.text_bounds {
+                tb.x -= item.local_x;
                 tb.y -= item.local_y;
                 let ux0 = box_r.x.min(tb.x);
                 let uy0 = box_r.y.min(tb.y);
@@ -494,7 +514,7 @@ impl LayoutTree {
         scroll_x: f32,
         scroll_y: f32,
         zoom: f32,
-        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+        elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<(Rect, Rect)> {
         if intrinsic.0 == 0 || intrinsic.1 == 0 {
             return None;
@@ -523,11 +543,7 @@ impl LayoutTree {
             return None;
         }
         let cb = self.static_nodes[index].content_box;
-        let cx = if item.fixed {
-            vp_rect.x + cb.x * z
-        } else {
-            vp_rect.x + cb.x * z - scroll_x
-        };
+        let cx = vp_rect.x + (cb.x - item.x_scroll) * z;
         let cy = if item.fixed {
             vp_rect.y + (cb.y - item.extra_y) * z
         } else {
@@ -676,7 +692,7 @@ fn record_bounds(
             height: (max_ry - min_y).max(0.0),
         });
     }
-    let child_clip = if ln.style.overflow_hidden {
+    let child_clip = if ln.style.overflow_hidden && ln.style.overflow_y != ferrum_css::style::Overflow::Visible {
         let pb = ln.dims.padding_box().bottom();
         Some(clip_bottom.map_or(pb, |c| c.min(pb)))
     } else {
@@ -753,7 +769,7 @@ fn resolve_box_width(
             && (style.left.is_auto() || style.right.is_auto())
             && matches!(style.display, Display::Flex | Display::InlineFlex)
             && style.flex_wrap == FlexWrap::Nowrap;
-        if keep_unwrapped {
+        if keep_unwrapped || style.float != FloatMode::None {
             raw_fit
         } else {
             raw_fit.min((containing_w - horiz_pb - mar.horizontal()).max(0.0))
@@ -985,6 +1001,7 @@ fn intrinsic_replaced_size(
     let el = ctx.doc.as_element(node_id)?;
     let tag = el.tag_name.as_str();
 
+    let mut button_input = false;
     let (nat_w, nat_h) = match tag {
         "iframe" => (300.0, 150.0),
         "audio" => if el.get_attr("controls").is_some() { (300.,54.) } else { (0.,0.) },
@@ -1066,13 +1083,16 @@ fn intrinsic_replaced_size(
                     }
                 }
                 "submit" | "button" | "reset" => {
-                    let label = if el.get_attr("value").is_some() || !el.input_value.is_empty() {
+                    button_input = true;
+                    let label = if itype == "button" || el.get_attr("value").is_some() || !el.input_value.is_empty() {
                         el.input_value.as_str()
+                    } else if itype == "reset" {
+                        "Reset"
                     } else {
                         "Submit"
                     };
                     let tw = ctx.fonts.measure_style(label, &style);
-                    (tw + 20.0, style.font_size + 12.0)
+                    (tw, style.line_height)
                 }
                 "hidden" => return Some((0.0, 0.0)),
                 _ => {
@@ -1150,6 +1170,7 @@ fn intrinsic_replaced_size(
         .unwrap_or_else(|| if nat_h > 0.01 { nat_w / nat_h } else { 1.0 });
     let ratio_box = style.aspect_ratio.is_some() && style.box_sizing == BoxSizing::BorderBox;
     let (mut w, mut h) = match (exp_w, exp_h) {
+        (w, h) if button_input => (w.unwrap_or(nat_w), h.unwrap_or(nat_h)),
         (Some(ew), Some(eh)) => (ew, eh),
         (Some(ew), None) => {
             if is_media_replaced && aspect > 0.01 {
@@ -1272,8 +1293,7 @@ fn measure_intrinsic_width_inner(
     // CSS Sizing Level 3 §4.1: percentage widths cannot resolve against an indefinite
     // intrinsic container (e.g. `<svg style="width: 100%; height: 38px">` inside an auto-width flex item).
     let indefinite = |length:&LengthVal| match length {
-        LengthVal::Percent(_) | LengthVal::Math(_) => true,
-        LengthVal::Calc { percent, .. } => percent.abs() > 1e-6,
+        LengthVal::Percent(_) | LengthVal::Math(_) | LengthVal::Calc { .. } => true,
         _ => false,
     };
     let st_intr = if indefinite(&st.width) || indefinite(&st.height)
@@ -1372,6 +1392,10 @@ fn measure_intrinsic_width_inner(
     }
     for child in children {
         match &ctx.ctx.doc.nodes[child.0].kind {
+            // Flexbox §4: an anonymous flex item containing only document
+            // whitespace is not rendered, even with white-space: pre.
+            // Match layout_flex_children before computing the flex basis.
+            NodeKind::Text(t) if flex && t.chars().all(is_css_collapsible_ws) => continue,
             NodeKind::Text(t) => generated::intrinsic_text(
                 ctx.ctx.fonts, &st, t, flex, &mut sum_inline, &mut leading, &mut pending,
             ),
@@ -1458,19 +1482,7 @@ fn measure_grid_intrinsic_width(
     st: &ComputedStyle,
     min_only: bool,
 ) -> f32 {
-    let mut children = Vec::new();
-    collect_flow_children(ctx.doc, ctx.styles, node_id, 0, &mut children);
-    let items: Vec<NodeId> = children
-        .into_iter()
-        .filter(|&cid| {
-            matches!(ctx.doc.nodes[cid.0].kind, NodeKind::Element(_))
-                && ctx
-                    .styles
-                    .get(&cid)
-                    .is_some_and(|s| s.display != Display::None && !is_out_of_flow(s))
-        })
-        .collect();
-
+    let items = grid::flow_items(ctx, node_id);
     if let Some(min_px) = st.grid_auto_fit_min {
         if min_only {
             return min_px.max(0.0);
@@ -1478,166 +1490,25 @@ fn measure_grid_intrinsic_width(
         let n = items.len().max(1);
         return (n as f32) * min_px + (n.saturating_sub(1) as f32) * st.column_gap;
     }
-
-    if !st.grid_template_columns.is_empty() {
-        let tracks = &st.grid_template_columns;
-        let ncols = tracks.len();
-        let mut col_items = vec![0.0f32; ncols];
-        for (idx, &cid) in items.iter().enumerate() {
-            let iw = measure_grid_item(ctx, cid, min_only);
-            let cst = &ctx.styles[&cid];
-            let resolve_line = |line: &ferrum_css::GridLine| -> Option<i32> {
-                match line {
-                    ferrum_css::GridLine::Line(n, _) if *n > 0 => Some(*n - 1),
-                    ferrum_css::GridLine::Line(n, _) if *n < 0 => Some(ncols as i32 + 1 + *n),
-                    _ => None,
-                }
-            };
-            let (col, span) = match (
-                resolve_line(&cst.grid_column.start),
-                resolve_line(&cst.grid_column.end),
-            ) {
-                (Some(s), Some(e)) => {
-                    let lo = s.min(e).clamp(0, (ncols.saturating_sub(1)) as i32) as usize;
-                    let hi = s.max(e).clamp(lo as i32 + 1, ncols as i32) as usize;
-                    (lo, (hi - lo).max(1))
-                }
-                (Some(s), None) => {
-                    let lo = s.clamp(0, (ncols.saturating_sub(1)) as i32) as usize;
-                    let sp = match cst.grid_column.end {
-                        ferrum_css::GridLine::Span(k, _) => (k as usize).max(1),
-                        _ => 1,
-                    };
-                    (lo, sp)
-                }
-                (None, Some(e)) => {
-                    let sp = match cst.grid_column.start {
-                        ferrum_css::GridLine::Span(k, _) => (k as usize).max(1),
-                        _ => 1,
-                    };
-                    let hi = e.clamp(1, ncols as i32) as usize;
-                    (hi.saturating_sub(sp), sp)
-                }
-                (None, None) => {
-                    let sp = match (&cst.grid_column.start, &cst.grid_column.end) {
-                        (ferrum_css::GridLine::Span(k, _), _)
-                        | (_, ferrum_css::GridLine::Span(k, _)) => (*k as usize).max(1),
-                        _ => 1,
-                    };
-                    (idx % ncols, sp)
-                }
-            };
-            if span == 1 {
-                col_items[col] = col_items[col].max(iw);
-            } else {
-                let end = (col + span).min(ncols);
-                let share = iw / (end - col).max(1) as f32;
-                for w in &mut col_items[col..end] {
-                    *w = w.max(share);
-                }
-            }
-        }
-        let mut widths = vec![0.0f32; ncols];
-        let mut flex_factor = 0.0f32;
-        for (i, track) in tracks.iter().enumerate() {
-            let item_w = col_items[i];
-            match track {
-                ferrum_css::GridTrack::Px(px) => widths[i] = px.max(0.0),
-                ferrum_css::GridTrack::MinMax(mm) => {
-                    let (lo, hi) = mm.as_ref();
-                    let lo_px = match lo {
-                        ferrum_css::GridTrack::Px(p) => p.max(0.0),
-                        ferrum_css::GridTrack::Calc { px, percent } if percent.abs() < 1e-4 => {
-                            px.max(0.0)
-                        }
-                        _ => item_w,
-                    };
-                    if min_only {
-                        widths[i] = lo_px;
-                    } else {
-                        widths[i] = match hi {
-                            ferrum_css::GridTrack::Px(p) => p.max(lo_px),
-                            ferrum_css::GridTrack::Fr(f) if *f > 0.0 => {
-                                let w = lo_px.max(item_w);
-                                flex_factor = flex_factor.max(w / f);
-                                w
-                            }
-                            _ => lo_px.max(item_w),
-                        };
-                    }
-                }
-                ferrum_css::GridTrack::Fr(f) => {
-                    widths[i] = item_w;
-                    if !min_only && *f > 0.0 {
-                        flex_factor = flex_factor.max(item_w / f);
-                    }
-                }
-                ferrum_css::GridTrack::MaxCapFr(cap) => widths[i] = item_w.min(*cap),
-                ferrum_css::GridTrack::Calc { px, percent } if percent.abs() < 1e-4 => {
-                    widths[i] = px.max(0.0);
-                }
-                _ => widths[i] = item_w,
-            }
-        }
-        if !min_only && flex_factor > 0.0 {
-            for (i, track) in tracks.iter().enumerate() {
-                match track {
-                    ferrum_css::GridTrack::Fr(f) if *f > 0.0 => {
-                        widths[i] = widths[i].max(flex_factor * f);
-                    }
-                    ferrum_css::GridTrack::MinMax(mm) => {
-                        if let ferrum_css::GridTrack::Fr(f) = mm.1
-                            && f > 0.0
-                        {
-                            widths[i] = widths[i].max(flex_factor * f);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let sum: f32 = widths.into_iter().sum();
-        return sum + st.column_gap * (ncols.saturating_sub(1) as f32);
-    }
-
-    if st.grid_auto_flow_column && !items.is_empty() {
-        let mut total = 0.0f32;
-        for (i, &cid) in items.iter().enumerate() {
-            let auto_px = st
-                .grid_auto_columns
-                .get(i % st.grid_auto_columns.len().max(1))
-                .and_then(|t| match t {
-                    ferrum_css::GridTrack::Px(p) => Some(p.max(0.0)),
-                    _ => None,
-                });
-            let w = auto_px.unwrap_or_else(|| measure_grid_item(ctx, cid, min_only));
-            if i > 0 {
-                total += st.column_gap;
-            }
-            total += w;
-        }
-        return total;
-    }
-
-    let auto_px = st
-        .grid_auto_columns
-        .first()
-        .and_then(|t| match t {
-            ferrum_css::GridTrack::Px(p) => Some(p.max(0.0)),
-            _ => None,
-        })
-        .unwrap_or(0.0);
-    let mut best = auto_px;
-    for cid in items {
-        best = best.max(measure_grid_item(ctx, cid, min_only));
-    }
-    best
+    grid::intrinsic_columns(ctx, st, &items, min_only)
 }
 
 /// Minimum inline space before unbreakable text or a replaced element
 /// would overflow. Percentages are indefinite during intrinsic measurement.
 fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
-    if let Some(&width) = ctx.min_cache.get(&id) {
+    min_width_contribution(ctx, id, true)
+}
+
+// Flexbox §4.5 uses the content size capped by the specified size. A
+// definite width contributes to the parent's intrinsic measurement but
+// isn't itself the minimum of an item that is allowed to shrink.
+fn flex_min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
+    let fixed = ctx.styles.get(&id).is_some_and(|s| matches!(s.width, LengthVal::Px(_)));
+    min_width_contribution(ctx, id, !fixed)
+}
+
+fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred: bool) -> f32 {
+    if preferred && let Some(&width) = ctx.min_cache.get(&id) {
         return width;
     }
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
@@ -1674,12 +1545,13 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
                 }
             }
             let result = width.min(cap).max(floor) + edges + margin.horizontal();
-            ctx.min_cache.insert(id, result);
+            if preferred { ctx.min_cache.insert(id, result); }
             return result;
         }
     }
     if style.container_type != ferrum_css::ContainerType::Normal && style.display != Display::Inline
-        || matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) || matches!(style.width, LengthVal::Px(_)) {
+        || matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+        || (preferred && matches!(style.width, LengthVal::Px(_))) {
         return measure_intrinsic_width_inner(ctx, id, false);
     }
     let (pad, border, margin) = resolve_edges(&style, 0.);
@@ -1697,7 +1569,7 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
             value = value.max(floor);
         }
         ctx.depth -= 1;
-        ctx.min_cache.insert(id, value);
+        if preferred { ctx.min_cache.insert(id, value); }
         return value;
     }
     let row = matches!(style.display, Display::Flex | Display::InlineFlex)
@@ -1729,6 +1601,12 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
     }
     ctx.depth -= 1;
     let mut content = width.max(row_sum);
+    // An absolute max-width constrains the intrinsic contribution. A
+    // cyclic percentage is resolved later against the resulting float.
+    if let LengthVal::Px(max) = style.max_width {
+        let cap = if style.box_sizing == BoxSizing::BorderBox { max - horizontal_pb } else { max };
+        content = content.min(cap.max(0.));
+    }
     // The automatic minimum size of a flex/grid item includes its own
     // min-width constraint (e.g. Market footer columns rely on a 280px
     // minimum so flex shrinking never squeezes a grid below its columns).
@@ -1741,7 +1619,7 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
         content = content.max(floor);
     }
     let value = content + edges;
-    ctx.min_cache.insert(id, value);
+    if preferred { ctx.min_cache.insert(id, value); }
     value
 }
 
@@ -1783,7 +1661,7 @@ fn layout_normal_flow(
     origin_x: f32,
     origin_y: f32,
     containing_w: f32,
-    mut pos_cb: Rect,
+    pos_cb: Rect,
     shrink_to_fit: Option<f32>,
 ) {
     let (pad, bdr, mut mar) = resolve_edges(&ln.style, containing_w);
@@ -1885,36 +1763,25 @@ fn layout_normal_flow(
         .map(|_| apply_explicit_height_constraints(&ln.style, parent_cb_h, &pad, &bdr, 0.0))
         .or(aspect_content_h);
 
-    let establishes_pos_cb =
-        ln.style.position != Position::Static || ln.style.establishes_containing_block();
-    if establishes_pos_cb {
-        pos_cb = Rect {
-            x: content_x - pad.left,
-            y: content_y - pad.top,
-            width: content_w + pad.horizontal(),
-            height: own_definite_h.map(|h| h + pad.vertical()).unwrap_or(0.0),
-        };
-    }
-
-    let child_cb_h = own_definite_h.unwrap_or(0.0);
-    let child_pos_cb = if establishes_pos_cb {
-        pos_cb
-    } else {
-        Rect {
-            height: child_cb_h,
-            ..pos_cb
-        }
+    // Percentage heights in normal flow always use the content box.
+    // Positioning or transforming the parent does not add its padding to
+    // that height. Absolute descendants use the final padding box in
+    // layout_positioned, after this pass has finished measuring the flow.
+    let child_pos_cb = Rect {
+        x: content_x,
+        y: content_y,
+        width: content_w,
+        height: own_definite_h.unwrap_or(0.0),
     };
 
     // For an absolutely positioned box with auto insets the static position
     // belongs to its spot in normal flow, not the end of the parent.
-    let mut static_positions = HashMap::new();
     // Dispatch formatting context based on `display`
     let auto_h = match ln.style.display {
         Display::Flex | Display::InlineFlex => layout_flex_children(ctx, ln, child_pos_cb, own_definite_h, parent_cb_h),
         Display::Grid | Display::InlineGrid => layout_grid_children(ctx, ln, child_pos_cb, own_definite_h),
         Display::Table => layout_table_children(ctx, ln, child_pos_cb),
-        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb, &mut static_positions),
+        _ => layout_block_and_inline_children(ctx, ln, child_pos_cb),
     };
 
     // Size containment computes the principal box as though its contents
@@ -1968,10 +1835,12 @@ fn layout_normal_flow(
         children.reverse();
         let mut pending = Vec::new();
         while let Some(id)=children.pop() {
-            let Some(style)=ctx.styles.get(&id) else{continue};
+            let Some(style)=ctx.ctx.styles.get(&id) else{continue};
             if style.display==Display::None{continue}
             if style.after_positioned.is_some() || is_out_of_flow(style) {
-                pending.push((id, static_positions.get(&id).copied().unwrap_or(auto_h)));
+                let position = ctx.static_positions.remove(&id)
+                    .unwrap_or(StaticPosition { x: 0., y: auto_h });
+                pending.push((id, position));
             }
             if style.display==Display::Contents ||
                (style.display==Display::Inline && !is_out_of_flow(style) &&
@@ -1983,6 +1852,42 @@ fn layout_normal_flow(
             ctx.positioned.insert(dom_id, pending);
         }
     }
+}
+
+// Positioned inline ancestors are flattened into line fragments rather than
+// represented by LayoutNodes. Their first/last fragments still establish the
+// padding box for absolute descendants, including an otherwise empty span.
+fn inline_container(
+    ctx: &LayoutSession<'_, '_>,
+    parent: &LayoutNode,
+    child: NodeId,
+) -> Option<(NodeId, Rect, f32, f32)> {
+    if ctx.inline_containers.is_empty() {
+        return None;
+    }
+    let content = parent.dims.content;
+    let mut ancestor = ctx.doc.nodes[child.0].parent;
+    let mut containing = None;
+    let (mut dx, mut dy) = (0., 0.);
+    while let Some(id) = ancestor.filter(|&id| Some(id) != parent.dom_node) {
+        let style = ctx.styles.get(&id)?;
+        if style.display == Display::Inline {
+            if containing.is_none() {
+                containing = ctx.inline_containers.get(&id).map(|&r| (id, r));
+            }
+            let offset = relative_delta(style, content);
+            dx += offset.0;
+            dy += offset.1;
+        } else if style.display != Display::Contents {
+            break;
+        }
+        ancestor = ctx.doc.nodes[id.0].parent;
+    }
+    containing.map(|(id, mut rect)| {
+        rect.x += content.x + dx;
+        rect.y += content.y + dy;
+        (id, rect, dx, dy)
+    })
 }
 
 /// Resolve out-of-flow descendants against final padding boxes. Static
@@ -2007,7 +1912,7 @@ fn layout_positioned(
     let fixed_cb = if ln.style.establishes_containing_block() { Some(pos_cb) } else { fixed_cb };
     if let Some(pending) = ln.dom_node.and_then(|id| ctx.positioned.remove(&id)) {
         let normal_count=ln.children.len();
-        for (child_id, static_y) in pending {
+        for (child_id, origin) in pending {
             let Some(cst) = ctx.styles.get(&child_id).cloned() else {
                 continue;
             };
@@ -2064,7 +1969,30 @@ fn layout_positioned(
             if cst.display == Display::None || !is_out_of_flow(&cst) {
                 continue;
             }
-            let abs_node=place_absolute(ctx,ln,Some(child_id),&cst,pos_cb,fixed_cb,static_y);
+            let (cb, origin) = if cst.position == Position::Absolute
+                && let Some((owner, cb, dx, dy)) = inline_container(ctx, ln, child_id)
+            {
+                if cst.height.is_auto() && !cst.top.is_auto() && !cst.bottom.is_auto()
+                    && ctx.doc.nodes[child_id.0].first_child.is_none()
+                    && ctx.fragment_count < 32768
+                    && let Some(pieces) = ctx.inline_pieces.get(&owner).cloned()
+                {
+                    // An empty stretched decoration covers exactly the
+                    // fragments of its containing inline, never the gutter.
+                    ctx.fragment_count += pieces.len();
+                    for mut piece in pieces {
+                        piece.x += ln.dims.content.x + dx;
+                        piece.y += ln.dims.content.y + dy;
+                        let item = place_absolute(ctx, ln, Some(child_id), &cst, piece, fixed_cb, origin);
+                        ln.children.push(item);
+                    }
+                    continue;
+                }
+                (cb, StaticPosition { x: origin.x + dx, y: origin.y + dy })
+            } else {
+                (pos_cb, origin)
+            };
+            let abs_node=place_absolute(ctx,ln,Some(child_id),&cst,cb,fixed_cb,origin);
             ln.children.push(abs_node);
         }
         if normal_count>0 && ln.children.len()>normal_count {
@@ -2076,7 +2004,6 @@ fn layout_positioned(
     for before in [true,false] {
         let pseudo=if before {ln.style.before_block.as_deref()}else{ln.style.after_block.as_deref()};
         if let Some(style)=pseudo.filter(|s|is_out_of_flow(s)) {
-            let mut generated=place_absolute(ctx,ln,None,style,pos_cb,fixed_cb,0.);
             let pseudo_text = if before {
                 ln.style.before_content.as_deref()
             } else if ln.style.after_positioned.is_none() {
@@ -2084,13 +2011,34 @@ fn layout_positioned(
             } else {
                 None
             };
-            if let Some(owner)=ln.dom_node
-                && let Some(text)=pseudo_text.filter(|v|!v.is_empty()) {
-                let (ascent,_) = ctx.fonts.font_vertical_metrics(&style.font_family,style.font_size,style.font_weight,style.italic);
-                let rect=generated.dims.content;
+            // A generated box has no DOM children for intrinsic sizing.
+            // Measure its text before resolving right/bottom insets, otherwise
+            // the glyph starts at the right edge of a zero-width rectangle.
+            let text = pseudo_text.filter(|v| !v.is_empty());
+            let mut sized;
+            let box_style = if let Some(text) = text {
+                sized = style.clone();
+                let (pad, border, _) = resolve_edges(style, pos_cb.width);
+                let include_edges = style.box_sizing == BoxSizing::BorderBox;
+                if style.width.is_auto() && (style.left.is_auto() || style.right.is_auto()) {
+                    let edges = if include_edges { pad.horizontal() + border.horizontal() } else { 0. };
+                    sized.width = LengthVal::Px(ctx.fonts.measure_style(text, style) + edges);
+                }
+                if style.height.is_auto() && (style.top.is_auto() || style.bottom.is_auto()) {
+                    let edges = if include_edges { pad.vertical() + border.vertical() } else { 0. };
+                    sized.height = LengthVal::Px(style.line_height + edges);
+                }
+                &sized
+            } else {
+                style
+            };
+            let mut generated = place_absolute(ctx, ln, None, box_style, pos_cb, fixed_cb, StaticPosition::default());
+            if let (Some(owner), Some(text)) = (ln.dom_node, text) {
+                let baseline = Strut::new(ctx.fonts, style).baseline;
+                let rect = generated.dims.content;
                 generated.text_runs.push(TextRun{
                     text_node:owner,style_node:owner,style:style.clone(),rect,
-                    baseline_y:rect.y+ascent,text:text.to_owned(),inline_bg:None,
+                    baseline_y:rect.y+baseline,text:text.to_owned(),inline_bg:None,
                 });
             }
             if before {ln.children.insert(0,generated)}else{ln.children.push(generated)}
@@ -2142,7 +2090,7 @@ fn place_absolute(
     cst:&ComputedStyle,
     pos_cb:Rect,
     fixed_cb:Option<Rect>,
-    static_y:f32,
+    origin: StaticPosition,
 ) -> LayoutNode {
     let content_x = ln.dims.content.x;
     let content_y = ln.dims.content.y;
@@ -2283,7 +2231,7 @@ fn place_absolute(
         };
         content_x + off_x + abs_node.dims.margin.left
     } else {
-        content_x + abs_node.dims.margin.left
+        content_x + origin.x + abs_node.dims.margin.left
     };
     let target_y = if let (Some(t), Some(b)) = (top_opt, bottom_opt) {
         let free_y = cb.height - t - b - bb.height;
@@ -2328,7 +2276,7 @@ fn place_absolute(
         };
         content_y + off_y + abs_node.dims.margin.top
     } else {
-        content_y + static_y + abs_node.dims.margin.top
+        content_y + origin.y + abs_node.dims.margin.top
     };
     let cur_bb = abs_node.dims.border_box();
     abs_node.translate_subtree(target_x - cur_bb.x, target_y - cur_bb.y);
@@ -2470,7 +2418,14 @@ fn place_float_box(
     if *cursor_y >= *right_float_bottom {
         *right_float_x = cw;
     }
-    let fit_w = measure_intrinsic_width(ctx, child_id).min(cw);
+    let preferred = measure_intrinsic_width(ctx, child_id);
+    let fit_w = if cst.width.is_auto() && preferred > cw {
+        // CSS 2.2 §10.3.5: a float can overflow a narrower containing
+        // block, including a zero-width one, down to its min-content size.
+        preferred.min(cw.max(min_content_width(ctx, child_id)))
+    } else {
+        preferred.min(cw)
+    };
     let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
     layout_box_internal(ctx, &mut fbox, cx, cy + *cursor_y, cw, pos_cb, Some(fit_w));
     let mb = fbox.dims.margin_box();
@@ -2508,7 +2463,6 @@ fn layout_block_and_inline_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
     pos_cb: Rect,
-    static_positions: &mut HashMap<NodeId, f32>,
 ) -> f32 {
     let Some(dom_id) = ln.dom_node else {
         return 0.0;
@@ -2519,6 +2473,9 @@ fn layout_block_and_inline_children(
 
     let mut raw_kids = Vec::new();
     collect_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut raw_kids);
+    if let Some(h) = table::anonymous_table(ctx, ln, &raw_kids, pos_cb) {
+        return h;
+    }
     let mut cursor_y = 0.0f32;
     let mut prev_margin_bottom = 0.0f32;
     let mut has_prev_block = false;
@@ -2607,6 +2564,9 @@ fn layout_block_and_inline_children(
             return;
         }
         let used_h = layout_inline_fragments(ctx, ln, &items, cx, cy + *cur_y, cw, pos_cb, before, after);
+        if used_h == 0.0 {
+            return;
+        }
         *cur_y += used_h;
         *prev_mb = 0.0;
         *has_prev = true;
@@ -2646,8 +2606,12 @@ fn layout_block_and_inline_children(
             continue;
         }
         if is_out_of_flow(&cst) {
-            if cst.top.is_auto() && cst.bottom.is_auto() {
-                static_positions.insert(child_id, cursor_y);
+            if needs_inline_position(&cst)
+                || (!inline_batch.is_empty() && cst.top.is_auto() && cst.bottom.is_auto())
+            {
+                inline_batch.push(child_id);
+            } else if cst.top.is_auto() && cst.bottom.is_auto() {
+                ctx.static_positions.insert(child_id, StaticPosition { x: 0., y: cursor_y });
             }
             continue;
         }
@@ -2740,6 +2704,7 @@ fn layout_block_and_inline_children(
         // CSS2.1 §8.3.1: first in-flow block child's positive top margin collapses into
         // parent's positive top margin when parent has no top border/padding and is not a BFC.
         let parent_can_collapse_top = !has_prev_block
+            && !ln.bfc_item
             && ln.dims.border.top == 0.0
             && ln.dims.padding.top == 0.0
             && ln.dims.margin.top > 0.0
@@ -2843,6 +2808,13 @@ fn layout_block_and_inline_children(
         }
 
         if cst.display == Display::ListItem && cst.list_style_type != ListStyleType::None {
+            // An outside list marker still establishes the first line of
+            // an otherwise empty item. Consecutive bullets cannot overlap.
+            if cbox.dims.content.height == 0. && cst.height.is_auto() && cbox.children.is_empty() {
+                cbox.dims.content.height = apply_explicit_height_constraints(
+                    &cst, pos_cb.height, &cbox.dims.padding, &cbox.dims.border, cst.line_height,
+                );
+            }
             li_counter += 1;
             let marker_str = match cst.list_style_type {
                 ListStyleType::Disc => String::from("•"),
@@ -2963,7 +2935,21 @@ enum InlineAtom {
         inline_bg: Option<[u8; 4]>,
     },
     LineBreak,
+    Anchor(InlineAnchor),
     AtomicBox(LayoutNode),
+}
+
+enum InlineAnchor {
+    Positioned(NodeId),
+    Empty(NodeId),
+    Start(NodeId),
+    End(NodeId),
+}
+
+fn needs_inline_position(style: &ComputedStyle) -> bool {
+    matches!(style.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid)
+        && ((style.top.is_auto() && style.bottom.is_auto())
+            || (style.left.is_auto() && style.right.is_auto()))
 }
 
 fn collect_inline_atoms(
@@ -3046,10 +3032,15 @@ fn collect_inline_atoms(
                 let Some(cst) = ctx.styles.get(&nid).cloned() else {
                     continue;
                 };
-                if cst.display == Display::None
-                    || is_out_of_flow(&cst)
-                    || cst.float != FloatMode::None
-                {
+                if is_out_of_flow(&cst) {
+                    if cst.display != Display::None && (needs_inline_position(&cst)
+                        || (cst.top.is_auto() && cst.bottom.is_auto()))
+                    {
+                        out.push(InlineAtom::Anchor(InlineAnchor::Positioned(nid)));
+                    }
+                    continue;
+                }
+                if cst.display == Display::None || cst.float != FloatMode::None {
                     continue;
                 }
 
@@ -3074,6 +3065,37 @@ fn collect_inline_atoms(
                 }
 
                 ctx.inline_insets |= cst.position==Position::Relative;
+                let container = cst.position != Position::Static || cst.establishes_containing_block();
+                let kids = ctx.doc.flat_children(nid);
+                if kids.is_empty() && cst.before_block.is_none() && cst.after_block.is_none() {
+                    let (padding, border, margin) = resolve_edges(&cst, containing_w);
+                    if padding.horizontal() > 0. || border.horizontal() > 0.
+                        || margin.left != 0. || margin.right != 0.
+                    {
+                        // Horizontal decoration creates a non-empty line even
+                        // when the inline has no text. Its width property is
+                        // still ignored and the line uses the font baseline.
+                        let mut inline = LayoutNode::new(Some(nid), cst.clone());
+                        inline.dims.border = border;
+                        inline.dims.padding = padding;
+                        inline.dims.margin.left = margin.left;
+                        inline.dims.margin.right = margin.right;
+                        inline.dims.content.x = margin.left + padding.left + border.left;
+                        inline.dims.content.y = padding.top + border.top;
+                        inline.dims.content.height =
+                            (cst.line_height - padding.vertical() - border.vertical()).max(0.);
+                        inline.last_baseline = Some(Strut::new(ctx.fonts, &cst).baseline - inline.dims.content.y);
+                        out.push(InlineAtom::AtomicBox(inline));
+                    } else {
+                        // Retain geometry for DOM anchors and scrollIntoView
+                        // without inserting a line, a space or a break.
+                        out.push(InlineAtom::Anchor(InlineAnchor::Empty(nid)));
+                    }
+                    continue;
+                }
+                if container {
+                    out.push(InlineAtom::Anchor(InlineAnchor::Start(nid)));
+                }
                 let child_bg = if cst.background_color.a > 0 {
                     Some(cst.background_color.to_rgba_array())
                 } else {
@@ -3101,9 +3123,11 @@ fn collect_inline_atoms(
                 }
 
                 generated::append(ctx, nid, &cst, true, child_bg, containing_w, out);
-                let kids = ctx.doc.flat_children(nid);
                 collect_inline_atoms(ctx, &kids, nid, &cst, child_bg, containing_w, pos_cb, out);
                 generated::append(ctx, nid, &cst, false, child_bg, containing_w, out);
+                if container {
+                    out.push(InlineAtom::Anchor(InlineAnchor::End(nid)));
+                }
                 if extra_right > 0.5 {
                     out.push(InlineAtom::Word {
                         text_node: nid,
@@ -3265,6 +3289,8 @@ fn layout_inline_fragments(
     after: bool,
 ) -> f32 {
     let parent_dom = parent.dom_node.unwrap_or(NodeId(0));
+    let columns = multicol::Columns::new(parent, avail_w, pos_cb.height);
+    let avail_w = columns.map_or(avail_w, |columns| columns.width);
     let mut atoms = Vec::new();
     if before {
         generated::append(ctx, parent_dom, &parent.style, true, None, avail_w, &mut atoms);
@@ -3282,6 +3308,20 @@ fn layout_inline_fragments(
     if after {
         generated::append(ctx, parent_dom, &parent.style, false, None, avail_w, &mut atoms);
     }
+    layout_inline_atoms(ctx, parent, parent_dom, atoms, start_x, start_y, avail_w, columns)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_atoms(
+    ctx: &mut LayoutSession<'_, '_>,
+    parent: &mut LayoutNode,
+    parent_dom: NodeId,
+    atoms: Vec<InlineAtom>,
+    start_x: f32,
+    start_y: f32,
+    avail_w: f32,
+    columns: Option<multicol::Columns>,
+) -> f32 {
     if atoms.is_empty() {
         return 0.0;
     }
@@ -3293,7 +3333,7 @@ fn layout_inline_fragments(
     }
 
     let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
-    let align = parent.style.text_align;
+    let align = parent.style.text_align.physical(parent.style.direction_rtl);
 
     // Floats shorten only the lines that overlap their margin box. Re-evaluate
     // the available interval after each line, including explicit line breaks.
@@ -3331,6 +3371,9 @@ fn layout_inline_fragments(
     let mut area = band(start_y, 1.);
     let mut lines = Vec::new();
     let mut cur_line: Vec<PlacedItem> = Vec::new();
+    // These markers have no width, baseline or break opportunity. Record
+    // them separately so they cannot create a line or suppress whitespace.
+    let mut anchors = Vec::new();
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
     let strut = Strut::new(ctx.fonts, &parent.style);
@@ -3354,6 +3397,9 @@ fn layout_inline_fragments(
 
     for atom in atoms {
         match atom {
+            InlineAtom::Anchor(anchor) => {
+                anchors.push((anchor, lines.len(), pen_x + pending_space, !cur_line.is_empty()));
+            }
             InlineAtom::LineBreak => {
                 finish_line(
                     &mut lines,
@@ -3492,14 +3538,116 @@ fn layout_inline_fragments(
         }
     }
 
-    let mut line_y = start_y;
-    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
-        line_y = y;
-        let align_offset = match align {
+    let fragmented = columns.filter(|_| !lines.is_empty()).map(|columns| {
+        let heights: Vec<_> = lines.iter().map(|line| line.height).collect();
+        let (locations, height) = columns.distribute(&heights);
+        for (line, fragment) in lines.iter_mut().zip(&locations) {
+            line.area = (start_y + fragment.y, start_x + fragment.x, columns.width);
+        }
+        (locations, height)
+    });
+    let mut starts = HashMap::new();
+    let align_offset = |avail_w: f32, line_w: f32| match align {
             TextAlign::Center => ((avail_w - line_w) * 0.5).max(0.0),
             TextAlign::Right => (avail_w - line_w).max(0.0),
             _ => 0.0,
-        };
+    };
+    for (anchor, index, pen, follows_content) in anchors {
+        let (y, x, width) = lines.get(index).map_or(area, |line| line.area);
+        let line_width = lines.get(index).map_or(0., |line| line.width);
+        let height = lines.get(index).map_or(parent.style.line_height, |line| line.height);
+        let line_left = x + align_offset(width, line_width) - parent.dims.content.x;
+        let x = line_left + pen;
+        let y = y - parent.dims.content.y;
+        match anchor {
+            InlineAnchor::Empty(id) => {
+                let mut item = LayoutNode::new(Some(id), ctx.styles[&id].clone());
+                item.dims.content = Rect {
+                    x: x + parent.dims.content.x,
+                    y: y + parent.dims.content.y,
+                    width: 0.,
+                    height: lines.get(index).map_or(0., |line| line.height),
+                };
+                parent.children.push(item);
+            }
+            InlineAnchor::Positioned(id) => {
+                let pos = if needs_inline_position(&ctx.styles[&id]) {
+                    StaticPosition { x, y }
+                } else {
+                    // A hypothetical block starts below preceding inline
+                    // content, but does not itself force a break in the line.
+                    StaticPosition { x: 0., y: if follows_content { y + height } else { y } }
+                };
+                ctx.static_positions.insert(id, pos);
+            }
+            InlineAnchor::Start(id) => {
+                if fragmented.is_some() { starts.insert(id, index); }
+                // Hold the start fragment's remaining width until the end
+                // marker tells us whether this inline crosses a line break.
+                ctx.inline_containers.insert(id, Rect { x, y, width: (line_width - pen).max(0.), height });
+            }
+            InlineAnchor::End(id) => {
+                let rtl = ctx.styles[&id].direction_rtl;
+                if let Some((places, _)) = &fragmented
+                    && let Some(first) = starts.remove(&id)
+                    && first < places.len()
+                {
+                    let trailing_break = !follows_content && index > first;
+                    let last = (index - usize::from(trailing_break)).min(places.len() - 1);
+                    if places[first].column != places[last].column
+                        && places[last].column - places[first].column < 1000
+                        && ctx.fragment_count < 32768
+                    {
+                        let start = ctx.inline_containers[&id];
+                        let end = &lines[last];
+                        let pen = if trailing_break { end.width } else { pen.min(end.width) };
+                        let end_left = start_x - parent.dims.content.x + align_offset(end.area.2, end.width);
+                        let (left, right) = if rtl {
+                            (end_left, start.right() - places[first].x)
+                        } else {
+                            (start.x - places[first].x, end_left + pen)
+                        };
+                        let mut pieces = Vec::new();
+                        let mut i = first;
+                        while i <= last {
+                            let begin = i;
+                            while i < last && places[i + 1].column == places[begin].column {
+                                i += 1;
+                            }
+                            pieces.push(Rect {
+                                x: left + places[begin].x,
+                                y: lines[begin].area.0 - parent.dims.content.y,
+                                width: (right - left).max(0.),
+                                height: lines[i].area.0 + lines[i].height - lines[begin].area.0,
+                            });
+                            i += 1;
+                        }
+                        ctx.inline_containers.insert(id, pieces[0]);
+                        ctx.fragment_count += pieces.len();
+                        ctx.inline_pieces.insert(id, pieces);
+                        continue;
+                    }
+                }
+                if let Some(rect) = ctx.inline_containers.get_mut(&id) {
+                    // A pending space at the end of the line collapses away.
+                    // For a fragmented RTL inline the logical start is the
+                    // right edge of its first fragment and the logical end
+                    // is the left edge of the last one.
+                    if rtl && y > rect.y {
+                        rect.width = (rect.right() - line_left).max(0.);
+                        rect.x = line_left;
+                    } else {
+                        rect.width = (line_left + pen.min(line_width) - rect.x).max(0.);
+                    }
+                    rect.height = (y + height - rect.y).max(0.);
+                }
+            }
+        }
+    }
+    let mut line_y = start_y;
+    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
+        line_y = y;
+        let align_offset = align_offset(avail_w, line_w);
         parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
 
         for placed in items_in_line {
@@ -3516,13 +3664,20 @@ fn layout_inline_fragments(
                     inline_bg,
                     ..
                 } => {
-                    let top = line_y + placed.vertical.top(line_asc, line_h, w_lh);
+                    // Generated inline text belongs to its owner's element,
+                    // but its relative inset belongs to the pseudo-element.
+                    let (dx, dy) = if text_node == style_node {
+                        relative_delta(&style, parent.dims.content)
+                    } else {
+                        (0., 0.)
+                    };
+                    let top = line_y + placed.vertical.top(line_asc, line_h, w_lh) + dy;
                     parent.text_runs.push(TextRun {
                         text_node,
                         style_node,
                         style,
                         rect: Rect {
-                            x: abs_x,
+                            x: abs_x + dx,
                             y: top,
                             width,
                             height: w_lh.min(line_h),
@@ -3538,13 +3693,13 @@ fn layout_inline_fragments(
                     abox.translate_subtree(abs_x - mb.x, target_y - mb.y);
                     parent.children.push(abox);
                 }
-                InlineAtom::LineBreak => {}
+                InlineAtom::LineBreak | InlineAtom::Anchor(_) => {}
             }
         }
         line_y += line_h;
     }
 
-    line_y - start_y
+    fragmented.map_or(line_y - start_y, |(_, height)| height)
 }
 
 // ============================================================================
@@ -3565,6 +3720,24 @@ fn first_baseline_offset(item: &LayoutNode) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FlexChild {
+    Node(NodeId),
+    Before,
+    After,
+}
+
+impl FlexChild {
+    fn generated(self, parent: &ComputedStyle) -> Option<(&ComputedStyle, &str)> {
+        let (style, text) = match self {
+            Self::Node(_) => return None,
+            Self::Before => (parent.before_block.as_deref()?, parent.before_content.as_deref()?),
+            Self::After => (parent.after_block.as_deref()?, parent.after_content.as_deref()?),
+        };
+        (style.display != Display::None && !is_out_of_flow(style)).then_some((style, text))
+    }
+}
+
 fn layout_flex_children(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
@@ -3580,26 +3753,36 @@ fn layout_flex_children(
     // Collect normal-flow flex items (elements + non-empty text nodes), flattening `display: contents`
     let mut raw_flex_kids = Vec::new();
     collect_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut raw_flex_kids);
-    let mut item_ids: Vec<NodeId> = Vec::new();
+    let mut item_ids = Vec::with_capacity(raw_flex_kids.len() + 2);
+    if FlexChild::Before.generated(&ln.style).is_some() {
+        item_ids.push(FlexChild::Before);
+    }
     for cid in raw_flex_kids {
         match &ctx.doc.nodes[cid.0].kind {
             NodeKind::Element(_) => {
                 if let Some(st) = ctx.styles.get(&cid) {
                     if st.display != Display::None && !is_out_of_flow(st) {
-                        item_ids.push(cid);
+                        item_ids.push(FlexChild::Node(cid));
                     }
                 }
             }
-            NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws) => item_ids.push(cid),
+            NodeKind::Text(t) if !t.chars().all(is_css_collapsible_ws) => item_ids.push(FlexChild::Node(cid)),
             _ => {}
         }
+    }
+    if FlexChild::After.generated(&ln.style).is_some() {
+        item_ids.push(FlexChild::After);
     }
     if item_ids.is_empty() {
         return 0.0;
     }
     // CSS Flexbox §5.4: sort items stably by `order`
-    if item_ids.iter().any(|id| ctx.styles.get(id).is_some_and(|s| s.order != 0)) {
-        item_ids.sort_by_key(|id| ctx.styles.get(id).map(|s| s.order).unwrap_or(0));
+    let order = |item: &FlexChild| match item {
+        FlexChild::Node(id) => ctx.styles.get(id).map_or(0, |style| style.order),
+        _ => item.generated(&ln.style).map_or(0, |(style, _)| style.order),
+    };
+    if item_ids.iter().any(|item| order(item) != 0) {
+        item_ids.sort_by_key(order);
     }
     if is_row {
         row::arrange(ctx,ln,item_ids,pos_cb,definite_height,containing_height)
@@ -3642,6 +3825,7 @@ use grid::layout_grid_children;
 mod table;
 mod line_box;
 mod generated;
+mod multicol;
 use line_box::{Placement, Strut};
 mod column;
 mod row;
@@ -3725,6 +3909,116 @@ mod overlay_and_scroll_tests {
             viewport_h: h,
         });
         (doc, tree)
+    }
+
+    #[test]
+    fn absolute_child_uses_positioned_inline_fragments_and_parent_offset() {
+        let (doc, tree) = layout_for(
+            r#"<div><span><span id="anchor"><i id="popup"></i></span></span></div>"#,
+            "body{margin:0}div{padding:30px 20px;line-height:20px}
+             #anchor{position:relative;top:7px;left:4px}
+             #popup{position:absolute;display:inline-block;left:3px;top:2px;width:100px;height:100px}",
+            400., 300.,
+        );
+        let r = tree.node_bounds[&doc.get_element_by_id("popup").unwrap()];
+        assert_eq!((r.x, r.y, r.width, r.height), (27., 39., 100., 100.));
+    }
+
+    #[test]
+    fn block_static_position_follows_the_inline_line_without_breaking_it() {
+        let (doc, tree) = layout_for(
+            r#"<div><b></b><span id="target"></span><b id="next"></b></div>"#,
+            "body{margin:0}div{position:relative;line-height:0}
+             b,#target{width:100px;height:50px} b{display:inline-block}
+             #target{display:block;position:absolute}",
+            400., 300.,
+        );
+        let pos = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!((pos("target").x, pos("target").y), (0., 50.));
+        assert_eq!((pos("next").x, pos("next").y), (100., 0.));
+    }
+
+    #[test]
+    fn an_intrinsic_cross_size_does_not_stretch_like_an_auto_size() {
+        for mode in ["flex", "grid"] {
+            let (doc, tree) = layout_for(
+                r#"<div><span id="item"></span></div>"#,
+                &format!("body{{margin:0}}div{{display:{mode};height:100px;width:100px}}
+                          #item{{height:max-content;width:100px}}"),
+                400., 300.,
+            );
+            let r = tree.node_bounds[&doc.get_element_by_id("item").unwrap()];
+            assert_eq!(r.height, 0., "{mode}");
+        }
+    }
+
+    #[test]
+    fn heading_inherits_unitless_line_height_and_preserves_following_positions() {
+        let (doc, tree) = layout_for(
+            r#"<main><div>Section</div><h1 id="title">Layout</h1><div id="after"></div></main>"#,
+            "body{margin:0;font:16px/1.5 Arial}main{margin:48px 0 0 72px;width:900px}
+             h1{font-size:32px;margin:8px 0 22px}#after{width:800px;height:48px}",
+            1308., 748.,
+        );
+        let rect = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("title").height, 48.);
+        let after = rect("after");
+        assert_eq!((after.x, after.y, after.width, after.height), (72., 150., 800., 48.));
+    }
+
+    #[test]
+    fn positioned_generated_text_has_intrinsic_width_and_visual_offsets() {
+        let (_, tree) = layout_for(
+            "<div id=box>word</div>",
+            "body{margin:0} #box{position:relative;width:240px;height:64px;line-height:24px}
+             #box::before{content:'mark';position:relative;left:5px;top:3px}
+             #box::after{content:'next';position:absolute;right:13px;top:3px;height:36px;z-index:2}",
+            400., 300.,
+        );
+        fn find<'a>(node: &'a LayoutNode, text: &str) -> Option<&'a TextRun> {
+            node.text_runs.iter().find(|run| run.text == text)
+                .or_else(|| node.children.iter().find_map(|n| find(n, text)))
+        }
+        let marker = find(&tree.root, "mark").unwrap();
+        let label = find(&tree.root, "word").unwrap();
+        let arrow = find(&tree.root, "next").unwrap();
+        assert!((marker.rect.x - 5.).abs() < 0.1);
+        assert!((marker.baseline_y - label.baseline_y - 3.).abs() < 0.1);
+        assert!(arrow.rect.width > 0.);
+        assert!((arrow.rect.right() - 227.).abs() < 0.1, "{:?}", arrow.rect);
+    }
+
+    #[test]
+    fn auto_insets_use_the_origin_of_the_correct_inline_line() {
+        let (doc, tree) = layout_for(
+            r#"<div id="bar"><span><i id="check"></i><b></b></span><br><b></b><i id="badge"></i></div>
+               <div id="empty"><i id="alone"></i></div>"#,
+            "body{margin:0} #bar{position:relative;width:200px;line-height:36px;padding:3px 14px;border:3px solid}
+             b{display:inline-block;width:80px;height:20px;vertical-align:top}
+             i{position:absolute;width:8px;height:8px}
+             #empty{position:relative}",
+            400., 300.,
+        );
+        let rect = |id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+        let check = rect("check");
+        let badge = rect("badge");
+        assert!((check.x - 17.).abs() < 0.1 && (check.y - 6.).abs() < 0.1, "{check:?}");
+        assert!((badge.x - 97.).abs() < 0.1 && (badge.y - 42.).abs() < 0.1, "{badge:?}");
+        assert_eq!(rect("empty").height, 0., "an abspos marker must not create a line");
+        assert_eq!(rect("alone").y, rect("empty").y);
+    }
+
+    #[test]
+    fn environment_insets_and_logical_padding_constrain_the_content_box() {
+        let (doc, tree) = layout_for(
+            r#"<div id="bar"><div id="text">Example</div></div>"#,
+            "body{margin:0;--start:env(safe-area-inset-left);--end:env(safe-area-inset-right)}
+             #bar{width:100%;max-width:1024px;margin:0 auto;box-sizing:border-box;
+                padding-inline-start:max(22px,var(--start));padding-inline-end:max(22px,var(--end))}",
+            1308., 748.,
+        );
+        let r = tree.node_bounds[&doc.get_element_by_id("text").unwrap()];
+        assert_eq!((r.x, r.width), (164., 980.));
     }
 
     #[test]

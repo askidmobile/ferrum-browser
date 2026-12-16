@@ -13,6 +13,149 @@ fn run(rt: &mut JsRuntime, src: &str) -> String {
     let v = rt.eval_script(src).unwrap_or_else(|e| panic!("{e}"));
     rt.val_to_string(&v)
 }
+
+#[test]
+fn test_updates_legacy_statics_with_and_without_captures() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(&mut rt, r#"
+            /(b)/.test("abc");
+            const prev = RegExp.$1;
+            const re = /z/gu;
+            const ok = re.test("🚲z!");
+            const end = re.lastIndex;
+            const miss = re.test("🚲z!");
+            [prev, ok, end, miss, re.lastIndex, RegExp.lastMatch,
+             RegExp.$1, RegExp.leftContext, RegExp.rightContext].join("|")
+        "#),
+        "b|true|3|false|0|z||🚲|!"
+    );
+}
+
+#[test]
+fn test_reports_utf16_endpoints_and_reuses_no_captures_across_attempts() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const text = '🚲 Ω--42ABC', re = /(?:abc|[0-9]+|Ω)/giu;
+        const indices = [];
+        for (let k=0; k<4; ++k) indices.push(re.test(text),re.lastIndex);
+        const sticky=/foo|bar/iy;
+        indices.push(sticky.test('xBAR'),sticky.lastIndex);
+        sticky.lastIndex=1;
+        indices.push(sticky.test('xBAR'),sticky.lastIndex);
+        const repeated=/([0-9])\1/g;
+        indices.push(repeated.test('....233'),repeated.lastIndex);
+        const groups=/(?:(x)(a)|y(b))/dg;
+        const first=groups.exec('xa..yb'), next=groups.exec('xa..yb');
+        [indices.join(), first[1],first[2], next[1]===undefined,next[2]===undefined,
+         next[3], next.indices[3].join(), /[a-z]/.test('\ud800z')].join('|')
+    "#,
+        ),
+        "true,4,true,8,true,11,false,0,false,0,true,4,true,7|x|a|true|true|b|5,6|true"
+    );
+}
+
+#[test]
+fn test_respects_custom_exec_index_coercion_and_read_only_last_index() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const trace=[], p=/a|b/g;
+        p.lastIndex={valueOf(){trace.push('index');return 1}};
+        trace.push(p.test({toString(){trace.push('input');return 'aab'}}),p.lastIndex);
+        p.exec=function(s){trace.push(this===p,s);return null};
+        trace.push(p.test('b'),p.lastIndex);
+        p.exec=()=>23;
+        try {p.test('a')} catch(e){trace.push(e.name)}
+        for(const str of ['aaaa','zzzz']) {
+            const frozen=Object.freeze(/a|b/g);
+            try { frozen.test(str) } catch(e){trace.push(e.name)}
+        }
+        trace.join()
+    "#,
+        ),
+        "input,index,true,2,true,b,false,2,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn string_methods_observe_coercions_and_javascript_whitespace() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const p = String.prototype, seen = [];
+        const wrapped = {[Symbol.toPrimitive](hint) { seen.push(hint); return '\ufeff ё \ufeff' }};
+        const boom = {toString() { throw 'stop' }};
+        let caught = 0;
+        for (const fn of [p.trim, p.trimStart, p.trimEnd, p.toLowerCase, p.toUpperCase, p.normalize]) {
+          for (const value of [null, undefined, Symbol(), boom]) {
+            try { fn.call(value) } catch (e) {
+              if (value === boom ? e === 'stop' : e instanceof TypeError) caught++;
+            }
+          }
+        }
+        try { 'text'.normalize(boom) } catch (e) { if (e === 'stop') caught++ }
+        [p.trim.call(wrapped), seen.join(), caught,
+         '\u0085'.trim().length, '\u200B'.trim().length, '\ufeff \u2028'.trimEnd().length,
+         p.trimLeft === p.trimStart, p.trimRight === p.trimEnd, p[Symbol.iterator].name].join('|')
+    "#
+        ),
+        "ё|string|25|1|1|0|true|true|[Symbol.iterator]"
+    );
+}
+
+#[test]
+fn string_transformations_preserve_unpaired_utf16_units() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const hi = '\ud800', lo = '\udfff';
+        const sample = hi + 'e\u0301' + lo;
+        [sample.normalize() === hi + 'é' + lo,
+         ('  ' + sample + '  ').trim() === sample,
+         (hi + 'ΟΣ' + lo).toLowerCase() === hi + 'ος' + lo,
+         (lo + 'ß' + hi).toUpperCase() === lo + 'SS' + hi,
+         String.raw({raw:[hi,lo]}, 'x') === hi + 'x' + lo,
+         String.raw({raw:[hi,lo]}).isWellFormed(),
+         String.raw({raw:[hi,lo]}).codePointAt(0)].join('|')
+    "#
+        ),
+        "true|true|true|true|true|true|66559"
+    );
+}
+
+#[test]
+fn string_and_number_wrappers_coerce_before_reading_constructor_prototype() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const trace = [], symbol = Symbol('id');
+        const proto = new Proxy(function(){}, {
+          get(t, k) { if (k === 'prototype') trace.push('proto'); return null }
+        });
+        const x = { [Symbol.toPrimitive](hint) { trace.push(hint); return 21 } };
+        try { Reflect.construct(String, [symbol], proto) } catch(e) { trace.push(e.name) }
+        const a = Reflect.construct(String, [x], proto);
+        const b = Reflect.construct(Number, [x], proto);
+        [String(symbol), trace.join(), Object.getPrototypeOf(a) === String.prototype,
+         Object.getPrototypeOf(b) === Number.prototype, a.valueOf() === '21', b.valueOf() === 21].join('|')
+    "#
+        ),
+        "Symbol(id)|TypeError,string,proto,number,proto|true|true|true|true"
+    );
+}
+
 #[test]
 fn capture_indices_names_and_js_positions() {
     let mut rt = runtime();

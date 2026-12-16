@@ -9,6 +9,30 @@ type ResultVal = Result<JsVal, JsVal>;
 pub(crate) const MAX_PIXELS: u64 = 4096 * 4096;
 const MAX_BACKING: usize = 256 * 1024 * 1024;
 
+/// JavaScript reads and writes the live context. The renderer consumes an
+/// independent DOM snapshot only after the outer script, tick or event.
+#[derive(Default)]
+pub(crate) struct CanvasUpdates {
+    active: bool,
+    pending: std::collections::HashSet<NodeId, crate::value::fxhash::FxBuildHasher>,
+}
+
+struct CanvasBatch<'a>(&'a mut JsRuntime);
+
+impl Drop for CanvasBatch<'_> {
+    fn drop(&mut self) {
+        let rt = &mut *self.0;
+        rt.canvas_updates.active = false;
+        if !rt.canvas_updates.pending.is_empty() {
+            let mut pending = std::mem::take(&mut rt.canvas_updates.pending);
+            for node in pending.drain() {
+                rt.publish_canvas(node);
+            }
+            rt.canvas_updates.pending = pending;
+        }
+    }
+}
+
 fn fits(rt: &JsRuntime, node: NodeId, size: (u32, u32), gl: bool) -> bool {
     // Include the separate immutable compositing snapshot and WebGL depth.
     let mut total = size.0 as usize * size.1 as usize * if gl { 12 } else { 8 };
@@ -25,11 +49,58 @@ fn fits(rt: &JsRuntime, node: NodeId, size: (u32, u32), gl: bool) -> bool {
     total <= MAX_BACKING
 }
 impl JsRuntime {
+    pub(crate) fn with_canvas_batch<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        if self.canvas_updates.active {
+            return run(self);
+        }
+        self.canvas_updates.active = true;
+        let batch = CanvasBatch(self);
+        run(&mut *batch.0)
+    }
+
+    pub(super) fn canvas_changed(&mut self, node: NodeId) {
+        // Evaluate connection at draw time, even if the script subsequently
+        // moves or removes the canvas before this batch is published.
+        self.canvas_dirty = self.canvas_dirty || is_connected_to_main_doc(&self.doc, node);
+        if self.canvas_updates.active {
+            self.canvas_updates.pending.insert(node);
+        } else {
+            // Standalone host calls have no enclosing script/tick to flush.
+            self.publish_canvas(node);
+        }
+    }
+
+    fn publish_canvas(&mut self, node: NodeId) {
+        if self.doc.canvas_resets.contains(&node) {
+            return;
+        }
+        let (w, h, pixels) = if let Some(c) = self.canvas2d_map.get(&node) {
+            (c.surface.width, c.surface.height, &c.surface.data)
+        } else if let Some(gl) = self.webgl_map.get(&node) {
+            (gl.width, gl.height, &gl.color_buffer)
+        } else {
+            return;
+        };
+        let surface = self.doc.canvas_surfaces.entry(node)
+            .or_insert_with(|| CanvasSurface::new(w, h));
+        if (surface.width, surface.height) == (w, h) {
+            surface.rgba.clone_from(pixels);
+        }
+    }
+
+    fn flush_canvas_source(&mut self, node: NodeId) {
+        if self.canvas_updates.pending.remove(&node) {
+            self.publish_canvas(node);
+        }
+    }
+
     pub(crate) fn reset_canvas_buffers(&mut self) {
         if self.doc.canvas_resets.is_empty() {
             return;
         }
         for node in std::mem::take(&mut self.doc.canvas_resets) {
+            // Even setting width to its current value clears the bitmap.
+            self.canvas_updates.pending.remove(&node);
             let Some(&(_, kind)) = self.canvas_contexts.get(&node) else {
                 continue;
             };
@@ -108,6 +179,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         if let Some(s) = rt.doc.canvas_surfaces.get_mut(&node) {
             s.rgba = Vec::new();
         }
+        rt.canvas_dirty = rt.canvas_dirty || is_connected_to_main_doc(&rt.doc, node);
         rt.reset_canvas_buffers();
         Ok(JsVal::Undefined)
     });
@@ -119,7 +191,7 @@ fn canvas_element(rt: &mut JsRuntime, this: &JsVal) -> Result<NodeId, JsVal> {
         .ok_or_else(|| rt.throw_str("TypeError: Expected a canvas"))
 }
 
-fn canvas_id(rt: &mut JsRuntime, this: &JsVal) -> Result<NodeId, JsVal> {
+pub(super) fn canvas_id(rt: &mut JsRuntime, this: &JsVal) -> Result<NodeId, JsVal> {
     rt.reset_canvas_buffers();
     unwrap_c2d(rt, this).ok_or_else(|| rt.throw_str("TypeError: Expected a 2D context"))
 }
@@ -169,6 +241,10 @@ fn snapshot(rt: &mut JsRuntime, this: &JsVal) -> Result<Option<Vec<u8>>, JsVal> 
     rt.reset_canvas_buffers();
     if rt.doc.canvas_tainted.contains(&node) {
         return Err(throw_dom_exception(rt, 18, "SecurityError"));
+    }
+    // 2D exports encode the live surface directly. WebGL exports use the DOM.
+    if rt.webgl_map.contains_key(&node) {
+        rt.flush_canvas_source(node);
     }
     let surf = &rt.doc.canvas_surfaces[&node];
     if surf.width == 0 || surf.height == 0 {
@@ -260,6 +336,9 @@ fn draw_image(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
         return Ok(JsVal::Undefined);
     }
     rt.reset_canvas_buffers();
+    // Numeric coercions above can run script and redraw or resize the source.
+    // A self-copy must sample the pixels from before this draw begins.
+    rt.flush_canvas_source(source);
     let Some(b) = bitmap(&rt.doc, &rt.images, source) else {
         return Ok(JsVal::Undefined);
     };
@@ -301,6 +380,7 @@ pub(super) fn upload(
 ) -> Result<(), JsVal> {
     rt.reset_canvas_buffers();
     if let Some(id) = unwrap_dom_node(rt, source) {
+        rt.flush_canvas_source(id);
         if let Some(b) = bitmap(&rt.doc, &rt.images, id) {
             if b.tainted {
                 return Err(throw_dom_exception(rt, 18, "SecurityError"));

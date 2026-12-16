@@ -17,7 +17,7 @@ pub(in crate::tab) enum Command {
     Inspect(u64, Option<usize>),
     Reflow(Option<(f32, f32)>, f32, f32),
     MouseDown(Rect, MouseButton, f32, f32, Modifiers),
-    MouseUp(Rect, MouseButton, f32, f32, Modifiers),
+    MouseUp(Rect, MouseButton, f32, f32, Modifiers, Option<u64>),
     Console(String),
     KeyUp(Key, String, u32, Modifiers),
     KeyDown(Key, String, u32, Modifiers, bool),
@@ -58,8 +58,8 @@ impl Command {
             Self::MouseDown(vp, button, x, y, m) => {
                 tab.handle_mouse_down(vp, button, x, y, m, fonts);
             }
-            Self::MouseUp(vp, button, x, y, m) => {
-                return tab.handle_mouse_up(vp, button, x, y, m, store);
+            Self::MouseUp(vp, button, x, y, m, menu) => {
+                return tab.release_mouse(vp, button, x, y, m, store, menu);
             }
             Self::Console(code) => tab.eval_console_repl(&code),
             Self::KeyUp(key, code, n, m) => tab.handle_key_up(key, &code, n, m),
@@ -77,6 +77,6 @@ ferrum_platform::wire_enum!(Command{
     0=>Navigate(req,push),1=>Back,2=>Forward,3=>Stop,4=>CancelDrag,5=>ClearSelection,
     6=>Copy,7=>Zoom(zoom),8=>ScrollBy(dx,dy),9=>Find(query),10=>Step(forward),
     11=>ResetFind,12=>Inspect(version,node),13=>Reflow(restore,x,y),
-    14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m),16=>Console(code),
+    14=>MouseDown(vp,b,x,y,m),15=>MouseUp(vp,b,x,y,m,menu),16=>Console(code),
     17=>KeyUp(k,code,n,m),18=>KeyDown(k,code,n,m,repeat),19=>Char(c)
 });

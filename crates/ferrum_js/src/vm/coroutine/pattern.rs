@@ -207,12 +207,7 @@ impl Pattern {
                     skip.insert(rt.property_key(v)?.as_ref().to_owned());
                 }
                 let target = rt.alloc_plain_obj();
-                for prop in rt.checked_keys(&source, true, true)? {
-                    if !skip.contains(&prop) {
-                        let v = rt.get_prop(&source, &prop)?;
-                        rt.set_prop_raw(target, &prop, v);
-                    }
-                }
+                rt.copy_data_properties(target, &source, Some(&|key| skip.contains(key)))?;
                 (k, JsVal::Object(target))
             }
         };

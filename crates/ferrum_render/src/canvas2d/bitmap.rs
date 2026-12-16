@@ -152,7 +152,7 @@ impl Canvas2dContext {
                 } else {
                     image.at(x as usize, y as usize)
                 };
-                if pixel[3] == 255 && self.state.global_alpha == 1. {
+                if pixel[3] == 255 && self.state.global_alpha == 1. && self.state.clip.is_none() {
                     self.surface.set_pixel(ix as u32, iy as u32, pixel);
                 } else {
                     self.blend_surface(ix, iy, pixel, 1.);

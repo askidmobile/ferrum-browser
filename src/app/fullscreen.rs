@@ -92,6 +92,7 @@ impl BrowserApp {
         self.show_site_info = false;
         self.show_find = false;
         self.show_devtools = false;
+        self.last_present_sig = None;
         self.needs_redraw = true;
         self.update_fullscreen_layout(window);
         let vp = self.chrome_layout.webpage_viewport;
@@ -117,6 +118,7 @@ impl BrowserApp {
                 tab.cancel_pointer_drag();
             }
             window.set_fullscreen(false);
+            self.last_present_sig = None;
             let (w, h) = window.size();
             self.tabs[self.active_tab].set_viewport(
                 w as f32 - crate::ui::SCROLLBAR_W,
@@ -212,6 +214,8 @@ impl BrowserApp {
         let vp = self.chrome_layout.webpage_viewport;
         let caret = self.caret_is_visible();
         let tab = &mut self.tabs[self.active_tab];
+        let _ = tab.take_video_overlay_dirty();
+        let _ = tab.take_frame_dirty_rows();
         tab.paint(&mut self.painter, &mut self.fonts, vp, caret);
         tab.needs_repaint = false;
         let mut origin = match tab.url.scheme.as_str() {
@@ -276,7 +280,19 @@ impl BrowserApp {
             0.,
             if hot { pal.text } else { pal.on_primary },
         );
-        window.present(&painter.pixels, painter.width, painter.height);
+        // The same viewport clipping as in windowed mode leaves the trusted
+        // strip above the page. Keep the NV12 plane resident so later video
+        // frames can be presented without repainting the fullscreen page.
+        let overlay = self.tabs[self.active_tab].active_video_overlay(vp);
+        window.present_with_video(
+            &painter.pixels,
+            painter.width,
+            painter.height,
+            0,
+            painter.height,
+            overlay,
+        );
+        self.tabs[self.active_tab].note_video_submission(window.submitted_video());
         self.needs_redraw = false;
     }
 }

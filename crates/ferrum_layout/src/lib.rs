@@ -19,7 +19,7 @@ pub mod layout;
 pub mod paint_and_hit;
 
 pub use box_model::{
-    Dimensions, EdgeSizes, LayoutNode, LayoutTree, Rect, SearchMatch, TextRun,
+    Dimensions, EdgeSizes, ElementScroll, LayoutNode, LayoutTree, Rect, ScrollAxes, ScrollExtent, SearchMatch, TextRun,
 };
 pub use layout::{build_layout_tree, is_paint_only_change, LayoutContext};
 pub use paint_and_hit::{

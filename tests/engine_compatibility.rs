@@ -1692,6 +1692,55 @@ fn animation_finished_and_cancelled_promises_follow_timeline_events() {
 }
 
 #[test]
+fn css_animation_below_display_none_is_cancelled_and_recreated_on_show() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+                var style=document.createElement('style'), wrap=document.createElement('div');
+                style.textContent='@keyframes spin{to{opacity:0}} .spinner {animation:spin 10s infinite}';
+                document.head.appendChild(style);
+                var icon=document.createElement('div');
+                icon.className='spinner';
+                wrap.appendChild(icon);
+                wrap.style.display='none';
+                document.body.appendChild(wrap);
+                icon.getAnimations().length
+            "#
+        ),
+        "0"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+                wrap.style.display='block';
+                var previous=icon.getAnimations()[0];
+                wrap.style.visibility='hidden';
+                previous instanceof CSSAnimation && icon.getAnimations()[0]===previous
+            "#
+        ),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "wrap.style.display='none';[icon.getAnimations().length,previous.playState].join(',')"
+        ),
+        "0,idle"
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        eval(
+            &mut rt,
+            "wrap.style.display='block';var next=icon.getAnimations()[0];next instanceof CSSAnimation && next!==previous"
+        ),
+        "true"
+    );
+}
+
+#[test]
 fn css_animations_pause_seek_and_do_not_restart_during_style_recalculation() {
     let mut rt = runtime();
     assert_eq!(

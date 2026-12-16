@@ -8,33 +8,18 @@
 
 pub(crate) mod bitmap;
 pub(crate) mod idl;
+pub(crate) mod selectors;
 
 use crate::value::*;
 use crate::collections::{self as lists, Source};
 use crate::vm::JsRuntime;
 use ferrum_css::values::{parse_color, CssColor};
-use ferrum_css::InteractionState;
 
 use ferrum_html::{CanvasSurface, Namespace, NodeId, NodeKind};
 use ferrum_image::RgbaImage;
 use ferrum_net::{base64, HttpRequest};
 use ferrum_render::{Canvas2dContext, PaintStyle};
 use ferrum_webgl::{GlslVal, WebGlContext, ALL_WEBGL_CONSTANTS};
-
-// Share the live pointer and focus state with DOM selector APIs. A page
-// must never gain access to navigation history via :visited or :link.
-fn selector_state(rt: &JsRuntime, query: &str) -> InteractionState {
-    if !query.contains(':') {
-        return InteractionState::default();
-    }
-    let state = &rt.view.sources.interaction;
-    InteractionState {
-        hovered: state.hovered.clone(),
-        active: state.active,
-        focused: rt.focused_node,
-        ..Default::default()
-    }
-}
 
 pub fn install_web_apis(rt: &mut JsRuntime) {
     install_console_and_timers(rt);
@@ -1270,6 +1255,10 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         Ok(JsVal::Undefined)
     });
     rt.set_global("location", JsVal::Object(loc));
+    // History events are supported even before a listener is assigned.
+    // Routers use property presence to select native fragment navigation.
+    rt.set_global("onhashchange", JsVal::Null);
+    rt.set_global("onpopstate", JsVal::Null);
 
     crate::storage::install(rt);
 
@@ -1374,12 +1363,7 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         rt.set_native_method(o, "parseFromString", |rt, _, args| {
             let value=args.first().ok_or_else(||rt.throw_str("TypeError: expected markup"))?;
             let src=crate::trusted::html(rt,value,"DOMParser parseFromString")?;
-            let parsed = ferrum_html::parser::parse_inert_html(&src);
-            let sub_doc = rt.doc.alloc_node(NodeKind::Document);
-            for c in parsed.children(parsed.root()) {
-                let imp = rt.doc.import_subtree(&parsed, c);
-                rt.doc.append_child(sub_doc, imp);
-            }
+            let sub_doc = ferrum_html::parser::parse_inert_subdocument(&mut rt.doc, &src);
             Ok(wrap_sub_document(rt, sub_doc))
         });
         Ok(JsVal::Object(o))
@@ -1407,12 +1391,11 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
     // `DOMRect`, `Range`, `Storage`, `History`, `Intl`
     crate::geometry::install(rt);
 
-    for iface in ["Range", "History"] {
-        let c = rt.alloc_native_fn(iface, |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
-        let p = rt.alloc_plain_obj();
-        rt.set_prop_raw(c, "prototype", JsVal::Object(p));
-        rt.set_global(iface, JsVal::Object(c));
-    }
+    crate::dom_traversal_range::install_range(rt);
+    let history = rt.alloc_native_fn("History", |rt, _, _| Ok(JsVal::Object(rt.alloc_plain_obj())));
+    let proto = rt.alloc_plain_obj();
+    rt.set_prop_raw(history, "prototype", JsVal::Object(proto));
+    rt.set_global("History", JsVal::Object(history));
 
     install_intl_and_crypto(rt);
     crate::history::install(rt);
@@ -1619,6 +1602,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Null);
         };
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        crate::frames::live::refresh(rt, nid);
         Ok(rt
             .doc
             .get_attribute(nid, &name)
@@ -1627,6 +1611,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "setAttribute", |rt, this, args| {
         if let Some(nid) = unwrap_dom_node(rt, &this) {
+            if let Some(result) = crate::frames::live::method(rt, nid, "setAttribute", args) {
+                return result;
+            }
             let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
             let value=args.get(1).ok_or_else(||rt.throw_str("TypeError: expected attribute value"))?;
             let val=crate::trusted::attribute(rt,nid,&name,value)?;
@@ -1647,6 +1634,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "removeAttribute", |rt, this, args| {
         if let Some(nid) = unwrap_dom_node(rt, &this) {
+            if let Some(result) = crate::frames::live::method(rt, nid, "removeAttribute", args) {
+                return result;
+            }
             let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
             crate::attributes::remove(rt, nid, &name);
             rt.image_attr_changed(nid,&name);
@@ -1660,6 +1650,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Bool(false));
         };
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+        crate::frames::live::refresh(rt, nid);
         Ok(JsVal::Bool(rt.doc.get_attribute(nid, &name).is_some()))
     });
     // Namespace-aware DOM attribute APIs (used by React 19 for SVG `xlink:href`, `xml:lang`, etc.)
@@ -1878,23 +1869,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             },
         }
     });
-    rt.set_native_method(dp, "querySelector", |rt, this, args| {
-        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
-        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        match selector_state(rt, &sel).query_selector(&rt.doc, root, &sel) {
-            Ok(Some(id)) => Ok(wrap_dom_node(rt, id)),
-            Ok(None) => Ok(JsVal::Null),
-            Err(_) => Err(throw_dom_exception(rt,12,"SyntaxError")),
-        }
-    });
-    rt.set_native_method(dp, "querySelectorAll", |rt, this, args| {
-        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
-        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        match selector_state(rt, &sel).query_selector_all(&rt.doc, root, &sel) {
-            Ok(ids) => Ok(lists::create(rt, root, Source::Snapshot(ids))),
-            Err(_) => Err(throw_dom_exception(rt,12,"SyntaxError")),
-        }
-    });
+    selectors::install(rt, dp);
     rt.set_native_method(dp, "getElementsByName", |rt, this, args| {
         let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -1938,28 +1913,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let cls = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         Ok(lists::create(rt, root, Source::Class(cls)))
     });
-    rt.set_native_method(dp, "matches", |rt, this, args| {
-        let Some(nid) = unwrap_dom_node(rt, &this) else {
-            return Ok(JsVal::Bool(false));
-        };
-        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        selector_state(rt, &sel).element_matches_selector(&rt.doc,nid,&sel)
-            .map(JsVal::Bool)
-            .map_err(|_|throw_dom_exception(rt,12,"SyntaxError"))
-    });
-    rt.set_native_method(dp, "closest", |rt, this, args| {
-        let Some(nid) = unwrap_dom_node(rt, &this) else {
-            return Ok(JsVal::Null);
-        };
-        let sel = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let nearest=selector_state(rt, &sel).closest(&rt.doc,nid,&sel)
-            .map_err(|_|throw_dom_exception(rt,12,"SyntaxError"))?;
-        Ok(nearest.map_or(JsVal::Null, |id| wrap_dom_node(rt,id)))
-    });
     rt.set_native_method(dp, "getBoundingClientRect", |rt, this, _| {
-        if let Some(id)=unwrap_dom_node(rt,&this) {rt.flush_element_layout(id);}
         let (x, y, w, h) = unwrap_dom_node(rt, &this)
-            .and_then(|nid| crate::view::rect(rt, nid))
+            .and_then(|nid| element_rect(rt, nid))
             .unwrap_or((0.0, 0.0, 0.0, 0.0));
         let vx = x as f64;
         let vy = y as f64;
@@ -1968,20 +1924,13 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         Ok(crate::geometry::rect(rt, [vx, vy, wf, hf]))
     });
     rt.set_native_method(dp, "getClientRects", |rt, this, _| {
-        if let Some(id)=unwrap_dom_node(rt,&this) {rt.flush_element_layout(id);}
         let mut items = Vec::new();
-        if let Some((x,y,w,h)) = unwrap_dom_node(rt, &this).and_then(|n|crate::view::rect(rt, n)) {
+        if let Some((x,y,w,h)) = unwrap_dom_node(rt, &this).and_then(|n| element_rect(rt, n)) {
             items.push(crate::geometry::rect(rt, [
                 x as f64, y as f64, w as f64, h as f64
             ]));
         }
-        let rects = rt.alloc_array(items);
-        rt.set_native_method(rects, "item", |rt,this,args| {
-            let i = args.first().map(JsVal::to_u32).unwrap_or(0);
-            let value = rt.get_prop(&this, &i.to_string())?;
-            Ok(if value.is_nullish() { JsVal::Null } else { value })
-        });
-        Ok(JsVal::Object(rects))
+        Ok(crate::dom_traversal_range::rect_list(rt, items))
     });
     crate::events::methods(rt, dp);
     rt.set_native_method(dp, "focus", |rt, this, _| {
@@ -1989,6 +1938,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Undefined);
         };
         if rt.doc.as_element(nid).is_some_and(|el| el.disabled) { return Ok(JsVal::Undefined); }
+        if let Some(result) = crate::frames::live::method(rt, nid, "focus", &[]) {
+            return result;
+        }
         if rt.focused_node != Some(nid) {
             let prev = rt.focused_node;
             rt.focused_node = Some(nid);
@@ -2039,6 +1991,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
+        if let Some(result) = crate::frames::live::method(rt, nid, "blur", &[]) {
+            return result;
+        }
         if rt.focused_node == Some(nid) {
             rt.focused_node = None;
             rt.focus_changed = true;
@@ -2071,6 +2026,26 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         Ok(JsVal::Bool(rt.doc.nodes[nid.0].first_child.is_some()))
     });
     rt.set_native_method(dp, "click", |rt, this, _| {
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && rt.doc.nodes[nid.0].owner_doc != rt.doc.root()
+        {
+            // Activation and navigation belong to the child. An inactive
+            // copy may notify local listeners but never activate a form or
+            // link in the embedding page.
+            if !rt.doc.as_element(nid).is_some_and(|el| el.disabled) {
+                if let Some(result) = crate::frames::live::method(rt, nid, "click", &[]) {
+                    return result;
+                }
+                dispatch_dom_event(rt, Some(nid), DomEventInit {
+                    event_type: "click".into(),
+                    bubbles: true,
+                    cancelable: true,
+                    synthetic: true,
+                    ..Default::default()
+                });
+            }
+            return Ok(JsVal::Undefined);
+        }
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && !crate::forms::click(rt, nid, DomEventInit { synthetic: true, ..Default::default() })
             && rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "a")
@@ -2577,14 +2552,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_native_method(doc_obj, "hasFocus", |rt, this, _| {
         Ok(JsVal::Bool(rt.page_focused && unwrap_dom_node(rt,&this)==Some(rt.doc.root())))
     });
-    rt.set_native_method(doc_obj, "getElementById", |rt, _, args| {
-        let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        Ok(rt
-            .doc
-            .get_element_by_id(&id)
-            .map(|nid| wrap_dom_node(rt, nid))
-            .unwrap_or(JsVal::Null))
-    });
+    rt.set_native_method(doc_obj, "getElementById", selectors::get_by_id);
     rt.set_native_method(doc_obj, "createElement", |rt, _, args| {
         let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         if !is_valid_dom_tag_name(&tag) {
@@ -3249,23 +3217,26 @@ pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId)
     if !is_connected_to_main_doc(&rt.doc, root_inserted) {
         return;
     }
-    let mut to_queue: Vec<(NodeId, String)> = Vec::new();
-    let mut all = vec![root_inserted];
-    all.extend(rt.doc.descendants(root_inserted));
-    if let Some(parent) = rt.doc.nodes[root_inserted.0].parent {
-        prepare_created_script(rt, parent);
-    }
-    for nid in all {
-        prepare_created_script(rt, nid);
-        if let Some(el) = rt.doc.as_element(nid) {
-            if el.tag_name == "iframe"
-                && let Some(src) = el.get_attr("src").filter(|s| !s.trim().is_empty())
-            {
-                to_queue.push((nid, src.to_owned()));
-            } else if el.tag_name == "object"
-                && let Some(data) = el.get_attr("data").filter(|s| !s.trim().is_empty())
-            {
-                to_queue.push((nid, data.to_owned()));
+    let object_url = |doc: &ferrum_html::Document, id| {
+        let el = doc.as_element(id).filter(|e| e.tag_name == "object")?;
+        let url = el.get_attr("data").filter(|s| !s.trim().is_empty())?;
+        Some((id, url.to_owned()))
+    };
+    let branch = std::iter::once(root_inserted).chain(rt.doc.descendant_ids(root_inserted));
+    let mut to_queue = Vec::new();
+    if rt.created_scripts.is_empty() {
+        // A branch without executable scripts cannot mutate during this
+        // walk. Only object documents use this queue; the tab owns iframes.
+        to_queue.extend(branch.filter_map(|id| object_url(&rt.doc, id)));
+    } else {
+        let all: Vec<_> = branch.collect();
+        if let Some(parent) = rt.doc.nodes[root_inserted.0].parent {
+            prepare_created_script(rt, parent);
+        }
+        for id in all {
+            prepare_created_script(rt, id);
+            if let Some(item) = object_url(&rt.doc, id) {
+                to_queue.push(item);
             }
         }
     }
@@ -3517,14 +3488,7 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     let view=if rt.doc.inert_owner(doc_id){JsVal::Null}else{JsVal::Object(rt.global_obj)};
     rt.set_prop_raw(obj, "defaultView",view);
     rt.set_prop_raw(obj, "compatMode", JsVal::str("CSS1Compat"));
-    rt.set_native_method(obj, "getElementById", |rt, this, args| {
-        let root = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
-        let id = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let found = rt.doc.descendants(root).into_iter().find(|&nid| {
-            rt.doc.as_element(nid).and_then(|e| e.id.as_deref()) == Some(id.as_str())
-        });
-        Ok(found.map(|nid| wrap_dom_node(rt, nid)).unwrap_or(JsVal::Null))
-    });
+    rt.set_native_method(obj, "getElementById", selectors::get_by_id);
     rt.set_native_method(obj, "createElement", |rt, this, args| {
         let owner = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.doc.root());
         let tag = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -3687,11 +3651,33 @@ fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
     }
 }
 
+fn element_rect(rt: &mut JsRuntime, node: NodeId) -> Option<(f32, f32, f32, f32)> {
+    if let Some(rect) = crate::frames::live::rect(rt, node) {
+        return Some(rect);
+    }
+    rt.flush_element_layout(node);
+    crate::view::rect(rt, node)
+}
+
 pub fn get_dom_node_prop(
     rt: &mut JsRuntime,
     nid: NodeId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
+    if key == "nodeType" {
+        let kind = match &rt.doc.nodes[nid.0].kind {
+            NodeKind::Element(_) => 1.,
+            NodeKind::Text(_) => 3.,
+            NodeKind::Comment(_) => 8.,
+            NodeKind::Document => 9.,
+            NodeKind::DocumentFragment => 11.,
+            NodeKind::Doctype { .. } => 10.,
+        };
+        return Some(Ok(JsVal::Number(kind)));
+    }
+    if let Some(result) = crate::frames::live::read(rt, nid, key) {
+        return Some(result);
+    }
     if key == "content" && let Some(fragment)=rt.doc.template_contents(nid) {return Some(Ok(wrap_dom_node(rt,fragment)));}
     if key == "baseURI" { return Some(Ok(JsVal::str(rt.document_base_url.to_string()))); }
     if nid == rt.doc.root() && matches!(key, "URL" | "documentURI") {
@@ -3750,6 +3736,9 @@ pub fn get_dom_node_prop(
                     .unwrap_or(JsVal::Null)));
             }
             "activeElement" => {
+                if let Some(id) = crate::frames::live::focused(rt, nid) {
+                    return Some(Ok(wrap_dom_node(rt, id)));
+                }
                 let active = rt.focused_node.and_then(|n|rt.doc.retarget(n,Some(nid))).filter(|&n|rt.doc.tree_root(n)==nid).or_else(|| {
                     doc_el.and_then(|de| {
                         rt.doc.element_children(de).into_iter().find(|&c| {
@@ -3835,17 +3824,6 @@ pub fn get_dom_node_prop(
             } else {
                 Some(Ok(wrap_sub_document(rt, od)))
             }
-        }
-        "nodeType" => {
-            let nt = match &rt.doc.nodes[nid.0].kind {
-                NodeKind::Element(_) => 1.0,
-                NodeKind::Text(_) => 3.0,
-                NodeKind::Comment(_) => 8.0,
-                NodeKind::Document => 9.0,
-                NodeKind::DocumentFragment => 11.0,
-                NodeKind::Doctype { .. } => 10.0,
-            };
-            Some(Ok(JsVal::Number(nt)))
         }
         "tagName" | "nodeName" => {
             let name = match &rt.doc.nodes[nid.0].kind {
@@ -4288,11 +4266,14 @@ pub fn get_dom_node_prop(
             .map(|c| wrap_dom_node(rt, c))
             .unwrap_or(JsVal::Null))),
         "firstElementChild" => {
-            let c = rt.doc.element_children(nid).into_iter().next();
+            let c = rt.doc.child_ids(nid).find(|&id| rt.doc.as_element(id).is_some());
             Some(Ok(c.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
         }
         "lastElementChild" => {
-            let c = rt.doc.element_children(nid).into_iter().last();
+            let mut c = rt.doc.nodes[nid.0].last_child;
+            while let Some(id) = c && rt.doc.as_element(id).is_none() {
+                c = rt.doc.nodes[id.0].prev_sibling;
+            }
             Some(Ok(c.map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null)))
         }
         "children" => Some(Ok(lists::cached(rt, nid, "children", Source::Children))),
@@ -4310,6 +4291,9 @@ pub fn set_dom_node_prop(
     key: &str,
     val: JsVal,
 ) -> Result<bool, JsVal> {
+    if let Some(result) = crate::frames::live::write(rt, nid, key, &val) {
+        return result;
+    }
     if key == "classList" {
         crate::element_maps::set_value(rt,nid,&val);
         return Ok(true);
@@ -4738,7 +4722,7 @@ pub fn dispatch_dom_event(
     rt.set_prop_raw(ev_obj, "shiftKey", JsVal::Bool(init.shift_key));
     rt.set_prop_raw(ev_obj, "altKey", JsVal::Bool(init.alt_key));
     rt.set_prop_raw(ev_obj, "metaKey", JsVal::Bool(false));
-    crate::events::dispatch_dom(rt, target, ev_obj)
+    rt.with_canvas_batch(|rt| crate::events::dispatch_dom(rt, target, ev_obj))
 }
 
 // ============================================================================
@@ -4763,18 +4747,10 @@ fn canvas_dimensions(rt: &JsRuntime, nid: NodeId) -> (u32, u32) {
 }
 
 fn sync_canvas2d_to_dom(rt: &mut JsRuntime, nid: NodeId) {
-    if let Some(c2d) = rt.canvas2d_map.get(&nid) {
-        if c2d.surface.width == 0 || c2d.surface.height == 0 { return; }
-        let surf = rt
-            .doc
-            .canvas_surfaces
-            .entry(nid)
-            .or_insert_with(|| CanvasSurface::new(c2d.surface.width, c2d.surface.height));
-        surf.width = c2d.surface.width;
-        surf.height = c2d.surface.height;
-        surf.rgba.clear();
-        surf.rgba.extend_from_slice(&c2d.surface.data);
-        rt.dom_mutated = true;
+    if let Some(c) = rt.canvas2d_map.get(&nid)
+        && c.surface.width != 0 && c.surface.height != 0
+    {
+        rt.canvas_changed(nid);
     }
 }
 
@@ -4795,6 +4771,7 @@ pub fn get_canvas2d_prop(rt: &JsRuntime, nid: NodeId, key: &str) -> Option<JsVal
         "imageSmoothingEnabled" => Some(JsVal::Bool(c2d.state.image_smoothing)),
         "globalAlpha" => Some(JsVal::Number(c2d.state.global_alpha as f64)),
         "textAlign" => Some(JsVal::str(&c2d.state.text_align)),
+        "textBaseline" => Some(JsVal::str(c2d.state.text_baseline)),
         "font" => Some(JsVal::str(format!(
             "{}px {}",
             c2d.state.font_size, c2d.state.font_family
@@ -4855,18 +4832,80 @@ pub fn set_canvas2d_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVal
         }
         "textAlign" => {
             let s = rt.val_to_string(val);
-            if let Some(c2d) = rt.canvas2d_map.get_mut(&nid) {
+            if matches!(s.as_str(), "start" | "end" | "left" | "right" | "center")
+                && let Some(c2d) = rt.canvas2d_map.get_mut(&nid)
+            {
                 c2d.state.text_align = s;
             }
             true
         }
-        "lineCap" | "lineJoin" | "textBaseline" | "shadowColor" | "shadowBlur" => true,
+        "textBaseline" => {
+            let value = rt.val_to_string(val);
+            if let Some(baseline) = ["top", "hanging", "middle", "alphabetic", "ideographic", "bottom"]
+                .into_iter()
+                .find(|&name| name == value)
+                && let Some(c2d) = rt.canvas2d_map.get_mut(&nid)
+            {
+                c2d.state.text_baseline = baseline;
+            }
+            true
+        }
+        "lineCap" | "lineJoin" | "shadowColor" | "shadowBlur" => true,
         _ => false,
+    }
+}
+
+fn canvas_fill_rule(rt: &mut JsRuntime, args: &[JsVal]) -> Result<bool, JsVal> {
+    match args.first() {
+        None | Some(JsVal::Undefined) => Ok(false),
+        Some(value) => match &*rt.checked_text(value)? {
+            "nonzero" => Ok(false),
+            "evenodd" => Ok(true),
+            _ => Err(rt.throw_str("TypeError: invalid canvas fill rule")),
+        },
     }
 }
 
 fn install_canvas2d_prototype(rt: &mut JsRuntime) {
     let cp = rt.canvas2d_proto;
+    rt.set_native_method(cp, "setLineDash", |rt, this, args| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        let Some(values @ JsVal::Object(_)) = args.first() else {
+            return Err(rt.throw_str("TypeError: expected a sequence of dash lengths"));
+        };
+        let values = rt.collect_iterated(values)?;
+        let mut segments = Vec::with_capacity(values.len());
+        for value in values {
+            segments.push(rt.number_checked(&value)?);
+        }
+        if let Some(ctx) = rt.canvas2d_map.get_mut(&node) {
+            ctx.set_line_dash(&segments);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "getLineDash", |rt, this, _| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        let values = rt.canvas2d_map[&node]
+            .get_line_dash()
+            .into_iter()
+            .map(JsVal::Number)
+            .collect();
+        Ok(JsVal::Object(rt.alloc_array(values)))
+    });
+    let get_offset = rt.alloc_native_fn("get lineDashOffset", |rt, this, _| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        Ok(JsVal::Number(rt.canvas2d_map[&node].state.line_dash_offset))
+    });
+    let set_offset = rt.alloc_native_fn("set lineDashOffset", |rt, this, args| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        let offset = rt.number_checked(args.first().unwrap_or(&JsVal::Undefined))?;
+        if let Some(ctx) = rt.canvas2d_map.get_mut(&node) {
+            ctx.set_line_dash_offset(offset);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.heap[cp.0].accessor("lineDashOffset", get_offset, true, true);
+    rt.heap[cp.0].accessor("lineDashOffset", set_offset, false, true);
     rt.set_native_method(cp, "save", |rt, this, _| {
         if let Some(nid) = unwrap_c2d(rt, &this)
             && let Some(c) = rt.canvas2d_map.get_mut(&nid)
@@ -5033,10 +5072,40 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
-    rt.set_native_method(cp, "fill", |rt, this, _| {
+    rt.set_native_method(cp, "ellipse", |rt, this, args| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        if args.len() < 7 {
+            return Err(rt.throw_str("TypeError: ellipse needs seven arguments"));
+        }
+        let mut values = [0.; 7];
+        for (v, a) in values.iter_mut().zip(args) {
+            *v = rt.number_checked(a)? as f32;
+        }
+        if values.iter().any(|v| !v.is_finite()) {
+            return Ok(JsVal::Undefined);
+        }
+        let [cx, cy, rx, ry, angle, start, end] = values;
+        if rx < 0. || ry < 0. {
+            return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+        }
+        if let Some(ctx) = rt.canvas2d_map.get_mut(&node) {
+            ctx.ellipse((cx, cy), (rx, ry), angle, start, end, args.get(7).is_some_and(JsVal::to_bool));
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "clip", |rt, this, args| {
+        let node = bitmap::canvas_id(rt, &this)?;
+        let even_odd = canvas_fill_rule(rt, args)?;
+        if let Some(ctx) = rt.canvas2d_map.get_mut(&node) {
+            ctx.clip(even_odd);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(cp, "fill", |rt, this, args| {
         if let Some(nid) = unwrap_c2d(rt, &this) {
+            let even_odd = canvas_fill_rule(rt, args)?;
             if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.fill();
+                c.fill_with_rule(even_odd);
             }
             sync_canvas2d_to_dom(rt, nid);
         }
@@ -5056,8 +5125,11 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
             let txt = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
             let x = f_arg(a, 1);
             let y = f_arg(a, 2);
+            let max_width = a.get(3)
+                .filter(|v| !matches!(v, JsVal::Undefined))
+                .map(|v| v.to_number() as f32);
             if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.fill_text(&mut rt.fonts, &txt, x, y);
+                c.fill_text_fitted(&mut rt.fonts, &txt, x, y, max_width);
             }
             sync_canvas2d_to_dom(rt, nid);
         }
@@ -5193,16 +5265,7 @@ fn wrap_gl_res(rt: &mut JsRuntime, kind: &'static str, gl_id: u32) -> JsVal {
 fn sync_webgl_to_dom(rt: &mut JsRuntime, nid: NodeId) {
     if let Some(gl) = rt.webgl_map.get(&nid) {
         if rt.doc.canvas_surfaces.get(&nid).is_some_and(|s| (s.width,s.height)!=(gl.width,gl.height)) {return;}
-        let surf = rt
-            .doc
-            .canvas_surfaces
-            .entry(nid)
-            .or_insert_with(|| CanvasSurface::new(gl.width, gl.height));
-        surf.width = gl.width;
-        surf.height = gl.height;
-        surf.rgba.clear();
-        surf.rgba.extend_from_slice(&gl.color_buffer);
-        rt.dom_mutated = true;
+        rt.canvas_changed(nid);
     }
 }
 

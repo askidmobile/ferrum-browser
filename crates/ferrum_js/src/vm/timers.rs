@@ -74,7 +74,28 @@ impl JsRuntime {
         }
         self.drain_microtasks();
     }
-    pub(super) fn run_timers(&mut self, now: f64) -> bool {
+    // Leave time for rendering and input on a visible frame. Keep the
+    // throughput-oriented drain for background workers and page startup
+    // without frame demand. No JS callback is interrupted by this budget.
+    pub(super) fn frame_deadline(&self, start: f64) -> f64 {
+        if self.page_visible
+            && (!self.raf_queue.is_empty()
+                || self.animations.busy()
+                || self.suppress_idle
+                || self.has_playing_media())
+        {
+            // A frame callback can be bracketed by the preceding turn's
+            // post-frame drain and the next turn's pre-frame dispatch.
+            start + 8.
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    pub(super) fn run_timers(&mut self, now: f64, frame_deadline: f64) -> bool {
+        if self.timers.is_empty() {
+            return false;
+        }
         let mut batch: Vec<_> = self
             .timers
             .iter()
@@ -82,10 +103,12 @@ impl JsRuntime {
             .map(|(&id, t)| (t.fire_at_ms, id))
             .collect();
         batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let start = self.now_ms();
+        let end = (self.now_ms() + 24.).min(frame_deadline);
         let mut ran = false;
         for (_, id) in batch.into_iter().take(1024) {
-            if ran && self.now_ms() - start >= 24. {
+            // Deliver at least one due timer even if a posted-message
+            // callback consumed this turn's entire frame budget.
+            if ran && (self.checkpoint_pending || self.now_ms() >= end || crate::interrupt::requested()) {
                 break;
             }
             let Some(task) = self.timers.get(&id).cloned() else {
@@ -115,6 +138,9 @@ impl JsRuntime {
             if let Some(cb) = self.raf_queue.remove(&id) {
                 self.run_scheduled(cb, &[JsVal::Number(now)], "rAF");
                 ran = true;
+                if self.checkpoint_pending {
+                    break;
+                }
             }
         }
         ran
@@ -152,7 +178,7 @@ impl JsRuntime {
         let mut starved = 0u8;
         while count < 128 {
             let time = self.now_ms();
-            if (count > 0 && time - start >= 12.) || crate::interrupt::requested() {
+            if self.checkpoint_pending || (count > 0 && time - start >= 12.) || crate::interrupt::requested() {
                 break;
             }
             let (id, late, end) = if let Some((_, id)) = due.next_if(|&(t, _)| t <= time) {
@@ -384,20 +410,39 @@ impl JsRuntime {
 /// of hydration. The host loop already sleeps between frames, so continue
 /// draining ready work within a bounded budget and stop as soon as no task
 /// is runnable.
-pub(crate) fn pump_ready_tasks(rt: &mut JsRuntime) -> bool {
-    let start = rt.now_ms();
+pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f64) -> bool {
+    // A single turn shares its deadline across all rounds. Re-starting a
+    // 16 ms budget for each MessageChannel drain could occupy >100 ms
+    // before returning a completed animation or video frame to the host.
+    let mut end = (rt.now_ms() + 100.).min(frame_deadline);
     let mut ran = false;
     for _ in 0..64 {
+        // A callback in the first pass may have started playback or
+        // requested a frame since we first inspected the queues.
+        end = end.min(rt.frame_deadline(start));
         let now = rt.now_ms();
-        let mut did = crate::channels::tick(rt);
-        did |= rt.run_timers(now);
-        did |= crate::events::tick(rt, now);
-        did |= crate::requests::drain(rt);
+        if now >= end || crate::interrupt::requested() {
+            break;
+        }
+        let mut did = crate::channels::tick(rt, end);
+        if rt.checkpoint_pending {
+            return true;
+        }
+        if rt.now_ms() < end {
+            did |= rt.run_timers(now, end);
+        }
+        if rt.checkpoint_pending {
+            return true;
+        }
+        if rt.now_ms() < end {
+            did |= crate::events::tick(rt, now);
+            did |= crate::requests::drain(rt);
+        }
         if did {
             rt.drain_microtasks();
             ran = true;
         }
-        if !did || rt.now_ms() - start >= 100. {
+        if !did || rt.checkpoint_pending {
             break;
         }
     }

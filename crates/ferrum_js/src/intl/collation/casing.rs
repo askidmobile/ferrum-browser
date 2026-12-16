@@ -57,22 +57,7 @@ pub(super) fn convert(rt: &mut JsRuntime, t: JsVal, a: &[JsVal], upper: bool) ->
         .first()
         .and_then(|tag| tag.split('-').next())
         .unwrap_or("ru");
-    let Some(raw) = s.raw_units() else {
-        return Ok(JsVal::str(special(&s, lang, upper)));
-    };
-    // Keep unpaired surrogate code units as-is across case conversion.
-    let mut result = Vec::with_capacity(raw.len());
-    let mut part = String::new();
-    for c in char::decode_utf16(raw.iter().copied()) {
-        match c {
-            Ok(c) => part.push(c),
-            Err(err) => {
-                result.extend(special(&part, lang, upper).encode_utf16());
-                result.push(err.unpaired_surrogate());
-                part.clear()
-            }
-        }
-    }
-    result.extend(special(&part, lang, upper).encode_utf16());
-    Ok(JsVal::Str(crate::value::JsString::from_units(&result)))
+    s.transform(|part| Ok(special(part, lang, upper)))
+        .map(JsVal::Str)
+        .map_err(|e| rt.throw_str(format!("RangeError: {e}")))
 }

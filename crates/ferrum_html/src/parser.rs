@@ -1,7 +1,7 @@
 //! Error-tolerant HTML5 Tree Builder supporting implicit `<html>`/`<head>`/`<body>`,
 //! optional auto-closing tags, void elements, `<svg>` foreign content, and fragment parsing.
 
-use crate::dom::{is_void_element, Document, Namespace, NodeId};
+use crate::dom::{is_void_element, Document, Namespace, NodeId, NodeKind};
 use crate::tokenizer::{tokenize_html, HtmlToken};
 
 const P_CLOSERS: &[&str] = &[
@@ -21,17 +21,31 @@ pub fn parse_html(source: &str) -> Document {
 }
 
 pub fn parse_inert_html(source: &str) -> Document {
-    let tokens = tokenize_html(source);
     let mut doc = Document::new();
+    let root = doc.root();
+    build_inert_html(&mut doc, root, source);
+    doc
+}
 
-    let html_id = doc.create_element("html", Namespace::Html, Vec::new());
-    let head_id = doc.create_element("head", Namespace::Html, Vec::new());
-    let body_id = doc.create_element("body", Namespace::Html, Vec::new());
-    doc.append_child(doc.root(), html_id);
+/// DOMParser creates a separate inert document in the calling arena. The
+/// main tree is never used as a temporary parent, and moving any returned
+/// node into it still goes through ordinary adoption and connection steps.
+pub fn parse_inert_subdocument(doc: &mut Document, source: &str) -> NodeId {
+    let root = doc.alloc_node(NodeKind::Document);
+    build_inert_html(doc, root, source);
+    root
+}
+
+fn build_inert_html(doc: &mut Document, root: NodeId, source: &str) {
+    let tokens = tokenize_html(source);
+    let html_id = doc.parsed_element("html", Namespace::Html, Vec::new());
+    let head_id = doc.parsed_element("head", Namespace::Html, Vec::new());
+    let body_id = doc.parsed_element("body", Namespace::Html, Vec::new());
     doc.append_child(html_id, head_id);
     doc.append_child(html_id, body_id);
 
     let mut open_stack: Vec<NodeId> = vec![html_id];
+    let mut textareas = Vec::new();
     let mut in_head = true;
     let mut body_opened = false;
 
@@ -44,10 +58,10 @@ pub fn parse_inert_html(source: &str) -> Document {
                     public_id,
                     system_id,
                 });
-                doc.insert_before(doc.root(), dt, Some(html_id));
+                doc.append_child(root, dt);
             }
             HtmlToken::Comment(c) => {
-                let cid = doc.create_comment(&c);
+                let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap_or(&body_id);
                 doc.append_from_parser(parent, cid);
             }
@@ -64,7 +78,7 @@ pub fn parse_inert_html(source: &str) -> Document {
                     body_opened = true;
                 }
                 let parent = *open_stack.last().unwrap_or(&body_id);
-                let tid = doc.create_text(&t);
+                let tid = doc.alloc_node(NodeKind::Text(t));
                 doc.append_from_parser(parent, tid);
             }
             HtmlToken::StartTag {
@@ -75,11 +89,11 @@ pub fn parse_inert_html(source: &str) -> Document {
                 let in_template = open_stack.iter().rev().any(|&id| doc.template_contents(id).is_some());
                 if in_template && matches!(name.as_str(),"html" | "head" | "body"){continue;}
                 if name == "html" {
-                    copy_missing_attrs(&mut doc, html_id, attrs);
+                    copy_missing_attrs(doc, html_id, attrs);
                     continue;
                 }
                 if name == "head" {
-                    copy_missing_attrs(&mut doc, head_id, attrs);
+                    copy_missing_attrs(doc, head_id, attrs);
                     if !body_opened && !open_stack.contains(&head_id) {
                         open_stack.push(head_id);
                         in_head = true;
@@ -87,7 +101,7 @@ pub fn parse_inert_html(source: &str) -> Document {
                     continue;
                 }
                 if name == "body" {
-                    copy_missing_attrs(&mut doc, body_id, attrs);
+                    copy_missing_attrs(doc, body_id, attrs);
                     while open_stack.len() > 1 {
                         open_stack.pop();
                     }
@@ -97,7 +111,7 @@ pub fn parse_inert_html(source: &str) -> Document {
                     continue;
                 }
 
-                let current_ns = current_namespace(&doc, &open_stack, Namespace::Html);
+                let current_ns = current_namespace(doc, &open_stack, Namespace::Html);
 
                 if current_ns == Namespace::Html {
                     if !in_template && in_head {
@@ -128,7 +142,7 @@ pub fn parse_inert_html(source: &str) -> Document {
                         body_opened = true;
                     }
 
-                    apply_auto_close_rules(&mut doc, &mut open_stack, &name);
+                    apply_auto_close_rules(doc, &mut open_stack, &name);
                 }
 
                 let elem_ns = if name == "svg" || current_ns == Namespace::Svg {
@@ -138,8 +152,11 @@ pub fn parse_inert_html(source: &str) -> Document {
                 };
 
                 let parent = *open_stack.last().unwrap_or(&body_id);
-                let el_id = doc.create_element(&name, elem_ns, attrs);
+                let el_id = doc.parsed_element(&name, elem_ns, attrs);
                 doc.append_from_parser(parent, el_id);
+                if name == "textarea" && !in_template {
+                    textareas.push(el_id);
+                }
 
                 let is_leaf = if elem_ns == Namespace::Html {
                     is_void_element(&name) || (self_closing && name == "svg")
@@ -167,56 +184,71 @@ pub fn parse_inert_html(source: &str) -> Document {
                     }
                     continue;
                 }
-                close_matching_tag(&doc, &mut open_stack, &name, 1);
+                close_matching_tag(doc, &mut open_stack, &name, 1);
             }
         }
     }
 
-    // Sync `<textarea>` initial `input_value` from parsed text child
-    let all_nodes = doc.descendants(doc.root());
-    for nid in all_nodes {
-        let is_textarea = doc
-            .as_element(nid)
-            .map(|e| e.tag_name == "textarea")
-            .unwrap_or(false);
-        if is_textarea {
-            let txt = doc.text_content(nid);
-            if let Some(el) = doc.as_element_mut(nid) {
-                el.input_value = txt;
-            }
+    // Set the owner document once for the complete subtree and initialize
+    // only the textareas encountered in this parse, not every arena node.
+    doc.append_child(root, html_id);
+    for nid in textareas {
+        let txt = doc.text_content(nid);
+        if let Some(el) = doc.as_element_mut(nid) {
+            el.input_value = txt;
         }
     }
-
-    doc
 }
 
 /// Parses an HTML/SVG fragment (used by `element.innerHTML = "..."`).
 pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
-    let tokens = tokenize_html(source);
     let mut doc = Document::new();
+    for child in fragment_roots(&mut doc, source, context_ns) {
+        doc.append_from_parser(doc.root(), child);
+    }
+    doc
+}
+
+/// Build detached branches in the destination arena. The document root
+/// only serves as a stack sentinel. No partially parsed subtree becomes
+/// connected or observable until the caller appends the completed roots.
+pub(crate) fn fragment_roots(
+    doc: &mut Document,
+    source: &str,
+    context_ns: Namespace,
+) -> Vec<NodeId> {
+    let tokens = tokenize_html(source);
+    let mut roots = Vec::new();
     let mut open_stack: Vec<NodeId> = vec![doc.root()];
+    let mut append = |doc: &mut Document, parent, child| {
+        if parent == doc.root() {
+            roots.push(child);
+        } else {
+            doc.append_from_parser(parent, child);
+        }
+    };
 
     for tok in tokens {
         match tok {
             HtmlToken::Doctype(_) => {}
             HtmlToken::Comment(c) => {
-                let cid = doc.create_comment(&c);
+                let cid = doc.alloc_node(NodeKind::Comment(c));
                 let parent = *open_stack.last().unwrap();
-                doc.append_from_parser(parent, cid);
+                append(doc, parent, cid);
             }
             HtmlToken::Text(t) => {
-                let tid = doc.create_text(&t);
+                let tid = doc.alloc_node(NodeKind::Text(t));
                 let parent = *open_stack.last().unwrap();
-                doc.append_from_parser(parent, tid);
+                append(doc, parent, tid);
             }
             HtmlToken::StartTag {
                 name,
                 attrs,
                 self_closing,
             } => {
-                let current_ns = current_namespace(&doc, &open_stack, context_ns);
+                let current_ns = current_namespace(doc, &open_stack, context_ns);
                 if current_ns == Namespace::Html {
-                    apply_auto_close_rules(&mut doc, &mut open_stack, &name);
+                    apply_auto_close_rules(doc, &mut open_stack, &name);
                 }
                 let elem_ns = if name == "svg" || current_ns == Namespace::Svg {
                     Namespace::Svg
@@ -224,8 +256,8 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
                     Namespace::Html
                 };
                 let parent = *open_stack.last().unwrap();
-                let el = doc.create_element(&name, elem_ns, attrs);
-                doc.append_from_parser(parent, el);
+                let el = doc.parsed_element(&name, elem_ns, attrs);
+                append(doc, parent, el);
 
                 let is_leaf = if elem_ns == Namespace::Html {
                     is_void_element(&name)
@@ -237,12 +269,12 @@ pub fn parse_fragment(source: &str, context_ns: Namespace) -> Document {
                 }
             }
             HtmlToken::EndTag(name) => {
-                close_matching_tag(&doc, &mut open_stack, &name, 1);
+                close_matching_tag(doc, &mut open_stack, &name, 1);
             }
         }
     }
 
-    doc
+    roots
 }
 
 fn current_namespace(doc: &Document, stack: &[NodeId], default_ns: Namespace) -> Namespace {

@@ -21,7 +21,7 @@ pub use selector::{
     element_matches_selector, query_selector, query_selector_all, InteractionState, Specificity,
 };
 pub use style::{
-    compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgDim, BgPos, BgSize,
+    compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
     BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
     GridPlacement, GridTrack, JustifyContent, ListStyleType, ObjectFit, Position, TextAlign,
     TextTransform, VerticalAlign, WhiteSpace,

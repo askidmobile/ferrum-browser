@@ -73,6 +73,13 @@ struct ShmPools {
     wake: Condvar,
 }
 
+enum VideoWrite {
+    Shared(ShmVideoRef),
+    Inline(u32),
+    Busy,
+    Unavailable,
+}
+
 impl ShmPools {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -174,7 +181,11 @@ impl ShmPools {
     /// Returns `(Some(ShmVideoRef), 0)` on zero-copy SHM write, `(None, needed_bytes)`
     /// if the broker needs to allocate/grow Video SHM, or `(None, 0)` if backpressured.
     fn write_video(&self, y_plane: &[u8], uv_plane: &[u8]) -> (Option<ShmVideoRef>, u32) {
-        self.write_video_timeout(y_plane, uv_plane, Duration::from_millis(4))
+        match self.write_video_timeout(y_plane, uv_plane, Duration::from_millis(4)) {
+            VideoWrite::Shared(slot) => (Some(slot), 0),
+            VideoWrite::Inline(needed) => (None, needed),
+            VideoWrite::Busy | VideoWrite::Unavailable => (None, 0),
+        }
     }
 
     fn write_video_timeout(
@@ -182,57 +193,44 @@ impl ShmPools {
         y_plane: &[u8],
         uv_plane: &[u8],
         wait_timeout: Duration,
-    ) -> (Option<ShmVideoRef>, u32) {
+    ) -> VideoWrite {
         let Some(uv_off) = align_up(y_plane.len(), 64) else {
-            return (None, 0);
+            return VideoWrite::Unavailable;
         };
         let Some(needed) = uv_off.checked_add(uv_plane.len()) else {
-            return (None, 0);
+            return VideoWrite::Unavailable;
         };
         if needed == 0 || needed > 48 * 1024 * 1024 {
-            return (None, 0);
+            return VideoWrite::Unavailable;
         }
-        let mut s = lock(&self.state);
+        // Frame and video rings share the condition variable. A BGRA release
+        // must not turn into a spurious NV12 drop.
+        let (mut s, _) = self.wake.wait_timeout_while(lock(&self.state), wait_timeout, |s| {
+            !s.closed && s.videos.fits(needed) && s.videos.free_slot(needed).is_none()
+        }).unwrap_or_else(|e| e.into_inner());
+        if s.closed {
+            return VideoWrite::Unavailable;
+        }
         if !s.videos.fits(needed) {
-            return (None, needed as u32);
+            return VideoWrite::Inline(needed as u32);
         }
-        let slot = match s.videos.free_slot(needed) {
-            Some(i) => i,
-            None => {
-                if wait_timeout.is_zero() {
-                    return (None, 0);
-                }
-                let (guard, _) = self
-                    .wake
-                    .wait_timeout(s, wait_timeout)
-                    .unwrap_or_else(|e| e.into_inner());
-                s = guard;
-                if s.closed {
-                    return (None, 0);
-                }
-                match s.videos.free_slot(needed) {
-                    Some(i) => i,
-                    None => return (None, 0),
-                }
-            }
+        let Some(slot) = s.videos.free_slot(needed) else {
+            return VideoWrite::Busy;
         };
         let Some(region) = s.videos.region.as_mut() else {
-            return (None, needed as u32);
+            return VideoWrite::Inline(needed as u32);
         };
         let Some((y_len, uv_offset, uv_len)) = region.write_nv12(slot, y_plane, uv_plane) else {
-            return (None, needed as u32);
+            return VideoWrite::Unavailable;
         };
         s.videos.leased_mask |= 1u8 << slot;
-        (
-            Some(ShmVideoRef {
-                shm_id: s.videos.shm_id,
-                slot: slot as u8,
-                y_len: y_len as u32,
-                uv_offset: uv_offset as u32,
-                uv_len: uv_len as u32,
-            }),
-            0,
-        )
+        VideoWrite::Shared(ShmVideoRef {
+            shm_id: s.videos.shm_id,
+            slot: slot as u8,
+            y_len: y_len as u32,
+            uv_offset: uv_offset as u32,
+            uv_len: uv_len as u32,
+        })
     }
 }
 
@@ -244,6 +242,54 @@ struct DirectVideoTarget {
     dst_rect: Rect,
     clip_rect: Rect,
     last_sent_serial: u64,
+    sending: u64,
+    pending: Option<ferrum_platform::Nv12Frame>,
+    closed: bool,
+}
+
+enum Delivery {
+    Sent,
+    Retry,
+    Discard,
+}
+
+impl DirectVideoTarget {
+    fn latest(&self) -> u64 {
+        self.last_sent_serial.max(self.sending).max(self.pending.as_ref().map_or(0, |p| p.serial))
+    }
+
+    fn enqueue(&mut self, frame: &ferrum_platform::Nv12Frame) -> bool {
+        if self.closed || self.player_id == 0 || self.player_id != frame.serial >> 40
+            || self.latest() >= frame.serial
+        {
+            return false;
+        }
+        self.pending = Some(frame.clone());
+        self.active
+    }
+
+    fn take(&mut self) -> Option<ferrum_platform::Nv12Frame> {
+        if !self.active || self.closed {
+            return None;
+        }
+        let next = self.pending.take()?;
+        self.sending = next.serial;
+        Some(next)
+    }
+
+    fn complete(&mut self, frame: ferrum_platform::Nv12Frame, result: Delivery) {
+        if self.sending != frame.serial {
+            return;
+        }
+        self.sending = 0;
+        match result {
+            Delivery::Sent => self.last_sent_serial = self.last_sent_serial.max(frame.serial),
+            // Retry the final picture after a full ring even when playback
+            // has paused. A fresher picture always supersedes a waiting one.
+            Delivery::Retry if self.pending.is_none() => self.pending = Some(frame),
+            _ => {}
+        }
+    }
 }
 
 /// Thread-safe decoupled NV12 video pump invoked straight from `ferrum-media`'s
@@ -256,6 +302,8 @@ struct DirectVideoTarget {
 struct DirectVideoPump {
     epoch: AtomicU64,
     target: Mutex<DirectVideoTarget>,
+    ready: Condvar,
+    started: std::sync::OnceLock<bool>,
     pipe: Arc<Pipe>,
     link: Arc<Link>,
     shm: Arc<ShmPools>,
@@ -266,6 +314,8 @@ impl DirectVideoPump {
         Arc::new(Self {
             epoch: AtomicU64::new(1),
             target: Mutex::default(),
+            ready: Condvar::new(),
+            started: std::sync::OnceLock::new(),
             pipe,
             link,
             shm,
@@ -275,84 +325,150 @@ impl DirectVideoPump {
     /// Pauses direct pumping (called before scroll/resize/nav or before sending
     /// `UPDATE` with a new UI frame/overlay rect).
     fn pause(&self) {
+        let mut t = lock(&self.target);
+        t.active = false;
+        t.sending = 0;
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        lock(&self.target).active = false;
     }
 
     /// Fully clears the target (called on navigation, version advance, or exit).
     fn deactivate(&self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
         let mut t = lock(&self.target);
         t.active = false;
         t.player_id = 0;
         t.last_sent_serial = 0;
+        t.sending = 0;
+        t.pending = None;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn shutdown(&self) {
+        let mut t = lock(&self.target);
+        t.active = false;
+        t.closed = true;
+        t.pending = None;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.ready.notify_one();
     }
 
     /// Activates direct pumping for the promoted `<video>` right AFTER `UPDATE`
     /// has committed the matching UI hole and overlay rects to the broker.
     fn activate(
-        &self,
+        self: &Arc<Self>,
         version: u64,
         player_id: u64,
         dst_rect: Rect,
         clip_rect: Rect,
-        sent_serial: u64,
+        sent_serial: Option<u64>,
     ) {
         if player_id == 0 || version != self.pipe.interrupt.version() {
             self.deactivate();
             return;
         }
+        // No extra thread on pages that never promote a video. Failure to
+        // create it leaves the ordinary page-update delivery path enabled.
+        if !*self.started.get_or_init(|| {
+            let pump = Arc::clone(self);
+            thread::Builder::new().name("Ferrum video IPC".into()).spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump.send_loop()));
+                pump.shutdown();
+            }).is_ok()
+        }) {
+            return;
+        }
         let mut t = lock(&self.target);
-        let switched_player = t.player_id != player_id;
+        if t.closed {
+            return;
+        }
+        if t.player_id != player_id || t.version != version {
+            t.pending = None;
+        }
+        let changed = t.player_id != player_id
+            || t.version != version
+            || t.dst_rect != dst_rect
+            || t.clip_rect != clip_rect;
+        if changed {
+            t.last_sent_serial = 0;
+            t.sending = 0;
+        }
+        if let Some(serial) = sent_serial {
+            t.last_sent_serial = t.last_sent_serial.max(serial);
+            if t.pending.as_ref().is_some_and(|p| p.serial <= serial) {
+                t.pending = None;
+            }
+        }
+        // A timer/JS tick without any geometry change must not invalidate
+        // a simultaneous direct upload partway through the shared-memory copy.
+        if t.active && !changed {
+            return;
+        }
         t.active = true;
         t.player_id = player_id;
         t.version = version;
         t.dst_rect = dst_rect;
         t.clip_rect = clip_rect;
-        if switched_player || sent_serial > t.last_sent_serial {
-            t.last_sent_serial = sent_serial;
-        }
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        if t.pending.is_some() {
+            self.ready.notify_one();
+        }
     }
 
-    /// True if the direct pump already transmitted `serial` at the exact same geometry.
-    fn already_sent(&self, serial: u64, dst_rect: Rect, clip_rect: Rect) -> bool {
+    /// Do not race the direct sender by republishing its queued pictures in
+    /// an UPDATE carrying exactly the same geometry.
+    fn handles(&self, serial: u64, dst_rect: Rect, clip_rect: Rect) -> bool {
         let t = lock(&self.target);
         t.active
-            && t.last_sent_serial == serial
+            && t.version == self.pipe.interrupt.version()
+            && t.player_id == serial >> 40
+            && t.latest() >= serial
             && t.dst_rect == dst_rect
             && t.clip_rect == clip_rect
     }
 
-    /// Called on the `ferrum-media` decode thread as soon as a new `Nv12Frame` is ready.
+    /// Called by the media clock. Never wait on a shared-memory lease, the
+    /// stdout writer or a broker response here. Keep one latest picture.
     fn push_frame(&self, nv12: &ferrum_platform::Nv12Frame) {
-        let player_id = nv12.serial >> 40;
-        if player_id == 0 || !nv12.is_valid() {
+        if !nv12.is_valid() {
             return;
         }
-        let (epoch, version, dst_rect, clip_rect) = {
-            let mut t = lock(&self.target);
-            if !t.active || t.player_id != player_id || t.last_sent_serial == nv12.serial {
-                return;
-            }
-            if t.version != self.pipe.interrupt.version() {
-                t.active = false;
-                return;
-            }
-            (
-                self.epoch.load(Ordering::Acquire),
-                t.version,
-                t.dst_rect,
-                t.clip_rect,
-            )
-        };
+        let mut t = lock(&self.target);
+        if t.version == self.pipe.interrupt.version() && t.enqueue(nv12) {
+            self.ready.notify_one();
+        }
+    }
 
+    fn send_loop(&self) {
+        loop {
+            let (frame, epoch, version, dst, clip) = {
+                let mut t = lock(&self.target);
+                while !t.closed && (!t.active || t.pending.is_none()) {
+                    t = self.ready.wait(t).unwrap_or_else(|e| e.into_inner());
+                }
+                let Some(frame) = t.take() else { return };
+                (frame, self.epoch.load(Ordering::Acquire), t.version, t.dst_rect, t.clip_rect)
+            };
+            let result = self.transmit(&frame, epoch, version, dst, clip);
+            let mut t = lock(&self.target);
+            if self.epoch.load(Ordering::Acquire) == epoch && t.player_id == frame.serial >> 40 {
+                t.complete(frame, result);
+            }
+        }
+    }
+
+    fn transmit(
+        &self, nv12: &ferrum_platform::Nv12Frame, epoch: u64, version: u64,
+        dst_rect: Rect, clip_rect: Rect,
+    ) -> Delivery {
         let (Some(y_plane), Some(uv_plane)) = (nv12.y_plane(), nv12.uv_plane()) else {
-            return;
+            return Delivery::Discard;
         };
-        let (shm_ref, req_bytes) =
-            self.shm
-                .write_video_timeout(y_plane, uv_plane, Duration::from_millis(2));
+        let (shm_ref, req_bytes) = match self.shm
+            .write_video_timeout(y_plane, uv_plane, Duration::from_millis(8)) {
+            VideoWrite::Shared(slot) => (Some(slot), 0),
+            VideoWrite::Inline(needed) => (None, needed),
+            VideoWrite::Busy => return Delivery::Retry,
+            VideoWrite::Unavailable => return Delivery::Discard,
+        };
         let leased_slot = shm_ref.as_ref().map(|r| (r.shm_id, r.slot));
         let (wire_video, request_video_shm_bytes) = if let Some(vref) = shm_ref {
             (
@@ -396,49 +512,40 @@ impl DirectVideoPump {
                 req_bytes,
             )
         } else {
-            // Video SHM ring full / broker busy; drop redundant intermediate frame without stalling decode.
-            return;
+            return Delivery::Discard;
         };
 
-        let Ok(packet) = Packet::new(
+        let packet = Packet::new(
             VIDEO_FRAME,
             version,
             &DirectVideoPacket {
                 video: wire_video,
                 request_video_shm_bytes,
             },
-        ) else {
-            return;
-        };
-
-        let sent = {
+        );
+        let sent = packet.is_ok_and(|packet| {
             let out = lock(&self.link.writer);
             // Re-verify epoch while holding `link.writer` so a paused/stale frame
             // can never overtake `UPDATE` on the stdout pipe.
             if self.epoch.load(Ordering::Acquire) != epoch
                 || version != self.pipe.interrupt.version()
             {
-                // Release the Video SHM slot we leased if we abort before sending!
-                if let Some((shm_id, slot)) = leased_slot {
-                    self.shm.release(ShmRelease {
-                        kind: SHM_KIND_VIDEO,
-                        shm_id,
-                        slot,
-                    });
-                }
                 false
             } else {
                 let mut stream = out.lock();
                 packet.send(&mut stream).is_ok()
             }
-        };
+        });
 
         if sent {
-            let mut t = lock(&self.target);
-            if self.epoch.load(Ordering::Acquire) == epoch && t.player_id == player_id {
-                t.last_sent_serial = nv12.serial;
-            }
+            return Delivery::Sent;
         }
+        if let Some((shm_id, slot)) = leased_slot {
+            // Packet creation and delivery may both fail. Release outside the
+            // writer lock, or a cancelled upload can exhaust the video ring.
+            self.shm.release(ShmRelease { kind: SHM_KIND_VIDEO, shm_id, slot });
+        }
+        Delivery::Discard
     }
 }
 
@@ -459,8 +566,13 @@ impl Link {
         &self,
         kind: Service,
         mut data: Vec<u8>,
-        progress: Option<ipc::Progress>,
+        options: ipc::RequestOptions,
     ) -> io::Result<Vec<u8>> {
+        let ipc::RequestOptions { progress, lifetime } = options;
+        let cancelled = || lifetime.as_ref().is_some_and(|token| token.strong_count() == 0);
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
         {
@@ -488,7 +600,25 @@ impl Link {
                     bytes: data,
                 },
             )?;
-            match rx.recv_timeout(Duration::from_secs(180)) {
+            // Progress packets normally wake the worker on cancellation.
+            // Also handle a stalled peer that never sends another byte.
+            let deadline = std::time::Instant::now() + Duration::from_secs(180);
+            let reply = loop {
+                if cancelled() {
+                    break Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let wait = if lifetime.is_some() {
+                    remaining.min(Duration::from_millis(100))
+                } else {
+                    remaining
+                };
+                match rx.recv_timeout(wait) {
+                    Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+                    result => break result,
+                }
+            };
+            match reply {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => {
                     // The pipe reader must remain free to drain other RPCs.
@@ -530,10 +660,10 @@ impl Link {
     }
     fn peer(self: &Arc<Self>) -> Peer {
         let link: Weak<Link> = Arc::downgrade(self);
-        Peer::with_progress(move |kind, bytes, progress| {
+        Peer::with_options(move |kind, bytes, options| {
             link.upgrade()
                 .ok_or_else(ipc::invalid)?
-                .rpc(kind, bytes, progress)
+                .rpc(kind, bytes, options)
         })
     }
 }
@@ -558,11 +688,14 @@ fn incoming(
                     direct_video.deactivate();
                     pipe.interrupt.advance_to(work.version);
                     state.input.clear();
+                    state.video_gaps.clear();
                     state.output = Output::default();
                 }
                 state.view = work.view;
                 state.serial = work.serial;
                 state.tick = true;
+                let room = MAX_INPUT.saturating_sub(state.video_gaps.len());
+                state.video_gaps.extend(work.video_gaps.into_iter().take(room));
                 for event in work.input {
                     state.enqueue(event);
                 }
@@ -648,6 +781,11 @@ fn paint(
             direct_video.pause();
         }
         pipe.interrupt.run(version, || renderer.render(work));
+        if !last_view.visible || !last_view.gpu_video {
+            // Hidden tabs skip page paint. Do not reactivate a retained target
+            // and continue uploading every frame to an invisible viewport.
+            renderer.video_target = None;
+        }
         let mut out = {
             let mut state = pipe.lock();
             if state.closed || version != pipe.interrupt.version() {
@@ -656,12 +794,11 @@ fn paint(
             }
             std::mem::take(&mut state.output)
         };
-        // Avoid duplicating a pure video-only frame that the direct NV12 pump
-        // already sent to the broker at the exact same geometry.
-        if out.frame.is_none()
-            && let Some(Some(layer)) = out.video.as_ref()
+        // A page repaint needs UI pixels, but not another copy of the NV12
+        // planes if the direct pump already filled the same hole.
+        if let Some(Some(layer)) = out.video.as_ref()
             && let VideoPlanes::Owned(nv12) = &layer.planes
-            && direct_video.already_sent(nv12.serial, layer.dst_rect, layer.clip_rect)
+            && direct_video.handles(nv12.serial, layer.dst_rect, layer.clip_rect)
         {
             out.video = None;
         }
@@ -676,11 +813,12 @@ fn paint(
             && out.opened.is_empty()
             && out.icon.is_none()
             && out.pointer.is_none()
+            && out.context.is_none()
         {
-            if let Some((pid, dst, clip, serial)) = renderer.video_target
+            if let Some((pid, dst, clip)) = renderer.video_target
                 && version == pipe.interrupt.version()
             {
-                direct_video.activate(version, pid, dst, clip, serial);
+                direct_video.activate(version, pid, dst, clip, None);
             } else {
                 direct_video.deactivate();
             }
@@ -689,7 +827,7 @@ fn paint(
         last_ack = Some(out.ack);
         reported = segments;
 
-        if out.frame.is_some() || out.video.is_some() || renderer.video_target.is_none() {
+        if out.video.is_some() || renderer.video_target.is_none() {
             direct_video.pause();
         }
 
@@ -758,6 +896,7 @@ fn paint(
             }
         };
 
+        let sent_serial = video_wire.as_ref().and_then(Option::as_ref).map(|v| v.serial);
         let used_frame_shm = frame_shm.is_some();
         let (update, frame) = Update::from_output(
             out,
@@ -776,10 +915,10 @@ fn paint(
                 delta.send(frame, &mut stream, &mut scratch)?;
             }
         }
-        if let Some((pid, dst, clip, serial)) = renderer.video_target
+        if let Some((pid, dst, clip)) = renderer.video_target
             && version == pipe.interrupt.version()
         {
-            direct_video.activate(version, pid, dst, clip, serial);
+            direct_video.activate(version, pid, dst, clip, sent_serial);
         } else {
             direct_video.deactivate();
         }
@@ -836,10 +975,94 @@ pub(super) fn serve() -> io::Result<()> {
             }
         })?;
     let result = incoming(&mut input, &pipe, &link, &shm, &direct_video);
-    direct_video.deactivate();
+    direct_video.shutdown();
     ferrum_platform::d3d11::set_direct_nv12_sink(None);
     shm.close();
     pipe.stop();
     lock(&link.pending).clear();
     result
+}
+
+#[cfg(test)]
+mod video_pump_tests {
+    use super::*;
+
+    fn picture(number: u64) -> ferrum_platform::Nv12Frame {
+        ferrum_platform::Nv12Frame {
+            width: 8,
+            height: 4,
+            stride_y: 8,
+            stride_uv: 8,
+            uv_offset: 32,
+            bt709: true,
+            full_range: false,
+            serial: (1 << 40) | number,
+            data: Arc::from(vec![128; 48]),
+        }
+    }
+
+    #[test]
+    fn newest_video_supersedes_queued_and_busy_frames_but_retries_the_last_picture() {
+        let mut target = DirectVideoTarget {
+            active: true,
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut other = picture(1);
+        other.serial = (2 << 40) | 1;
+        assert!(!target.enqueue(&other));
+        assert!(target.enqueue(&picture(1)));
+        assert!(target.enqueue(&picture(2)));
+        let second = target.take().unwrap();
+        assert_eq!(second.serial, picture(2).serial);
+        assert!(!target.enqueue(&picture(1)));
+        assert!(target.enqueue(&picture(3)));
+        target.complete(second, Delivery::Retry);
+        let third = target.take().unwrap();
+        assert_eq!(third.serial, picture(3).serial);
+        target.complete(third, Delivery::Retry);
+        let retried = target.take().unwrap();
+        assert_eq!(retried.serial, picture(3).serial);
+        target.complete(retried, Delivery::Sent);
+        assert!(!target.enqueue(&picture(3)));
+        assert!(target.take().is_none());
+    }
+
+    #[test]
+    fn video_callback_returns_while_the_shared_stdout_writer_is_blocked() {
+        let pipe = Pipe::new(View {
+            w: 320, h: 200, visible: true, focused: true,
+            dark: false, caret: false, panel: None, gpu_video: true,
+        });
+        let version = pipe.interrupt.version();
+        let link = Arc::new(Link {
+            writer: Mutex::new(io::stdout()),
+            next: AtomicU64::new(1),
+            pending: Mutex::default(),
+        });
+        let pump = DirectVideoPump::new(pipe, Arc::clone(&link), ShmPools::new());
+        let rect = Rect { x: 0., y: 0., width: 320., height: 200. };
+        let held = lock(&link.writer);
+        pump.activate(version, 1, rect, rect, None);
+        let epoch = pump.epoch.load(Ordering::Acquire);
+        pump.activate(version, 1, rect, rect, None);
+        assert_eq!(pump.epoch.load(Ordering::Acquire), epoch);
+        let producer = Arc::clone(&pump);
+        let (done, received) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            for i in 1..=120 {
+                producer.push_frame(&picture(i));
+            }
+            let _ = done.send(());
+        });
+        let fast = received.recv_timeout(Duration::from_secs(2)).is_ok();
+        let queued = pump.handles(picture(120).serial, rect, rect);
+        // Invalidate the pending packet before releasing the test writer.
+        pump.shutdown();
+        drop(held);
+        sender.join().unwrap();
+        assert!(fast, "the video clock waited on the IPC writer");
+        assert!(queued);
+        assert!(!pump.handles(picture(120).serial, rect, rect));
+    }
 }

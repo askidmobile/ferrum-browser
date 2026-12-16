@@ -14,7 +14,7 @@ enum Storage {
     Long(u32, Arc<String>),
     // Only ill-formed UTF-16 needs a second representation. DOM operations
     // taking USVString and the renderer consume the replacement view.
-    Wide(Arc<(String, Box<[u16]>)>),
+    Wide(Arc<(String, Vec<u16>)>),
 }
 
 fn unit_count(s: &str) -> usize {
@@ -36,6 +36,11 @@ impl JsString {
         }
     }
     pub(crate) fn unit(unit: u16) -> Self {
+        if unit < 128 {
+            let mut buf = [0; INLINE];
+            buf[0] = unit as u8;
+            return Self(Storage::Short(1, buf));
+        }
         if let Some(c) = char::from_u32(unit as u32) {
             Self::short(c.encode_utf8(&mut [0; 4]))
         } else {
@@ -49,6 +54,32 @@ impl JsString {
             None
         }
     }
+    /// Apply Unicode operations separately to valid spans. A lone UTF-16
+    /// surrogate is a boundary for both normalization and contextual casing.
+    pub(crate) fn transform(
+        &self,
+        map: impl Fn(&str) -> Result<String, &'static str>,
+    ) -> Result<Self, &'static str> {
+        let Some(raw) = self.raw_units() else {
+            return map(self).map(Self::from);
+        };
+        let mut result = Vec::with_capacity(raw.len());
+        let mut part = String::new();
+        for c in char::decode_utf16(raw.iter().copied()) {
+            match c {
+                Ok(c) => part.push(c),
+                Err(err) => {
+                    if !part.is_empty() {
+                        result.extend(map(&part)?.encode_utf16());
+                        part.clear();
+                    }
+                    result.push(err.unpaired_surrogate());
+                }
+            }
+        }
+        result.extend(map(&part)?.encode_utf16());
+        Ok(Self::from_units(&result))
+    }
     pub(crate) fn units(&self) -> impl Iterator<Item = u16> + '_ {
         let units = self.raw_units();
         units
@@ -58,12 +89,32 @@ impl JsString {
             .chain(if units.is_some() { "" } else { &**self }.encode_utf16())
     }
     pub(crate) fn append_js(&mut self, right: &Self) {
-        if self.raw_units().is_none() && right.raw_units().is_none() {
-            self.append(right);
-        } else {
-            let units = self.units().chain(right.units()).collect::<Vec<_>>();
-            *self = Self::from_units(&units);
+        if right.is_empty() {
+            return;
         }
+        if self.is_empty() {
+            *self = right.clone();
+            return;
+        }
+        if self.raw_units().is_none() && right.raw_units().is_none() {
+            self.append_valid(right, right.utf16_len());
+            return;
+        }
+        if let Storage::Wide(data) = &mut self.0
+            && let Some((text, units)) = Arc::get_mut(data)
+        {
+            // The lossy DOM view is also appendable unless the two pieces
+            // form a new surrogate pair across their shared boundary.
+            let joins_pair = matches!(units.last(), Some(0xd800..=0xdbff))
+                && matches!(right.raw_units().and_then(|u| u.first()), Some(0xdc00..=0xdfff));
+            if !joins_pair {
+                text.push_str(right);
+                units.extend(right.units());
+                return;
+            }
+        }
+        let units = self.units().chain(right.units()).collect::<Vec<_>>();
+        *self = Self::from_units(&units);
     }
     pub(crate) fn finish_literal(mut units: Vec<u16>, tail: String) -> Self {
         if units.is_empty() {
@@ -99,7 +150,11 @@ impl JsString {
     }
 
     pub(crate) fn same_buffer(&self, other: &Self) -> bool {
-        matches!((&self.0,&other.0), (Storage::Long(_,a),Storage::Long(_,b)) if Arc::ptr_eq(a,b))
+        match (&self.0, &other.0) {
+            (Storage::Long(_, a), Storage::Long(_, b)) => Arc::ptr_eq(a, b),
+            (Storage::Wide(a), Storage::Wide(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     pub(crate) fn utf16_len(&self) -> usize {
@@ -118,6 +173,10 @@ impl JsString {
             self.append_js(&Self::from(s));
             return;
         }
+        self.append_valid(s, unit_count(s));
+    }
+
+    fn append_valid(&mut self, s: &str, extra_units: usize) {
         let n = self.len() + s.len();
         if n <= INLINE
             && let Storage::Short(len, buf) = &mut self.0
@@ -130,12 +189,15 @@ impl JsString {
             && let Some(v) = Arc::get_mut(v)
         {
             v.push_str(s);
-            *units += unit_count(s) as u32;
+            *units += extra_units as u32;
         } else {
+            // A shared prefix already knows its UTF-16 length. Scanning
+            // the whole prefix again is especially costly on non-ASCII text.
+            let units = self.utf16_len() + extra_units;
             let mut buf = String::with_capacity(n);
             buf.push_str(self);
             buf.push_str(s);
-            *self = Self::from(buf);
+            *self = Self(Storage::Long(units as u32, Arc::new(buf)));
         }
     }
 }
@@ -258,6 +320,32 @@ mod tests {
         ] {
             let s = JsString::index(n);
             assert_eq!(s, JsString::from(n.to_string()));
+        }
+    }
+    #[test]
+    fn appending_code_units_preserves_unpaired_surrogates_and_the_dom_view() {
+        for prefix in [
+            vec![],
+            vec![0xd800],
+            vec![0xdc00, 0x0041, 0xdbff],
+            vec![0x00ff; 48],
+            vec![0xd83d, 0xde80, 0x00e9],
+        ] {
+            for tail in [
+                vec![0xdc01, 0x0061, 0xd800],
+                vec![0x0000, 0x00e9],
+                vec![0x20; 36],
+                vec![0xdbff, 0xdfff],
+                vec![],
+            ] {
+                let mut s = JsString::from_units(&prefix);
+                let expected = [prefix.as_slice(), tail.as_slice()].concat();
+                s.append_js(&JsString::from_units(&tail));
+                assert_eq!(s, JsString::from_units(&expected));
+                assert_eq!(s.utf16_len(), expected.len());
+                assert_eq!(s.as_ref(), String::from_utf16_lossy(&expected));
+                assert_eq!(s.units().collect::<Vec<_>>(), expected);
+            }
         }
     }
     #[test]

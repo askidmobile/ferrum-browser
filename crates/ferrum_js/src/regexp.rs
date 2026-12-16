@@ -63,6 +63,7 @@ impl Pattern {
 #[derive(Debug, Clone)]
 pub struct CompiledRegex {
     program: machine::Program,
+    start_filter: Option<machine::StartFilter>,
     sticky: bool,
     unicode: bool,
     num_captures: usize,
@@ -207,8 +208,10 @@ impl CompiledRegex {
                 chars[parser.pos]
             ));
         }
+        let program = machine::Program::new(&root, parser.next_capture, mode, false, &parser.names)?;
         Ok(Self {
-            program: machine::Program::new(&root, parser.next_capture, mode, false, &parser.names)?,
+            start_filter: program.start_filter(),
+            program,
             sticky: flags.contains('y'),
             unicode,
             num_captures: parser.next_capture - 1,
@@ -236,6 +239,45 @@ impl CompiledRegex {
     ) -> Vec<RegexMatch<JsString>> {
         self.search(text, Some(text), start, all, self.sticky && !split, |s| s)
     }
+
+    fn input<'a>(
+        &self,
+        text: &'a str,
+        js: Option<&JsString>,
+        offset: usize,
+    ) -> Option<(Input<'a>, usize)> {
+        if offset > js.map_or(text.len(), JsString::utf16_len) || text.len() > 16 * 1024 * 1024 {
+            return None;
+        }
+        let chars = Input::new(text, js.and_then(JsString::raw_units), self.unicode);
+        let pos = chars.position(offset, js.is_some());
+        Some((chars, pos))
+    }
+
+    /// RegExp.test must still update the legacy RegExp statics. Without
+    /// capture groups, keep only the full match and skip the indices array.
+    pub(crate) fn test_match(&self, text: &JsString, start: usize) -> Option<RegexMatch<JsString>> {
+        if self.num_captures != 0 {
+            return self.matches(text, start, false, false).into_iter().next();
+        }
+        let (chars, pos) = self.input(text, Some(text), start)?;
+        let mut matcher = machine::Matcher::new(&chars);
+        let (begin, end) = matcher.find(
+            &self.program, self.start_filter.as_ref(), pos, self.sticky,
+            &mut machine::State::default(),
+        ).ok()??;
+        let (start_byte, start) = chars.offsets(begin);
+        let (end_byte, finish) = chars.offsets(end);
+        Some(RegexMatch {
+            start_byte,
+            end_byte,
+            start,
+            end: finish,
+            indices: Vec::new(),
+            captures: vec![Some(chars.slice(text, text.raw_units(), begin, end))],
+        })
+    }
+
     fn search<S>(
         &self,
         text: &str,
@@ -246,20 +288,18 @@ impl CompiledRegex {
         capture: impl Fn(JsString) -> S,
     ) -> Vec<RegexMatch<S>> {
         let mut results = Vec::new();
-        if offset > js.map_or(text.len(), JsString::utf16_len) || text.len() > 16 * 1024 * 1024 {
+        let Some((chars, mut pos)) = self.input(text, js, offset) else {
             return results;
-        }
-        let raw = js.and_then(JsString::raw_units);
-        let chars = Input::new(text, raw, self.unicode);
-        let mut pos = chars.position(offset, js.is_some());
-        let mut matcher = machine::Matcher {
-            text: &chars,
-            remaining: (chars.len() * 96).clamp(500_000, 16_000_000),
         };
+        let raw = js.and_then(JsString::raw_units);
+        let mut matcher = machine::Matcher::new(&chars);
+        let mut state = machine::State::default();
         let mut size = 0usize;
         while pos <= chars.len() && results.len() < 100_000 {
-            match matcher.run(&self.program, pos, &[], 0) {
-                Ok(Some((end, mut caps))) => {
+            match matcher.find(&self.program, self.start_filter.as_ref(), pos, sticky, &mut state) {
+                Ok(Some((begin, end))) => {
+                    pos = begin;
+                    let caps = &mut state.slots;
                     let (start_byte, start) = chars.offsets(pos);
                     let (end_byte, finish) = chars.offsets(end);
                     let mut indices = Vec::new();
@@ -291,7 +331,6 @@ impl CompiledRegex {
                     }
                     pos = end.max(pos + 1);
                 }
-                Ok(None) if !sticky => pos += 1,
                 _ => break,
             }
         }
@@ -1264,6 +1303,41 @@ mod tests {
             r"\-",
         ] {
             assert!(CompiledRegex::compile(p, "u").is_err(), "{p}");
+        }
+    }
+
+    #[test]
+    fn filtered_and_unfiltered_search_have_identical_captures_and_offsets() {
+        for (pat, flags) in [
+            ("(ab|bc)|(c+)", "idg"),
+            (r"(a)?b|", "g"),
+            (r"((ab)+)|a(\d)\3", "g"),
+            (r"(?:aaa|b+|[A-Z])", "iu"),
+            (r"(?<=a)(b)|(?:[^\s]+)", "u"),
+            (r"((?i:ab)|cd)|[0-9]+", "g"),
+            (r"^a", "m"),
+            (r"^a|b", ""),
+            (r"[a-z]+?", "y"),
+            (r"a*", "g"),
+            (r"\uD800|[ka-z]", "iu"),
+        ] {
+            let re = CompiledRegex::compile(pat, flags).unwrap();
+            let mut reference = re.clone();
+            reference.start_filter = None;
+            for input in ["", "a", "..AB..cd5", "zz\nabc712", "🦀Kaſ", "a11ba22c", "a\nab"] {
+                let text = JsString::from(input);
+                for start in 0..=text.utf16_len() + 1 {
+                    let expected = reference.matches(&text, start, true, false);
+                    let got = re.matches(&text, start, true, false);
+                    assert_eq!(got.len(), expected.len(), "/{pat}/{flags} {input:?} {start}");
+                    assert_eq!(re.test_match(&text, start).map(|m| m.end), expected.first().map(|m| m.end));
+                    for (a, b) in got.iter().zip(&expected) {
+                        assert_eq!((a.start, a.end), (b.start, b.end));
+                        assert_eq!(a.indices, b.indices);
+                        assert_eq!(a.captures, b.captures);
+                    }
+                }
+            }
         }
     }
 

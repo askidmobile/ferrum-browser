@@ -124,7 +124,7 @@ pub fn decode_styled_svg(
 }
 
 mod scene;
-pub use scene::inline::InlineSvg;
+pub use scene::inline::{InlineSvg, SvgSprites};
 
 fn find_tag_close(s: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
@@ -198,6 +198,16 @@ fn get_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+fn baseline(value: &str, inherited: u8) -> u8 {
+    match value.to_ascii_lowercase().as_str() {
+        "middle" | "central" => 1,
+        "hanging" | "text-top" | "text-before-edge" | "before-edge" => 2,
+        "mathematical" => 3,
+        "auto" | "alphabetic" | "baseline" | "ideographic" | "text-bottom" | "text-after-edge" => 0,
+        _ => inherited,
+    }
 }
 
 fn apply_style_attrs(
@@ -292,16 +302,7 @@ fn apply_style_attrs(
                 }
             }
             "dominant-baseline" | "alignment-baseline" => {
-                match value.to_ascii_lowercase().as_str() {
-                    "middle" | "central" => st.dominant_baseline = 1,
-                    "hanging" | "text-top" | "text-before-edge" | "before-edge" => {
-                        st.dominant_baseline = 2;
-                    }
-                    "mathematical" => st.dominant_baseline = 3,
-                    "auto" | "alphabetic" | "baseline" | "ideographic" | "text-bottom"
-                    | "text-after-edge" => st.dominant_baseline = 0,
-                    _ => {}
-                }
+                st.dominant_baseline = baseline(value, st.dominant_baseline);
             }
             "display" if value.eq_ignore_ascii_case("none") => hidden = true,
             "visibility" if value.eq_ignore_ascii_case("hidden") => hidden = true,
@@ -315,6 +316,25 @@ fn apply_style_attrs(
     if let Some(style) = &css.box_style {
         // CSS opacity on an inline root is applied by the layout painter.
         st.opacity = if css.inline_root { 1. } else { style.opacity };
+        // Presentation attributes participate in the cascade with zero
+        // specificity. Author rules and inline style win over those attributes.
+        if let Some(v) = &style.vector {
+            st.fill_alpha = v.fill_opacity.unwrap_or(st.fill_alpha);
+            st.stroke_alpha = v.stroke_opacity.unwrap_or(st.stroke_alpha);
+            if let Some(width) = &v.stroke_width {
+                let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                st.stroke_width = width.resolve_or(basis, st.stroke_width).max(0.);
+            }
+            if let Some(rule) = v.fill_rule {
+                st.fill_rule_evenodd = rule == "evenodd";
+            }
+            if let Some(anchor) = v.text_anchor {
+                st.text_anchor = match anchor { "middle" => 1, "end" => 2, _ => 0 };
+            }
+            if let Some(alignment) = v.dominant_baseline {
+                st.dominant_baseline = baseline(alignment, st.dominant_baseline);
+            }
+        }
     }
     if hidden {
         st.opacity = 0.

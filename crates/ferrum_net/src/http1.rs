@@ -2,6 +2,8 @@
 //! without waiting for a whole chunk or for the server to close the socket.
 use crate::{HttpVersion, is_valid_header_name, is_valid_header_value};
 use std::io::{self, BufRead, Read};
+mod pool;
+pub use pool::Http1Pool;
 
 pub(crate) const MAX_FIELDS: usize = 256;
 pub(crate) const MAX_HEADER_BYTES: usize = 128 * 1024;
@@ -199,6 +201,12 @@ impl<R: BufRead> Body<R> {
             framing,
             limit,
         })
+    }
+
+    /// Only a completely consumed, self-delimited response can hand its
+    /// stream back to the pool. Close-delimited responses never qualify.
+    pub(crate) fn complete_reader(self) -> Option<R> {
+        matches!(self.framing, Framing::Sized(0) | Framing::Complete).then_some(self.reader)
     }
 }
 

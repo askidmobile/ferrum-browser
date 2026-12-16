@@ -116,10 +116,44 @@ pub(crate) fn remove(rt: &mut JsRuntime, node: NodeId, name: &str) {
     rt.dom_mutated = true;
 }
 
+fn remove_node(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(node) = unwrap_dom_node(rt, &this).filter(|&n| rt.doc.as_element(n).is_some()) else {
+        return Err(rt.throw_str("TypeError: expected Element"));
+    };
+    let Some(&JsVal::Object(attr)) = args.first() else {
+        return Err(rt.throw_str("TypeError: expected Attr"));
+    };
+    let ObjectKind::Attribute(owner, name, _) = &rt.heap[attr.0].kind else {
+        return Err(rt.throw_str("TypeError: expected Attr"));
+    };
+    // Check identity, not just the name. A detached Attr can have the
+    // same spelling as a newly installed attribute on the same element.
+    if *owner != Some(node)
+        || rt.attributes.get(&(node, name.clone())) != Some(&attr)
+        || rt.doc.as_element(node).and_then(|e| e.get_attr(name)).is_none()
+    {
+        return Err(throw_dom_exception(rt, 8, "NotFoundError"));
+    }
+    let name = name.clone();
+    if let Some(result) =
+        crate::frames::live::method(rt, node, "removeAttribute", &[JsVal::str(&name)])
+    {
+        result?;
+    }
+    remove(rt, node, &name);
+    rt.image_attr_changed(node, &name);
+    crate::media::attr_changed(rt, node, &name);
+    Ok(JsVal::Object(attr))
+}
+
 pub(crate) fn install(rt: &mut JsRuntime) {
     let el = rt.dom_interfaces["Element"];
     let map = rt.dom_interfaces["NamedNodeMap"];
     let doc = rt.dom_interfaces["Document"];
+    let remove_attr = rt.alloc_native_fn("removeAttributeNode", remove_node);
+    rt.heap[remove_attr.0].constructible = false;
+    rt.heap[remove_attr.0].native_length = 1;
+    rt.set_prop_raw(el, "removeAttributeNode", JsVal::Object(remove_attr));
     rt.set_native_method(doc, "createAttribute", |rt, _, args| {
         let name = args
             .first()

@@ -1,0 +1,94 @@
+use super::*;
+use crate::parse_html;
+
+#[test]
+fn identical_initial_elements_keep_independent_control_and_attribute_state() {
+    let mut doc = parse_html("<body><main></main>");
+    let main = doc.children(doc.body().unwrap())[0];
+    let markup = "<input type=checkbox class=row value=original>".repeat(80);
+    doc.set_inner_html(main, &markup);
+    let items = doc.children(main);
+    let (a, b) = (items[70], items[71]);
+    assert_ne!(a, b);
+    assert!(Arc::ptr_eq(
+        &doc.as_element(a).unwrap().0,
+        &doc.as_element(b).unwrap().0
+    ));
+    {
+        let input = doc.as_element_mut(a).unwrap();
+        input.assign_value("edited".into());
+        input.checked = true;
+        input.dirty_checked = true;
+        input.custom_validity = "invalid".into();
+        input.selection = Some((1, 3));
+    }
+    doc.set_attribute(a, "class", "changed");
+    let first = doc.as_element(a).unwrap();
+    let other = doc.as_element(b).unwrap();
+    assert!(!Arc::ptr_eq(&first.0, &other.0));
+    assert_eq!(other.input_value, "original");
+    assert!(!other.checked && !other.dirty_checked);
+    assert_eq!(other.classes, ["row"]);
+
+    let copy = doc.clone_node(a, false);
+    let cloned = doc.as_element(copy).unwrap();
+    assert_eq!(cloned.input_value, "edited");
+    assert!(cloned.checked);
+    assert_eq!(cloned.selection, None);
+    assert!(cloned.custom_validity.is_empty());
+    assert_eq!(cloned.attribute_generation, 0);
+    let mut fork = doc.clone();
+    fork.set_attribute(b, "class", "fork");
+    assert_eq!(doc.as_element(b).unwrap().classes, ["row"]);
+
+    doc.set_inner_html(main, &markup);
+    let fresh = doc.children(main)[70];
+    assert_ne!(fresh, a);
+    assert_eq!(doc.nodes[a.0].parent, None);
+    assert_eq!(doc.as_element(a).unwrap().input_value, "edited");
+    assert_eq!(doc.as_element(fresh).unwrap().input_value, "original");
+    assert!(!doc.as_element(fresh).unwrap().checked);
+}
+
+#[test]
+fn repeated_fragments_preserve_namespace_template_and_canvas_identity() {
+    let mut doc = parse_html("<body><main></main>");
+    let main = doc.children(doc.body().unwrap())[0];
+    doc.set_inner_html(main, &"<u></u>".repeat(35));
+    let html = "<svg><g class=s></g></svg><template><b>inside</b></template>\
+                <canvas width=7 height=9></canvas><canvas width=7 height=9></canvas>";
+    doc.set_inner_html(main, html);
+    let nodes = doc.children(main);
+    assert_eq!(nodes.len(), 4);
+    assert_eq!(
+        doc.as_element(doc.children(nodes[0])[0]).unwrap().namespace,
+        Namespace::Svg
+    );
+    let content = doc.template_contents(nodes[1]).unwrap();
+    assert!(doc.children(nodes[1]).is_empty());
+    assert_eq!(doc.text_content(content), "inside");
+    assert!(doc.inert_owner(doc.nodes[content.0].owner_doc));
+    assert_eq!(doc.canvas_surfaces[&nodes[2]].width, 7);
+    doc.set_attribute(nodes[2], "width", "4");
+    assert_eq!(doc.canvas_surfaces[&nodes[2]].width, 4);
+    assert_eq!(doc.canvas_surfaces[&nodes[3]].width, 7);
+    doc.set_inner_html(main, "<li>one<li>two");
+    assert_eq!(doc.inner_html(main), "<li>one</li><li>two</li>");
+}
+
+#[test]
+fn large_arenas_grow_gradually_and_parser_templates_are_bounded() {
+    let mut doc = parse_html("<body>");
+    let body = doc.body().unwrap();
+    let markup = (0..12_000)
+        .map(|i| format!("<i data-n='{i}'></i>"))
+        .collect::<String>();
+    doc.set_inner_html(body, &markup);
+    assert_eq!(doc.child_ids(body).count(), 12_000);
+    assert!(doc.nodes.capacity() <= doc.nodes.len() * 5 / 4);
+    assert_eq!(doc.parsed_elements.slots.len(), ParsedElements::SLOTS);
+    assert!(std::mem::size_of::<Node>() <= 192);
+    for (i, node) in doc.child_ids(body).enumerate() {
+        assert_eq!(doc.get_attribute(node, "data-n"), Some(i.to_string()));
+    }
+}

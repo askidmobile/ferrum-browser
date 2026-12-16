@@ -37,16 +37,7 @@ fn main() {
     app.render_and_present(&mut window);
 
     while !app.should_quit {
-        // Adaptive wait: 14ms (~60-70 FPS) when animations/WebGL/network tasks are active,
-        // or 100ms low-power sleep woken immediately on OS input events when idle!
-        let ui_active = ferrum_browser::ui::has_active_ui_animation();
-        let timeout_ms = if app.has_active_animations_or_loading() || ui_active {
-            14
-        } else {
-            100
-        };
-
-        let events = window.wait_events_timeout(timeout_ms);
+        let events = window.wait_events_for(app.next_event_wait());
         for ev in events {
             app.handle_event(ev, &mut window);
             if app.should_quit {return;}

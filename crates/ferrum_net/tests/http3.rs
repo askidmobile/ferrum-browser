@@ -27,6 +27,11 @@ fn live_http3_pages() {
                 );
                 assert_eq!(r.version, Some(HttpVersion::Http3));
                 assert!(r.tls_info.is_some());
+                let timing = r.timing;
+                assert_eq!(timing.connect_start, timing.secure_start);
+                assert!(timing.connect_end.unwrap_or(0.) <= timing.request_start.unwrap());
+                assert!(timing.request_start.unwrap() <= timing.response_start.unwrap());
+                assert!(timing.response_start.unwrap() <= timing.response_end);
                 assert_eq!(r.status, 200);
                 assert!(r.text().to_ascii_lowercase().contains("<html"));
             }
@@ -56,8 +61,10 @@ fn live_http3_upgrade_and_reuse() {
         let client = client.clone();
         jobs.push(std::thread::spawn(move || client.send(req)));
     }
+    let mut handshakes = 0;
     for job in jobs {
         let r = job.join().unwrap().unwrap();
+        handshakes += usize::from(r.timing.secure_start.is_some());
         println!(
             "{} {:?} {} {} bytes",
             r.final_url.path,
@@ -70,4 +77,5 @@ fn live_http3_upgrade_and_reuse() {
         assert!(!r.body.is_empty());
     }
     assert_eq!(client.http3.connections_opened(), 1);
+    assert_eq!(handshakes, 1, "the two followers must not inherit the handshake");
 }

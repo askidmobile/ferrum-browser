@@ -279,13 +279,13 @@ fn message_event(rt:&mut JsRuntime,id:ObjId,kind:&str,data:JsVal,origin:&str){
     events::dispatch(rt, id, ev);
     rt.drain_microtasks();
 }
-pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+pub(crate) fn tick(rt: &mut JsRuntime, frame_deadline: f64) -> bool {
     broker::poll(rt);
     if !rt.channels.busy() {
         return false;
     }
     let mut ran = false;
-    let start = rt.now_ms();
+    let end = (rt.now_ms() + 16.).min(frame_deadline);
     let mut offset = 0;
     // A message handler can post the next task for its scheduler (React and
     // site schedulers do this). Drain newly queued messages too while the
@@ -325,7 +325,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             recipient.as_ref().map_or("", |s| s.origin.as_str()),
         );
         ran = true;
-        if rt.now_ms() - start >= 16. {
+        if rt.checkpoint_pending || rt.now_ms() >= end || crate::interrupt::requested() {
             break;
         }
     }

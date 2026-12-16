@@ -2,7 +2,7 @@ use super::*;
 use ferrum_html::parse_html;
 /// Geometry from the same local documents rendered at a CSS pixel ratio
 /// of 1. Compare rectangles, so differing font rasterizers don't matter.
-fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
+fn layout(markup: &str) -> (Document, LayoutTree) {
     let markup = markup.replace("<main ", "<main id=main ");
     let doc = parse_html(&format!("<body style='margin:0;width:900px'>{markup}"));
     let css = parse_stylesheet("main{display:grid;width:900px}");
@@ -24,6 +24,11 @@ fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
         viewport_w: 1200.,
         viewport_h: 1000.,
     });
+    (doc, tree)
+}
+
+fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
+    let (doc, tree) = layout(markup);
     for &(id, x, y, w, h) in expected {
         let r = tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
         for (actual, expected) in [(r.x, x), (r.y, y), (r.width, w), (r.height, h)] {
@@ -33,6 +38,152 @@ fn check(markup: &str, expected: &[(&str, i32, i32, i32, i32)]) {
             );
         }
     }
+}
+
+#[test]
+fn spanning_intrinsic_width_subtracts_fixed_tracks_and_internal_gutters() {
+    for (tracks, span) in [
+        ("1fr 30px", "1 / span 2"),
+        ("30px 1fr", "-1 / -3"),
+        ("auto 30px", "1 / -1"),
+        ("[start] 30px 1fr [end]", "start / end"),
+        ("minmax(10px, 1fr) 30px", "span 2 / -1"),
+    ] {
+        let markup = format!(r#"<main style="width:min-content;grid-template-columns:{tracks};
+            column-gap:10px;border:10px solid">
+            <div id=item style="grid-column:{span}"><div style="width:300px;height:50px"></div></div>
+        </main>"#);
+        check(&markup, &[("main", 0, 0, 320, 70), ("item", 10, 10, 300, 50)]);
+    }
+}
+
+#[test]
+fn a_shrinking_flex_item_keeps_its_spanning_grid_minimum() {
+    check(r#"<div style="display:flex;width:100px">
+        <main style="width:auto;grid-template-columns:1fr 30px;gap:10px">
+            <div id=item style="grid-column:1/-1"><div style="width:300px;height:20px"></div></div>
+        </main></div>"#,
+        &[("main", 0, 0, 300, 20), ("item", 0, 0, 300, 20)]);
+}
+
+#[test]
+fn sized_implicit_tracks_and_caps_reserve_only_their_occupied_space() {
+    for tracks in [
+        "grid-auto-columns:30px 1fr",
+        "grid-template-columns:fit-content(60px) auto",
+        "grid-template-columns:minmax(40px,80px) 1fr",
+    ] {
+        let markup = format!(r#"<main style="width:max-content;{tracks};gap:10px">
+            <div id=item style="grid-column:1 / span 2"><div style="width:300px;height:10px"></div></div>
+        </main>"#);
+        check(&markup, &[("main", 0, 0, 300, 10), ("item", 0, 0, 300, 10)]);
+    }
+}
+
+#[test]
+fn an_intrinsic_fraction_is_shared_by_columns_outside_the_span() {
+    let markup = r#"<main style="width:max-content;grid-template-columns:1fr 30px 2fr;column-gap:5px">
+        <div id=item style="grid-column:1 / span 2;grid-row:1"><div style="width:135px;height:10px"></div></div>
+        <div id=last style="grid-column:3;grid-row:1"></div>
+    </main>"#;
+    check(markup, &[
+        ("main", 0, 0, 340, 10),
+        ("item", 0, 0, 135, 10),
+        ("last", 140, 0, 200, 10),
+    ]);
+}
+
+#[test]
+fn flex_spans_do_not_inflate_the_auto_track_or_depend_on_item_order() {
+    let items = [
+        r#"<div id=first style="width:60px;grid-area:1/1"></div>"#,
+        r#"<div id=all style="grid-column:1/-1;grid-row:2"><div style="width:320px;height:10px"></div></div>"#,
+        r#"<div id=last style="grid-area:1/3"></div>"#,
+    ];
+    for order in [items.join(""), items.into_iter().rev().collect()] {
+        let markup = format!(r#"<main style="width:max-content;grid-template-columns:auto 1fr 2fr;
+            grid-template-rows:10px 10px;column-gap:10px">{order}</main>"#);
+        check(&markup, &[
+            ("main", 0, 0, 320, 20),
+            ("first", 0, 0, 60, 10),
+            ("last", 160, 0, 160, 10),
+            ("all", 0, 10, 320, 10),
+        ]);
+    }
+}
+
+#[test]
+fn empty_grid_tracks_expand_scrollable_overflow_and_survive_translation() {
+    for items in ["", "<div></div>", "<div style='position:absolute;inset:0'></div>"] {
+        let markup = format!(r#"<main style="position:relative;width:100px;height:100px;overflow:scroll;
+            padding:10px;grid-template-columns:120px 15px;grid-template-rows:110px 5px;gap:5px">{items}</main>"#);
+        let (doc, tree) = layout(&markup);
+        let id = doc.get_element_by_id("main").unwrap();
+        let mut queue = vec![&tree.root];
+        let node = loop {
+            let node = queue.pop().expect("grid node");
+            if node.dom_node == Some(id) {
+                break node;
+            }
+            queue.extend(node.children.iter());
+        };
+        let client = node.dims.padding_box();
+        assert_eq!((client.width, client.height), (120., 120.));
+        let end = (client.x + 160., client.y + 140.);
+        assert_eq!(node.grid_overflow_end(), Some(end));
+        let mut moved = node.clone();
+        moved.translate_subtree(45., 30.);
+        assert_eq!(moved.grid_overflow_end(), Some((end.0 + 45., end.1 + 30.)));
+        let vp = Rect { x: 0., y: 0., width: 900., height: 600. };
+        let hit = crate::find_scrollable_container_at(&tree, vp, 30., 30., 0., 0., 1., None);
+        assert_eq!(hit, Some((id, 20.)));
+    }
+}
+
+#[test]
+fn explicit_rows_and_gaps_size_an_empty_grid() {
+    check(r#"<main style="grid-template-rows:60px 20px;row-gap:8px"></main>"#,
+        &[("main", 0, 0, 900, 88)]);
+}
+
+#[test]
+fn inner_scroll_range_excludes_the_scroller_border_but_includes_child_borders() {
+    for (border, child, expected) in [(4, 116, 20), (12, 100, 4), (15, 90, 0)] {
+        let markup = format!(r#"<div id=box style="width:100px;height:100px;overflow:auto;
+            border:solid;border-width:1px 2px {border}px 6px">
+            <div style="height:{child}px;border-bottom:4px solid"></div></div>"#);
+        let (doc, tree) = layout(&markup);
+        let id = doc.get_element_by_id("box").unwrap();
+        let vp = Rect { x: 0., y: 0., width: 900., height: 600. };
+        let hit = crate::find_scrollable_container_at(&tree, vp, 30., 30., 0., 0., 1., None);
+        assert_eq!(hit, (expected > 0).then_some((id, expected as f32)), "border={border}");
+    }
+}
+
+#[test]
+fn flexible_scroll_row_preserves_header_footer_and_inner_scroll_extent() {
+    for behavior in ["overflow-y:auto", "overflow:hidden", "min-height:0"] {
+        let markup = format!(r#"<main style="height:320px;grid-template-rows:auto 1fr auto;gap:10px">
+          <header id=head style="height:40px"></header>
+          <section id=scroll style="{behavior};padding:10px 0;border:2px solid">
+            <div id=content style="height:700px"></div>
+          </section>
+          <footer id=foot style="height:50px"></footer></main>"#);
+        check(&markup, &[
+            ("head", 0, 0, 900, 40),
+            ("scroll", 0, 50, 900, 210),
+            ("content", 2, 62, 896, 700),
+            ("foot", 0, 270, 900, 50),
+        ]);
+    }
+}
+
+#[test]
+fn visible_overflow_keeps_the_content_minimum_of_a_flexible_row() {
+    check(r#"<main style="height:140px;grid-template-rows:auto 1fr auto">
+        <div style="height:20px"></div><div id=body><div style="height:180px"></div></div>
+        <div id=foot style="height:20px"></div></main>"#,
+        &[("body", 0, 20, 900, 180), ("foot", 0, 200, 900, 20)]);
 }
 
 #[test]

@@ -7,24 +7,47 @@ pub(super) fn publish(
     js: &mut JsRuntime,
     tree: &LayoutTree,
     styles: &Rc<HashMap<NodeId, ComputedStyle>>,
+    offsets_x: &mut HashMap<NodeId, f32>,
     offsets: &mut HashMap<NodeId, f32>,
 ) {
     js.view
         .capture(&js.doc, &mut js.node_bounds, tree, Rc::clone(styles), &mut js.fonts);
-    offsets.retain(|id, y| {
-        let Some(m) = js.view.boxes.get(id) else {
-            return false;
-        };
-        *y = (*y).min((m.scroll_height - m.client_height).max(0.));
-        *y > 0.
-    });
-    js.view
-        .offsets
-        .retain(|id, _| js.view.pending_elements.contains(id));
-    for (&id, &y) in offsets.iter() {
-        js.view.offsets.entry(id).or_insert(y);
+    for (map, horizontal) in [(offsets_x, true), (offsets, false)] {
+        map.retain(|&id, value| {
+            let (x, y) = js.view.scroll_limits(id);
+            let limit = if horizontal { x } else { y };
+            *value = value.clamp(limit.min(0.), limit.max(0.));
+            *value != 0.
+        });
+        let pending = &js.view.pending_elements;
+        let current = if horizontal { &mut js.view.offsets_x } else { &mut js.view.offsets };
+        current.retain(|id, _| pending.contains(id));
+        for (&id, &v) in map.iter() {
+            // Zero is represented by absence, including an explicit reset
+            // that a script queued before the new layout was published.
+            if !pending.contains(&id) {
+                current.insert(id, v);
+            }
+        }
     }
     js.after_layout();
+}
+
+pub(super) fn copy_scroll(
+    dst: &mut HashMap<NodeId, f32>,
+    src: &HashMap<NodeId, f32>,
+    id: NodeId,
+) -> bool {
+    let next = src.get(&id).copied().unwrap_or_default();
+    if (dst.get(&id).copied().unwrap_or_default() - next).abs() <= 0.01 {
+        return false;
+    }
+    if next != 0. {
+        dst.insert(id, next);
+    } else {
+        dst.remove(&id);
+    }
+    true
 }
 
 pub(super) fn notify(js: &mut JsRuntime, target: Option<NodeId>) {

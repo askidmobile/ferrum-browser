@@ -90,6 +90,9 @@ fn inline_declarations(attrs: &mut Attrs) {
 struct Scene {
     nodes: Vec<Element>,
     ids: HashMap<String, usize>,
+    // Only installed by the host for a top-level inline tree. A downloaded
+    // image is inert and cannot load further documents or access host IDs.
+    external: HashMap<usize, (std::rc::Rc<Scene>, usize)>,
 }
 impl Scene {
     fn parse(text: &str, styles: &[Presentation]) -> Result<Self, String> {
@@ -228,7 +231,7 @@ impl Scene {
         for id in stack {
             nodes[id].end = len;
         }
-        Ok(Self { nodes, ids })
+        Ok(Self { nodes, ids, external: HashMap::new() })
     }
     fn children(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
         let mut next = id + 1;
@@ -252,7 +255,7 @@ struct Budget {
     source: usize,
     samples: usize,
     layers: usize,
-    active: Vec<usize>,
+    active: Vec<(*const Scene, usize)>,
 }
 impl Budget {
     fn new() -> Self {
@@ -331,7 +334,8 @@ impl Scene {
             return;
         }
         b.source -= e.cost;
-        if e.css.hidden || b.active.len() >= 48 || b.active.contains(&id) {
+        let key = (std::ptr::from_ref(self), id);
+        if e.css.hidden || b.active.len() >= 48 || b.active.contains(&key) {
             return;
         }
         let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
@@ -356,7 +360,7 @@ impl Scene {
         let blur = self.blur_sigma(e, &state, b);
         let opacity = state.opacity;
         state.opacity = 1.;
-        b.active.push(id);
+        b.active.push(key);
         if clip.is_none() && mask.is_none() && blur.is_none() && opacity >= 1. {
             self.content(id, &state, dst, b, mode);
         } else {
@@ -425,16 +429,20 @@ impl Scene {
             "clippath" if !clip => {}
             "symbol" if mode != Mode::Reference => {}
             "use" => {
-                let Some(&next) = e.href().and_then(|h| self.ids.get(h)) else {
+                let (scene, next) = if let Some(&local) = e.href().and_then(|h| self.ids.get(h)) {
+                    (self, local)
+                } else if let Some((other, target)) = self.external.get(&id) {
+                    (other.as_ref(), *target)
+                } else {
                     return;
                 };
-                let target = &self.nodes[next];
+                let target = &scene.nodes[next];
                 let (w, h) = state.viewport;
                 let mut base = state.clone();
                 base.transform = base
                     .transform
                     .translated(e.length("x", w, 0.), e.length("y", h, 0.));
-                if target.name == "symbol"
+                if (target.name == "symbol" || (target.name == "svg" && next == 0))
                     && let Some(vb) = geometry::view_box(target)
                 {
                     let (width, height) = (e.length("width", w, w), e.length("height", h, h));
@@ -446,7 +454,7 @@ impl Scene {
                         .then(geometry::viewport(target, vb, width, height));
                     base.viewport = (vb[2], vb[3]);
                 }
-                self.render(
+                scene.render(
                     next,
                     &base,
                     dst,

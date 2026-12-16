@@ -65,7 +65,8 @@ fn link(label: &str, slug: &str, action: &str) -> String {
 fn preferences(storage: &BrowserStorage, dark: bool) -> String {
     let s = &storage.settings;
     let mut result = String::from(
-        r#"<p class="lead">Чтобы изменить параметры, нажмите <kbd>Ctrl+,</kbd> или откройте меню справа и выберите «Настройки».</p>
+        r#"<div class="lead"><button type="button" id="edit-preferences" aria-haspopup="menu">Изменить настройки</button>
+        <kbd>Ctrl+,</kbd></div>
     <h2>Браузер</h2><section class="panel">"#,
     );
     let provider = Url::parse_search_template(&s.search_template)
@@ -130,8 +131,8 @@ fn preferences(storage: &BrowserStorage, dark: bool) -> String {
 fn bytes(n: u64) -> String {
     match n {
         0..=1023 => format!("{n} Б"),
-        1024..=1048575 => format!("{:.1} КиБ", n as f64 / 1024.),
-        _ => format!("{:.2} МиБ", n as f64 / 1048576.),
+        1024..=1048575 => format!("{:.1} КиБ", n as f64 / 1024.).replace('.', ","),
+        _ => format!("{:.2} МиБ", n as f64 / 1048576.).replace('.', ","),
     }
 }
 
@@ -211,7 +212,7 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     let stats = http.cache.stats();
     let local = storage.origin_storage.scope_bytes(&SiteDataScope::all());
     let mut out = String::from(
-        r#"<p class="lead">Значения на момент открытия страницы. Для обновления нажмите <kbd>F5</kbd>.</p>
+        r#"<p class="lead"><span>Данные на момент открытия страницы</span><a class="refresh" href="about:cache">Обновить</a><kbd>F5</kbd></p>
     <div class="meters">"#,
     );
     out.push_str(&meter(
@@ -226,14 +227,23 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
         stats.disk_limit,
         stats.disk_entries,
     ));
-    out.push_str(r#"</div><p class="note">Для очистки всего профиля нажмите значок слева от адреса. Чтобы удалить данные только одного сайта, откройте этот сайт и нажмите тот же значок.</p>
+    out.push_str(r#"</div><h2>Запросы за сеанс</h2><section class="panel cache-counts">"#);
+    for (label, n) in [
+        ("Из кэша без сети", stats.hits),
+        ("Подтверждено сервером", stats.revalidations),
+        ("Промахи кэша", stats.misses),
+    ] {
+        let _ = write!(out, r#"<div class="counter"><strong>{n}</strong><span>{label}</span></div>"#);
+    }
+    out.push_str(r#"</section><p>При ответе 304 браузер использует сохранённую копию. Если в кэше нет подходящей записи, браузер запрашивает ресурс у сервера.</p>
     <h2>Хранилище сайтов</h2><section class="panel">"#);
     out.push_str(&value(
         "Файлы cookie",
         &http.cookies.total_count().to_string(),
     ));
     out.push_str(&value("localStorage во всём профиле", &bytes(local as u64)));
-    out.push_str(r#"</section><p class="lead">Лимит 5 МиБ относится к строкам localStorage в отдельной области хранения. Кэш страниц и видеобуферы учитываются отдельно.</p>
+    out.push_str(r#"</section><p>Для localStorage действует лимит 5 МиБ на область хранения. Кэш страниц и видеобуферы учитываются отдельно.</p>
+    <p class="note">Чтобы очистить кэш или данные всех сайтов, нажмите значок Ferrum слева от адреса. Чтобы выбрать один сайт, откройте его и нажмите значок рядом с адресом.</p>
     <h2>Видео и аудио</h2><section class="panel">"#);
     for (label, display) in [
         (
@@ -253,16 +263,8 @@ fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
     ] {
         out.push_str(&value(label, &display));
     }
-    out.push_str(r#"</section><p class="lead">Фрагменты входят в объём HTTP-кэша. Буферы плеера освобождаются при закрытии страницы. При повторном открытии сайт может запросить видео заново.</p>
-    <h2>Запросы</h2><section class="panel">"#);
-    for (label, n) in [
-        ("Из кэша", stats.hits),
-        ("Подтверждено сервером", stats.revalidations),
-        ("Промахи кэша", stats.misses),
-    ] {
-        out.push_str(&value(label, &n.to_string()));
-    }
-    out.push_str(r#"</section><h2>Ресурсы в памяти</h2><p class="lead">До 60 записей без параметров запроса и фрагментов адресов.</p><section class="panel resources">"#);
+    out.push_str(r#"</section><p>Фрагменты входят в объём HTTP-кэша. Буферы плеера освобождаются при закрытии страницы. При повторном открытии сайт может запросить видео заново.</p>
+    <h2>Ресурсы в памяти</h2><p class="lead">До 60 записей без параметров запроса и фрагментов адресов.</p><section class="panel resources">"#);
     let items = http.cache.list_entries();
     if items.is_empty() {
         out.push_str(r#"<div class="empty">Кэш в памяти пока пуст</div>"#);

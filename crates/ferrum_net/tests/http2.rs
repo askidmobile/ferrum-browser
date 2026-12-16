@@ -67,20 +67,21 @@ fn write_frame(c: &mut TcpStream, kind: u8, flags: u8, id: u32, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
     c.write_all(&buf).unwrap();
 }
+fn handshake(listener: &TcpListener) -> TcpStream {
+    let (mut c, _) = listener.accept().unwrap();
+    c.set_nodelay(true).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut p = [0; 24];
+    c.read_exact(&mut p).unwrap();
+    assert_eq!(&p, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    assert_eq!(read_frame(&mut c).0, 4);
+    write_frame(&mut c, 4, 0, 0, &[]);
+    c
+}
 fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let h = thread::spawn(move || {
-        let (mut c, _) = listener.accept().unwrap();
-        c.set_nodelay(true).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        let mut p = [0; 24];
-        c.read_exact(&mut p).unwrap();
-        assert_eq!(&p, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
-        assert_eq!(read_frame(&mut c).0, 4);
-        write_frame(&mut c, 4, 0, 0, &[]);
-        f(c)
-    });
+    let h = thread::spawn(move || f(handshake(&listener)));
     (base, h)
 }
 fn client() -> HttpClient {
@@ -98,6 +99,279 @@ fn next_headers(c: &mut TcpStream) -> (u32, Vec<u8>) {
             return (id, header);
         }
         assert!(matches!(kind, 4 | 6 | 8));
+    }
+}
+
+#[test]
+fn abandoned_stream_after_headers_sends_cancel_without_interrupting_another_request() {
+    use ferrum_net::{Credentials, ResponsePart};
+    use std::sync::Arc;
+    let (opened, neighbor_open) = mpsc::channel();
+    let (base, peer) = server(move |mut socket| {
+        let (first, _) = next_headers(&mut socket);
+        let (_, flags, stream, payload) = read_frame(&mut socket);
+        assert_eq!(
+            (stream, flags & 1, payload.as_slice()),
+            (first, 1, &[0, 255, 42][..])
+        );
+        write_frame(&mut socket, 1, 4, first, &[0x88]);
+        write_frame(&mut socket, 0, 0, first, b"ab");
+        let (second, _) = next_headers(&mut socket);
+        opened.send(()).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(1200)))
+            .unwrap();
+        loop {
+            let (kind, _, id, data) = read_frame(&mut socket);
+            if kind == 3 {
+                assert_eq!(id, first);
+                assert_eq!(data, 8u32.to_be_bytes(), "expected HTTP/2 CANCEL");
+                break;
+            }
+            assert!(matches!(kind, 4 | 6 | 8));
+        }
+        write_frame(&mut socket, 1, 4, second, &[0x88]);
+        write_frame(&mut socket, 0, 1, second, b"ok");
+    });
+    let client = client();
+    let origin = Url::parse(&base).unwrap();
+    let alive = Arc::new(());
+    let request = client.clone().with_request_lifetime(Arc::downgrade(&alive));
+    let (ready, progress) = mpsc::channel();
+    let page = origin.clone();
+    let worker = thread::spawn(move || {
+        let mut req = HttpRequest::subresource_get(page.join("/first").unwrap(), &page);
+        req.method = "POST".into();
+        req.body = Some(vec![0, 255, 42]);
+        request.send_for_script_streaming(
+            req,
+            &page,
+            None,
+            Credentials::Omit,
+            Arc::new(move |part| {
+                if let ResponsePart::Bytes(bytes) = part {
+                    ready.send(bytes).unwrap();
+                }
+                true
+            }),
+        )
+    });
+    assert_eq!(
+        progress.recv_timeout(Duration::from_secs(3)).unwrap(),
+        b"ab"
+    );
+    let neighbor = thread::spawn(move || client.fetch_url(&origin));
+    neighbor_open.recv_timeout(Duration::from_secs(3)).unwrap();
+    drop(alive);
+    let stopped = worker.join().unwrap();
+    let completed = neighbor.join().unwrap();
+    peer.join().unwrap();
+    assert!(stopped.unwrap_err().to_ascii_lowercase().contains("cancel"));
+    assert_eq!(completed.unwrap().body, b"ok");
+}
+
+#[test]
+fn sequential_requests_reuse_the_idle_session() {
+    const REQUESTS: u32 = 24;
+    let (base, peer) = server(|mut socket| {
+        for i in 0..REQUESTS {
+            let (id, _) = next_headers(&mut socket);
+            assert_eq!(id, i * 2 + 1);
+            write_frame(&mut socket, 1, 5, id, &[0x88]);
+        }
+    });
+    let http = client();
+    let start = std::time::Instant::now();
+    for i in 0..REQUESTS {
+        let url = Url::parse(&format!("{base}/item/{i}")).unwrap();
+        let response = http.fetch_url(&url).unwrap();
+        assert_eq!(response.status, 200);
+        let t = response.timing;
+        assert_eq!(t.connect_start.is_some(), i == 0);
+        assert!(t.request_start.unwrap() >= t.connect_end.unwrap_or(0.));
+        assert!(t.response_start.unwrap() >= t.request_start.unwrap());
+        assert!(t.response_end >= t.response_start.unwrap());
+    }
+    eprintln!(
+        "{REQUESTS} sequential HTTP/2 loopback requests in {:?}",
+        start.elapsed()
+    );
+    peer.join().unwrap();
+}
+
+#[test]
+fn parallel_cold_requests_open_one_connection() {
+    use std::sync::{Arc, Barrier};
+    const REQUESTS: usize = 12;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = thread::spawn(move || {
+        // Count TCP accepts too. Losing simultaneous handshakes can be dropped
+        // before they send a preface even if the actual streams all share one.
+        let mut accepted = 0;
+        let mut socket = loop {
+            let (mut s, _) = listener.accept().unwrap();
+            accepted += 1;
+            s.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut preface = [0; 24];
+            if s.read_exact(&mut preface).is_ok() {
+                assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                break s;
+            }
+        };
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        assert_eq!(read_frame(&mut socket).0, 4);
+        write_frame(&mut socket, 4, 0, 0, &[]);
+        for _ in 0..REQUESTS {
+            let (id, _) = next_headers(&mut socket);
+            write_frame(&mut socket, 1, 5, id, &[0x88]);
+        }
+        listener.set_nonblocking(true).unwrap();
+        while listener.accept().is_ok() {
+            accepted += 1;
+        }
+        accepted
+    });
+    let http = client();
+    let barrier = Arc::new(Barrier::new(REQUESTS));
+    let jobs: Vec<_> = (0..REQUESTS)
+        .map(|i| {
+            let client = http.clone();
+            let url = url.join(&format!("/item/{i}")).unwrap();
+            let ready = barrier.clone();
+            thread::spawn(move || {
+                ready.wait();
+                client.fetch_url(&url).unwrap().status
+            })
+        })
+        .collect();
+    for job in jobs {
+        assert_eq!(job.join().unwrap(), 200);
+    }
+    assert_eq!(peer.join().unwrap(), 1, "redundant TCP connections");
+}
+
+#[test]
+fn fragmented_download_keeps_exact_bytes_when_the_consumer_falls_behind() {
+    use ferrum_net::{Credentials, ResponsePart};
+    use std::sync::{Arc, Mutex};
+    let data = (0..61_000).map(|n| (n % 239) as u8).collect::<Vec<_>>();
+    let expected = data.clone();
+    let (released, gate) = mpsc::channel();
+    let (base, peer) = server(move |mut socket| {
+        let (id, _) = next_headers(&mut socket);
+        write_frame(&mut socket, 1, 4, id, &[0x88]);
+        for piece in data.chunks(251) {
+            write_frame(&mut socket, 0, 0, id, piece);
+        }
+        write_frame(&mut socket, 0, 1, id, b"");
+        released.send(()).unwrap();
+    });
+    let gate = Mutex::new(gate);
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let bytes = collected.clone();
+    let url = Url::parse(&base).unwrap();
+    let response = client()
+        .send_for_script_streaming(
+            HttpRequest::subresource_get(url.clone(), &url),
+            &url,
+            None,
+            Credentials::SameOrigin,
+            Arc::new(move |part| {
+                match part {
+                    ResponsePart::Headers(_) => {
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap();
+                    }
+                    ResponsePart::Bytes(chunk) => {
+                        assert!(!chunk.is_empty() && chunk.len() <= 65536);
+                        bytes.lock().unwrap().extend_from_slice(&chunk);
+                    }
+                    ResponsePart::Uploaded(_) => panic!("unexpected upload"),
+                }
+                true
+            }),
+        )
+        .unwrap();
+    assert_eq!(*collected.lock().unwrap(), expected);
+    assert_eq!(response.encoded_body_size, expected.len());
+    assert!(response.body.is_empty());
+    peer.join().unwrap();
+}
+
+#[test]
+fn no_http2_session_is_shared_across_top_level_sites() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = thread::spawn(move || {
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let mut socket = handshake(&listener);
+            let (id, _) = next_headers(&mut socket);
+            assert_eq!(id, 1);
+            write_frame(&mut socket, 1, 5, id, &[0x88]);
+            sessions.push(socket);
+        }
+    });
+    let http = client();
+    for page in ["http://site-a.test/", "http://site-b.test/"] {
+        let page = Url::parse(page).unwrap();
+        let req = HttpRequest::subresource_get(target.clone(), &page);
+        assert_eq!(http.send(req).unwrap().status, 200);
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn goaway_reconnects_for_an_unprocessed_get_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = thread::spawn(move || {
+        let mut first = handshake(&listener);
+        let (id, _) = next_headers(&mut first);
+        assert_eq!(id, 1);
+        write_frame(&mut first, 7, 0, 0, &[0; 8]);
+        let mut second = handshake(&listener);
+        let (id, _) = next_headers(&mut second);
+        assert_eq!(id, 1);
+        write_frame(&mut second, 1, 5, id, &[0x88]);
+    });
+    assert_eq!(client().fetch_url(&target).unwrap().status, 200);
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_refusal_after_post_or_response_headers_does_not_replay() {
+    for post in [false, true] {
+        let (base, peer) = server(move |mut socket| {
+            let (id, _) = next_headers(&mut socket);
+            if post {
+                let (kind, flags, stream, bytes) = read_frame(&mut socket);
+                assert_eq!((kind, flags, stream), (0, 1, id));
+                assert_eq!(bytes, b"once");
+            } else {
+                write_frame(&mut socket, 1, 4, id, &[0x88]);
+            }
+            write_frame(&mut socket, 3, 0, id, &7u32.to_be_bytes());
+            let mut next = [0; 9];
+            assert!(
+                socket.read_exact(&mut next).is_err(),
+                "request was replayed"
+            );
+        });
+        let url = Url::parse(&base).unwrap();
+        let result = if post {
+            client().send(HttpRequest::post(url, "text/plain", b"once".to_vec()))
+        } else {
+            client().fetch_url(&url)
+        };
+        assert!(result.is_err());
+        peer.join().unwrap();
     }
 }
 #[test]

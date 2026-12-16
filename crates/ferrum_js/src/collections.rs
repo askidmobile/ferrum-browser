@@ -6,13 +6,10 @@ use crate::{
     web_apis::{collect_form_controls, set_input_checked_state, wrap_dom_node},
 };
 use ferrum_html::{Document, NodeId};
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-};
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) enum Source {
-    Snapshot(Vec<NodeId>),
+    Snapshot(Rc<Vec<NodeId>>),
     Children,
     ChildNodes,
     Tag(String),
@@ -30,10 +27,16 @@ pub(crate) enum Source {
 pub struct Collection {
     source: Source,
     root: NodeId,
-    generation: Cell<Option<u64>>,
-    ids: RefCell<Rc<Vec<NodeId>>>,
+    live: RefCell<Option<(u64, Rc<Vec<NodeId>>)>>,
 }
 impl Collection {
+    pub(crate) fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
+        match &self.source {
+            Source::Snapshot(ids) => ids.iter().copied().for_each(visit),
+            _ => visit(self.root),
+        }
+    }
+
     pub(crate) fn is_all(&self) -> bool {
         matches!(self.source, Source::All)
     }
@@ -65,14 +68,15 @@ impl Collection {
         })
     }
     fn list(&self, doc: &Document) -> Rc<Vec<NodeId>> {
-        if self.generation.get() == Some(doc.dirty_generation)
+        if let Some((generation, ids)) = &*self.live.borrow()
+            && *generation == doc.dirty_generation
             && !matches!(self.source, Source::Selected)
         {
-            return self.ids.borrow().clone();
+            return Rc::clone(ids);
         }
         let root = self.root;
         let ids = match &self.source {
-            Source::Snapshot(_) => return self.ids.borrow().clone(),
+            Source::Snapshot(ids) => return Rc::clone(ids),
             Source::Children => doc.element_children(root),
             Source::ChildNodes => doc.children(root),
             Source::Tag(s) => doc.get_elements_by_tag_name(root, s),
@@ -105,9 +109,8 @@ impl Collection {
                 })
                 .collect(),
         };
-        self.generation.set(Some(doc.dirty_generation));
         let ids = Rc::new(ids);
-        *self.ids.borrow_mut() = ids.clone();
+        *self.live.borrow_mut() = Some((doc.dirty_generation, Rc::clone(&ids)));
         ids
     }
 
@@ -134,8 +137,18 @@ impl Collection {
         Some(wrap_dom_node(rt, *id))
     }
 
+    #[inline]
+    pub(crate) fn len(&self, doc: &Document) -> usize {
+        self.list(doc).len()
+    }
+
+    #[inline]
+    pub(crate) fn node_at(&self, doc: &Document, i: usize) -> Option<NodeId> {
+        self.list(doc).get(i).copied()
+    }
+
     pub(crate) fn at(&self, rt: &mut JsRuntime, i: usize) -> Option<JsVal> {
-        self.list(&rt.doc).get(i).map(|&id| wrap_dom_node(rt, id))
+        self.node_at(&rt.doc, i).map(|id| wrap_dom_node(rt, id))
     }
 
     pub(crate) fn get(&self, rt: &mut JsRuntime, key: &str) -> Option<JsVal> {
@@ -251,7 +264,7 @@ pub(crate) fn cached(rt: &mut JsRuntime, root: NodeId, key: &'static str, source
     }
     obj
 }
-pub(crate) fn create(rt: &mut JsRuntime, root: NodeId, mut source: Source) -> JsVal {
+pub(crate) fn create(rt: &mut JsRuntime, root: NodeId, source: Source) -> JsVal {
     let proto = match &source {
         Source::All => "HTMLAllCollection",
         Source::Controls => "HTMLFormControlsCollection",
@@ -260,15 +273,10 @@ pub(crate) fn create(rt: &mut JsRuntime, root: NodeId, mut source: Source) -> Js
         Source::Name(_) | Source::Snapshot(_) | Source::ChildNodes => "NodeList",
         _ => "HTMLCollection",
     };
-    let ids = match &mut source {
-        Source::Snapshot(initial) => std::mem::take(initial),
-        _ => Vec::new(),
-    };
     let collection = Collection {
         root,
         source,
-        generation: Cell::new(None),
-        ids: RefCell::new(Rc::new(ids)),
+        live: RefCell::new(None),
     };
     JsVal::Object(rt.alloc_obj(
         Some(rt.dom_interfaces[proto]),

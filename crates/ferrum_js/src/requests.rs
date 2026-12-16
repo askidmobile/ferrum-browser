@@ -17,8 +17,11 @@ pub struct Transfer {
     pub method: String,
     pub url: String,
     pub status: u16,
+    pub from_cache: bool,
     pub content_type: String,
     pub size_bytes: usize,
+    pub encoded_body_size: usize,
+    pub transfer_size: usize,
     pub duration_ms: u64,
 }
 impl Transfer {
@@ -27,18 +30,32 @@ impl Transfer {
             method: req.method.clone(),
             url: req.url.to_string(),
             status: 0,
+            from_cache: false,
             content_type: String::new(),
             size_bytes: 0,
+            encoded_body_size: 0,
+            transfer_size: 0,
             duration_ms: 0,
         }
     }
     pub(crate) fn finish(mut self, result: &Response, start: Instant) -> Self {
         self.duration_ms = start.elapsed().as_millis() as u64;
         if let Ok(r) = result {
-            self.url = r.final_url.to_string();
+            // An opaque response has no exposed URL. The inspector already
+            // knows the requested URL and must not show the internal sentinel.
+            if r.status != 0 {
+                self.url = r.final_url.to_string();
+            }
             self.status = r.status;
+            self.from_cache = r.from_cache;
             self.content_type = r.content_type().unwrap_or_default().to_owned();
             self.size_bytes += r.body.len();
+            self.encoded_body_size = r.encoded_body_size;
+            self.transfer_size = r.transfer_size();
+        } else if let Err(error) = result {
+            // Keep the same failure information as HTML subresource requests
+            // for the browser's inspector. Never expose it to the JS promise.
+            self.content_type = error.chars().take(256).collect();
         }
         self
     }
@@ -132,8 +149,30 @@ pub(crate) fn encode_body(rt: &mut JsRuntime, body: &JsVal) -> Result<(String, V
     if let Some(b) = crate::blob::read(rt, body) {
         return Ok((b.mime.clone(), b.bytes().to_vec()));
     }
-    if let Some(data) = rt.extract_buffer_source(body) {
-        return Ok((String::new(), data));
+    if let JsVal::Object(id) = body {
+        // BodyInit's BufferSource is neither [AllowShared] nor
+        // [AllowResizable]. Web IDL copies zero bytes from a detached
+        // buffer or view. It must not fall through to string conversion.
+        let storage = match &rt.heap[id.0].kind {
+            ObjectKind::ArrayBuffer(b) if !b.is_shared() => Some(b),
+            ObjectKind::TypedArray { view, .. } | ObjectKind::DataView { view } => {
+                Some(&view.buffer)
+            }
+            _ => None,
+        };
+        if let Some(buffer) = storage {
+            let limits = rt.buffer_limits(buffer);
+            if buffer.is_shared() || limits.maximum.is_some() {
+                return Err(rt.throw_str("TypeError: Body requires a fixed, non-shared buffer"));
+            }
+            let bytes = if limits.detached {
+                Vec::new()
+            } else {
+                rt.extract_buffer_source(body)
+                    .ok_or_else(|| rt.throw_str("TypeError: Invalid body buffer view"))?
+            };
+            return Ok((String::new(), bytes));
+        }
     }
     Ok((
         "text/plain;charset=UTF-8".into(),
@@ -279,6 +318,7 @@ fn run_queue(rt: &mut JsRuntime) {
                 if !req.keepalive && alive.upgrade().is_none() {
                     return Err("Request cancelled".into());
                 }
+                let client = client.with_request_lifetime(alive);
                 if let Some(receive) = progress {
                     client.send_for_script_streaming(
                         req,
@@ -705,7 +745,9 @@ fn blob_response(rt: &JsRuntime, req: &HttpRequest, blob: Option<&crate::blob::B
         reason: reason.into(),
         headers,
         body: data.to_vec(),
+        encoded_body_size: data.len(),
         duration_ms: 0,
+        timing: Default::default(),
         from_cache: false,
         origin_tainted: false,
         tls_info: None,

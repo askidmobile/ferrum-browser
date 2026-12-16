@@ -537,7 +537,9 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.color != new.color
         || old.background_color != new.background_color
         || old.background_image_url != new.background_image_url
+        || old.background_pattern != new.background_pattern
         || old.background_layers.len() != new.background_layers.len()
+        || old.background_layers.iter().zip(&new.background_layers).any(|(a, b)| a.pattern != b.pattern)
         || !match (&old.background_gradient, &new.background_gradient) {
             (None, None) => true,
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -545,6 +547,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         }
         || old.fill != new.fill
         || old.stroke != new.stroke
+        || old.vector != new.vector
         || old.opacity != new.opacity
         || old.filters.is_some() != new.filters.is_some()
         || old.visibility_hidden != new.visibility_hidden
@@ -559,6 +562,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             && old.line_height != new.line_height)
         || old.letter_spacing != new.letter_spacing
         || old.text_align != new.text_align
+        || old.direction_rtl != new.direction_rtl
         || old.underline != new.underline
         || old.line_through != new.line_through
         || old.text_transform != new.text_transform
@@ -571,16 +575,25 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.cursor_pointer != new.cursor_pointer
         || old.cursor != new.cursor
         || old.outline_none != new.outline_none
+        || old.outline_visible != new.outline_visible
+        || old.outline_width != new.outline_width
+        || old.outline_color != new.outline_color
+        || old.outline_offset != new.outline_offset
         || old.pointer_events_none != new.pointer_events_none
         || old.dark_color_scheme != new.dark_color_scheme
         || old.text_shadow != new.text_shadow
-        || old.box_shadows.len() != new.box_shadows.len()
+        || old.box_shadows != new.box_shadows
         || old.before_content != new.before_content
         || old.after_content != new.after_content
         || old.before_block.is_some() != new.before_block.is_some()
         || old.after_block.is_some() != new.after_block.is_some()
         || old.after_positioned.is_some() != new.after_positioned.is_some()
         || old.mask_image_url != new.mask_image_url
+        || match (&old.mask_gradients, &new.mask_gradients) {
+            (Some(a), Some(b)) => !std::rc::Rc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        }
         || old.content_url != new.content_url
         || old.appearance_none != new.appearance_none
         || old.accent_color != new.accent_color
@@ -1039,6 +1052,38 @@ mod tests {
         assert!(Rc::ptr_eq(&sib_before.0, &cache.nodes.get(sib).unwrap().0));
         assert!(Rc::ptr_eq(&leaf_before.0, &cache.nodes.get(leaf).unwrap().0));
         assert!(cache.nodes.get(host).is_none());
+    }
+
+    #[test]
+    fn localized_hover_propagates_direction_to_unhovered_descendants() {
+        let doc = parse_html("<body><div id='p'><div><span id='leaf'>text</span></div></div></body>");
+        let sheets = [Rc::new(parse_stylesheet(
+            "#p:hover { direction: rtl } #leaf { padding-inline-start: 11px }",
+        ))];
+        let p = doc.get_element_by_id("p").unwrap();
+        let leaf = doc.get_element_by_id("leaf").unwrap();
+        let vp = MediaViewport::default();
+        let mut cache = StyleCache::default();
+        let mut interaction = InteractionState::default();
+        let mut styles = cache.compute(&doc, &sheets, vp, &interaction);
+        for hover in [true, false] {
+            interaction.hovered.clear();
+            if hover {
+                interaction.hovered.insert(p);
+            }
+            let delta = cache.compute_hover_delta(&doc, &sheets, vp, &interaction, &[p], &styles)
+                .expect("localized direction change");
+            styles.extend(delta);
+            let full = compute_styles_from_root(
+                &doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &interaction,
+            );
+            let cached = cache.compute(&doc, &sheets, vp, &interaction);
+            for cascade in [&styles, &cached] {
+                assert_eq!(cascade[&leaf].direction_rtl, hover);
+                assert_eq!(cascade[&leaf].padding_left, full[&leaf].padding_left);
+                assert_eq!(cascade[&leaf].padding_right, full[&leaf].padding_right);
+            }
+        }
     }
 
     #[test]

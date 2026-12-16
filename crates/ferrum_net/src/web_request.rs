@@ -255,6 +255,17 @@ impl Policy<'_> {
             client
         };
         let mut actual = req.clone();
+        // Only the network policy identifies the destination for fonts and
+        // modules. Scripts cannot set Sec-Fetch-Dest on their own requests.
+        match self.destination {
+            Destination::Font => actual
+                .headers
+                .push(("Sec-Fetch-Dest".into(), "font".into())),
+            Destination::Module(_) => actual
+                .headers
+                .push(("Sec-Fetch-Dest".into(), "script".into())),
+            _ => {}
+        }
         if (cross && !req.no_cors) || !matches!(req.method.as_str(), "GET" | "HEAD") {
             actual.headers.push(("Origin".into(), self.origin_value()));
         }
@@ -274,6 +285,7 @@ impl Policy<'_> {
             }
         };
         let mut resp = result.inspect_err(|_| forget())?;
+        req.clock.authorize_response(Some(self.origin), &mut resp);
         // HttpClient follows redirects internally, keeping the taint flag
         // even on a redirect back to the page's origin. It returns only a
         // filtered opaque result to a no-cors caller.

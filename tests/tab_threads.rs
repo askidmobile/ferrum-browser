@@ -4,6 +4,16 @@ include!("common/desktop.rs");
 
 mod tests {
     #[test]
+    fn internal_settings_button_opens_only_the_native_menu() {
+        super::internal_settings_button_opens_only_the_native_menu()
+    }
+
+    #[test]
+    fn page_context_menu_is_cancelable_and_bound_to_one_gesture() {
+        super::page_context_menu_is_cancelable_and_bound_to_one_gesture()
+    }
+
+    #[test]
     fn window_and_second_tab_progress_while_first_script_is_running() {
         super::window_and_second_tab_progress_while_first_script_is_running()
     }

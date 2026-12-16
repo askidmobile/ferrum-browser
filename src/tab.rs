@@ -30,8 +30,8 @@ use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_image::{decode_image, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, find_scrollable_container_at, hit_test_webpage_scrolled,
-    paint_webpage_clipped, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
+    build_layout_tree, hit_test_webpage_scrolled, ScrollAxes,
+    paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
     SearchMatch,
 };
 use ferrum_net::{
@@ -51,10 +51,13 @@ pub struct NetLogEntry {
     pub from_cache: bool,
     pub content_type: String,
     pub size_bytes: usize,
+    pub encoded_body_size: usize,
+    pub transfer_size: usize,
     pub duration_ms: u64,
 }
 
 enum PendingScript {
+    WaitForStyles(usize),
     Inline {
         nid: NodeId,
         code: String,
@@ -82,6 +85,7 @@ enum NetResourceKind {
         script_nid: NodeId,
     },
     Image { raw_src: String },
+    SvgSprite,
     WebFont,
     Favicon,
 }
@@ -103,6 +107,15 @@ pub enum TabAction {
     None,
     OpenNewTab(Url),
     TitleOrUrlChanged,
+}
+
+/// One answer to a browser-issued right-button release. Menu placement
+/// and available native commands are determined by the window.
+pub(crate) struct ContextReply {
+    pub serial: u64,
+    pub allowed: bool,
+    pub node: Option<usize>,
+    pub link: Option<String>,
 }
 
 #[derive(Clone)]
@@ -134,13 +147,19 @@ struct RetainedScrollBuf {
     caret_visible: bool,
     scroll_x_bits: u32,
     scroll_y: f32,
-    elem_scroll: Vec<(NodeId, f32)>,
+    elem_scroll: Vec<(NodeId, f32, f32)>,
     fixed_sticky_rects: Vec<Rect>,
 }
 
-fn elem_scroll_snapshot(map: &HashMap<NodeId, f32>) -> Vec<(NodeId, f32)> {
-    let mut out: Vec<(NodeId, f32)> = map.iter().map(|(&id, &y)| (id, y)).collect();
-    out.sort_by_key(|(id, _)| id.0);
+fn elem_scroll_snapshot(x: &HashMap<NodeId, f32>, y: &HashMap<NodeId, f32>) -> Vec<(NodeId, f32, f32)> {
+    let mut out = Vec::with_capacity(x.len() + y.len());
+    if x.is_empty() {
+        out.extend(y.iter().map(|(&id, &y)| (id, 0., y)));
+    } else {
+        out.extend(y.iter().map(|(&id, &y)| (id, x.get(&id).copied().unwrap_or_default(), y)));
+        out.extend(x.iter().filter_map(|(&id, &x)| (!y.contains_key(&id)).then_some((id, x, 0.))));
+    }
+    out.sort_unstable_by_key(|v| v.0.0);
     out
 }
 
@@ -175,6 +194,7 @@ pub struct Tab {
     pub nav_generation: u64,
     allow_fullscreen: bool,
     navigation_started: std::time::Instant,
+    navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
     pub net_logs: Vec<NetLogEntry>,
 
@@ -195,12 +215,14 @@ pub struct Tab {
     window_load_fired: bool,
     document_interactive: bool,
     ordered_scripts: VecDeque<PendingScript>,
+    blocking_styles: Vec<(usize, NodeId)>,
     defer_scripts: VecDeque<(usize, NodeId)>,
     scripts_ready: HashMap<usize, ReadyScript>,
     dom_load_events_fired: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
+    svg_sprites: ferrum_image::svg::SvgSprites,
     pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
     session_storage: ferrum_js::StorageNamespace,
@@ -208,6 +230,9 @@ pub struct Tab {
     pub interaction: InteractionState,
     pub hovered_link: Option<String>,
     pub mouse_buttons_mask: i32,
+    pub(crate) context_reply: Option<ContextReply>,
+    preferences_request: u64,
+    pub(crate) preferences_pending: bool,
     pointer: pointer::Pointer,
     suppress_char: bool,
     edited_field: Option<NodeId>,
@@ -221,6 +246,7 @@ pub struct Tab {
 
     pub scroll_x: f32,
     pub scroll_y: f32,
+    pub elem_scroll_x: HashMap<NodeId, f32>,
     pub elem_scroll_y: HashMap<NodeId, f32>,
     pub zoom: f32,
     pub viewport_w: f32,
@@ -300,6 +326,7 @@ impl Tab {
             nav_generation: 0,
             allow_fullscreen: true,
             navigation_started: std::time::Instant::now(),
+            navigation_network: None,
             pending_requests: 0,
             net_logs: Vec::new(),
             external_stylesheets: Vec::new(),
@@ -319,18 +346,23 @@ impl Tab {
             window_load_fired: false,
             document_interactive: false,
             ordered_scripts: VecDeque::new(),
+            blocking_styles: Vec::new(),
             defer_scripts: VecDeque::new(),
             scripts_ready: HashMap::new(),
             dom_load_events_fired: false,
             next_dynamic_style_order: 10_000,
             font_set: fonts::FontSet::default(),
             svg_cache: HashMap::new(),
+            svg_sprites: Default::default(),
             layout: None,
             js: None,
             session_storage: Default::default(),
             interaction: InteractionState::default(),
             hovered_link: None,
             mouse_buttons_mask: 0,
+            context_reply: None,
+            preferences_request: 0,
+            preferences_pending: false,
             pointer: pointer::Pointer::default(),
             suppress_char: false,
             edited_field: None,
@@ -341,6 +373,7 @@ impl Tab {
             selected_text: String::new(),
             scroll_x: 0.0,
             scroll_y: 0.0,
+            elem_scroll_x: HashMap::new(),
             elem_scroll_y: HashMap::new(),
             zoom,
             viewport_w: viewport_w.max(200.0),
@@ -451,7 +484,7 @@ impl Tab {
                 self.scroll_x,
                 self.scroll_y,
                 self.zoom,
-                Some(&self.elem_scroll_y),
+                Some(&ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }),
             ) {
                 if found.is_some() {
                     // Multiple simultaneous visible videos: fall back cleanly to CPU RGBA.
@@ -574,6 +607,10 @@ impl Tab {
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
+        self.blocking_styles.clear();
+        self.ordered_scripts.clear();
+        self.defer_scripts.clear();
+        self.scripts_ready.clear();
         self.needs_repaint = true;
     }
 
@@ -719,6 +756,8 @@ impl Tab {
         self.frames.reset();
         self.raw_html.clear();
         self.cancel_pointer_drag();
+        self.context_reply = None;
+        self.preferences_pending = false;
         self.favicon = None;
         self.font_set = fonts::FontSet::default();
         self.net_logs.clear();
@@ -741,6 +780,7 @@ impl Tab {
         self.bump_paint_epoch();
         self.styles = Rc::default();
         self.images.clear();
+        self.svg_sprites = Default::default();
         self.svg_cache.clear();
         self.layout = None;
         self.hovered_link = None;
@@ -761,6 +801,7 @@ impl Tab {
         self.pointer = pointer::Pointer::default();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.elem_scroll_x.clear();
         self.elem_scroll_y.clear();
         self.search_matches.clear();
         self.active_match = None;
@@ -769,6 +810,7 @@ impl Tab {
         self.resolve_base_url = url.clone();
 
         self.navigation_started = std::time::Instant::now();
+        self.navigation_network = None;
         self.navigation_entry(&url, push_history, from_history);
         self.bind_history_request(&mut req,from_history);
 
@@ -782,6 +824,8 @@ impl Tab {
                 from_cache: false,
                 content_type: String::from("text/html"),
                 size_bytes: html.len(),
+                encoded_body_size: 0,
+                transfer_size: 0,
                 duration_ms: 0,
             });
             self.install_html_document(url.clone(), html, Some(title), None, storage);
@@ -834,7 +878,7 @@ impl Tab {
     fn spawn_net_task(&mut self, mut req: HttpRequest, kind: NetResourceKind) {
         use ferrum_net::{ResourceKind,ResourcePolicy};
         match &kind {
-            NetResourceKind::Stylesheet { link_nid, .. } => {
+            NetResourceKind::Stylesheet { link_nid, .. } if req.resource.is_none() => {
                 if let Some(id)=*link_nid && let Some(js)=&self.js {
                     req=js.element_request(id,req.url,ResourceKind::Style,true);
                 } else {
@@ -914,6 +958,7 @@ impl Tab {
                     if alive.upgrade().is_none() {
                         return Err("Navigation cancelled".into());
                     }
+                    let client = client.with_request_lifetime(alive);
                     if let Some((origin,csp))=font_origin {
                         client.fetch_font(req.url, &origin, csp.as_ref())
                     } else {
@@ -1090,12 +1135,14 @@ impl Tab {
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
         self.fetched_img_urls.clear();
+        self.svg_sprites = Default::default();
         self.image_queue = Default::default();
         self.suppress_char = false;
         self.edited_field = None;
         self.window_load_fired = false;
         self.document_interactive = false;
         self.ordered_scripts.clear();
+        self.blocking_styles.clear();
         self.defer_scripts.clear();
         self.scripts_ready.clear();
         self.dom_load_events_fired = false;
@@ -1124,8 +1171,9 @@ impl Tab {
             Vec::new();
         let mut style_order = 0usize;
         let mut external_css = Vec::new();
-        let mut scripts: Vec<(NodeId, Option<Url>, String, bool, bool)> = Vec::new();
+        let mut scripts = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
+        let mut sprite_requests = Vec::new();
         let mut image_nodes = Vec::new();
         let mut favicon_url: Option<Url> = None;
         let mut autofocus_node: Option<NodeId> = None;
@@ -1152,7 +1200,7 @@ impl Tab {
                 "link" => {
                     let rel = el.get_attr("rel").unwrap_or("").to_ascii_lowercase();
                     if let Some(href) = el.get_attr("href") {
-                        if rel.contains("stylesheet") {
+                        if rel.split_ascii_whitespace().any(|value| value == "stylesheet") {
                             if let Ok(u) = resolve_base.join(href) {
                                 let allowed = csp
                                     .as_ref()
@@ -1188,7 +1236,7 @@ impl Tab {
                                     .map(|p| p.allows_script(&final_url, &u, nonce, el.get_attr("integrity").unwrap_or_default(), true))
                                     .unwrap_or(true);
                                 if allowed {
-                                    scripts.push((nid, Some(u), String::new(), is_async, is_defer));
+                                    scripts.push((nid, Some(u), String::new(), is_async, is_defer, style_order));
                                 }
                             }
                         } else {
@@ -1198,7 +1246,7 @@ impl Tab {
                                 .map(|p| p.allows_script_source(nonce, &code))
                                 .unwrap_or(true);
                             if allowed && !code.trim().is_empty() {
-                                scripts.push((nid, None, code, false, false));
+                                scripts.push((nid, None, code, is_async && stype == "module", false, style_order));
                             }
                         }
                     }
@@ -1241,6 +1289,15 @@ impl Tab {
                                 image_urls.push((src.to_owned(), u));
                             }
                         }
+                    }
+                }
+                "use" if el.namespace == ferrum_html::Namespace::Svg => {
+                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
+                        && let Some(req) = images::sprite_request(
+                            &mut self.svg_sprites, el, &resolve_base, &final_url, csp.as_ref(),
+                        )
+                    {
+                        sprite_requests.push(req);
                     }
                 }
                 "image" if el.namespace == ferrum_html::Namespace::Svg => {
@@ -1347,7 +1404,15 @@ impl Tab {
             rt.connect_channels(&storage.channels, &top.origin());
         }
         rt.view.sources.inline = inline_sheets;
-        rt.navigation_clock(self.navigation_started,self.net_logs.first().map(|log|(log.duration_ms,log.size_bytes,self.http_version)));
+        rt.navigation_clock(self.navigation_started, self.net_logs.first()
+            .filter(|_| !opaque_frame)
+            .map(|log| (log.duration_ms, log.size_bytes, self.http_version)));
+        if !opaque_frame && let Some(log) = self.net_logs.first() {
+            if let Some((timing, status)) = self.navigation_network {
+                rt.navigation_network(timing, status);
+            }
+            rt.navigation_sizes(log.encoded_body_size, log.transfer_size, log.from_cache);
+        }
         rt.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
         rt.dark_mode = self.dark_mode;
         rt.csp = csp;
@@ -1362,11 +1427,27 @@ impl Tab {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
         }
 
+        // Start the stylesheet requests before script evaluation. A parser
+        // script waits only for preceding active sheets, never for images
+        // or a later link. Archive the document order, not the arrival order.
+        for (order_idx, css_url, link_nid, owner) in external_css {
+            if self.js_enabled && Self::blocks_scripts(&rt, owner.0) {
+                self.blocking_styles.push((order_idx, owner.0));
+            }
+            let request = if let Some(link) = link_nid {
+                rt.element_request(link, css_url, ferrum_net::ResourceKind::Style, true)
+            } else {
+                HttpRequest::subresource_get(css_url, &final_url)
+            };
+            self.spawn_net_task(request, NetResourceKind::Stylesheet { order_idx, link_nid, owner });
+        }
+
         if self.js_enabled {
             rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
             let mut next_seq = 1usize;
-            for (script_nid, ext_opt, inline_code, is_async, is_defer) in scripts {
+            let mut queued_through = 0;
+            for (script_nid, ext_opt, inline_code, is_async, is_defer, style_order) in scripts {
                 let kind = rt.doc.get_attribute(script_nid, "type").unwrap_or_default();
                 if kind.trim().eq_ignore_ascii_case("importmap") {
                     if ext_opt.is_none() { rt.register_import_map(&inline_code); }
@@ -1379,9 +1460,18 @@ impl Tab {
                     }
                     continue;
                 }
+                if !is_async && !is_defer && style_order > queued_through {
+                    // Inline @imports occupy the slots immediately after their owner.
+                    let through = style_order + 1023;
+                    if self.blocking_styles.iter().any(|&(order, _)| order > queued_through && order <= through) {
+                        self.ordered_scripts.push_back(PendingScript::WaitForStyles(through));
+                        has_blocking_ext = true;
+                    }
+                    queued_through = through;
+                }
                 if let Some(script_url) = ext_opt {
                     let request=rt.element_request(script_nid, script_url, ferrum_net::ResourceKind::Script, true);
-                    if is_async && !is_defer {
+                    if is_async {
                         self.spawn_net_task(
                             request,
                             NetResourceKind::ExternalScript {
@@ -1458,15 +1548,8 @@ impl Tab {
         self.js = Some(rt);
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
-        for (order_idx, css_url, link_nid,owner) in external_css {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(css_url, &final_url),
-                NetResourceKind::Stylesheet {
-                    order_idx,
-                    link_nid,
-                    owner,
-                },
-            );
+        for req in sprite_requests {
+            self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
         self.select_images(image_nodes);
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
@@ -1536,9 +1619,11 @@ impl Tab {
                     || js.pending_scroll.is_some()
                     || !js.view.pending_elements.is_empty();
                 let media_ran = js.tick_media_only();
+                let canvas_changed = std::mem::take(&mut js.canvas_dirty);
                 let dirty_media = js.take_dirty_media_nodes();
                 if !dirty_media.is_empty()
                     && !was_dirty
+                    && !canvas_changed
                     && !js.dom_mutated
                     && !js.focus_changed
                     && js.pending_scroll.is_none()
@@ -1550,7 +1635,7 @@ impl Tab {
                         }
                     }
                     self.needs_repaint = true;
-                } else if media_ran || !dirty_media.is_empty() {
+                } else if canvas_changed || media_ran || !dirty_media.is_empty() {
                     self.video_only_nodes.clear();
                     bump_epoch = true;
                     self.needs_repaint = true;
@@ -1609,7 +1694,7 @@ impl Tab {
                 let initiator=match &msg.kind {
                     NetResourceKind::ExternalScript{..}=>Some("script"),
                     NetResourceKind::Stylesheet{..}=>Some("link"),
-                    NetResourceKind::Image{..}=>Some("img"),
+                    NetResourceKind::Image{..}|NetResourceKind::SvgSprite=>Some("img"),
                     NetResourceKind::WebFont=>Some("css"),
                     _=>None,
                 };
@@ -1629,6 +1714,7 @@ impl Tab {
                     self.record_net_log(&msg.req_method, &resp);
                     self.tls_info = resp.tls_info.clone();
                     self.http_version = resp.version;
+                    self.navigation_network = Some((resp.timing, resp.status));
                     self.loaded_from_cache = resp.from_cache;
                     let final_url = resp.final_url.clone();
                     self.allow_fullscreen = resp.headers.iter()
@@ -1728,6 +1814,8 @@ impl Tab {
                         from_cache: false,
                         content_type: String::from("error"),
                         size_bytes: 0,
+                        encoded_body_size: 0,
+                        transfer_size: 0,
                         duration_ms: 0,
                     });
                     let err_html = generate_error_page(&msg.req_url, &err, self.dark_mode);
@@ -1761,6 +1849,11 @@ impl Tab {
                     self.install_html_document(u, err_html, None, None, storage);
                 }
                 (NetResourceKind::Stylesheet { order_idx, link_nid,owner }, css_res) => {
+                    if let Some(index) = self.blocking_styles.iter()
+                        .position(|&slot| slot == (order_idx, owner.0))
+                    {
+                        self.blocking_styles.swap_remove(index);
+                    }
                     let mut loaded_ok = false;
                     let pre_sheet = msg.stylesheet;
                     match css_res {
@@ -1897,6 +1990,21 @@ impl Tab {
                         }
                     }
                 }
+                (NetResourceKind::SvgSprite, result) => match result {
+                    Ok(resp) => {
+                        self.record_net_log(&msg.req_method, &resp);
+                        if resp.status == 200 && resp.final_url.same_origin(&self.url)
+                            && resp.content_type().is_some_and(|v| {
+                                v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
+                            })
+                            && self.svg_sprites.insert(&msg.req_url, &resp.body)
+                        {
+                            self.svg_cache.clear();
+                            self.needs_repaint = true;
+                        }
+                    }
+                    Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
+                },
                 (NetResourceKind::Image { raw_src }, img_res) => {
                     match img_res {
                         Ok(resp) => {
@@ -1993,15 +2101,9 @@ impl Tab {
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.dirty_generation;
             let js_start = std::time::Instant::now();
-            // Light pages tick JS on every frame loop. Pages whose timer/RAF
-            // callbacks themselves take milliseconds get a frame-proportional
-            // backoff (up to 400 ms), and skip JS ticks entirely while a wheel
-            // scroll gesture is active, so scroll input never queues behind a
-            // saturated JS loop.
+            // Only throttle heavy handlers during a wheel gesture. Outside
+            // gestures, blocking scripts and hydration keep their normal pace.
             let heavy_js = self.last_js_tick_cost >= std::time::Duration::from_millis(4);
-            // Only space out heavy JS ticks while a wheel scroll gesture is
-            // active; during page load/hydration tasks must run back-to-back
-            // (otherwise React hydration races lazy chunks and mismatches).
             let js_gap = if heavy_js && recent_scroll {
                 (self.last_js_tick_cost * 3).clamp(
                     std::time::Duration::from_millis(16),
@@ -2010,30 +2112,25 @@ impl Tab {
             } else {
                 std::time::Duration::ZERO
             };
-            let media_only = self.deferred_tick_work && playing_media && self.layout.is_some();
-            let js_due = media_only
-                || (!(recent_scroll && heavy_js)
-                    && self
-                        .last_js_tick_at
-                        .is_none_or(|t| js_start.duration_since(t) >= js_gap));
-            let js_ran = if !js_due {
-                false
-            } else if media_only {
-                // Network/script budget already hit while video is playing: only tick media
-                // on this slice so the next video frame presents on time; timers resume next tick.
-                let ran = js.tick_media_only();
-                let cost = js_start.elapsed();
+            // Never let a steady stream of completed downloads starve the
+            // script tasks responsible for fetching the next media segment.
+            let media_due = playing_media && self.last_full_js_tick_at.is_none_or(|last| {
+                js_start.duration_since(last) >= std::time::Duration::from_millis(48)
+            });
+            let timer_due = media_due || self.last_js_tick_at.is_none_or(|last| {
+                js_start.duration_since(last) >= js_gap
+            });
+            if playing_media && self.layout.is_some()
+                && !media_due && (self.deferred_tick_work || !timer_due)
+            {
+                js.tick_media_only();
+            } else if timer_due {
+                self.last_full_js_tick_at = Some(js_start);
+                self.frames.with_children(js, JsRuntime::tick_timers_and_raf);
                 self.last_js_tick_at = Some(std::time::Instant::now());
-                self.last_js_tick_cost = cost;
-                ran
-            } else {
-                self.last_full_js_tick_at = Some(tick_start);
-                let ran = js.tick_timers_and_raf();
-                let cost = js_start.elapsed();
-                self.last_js_tick_at = Some(std::time::Instant::now());
-                self.last_js_tick_cost = cost;
-                ran
-            };
+                self.last_js_tick_cost = js_start.elapsed();
+            }
+            let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
             let dirty_media = js.take_dirty_media_nodes();
             let fs_changed = js.doc.fullscreen.len() != old_fs_len;
@@ -2043,7 +2140,7 @@ impl Tab {
                 || js.doc.dirty_generation != before_dirty_gen
                 || js.pending_scroll.is_some()
                 || !js.view.pending_elements.is_empty()
-                || (js_ran && !js.doc.canvas_surfaces.is_empty());
+                || canvas_changed;
             let defer_hydration_dom = js.dom_mutated
                 && !fs_changed
                 && !js.focus_changed
@@ -2058,6 +2155,7 @@ impl Tab {
                 && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node);
             if !dirty_media.is_empty()
                 && !was_dirty
+                && !canvas_changed
                 && !anim_changed
                 && (!js.dom_mutated || (defer_hydration_dom && overlay_video_only))
                 && !js.focus_changed
@@ -2077,7 +2175,8 @@ impl Tab {
                 self.needs_repaint = true;
             }
             self.net_logs.extend(js.transfers.drain(..).map(|r| NetLogEntry {
-                method: r.method, url: r.url, status: r.status, from_cache: false,
+                method: r.method, url: r.url, status: r.status, from_cache: r.from_cache,
+                encoded_body_size: r.encoded_body_size, transfer_size: r.transfer_size,
                 content_type: r.content_type, size_bytes: r.size_bytes, duration_ms: r.duration_ms,
             }));
             for (&fnid, full_url) in &js.loaded_frame_urls {
@@ -2119,9 +2218,9 @@ impl Tab {
                 }
             }
             for id in std::mem::take(&mut js.view.pending_elements) {
-                let next = js.view.offsets.get(&id).copied().unwrap_or_default();
-                if (self.elem_scroll_y.get(&id).copied().unwrap_or_default() - next).abs() > 0.01 {
-                    self.elem_scroll_y.insert(id, next);
+                let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
+                let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
+                if moved_x || moved_y {
                     self.pointer.defer_retest(std::time::Duration::from_millis(200));
                     self.video_only_nodes.clear();
                     self.needs_repaint = true;
@@ -2187,13 +2286,21 @@ impl Tab {
     /// applies state changed synchronously by `scroll` listeners (without running
     /// page timers/rAF/network tasks) and keeps media presentation alive, so
     /// wheel input is never queued behind heavy page JavaScript.
-    pub(super) fn tick_input(&mut self, _storage: &mut BrowserStorage) -> TabAction {
+    pub(super) fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
         if self.worker.is_some() {
             return TabAction::None;
         }
         self.deferred_tick_work = false;
         let mut action = TabAction::None;
         let playing_media = self.has_playing_media();
+        // A continuous stream of wheel events must still allow network
+        // completions, timers and MediaSource appends to make progress.
+        let max_gap = if playing_media { 48 } else { 120 };
+        if self.last_full_js_tick_at.is_none_or(|last| {
+            last.elapsed() >= std::time::Duration::from_millis(max_gap)
+        }) && (playing_media || self.is_loading() || self.js.as_ref().is_some_and(|js| js.has_pending_requests())) {
+            return self.tick(storage);
+        }
         let mut bump_epoch = false;
         let mut title_changed = false;
         let mut js_scroll = None;
@@ -2224,6 +2331,11 @@ impl Tab {
                     self.needs_repaint = true;
                 }
             }
+            if std::mem::take(&mut js.canvas_dirty) {
+                self.video_only_nodes.clear();
+                self.needs_repaint = true;
+                bump_epoch = true;
+            }
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
@@ -2249,9 +2361,9 @@ impl Tab {
                 }
             }
             for id in std::mem::take(&mut js.view.pending_elements) {
-                let next = js.view.offsets.get(&id).copied().unwrap_or_default();
-                if (self.elem_scroll_y.get(&id).copied().unwrap_or_default() - next).abs() > 0.01 {
-                    self.elem_scroll_y.insert(id, next);
+                let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
+                let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
+                if moved_x || moved_y {
                     self.pointer.defer_retest(std::time::Duration::from_millis(200));
                     self.video_only_nodes.clear();
                     bump_epoch = true;
@@ -2299,6 +2411,8 @@ impl Tab {
                 .unwrap_or("unknown")
                 .to_owned(),
             size_bytes: resp.body.len(),
+            encoded_body_size: resp.encoded_body_size,
+            transfer_size: resp.transfer_size(),
             duration_ms: resp.duration_ms,
         });
     }
@@ -2314,6 +2428,8 @@ impl Tab {
             from_cache: false,
             content_type: err.to_owned(),
             size_bytes: 0,
+            encoded_body_size: 0,
+            transfer_size: 0,
             duration_ms: 0,
         });
         if let Some(js) = &mut self.js
@@ -2407,7 +2523,7 @@ impl Tab {
             }));
         }
         js.acknowledge_animation();
-        view::publish(js, tree, &self.styles, &mut self.elem_scroll_y);
+        view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.layout = Some(Rc::clone(tree));
         self.bump_paint_epoch();
         true
@@ -2428,14 +2544,19 @@ impl Tab {
             || old.text_shadow != new.text_shadow
             || old.fill != new.fill
             || old.stroke != new.stroke
+            || old.vector != new.vector
             || old.cursor_pointer != new.cursor_pointer
             || old.cursor != new.cursor
             || old.outline_none != new.outline_none
+            || old.outline_visible != new.outline_visible
+            || old.outline_width != new.outline_width
+            || old.outline_color != new.outline_color
+            || old.outline_offset != new.outline_offset
             || old.pointer_events_none != new.pointer_events_none
             || old.background_clip_text != new.background_clip_text
             || old.background_image_url != new.background_image_url
             || old.background_layers.len() != new.background_layers.len()
-            || old.background_no_repeat != new.background_no_repeat
+            || old.background_pattern != new.background_pattern
             || old.background_fixed != new.background_fixed
             || old.background_size != new.background_size
             || old.background_pos_x != new.background_pos_x
@@ -2459,7 +2580,7 @@ impl Tab {
             return true;
         }
         for (a, b) in old.background_layers.iter().zip(&new.background_layers) {
-            if a.no_repeat != b.no_repeat
+            if a.pattern != b.pattern
                 || a.fixed != b.fixed
                 || a.size != b.size
                 || a.pos_x != b.pos_x
@@ -2487,6 +2608,7 @@ impl Tab {
                 || a.offset_y != b.offset_y
                 || a.blur != b.blur
                 || a.spread != b.spread
+                || a.current_color != b.current_color
                 || a.color != b.color
                 || a.inset != b.inset
             {
@@ -2609,6 +2731,7 @@ impl Tab {
                 if old_st.color != new_st.color
                     || old_st.fill != new_st.fill
                     || old_st.stroke != new_st.stroke
+                    || old_st.vector != new_st.vector
                     || old_st.opacity != new_st.opacity
                     || old_st.dark_color_scheme != new_st.dark_color_scheme
                 {
@@ -2630,7 +2753,7 @@ impl Tab {
 
         let svg_changed = svg_affected
             && !self.svg_cache.is_empty()
-            && self.svg_cache.keys().any(|&(svg_id, _, _)| {
+            && (self.svg_cache.keys().any(|&(svg_id, _, _)| {
                 let mut cur = Some(svg_id);
                 while let Some(c) = cur {
                     if changed.contains_key(&c) {
@@ -2639,7 +2762,18 @@ impl Tab {
                     cur = js.doc.nodes.get(c.0).and_then(|n| n.parent);
                 }
                 false
-            });
+            }) || changed.keys().any(|&id| {
+                // A selector can change a shape while leaving its SVG root
+                // unchanged. The cached raster is stored on the root.
+                let mut cur = js.doc.nodes.get(id.0).and_then(|n| n.parent);
+                while let Some(node) = cur {
+                    if js.doc.as_element(node).is_some_and(|el| el.tag_name == "svg") {
+                        return true;
+                    }
+                    cur = js.doc.nodes.get(node.0).and_then(|n| n.parent);
+                }
+                false
+            }));
         // Localized hover repaint eligibility: avoid clearing `retained_scroll_bufs`
         // (and forcing a 220 ms full-page repaint on Wikipedia!) when only simple
         // paint-only nodes (e.g. `a:hover` color/underline) changed.
@@ -2718,22 +2852,23 @@ impl Tab {
 
         // Re-collect live `<style>` and `<link rel="stylesheet">` tags in exact DOM document order!
         js.view.sources.external.clone_from(&self.external_stylesheets);
-        let combined_sheets = js.view.sources.collect(&js.doc, self.js_enabled, js.csp.as_ref());
-        self.stylesheets = combined_sheets
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.clone()))
-            .collect();
-        self.has_hover_rules = Self::compute_stylesheets_use_hover(&self.stylesheets);
-        self.hover_style_dirty = false;
-        self.hover_changed_nodes.clear();
-
         let css_vp = MediaViewport {
             width: (self.viewport_w / self.zoom).max(120.0),
             height: (self.viewport_h / self.zoom).max(120.0),
             dark_mode: self.dark_mode,
             reduced_motion: js.reduced_motion,
         };
+        let combined_sheets = js.view.sources.collect_at(&js.doc, self.js_enabled, js.csp.as_ref(), css_vp);
+        if combined_sheets.len() != self.stylesheets.len()
+            || combined_sheets.iter().zip(&self.stylesheets)
+                .any(|(sheet, (_, old))| !Rc::ptr_eq(sheet, old))
+        {
+            self.stylesheets.clear();
+            self.stylesheets.extend(combined_sheets.iter().cloned().enumerate());
+            self.has_hover_rules = Self::compute_stylesheets_use_hover(&self.stylesheets);
+        }
+        self.hover_style_dirty = false;
+        self.hover_changed_nodes.clear();
 
         // SVG cache keys include size but the cascade can change on hover,
         // color-scheme changes and DOM mutations without resizing the image.
@@ -2779,15 +2914,20 @@ impl Tab {
         // and generated `content: url(...)` assets (including `::before` / `::after` and `data:`/`blob:` URIs).
         let mut pending_bg_fetches: Vec<(String, Url)> = Vec::new();
         let mut css_img_urls: Vec<String> = Vec::new();
+        let mut remember = |url: &str| {
+            if !self.fetched_bg_urls.contains(url) && !self.images.contains_key(url) {
+                css_img_urls.push(url.to_owned());
+            }
+        };
         let mut collect_style_urls = |s: &ComputedStyle| {
             for u in s.background_image_urls() {
-                css_img_urls.push(u.to_owned());
+                remember(u);
             }
             if let Some(ref u) = s.mask_image_url {
-                css_img_urls.push(u.clone());
+                remember(u);
             }
             if let Some(ref u) = s.content_url {
-                css_img_urls.push(u.clone());
+                remember(u);
             }
         };
         for st in self.styles.values() {
@@ -2908,6 +3048,7 @@ impl Tab {
         // Scan DOM for dynamically inserted `<link rel="stylesheet">`, `<img>`, `<object>`, and `<script src>` elements
         let mut pending_css_fetches = Vec::new();
         let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
+        let mut pending_sprites = Vec::new();
         let mut image_nodes = Vec::new();
         for (nid,_) in js.doc.active_elements(self.js_enabled) {
             let Some(el) = js.doc.as_element(nid) else {
@@ -2977,6 +3118,15 @@ impl Tab {
                                 pending_img_fetches.push((src.to_owned(), u));
                             }
                         }
+                    }
+                }
+                "use" if el.namespace == ferrum_html::Namespace::Svg => {
+                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
+                        && let Some(req) = images::sprite_request(
+                            &mut self.svg_sprites, el, &self.resolve_base_url, &self.url, js.csp.as_ref(),
+                        )
+                    {
+                        pending_sprites.push(req);
                     }
                 }
                 "image" if el.namespace == ferrum_html::Namespace::Svg => {
@@ -3064,7 +3214,7 @@ impl Tab {
             &mut self.styles, &combined_sheets, css_vp, Some(&self.images),
         ));
         js.acknowledge_animation();
-        view::publish(js, &tree, &self.styles, &mut self.elem_scroll_y);
+        view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.layout = Some(Rc::clone(&tree));
         self.layout = Some(tree);
         self.has_fixed_bg = self.styles.values().any(|s| {
@@ -3085,6 +3235,9 @@ impl Tab {
             self.scroll_to_fragment(&frag);
         }
         let referrer = self.url.clone();
+        for req in pending_sprites {
+            self.spawn_net_task(req, NetResourceKind::SvgSprite);
+        }
         for (order_idx, css_url, link_nid,href) in pending_css_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(css_url, &referrer),
@@ -3122,6 +3275,25 @@ impl Tab {
 
     }
 
+    fn blocks_scripts(js: &JsRuntime, id: NodeId) -> bool {
+        if js.doc.tree_root(id) != js.doc.root() {
+            return false;
+        }
+        let Some(el) = js.doc.as_element(id) else { return false };
+        if el.tag_name == "link" && !el.get_attr("rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case("stylesheet"))
+                && !rel.split_ascii_whitespace().any(|v| v.eq_ignore_ascii_case("alternate"))
+        }) {
+            return false;
+        }
+        ferrum_js::view::StyleSources::active(el, MediaViewport {
+            width: js.viewport_size.0.max(120.),
+            height: js.viewport_size.1.max(120.),
+            dark_mode: js.dark_mode,
+            reduced_motion: js.reduced_motion,
+        })
+    }
+
     /// Executes ready parser-inserted blocking & deferred `<script>` elements in strict HTML5 document order,
     /// firing `script.onload` / `script.onerror` on each and `DOMContentLoaded` + `window.load` once drained.
     fn flush_ordered_scripts(&mut self) {
@@ -3135,6 +3307,8 @@ impl Tab {
         let mut ran_any = false;
         while let Some(front) = self.ordered_scripts.front() {
             let ready = match front {
+                PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
+                    .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
                 PendingScript::Inline { .. } => true,
                 PendingScript::External { seq, .. } => self.scripts_ready.contains_key(seq),
             };
@@ -3146,6 +3320,7 @@ impl Tab {
                 break;
             }
             match self.ordered_scripts.pop_front().unwrap() {
+                PendingScript::WaitForStyles(_) => continue,
                 PendingScript::Inline {
                     nid,
                     code,
@@ -3216,6 +3391,9 @@ impl Tab {
                 ran_any = true;
             }
             while let Some(&(seq, nid)) = self.defer_scripts.front() {
+                if self.blocking_styles.iter().any(|&(_, id)| Self::blocks_scripts(js, id)) {
+                    break;
+                }
                 if js.module_is_deferred(nid) {
                     if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         self.deferred_tick_work = true;
@@ -3340,22 +3518,24 @@ impl Tab {
     pub fn clamp_scroll(&mut self) {
         let max_y = self.max_scroll_y();
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
-        self.scroll_x = self.scroll_x.max(0.0);
+        let max_x = self.js.as_ref().map_or(0., |js|
+            (js.view.content_size.0 * self.zoom - self.viewport_w).max(0.));
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
     }
 
     /// Returns `true` when `<body>` or `<html>` explicitly locks scrolling via `overflow: hidden`
     /// (e.g. while a modal dialog is open with `.EM1Mrb { overflow: hidden }`).
-    fn root_scroll_locked(&self) -> bool {
+    fn root_scroll_locked(&self, horizontal: bool) -> bool {
         let Some(js) = &self.js else {
             return false;
         };
         ferrum_layout::layout::viewport_overflow_element(&js.doc,&self.styles)
             .and_then(|n|self.styles.get(&n))
-            .is_some_and(|s|matches!(s.overflow_y,ferrum_css::style::Overflow::Hidden | ferrum_css::style::Overflow::Clip))
+            .is_some_and(|s|matches!(if horizontal { s.overflow_x } else { s.overflow_y },
+                ferrum_css::style::Overflow::Hidden | ferrum_css::style::Overflow::Clip))
     }
 
-    /// Scrolls the deepest scrollable (`overflow-y: auto | scroll`) container under
-    /// `(screen_x, screen_y)` if it can absorb `dy`; otherwise falls back to document scrolling.
+    /// Route each wheel axis to the deepest scrollport that can move on it.
     pub fn scroll_at(
         &mut self,
         vp_rect: Rect,
@@ -3369,48 +3549,56 @@ impl Tab {
             let child = self.child(id);
             let old = (child.scroll_x, child.scroll_y);
             let old_scrollers = child.elem_scroll_y.clone();
+            let old_x = child.elem_scroll_x.clone();
             child.scroll_at(vp,x,y,dx,dy);
-            if old != (child.scroll_x,child.scroll_y) || old_scrollers != child.elem_scroll_y {
+            if old != (child.scroll_x,child.scroll_y) || old_scrollers != child.elem_scroll_y
+                || old_x != child.elem_scroll_x {
                 self.needs_repaint = true;
                 return;
             }
         }
-        if dy.abs() > 0.1
-            && let Some(layout) = &self.layout
-            && let Some((cid, max_s)) = find_scrollable_container_at(
-                layout,
-                vp_rect,
-                screen_x,
-                screen_y,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&self.elem_scroll_y),
-            )
-        {
-            let cur = self.elem_scroll_y.get(&cid).copied().unwrap_or(0.0);
-            let next = (cur + dy / self.zoom.max(0.1)).clamp(0.0, max_s);
-            if (next - cur).abs() > 0.1 {
-                self.elem_scroll_y.insert(cid, next);
+        let (mut dx, mut dy) = (dx, dy);
+        if let Some(layout) = &self.layout {
+            let targets = layout.wheel_targets(
+                vp_rect, (screen_x, screen_y), (self.scroll_x, self.scroll_y), self.zoom,
+                &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }, (dx, dy),
+            );
+            let mut changed = [None, None];
+            for (axis, target) in targets.into_iter().enumerate() {
+                let Some((id, next)) = target else { continue };
+                let map = if axis == 0 {
+                    dx = 0.;
+                    &mut self.elem_scroll_x
+                } else {
+                    dy = 0.;
+                    &mut self.elem_scroll_y
+                };
+                if (map.get(&id).copied().unwrap_or_default() - next).abs() <= 0.01 {
+                    continue;
+                }
+                if next != 0. { map.insert(id, next); } else { map.remove(&id); }
+                if let Some(js) = &mut self.js {
+                    let dst = if axis == 0 { &mut js.view.offsets_x } else { &mut js.view.offsets };
+                    view::copy_scroll(dst, map, id);
+                }
+                if changed[0] != Some(id) {
+                    changed[axis] = Some(id);
+                }
+            }
+            if changed.iter().any(Option::is_some) {
                 self.pointer.defer_retest(std::time::Duration::from_millis(200));
                 self.wheel_retest_after =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
                 if let Some(js) = &mut self.js {
-                    js.view.offsets.insert(cid, next);
-                    view::notify(js, Some(cid));
+                    for id in changed.into_iter().flatten() {
+                        view::notify(js, Some(id));
+                    }
                 }
                 self.video_only_nodes.clear();
                 self.needs_repaint = true;
-                return;
-            }
-            if self
-                .styles
-                .get(&cid)
-                .is_some_and(|s| s.position == ferrum_css::Position::Fixed)
-            {
-                return;
             }
         }
+        if dx == 0. && dy == 0. { return; }
         let prev_scroll = (self.scroll_x, self.scroll_y);
         self.scroll_by(dx, dy);
         if (self.scroll_x, self.scroll_y) != prev_scroll {
@@ -3424,14 +3612,14 @@ impl Tab {
             w.post(Command::ScrollBy(dx,dy));
             return;
         }
-        if self.root_scroll_locked() {
-            return;
-        }
-        let old_y = self.scroll_y;
+        let dx = if dx != 0. && self.root_scroll_locked(true) { 0. } else { dx };
+        let dy = if dy != 0. && self.root_scroll_locked(false) { 0. } else { dy };
+        if dx == 0. && dy == 0. { return; }
+        let (old_x, old_y) = (self.scroll_x, self.scroll_y);
         self.scroll_x = (self.scroll_x + dx).max(0.0);
         self.scroll_y += dy;
         self.clamp_scroll();
-        if (self.scroll_y - old_y).abs() > 0.1 {
+        if (self.scroll_y - old_y).abs() > 0.1 || (self.scroll_x - old_x).abs() > 0.1 {
             self.pointer.defer_retest(std::time::Duration::from_millis(200));
             self.video_only_nodes.clear();
             self.needs_repaint = true;
@@ -3557,7 +3745,7 @@ impl Tab {
         let sy = self.scroll_y / scale;
         let mut union: Option<Rect> = None;
         for &nid in &self.video_only_nodes {
-            let vr = layout.node_viewport_rect(nid, sx, sy, Some(&self.elem_scroll_y))?;
+            let vr = layout.node_viewport_rect(nid, sx, sy, Some(&ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }))?;
             if vr.width <= 0.0 || vr.height <= 0.0 {
                 continue;
             }
@@ -3658,6 +3846,7 @@ impl Tab {
 
         if let (Some(js), Some(layout)) = (&mut self.js, &self.layout) {
             let doc_dirty_gen = js.doc.dirty_generation;
+            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
             let images_len = self.images.len();
             let fullscreen_len = js.doc.fullscreen.len();
             let scale = self.zoom.max(0.1);
@@ -3712,7 +3901,7 @@ impl Tab {
             if let Some(slot_idx) = slot {
                 let old_scroll_y = self.retained_scroll_bufs[slot_idx].scroll_y;
                 let raw_dy = self.scroll_y - old_scroll_y;
-                let cur_elem = elem_scroll_snapshot(&self.elem_scroll_y);
+                let cur_elem = elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y);
                 let elem_changed = cur_elem != self.retained_scroll_bufs[slot_idx].elem_scroll;
                 let dy = raw_dy.round() as i32;
                 let max_shift = (vp_h * 3) / 4;
@@ -3722,8 +3911,8 @@ impl Tab {
                 let video_matches_scroll = self.promoted_video_node.is_none_or(|nid| {
                     let sx = self.scroll_x / scale;
                     let (Some(old_vr), Some(new_vr)) = (
-                        layout.node_viewport_rect(nid, sx, old_scroll_y / scale, Some(&self.elem_scroll_y)),
-                        layout.node_viewport_rect(nid, sx, self.scroll_y / scale, Some(&self.elem_scroll_y)),
+                        layout.node_viewport_rect(nid, sx, old_scroll_y / scale, Some(&offsets)),
+                        layout.node_viewport_rect(nid, sx, self.scroll_y / scale, Some(&offsets)),
                     ) else {
                         return false;
                     };
@@ -3757,7 +3946,7 @@ impl Tab {
                     let sx = self.scroll_x / scale;
                     let sy = self.scroll_y / scale;
                     for &nid in &hover_dirty_nodes {
-                        if let Some(vr) = layout.node_viewport_rect(nid, sx, sy, None) {
+                        if let Some(vr) = layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
                             if vr.width > 0.0 && vr.height > 0.0 {
                                 push_clamped(
                                     &mut dirty_rects,
@@ -3780,7 +3969,7 @@ impl Tab {
                             .sum();
                         if dirty_area * 4 <= vp_area * 3 {
                             for dr in merged {
-                                paint_webpage_clipped(
+                                paint_with_sprites(Some(&self.svg_sprites),
                                     painter,
                                     &mut js.fonts,
                                     PaintWebpageParams {
@@ -3800,7 +3989,7 @@ impl Tab {
                                         active_match_idx: self.active_match,
                                         selection_rects: &self.sel_rects,
                                         inspected_node: self.inspected_node,
-                                        elem_scroll_y: Some(&self.elem_scroll_y),
+                                        elem_scroll_y: Some(&offsets),
                                     },
                                     Some(dr),
                                 );
@@ -3820,25 +4009,20 @@ impl Tab {
                     let mut dirty_rects: Vec<Rect> = Vec::new();
                     let mut all_resolved = true;
                     let mut changed_ids: Vec<NodeId> = Vec::new();
-                    for &(id, new_y) in &cur_elem {
-                        let old_y = self
-                            .retained_scroll_bufs[slot_idx]
-                            .elem_scroll
-                            .iter()
-                            .find(|(i, _)| *i == id)
-                            .map(|(_, v)| *v)
-                            .unwrap_or(0.0);
-                        if (new_y - old_y).abs() > 0.01 {
+                    let previous = &self.retained_scroll_bufs[slot_idx].elem_scroll;
+                    for &(id, x, y) in &cur_elem {
+                        let old = previous.binary_search_by_key(&id.0, |v| v.0.0).ok();
+                        if old.is_none_or(|i| (previous[i].1, previous[i].2) != (x, y)) {
                             changed_ids.push(id);
                         }
                     }
-                    for &(id, old_y) in &self.retained_scroll_bufs[slot_idx].elem_scroll {
-                        if old_y.abs() > 0.01 && !cur_elem.iter().any(|(i, _)| *i == id) {
+                    for &(id, _, _) in previous {
+                        if cur_elem.binary_search_by_key(&id.0, |v| v.0.0).is_err() {
                             changed_ids.push(id);
                         }
                     }
                     for &id in &changed_ids {
-                        match layout.scrollport_viewport_rect(id, sx, sy, Some(&self.elem_scroll_y)) {
+                        match layout.scrollport_viewport_rect(id, sx, sy, Some(&offsets)) {
                             Some(r) if r.width > 0.0 && r.height > 0.0 => push_clamped(
                                 &mut dirty_rects,
                                 vp_rect.x + r.x * scale,
@@ -3855,7 +4039,7 @@ impl Tab {
                     }
                     if all_resolved {
                         for &nid in &hover_dirty_nodes {
-                            match layout.node_viewport_rect(nid, sx, sy, Some(&self.elem_scroll_y)) {
+                            match layout.node_viewport_rect(nid, sx, sy, Some(&offsets)) {
                                 Some(vr) if vr.width > 0.0 && vr.height > 0.0 => push_clamped(
                                     &mut dirty_rects,
                                     vp_rect.x + vr.x * scale - 6.0,
@@ -3874,7 +4058,7 @@ impl Tab {
                     if all_resolved {
                         let merged = merge_dirty_rects(dirty_rects);
                         for dr in merged {
-                            paint_webpage_clipped(
+                            paint_with_sprites(Some(&self.svg_sprites),
                                 painter,
                                 &mut js.fonts,
                                 PaintWebpageParams {
@@ -3894,7 +4078,7 @@ impl Tab {
                                     active_match_idx: self.active_match,
                                     selection_rects: &self.sel_rects,
                                     inspected_node: self.inspected_node,
-                                    elem_scroll_y: Some(&self.elem_scroll_y),
+                                    elem_scroll_y: Some(&offsets),
                                 },
                                 Some(dr),
                             );
@@ -3903,7 +4087,7 @@ impl Tab {
                         if let Some(fs) = layout.fixed_and_sticky_viewport_rects(
                             self.scroll_x / scale,
                             self.scroll_y / scale,
-                            Some(&self.elem_scroll_y),
+                            Some(&offsets),
                         ) {
                             self.retained_scroll_bufs[slot_idx].fixed_sticky_rects = fs;
                         }
@@ -3919,7 +4103,7 @@ impl Tab {
                     && let Some(new_fs) = layout.fixed_and_sticky_viewport_rects(
                         self.scroll_x / scale,
                         self.scroll_y / scale,
-                        Some(&self.elem_scroll_y),
+                        Some(&offsets),
                     )
                 {
                     let mut dirty_rects: Vec<Rect> = Vec::with_capacity(
@@ -4015,7 +4199,7 @@ impl Tab {
                                 dy as isize,
                             );
                             for dr in merged {
-                                paint_webpage_clipped(
+                                paint_with_sprites(Some(&self.svg_sprites),
                                     painter,
                                     &mut js.fonts,
                                     PaintWebpageParams {
@@ -4035,7 +4219,7 @@ impl Tab {
                                         active_match_idx: self.active_match,
                                         selection_rects: &self.sel_rects,
                                         inspected_node: self.inspected_node,
-                                        elem_scroll_y: Some(&self.elem_scroll_y),
+                                        elem_scroll_y: Some(&offsets),
                                     },
                                     Some(dr),
                                 );
@@ -4050,7 +4234,7 @@ impl Tab {
                 }
             }
 
-            paint_webpage_clipped(
+            paint_with_sprites(Some(&self.svg_sprites),
                 painter,
                 &mut js.fonts,
                 PaintWebpageParams {
@@ -4070,7 +4254,7 @@ impl Tab {
                     active_match_idx: self.active_match,
                     selection_rects: &self.sel_rects,
                     inspected_node: self.inspected_node,
-                    elem_scroll_y: Some(&self.elem_scroll_y),
+                    elem_scroll_y: Some(&offsets),
                 },
                 effective_dirty,
             );
@@ -4087,7 +4271,7 @@ impl Tab {
                 && let Some(fs_rects) = layout.fixed_and_sticky_viewport_rects(
                     self.scroll_x / scale,
                     self.scroll_y / scale,
-                    Some(&self.elem_scroll_y),
+                    Some(&offsets),
                 )
             {
                 let entry = RetainedScrollBuf {
@@ -4112,7 +4296,7 @@ impl Tab {
                     caret_visible: eff_caret,
                     scroll_x_bits: self.scroll_x.to_bits(),
                     scroll_y: self.scroll_y,
-                    elem_scroll: elem_scroll_snapshot(&self.elem_scroll_y),
+                    elem_scroll: elem_scroll_snapshot(&self.elem_scroll_x, &self.elem_scroll_y),
                     fixed_sticky_rects: fs_rects,
                 };
                 if let Some(pos) = self
@@ -4144,6 +4328,29 @@ impl Tab {
         }
     }
 
+    // Internal controls may open a native menu, never change preferences.
+    // This path is reached only from a real click or key press. In particular
+    // a link, script, history entry or URL fragment cannot activate a setting.
+    fn request_preferences(&mut self, node: NodeId) -> bool {
+        if self.url.scheme != "about" || self.url.opaque.as_deref() != Some("settings")
+            || self.frames.context.is_some()
+        {
+            return false;
+        }
+        let Some(doc) = self.doc() else { return false };
+        let target = doc.as_element(node).or_else(|| {
+            doc.nodes.get(node.0)?.parent.and_then(|id| doc.as_element(id))
+        });
+        if !target.is_some_and(|el| el.tag_name == "button"
+            && el.get_attr("id") == Some("edit-preferences") && !el.disabled)
+        {
+            return false;
+        }
+        self.preferences_request = self.preferences_request.wrapping_add(1);
+        self.preferences_pending = true;
+        true
+    }
+
     // --- Webpage Mouse & Keyboard Interaction ---
 
     pub fn hit_test(&self, vp_rect: Rect, screen_x: f32, screen_y: f32) -> Option<HitResult> {
@@ -4161,7 +4368,7 @@ impl Tab {
             self.scroll_x,
             self.scroll_y,
             self.zoom,
-            Some(&self.elem_scroll_y),
+            Some(&ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }),
         )
     }
 
@@ -4323,9 +4530,12 @@ impl Tab {
                 MouseButton::Right => 2,
             };
             js.view.sources.interaction.active = self.interaction.active;
+            let target = hit.as_ref().map(|h| h.node).or_else(|| {
+                if button == MouseButton::Right { js.doc.document_element() } else { None }
+            });
             let pointer_cancelled = dispatch_dom_event(
                 js,
-                hit.as_ref().map(|h| h.node),
+                target,
                 DomEventInit {
                     event_type: if start {"pointerdown"} else {"pointermove"}.into(),
                     client_x,
@@ -4345,7 +4555,7 @@ impl Tab {
             if start { self.pointer.suppress_mouse = pointer_cancelled; }
             let mouse_cancelled = self.pointer.suppress_mouse || dispatch_dom_event(
                 js,
-                hit.as_ref().map(|h| h.node),
+                target,
                 DomEventInit {
                     event_type: String::from("mousedown"),
                     client_x,
@@ -4406,18 +4616,39 @@ impl Tab {
         mods: Modifiers,
         storage: &mut BrowserStorage,
     ) -> TabAction {
+        self.release_mouse(vp_rect, button, sx, sy, mods, storage, None)
+    }
+
+    pub(crate) fn release_mouse(
+        &mut self,
+        vp_rect: Rect,
+        button: MouseButton,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+        storage: &mut BrowserStorage,
+        menu: Option<u64>,
+    ) -> TabAction {
         if let Some(w) = &self.worker {
             if button==MouseButton::Left && w.retry_hit(vp_rect,sx,sy){
                 self.reload(storage);
                 return TabAction::TitleOrUrlChanged;
             }
-            w.post(Command::MouseUp(vp_rect,button,sx,sy,mods));
+            w.post(Command::MouseUp(vp_rect,button,sx,sy,mods,menu));
             return TabAction::None;
         }
         if let Some(id) = self.frames.pressed.take() {
             self.needs_repaint = true;
             if let Some((hit, vp, x, y)) = self.frame_at(vp_rect, sx, sy) && hit == id {
-                let action = self.in_frame(id, |child| child.handle_mouse_up(vp,button,x,y,mods,storage));
+                let (action, reply) = self.in_frame(id, |child| {
+                    let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
+                    (action, child.context_reply.take())
+                });
+                if let Some(mut reply) = reply {
+                    // Child NodeIds have no meaning in the outer inspector.
+                    reply.node = Some(id.0);
+                    self.context_reply = Some(reply);
+                }
                 if let TabAction::OpenNewTab(url) = action
                     && matches!(url.scheme.as_str(), "http" | "https")
                 {
@@ -4452,6 +4683,8 @@ impl Tab {
 
         let mut default_prevented = !pressed || (button == MouseButton::Left
             && active != hit.as_ref().map(|h| h.node));
+        let right_click = pressed && button == MouseButton::Right && vp_rect.contains(sx, sy);
+        let mut allow_menu = right_click;
 
         if let Some(js) = &mut self.js {
             let client_x = (sx - vp_rect.x) / self.zoom;
@@ -4462,7 +4695,9 @@ impl Tab {
                 MouseButton::Right => 2,
             };
             js.view.sources.interaction.active = self.interaction.active;
-            let target = hit.as_ref().map(|h| h.node);
+            let target = hit.as_ref().map(|h| h.node).or_else(|| {
+                if right_click { js.doc.document_element() } else { None }
+            });
             let ox = hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x);
             let oy = hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y);
 
@@ -4504,6 +4739,27 @@ impl Tab {
                     ..Default::default()
                 },
             );
+
+            // On Windows the context menu follows mouseup. It is cancelled
+            // independently of the mouse compatibility events. A right
+            // click grants no media, clipboard or fullscreen activation.
+            if right_click {
+                allow_menu = !dispatch_dom_event(js, target, DomEventInit {
+                    event_type: "contextmenu".into(),
+                    client_x,
+                    client_y,
+                    offset_x: ox,
+                    offset_y: oy,
+                    button: 2,
+                    buttons: self.mouse_buttons_mask,
+                    ctrl_key: mods.ctrl,
+                    shift_key: mods.shift,
+                    alt_key: mods.alt,
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                }) && js.pending_navigation.is_none() && js.pending_form.is_none();
+            }
 
             if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty()
                 && let Some(id) = target
@@ -4550,6 +4806,17 @@ impl Tab {
             self.needs_repaint = true;
         }
 
+        if let Some(serial) = menu && button == MouseButton::Right {
+            self.context_reply = Some(ContextReply {
+                serial,
+                allowed: allow_menu,
+                node: hit.as_ref().map(|h| h.node.0),
+                link: hit.as_ref().and_then(|h| h.link_href.as_deref())
+                    .and_then(|href| self.resolve_base_url.join(href).ok())
+                    .map(|u| u.to_string())
+                    .filter(|s| s.len() <= 64 * 1024),
+            });
+        }
         if default_prevented || !self.selected_text.is_empty() {
             return TabAction::None;
         }
@@ -4568,6 +4835,9 @@ impl Tab {
         }
 
         if button == MouseButton::Left {
+            if self.request_preferences(h.node) {
+                return TabAction::None;
+            }
             if let Some(href) = &h.link_href
                 && let Ok(target_url) = self.resolve_base_url.join(href)
                 && self.url.allows_navigation_to(&target_url)
@@ -4998,6 +5268,39 @@ mod scroll_blit_tests {
     use super::*;
 
     #[test]
+    fn canvas_paints_only_when_pixels_change_and_does_not_require_layout() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("about:blank").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 420., 320.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body style='margin:0'><canvas id=c width=50 height=40></canvas>".into(),
+            None, None, &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(420, 320);
+        let view = Rect { x: 0., y: 0., width: 420., height: 320. };
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, view, false);
+        let layout = Rc::clone(tab.layout.as_ref().unwrap());
+        tab.needs_repaint = false;
+        tab.js.as_mut().unwrap().eval_script(
+            "var counter=0;requestAnimationFrame(()=>counter++);"
+        ).unwrap();
+        tab.tick(&mut storage);
+        assert!(!tab.needs_repaint, "an unrelated callback repainted the canvas");
+        tab.js.as_mut().unwrap().eval_script(
+            "var ctx=document.getElementById('c').getContext('2d'); requestAnimationFrame(()=>{ctx.fillStyle='#ff0000';ctx.fillRect(0,0,50,40)});"
+        ).unwrap();
+        tab.tick(&mut storage);
+        assert!(tab.needs_repaint);
+        assert!(!tab.needs_style_and_layout);
+        tab.paint(&mut painter, &mut fonts, view, false);
+        assert!(Rc::ptr_eq(&layout, tab.layout.as_ref().unwrap()));
+        assert_eq!(painter.pixels[420*15 + 20] & 0xffffff, 0xff0000);
+    }
+
+    #[test]
     fn scroll_blit_with_fixed_and_sticky_overlays_matches_full_paint_exactly() {
         let mut html = String::from(
             "<!doctype html><html><head><style>\
@@ -5167,6 +5470,52 @@ mod scroll_blit_tests {
                 "expected retained scroll-blit hit at step {step}"
             );
             assert_eq!(fast_p.pixels, ref_p.pixels, "filtered fixed header scroll-blit mismatch at step {step}");
+        }
+    }
+
+    #[test]
+    fn horizontal_and_diagonal_inner_scroll_match_full_paint_at_zoom() {
+        let html = r#"<!doctype html><style>
+            html,body{margin:0;background:#ffeedd}
+            #sc{width:180px;height:120px;margin:20px;border:3px solid #071223;
+                border-radius:13px;overflow:auto;position:relative}
+            #lane{width:520px;height:260px;background:linear-gradient(70deg,#203344,#cb4040)}
+            #sticky{position:sticky;left:0;top:0;width:36px;height:28px;background:#00dd44}
+            #tile{position:absolute;left:230px;top:35px;width:70px;height:48px;background:#0044ff}
+            </style><div id=sc><div id=lane><div id=sticky></div><div id=tile></div></div></div>
+            <div style="height:1200px"></div>"#;
+        for zoom in [1., 1.5, 2.] {
+            let mut storage = BrowserStorage::in_memory();
+            let url = Url::parse("https://example.test/horizontal-scroll").unwrap();
+            let vp = Rect { x: 0., y: 0., width: 520., height: 400. };
+            let mut create = |id| {
+                let mut tab = Tab::empty(id, url.clone(), HttpClient::new(), &storage, vp.width, vp.height);
+                tab.install_html_document(url.clone(), html.into(), None, None, &mut storage);
+                tab.set_zoom(zoom);
+                tab
+            };
+            let mut fast = create(52);
+            let mut full = create(53);
+            let mut retained = Painter::new(520, 400);
+            let mut reference = Painter::new(520, 400);
+            let mut fonts = FontSystem::new();
+            fast.paint(&mut retained, &mut fonts, vp, false);
+            full.paint(&mut reference, &mut fonts, vp, false);
+            let sc = fast.doc().unwrap().get_element_by_id("sc").unwrap();
+            let hits = fast.scroll_blit_hits;
+            for (i, (dx, dy, left)) in [(84., 0., 84.), (36., 20., 120.), (-120., -20., 0.)]
+                .into_iter().enumerate()
+            {
+                for tab in [&mut fast, &mut full] {
+                    tab.scroll_at(vp, 90. * zoom, 60. * zoom, dx * zoom, dy * zoom);
+                }
+                assert_eq!(fast.elem_scroll_x.get(&sc).copied().unwrap_or(0.), left);
+                fast.paint(&mut retained, &mut fonts, vp, false);
+                full.bump_paint_epoch();
+                full.paint(&mut reference, &mut fonts, vp, false);
+                assert!(retained.pixels == reference.pixels, "clipped paint diverged at zoom {zoom}, step {i}");
+                assert_eq!(fast.scroll_blit_hits, hits + i as u64 + 1, "zoom {zoom}, step {i}");
+            }
         }
     }
 
