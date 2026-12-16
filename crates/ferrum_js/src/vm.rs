@@ -6,6 +6,7 @@ mod coroutine;
 pub use coroutine::generator::State as GeneratorState;
 mod json;
 mod objects;
+mod object_literal;
 mod intrinsics;
 mod iteration;
 pub(crate) use iteration::Cursor as AsyncCursor;
@@ -189,6 +190,7 @@ pub struct JsRuntime {
     pub images: HashMap<String, ImageResource>,
     pub(crate) image_tasks: crate::images::ImageTasks,
     pub view: crate::view::View,
+    pub(crate) dom_queries: crate::web_apis::selectors::Cache,
     /// True while the embedder is handling active user input (scroll/wheel);
     /// idle callbacks yield until the input burst settles.
     pub suppress_idle: bool,
@@ -219,6 +221,7 @@ pub struct JsRuntime {
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
     pub ranges: Vec<crate::dom_traversal_range::RangeState>,
     pub(crate) canvas_contexts: FxHashMap<NodeId, (ObjId, &'static str)>,
+    pub(crate) canvas_updates: crate::web_apis::bitmap::CanvasUpdates,
     pub canvas2d_map: HashMap<NodeId, Canvas2dContext>,
     pub webgl_map: HashMap<NodeId, WebGlContext>,
     modules: modules::ModuleMap,
@@ -239,6 +242,7 @@ pub struct JsRuntime {
 
     microtasks: VecDeque<Job>,
     draining: bool,
+    pub(crate) checkpoint_pending: bool,
     cleanups: VecDeque<ObjId>,
     pub timers: std::collections::BTreeMap<u32,TimerTask>,
     pub raf_queue: std::collections::BTreeMap<u32,ObjId>,
@@ -279,6 +283,8 @@ pub struct JsRuntime {
     pub pending_scroll: Option<(f32, f32)>,
     pub alerts: Vec<String>,
     pub dom_mutated: bool,
+    /// A connected canvas bitmap changed without changing CSS or box geometry.
+    pub canvas_dirty: bool,
     pub focused_node: Option<NodeId>,
     pub focus_changed: bool,
     pub dark_mode: bool,
@@ -304,6 +310,7 @@ pub struct JsRuntime {
     allocs_since_gc: usize,
     runtime_id: u16,
     shape_transitions: FxHashMap<(u32, JsString), u32>,
+    literal_cache: object_literal::Cache,
     next_shape_id: u32,
     gc_obj_marked: Vec<bool>,
     gc_env_marked: Vec<bool>,
@@ -333,7 +340,7 @@ enum IdentCacheEntry {
 
 enum IdentAssign {
     With(ObjId),
-    Import,
+    Import(EnvId),
     Binding {
         env: EnvId,
         idx: Option<usize>,
@@ -506,6 +513,7 @@ impl JsRuntime {
             images: HashMap::new(),
             image_tasks: Default::default(),
             view: crate::view::View::default(),
+            dom_queries: Default::default(),
             suppress_idle: false,
             hot_loops: std::collections::HashSet::new(),
             node_bounds: HashMap::new(),
@@ -533,6 +541,7 @@ impl JsRuntime {
             tree_walkers: Vec::new(),
             ranges: Vec::new(),
             canvas_contexts: fx_hash_map(),
+            canvas_updates: Default::default(),
             canvas2d_map: HashMap::new(),
             webgl_map: HashMap::new(),
             modules: modules::ModuleMap::default(),
@@ -551,6 +560,7 @@ impl JsRuntime {
             win_listeners: fx_hash_map(),
             microtasks: VecDeque::new(),
             draining: false,
+            checkpoint_pending: false,
             cleanups: VecDeque::new(),
             timers: Default::default(),
             raf_queue: Default::default(),
@@ -587,6 +597,7 @@ impl JsRuntime {
             pending_scroll: None,
             alerts: Vec::new(),
             dom_mutated: false,
+            canvas_dirty: false,
             focused_node: None,
             focus_changed: false,
             dark_mode: false,
@@ -607,6 +618,7 @@ impl JsRuntime {
             allocs_since_gc: 0,
             runtime_id: alloc_runtime_id(),
             shape_transitions: fx_hash_map(),
+            literal_cache: object_literal::Cache::default(),
             next_shape_id: 2,
             gc_obj_marked: Vec::new(),
             gc_env_marked: Vec::new(),
@@ -735,6 +747,7 @@ impl JsRuntime {
         let strict=parent.is_some_and(|id|self.envs[id.0].strict);
         let tail_calls=!is_function_scope && parent.is_some_and(|id|self.envs[id.0].tail_calls);
         let with_active=parent.is_some_and(|id|self.envs[id.0].with_object||self.envs[id.0].with_active);
+        let may_eval=parent.is_some_and(|id|self.envs[id.0].may_eval);
         let slot=if let Some(slot)=self.free_envs.pop(){
             let env=&mut self.envs[slot];
             env.parent=parent;
@@ -742,6 +755,7 @@ impl JsRuntime {
             env.strict=strict;
             env.with_object=false;
             env.with_active=with_active;
+            env.may_eval=may_eval;
             env.parameters=false;
             env.catch_parameter=false;
             env.resources=None;
@@ -755,7 +769,7 @@ impl JsRuntime {
             if slot>=65536 && slot==self.envs.capacity() {
                 self.envs.reserve_exact(slot/4);
             }
-            self.envs.push(LexEnv{parent,is_function_scope,bindings:Slots::default(),strict,with_object:false,with_active,parameters:false,catch_parameter:false,resources:None,tail_calls,generation:0,live:true});
+            self.envs.push(LexEnv{parent,is_function_scope,bindings:Slots::default(),strict,with_object:false,with_active,may_eval,parameters:false,catch_parameter:false,resources:None,tail_calls,generation:0,live:true});
             self.retained_scopes.push(false);
             slot
         };
@@ -826,12 +840,38 @@ impl JsRuntime {
         next
     }
 
+    pub(crate) fn trace_dom_nodes(&self, kind: &ObjectKind, mut visit: impl FnMut(NodeId)) {
+        match kind {
+            ObjectKind::DomNode(node) | ObjectKind::DomStyle(node)
+            | ObjectKind::DomClassList(node) | ObjectKind::Dataset(node)
+            | ObjectKind::NamedNodeMap(node) | ObjectKind::ValidityState(node)
+            | ObjectKind::Attribute(Some(node), _, _) | ObjectKind::ResolvedStyle(node, _) => {
+                visit(*node);
+            }
+            ObjectKind::NodeCollection(collection) => collection.trace_nodes(visit),
+            ObjectKind::DomRange(index) => {
+                if let Some(range) = self.ranges.get(*index) {
+                    visit(range.start_container);
+                    visit(range.end_container);
+                }
+            }
+            ObjectKind::TreeWalker(index) => {
+                if let Some(walker) = self.tree_walkers.get(*index) {
+                    visit(walker.root);
+                    visit(walker.current_node);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Runs a complete Mark-and-Sweep Garbage Collection cycle when at top-level (`call_depth == 0`),
     /// reclaiming dead closures, temporary arrays, TypedArrays, and frames into reusable slot freelists.
     pub fn collect_garbage(&mut self) {
         if self.call_depth > 0 {
             return;
         }
+        let sample = ferrum_media::trace_start().map(|_| (Instant::now(), self.gc_live_counts()));
         // Identifier cache entries hold raw JsVal snapshots; dropping them
         // avoids keeping freed/reused heap slots reachable across a sweep.
         self.ident_cache.clear();
@@ -859,6 +899,30 @@ impl JsRuntime {
             if id.0 < marked.len() && !marked[id.0] {
                 marked[id.0] = true;
                 work.push(id);
+            }
+        };
+        // A reference to any part of a detached tree makes the other
+        // wrappers observable through navigation, ranges and static lists.
+        // Visit each such tree only once, without rooting unrelated removals.
+        let mut detached = std::collections::HashSet::new();
+        let mut mark_tree = |id: NodeId, marked: &mut [bool], work: &mut Vec<ObjId>| {
+            let Some(start) = self.doc.get(id) else { return };
+            for root in [self.doc.host_including_root(id), start.owner_doc] {
+                if root == self.doc.root() || !detached.insert(root) {
+                    continue;
+                }
+                let mut nodes = self.doc.including_shadow(root);
+                let mut i = 0;
+                while i < nodes.len() {
+                    let node = nodes[i];
+                    if let Some(&wrapper) = self.dom_wrappers.get(&node) {
+                        mark_obj(wrapper, marked, work);
+                    }
+                    if let Some(content) = self.doc.template_contents(node) {
+                        nodes.extend(self.doc.including_shadow(content));
+                    }
+                    i += 1;
+                }
             }
         };
 
@@ -906,13 +970,22 @@ impl JsRuntime {
         for root in self.requests.roots().chain(self.image_tasks.roots()).chain(self.media.roots()).chain(self.fullscreen.completions.iter().map(|p|p.0)).chain(self.custom.roots()).chain(self.queries.roots(self)) {
             mark_obj(root, &mut obj_marked, &mut obj_work);
         }
-        // Only wrappers of connected nodes are implicit roots: detached-node
-        // wrappers stay alive solely when JavaScript still references them, so
-        // removed DOM subtrees no longer pin their expando properties/listeners.
+        // Connected trees own their wrappers, including template contents.
+        // Detached subtrees need a live reference here or in the embedding VM.
+        let mut has_detached = false;
         for (&nid, &w) in &self.dom_wrappers {
-            if crate::web_apis::is_connected_to_main_doc(&self.doc, nid) {
+            if self.doc.host_including_root(nid) == self.doc.root()
+                || crate::frames::live::connected(self, nid)
+            {
                 mark_obj(w, &mut obj_marked, &mut obj_work);
+            } else {
+                has_detached = true;
             }
+        }
+        if has_detached {
+            crate::frames::live::trace_parent_nodes(self, |node| {
+                mark_tree(node, &mut obj_marked, &mut obj_work);
+            });
         }
         for &w in self.canvas_contexts.values().map(|(id,_)| id)
             .chain(self.style_sheets.values())
@@ -920,6 +993,9 @@ impl JsRuntime {
         {
             mark_obj(w, &mut obj_marked, &mut obj_work);
         }
+        crate::frames::live::trace_functions(&mut self.frames, |id| {
+            mark_obj(id, &mut obj_marked, &mut obj_work);
+        });
         for read in &self.reads { mark_obj(read.id, &mut obj_marked, &mut obj_work); }
         for id in self.web_storage.roots() {mark_obj(id,&mut obj_marked,&mut obj_work);}
         self.trace_waiters(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
@@ -962,6 +1038,9 @@ impl JsRuntime {
         for index in self.doc.mutations.roots() {
             mark_obj(ObjId::new(index), &mut obj_marked, &mut obj_work);
         }
+        self.doc.mutations.trace_nodes(|node| {
+            mark_tree(node, &mut obj_marked, &mut obj_work);
+        });
         for &proto in &self.error_prototypes {
             mark_obj(proto,&mut obj_marked,&mut obj_work);
         }
@@ -998,6 +1077,21 @@ impl JsRuntime {
         edges.resize(self.heap.len(), 0u8);
         for id in self.events.owners().chain(self.trusted.owners()).chain(self.classes.owners()).chain(self.media.owners()).chain(self.continuations.keys().copied()).chain(self.async_arrays.keys().copied()).chain(self.requests.targets.keys().copied()) {
             edges[id.0] |= EXTERNAL;
+        }
+        // Cached DOM views are observable through their owner even without
+        // a separate reference in JS. Treat the owner as their weak key so
+        // retaining element.children does not pin unrelated removed trees.
+        for (&node, &view) in self.attribute_maps.iter()
+            .chain(self.attributes.iter().map(|((n, _), v)| (n, v)))
+            .chain(self.dom_collections.iter().map(|((n, _), v)| (n, v)))
+        {
+            let Some(&owner) = self.dom_wrappers.get(&node) else { continue };
+            if obj_marked[owner.0] {
+                mark_obj(view, &mut obj_marked, &mut obj_work);
+            } else {
+                edges[owner.0] |= WEAK;
+                weak_values.entry(owner).or_default().push(view);
+            }
         }
 
         // 2. Transitive closure over object graph & lexical environments
@@ -1065,6 +1159,9 @@ impl JsRuntime {
                 {
                     mark_obj(sab, &mut obj_marked, &mut obj_work);
                 }
+                self.trace_dom_nodes(&obj.kind, |node| {
+                    mark_tree(node, &mut obj_marked, &mut obj_work);
+                });
                 match &obj.kind {
                     ObjectKind::DerivedThis{owner,target,receiver,instance}=>{
                         for id in [Some(*owner),Some(*target),*receiver,*instance].into_iter().flatten(){
@@ -1223,6 +1320,7 @@ impl JsRuntime {
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);
         self.requests.targets.retain(|id,_|obj_marked[id.0]);
         self.dom_wrappers.retain(|_, id| obj_marked[id.0]);
+        crate::frames::live::sweep_functions(&mut self.frames, &obj_marked);
         self.attributes.retain(|_, id| obj_marked[id.0]);
         self.attribute_maps.retain(|_, id| obj_marked[id.0]);
         self.dom_collections.retain(|_, id| obj_marked[id.0]);
@@ -1284,6 +1382,12 @@ impl JsRuntime {
         self.gc_edges = edges;
         self.gc_obj_work = obj_work;
         self.gc_env_work = env_work;
+        if let Some((start, (objects, envs))) = sample {
+            ferrum_media::trace(format_args!(
+                "event=js_gc js_ms={:.3} duration_us={} before_objects={objects} before_envs={envs} after_objects={live_objs} after_envs={live_envs}",
+                self.now_ms(), start.elapsed().as_micros()
+            ));
+        }
     }
 
     pub fn maybe_collect_garbage(&mut self) {
@@ -1320,13 +1424,14 @@ impl JsRuntime {
             self.dom_version = self.dom_version.wrapping_add(1);
         }
         let o = &mut self.heap[obj.0];
-        if let Some(slot) = o.props.get_mut(key).filter(|slot| !slot.accessor) {
-            slot.value = val;
-            return;
-        }
-        let cur_shape = o.shape_id();
-        if cur_shape != 0 && !o.deferred_prototype && o.deferred_keys == 0 && !o.props.contains_key(key) {
-            let next_shape = self.transition_shape(cur_shape, key);
+        if let Some(slot) = o.props.get_mut(key) {
+            if !slot.accessor {
+                slot.value = val;
+                return;
+            }
+        } else if o.shape_id() != 0 && !o.deferred_prototype && o.deferred_keys == 0 {
+            let shape = o.shape_id();
+            let next_shape = self.transition_shape(shape, key);
             self.heap[obj.0].put_unique_data_shaped(key, val, next_shape);
             return;
         }
@@ -1388,6 +1493,19 @@ impl JsRuntime {
 
     pub fn throw_str(&mut self, msg: impl Into<String>) -> JsVal {
         let s = msg.into();
+        if ferrum_media::trace_start().is_some() {
+            // Keep diagnostic output independent of script-controlled error
+            // strings. This counts VM exceptions including those caught by JS.
+            let category = match s.split(':').next() {
+                Some(name @ ("TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
+                    | "URIError" | "EvalError" | "InvalidStateError" | "QuotaExceededError"
+                    | "NotSupportedError" | "AbortError" | "NetworkError")) => name,
+                _ => "other",
+            };
+            ferrum_media::trace(format_args!(
+                "event=js_throw js_ms={:.3} kind={category}", self.now_ms()
+            ));
+        }
         crate::errors::exception(self, &s)
     }
 
@@ -1469,8 +1587,9 @@ impl JsRuntime {
                                 return Ok(view.buffer.indexed(*kind,view.byte_offset,view.byte_length,i));
                             }
                             ObjectKind::NodeCollection(c) if o.props.is_empty() => {
-                                let c=c.clone();
-                                if let Some(v)=c.at(self,i) { return Ok(v); }
+                                if let Some(node) = c.node_at(&self.doc, i) {
+                                    return Ok(crate::web_apis::wrap_dom_node(self, node));
+                                }
                             }
                             _=>{}
                         }
@@ -1747,6 +1866,10 @@ impl JsRuntime {
     }
 
     fn run_parsed(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
+        self.with_canvas_batch(|rt| rt.run_parsed_inner(stmts, budget))
+    }
+
+    fn run_parsed_inner(&mut self, stmts: &[JsStmt], budget: usize) -> Result<JsVal, JsVal> {
         self.ident_cache.clear();
         if self.call_depth == 0 {
             self.step_budget = budget;
@@ -1776,41 +1899,73 @@ impl JsRuntime {
     /// Ticks due `setTimeout`/`setInterval` timers and `requestAnimationFrame` callbacks.
     /// Returns `true` if any JS callback ran during this tick.
     pub fn tick_timers_and_raf(&mut self) -> bool {
+        self.with_canvas_batch(Self::tick_timers_and_raf_inner)
+    }
+
+    fn tick_timers_and_raf_inner(&mut self) -> bool {
         self.begin_task();
         self.view.begin_tick();
         let now = self.now_ms();
-        let mut ran_any = crate::web_apis::drain_completed_frame_loads(self) || !self.microtasks.is_empty() || self.doc.mutations.busy();
-        if self.doc.pending_reactions(){crate::components::flush(self); ran_any=true;}
-        ran_any |= crate::fullscreen::tick(self);
-        ran_any |= crate::media_query::tick(self);
-        ran_any |= crate::events::tick(self, now);
-        ran_any |= crate::requests::drain(self);
-        ran_any |= self.tick_modules();
-
-        self.drain_microtasks();
-        ran_any |= crate::file_reader::tick(self);
-        ran_any |= self.tick_waiters();
-        ran_any |= crate::workers::tick(self);
-        ran_any |= crate::channels::tick(self);
-        ran_any |= crate::storage::tick(self);
-        ran_any |= crate::indexed::tick(self);
-        ran_any |= crate::realtime::tick(self);
-        ran_any |= crate::media::tick(self);
-        ran_any |= self.run_timers(now);
-        if self.page_visible {
-            ran_any |= crate::animations::tick(self, self.now_ms());
-            ran_any |= self.run_frame(now);
-        }
-
-        ran_any |= crate::observers::tick(self);
-        ran_any |= crate::performance::tick(self);
-        ran_any |= self.run_cleanups();
-        ran_any |= self.run_idle(now);
-        ran_any |= timers::pump_ready_tasks(self);
-        if ran_any {
+        let frame_deadline = self.frame_deadline(now);
+        // A bounded checkpoint can yield to the host for input or painting,
+        // but later tasks must not overtake its remaining Promise jobs.
+        let mut ran_any = self.checkpoint_pending;
+        if self.checkpoint_pending {
             self.drain_microtasks();
+        }
+        if !self.checkpoint_pending {
+            ran_any |= self.dispatch_ready_tasks(now, frame_deadline);
+        }
+        if ran_any {
+            if !self.checkpoint_pending {
+                self.drain_microtasks();
+            }
             self.maybe_collect_garbage();
         }
+        ran_any
+    }
+
+    fn dispatch_ready_tasks(&mut self, now: f64, frame_deadline: f64) -> bool {
+        let mut ran_any = !self.microtasks.is_empty() || self.doc.mutations.busy();
+        macro_rules! dispatch {
+            ($source:expr) => {{
+                ran_any |= $source;
+                if self.checkpoint_pending {
+                    return true;
+                }
+            }};
+        }
+        dispatch!(crate::web_apis::drain_completed_frame_loads(self));
+        if self.doc.pending_reactions(){crate::components::flush(self); ran_any=true;}
+        dispatch!(crate::fullscreen::tick(self));
+        dispatch!(crate::media_query::tick(self));
+        dispatch!(crate::events::tick(self, now));
+        dispatch!(crate::requests::drain(self));
+        dispatch!(self.tick_modules());
+
+        self.drain_microtasks();
+        if self.checkpoint_pending {
+            return true;
+        }
+        dispatch!(crate::file_reader::tick(self));
+        dispatch!(self.tick_waiters());
+        dispatch!(crate::workers::tick(self));
+        dispatch!(crate::channels::tick(self, frame_deadline));
+        dispatch!(crate::storage::tick(self));
+        dispatch!(crate::indexed::tick(self));
+        dispatch!(crate::realtime::tick(self));
+        dispatch!(crate::media::tick(self));
+        dispatch!(self.run_timers(now, frame_deadline));
+        if self.page_visible {
+            dispatch!(crate::animations::tick(self, self.now_ms()));
+            dispatch!(self.run_frame(now));
+        }
+
+        dispatch!(crate::observers::tick(self));
+        dispatch!(crate::performance::tick(self));
+        dispatch!(self.run_cleanups());
+        dispatch!(self.run_idle(now));
+        ran_any |= timers::pump_ready_tasks(self, now, frame_deadline);
         ran_any
     }
 
@@ -1866,9 +2021,16 @@ impl JsRuntime {
         self.draining = true;
         let outer = self.step_budget;
         let mut remaining = limit;
-        for _ in 0..4096 {
+        let end = if self.microtasks.is_empty() {
+            f64::INFINITY
+        } else {
+            self.frame_deadline(self.now_ms())
+        };
+        for index in 0..4096 {
             self.flush_mutations();
-            if remaining == 0 || crate::interrupt::requested() {
+            if remaining == 0 || crate::interrupt::requested()
+                || (index != 0 && end.is_finite() && self.now_ms() >= end)
+            {
                 break;
             }
             self.step_budget = limit;
@@ -1894,7 +2056,12 @@ impl JsRuntime {
         }
         self.step_budget = outer;
         self.draining = false;
-        self.indexed.deactivate();
+        // The last job in a slice may have scheduled a mutation observer.
+        self.flush_mutations();
+        self.checkpoint_pending = !self.microtasks.is_empty();
+        if !self.checkpoint_pending {
+            self.indexed.deactivate();
+        }
     }
 
     pub fn create_promise(&mut self, state: PromiseState) -> ObjId {
@@ -2074,12 +2241,9 @@ impl JsRuntime {
                 if let Some(rest_name) = rest {
                     let target=self.destination(env,rest_name,kind,this_val)?;
                     let rest_obj = self.alloc_plain_obj();
-                    for key in self.checked_keys(&val,true,true)? {
-                        if !used_keys.contains(&key) {
-                            let value=self.get_prop(&val,&key)?;
-                            self.set_prop_raw(rest_obj,&key,value);
-                        }
-                    }
+                    self.copy_data_properties(rest_obj, &val, Some(&|key| {
+                        used_keys.iter().any(|used| used == key)
+                    }))?;
                     self.put_destination(env, target, JsVal::Object(rest_obj), kind, this_val)?;
                 }
             }
@@ -2196,7 +2360,7 @@ impl JsRuntime {
         if self.has_prop_on_chain(self.global_obj, name) {
             return self.get_prop(&g, name);
         }
-        if let Some(nid) = self.doc.get_element_by_id(name) {
+        if let Some(nid) = self.dom_queries.document_id(&self.doc, name) {
             return Ok(crate::web_apis::wrap_dom_node(self, nid));
         }
         if typeof_probe{return Ok(JsVal::Undefined)}
@@ -2269,7 +2433,7 @@ impl JsRuntime {
                 return Ok(IdentAssign::With(id));
             }
             if self.modules.alias(eid, name) {
-                return Ok(IdentAssign::Import);
+                return Ok(IdentAssign::Import(eid));
             }
             if let Some((idx, _)) = self.envs[eid.0].bindings.get_with_index(name) {
                 return Ok(IdentAssign::Binding { env: eid, idx, hops, cached: false });
@@ -2295,12 +2459,20 @@ impl JsRuntime {
     ) -> Result<(), JsVal> {
         match target {
             IdentAssign::With(obj) => {
+                if !self.has_property(obj, name)? && strict {
+                    return Err(self.throw_str("ReferenceError: missing with binding"));
+                }
                 self.write_property(&JsVal::Object(obj), name, val, true, strict)
             }
-            IdentAssign::Import => {
+            IdentAssign::Import(_) => {
                 Err(self.throw_str(format!("TypeError: Assignment to import '{name}'")))
             }
             IdentAssign::Global => {
+                // A getter or the RHS can remove a configurable global after
+                // ResolveBinding. A strict write must not recreate it.
+                if strict && !self.has_prop_on_chain(self.global_obj, name) {
+                    return Err(self.throw_str(format!("ReferenceError: {name} is not defined")));
+                }
                 self.write_property(&JsVal::Object(self.global_obj), name, val, true, strict)
             }
             IdentAssign::Unresolvable => {
@@ -2812,13 +2984,29 @@ impl JsRuntime {
     // Frameworks commonly patch native prototypes and call the original
     // Web IDL accessor themselves. Looking only for own getters silently
     // bypasses overrides on Element subclasses and patched ShadowRoots.
-    fn dom_descriptor(&self, mut object: ObjId, key: &str) -> Option<&PropSlot> {
+    #[inline]
+    fn dom_descriptor(&self, object: ObjId, key: &str) -> Option<&PropSlot> {
+        self.dom_lookup(object, key).0
+    }
+
+    // A missing expando is common when a framework walks a subtree to
+    // clean up per-node data. A complete ordinary chain has already been
+    // searched; proxy and exotic prototypes still need ordinary [[Get]].
+    #[inline]
+    fn dom_lookup(&self, mut object: ObjId, key: &str) -> (Option<&PropSlot>, bool) {
+        let mut ordinary = true;
         for _ in 0..64 {
-            let obj=&self.heap[object.0];
-            if let Some(slot)=obj.props.get(key) { return Some(slot); }
-            object=obj.proto?;
+            let obj = &self.heap[object.0];
+            if let Some(slot) = obj.props.get(key) {
+                return (Some(slot), false);
+            }
+            ordinary &= matches!(obj.kind, ObjectKind::Ordinary | ObjectKind::DomNode(_));
+            let Some(next) = obj.proto else {
+                return (None, ordinary);
+            };
+            object = next;
         }
-        None
+        (None, false)
     }
 
     #[inline]
@@ -2956,28 +3144,31 @@ impl JsRuntime {
                             }
                         }
                     }
-                    if matches!(o.kind, ObjectKind::Ordinary) {
-                        let shape = o.shape_id();
-                        if shape != 0 {
-                            let cached = ic.load();
-                            if (cached >> 32) as u32 == shape
-                                && ((cached >> 16) as u16) == self.runtime_id
-                            {
-                                let idx = (cached & 0xFFFF) as usize;
-                                if let Some((k, slot)) = o.props.small_at(idx)
-                                    && &**k == key
-                                    && !slot.accessor
-                                {
-                                    return Ok(slot.value.clone());
+                    if self.ordinary_properties(oid) {
+                        // A field often keeps its position across related
+                        // shapes, including unshaped dictionaries. Treat the
+                        // slot index only as a hint. Verify today's key and
+                        // descriptor before reading today's value.
+                        let cached = ic.load();
+                        if (cached >> 16) as u16 == self.runtime_id
+                            && let Some((k, slot)) = o.props.small_at(cached as u16 as usize)
+                            && &**k == key
+                            && !slot.accessor
+                        {
+                            return Ok(slot.value.clone());
+                        }
+                        if let Some((index, slot)) = o.props.get_with_index(key) {
+                            if !slot.accessor {
+                                if let Some(i) = index.and_then(|i| u16::try_from(i).ok()) {
+                                    ic.store(o.shape_id(), self.runtime_id, i);
                                 }
-                            }
-                            if let Some(idx) = o.props.small_index(key)
-                                && let Some((_, slot)) = o.props.small_at(idx)
-                                && !slot.accessor
-                            {
-                                ic.store(shape, self.runtime_id, idx as u16);
                                 return Ok(slot.value.clone());
                             }
+                        } else {
+                            return match o.proto {
+                                Some(proto) => self.lookup_proto_prop(proto, target.clone(), key),
+                                None => Ok(JsVal::Undefined),
+                            };
                         }
                     }
                 }
@@ -3039,6 +3230,14 @@ impl JsRuntime {
         self.get_with_receiver(target,key,target)
     }
 
+    #[inline]
+    fn ordinary_properties(&self, id: ObjId) -> bool {
+        matches!(self.heap[id.0].kind, ObjectKind::Ordinary)
+            && id != self.global_obj
+            && id != self.location
+            && self.frames.proxies.get(&crate::frames::Endpoint::Parent) != Some(&id)
+    }
+
     fn get_with_receiver(&mut self,target:&JsVal,key:&str,receiver:&JsVal)->Result<JsVal,JsVal>{
         match target {
             JsVal::Undefined | JsVal::Null => {
@@ -3071,11 +3270,7 @@ impl JsRuntime {
                 let obj_id = *oid;
                 // Ultra-fast path for ordinary JS objects (90%+ of property reads):
                 // bypasses all exotic host/DOM/exotic kind checks.
-                if matches!(self.heap[obj_id.0].kind, ObjectKind::Ordinary)
-                    && obj_id != self.global_obj
-                    && obj_id != self.location
-                    && self.frames.proxies.get(&crate::frames::Endpoint::Parent) != Some(&obj_id)
-                {
+                if self.ordinary_properties(obj_id) {
                     let o = &self.heap[obj_id.0];
                     if let Some(slot) = o.props.get(key) {
                         if !slot.accessor {
@@ -3166,7 +3361,8 @@ impl JsRuntime {
                     ObjectKind::DomNode(nid) => {
                         let node_id = *nid;
                         let mut proto_data = None;
-                        if let Some(slot)=self.dom_descriptor(obj_id,key) {
+                        let (descriptor, complete_miss) = self.dom_lookup(obj_id, key);
+                        if let Some(slot) = descriptor {
                             if let Some(getter)=slot.getter() {
                                 return self.call_getter(getter, receiver.clone());
                             }
@@ -3184,6 +3380,9 @@ impl JsRuntime {
                         }
                         if let Some(value) = proto_data {
                             return Ok(value);
+                        }
+                        if complete_miss {
+                            return Ok(JsVal::Undefined);
                         }
                     }
                     ObjectKind::Dataset(nid) => {
@@ -3773,6 +3972,7 @@ impl JsRuntime {
                 }
                 let call_env = self.alloc_env(Some(closure), true);
                 self.envs[call_env.0].strict=is_strict;
+                self.envs[call_env.0].may_eval = !is_strict && ast.source.as_ref().is_none_or(|s| s.may_eval);
                 let separate = !ast.simple_params;
                 if separate {
                     // Parameter expressions see earlier bindings and a TDZ
@@ -3783,7 +3983,16 @@ impl JsRuntime {
                 if !ast.is_arrow && ast.source.as_ref().is_some_and(|s|s.needs_target) {
                     self.define_var(call_env,classes::NEW_TARGET,new_target.map_or(JsVal::Undefined,JsVal::Object),VarKind::Const);
                 }
-                if !ast.is_arrow && ast.source.as_ref().is_none_or(|s|s.needs_arguments) && !self.envs[call_env.0].bindings.contains_key("arguments") {
+                // Simple parameters are appended below without a duplicate
+                // lookup. A formal named "arguments" supplies the binding
+                // itself, including when captured by a nested arrow.
+                if !ast.is_arrow
+                    && ast.source.as_ref().is_none_or(|s| s.needs_arguments)
+                    && !self.envs[call_env.0].bindings.contains_key("arguments")
+                    && !(ast.simple_params && ast.params.iter().any(|param| {
+                        matches!(&param.pattern, BindingPattern::Ident(name) if name == "arguments")
+                    }))
+                {
                     let args_arr = self.arguments_object(fn_obj, &ast, call_env, args);
                     self.define_var(call_env, "arguments", JsVal::Object(args_arr), VarKind::Var);
                 }
@@ -3933,6 +4142,15 @@ impl JsRuntime {
                 // Var bindings are created during declaration instantiation;
                 // evaluating an initializer-less declaration has no effect
                 // (in particular, it must not recreate a deleted eval binding).
+                continue;
+            }
+            if kind == VarKind::Var && self.envs[env.0].with_active
+                && let (BindingPattern::Ident(name), Some(init)) = (pat, init_opt)
+            {
+                let binding = self.resolve_name_ref(env, name)?;
+                let value = self.binding_init(init, pat, env, this_val)?;
+                let strict = self.envs[env.0].strict;
+                binding.write(self, name, value, strict)?;
                 continue;
             }
             let val = match init_opt {
@@ -4186,6 +4404,10 @@ impl JsRuntime {
                         match &o.kind {
                             ObjectKind::Array(items) => {
                                 items.len().max(o.sparse_len as usize) as f64
+                            }
+                            ObjectKind::NodeCollection(c) if o.props.is_empty() => {
+                                // Read on each iteration: HTMLCollection is live.
+                                c.len(&self.doc) as f64
                             }
                             _ => return None,
                         }
@@ -4848,7 +5070,12 @@ impl JsRuntime {
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
         let obj = self.alloc_plain_obj();
-        self.heap[obj.0].props.reserve_small(props.len());
+        if !matches!(props.first(), Some(PropDef::Spread(_))) {
+            self.heap[obj.0].props.reserve_small(props.len());
+        }
+        if self.fill_static_literal(obj, props, env, this_val)? {
+            return Ok(JsVal::Object(obj));
+        }
         for p in props {
             match p {
                 PropDef::Prototype(expr) => {
@@ -4861,10 +5088,7 @@ impl JsRuntime {
                 }
                 PropDef::Spread(se) => {
                     let sv = self.eval_expr(se, env, this_val)?;
-                    for name in self.checked_keys(&sv, true, true)? {
-                        let value = self.get_prop(&sv, &name)?;
-                        self.set_prop_raw(obj, &name, value);
-                    }
+                    self.copy_data_properties(obj, &sv, None)?;
                 }
                 PropDef::KeyVal { key, val, kind } => {
                     let computed;
@@ -4894,23 +5118,7 @@ impl JsRuntime {
                         self.named_init(val, kstr, env, this_val)?
                     };
                     match kind {
-                        MethodKind::Method => {
-                            let o = &mut self.heap[obj.0];
-                            if let Some(slot) = o.props.get_mut(kstr)
-                                && !slot.accessor
-                            {
-                                slot.value = v;
-                            } else {
-                                let cur_shape = o.shape_id();
-                                if cur_shape != 0 && !o.props.contains_key(kstr) {
-                                    let next_shape = self.transition_shape(cur_shape, kstr);
-                                    self.heap[obj.0]
-                                        .put_unique_data_shaped(kstr, v, next_shape);
-                                } else {
-                                    self.set_prop_raw(obj, kstr, v);
-                                }
-                            }
-                        }
+                        MethodKind::Method => self.set_prop_raw(obj, kstr, v),
                         MethodKind::Getter | MethodKind::Setter => {
                             if let JsVal::Object(fn_id) = v {
                                 self.name_function(fn_id, kstr, *kind);
@@ -5034,10 +5242,11 @@ impl JsRuntime {
                 (old, next)
             }
             JsExpr::Ident(name) => {
-                let key = target as *const JsExpr as usize;
-                let old = self.lookup_ident_cached(key, env, name)?;
+                let strict = self.envs[env.0].strict;
+                let binding = self.name_ref(env, name, target)?;
+                let old = binding.read(self, name, strict)?;
                 let (old, next) = self.increment(&old, delta)?;
-                self.assign_ident_cached(key, env, name, next.clone())?;
+                binding.write(self, name, next.clone(), strict)?;
                 (old, next)
             }
             JsExpr::Member {
@@ -5381,76 +5590,82 @@ impl JsRuntime {
         // Iterative path for right-chained plain assignments (`a = b = c = ... = val`).
         if op == JsAssignOp::Assign && matches!(value, JsExpr::Assign { op: JsAssignOp::Assign, .. }) {
             enum PendingTarget<'a> {
-                Ident(&'a str, IdentAssign, Option<usize>),
+                Ident(&'a str, assignment::NameRef),
                 Member(JsVal, &'a str, &'a MemberIc),
                 Index(JsVal, JsVal),
+                Special(classes::Access),
+                Invalid,
             }
             let mut chain: Vec<PendingTarget<'_>> = Vec::new();
             let mut cur_target = target;
             let mut cur_value = value;
-            let mut supported = true;
+            let mut cur_infer = infer_name;
             loop {
                 match cur_target {
                     JsExpr::Ident(name) => {
-                        let key = cur_target as *const JsExpr as usize;
-                        let resolved = self.resolve_ident_assign(env, name, Some(key))?;
-                        chain.push(PendingTarget::Ident(name, resolved, Some(key)));
+                        let binding = self.name_ref(env, name, cur_target)?;
+                        chain.push(PendingTarget::Ident(name, binding));
+                    }
+                    expr if classes::special(expr) => {
+                        chain.push(PendingTarget::Special(self.access(expr, env, this_val)?));
                     }
                     JsExpr::Member {
                         object, prop, ic, ..
-                    } if !classes::special(cur_target) => {
+                    } => {
                         let obj = self.eval_expr(object, env, this_val)?;
                         chain.push(PendingTarget::Member(obj, prop, ic));
                     }
-                    JsExpr::Index { object, index, .. } if !classes::special(cur_target) => {
+                    JsExpr::Index { object, index, .. } => {
                         let obj = self.eval_expr(object, env, this_val)?;
                         let idx = self.eval_expr(index, env, this_val)?;
                         chain.push(PendingTarget::Index(obj, idx));
                     }
-                    _ => {
-                        supported = false;
-                        break;
+                    JsExpr::Call { .. } => {
+                        self.eval_expr(cur_target, env, this_val)?;
+                        chain.push(PendingTarget::Invalid);
                     }
+                    _ => return Err(self.throw_str("SyntaxError: Invalid assignment target")),
                 }
                 if let JsExpr::Assign {
                     op: JsAssignOp::Assign,
                     target: next_t,
                     value: next_v,
-                    ..
+                    infer_name: next_infer,
                 } = cur_value
                 {
                     self.check_budget()?;
                     cur_target = next_t;
                     cur_value = next_v;
+                    cur_infer = *next_infer;
                 } else {
                     break;
                 }
             }
-            if supported {
-                let rhs = if let Some(PendingTarget::Ident(name, ..)) = chain.last()
-                    && infer_name
-                {
-                    self.named_init(cur_value, name, env, this_val)?
-                } else {
-                    self.eval_expr(cur_value, env, this_val)?
-                };
-                let strict = self.envs[env.0].strict;
-                while let Some(pt) = chain.pop() {
-                    match pt {
-                        PendingTarget::Ident(name, resolved, key) => {
-                            self.write_ident_assign(env, name, resolved, rhs.clone(), strict, key)?;
-                        }
-                        PendingTarget::Member(obj, prop, ic) => {
-                            self.set_member_ic(&obj, prop, rhs.clone(), strict, ic)?;
-                        }
-                        PendingTarget::Index(obj, idx) => {
-                            let k = self.reference_key(&obj, idx)?;
-                            self.write_property(&obj, &k, rhs.clone(), true, strict)?;
-                        }
+            let rhs = if let Some(PendingTarget::Ident(name, _)) = chain.last() && cur_infer {
+                self.named_init(cur_value, name, env, this_val)?
+            } else {
+                self.eval_expr(cur_value, env, this_val)?
+            };
+            let strict = self.envs[env.0].strict;
+            while let Some(pt) = chain.pop() {
+                match pt {
+                    PendingTarget::Ident(name, binding) => {
+                        binding.write(self, name, rhs.clone(), strict)?;
+                    }
+                    PendingTarget::Member(obj, prop, ic) => {
+                        self.set_member_ic(&obj, prop, rhs.clone(), strict, ic)?;
+                    }
+                    PendingTarget::Index(obj, idx) => {
+                        let k = self.reference_key(&obj, idx)?;
+                        self.write_property(&obj, &k, rhs.clone(), true, strict)?;
+                    }
+                    PendingTarget::Special(access) => self.write_access(&access, rhs.clone())?,
+                    PendingTarget::Invalid => {
+                        return Err(self.throw_str("ReferenceError: invalid assignment target"));
                     }
                 }
-                return Ok(rhs);
             }
+            return Ok(rhs);
         }
 
         let skip = |v: &JsVal| match op {
@@ -5475,36 +5690,30 @@ impl JsRuntime {
                 Ok(next)
             }
             JsExpr::Ident(name) => {
-                let key = target as *const JsExpr as usize;
-                if op == JsAssignOp::Assign {
-                    let resolved = self.resolve_ident_assign(env, name, Some(key))?;
-                    let final_v = if infer_name {
+                let strict = self.envs[env.0].strict;
+                let binding = self.name_ref(env, name, target)?;
+                let final_v = if op == JsAssignOp::Assign {
+                    if infer_name {
                         self.named_init(value, name, env, this_val)?
                     } else {
                         self.eval_expr(value, env, this_val)?
-                    };
-                    self.write_ident_assign(
-                        env,
-                        name,
-                        resolved,
-                        final_v.clone(),
-                        self.envs[env.0].strict,
-                        Some(key),
-                    )?;
-                    return Ok(final_v);
-                }
-                let cur = self.lookup_ident_cached(key, env, name)?;
-                if skip(&cur) {
-                    return Ok(cur);
-                }
-                let final_v = if op == JsAssignOp::Add && matches!(cur, JsVal::Str(_)) {
-                    let rhs = self.eval_expr(value, env, this_val)?;
-                    let rhs = self.primitive(&rhs, "default")?;
-                    self.add_text(cur, rhs, Some((env, name)))?
+                    }
                 } else {
-                    self.compute_compound_assign(op, cur, value, env, this_val)?
+                    let cur = binding.read(self, name, strict)?;
+                    if skip(&cur) {
+                        return Ok(cur);
+                    }
+                    if infer_name && matches!(op, JsAssignOp::And | JsAssignOp::Or | JsAssignOp::Nullish) {
+                        self.named_init(value, name, env, this_val)?
+                    } else if op == JsAssignOp::Add && matches!(cur, JsVal::Str(_)) {
+                        let rhs = self.eval_expr(value, env, this_val)?;
+                        let rhs = self.primitive(&rhs, "default")?;
+                        self.add_text(cur, rhs, binding.local().map(|scope| (scope, name.as_str())))?
+                    } else {
+                        self.compute_compound_assign(op, cur, value, env, this_val)?
+                    }
                 };
-                self.assign_ident_cached(key, env, name, final_v.clone())?;
+                binding.write(self, name, final_v.clone(), strict)?;
                 Ok(final_v)
             }
             JsExpr::Member {
@@ -5923,6 +6132,9 @@ impl JsRuntime {
     }
 
     pub(crate) fn number_checked(&mut self, v: &JsVal) -> Result<f64, JsVal> {
+        if let JsVal::Number(n) = v {
+            return Ok(*n);
+        }
         let primitive=self.primitive(v, "number")?;
         if matches!(primitive, JsVal::BigInt(_)){
             return Err(self.throw_str("TypeError: Cannot convert a BigInt value to a number"));
@@ -6284,8 +6496,7 @@ impl JsRuntime {
         self.set_native_method(obj_ctor, "keys", |rt, _, args| {
             let target=args.first().unwrap_or(&JsVal::Undefined);
             if target.is_nullish(){return Err(rt.throw_str("TypeError: object required"))}
-            let keys=rt.checked_keys(target,true,false)?;
-            let arr = keys.into_iter().map(|k| symbols::key(&k)).collect();
+            let arr = rt.string_key_values(target, true)?;
             Ok(JsVal::Object(rt.alloc_array(arr)))
         });
         self.set_native_method(obj_ctor, "values", |rt, _, args| {
@@ -6474,7 +6685,7 @@ impl JsRuntime {
         self.set_native_method(arr_ctor, "isArray", |rt, _, args| {
             rt.array_brand(args.first().unwrap_or(&JsVal::Undefined)).map(JsVal::Bool)
         });
-        self.native_getter(arr_ctor,"@@species","get [Symbol.species]",|_,t,_|Ok(t));
+        self.native_getter(arr_ctor,"@@species","get [Symbol.species]",array::species::get_species);
         self.set_native_method(arr_ctor, "of", array::species::of);
         self.set_native_method(arr_ctor, "from", iteration::from);
         self.set_native_method(arr_ctor, "fromAsync", iteration::from_async);
@@ -6503,44 +6714,7 @@ impl JsRuntime {
         for method in ["toString", "valueOf"] {
             self.set_native_method(sp, method, |rt, this, _| primitives::unwrap(rt,this,"String"));
         }
-        self.set_native_method(sp, "toLowerCase", |rt, this, _| {
-            Ok(JsVal::str(rt.val_to_string(&this).to_lowercase()))
-        });
-        self.set_native_method(sp, "toUpperCase", |rt, this, _| {
-            Ok(JsVal::str(rt.val_to_string(&this).to_uppercase()))
-        });
-        self.set_native_method(sp, "trim", |rt, this, _| {
-            Ok(JsVal::str(rt.val_to_string(&this).trim()))
-        });
         strings::install(self,sp);
-        self.set_native_method(sp, "normalize", |rt, this, args| {
-            if matches!(this, JsVal::Undefined | JsVal::Null) {
-                return Err(rt.throw_str("TypeError: Invalid String receiver"));
-            }
-            let text = rt.val_to_string(&this);
-            let form = match args.first() {
-                None | Some(JsVal::Undefined) => "NFC".to_owned(),
-                Some(form) => rt.val_to_string(form),
-            };
-            ferrum_net::unicode::normalize(&text, &form).map(JsVal::str)
-                .map_err(|e| rt.throw_str(&format!("RangeError: {e}")))
-        });
-        self.set_native_method(sp, "trimStart", |rt, this, _| {
-            Ok(JsVal::str(rt.val_to_string(&this).trim_start().to_owned()))
-        });
-        self.set_native_method(sp, "trimEnd", |rt, this, _| {
-            Ok(JsVal::str(rt.val_to_string(&this).trim_end().to_owned()))
-        });
-        // Annex B aliases share the same function objects as their ES2019 names.
-        for (alias, target) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
-            if let Some(value) = self.heap[sp.0]
-                .props
-                .get(target)
-                .map(|slot| slot.value.clone())
-            {
-                self.set_hidden(sp, alias, value);
-            }
-        }
         patterns::string_methods(self,sp);
         let str_ctor = self.alloc_native_fn("String", |rt, _, args| {
             match args.first(){

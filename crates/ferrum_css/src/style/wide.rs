@@ -14,6 +14,12 @@ fn inherited(name: &str) -> bool {
             | "color-scheme"
             | "fill"
             | "stroke"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "fill-rule"
+            | "text-anchor"
+            | "dominant-baseline"
             | "visibility"
             | "font"
             | "font-family"
@@ -54,6 +60,7 @@ pub(super) fn apply(st: &mut ComputedStyle, parent: &ComputedStyle, name: &str, 
         // Custom properties are excluded. Generated content belongs to
         // the pseudo-elements and is cascaded separately.
         reset.custom_props = st.custom_props.clone();
+        reset.direction_rtl = st.direction_rtl;
         reset.before_content = st.before_content.take();
         reset.after_content = st.after_content.take();
         reset.before_out_of_flow = st.before_out_of_flow;
@@ -133,6 +140,7 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "border" => fields!(
             raw_border_width,
             border_style_none,
+            border_current_color,
             border_top_color,
             border_right_color,
             border_bottom_color,
@@ -140,16 +148,17 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         ),
         "border-width" => fields!(raw_border_width),
         "border-color" => fields!(
+            border_current_color,
             border_top_color,
             border_right_color,
             border_bottom_color,
             border_left_color
         ),
         "border-style" => fields!(border_style_none),
-        "border-top-color" => fields!(border_top_color),
-        "border-right-color" => fields!(border_right_color),
-        "border-bottom-color" => fields!(border_bottom_color),
-        "border-left-color" => fields!(border_left_color),
+        "border-top-color" => { fields!(border_top_color); st.border_current_color[0] = from.border_current_color[0]; }
+        "border-right-color" => { fields!(border_right_color); st.border_current_color[1] = from.border_current_color[1]; }
+        "border-bottom-color" => { fields!(border_bottom_color); st.border_current_color[2] = from.border_current_color[2]; }
+        "border-left-color" => { fields!(border_left_color); st.border_current_color[3] = from.border_current_color[3]; }
         "border-top"
         | "border-right"
         | "border-bottom"
@@ -175,6 +184,9 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             if !name.ends_with("-width") {
                 st.border_style_none[index] = from.border_style_none[index];
             }
+            if !name.ends_with("-width") && !name.ends_with("-style") {
+                st.border_current_color[index] = from.border_current_color[index];
+            }
             match name {
                 "border-top" => fields!(border_top_color),
                 "border-right" => fields!(border_right_color),
@@ -188,7 +200,7 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             background_gradient,
             background_image_url,
             background_layers,
-            background_no_repeat,
+            background_pattern,
             background_fixed,
             background_size,
             background_pos_x,
@@ -200,20 +212,40 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "background-position" => fields!(background_pos_x, background_pos_y),
         "background-position-x" => fields!(background_pos_x),
         "background-position-y" => fields!(background_pos_y),
-        "background-repeat" => fields!(background_no_repeat),
+        "background-repeat" | "background-origin" | "background-clip" | "-webkit-background-clip" => {
+            let apply = |pattern: &mut BgPattern, source: BgPattern| match name {
+                "background-repeat" => pattern.repeat = source.repeat,
+                "background-origin" => pattern.origin = source.origin,
+                _ => pattern.clip = source.clip,
+            };
+            apply(&mut st.background_pattern, from.background_pattern);
+            if name.ends_with("-clip") {
+                st.background_clip_text = from.background_clip_text;
+            }
+            let count = from.background_layers.len();
+            if count > 1 {
+                ensure_bg_layer_slots(st, count);
+            }
+            for (i, layer) in st.background_layers.iter_mut().enumerate() {
+                let source = from.background_layers.get(i % count.max(1))
+                    .map_or(from.background_pattern, |l| l.pattern);
+                apply(&mut layer.pattern, source);
+            }
+        }
         "background-attachment" => fields!(background_fixed),
         "background-size" => fields!(background_size),
-        "background-clip" | "-webkit-background-clip" => fields!(background_clip_text),
         "box-shadow" | "-webkit-box-shadow" => fields!(box_shadows),
         "text-shadow" => fields!(text_shadow),
         "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => {
-            fields!(has_mask_image, mask_image_url)
+            fields!(has_mask_image, mask_image_url, mask_gradients)
         }
         "appearance" | "-webkit-appearance" | "-moz-appearance" => fields!(appearance_none),
         "accent-color" => fields!(accent_color),
         "color" => fields!(color),
         "fill" => fields!(fill),
         "stroke" => fields!(stroke),
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => vector::copy(st, from, name),
         "color-scheme" => fields!(dark_color_scheme),
         "opacity" => fields!(opacity),
         "filter" | "-webkit-filter" => fields!(filters),
@@ -281,8 +313,21 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "justify-content" => fields!(justify_content),
         "align-content" => fields!(align_content),
         "place-content" => fields!(align_content, justify_content),
-        "gap" | "grid-gap" => fields!(row_gap, column_gap),
-        "column-gap" | "grid-column-gap" => fields!(column_gap),
+        "columns" => {
+            st.multicol.count = from.multicol.count;
+            st.multicol.width = from.multicol.width;
+        }
+        "column-count" => st.multicol.count = from.multicol.count,
+        "column-width" => st.multicol.width = from.multicol.width,
+        "column-fill" => st.multicol.fill_auto = from.multicol.fill_auto,
+        "gap" | "grid-gap" => {
+            fields!(row_gap, column_gap);
+            st.multicol.explicit_gap = from.multicol.explicit_gap;
+        }
+        "column-gap" | "grid-column-gap" => {
+            fields!(column_gap);
+            st.multicol.explicit_gap = from.multicol.explicit_gap;
+        }
         "row-gap" | "grid-row-gap" => fields!(row_gap),
         "grid-auto-flow" => fields!(grid_auto_flow_column, grid_auto_flow_dense),
         "grid-auto-rows" => fields!(grid_auto_rows),
@@ -328,7 +373,11 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "table-layout" => fields!(table_fixed),
         "cursor" => fields!(cursor_pointer, cursor),
         "pointer-events" => fields!(pointer_events_none),
-        "outline" | "outline-style" => fields!(outline_none),
+        "outline" => fields!(outline_none, outline_visible, outline_width, outline_color),
+        "outline-style" => fields!(outline_none, outline_visible),
+        "outline-width" => fields!(outline_width),
+        "outline-offset" => fields!(outline_offset),
+        "outline-color" => fields!(outline_color),
         _ => {}
     }
 }

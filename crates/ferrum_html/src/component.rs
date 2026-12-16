@@ -123,6 +123,16 @@ impl Document {
         }
         root
     }
+    /// An owning template keeps its contents reachable, just as a shadow
+    /// host owns the shadow root. Unlike composed_root this walk includes
+    /// inert template links. Do not use it to determine connectivity.
+    pub fn host_including_root(&self, node: NodeId) -> NodeId {
+        let mut root = self.tree_root(node);
+        while let Some(&host) = self.components.hosts.get(&root) {
+            root = self.tree_root(host);
+        }
+        root
+    }
     pub fn custom_name(&self, id: NodeId) -> Option<&str> {
         let el = self
             .as_element(id)

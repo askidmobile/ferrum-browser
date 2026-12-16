@@ -15,6 +15,7 @@ pub(crate) mod fxhash;
 pub(crate) use fxhash::{FxHashMap, fx_hash_map};
 mod slots;
 pub use slots::Slots;
+pub(crate) const SMALL_OBJECT_LIMIT: usize = slots::SMALL;
 mod string;
 pub use string::JsString;
 pub(crate) use string::MAX_CONCAT;
@@ -617,11 +618,15 @@ impl JsObject {
     /// (used by fast object-literal construction and ordinary property writes).
     #[inline]
     pub(crate) fn put_unique_data_shaped(&mut self, name: &str, value: JsVal, next_shape: u32) {
+        self.put_unique_key_shaped(JsString::from(name), value, next_shape);
+    }
+
+    #[inline]
+    pub(crate) fn put_unique_key_shaped(&mut self, key: JsString, value: JsVal, next_shape: u32) {
         let mut slot = PropSlot::data(value);
         slot.order = self.next_order;
         self.next_order += 1;
-        self.props
-            .insert_unique_shaped(JsString::from(name), slot, next_shape);
+        self.props.insert_unique_shaped(key, slot, next_shape);
     }
     // All ordinary constructors have an own, non-enumerable "prototype".
     // Most functions are only called, so delay the otherwise unobservable
@@ -788,6 +793,9 @@ pub struct LexEnv {
     // True when this env or any ancestor is a `with` scope; cached identifier
     // lookups are bypassed there because the with object can shadow globals.
     pub(crate) with_active: bool,
+    // Sloppy direct eval may introduce a nearer var binding during the RHS
+    // of an assignment. The left-hand reference must already be resolved.
+    pub(crate) may_eval: bool,
     pub(crate) parameters: bool,
     pub(crate) catch_parameter: bool,
     pub(crate) resources: Option<ObjId>,

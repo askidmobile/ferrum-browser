@@ -3,12 +3,13 @@
 use super::{BoxMetrics, View};
 use crate::JsRuntime;
 use ferrum_css::{ComputedStyle, InteractionState, MediaViewport, Stylesheet, parse_stylesheet};
-use ferrum_html::{Document, NodeId};
+use ferrum_html::{Document, NodeId, NodeKind};
 use ferrum_layout::{
     LayoutContext, LayoutNode, LayoutTree, build_layout_tree, measure_text_control,
 };
 use ferrum_render::FontSystem;
 use std::collections::HashMap;
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,12 +20,45 @@ pub struct StyleSources {
     pub interaction: InteractionState,
     adopted: HashMap<(NodeId, Option<NodeId>), (String, Rc<Stylesheet>)>,
 }
+
+// A large stylesheet is usually a single text node. Borrow it while validating
+// the CSP and comparing with the previous source, and retain the previous owned
+// string on a hit. Multiple text nodes still follow DOM textContent semantics.
+fn style_text(doc: &Document, id: NodeId) -> Cow<'_, str> {
+    let node = &doc.nodes[id.0];
+    if let Some(child) = node.first_child && node.last_child == Some(child)
+        && let NodeKind::Text(text) = &doc.nodes[child.0].kind
+    {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(doc.text_content(id))
+    }
+}
+
 impl StyleSources {
+    pub fn active(el: &ferrum_html::ElementData, viewport: MediaViewport) -> bool {
+        el.get_attr("disabled").is_none()
+            && el.get_attr("type").is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("text/css"))
+            && el.get_attr("media").is_none_or(|v| {
+                v.trim().is_empty() || ferrum_css::parser::matches_media_query(v, viewport)
+            })
+    }
+
     pub fn collect(
         &mut self,
         doc: &Document,
         scripting: bool,
         csp: Option<&ferrum_net::CspPolicy>,
+    ) -> Vec<Rc<Stylesheet>> {
+        self.collect_at(doc, scripting, csp, MediaViewport::default())
+    }
+
+    pub fn collect_at(
+        &mut self,
+        doc: &Document,
+        scripting: bool,
+        csp: Option<&ferrum_net::CspPolicy>,
+        viewport: MediaViewport,
     ) -> Vec<Rc<Stylesheet>> {
         let mut fetched: HashMap<(NodeId, &str), &Rc<Stylesheet>> = HashMap::new();
         for (_, sheet) in &self.external {
@@ -38,6 +72,9 @@ impl StyleSources {
             let Some(el) = doc.as_element(nid) else {
                 continue;
             };
+            if matches!(el.tag_name.as_str(), "link" | "style") && !Self::active(el, viewport) {
+                continue;
+            }
             let external = |href: &str| {
                 let sheet = fetched.get(&(nid, href))?;
                 if sheet.scope == scope {
@@ -49,22 +86,21 @@ impl StyleSources {
                 }
             };
             if el.tag_name == "style" {
-                let text = doc.text_content(nid);
+                let text = style_text(doc, nid);
                 if text.trim().is_empty()
                     || csp.is_some_and(|p| !p.allows_style_source(el.get_attr("nonce"), &text))
                 {
                     continue;
                 }
-                let sheet = old_inline
+                let (source, sheet) = old_inline
                     .remove(&nid)
-                    .filter(|(prev, sheet)| *prev == text && sheet.scope == scope)
-                    .map(|(_, sheet)| sheet)
+                    .filter(|(prev, sheet)| prev.as_str() == text && sheet.scope == scope)
                     .unwrap_or_else(|| {
                         let mut sheet = parse_stylesheet(&text);
                         sheet.scope = scope;
-                        Rc::new(sheet)
+                        (text.into_owned(), Rc::new(sheet))
                     });
-                self.inline.insert(nid, (text, Rc::clone(&sheet)));
+                self.inline.insert(nid, (source, Rc::clone(&sheet)));
                 // @imports precede the enclosing sheet's declarations.
                 combined_sheets.extend(sheet.imports.iter().filter_map(|href| external(href)));
                 combined_sheets.push(sheet);
@@ -84,49 +120,36 @@ impl StyleSources {
         // in their respective document or shadow root scope.
         let mut old_adopted = std::mem::take(&mut self.adopted);
         for (style_nid, scope) in doc.all_adopted_stylesheets() {
-            let text = doc.text_content(style_nid);
+            let text = style_text(doc, style_nid);
             if text.trim().is_empty() {
                 continue;
             }
             let key = (style_nid, scope);
-            let sheet = old_adopted
+            let (source, sheet) = old_adopted
                 .remove(&key)
-                .filter(|(prev, sheet)| *prev == text && sheet.scope == scope)
-                .map(|(_, sheet)| sheet)
+                .filter(|(prev, sheet)| prev.as_str() == text && sheet.scope == scope)
                 .or_else(|| {
                     self.adopted
                         .get(&key)
-                        .filter(|(prev, sheet)| *prev == text && sheet.scope == scope)
-                        .map(|(_, sheet)| Rc::clone(sheet))
+                        .filter(|(prev, sheet)| prev.as_str() == text && sheet.scope == scope)
+                        .cloned()
                 })
                 .unwrap_or_else(|| {
                     let mut sheet = parse_stylesheet(&text);
                     sheet.scope = scope;
-                    Rc::new(sheet)
+                    (text.into_owned(), Rc::new(sheet))
                 });
-            self.adopted.insert(key, (text, Rc::clone(&sheet)));
+            self.adopted.insert(key, (source, Rc::clone(&sheet)));
             combined_sheets.push(sheet);
         }
         combined_sheets
     }
 }
-fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSystem) -> (f32, f32) {
-    let bb = node.dims.border_box();
+fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSystem) -> ferrum_layout::ScrollExtent {
     let client = node.dims.padding_box();
-    let mut right = client.x + client.width;
-    let mut bottom = client.bottom();
-    for run in &node.text_runs {
-        right = right.max(run.rect.x + run.rect.width);
-        bottom = bottom.max(run.rect.bottom());
-    }
-    for c in &node.children {
-        let (r, b) = visit(view, doc, c, fonts);
-        if !c.is_fixed {
-            right = right.max(r);
-            bottom = bottom.max(b);
-        }
-    }
+    let extent = node.scroll_content_extent(|child| visit(view, doc, child, fonts));
     if let Some(id) = node.dom_node {
+        let limit_x = node.horizontal_scroll_limit(extent);
         let mut m = BoxMetrics {
             content_width: node.dims.content.width,
             content_height: node.dims.content.height,
@@ -134,8 +157,10 @@ fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSys
             client_height: client.height,
             left: node.dims.border.left,
             top: node.dims.border.top,
-            scroll_width: (right - client.x).max(client.width),
-            scroll_height: (bottom - client.y).max(client.height),
+            margin: node.dims.margin,
+            scroll_width: client.width + limit_x.abs(),
+            scroll_left_min: limit_x.min(0.),
+            scroll_height: (extent.bottom - client.y).max(client.height),
         };
         if let Some(e) = doc.as_element(id)
             && e.tag_name == "textarea"
@@ -147,11 +172,7 @@ fn visit(view: &mut View, doc: &Document, node: &LayoutNode, fonts: &mut FontSys
         }
         view.boxes.insert(id, m);
     }
-    if node.style.overflow_hidden || node.style.overflow_y_scrollable {
-        (bb.x + bb.width, bb.bottom())
-    } else {
-        (right.max(bb.x + bb.width), bottom.max(bb.bottom()))
-    }
+    node.propagated_scroll_extent(extent)
 }
 
 impl View {
@@ -183,6 +204,8 @@ impl View {
     pub(crate) fn begin_tick(&mut self) {
         self.layout_cost = Duration::ZERO;
         self.pending_measurements = 3;
+        self.positioned_measurements = 2;
+        self.overflow_measurements = 16;
     }
     pub fn capture(
         &mut self,
@@ -203,8 +226,24 @@ impl View {
         self.observers.dirty = true;
         self.styles = styles;
         self.boxes.clear();
-        let (right, _) = visit(self, doc, &tree.root, fonts);
-        self.content_size = (right, tree.content_height);
+        let extent = visit(self, doc, &tree.root, fonts);
+        self.content_size = (extent.right, tree.content_height);
+        // A CSSOM read can force layout before the next paint. Remove stale
+        // offsets immediately when the scrollport resized or stopped clipping.
+        for (values, horizontal) in [(&mut self.offsets_x, true), (&mut self.offsets, false)] {
+            if values.is_empty() {
+                continue;
+            }
+            values.retain(|id, value| {
+                let (Some(s), Some(m)) = (self.styles.get(id), self.boxes.get(id)) else {
+                    return false;
+                };
+                let (x, y) = m.limits(s);
+                let limit = if horizontal { x } else { y };
+                *value = value.clamp(limit.min(0.), limit.max(0.));
+                *value != 0.
+            });
+        }
     }
 }
 impl JsRuntime {
@@ -257,6 +296,39 @@ impl JsRuntime {
         self.reflow(Some(id), false);
     }
 
+    pub(super) fn flush_box_metric(&mut self, id: NodeId, metric: &str) {
+        self.flush_element_layout(id);
+        if !self.pending_layout() || self.view.overflow_measurements == 0
+            || !self.node_bounds.contains_key(&id)
+        {
+            return;
+        }
+        // Truncation scripts measure overflow repeatedly while replacing text,
+        // then position a control at the offset of a trailing inline box.
+        // Neither the container nor that box needs to have been restyled.
+        let clipped = |node: NodeId| self.view.styles.get(&node).is_some_and(|s| s.overflow_hidden);
+        let owner = match metric {
+            "scrollWidth" | "scrollHeight" if clipped(id) => id,
+            "offsetLeft" | "offsetTop" => {
+                let mut ancestor = self.doc.nodes[id.0].parent;
+                loop {
+                    let Some(parent) = ancestor else { return };
+                    if clipped(parent) {
+                        break parent;
+                    }
+                    ancestor = self.doc.nodes[parent.0].parent;
+                }
+            }
+            _ => return,
+        };
+        if let Some(generation) = self.view.generation
+            && self.doc.has_recent_content_change(owner, generation)
+        {
+            self.view.overflow_measurements -= 1;
+            self.reflow(Some(id), true);
+        }
+    }
+
     pub(crate) fn flush_layout(&mut self) {
         self.reflow(None, false);
     }
@@ -303,7 +375,7 @@ impl JsRuntime {
         // Bound forced reflows per event turn. The next paint always
         // publishes the final layout, independent of this budget.
         if !rendering && self.view.layout_cost >= Duration::from_millis(60) {
-            let Some(id) = target.filter(|_| self.view.pending_measurements > 0) else {
+            let Some(id) = target else {
                 return;
             };
             // A class, inline style or inherited custom property on a parent
@@ -312,19 +384,35 @@ impl JsRuntime {
             if self.node_bounds.contains_key(&id) && !self.restyled_since_layout(id) {
                 return;
             }
-            self.view.pending_measurements -= 1;
+            if self.view.pending_measurements > 0 {
+                self.view.pending_measurements -= 1;
+            } else if self.view.positioned_measurements > 0
+                && self.view.styles.get(&id).is_some_and(|style| {
+                    matches!(style.position, ferrum_css::Position::Fixed | ferrum_css::Position::Absolute)
+                })
+                && self.doc.as_element(id).is_some_and(|el| {
+                    self.view.generation.is_some_and(|g| el.attribute_generation > g)
+                })
+            {
+                // Dialogs and popovers often measure, constrain their size to
+                // the viewport, then center themselves in the same task. A
+                // stale second measurement leaves controls off-screen. This
+                // extra allowance applies only to a directly restyled box.
+                self.view.positioned_measurements -= 1;
+            } else {
+                return;
+            }
         }
         let started = Instant::now();
-        let sheets =
-            self.view
-                .sources
-                .collect(&self.doc, self.scripting_enabled, self.csp.as_ref());
         let vp = MediaViewport {
             width: self.viewport_size.0.max(120.),
             height: self.viewport_size.1.max(120.),
             dark_mode: self.dark_mode,
             reduced_motion: self.reduced_motion,
         };
+        let sheets = self.view.sources.collect_at(
+            &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
+        );
         self.view.sources.interaction.focused = self.focused_node;
         let mut styles =
             self.view
@@ -352,6 +440,98 @@ mod tests {
     use super::*;
     use ferrum_html::parse_html;
     use ferrum_net::{HttpClient, Url};
+
+    #[test]
+    fn hidden_ancestor_stops_css_animation_and_unnecessary_observer_reflows() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+                @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+                .spinner { animation: spin 1s linear infinite; width:30px; height:30px }
+            </style><main id="root" style="display:none"><section><div class="spinner"></div></section></main>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let root = rt.doc.get_element_by_id("root").unwrap();
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        rt.tick_timers_and_raf();
+        assert!(!rt.animation_changed());
+        assert!(!rt.pending_layout());
+        rt.doc.set_attribute(root, "style", "display:contents");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        rt.tick_timers_and_raf();
+        assert!(rt.animation_changed());
+        rt.doc.set_attribute(root, "style", "display:none");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        rt.tick_timers_and_raf();
+        assert!(!rt.animation_changed());
+        assert!(!rt.pending_layout());
+    }
+
+    #[test]
+    fn clipped_text_measurements_and_trailing_offsets_follow_content_edits() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+              #clip { position:relative; overflow:hidden; width:300px; max-height:60px;
+                      font:14px/20px sans-serif; line-height:20px; white-space:pre-wrap }
+              #tail { display:inline-block; width:30px; height:16px; vertical-align:top }
+            </style><div id="clip"><span id="words">original</span><span id="tail"></span></div><div id="other"></div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let clip = rt.doc.get_element_by_id("clip").unwrap();
+        rt.flush_element_layout(clip);
+        rt.view.layout_cost = Duration::from_millis(200);
+        rt.view.pending_measurements = 0;
+        let result = rt.eval_script(r#"
+            var clipBox=document.getElementById('clip');
+            var wordsBox=document.getElementById('words');
+            var tailBox=document.getElementById('tail');
+            var sizes=[];
+            for (var n of [11,6,3,4,2]) {
+                wordsBox.textContent = 'x\n'.repeat(n-1) + 'x';
+                sizes.push(clipBox.scrollHeight + '/' + clipBox.offsetHeight);
+            }
+            var wasRight = tailBox.offsetLeft > 0;
+            wordsBox.firstChild.data = 'x\nx\n';
+            [sizes.join(','),wasRight,tailBox.offsetLeft,tailBox.offsetTop].join('|')
+        "#).unwrap();
+        assert_eq!(rt.val_to_string(&result), "220/60,120/60,60/60,80/60,40/40|true|0|40");
+        let remaining = rt.view.overflow_measurements;
+        assert!(remaining > 0 && remaining < 16);
+        let other = rt.doc.get_element_by_id("other").unwrap();
+        rt.doc.set_text_content(other, "unrelated");
+        rt.flush_box_metric(clip, "scrollHeight");
+        assert_eq!(rt.view.overflow_measurements, remaining);
+        assert!(rt.pending_layout());
+        rt.view.begin_tick();
+        assert_eq!(rt.view.overflow_measurements, 16);
+    }
+
+    #[test]
+    fn measuring_a_constrained_dialog_uses_its_new_height_with_a_busy_page() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<div id="box" style="position:fixed; height:1100px; width:700px"></div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        let id = rt.doc.get_element_by_id("box").unwrap();
+        rt.view.begin_tick();
+        rt.flush_element_layout(id);
+        rt.view.layout_cost = Duration::from_millis(240);
+        rt.view.pending_measurements = 0;
+        let result = rt.eval_script(r#"
+            var box = document.getElementById("box");
+            box.style.maxHeight = "748px";
+            var height = parseFloat(getComputedStyle(box).height);
+            box.style.top = (748 - height) / 2 + "px";
+            [height, box.getBoundingClientRect().top].join();
+        "#).unwrap();
+        assert_eq!(rt.val_to_string(&result), "748,0");
+        assert_eq!(rt.view.positioned_measurements, 0);
+    }
 
     #[test]
     fn inherited_size_remains_measurable_after_expensive_layout() {

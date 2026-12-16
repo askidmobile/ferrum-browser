@@ -56,43 +56,35 @@ center > table {
     margin-right: auto;
 }
 
-h1 { display: block; font-size: 2em; font-weight: 700; margin: 0.67em 0; line-height: 1.25; }
-h2 { display: block; font-size: 1.5em; font-weight: 700; margin: 0.75em 0; line-height: 1.3; }
-h3 { display: block; font-size: 1.17em; font-weight: 700; margin: 0.83em 0; line-height: 1.35; }
-h4 { display: block; font-size: 1em; font-weight: 700; margin: 1em 0; }
-h5 { display: block; font-size: 0.83em; font-weight: 700; margin: 1.2em 0; }
-h6 { display: block; font-size: 0.75em; font-weight: 700; margin: 1.4em 0; }
+h1 { display: block; font-size: 2em; font-weight: 700; margin: 0.67em 0; }
+h2 { display: block; font-size: 1.5em; font-weight: 700; margin: 0.83em 0; }
+h3 { display: block; font-size: 1.17em; font-weight: 700; margin: 1em 0; }
+h4 { display: block; font-size: 1em; font-weight: 700; margin: 1.33em 0; }
+h5 { display: block; font-size: 0.83em; font-weight: 700; margin: 1.67em 0; }
+h6 { display: block; font-size: 0.67em; font-weight: 700; margin: 2.33em 0; }
 
-p { display: block; margin: 0.85em 0; }
-blockquote {
+p { display: block; margin: 1em 0; }
+blockquote, figure { display: block; margin: 1em 40px; }
+
+ul, ol, menu {
     display: block;
     margin: 1em 0;
-    padding-left: 14px;
-    border-left: 3px solid #cbd5e1;
-    color: #475569;
+    padding-inline-start: 40px;
 }
-
-ul, ol {
-    display: block;
-    margin: 0.85em 0;
-    padding-left: 28px;
-}
-ul { list-style-type: disc; }
+ul, menu { list-style-type: disc; }
 ol { list-style-type: decimal; }
-li { display: list-item; margin: 0.2em 0; }
+li { display: list-item; }
+ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0; }
 
-dl { display: block; margin: 0.85em 0; }
-dt { display: block; font-weight: 700; }
-dd { display: block; margin-left: 24px; }
+dl { display: block; margin: 1em 0; }
+dt { display: block; }
+dd { display: block; margin-inline-start: 40px; }
 
 pre {
     display: block;
     font-family: Consolas, "Courier New", monospace;
     white-space: pre;
-    margin: 0.85em 0;
-    padding: 10px 12px;
-    background-color: #f4f4f5;
-    border-radius: 6px;
+    margin: 1em 0;
 }
 
 code, kbd, samp, tt {

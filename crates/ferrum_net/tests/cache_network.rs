@@ -495,6 +495,719 @@ impl Drop for Live {
 }
 
 #[test]
+fn subresources_reuse_fresh_content_across_pages_but_respect_vary_referer() {
+    let live = Live::new(|head| {
+        let referer = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Referer: "))
+            .unwrap_or("");
+        if head.starts_with("GET /varies ") {
+            raw_response(
+                "200 OK",
+                "Cache-Control: max-age=600\r\nVary: Accept-Encoding, ReFeReR\r\n",
+                referer.as_bytes(),
+            )
+        } else {
+            raw_response(
+                "200 OK",
+                "Cache-Control: max-age=600\r\nVary: Accept-Encoding\r\n",
+                b"shared",
+            )
+        }
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-page-assets-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    let url = |route: &str| Url::parse(&format!("{}/{}", live.base, route)).unwrap();
+    for (index, page) in ["a", "b", "b", "a", "c"].iter().enumerate() {
+        if index == 2 {
+            client.cache = HttpCache::new_persistent(dir.clone());
+        }
+        let page = url(page);
+        let shared = client
+            .send(HttpRequest::subresource_get(url("shared"), &page))
+            .unwrap();
+        let varies = client
+            .send(HttpRequest::subresource_get(url("varies"), &page))
+            .unwrap();
+        assert_eq!(shared.body, b"shared");
+        assert_eq!(varies.text(), page.to_string());
+    }
+    assert_eq!(live.count_path("/varies"), 3);
+    let transfers = live.count_path("/shared");
+    client.cache.clear();
+    fs::remove_dir(dir).unwrap();
+    assert_eq!(transfers, 1, "each new page fetched the same fresh asset");
+}
+
+#[test]
+fn concurrent_loads_of_a_cacheable_subresource_make_one_wire_request() {
+    use std::sync::Barrier;
+    let live = Live::new(|_| {
+        thread::sleep(Duration::from_millis(25));
+        raw_response("200 OK", "Cache-Control: max-age=600\r\n", b"same asset")
+    });
+    let client = HttpClient::new();
+    let page = Url::parse(&live.base).unwrap();
+    let url = page.join("/app.js").unwrap();
+    let start = std::time::Instant::now();
+    let barrier = Arc::new(Barrier::new(12));
+    let jobs = (0..12)
+        .map(|_| {
+            let ready = barrier.clone();
+            let req = HttpRequest::subresource_get(url.clone(), &page);
+            let http = client.clone();
+            thread::spawn(move || {
+                ready.wait();
+                http.send(req).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    for job in jobs {
+        assert_eq!(job.join().unwrap().body, b"same asset");
+    }
+    eprintln!(
+        "12 parallel asset loads in {:?}, {} network requests",
+        start.elapsed(),
+        live.count()
+    );
+    assert_eq!(live.count(), 1);
+    assert_eq!(client.cache.stats().hits, 11);
+}
+
+#[test]
+fn cookie_static_assets_use_only_their_exact_private_context_on_disk() {
+    use ferrum_net::{ResourceKind, ResourcePolicy, SiteDataScope};
+    const COOKIE: &str = "session=secret-cookie-ae928d";
+    let live = Live::new(|head| {
+        let path = head.split_ascii_whitespace().nth(1).unwrap();
+        let mime = match path {
+            "/style.css" => "text/css; charset=utf-8",
+            "/image.png" => "image/png",
+            "/mismatch.js" => "application/json",
+            _ => "application/x-javascript",
+        };
+        let extra = match path {
+            "/personal.js" => "Vary: Accept-Encoding, CoOkIe\r\n",
+            "/private.js" => "Cache-Control: private\r\n",
+            "/nocache.js" => "Cache-Control: no-cache\r\nETag: \"n\"\r\n",
+            "/nostore.js" => "Cache-Control: no-store\r\n",
+            "/download.js" => "Content-Disposition: attachment\r\n",
+            "/sets.js" => "Set-Cookie: marker=1; Path=/only\r\n",
+            _ => "Vary: Accept-Encoding\r\n",
+        };
+        raw_response(
+            "200 OK",
+            &format!("Cache-Control: max-age=600\r\nContent-Type: {mime}\r\n{extra}"),
+            if head.contains(COOKIE) { b"v1" } else { b"v2" },
+        )
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-cookie-assets-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let page = Url::parse(&live.base).unwrap();
+    let asset = |path: &str| {
+        let mut req = HttpRequest::subresource_get(page.join(path).unwrap(), &page);
+        let kind = match path {
+            "/style.css" => ResourceKind::Style,
+            "/image.png" => ResourceKind::Image,
+            _ => ResourceKind::Script,
+        };
+        req.resource = Some(ResourcePolicy::new(kind, None));
+        req
+    };
+    let mut client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    assert!(
+        client
+            .cookies
+            .store_from_header(&page, &format!("{COOKIE}; HttpOnly; Path=/"))
+    );
+    for from_disk in [false, true] {
+        for path in ["/style.css", "/main.js", "/image.png"] {
+            let r = client.send(asset(path)).unwrap();
+            assert_eq!(r.body, b"v1");
+            assert_eq!(r.from_cache, from_disk, "{path}");
+        }
+        assert_eq!(client.cache.stats().disk_entries, 3);
+        client.cache = HttpCache::new_persistent(dir.clone());
+    }
+    assert_eq!(live.count(), 3);
+    for file in fs::read_dir(&dir).unwrap().flatten() {
+        let data = fs::read(file.path()).unwrap();
+        assert!(!data.windows(COOKIE.len()).any(|s| s == COOKIE.as_bytes()));
+        assert!(
+            !data
+                .windows(live.base.len())
+                .any(|s| s == live.base.as_bytes())
+        );
+    }
+    assert!(
+        client
+            .cookies
+            .store_from_header(&page, "session=changed; HttpOnly; Path=/")
+    );
+    let changed = client.send(asset("/main.js")).unwrap();
+    assert_eq!(changed.body, b"v2");
+    assert!(!changed.from_cache);
+    assert_eq!(live.count_path("/main.js"), 2);
+    let disk_entries = client.cache.stats().disk_entries;
+    for path in [
+        "/private.js",
+        "/personal.js",
+        "/nocache.js",
+        "/nostore.js",
+        "/download.js",
+        "/mismatch.js",
+        "/sets.js",
+        "/endpoint",
+        "/data.js?token=secret",
+        "/auth.js",
+    ] {
+        let mut req = asset(path);
+        if path == "/auth.js" {
+            req.headers
+                .push(("aUtHoRiZaTiOn".into(), "Bearer test".into()));
+        }
+        for _ in 0..2 {
+            assert!(!client.send(req.clone()).unwrap().from_cache, "{path}");
+            assert_eq!(client.cache.stats().disk_entries, disk_entries, "{path}");
+            client.cache = HttpCache::new_persistent(dir.clone());
+        }
+        assert_eq!(live.count_path(path), 2, "{path}");
+    }
+    assert!(
+        client
+            .cache
+            .clear_scope(&SiteDataScope::site(&page).unwrap())
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn concurrent_no_store_responses_are_never_shared() {
+    use std::sync::{Barrier, atomic::AtomicUsize};
+    let sequence = AtomicUsize::new(0);
+    let live = Live::new(move |_| {
+        let n = sequence.fetch_add(1, Ordering::Relaxed);
+        raw_response("200 OK", "Cache-Control: no-store\r\n", &[n as u8])
+    });
+    let client = HttpClient::new();
+    let page = Url::parse(&live.base).unwrap();
+    let url = page.join("/fresh").unwrap();
+    let barrier = Arc::new(Barrier::new(4));
+    let jobs = (0..4)
+        .map(|_| {
+            let ready = barrier.clone();
+            let req = HttpRequest::subresource_get(url.clone(), &page);
+            let http = client.clone();
+            thread::spawn(move || {
+                ready.wait();
+                http.send(req).unwrap().body[0]
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut bodies = jobs
+        .into_iter()
+        .map(|job| job.join().unwrap())
+        .collect::<Vec<_>>();
+    bodies.sort_unstable();
+    assert_eq!(bodies, [0, 1, 2, 3]);
+    assert_eq!(live.count(), 4);
+    assert_eq!(client.cache.stats().entries, 0);
+}
+
+#[test]
+fn changed_cookie_requires_server_confirmation_for_static_validators() {
+    use ferrum_net::{ResourceKind, ResourcePolicy};
+    let live = Live::new(|head| {
+        let path = head.split_ascii_whitespace().nth(1).unwrap();
+        let lower = head.to_ascii_lowercase();
+        let conditional = lower.contains("if-none-match: \"static\"")
+            || lower.contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt");
+        let b = lower.contains("cookie: sid=b");
+        if conditional && b {
+            let vary = if path == "/changed.js" {
+                "Vary: Cookie\r\n"
+            } else {
+                ""
+            };
+            return format!(
+                "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=600\r\n{vary}Connection: close\r\n\r\n"
+            ).into_bytes();
+        }
+        let metadata = match path {
+            "/date.js" => "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+            "/personal.js" => "ETag: \"static\"\r\nVary: Cookie\r\n",
+            _ => "ETag: \"static\"\r\n",
+        };
+        raw_response(
+            "200 OK",
+            &format!(
+                "Content-Type: application/javascript\r\nCache-Control: max-age=600\r\n{metadata}"
+            ),
+            if b { b"new" } else { b"old" },
+        )
+    });
+    let client = HttpClient::new();
+    let page = Url::parse(&live.base).unwrap();
+    for path in ["/app.js", "/date.js", "/changed.js", "/personal.js"] {
+        let mut req = HttpRequest::subresource_get(page.join(path).unwrap(), &page);
+        req.resource = Some(ResourcePolicy::new(ResourceKind::Script, None));
+        assert!(client.cookies.store_from_header(&page, "sid=a; Path=/"));
+        assert_eq!(client.send(req.clone()).unwrap().body, b"old");
+        assert!(client.cookies.store_from_header(&page, "sid=b; Path=/"));
+        let mut offline = req.clone();
+        offline.same_origin_only = true;
+        offline.cache_mode = CacheMode::OnlyIfCached;
+        assert!(
+            client.send(offline).is_err(),
+            "cross-cookie local reuse: {path}"
+        );
+        assert_eq!(live.count_path(path), 1);
+        let response = client.send(req.clone()).unwrap();
+        assert!(
+            response.version.is_some(),
+            "new cookie must reach the server"
+        );
+        if matches!(path, "/app.js" | "/date.js") {
+            assert_eq!(response.body, b"old");
+            assert!(response.from_cache);
+        } else {
+            assert_eq!(response.body, b"new");
+            assert!(!response.from_cache);
+        }
+        assert_eq!(client.send(req).unwrap().body, response.body);
+        assert_eq!(
+            live.count_path(path),
+            if path == "/changed.js" { 3 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn restarted_asset_cache_validates_anonymous_and_rotated_cookies() {
+    use ferrum_net::{ResourceKind, ResourcePolicy};
+    let live = Live::new(|head| {
+        let valid = head
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"original\"");
+        if valid {
+            return raw_response(
+                "304 Not Modified",
+                "Cache-Control: max-age=600\r\nETag: \"original\"\r\nVary: X-Mode\r\n",
+                b"",
+            );
+        }
+        raw_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: max-age=600\r\nETag: \"original\"\r\nVary: X-Mode\r\n",
+            b"body{color:green}",
+        )
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-restart-variants-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let page = Url::parse(&live.base).unwrap();
+    for (path, first) in [("/anonymous.css", None), ("/credentialed.css", Some("A"))] {
+        let mut req = HttpRequest::subresource_get(page.join(path).unwrap(), &page);
+        req.resource = Some(ResourcePolicy::new(ResourceKind::Style, None));
+        req.headers = vec![
+            ("X-Mode".into(), "one".into()),
+            ("X-Version".into(), "1".into()),
+        ];
+        for (i, value) in [first, Some("B"), Some("C"), Some("C")]
+            .into_iter()
+            .enumerate()
+        {
+            let client = HttpClient {
+                cache: HttpCache::new_persistent(dir.clone()),
+                ..Default::default()
+            };
+            if let Some(cookie) = value {
+                assert!(
+                    client
+                        .cookies
+                        .store_from_header(&page, &format!("sid={cookie}; Path=/"))
+                );
+            }
+            req.headers.reverse();
+            if matches!(i, 1 | 2) {
+                let mut offline = req.clone();
+                offline.cache_mode = CacheMode::OnlyIfCached;
+                offline.same_origin_only = true;
+                assert!(client.send(offline).is_err(), "wrong Cookie used offline");
+            }
+            let r = client.send(req.clone()).unwrap();
+            assert_eq!(r.body, b"body{color:green}");
+            assert_eq!(r.from_cache, i != 0, "{path}, phase {i}");
+            assert_eq!(r.version.is_some(), i != 3, "{path}, phase {i}");
+            if matches!(i, 1 | 2) {
+                assert_eq!(r.transfer_size(), 300);
+                assert_eq!(client.cache.stats().revalidations, 1);
+                assert!(
+                    live.last()
+                        .contains(&format!("Cookie: sid={}", value.unwrap()))
+                );
+            }
+        }
+        assert_eq!(live.count_path(path), 3);
+        // Changing a selected header must not even offer the previous ETag.
+        req.headers
+            .iter_mut()
+            .find(|(k, _)| k == "X-Mode")
+            .unwrap()
+            .1 = "two".into();
+        let changed = HttpClient {
+            cache: HttpCache::new_persistent(dir.clone()),
+            ..Default::default()
+        };
+        assert!(changed.cookies.store_from_header(&page, "sid=D; Path=/"));
+        assert!(!changed.send(req).unwrap().from_cache);
+        assert!(!live.last().to_ascii_lowercase().contains("if-none-match:"));
+    }
+    HttpCache::new_persistent(dir.clone()).clear();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn static_set_cookie_is_never_replayed_from_a_disk_candidate_or_304() {
+    use ferrum_net::{ResourceKind, ResourcePolicy};
+    const SECRET: &str = "never-persist-this-secret";
+    let live = Live::new(|head| {
+        if head.contains("If-None-Match: \"v1\"") {
+            return raw_response(
+                "304 Not Modified",
+                "Cache-Control: max-age=600\r\nETag: \"v1\"\r\nSet-Cookie: id=fresh; HttpOnly; Path=/\r\n",
+                b"",
+            );
+        }
+        raw_response(
+            "200 OK",
+            &format!(
+                "Content-Type: application/javascript\r\nCache-Control: public, max-age=600\r\nETag: \"v1\"\r\nSet-Cookie: id={SECRET}; Path=/; HttpOnly\r\n"
+            ),
+            b"window.loaded=true",
+        )
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-restart-set-cookie-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let page = Url::parse(&live.base).unwrap();
+    let mut req = HttpRequest::subresource_get(page.join("/asset.js").unwrap(), &page);
+    req.resource = Some(ResourcePolicy::new(ResourceKind::Script, None));
+    let mut client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    assert!(!client.send(req.clone()).unwrap().from_cache);
+    assert_eq!(client.cache.stats().disk_entries, 1);
+    assert_eq!(
+        client.cookies.cookie_header_for(&page),
+        Some(format!("id={SECRET}"))
+    );
+    for file in fs::read_dir(&dir).unwrap().flatten() {
+        let bytes = fs::read(file.path()).unwrap();
+        assert!(!bytes.windows(SECRET.len()).any(|s| s == SECRET.as_bytes()));
+        assert!(
+            !bytes
+                .windows(10)
+                .any(|s| s.eq_ignore_ascii_case(b"set-cookie"))
+        );
+    }
+    client.cache = HttpCache::new_persistent(dir.clone());
+    let r = client.send(req).unwrap();
+    assert!(r.from_cache && r.version.is_some());
+    assert_eq!(r.body, b"window.loaded=true");
+    assert!(r.header("set-cookie").is_none());
+    assert_eq!(
+        client.cookies.cookie_header_for(&page).as_deref(),
+        Some("id=fresh")
+    );
+    assert_eq!(live.count(), 2);
+    assert_eq!(client.cache.stats().disk_entries, 0);
+    client.cache.clear();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn mismatched_static_validator_after_restart_requires_an_unconditional_body() {
+    use ferrum_net::{ResourceKind, ResourcePolicy};
+    let live = Live::new(|head| {
+        if head.contains("If-None-Match: \"old\"") {
+            return raw_response("304 Not Modified", "ETag: \"other\"\r\n", b"");
+        }
+        let second = head.contains("Cookie: sid=B");
+        raw_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: max-age=600\r\nETag: \"old\"\r\n",
+            if second { b"new" } else { b"old" },
+        )
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-wrong-validator-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let page = Url::parse(&live.base).unwrap();
+    let mut req = HttpRequest::subresource_get(page.join("/asset.css").unwrap(), &page);
+    req.resource = Some(ResourcePolicy::new(ResourceKind::Style, None));
+    let mut client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    assert!(client.cookies.store_from_header(&page, "sid=A; Path=/"));
+    assert_eq!(client.send(req.clone()).unwrap().body, b"old");
+    client.cache = HttpCache::new_persistent(dir.clone());
+    assert!(client.cookies.store_from_header(&page, "sid=B; Path=/"));
+    let r = client.send(req).unwrap();
+    assert!(!r.from_cache);
+    assert_eq!(r.body, b"new");
+    assert_eq!(live.count(), 3);
+    client.cache.clear();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn rotating_cookies_replace_the_static_variant_and_keep_the_disk_bound() {
+    use ferrum_net::{ResourceKind, ResourcePolicy};
+    let live = Live::new(|head| {
+        if head
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"stable\"")
+        {
+            return b"HTTP/1.1 304 Not Modified\r\nETag: \"stable\"\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        raw_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: max-age=600\r\nETag: \"stable\"\r\n",
+            b"body{color:navy}",
+        )
+    });
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-rotating-assets-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    let page = Url::parse(&live.base).unwrap();
+    let mut req = HttpRequest::subresource_get(page.join("/style.css").unwrap(), &page);
+    req.resource = Some(ResourcePolicy::new(ResourceKind::Style, None));
+    for n in 0..16 {
+        assert!(
+            client
+                .cookies
+                .store_from_js(&page, &format!("preference={n}; Path=/"))
+        );
+        let r = client.send(req.clone()).unwrap();
+        assert_eq!(r.body, b"body{color:navy}");
+        assert_eq!(r.from_cache, n != 0);
+        assert!(r.version.is_some(), "context change requires a wire check");
+        let local = client.send(req.clone()).unwrap();
+        assert!(local.version.is_none() && local.from_cache);
+        assert_eq!(client.cache.stats().entries, 1, "RAM grew at rotation {n}");
+        assert_eq!(
+            client.cache.stats().disk_entries,
+            1,
+            "disk grew at rotation {n}"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    assert_eq!(client.cache.stats().revalidations, 15);
+    assert_eq!(live.count(), 16);
+    client.cache = HttpCache::new_persistent(dir.clone());
+    let mut offline = req.clone();
+    offline.cache_mode = CacheMode::OnlyIfCached;
+    offline.same_origin_only = true;
+    assert!(
+        client
+            .cookies
+            .store_from_js(&page, "preference=wrong; Path=/")
+    );
+    assert!(
+        client.send(offline.clone()).is_err(),
+        "a shared slot is not a shared response"
+    );
+    assert_eq!(client.cache.stats().disk_entries, 1);
+    assert!(client.cookies.store_from_js(&page, "preference=15; Path=/"));
+    assert!(client.send(offline).unwrap().from_cache);
+    assert!(client.cookies.store_from_js(&page, "preference=16; Path=/"));
+    assert!(client.send(req).unwrap().from_cache);
+    assert_eq!(live.count(), 17);
+    assert_eq!(client.cache.stats().entries, 1);
+    assert_eq!(client.cache.stats().disk_entries, 1);
+    client.cache.clear();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn validation_varying_on_synthetic_cache_control_is_not_shared() {
+    let live = Live::new(|head| {
+        if head.to_ascii_lowercase().contains("if-none-match:") {
+            b"HTTP/1.1 304 Not Modified\r\nVary: Cache-Control\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            raw_response(
+                "200 OK",
+                "Cache-Control: max-age=600\r\nETag: \"v1\"\r\n",
+                b"cached",
+            )
+        }
+    });
+    let client = HttpClient::new();
+    let url = Url::parse(&live.base).unwrap();
+    assert!(!client.fetch_url(&url).unwrap().from_cache);
+    let mut request = HttpRequest::get(url.clone());
+    request.cache_mode = CacheMode::NoCache;
+    assert!(client.send(request).unwrap().from_cache);
+    assert!(!client.fetch_url(&url).unwrap().from_cache);
+    assert_eq!(live.count(), 3);
+}
+
+#[test]
+fn fragmented_stream_preserves_wire_size_and_caches_only_the_decoded_body() {
+    use ferrum_net::{Credentials, ResponsePart};
+    let data: Vec<u8> = (0..8193).map(|n| (n % 227) as u8).collect();
+    let gz = gzip_stored(&data);
+    let encoded_size = gz.len();
+    let live = Live::new(move |_| {
+        let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nCache-Control: max-age=600\r\nVary: Accept-Encoding\r\nConnection: close\r\n\r\n".to_vec();
+        for fragment in gz.chunks(7) {
+            write!(response, "{:x}\r\n", fragment.len()).unwrap();
+            response.extend_from_slice(fragment);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\nX-Finished: yes\r\n\r\n");
+        response
+    });
+    let client = HttpClient::new();
+    let page = Url::parse(&live.base).unwrap();
+    let req = HttpRequest::subresource_get(page.join("/data").unwrap(), &page);
+    let received = Arc::new(Mutex::new((0, Vec::new())));
+    let target = received.clone();
+    let r = client
+        .send_for_script_streaming(
+            req.clone(),
+            &page,
+            None,
+            Credentials::SameOrigin,
+            Arc::new(move |part| {
+                let mut target = target.lock().unwrap();
+                match part {
+                    ResponsePart::Headers(_) => target.0 += 1,
+                    ResponsePart::Bytes(bytes) => {
+                        assert_eq!(target.0, 1);
+                        target.1.extend_from_slice(&bytes)
+                    }
+                    ResponsePart::Uploaded(_) => panic!("unexpected upload"),
+                }
+                true
+            }),
+        )
+        .unwrap();
+    assert!(!r.from_cache && r.body.is_empty());
+    assert_eq!(r.encoded_body_size, encoded_size);
+    assert_eq!(received.lock().unwrap().1, data);
+    let cached = client
+        .send_for_script_streaming(
+            req,
+            &page,
+            None,
+            Credentials::SameOrigin,
+            Arc::new(|_| panic!("cache hit must not send duplicate stream events")),
+        )
+        .unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached.body, data);
+    assert_eq!(cached.encoded_body_size, encoded_size);
+    assert_eq!(live.count(), 1);
+}
+
+#[test]
+fn clear_while_streaming_and_cancellation_prevent_late_cache_writes() {
+    use ferrum_net::{Credentials, ResponsePart, SiteDataScope};
+    let live =
+        Live::new(|_| raw_response("200 OK", "Cache-Control: max-age=600\r\n", &[21; 49152]));
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-stream-clear-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    let page = Url::parse(&live.base).unwrap();
+    let req = HttpRequest::subresource_get(page.join("/data").unwrap(), &page);
+    for cancel in [false, true] {
+        let scope = SiteDataScope::site(&page).unwrap();
+        let cache = client.cache.clone();
+        let first = AtomicBool::new(true);
+        let result = client.send_for_script_streaming(
+            req.clone(),
+            &page,
+            None,
+            Credentials::SameOrigin,
+            Arc::new(move |part| {
+                if matches!(part, ResponsePart::Bytes(_)) && first.swap(false, Ordering::Relaxed) {
+                    if cancel {
+                        return false;
+                    }
+                    assert!(cache.clear_scope(&scope));
+                }
+                true
+            }),
+        );
+        assert_eq!(result.is_err(), cancel);
+        assert_eq!(client.cache.stats().entries, 0);
+        assert_eq!(client.cache.stats().disk_entries, 0);
+    }
+    assert!(!client.send(req.clone()).unwrap().from_cache);
+    assert!(client.send(req).unwrap().from_cache);
+    assert_eq!(live.count(), 3);
+    client.cache.clear();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn request_cache_control_and_pragma_revalidate_shared_entry() {
     let live = Live::new(|head| {
         let lower = head.to_ascii_lowercase();
@@ -515,6 +1228,10 @@ fn request_cache_control_and_pragma_revalidate_shared_entry() {
     assert_eq!(first.text(), "v1");
     let second = client.send(HttpRequest::get(url.clone())).unwrap();
     assert!(second.from_cache);
+    assert!(first.timing.connect_start.is_some());
+    assert!(second.timing.connect_start.is_none());
+    assert!(second.timing.request_start.unwrap() <= second.timing.response_start.unwrap());
+    assert!(second.timing.response_start.unwrap() <= second.timing.response_end);
     assert_eq!(live.count(), 1);
 
     let mut req = HttpRequest::get(url.clone());
@@ -522,6 +1239,9 @@ fn request_cache_control_and_pragma_revalidate_shared_entry() {
         .push(("Cache-Control".into(), "no-cache".into()));
     let revalidated = client.send(req).unwrap();
     assert!(revalidated.from_cache);
+    assert!(revalidated.timing.connect_start.is_some());
+    assert!(revalidated.timing.connect_end.unwrap() <= revalidated.timing.request_start.unwrap());
+    assert!(revalidated.timing.request_start.unwrap() <= revalidated.timing.response_start.unwrap());
     assert_eq!(revalidated.text(), "v1");
     assert_eq!(live.count(), 2);
     assert!(

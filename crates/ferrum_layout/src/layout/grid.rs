@@ -2,10 +2,12 @@
 //! painting order. Intrinsic contributions are applied separately in span
 //! order, so the first item in the DOM cannot consume a whole row twice.
 use super::*;
+mod intrinsic;
 mod lines;
 mod placement;
 mod sizing;
 use placement::{Cell, Extent};
+pub(super) use intrinsic::intrinsic_columns;
 const LIMIT: usize = 1024;
 
 fn tracks(extent: Extent, explicit: &[GridTrack], implicit: &[GridTrack]) -> Vec<GridTrack> {
@@ -89,6 +91,11 @@ fn columns(
         // Spanning items (e.g. `grid-column: 1 / -1`) distribute any remaining intrinsic
         // width requirement across spanned `auto` / `min-content` columns.
         for (c0, c1, id) in spanning {
+            // Spans crossing a flexible track contribute only to those
+            // tracks. The fr pass below already allocates the remaining width.
+            if fr[c0..c1].iter().any(|&f| f > 0.) {
+                continue;
+            }
             let span_tracks: Vec<usize> = (c0..c1.min(count))
                 .filter(|&i| {
                     matches!(
@@ -165,6 +172,24 @@ impl Axis {
     fn span(&self, start: usize, end: usize) -> f32 {
         (self.lines[end] - self.lines[start] - self.gap).max(0.)
     }
+
+    fn end_offset(&self, origin: f32) -> f32 {
+        (self.lines.last().copied().unwrap_or(origin) - self.gap - origin).max(0.)
+    }
+}
+
+pub(super) fn flow_items(ctx: &LayoutSession<'_, '_>, dom_id: NodeId) -> Vec<NodeId> {
+    let mut items = Vec::new();
+    collect_element_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut items);
+    items.retain(|id| {
+        ctx.styles
+            .get(id)
+            .is_some_and(|v| v.display != Display::None && !is_out_of_flow(v))
+    });
+    if items.iter().any(|id| ctx.styles[id].order != 0) {
+        items.sort_by_key(|id| ctx.styles[id].order)
+    }
+    items
 }
 
 pub(super) fn layout_grid_children(
@@ -178,18 +203,13 @@ pub(super) fn layout_grid_children(
     let cy = ln.dims.content.y;
     let cw = ln.dims.content.width;
     let s = &ln.style;
-    let mut items = Vec::new();
-    collect_element_flow_children(ctx.doc, ctx.styles, dom_id, 0, &mut items);
-    items.retain(|id| {
-        ctx.styles
-            .get(id)
-            .is_some_and(|v| v.display != Display::None && !is_out_of_flow(v))
-    });
-    if items.is_empty() {
+    let items = flow_items(ctx, dom_id);
+    if items.is_empty()
+        && s.grid_template_rows.is_empty()
+        && s.grid_template_columns.is_empty()
+        && s.grid_template_areas.is_empty()
+    {
         return 0.;
-    }
-    if items.iter().any(|id| ctx.styles[id].order != 0) {
-        items.sort_by_key(|id| ctx.styles[id].order)
     }
     let explicit = if let Some(min_px) = s.grid_auto_fit_min {
         let count =
@@ -244,7 +264,9 @@ pub(super) fn layout_grid_children(
             }
             y += h + s.row_gap;
         }
-        return (y - cy - s.row_gap).max(0.);
+        let height = (y - cy - s.row_gap).max(0.);
+        ln.grid_extent = [axis.end_offset(cx), height];
+        return height;
     }
     let grid = placement::place(s, ctx.styles, &items, explicit.len());
     let defs = tracks(grid.columns, &explicit, &s.grid_auto_columns);
@@ -313,9 +335,10 @@ fn align_child(
         && !before
         && !after
         && child.style.height.is_auto()
+        && !child.style.height_fit_content
         && child.style.aspect_ratio.is_none()
         && !is_media_replaced
-        && free > 0.01
+        && free.abs() > 0.01
     {
         let new_content_h = apply_explicit_height_constraints(
             &child.style,

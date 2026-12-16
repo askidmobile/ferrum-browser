@@ -3,11 +3,23 @@
 use super::*;
 use ferrum_js::frames::{self as bridge, Endpoint, Message};
 use ferrum_net::{EmbedPolicy, ReferrerPolicy};
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 const MAX_DEPTH: usize = 3;
 const MAX_FRAMES: usize = 16;
 const MAX_SURFACE_PIXELS: u64 = 4_194_304;
+
+// A hidden or unrepresentable child has no surface by design. Keep its dirty
+// bits and JS tasks alive, but invalidate the parent only when it can paint it.
+// A resize, style update or zoom change will schedule a new parent paint.
+fn surface_size(rect: &Rect, zoom: f32) -> Option<(u32, u32)> {
+    let width = (rect.width * zoom).round() as u32;
+    let height = (rect.height * zoom).round() as u32;
+    ((1..=4096).contains(&width)
+        && (1..=4096).contains(&height)
+        && u64::from(width) * u64::from(height) <= MAX_SURFACE_PIXELS)
+        .then_some((width, height))
+}
 
 #[derive(Default)]
 pub(super) struct Host {
@@ -21,7 +33,78 @@ pub(super) struct Host {
     pub(super) focus: Option<NodeId>,
     pub(super) pressed: Option<NodeId>,
 }
+
+// Only the duration of a parent callback may see a child's runtime.
+// The host owns the sole strong reference and returns it to the child
+// before normal loading, layout or input handling continues.
+struct LinkedChild<'a> {
+    id: NodeId,
+    tab: &'a mut Tab,
+    cell: Option<Rc<RefCell<JsRuntime>>>,
+    generation: u64,
+}
+impl Drop for LinkedChild<'_> {
+    fn drop(&mut self) {
+        let vm = Rc::into_inner(self.cell.take().unwrap())
+            .expect("frame bridge retained a strong reference")
+            .into_inner();
+        let layout = vm.doc.dirty_generation != self.generation || vm.dom_mutated || vm.focus_changed;
+        if layout {
+            self.tab.needs_style_and_layout = true;
+        }
+        if layout || vm.canvas_dirty {
+            self.tab.needs_repaint = true;
+            self.tab.bump_paint_epoch();
+        }
+        self.tab.js = Some(vm);
+    }
+}
+
 impl Host {
+    pub(super) fn with_children<T>(
+        &mut self,
+        parent: &mut JsRuntime,
+        run: impl FnOnce(&mut JsRuntime) -> T,
+    ) -> T {
+        if self.children.is_empty() || parent.frames.opaque {
+            return run(parent);
+        }
+        let mut links = Vec::new();
+        for (&id, child) in &mut self.children {
+            let tab = &mut *child.tab;
+            if child.loaded != Some(tab.nav_generation)
+                || tab.frames.denied
+                || !tab.js_enabled
+                || tab.frames.context.as_ref().is_none_or(|ctx| ctx.opaque)
+                || parent.frames.restricted.contains(&id)
+                || !parent.iframe_docs.contains_key(&id)
+            {
+                continue;
+            }
+            let Some(vm) = tab.js.take() else { continue };
+            let generation = vm.doc.dirty_generation;
+            let cell = Rc::new(RefCell::new(vm));
+            let handle = Rc::downgrade(&cell);
+            let link = LinkedChild { id, tab, cell: Some(cell), generation };
+            if bridge::link_child(parent, id, &handle) {
+                links.push(link);
+            }
+        }
+        let result = run(parent);
+        for link in &links {
+            let child = link.cell.as_ref().unwrap().borrow();
+            if child.focus_changed {
+                if child.focused_node.is_some() && parent.focused_node == Some(link.id) {
+                    self.focus = Some(link.id);
+                } else if self.focus == Some(link.id) {
+                    self.focus = None;
+                }
+            }
+            bridge::refresh_child(parent, link.id, &child);
+        }
+        result
+    }
+
     pub(super) fn reset(&mut self) {
         self.surfaces.clear();
         self.children.clear();
@@ -110,6 +193,30 @@ impl Spec {
 }
 
 impl Tab {
+    /// Committed same-origin children available to native diagnostics.
+    /// Never include an opaque document, a stale navigation, or an
+    /// uncommitted child whose final post-redirect origin is unknown.
+    pub fn embedded_tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.frames.children.iter().filter_map(|(&id, child)| {
+            let parent = self.js.as_ref()?;
+            let tab = child.tab.as_ref();
+            let inner = tab.js.as_ref()?;
+            (child.loaded == Some(tab.nav_generation)
+                && !tab.frames.denied
+                && !parent.frames.opaque
+                && !inner.frames.opaque
+                && !parent.frames.restricted.contains(&id)
+                && self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
+                && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
+                && parent.iframe_docs.contains_key(&id)
+                && parent.doc.composed_root(id) == parent.doc.root()
+                && matches!(self.url.scheme.as_str(), "http" | "https")
+                && self.url.same_origin(&tab.url)
+                && parent.base_url.same_origin(&inner.base_url))
+            .then_some(tab)
+        })
+    }
+
     pub(super) fn with_parent<T>(
         &mut self,
         outer: &mut Option<JsRuntime>,
@@ -348,6 +455,7 @@ impl Tab {
             }
         }
         let mut waiting = 0;
+        let mut loaded = Vec::new();
         for (&id, child) in &mut self.frames.children {
             let tab = &mut child.tab;
             let focused = self.page_focused && self.frames.focus == Some(id);
@@ -361,6 +469,9 @@ impl Tab {
                 && (tab.needs_repaint
                     || tab.needs_style_and_layout
                     || !self.frames.surfaces.contains_key(&id))
+                && self.layout.as_ref().is_none_or(|layout| {
+                    layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
+                })
             {
                 self.needs_repaint = true;
             }
@@ -378,6 +489,9 @@ impl Tab {
                 }
             }
             if child.loaded == Some(tab.nav_generation) {
+                if let Some(rt) = &tab.js {
+                    bridge::refresh_child(js, id, rt);
+                }
                 continue;
             }
             let ready = tab.frames.denied
@@ -394,20 +508,27 @@ impl Tab {
                 && !tab.frames.context.as_ref().unwrap().opaque
                 && self.url.same_origin(&tab.url);
             bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
-            dispatch_dom_event(
-                js,
-                Some(id),
-                DomEventInit {
-                    event_type: "load".into(),
-                    ..Default::default()
-                },
-            );
+            loaded.push(id);
             self.needs_repaint = true;
         }
         let js = self.js.as_mut().unwrap();
         js.frames.waiting = waiting;
-        for (source, msg) in inbox {
-            bridge::deliver(js, source, msg);
+        if !loaded.is_empty() || !inbox.is_empty() {
+            self.frames.with_children(js, |js| {
+                for id in loaded {
+                    dispatch_dom_event(
+                        js,
+                        Some(id),
+                        DomEventInit {
+                            event_type: "load".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                for (source, msg) in inbox {
+                    bridge::deliver(js, source, msg);
+                }
+            });
         }
     }
 
@@ -426,17 +547,10 @@ impl Tab {
                 child.tab.needs_style_and_layout = false;
                 continue;
             }
-            let width = (rect.width * self.zoom).round() as u32;
-            let height = (rect.height * self.zoom).round() as u32;
-            if width == 0
-                || height == 0
-                || width > 4096
-                || height > 4096
-                || u64::from(width) * u64::from(height) > MAX_SURFACE_PIXELS
-            {
+            let Some((width, height)) = surface_size(rect, self.zoom) else {
                 self.frames.surfaces.remove(&id);
                 continue;
-            }
+            };
             let visible_caret = caret && self.frames.focus == Some(id);
             let tab = &mut child.tab;
             if self

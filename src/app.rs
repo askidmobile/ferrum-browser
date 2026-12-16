@@ -52,6 +52,8 @@ pub struct BrowserApp {
     panel: Option<crate::ui::site_info::Panel>,
     cleanup: Option<site_info::Cleanup>,
     pub context_menu: Option<ContextMenu>,
+    pending_page_menu: Option<menu::PageMenuGesture>,
+    page_menu_serial: u64,
     native_button: Option<MouseButton>,
     menu_keys: Vec<Key>,
     settings_saved: bool,
@@ -110,7 +112,7 @@ impl BrowserApp {
             .unwrap_or_else(|| storage.settings.home());
 
         let ui_wake: Arc<OnceLock<WindowWaker>> = Arc::default();
-        let vp_w = (width as f32 - 12.0).max(200.0);
+        let vp_w = (width as f32 - crate::ui::scrollbar_gutter(&first_url)).max(200.0);
         let vp_h = (height as f32 - crate::ui::top_height(storage.settings.show_bookmark_bar)).max(200.0);
         let first_tab = if threaded {
             Tab::desktop(
@@ -143,7 +145,7 @@ impl BrowserApp {
             false,
             None,
             &mut fonts,
-        );
+        ).for_page(&first_tab);
 
         Self {
             threaded,
@@ -173,6 +175,8 @@ impl BrowserApp {
             panel: None,
             cleanup: None,
             context_menu: None,
+            pending_page_menu: None,
+            page_menu_serial: 0,
             native_button: None,
             menu_keys: Vec::new(),
             settings_saved: true,
@@ -204,9 +208,8 @@ impl BrowserApp {
     pub fn set_gpu_video_overlay(&mut self, enabled: bool) {
         if self.gpu_video_overlay != enabled {
             self.gpu_video_overlay = enabled;
-            let active_gpu = enabled && !self.is_fullscreen();
             for tab in &mut self.tabs {
-                tab.configure_gpu_video(active_gpu);
+                tab.configure_gpu_video(enabled);
             }
             self.top_chrome_dirty = true;
             self.needs_redraw = true;
@@ -218,7 +221,6 @@ impl BrowserApp {
     pub fn has_pending_video_only(&self) -> bool {
         self.window_visible
             && !self.should_quit
-            && !self.is_fullscreen()
             && self.gpu_video_overlay
             && self.cur_tab().has_video_overlay_dirty()
     }
@@ -226,7 +228,7 @@ impl BrowserApp {
     /// Fast-path GPU video-only present: skips chrome repaint and UI texture upload,
     /// updating only the D3D11 NV12 Y/UV textures over the already-resident UI texture.
     pub fn present_video_only(&mut self, window: &mut PlatformWindow) {
-        if !self.window_visible || self.should_quit || self.is_fullscreen() {
+        if !self.window_visible || self.should_quit {
             let _ = self.tabs[self.active_tab].take_video_overlay_dirty();
             return;
         }
@@ -243,6 +245,7 @@ impl BrowserApp {
             if let Some(overlay) = self.tabs[self.active_tab].active_video_overlay(vp)
                 && window.present_video_only(overlay)
             {
+                self.tabs[self.active_tab].note_video_submission(window.submitted_video());
                 return;
             }
         }
@@ -294,6 +297,18 @@ impl BrowserApp {
                 .unwrap_or(false)
     }
 
+    /// Wait only for the remainder of a frame. Input, renderer commits and
+    /// video still wake the window immediately through its native message queue.
+    pub fn next_event_wait(&self) -> Duration {
+        let now = Instant::now();
+        let cap = if crate::ui::has_active_ui_animation() {
+            Duration::from_nanos(1_000_000_000 / 60)
+        } else {
+            Duration::from_millis(100)
+        };
+        self.tabs.iter().filter_map(|tab| tab.time_until_tick(now)).fold(cap, Duration::min)
+    }
+
     pub fn sync_omnibox_from_active_tab(&mut self) {
         if self.focus != ActiveFocus::Omnibox {
             let u = self.cur_tab().url.to_string();
@@ -307,6 +322,7 @@ impl BrowserApp {
         self.selected_suggestion = None;
         self.show_site_info = false;
         self.context_menu = None;
+        self.pending_page_menu = None;
         self.sync_omnibox_from_active_tab();
         if self.show_find {
             let query = self.find_input.text.clone();
@@ -328,21 +344,23 @@ impl BrowserApp {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let vp = self.chrome_layout.webpage_viewport;
+        let width = vp.width + crate::ui::scrollbar_gutter(&self.cur_tab().url)
+            - crate::ui::scrollbar_gutter(&url);
         let mut tab = if self.threaded {
             Tab::desktop(
                 id,
                 url,
                 self.http.clone(),
                 &mut self.storage,
-                vp.width,
+                width,
                 vp.height,
                 switch_to,
                 Arc::clone(&self.ui_wake),
             )
         } else {
-            Tab::new(id,url,self.http.clone(),&mut self.storage,vp.width,vp.height)
+            Tab::new(id,url,self.http.clone(),&mut self.storage,width,vp.height)
         };
-        tab.configure_gpu_video(self.gpu_video_overlay && !self.is_fullscreen());
+        tab.configure_gpu_video(self.gpu_video_overlay);
         self.tabs.push(tab);
         if switch_to {
             self.active_tab = self.tabs.len() - 1;
@@ -474,7 +492,7 @@ impl BrowserApp {
             self.show_site_info,
             self.context_menu.as_ref(),
             &mut self.fonts,
-        );
+        ).for_page(&self.tabs[self.active_tab]);
         let vp = self.chrome_layout.webpage_viewport;
         let dark = self.storage.settings.dark_mode;
         self.tabs[self.active_tab].set_viewport(vp.width, vp.height, dark);
@@ -538,14 +556,17 @@ impl BrowserApp {
             self.top_chrome_dirty = true;
             self.needs_redraw = true;
         }
-        let allow_gpu_video = self.gpu_video_overlay && !self.is_fullscreen();
+        let allow_gpu_video = self.gpu_video_overlay;
         let mut new_tabs = Vec::new();
         let mut title_changed = false;
+        let mut preferences = false;
 
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             let active = idx == self.active_tab;
             let visible = active && self.window_visible;
             let focused = visible && self.window_focused && self.focus==ActiveFocus::Page;
+            let loading = tab.is_loading();
+            let had_link = tab.hovered_link.is_some();
             tab.configure_gpu_video(allow_gpu_video);
             tab.prepare_panel(visible,focused,(visible && self.show_devtools).then_some(self.devtools_tab));
             match tab.tick(&mut self.storage) {
@@ -558,12 +579,27 @@ impl BrowserApp {
                 _ => {}
             }
             new_tabs.extend(tab.opened_by_page().into_iter().map(|(url,focus)|(url,focus && active)));
+            if std::mem::take(&mut tab.preferences_pending) && focused
+                && tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings")
+            {
+                preferences = true;
+            }
+            // The last network response can arrive together with a partial
+            // content update. Reusing the old toolbar in that frame would
+            // leave Stop and the progress bar visible until the next input.
+            if loading != tab.is_loading() || (active && had_link && tab.hovered_link.is_none()) {
+                self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+            }
             if active && tab.needs_repaint {
                 self.needs_redraw = true;
             }
         }
 
         self.check_panel();
+        if preferences && !self.is_fullscreen() && self.context_menu.is_none() {
+            self.open_menu(crate::ui::MenuPage::Preferences, Some(1));
+        }
         for (u,active) in new_tabs {
             self.open_new_tab(u, active);
         }
@@ -575,6 +611,7 @@ impl BrowserApp {
             window.set_cursor(cursor);
         }
         self.sync_fullscreen(window);
+        self.finish_page_menu();
         if title_changed {
             self.sync_omnibox_from_active_tab();
             window.set_title(&self.window_title());
@@ -606,6 +643,7 @@ impl BrowserApp {
     }
 
     pub fn handle_event(&mut self, event: WindowEvent, window: &mut PlatformWindow) {
+        self.update_page_menu_gesture(&event);
         if !matches!(event, WindowEvent::MouseMove { .. } | WindowEvent::MouseWheel { .. }) {
             self.top_chrome_dirty = true;
         }
@@ -668,8 +706,8 @@ impl BrowserApp {
                     self.omnibox.set_cursor_from_x(
                         x - (ob.x + 30.0),
                         &mut self.fonts,
-                        "Segoe UI",
-                        13.5,
+                        crate::assets::FONT_UI,
+                        crate::ui::ADDRESS_FONT_SIZE,
                         true,
                     );
                     self.needs_redraw = true;
@@ -710,10 +748,11 @@ impl BrowserApp {
                 self.reset_caret_blink();
                 if !self.is_fullscreen() && (self.context_menu.is_some()
                     || self.is_point_in_floating_ui(x,y)
-                    || !self.chrome_layout.webpage_viewport.contains(x,y)
-                    || button == MouseButton::Right)
+                    || !self.chrome_layout.webpage_viewport.contains(x,y))
                 {
                     self.native_button = Some(button);
+                } else if self.native_button == Some(button) {
+                    self.native_button = None;
                 }
                 self.handle_mouse_down(button, x, y, modifiers, window);
             }
@@ -733,13 +772,15 @@ impl BrowserApp {
 
                 let vp = self.chrome_layout.webpage_viewport;
                 if vp.contains(x, y) && !self.is_point_in_floating_ui(x, y) {
-                    let action = self.tabs[self.active_tab].handle_mouse_up(
+                    let menu = self.release_page_menu(button, x, y);
+                    let action = self.tabs[self.active_tab].release_mouse(
                         vp,
                         button,
                         x,
                         y,
                         modifiers,
                         &mut self.storage,
+                        menu,
                     );
                     match action {
                         TabAction::OpenNewTab(u) => self.open_new_tab(u, true),
@@ -749,8 +790,10 @@ impl BrowserApp {
                         }
                         TabAction::None => {}
                     }
+                    self.finish_page_menu();
                     self.needs_redraw = true;
                 } else {
+                    self.pending_page_menu = None;
                     self.tabs[self.active_tab].cancel_pointer_drag();
                 }
             }
@@ -769,8 +812,14 @@ impl BrowserApp {
                     self.cur_tab_mut().set_zoom(cur_z + delta_y * 0.1);
                 } else {
                     let vp = self.chrome_layout.webpage_viewport;
-                    self.cur_tab_mut()
-                        .scroll_at(vp, x, y, -delta_x * 48.0, -delta_y * 64.0);
+                    // WM_MOUSEHWHEEL is positive towards the right. Shift
+                    // redirects a conventional vertical wheel to that axis.
+                    let (dx, dy) = if modifiers.shift && delta_x == 0. {
+                        (-delta_y * 48., 0.)
+                    } else {
+                        (delta_x * 48., -delta_y * 64.)
+                    };
+                    self.cur_tab_mut().scroll_at(vp, x, y, dx, dy);
                 }
                 if !self.cur_tab().is_remote() || self.cur_tab().needs_repaint {
                     self.needs_redraw = true;
@@ -946,8 +995,10 @@ impl BrowserApp {
             return;
         }
 
-        if button == MouseButton::Right {
-            self.open_context_menu(x, y);
+        if button == MouseButton::Right
+            && (!self.chrome_layout.webpage_viewport.contains(x, y) || self.is_point_in_floating_ui(x, y))
+        {
+            self.open_context_menu(x, y, None);
             return;
         }
 
@@ -1074,8 +1125,8 @@ impl BrowserApp {
                 self.omnibox.set_cursor_from_x(
                     x - (ob.x + 30.0),
                     &mut self.fonts,
-                    "Segoe UI",
-                    13.5,
+                    crate::assets::FONT_UI,
+                    crate::ui::ADDRESS_FONT_SIZE,
                     mods.shift,
                 );
                 self.dragging_omnibox = true;
@@ -1206,39 +1257,20 @@ impl BrowserApp {
             self.focus = ActiveFocus::Page;
             self.suggestions.clear();
             self.sync_omnibox_from_active_tab();
+            if button == MouseButton::Right {
+                self.begin_page_menu();
+            }
             self.tabs[self.active_tab].handle_mouse_down(vp, button, x, y, mods, &mut self.fonts);
             self.needs_redraw = true;
         }
     }
 
-    fn open_context_menu(&mut self, x: f32, y: f32) {
+    fn open_context_menu(&mut self, x: f32, y: f32, target: Option<crate::tab::ContextReply>) {
         self.show_site_info = false;
-        let vp = self.chrome_layout.webpage_viewport;
         let mut items: Vec<(String, ContextMenuAction)> = Vec::new();
         let tab = self.cur_tab();
-        let hit = if vp.contains(x, y) {
-            tab.hit_test(vp, x, y)
-        } else {
-            None
-        };
-        let hit_link = hit
-            .as_ref()
-            .and_then(|h| h.link_href.as_ref())
-            .map(|href| {
-                tab.resolve_base_url
-                    .join(href)
-                    .map(|u| u.to_string())
-                    .unwrap_or_else(|_| href.clone())
-            });
-        let hovered_link = hit_link.or_else(|| {
-            if vp.contains(x, y) {
-                tab.hovered_link.clone()
-            } else {
-                None
-            }
-        });
-
-        if let Some(link) = hovered_link {
+        // Use the release hit, including when no hover update has arrived.
+        if let Some(link) = target.as_ref().and_then(|t| t.link.clone()) {
             items.push((
                 String::from("Открыть ссылку в новой вкладке"),
                 ContextMenuAction::OpenLinkNewTab(link.clone()),
@@ -1252,8 +1284,8 @@ impl BrowserApp {
         items.push((String::from("Вперёд"), ContextMenuAction::Forward));
         items.push((String::from("Перезагрузить"), ContextMenuAction::Reload));
         items.push((String::from("Просмотреть исходный код"), ContextMenuAction::ViewSource));
-        if vp.contains(x, y) {
-            let node = hit.map(|h| h.node);
+        if let Some(target) = target {
+            let node = target.node.map(ferrum_html::NodeId);
             items.push((String::from("Исследовать элемент"), ContextMenuAction::InspectElement(node)));
         }
 
@@ -1261,6 +1293,7 @@ impl BrowserApp {
             x, y, items, page: None, selected: None, hints: Vec::new(),
         });
         self.chrome_layout.context_menu_rows.clear();
+        self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -1638,9 +1671,14 @@ impl BrowserApp {
         let (win_w, win_h) = window.size();
         self.painter.resize(win_w, win_h);
         if self.is_fullscreen() {
-            self.last_present_sig = None;
             self.top_chrome_dirty = true;
             self.paint_fullscreen(window);
+            self.last_present_sig = Some((
+                win_w,
+                win_h,
+                self.tabs[self.active_tab].id,
+                self.tabs[self.active_tab].nav_generation,
+            ));
             return;
         }
 
@@ -1661,7 +1699,7 @@ impl BrowserApp {
             self.show_site_info,
             self.context_menu.as_ref(),
             &mut self.fonts,
-        );
+        ).for_page(&self.tabs[self.active_tab]);
 
         window.set_caption_drag_region(
             self.chrome_layout.caption_drag_x0,
@@ -1774,6 +1812,7 @@ impl BrowserApp {
             dirty_y1,
             video_overlay,
         );
+        self.tabs[self.active_tab].note_video_submission(window.submitted_video());
         if let Some(panel) = &mut self.panel {
             panel.painted = true;
         }

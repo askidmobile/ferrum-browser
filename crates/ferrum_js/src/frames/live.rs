@@ -1,0 +1,702 @@
+//! Short-lived links to same-origin child realms. A node in the embedding
+//! document has its own wrapper and arena ID. No heap IDs cross the boundary.
+use super::*;
+use crate::web_apis::{is_connected_to_main_doc, wrap_dom_node};
+
+pub(super) struct Mirror {
+    frame: NodeId,
+    child: Parent,
+    local: HashMap<NodeId, NodeId>,
+    remote: HashMap<NodeId, NodeId>,
+    generation: Option<u64>,
+    focused: Option<NodeId>,
+    // Weak cache in the parent heap. A reachable wrapper keeps its ticket
+    // alive in the child even after the corresponding property changes.
+    methods: HashMap<u32, (ObjId, Rc<u32>)>,
+}
+
+// Only tickets cross the realm boundary. The child alone owns its heap IDs.
+#[derive(Default)]
+pub(super) struct Functions {
+    next: u32,
+    keys: HashMap<ObjId, u32>,
+    targets: HashMap<u32, (ObjId, Weak<u32>)>,
+}
+
+impl Functions {
+    fn capture(&mut self, target: ObjId) -> Option<Rc<u32>> {
+        let key = match self.keys.get(&target) {
+            Some(&key) => key,
+            None => {
+                self.next = self.next.checked_add(1)?;
+                self.keys.insert(target, self.next);
+                self.next
+            }
+        };
+        if let Some(ticket) = self.targets.get(&key).and_then(|(_, weak)| weak.upgrade()) {
+            return Some(ticket);
+        }
+        let ticket = Rc::new(key);
+        self.targets.insert(key, (target, Rc::downgrade(&ticket)));
+        Some(ticket)
+    }
+}
+
+pub(crate) fn trace_functions(frames: &mut FrameState, mut mark: impl FnMut(ObjId)) {
+    let Functions { keys, targets, .. } = &mut frames.functions;
+    targets.retain(|_, (id, ticket)| {
+        if ticket.strong_count() == 0 {
+            keys.remove(id);
+            false
+        } else {
+            mark(*id);
+            true
+        }
+    });
+}
+
+pub(crate) fn sweep_functions(frames: &mut FrameState, marked: &[bool]) {
+    for mirror in frames.mirrors.values_mut() {
+        mirror.methods.retain(|_, (id, _)| marked[id.0]);
+    }
+}
+
+fn permitted(parent: &JsRuntime, frame: NodeId, child: &JsRuntime) -> bool {
+    !parent.frames.opaque
+        && !child.frames.opaque
+        && !parent.frames.restricted.contains(&frame)
+        && matches!(parent.base_url.scheme.as_str(), "http" | "https")
+        && parent.base_url.same_origin(&child.base_url)
+        && is_connected_to_main_doc(&parent.doc, frame)
+        && parent.doc.as_element(frame).is_some_and(|el| {
+            el.tag_name == "iframe"
+                && el.get_attr("sandbox").is_none_or(|flags| {
+                    flags
+                        .split_ascii_whitespace()
+                        .any(|s| s.eq_ignore_ascii_case("allow-same-origin"))
+                        && flags
+                            .split_ascii_whitespace()
+                            .any(|s| s.eq_ignore_ascii_case("allow-scripts"))
+                })
+        })
+}
+
+impl Mirror {
+    fn remember(&mut self, child: NodeId, local: NodeId) {
+        self.local.insert(child, local);
+        self.remote.insert(local, child);
+    }
+
+    // Reconcile in document order. Arena IDs are never recycled. Moving a
+    // child reuses its original wrapper, including in a previous NodeList.
+    // A replacement with an identical ID attribute is still a new node.
+    fn sync(&mut self, outer: &mut Document, inner: &Document, sub: NodeId) {
+        if self.generation == Some(inner.dirty_generation) {
+            return;
+        }
+        let mut pending = vec![(inner.root(), sub)];
+        while let Some((from, to)) = pending.pop() {
+            if let Some(root) = inner.shadow_root(from)
+                && let Some(config) = inner.shadow(root)
+                && let Some(copy) = outer.shadow_root(to).or_else(|| {
+                    outer.attach_shadow(ferrum_html::ShadowRoot {
+                        host: to,
+                        ..*config
+                    })
+                })
+            {
+                self.remember(root, copy);
+                pending.push((root, copy));
+            }
+            if let (Some(content), Some(copy)) =
+                (inner.template_contents(from), outer.template_contents(to))
+            {
+                self.remember(content, copy);
+                pending.push((content, copy));
+            }
+            let mut cursor = outer.nodes[to.0].first_child;
+            for id in inner.child_ids(from) {
+                let source = &inner.nodes[id.0].kind;
+                let local = if let Some(&existing) = self.local.get(&id) {
+                    let dst = &mut outer.nodes[existing.0].kind;
+                    match (&mut *dst, source) {
+                        (NodeKind::Element(a), NodeKind::Element(b))
+                            if a.attribute_generation != b.attribute_generation
+                                || a.input_value != b.input_value
+                                || a.checked != b.checked
+                                || a.selected != b.selected
+                                || a.selection != b.selection =>
+                        {
+                            a.clone_from(b);
+                        }
+                        (NodeKind::Text(a), NodeKind::Text(b))
+                        | (NodeKind::Comment(a), NodeKind::Comment(b))
+                            if a != b =>
+                        {
+                            a.clone_from(b);
+                        }
+                        _ => {}
+                    }
+                    existing
+                } else {
+                    let copy = outer.alloc_node(source.clone());
+                    if let Some(surface) = inner.canvas_surfaces.get(&id) {
+                        outer.canvas_surfaces.insert(
+                            copy,
+                            ferrum_html::CanvasSurface::new(surface.width, surface.height),
+                        );
+                    }
+                    self.remember(id, copy);
+                    copy
+                };
+                if cursor == Some(local) {
+                    cursor = outer.nodes[local.0].next_sibling;
+                } else {
+                    outer.insert_before(to, local, cursor);
+                }
+                if inner.nodes[id.0].first_child.is_some()
+                    || outer.nodes[local.0].first_child.is_some()
+                    || inner.template_contents(id).is_some()
+                    || inner.shadow_root(id).is_some()
+                {
+                    pending.push((id, local));
+                }
+            }
+            while let Some(stale) = cursor {
+                cursor = outer.nodes[stale.0].next_sibling;
+                outer.detach(stale);
+            }
+        }
+        outer.mark_dirty();
+        self.generation = Some(inner.dirty_generation);
+    }
+}
+
+pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Document) {
+    let mut mirror = Mirror {
+        frame,
+        child: Parent::new(),
+        local: HashMap::new(),
+        remote: HashMap::new(),
+        generation: None,
+        focused: None,
+        methods: HashMap::new(),
+    };
+    mirror.remember(doc.root(), sub);
+    mirror.sync(&mut rt.doc, doc, sub);
+    rt.frames.mirrors.insert(sub, mirror);
+}
+
+/// The embedder owns the strong reference for one parent turn only.
+pub fn link_child(parent: &mut JsRuntime, frame: NodeId, handle: &Parent) -> bool {
+    let Some(&sub) = parent.iframe_docs.get(&frame) else {
+        return false;
+    };
+    let Some(cell) = handle.upgrade() else {
+        return false;
+    };
+    let Ok(mut child) = cell.try_borrow_mut() else {
+        return false;
+    };
+    if !child.scripting_enabled || !permitted(parent, frame, &child) {
+        return false;
+    }
+    let Some(link) = parent.frames.mirrors.get_mut(&sub) else {
+        return false;
+    };
+    link.child = handle.clone();
+    child.frames.embedding = Some((frame, sub));
+    true
+}
+
+/// An event initiated by the child can have listeners on wrappers in
+/// the parent. Check the original path first so ordinary child events
+/// without external observers do not trigger a tree synchronization.
+pub(crate) fn notify_parent(
+    child: &JsRuntime,
+    target: NodeId,
+    path: impl Iterator<Item = NodeId>,
+    observes: impl Fn(&JsRuntime, NodeId) -> bool,
+    fire: impl FnOnce(&mut JsRuntime, NodeId) -> bool,
+) -> Option<bool> {
+    let (frame, sub) = child.frames.embedding?;
+    if child.doc.nodes[target.0].owner_doc != child.doc.root() {
+        return None;
+    }
+    let slot = same_origin_parent(child)?;
+    let mut parent = slot.try_borrow_mut().ok()?;
+    if !permitted(&parent, frame, child) || parent.iframe_docs.get(&frame) != Some(&sub) {
+        return None;
+    }
+    let link = parent.frames.mirrors.get(&sub)?;
+    if !path
+        .filter_map(|n| link.local.get(&n))
+        .any(|&n| observes(&parent, n))
+    {
+        return None;
+    }
+    // An input value or checked state need not change dirty_generation.
+    // A detached target still dispatches along its pre-removal path.
+    if child.doc.composed_root(target) == child.doc.root() {
+        parent.frames.mirrors.get_mut(&sub)?.generation = None;
+        refresh_child(&mut parent, frame, child);
+    }
+    let local = *parent.frames.mirrors.get(&sub)?.local.get(&target)?;
+    Some(fire(&mut parent, local))
+}
+
+pub(crate) struct Detail(Data);
+
+impl Detail {
+    pub(crate) fn capture(rt: &JsRuntime, value: &JsVal) -> Option<Self> {
+        copy_data(rt, value, 0, &mut 1_048_576, &mut HashSet::new()).map(Self)
+    }
+
+    pub(crate) fn restore(self, rt: &mut JsRuntime) -> JsVal {
+        restore(rt, self.0)
+    }
+}
+
+pub fn refresh_child(parent: &mut JsRuntime, frame: NodeId, child: &JsRuntime) {
+    if let Some(&sub) = parent.iframe_docs.get(&frame)
+        && permitted(parent, frame, child)
+        && let Some(link) = parent.frames.mirrors.get_mut(&sub)
+    {
+        link.sync(&mut parent.doc, &child.doc, sub);
+        link.focused = child.focused_node.and_then(|n| link.local.get(&n).copied());
+    }
+}
+
+pub(crate) fn refresh(rt: &mut JsRuntime, node: NodeId) {
+    if rt.frames.mirrors.is_empty() {
+        return;
+    }
+    let sub = rt.doc.nodes[node.0].owner_doc;
+    if let Some(link) = rt.frames.mirrors.get(&sub)
+        && let Some(cell) = link.child.upgrade()
+        && let Ok(child) = cell.try_borrow()
+    {
+        refresh_child(rt, link.frame, &child);
+    }
+}
+
+pub(crate) fn focused(rt: &JsRuntime, doc: NodeId) -> Option<NodeId> {
+    rt.frames.mirrors.get(&doc)?.focused
+}
+
+/// A connected frame document keeps wrapper expandos and listeners alive
+/// even between host turns, when its temporary VM link is absent.
+pub(crate) fn connected(rt: &JsRuntime, node: NodeId) -> bool {
+    if rt.frames.mirrors.is_empty() {
+        return false;
+    }
+    let doc = rt.doc.nodes[node.0].owner_doc;
+    rt.frames.mirrors.get(&doc).is_some_and(|m| {
+        rt.iframe_docs.get(&m.frame) == Some(&doc)
+            && !rt.frames.restricted.contains(&m.frame)
+            && rt.doc.composed_root(node) == doc
+            && is_connected_to_main_doc(&rt.doc, m.frame)
+    })
+}
+
+// A parent can still dispatch an event through a detached button in a
+// previously returned NodeList. During child GC the parent may be suspended
+// mid-call, so conservatively include its allocated objects until its next
+// sweep. Only already mirrored nodes of the current document can match.
+pub(crate) fn trace_parent_nodes(child: &JsRuntime, mut visit: impl FnMut(NodeId)) {
+    let Some((frame, sub)) = child.frames.embedding else { return };
+    let Some(slot) = same_origin_parent(child) else { return };
+    let Ok(parent) = slot.try_borrow() else { return };
+    if !permitted(&parent, frame, child) || parent.iframe_docs.get(&frame) != Some(&sub) {
+        return;
+    }
+    let Some(link) = parent.frames.mirrors.get(&sub) else { return };
+    let mut mapped = |id| {
+        if let Some(&remote) = link.remote.get(&id) {
+            visit(remote);
+        }
+    };
+    for obj in &parent.heap {
+        if obj.alive {
+            parent.trace_dom_nodes(&obj.kind, &mut mapped);
+        }
+    }
+    parent.doc.mutations.trace_nodes(mapped);
+}
+
+// Suspend the embedding VM in the borrowed slot while its child runs.
+// A child handler may call a same-origin parent function synchronously.
+// Recursive attempts to enter a busy slot fail try_borrow_mut. The guard
+// restores both runtimes even if the embedder unwinds.
+struct Turn<'a> {
+    active: &'a mut JsRuntime,
+    slot: Rc<RefCell<JsRuntime>>,
+    previous: Parent,
+}
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.active.frames.parent = std::mem::take(&mut self.previous);
+        std::mem::swap(self.active, &mut *self.slot.borrow_mut());
+    }
+}
+
+pub(crate) fn invoke<T>(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    call: impl FnOnce(&mut JsRuntime, NodeId) -> T,
+) -> Option<T> {
+    if rt.frames.mirrors.is_empty() {
+        return None;
+    }
+    let sub = rt.doc.nodes[node.0].owner_doc;
+    let link = rt.frames.mirrors.get(&sub)?;
+    let frame = link.frame;
+    let foreign = *link.remote.get(&node)?;
+    let slot = link.child.upgrade()?;
+    let mut child = slot.try_borrow_mut().ok()?;
+    if !permitted(rt, frame, &child)
+        || !child.scripting_enabled
+        || rt.iframe_docs.get(&frame) != Some(&sub)
+        || child.doc.get(foreign).is_none()
+        || ferrum_platform::stack_is_low()
+    {
+        return None;
+    }
+    let previous = std::mem::replace(&mut child.frames.parent, Rc::downgrade(&slot));
+    std::mem::swap(rt, &mut *child);
+    drop(child);
+    let turn = Turn {
+        active: rt,
+        slot,
+        previous,
+    };
+    turn.active.begin_task();
+    let result = turn.active.with_canvas_batch(|inner| call(inner, foreign));
+    // A child driven exclusively by calls from the parent may never run an
+    // independent timer. Once the call has returned, only copied data and
+    // stable DOM IDs can leave this realm. Reuse normal GC thresholds here.
+    if !turn.active.checkpoint_pending && !turn.active.doc.mutations.busy() {
+        turn.active.maybe_collect_garbage();
+    }
+    let dirty = turn.active.dom_mutated || turn.active.focus_changed;
+    drop(turn);
+    if dirty && let Some(link) = rt.frames.mirrors.get_mut(&sub) {
+        link.generation = None;
+    }
+    Some(result)
+}
+
+fn primitive(value: &JsVal) -> Option<JsVal> {
+    (!matches!(value, JsVal::Object(_) | JsVal::Symbol(_))).then(|| value.clone())
+}
+
+pub(crate) fn read(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<Result<JsVal, JsVal>> {
+    if rt.frames.mirrors.is_empty() || rt.doc.nodes[node.0].owner_doc == rt.doc.root() {
+        return None;
+    }
+    if matches!(
+        key,
+        "value"
+            | "checked"
+            | "selected"
+            | "selectedIndex"
+            | "disabled"
+            | "selectionStart"
+            | "selectionEnd"
+            | "offsetWidth"
+            | "offsetHeight"
+            | "offsetLeft"
+            | "offsetTop"
+            | "clientWidth"
+            | "clientHeight"
+            | "scrollWidth"
+            | "scrollHeight"
+            | "scrollLeft"
+            | "scrollTop"
+            | "baseURI"
+            | "URL"
+            | "documentURI"
+            | "visibilityState"
+    ) {
+        return invoke(rt, node, |inner, id| {
+            let receiver = wrap_dom_node(inner, id);
+            inner
+                .get_prop(&receiver, key)
+                .map(|v| primitive(&v).unwrap_or(JsVal::Undefined))
+                .map_err(|e| inner.format_console_val(&e, 0))
+        })
+        .map(|result| result.map_err(|e| rt.throw_str(e)));
+    }
+    if matches!(
+        key,
+        "innerHTML"
+            | "outerHTML"
+            | "innerText"
+            | "textContent"
+            | "className"
+            | "id"
+            | "activeElement"
+            | "body"
+            | "head"
+            | "documentElement"
+            | "children"
+            | "childNodes"
+            | "childElementCount"
+            | "firstChild"
+            | "lastChild"
+            | "firstElementChild"
+            | "lastElementChild"
+            | "nextSibling"
+            | "previousSibling"
+            | "nextElementSibling"
+            | "previousElementSibling"
+            | "parentNode"
+            | "parentElement"
+            | "isConnected"
+    ) {
+        refresh(rt, node);
+    }
+    None
+}
+
+pub(crate) fn write(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    key: &str,
+    value: &JsVal,
+) -> Option<Result<bool, JsVal>> {
+    if rt.frames.mirrors.is_empty()
+        || rt.doc.nodes[node.0].owner_doc == rt.doc.root()
+        || !matches!(
+            key,
+            "value"
+                | "checked"
+                | "selected"
+                | "selectedIndex"
+                | "disabled"
+                | "readOnly"
+                | "hidden"
+                | "id"
+                | "className"
+                | "innerText"
+                | "textContent"
+                | "innerHTML"
+                | "outerHTML"
+                | "selectionStart"
+                | "selectionEnd"
+                | "scrollTop"
+                | "scrollLeft"
+                | "title"
+        )
+    {
+        return None;
+    }
+    let value = primitive(value)?;
+    invoke(rt, node, |inner, id| {
+        let receiver = wrap_dom_node(inner, id);
+        inner
+            .set_prop(&receiver, key, value)
+            .map(|_| true)
+            .map_err(|e| inner.format_console_val(&e, 0))
+    })
+    .map(|result| result.map_err(|e| rt.throw_str(e)))
+}
+
+pub(crate) fn method(
+    rt: &mut JsRuntime,
+    node: NodeId,
+    name: &str,
+    args: &[JsVal],
+) -> Option<Result<JsVal, JsVal>> {
+    if rt.frames.mirrors.is_empty() || rt.doc.nodes[node.0].owner_doc == rt.doc.root() {
+        return None;
+    }
+    let values = args.iter().map(primitive).collect::<Option<Vec<_>>>()?;
+    let outcome = invoke(rt, node, |inner, id| {
+        let receiver = wrap_dom_node(inner, id);
+        let method = inner
+            .get_prop(&receiver, name)
+            .map_err(|e| inner.format_console_val(&e, 0))?;
+        let JsVal::Object(f) = method else {
+            return Err(format!("TypeError: {name} is not callable"));
+        };
+        inner
+            .call_function(f, receiver, &values)
+            .map(|v| primitive(&v).unwrap_or(JsVal::Undefined))
+            .map_err(|e| inner.format_console_val(&e, 0))
+    })?;
+    if outcome.is_ok()
+        && matches!(name, "focus" | "blur")
+        && let Some(link) = rt.frames.mirrors.get(&rt.doc.nodes[node.0].owner_doc)
+    {
+        if name == "focus" {
+            rt.focused_node = Some(link.frame);
+            rt.focus_changed = true;
+        } else if rt.focused_node == Some(link.frame) {
+            rt.focused_node = None;
+            rt.focus_changed = true;
+        }
+    }
+    Some(outcome.map_err(|e| rt.throw_str(e)))
+}
+
+pub(crate) fn rect(rt: &mut JsRuntime, node: NodeId) -> Option<(f32, f32, f32, f32)> {
+    invoke(rt, node, |inner, id| {
+        inner.flush_element_layout(id);
+        crate::view::rect(inner, id)
+    })
+    .flatten()
+}
+
+pub(crate) fn range<T>(
+    rt: &mut JsRuntime,
+    r: &crate::dom_traversal_range::RangeState,
+    measure: impl FnOnce(&mut JsRuntime, &crate::dom_traversal_range::RangeState) -> T,
+) -> Option<T> {
+    let doc = rt.doc.nodes[r.start_container.0].owner_doc;
+    let end = *rt.frames.mirrors.get(&doc)?.remote.get(&r.end_container)?;
+    invoke(rt, r.start_container, |child, start| {
+        let mapped = crate::dom_traversal_range::RangeState {
+            start_container: start,
+            end_container: end,
+            ..r.clone()
+        };
+        measure(child, &mapped)
+    })
+}
+
+enum Export {
+    Value(Data),
+    Node(NodeId),
+    Function(Rc<u32>),
+}
+
+fn export(child: &mut JsRuntime, value: &JsVal) -> Option<Export> {
+    if let JsVal::Object(o) = value {
+        if let ObjectKind::DomNode(id) = child.heap[o.0].kind {
+            return Some(Export::Node(id));
+        }
+        if callable(child, *o) {
+            return child.frames.functions.capture(*o).map(Export::Function);
+        }
+    }
+    copy_data(child, value, 0, &mut 1_048_576, &mut HashSet::new()).map(Export::Value)
+}
+
+fn returned(rt: &mut JsRuntime, sub: NodeId, value: Export) -> Result<JsVal, JsVal> {
+    match value {
+        Export::Value(data) => Ok(restore(rt, data)),
+        Export::Node(remote) => {
+            refresh(rt, sub);
+            let id = rt
+                .frames
+                .mirrors
+                .get(&sub)
+                .and_then(|m| m.local.get(&remote))
+                .copied();
+            Ok(id.map_or(JsVal::Null, |n| wrap_dom_node(rt, n)))
+        }
+        Export::Function(_) => Err(throw_dom_exception(rt, 25, "DataCloneError")),
+    }
+}
+
+/// Bind to the function read from this document. Do not run the property
+/// getter again, or redirect a saved method after navigation.
+fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let (JsVal::Number(doc), Some((JsVal::Number(key), args))) = (this, args.split_first()) else {
+        return Err(rt.throw_str("TypeError: invalid child method"));
+    };
+    let sub = NodeId(doc as usize);
+    let ticket = rt.frames.mirrors.get(&sub)
+        .and_then(|m| m.methods.get(&(*key as u32)))
+        .map(|(_, ticket)| Rc::clone(ticket))
+        .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError"))?;
+    let mut limit = 1_048_576;
+    let mut params = Vec::with_capacity(args.len());
+    for arg in args {
+        params.push(
+            copy_data(rt, arg, 0, &mut limit, &mut HashSet::new())
+                .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?,
+        );
+    }
+    let result = invoke(rt, sub, |child, _| {
+        let global = JsVal::Object(child.global_obj);
+        let Some(&(f, ref weak)) = child.frames.functions.targets.get(&*ticket) else {
+            return Err("TypeError: child method is no longer available".to_owned());
+        };
+        if !weak.ptr_eq(&Rc::downgrade(&ticket)) || !callable(child, f) {
+            return Err("TypeError: not a page function".to_owned());
+        }
+        let values: Vec<_> = params
+            .into_iter()
+            .map(|data| restore(child, data))
+            .collect();
+        let value = child
+            .call_function(f, global, &values)
+            .map_err(|e| child.format_console_val(&e, 0))?;
+        Ok(export(child, &value))
+    })
+    .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError"))?
+    .map_err(|e| rt.throw_str(e))?
+    .ok_or_else(|| throw_dom_exception(rt, 25, "DataCloneError"))?;
+    returned(rt, sub, result)
+}
+
+pub(super) fn window_get(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    key: &str,
+) -> Option<Result<JsVal, JsVal>> {
+    let sub = *rt.iframe_docs.get(&frame)?;
+    let value = invoke(rt, sub, |child, _| {
+        let global = JsVal::Object(child.global_obj);
+        let v = child
+            .get_prop(&global, key)
+            .map_err(|e| child.format_console_val(&e, 0))?;
+        Ok::<_, String>(export(child, &v))
+    })?;
+    let value = match value {
+        Ok(Some(value)) => value,
+        Ok(None) => return None, // native interfaces are constructed locally
+        Err(e) => return Some(Err(rt.throw_str(e))),
+    };
+    let Export::Function(ticket) = value else {
+        return Some(returned(rt, sub, value));
+    };
+    if let Some((id, saved)) = rt.frames.mirrors.get(&sub)?.methods.get(&*ticket)
+        && Rc::ptr_eq(saved, &ticket)
+    {
+        return Some(Ok(JsVal::Object(*id)));
+    }
+    let target = rt.alloc_native_fn("Window", call_child);
+    rt.heap[target.0].constructible = false;
+    let bound = rt.alloc_obj(
+        Some(rt.function_proto),
+        ObjectKind::Function(JsFunction::Bound {
+            target,
+            bound_this: JsVal::Number(sub.0 as f64),
+            bound_args: vec![JsVal::Number(f64::from(*ticket))],
+        }),
+    );
+    rt.heap[bound.0].constructible = false;
+    rt.frames.mirrors.get_mut(&sub)?.methods.insert(*ticket, (bound, ticket));
+    Some(Ok(JsVal::Object(bound)))
+}
+
+pub(super) fn window_set(
+    rt: &mut JsRuntime,
+    frame: NodeId,
+    key: &str,
+    value: &JsVal,
+) -> Option<Result<JsVal, JsVal>> {
+    let sub = *rt.iframe_docs.get(&frame)?;
+    let data = copy_data(rt, value, 0, &mut 1_048_576, &mut HashSet::new())?;
+    invoke(rt, sub, |child, _| {
+        let v = restore(child, data);
+        child
+            .set_prop(&JsVal::Object(child.global_obj), key, v)
+            .map(|_| JsVal::Bool(true))
+            .map_err(|e| child.format_console_val(&e, 0))
+    })
+    .map(|result| result.map_err(|e| rt.throw_str(e)))
+}

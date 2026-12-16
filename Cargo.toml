@@ -35,6 +35,7 @@ ferrum_layout = { path = "crates/ferrum_layout" }
 ferrum_js = { path = "crates/ferrum_js" }
 
 [dev-dependencies]
+ferrum_media = { path = "crates/ferrum_media" }
 ferrum_js = { path = "crates/ferrum_js", features = ["conformance"] }
 
 [[test]]

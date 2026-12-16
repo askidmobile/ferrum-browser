@@ -116,6 +116,133 @@ impl Drop for Desktop {
         self.app.shutdown();
     }
 }
+
+fn internal_settings_button_opens_only_the_native_menu() {
+    let mut d = Desktop::open("about:settings");
+    let menu_open = |app: &BrowserApp| {
+        app.context_menu.as_ref().and_then(|menu| menu.page)
+            == Some(ferrum_browser::ui::MenuPage::Preferences)
+    };
+    d.until(|a| a.cur_tab().title == "Настройки" && !a.cur_tab().is_loading());
+    assert!(d.app.context_menu.is_none());
+    let generation = d.app.cur_tab().nav_generation;
+    let dark = d.app.storage.settings.dark_mode;
+    d.click(80., 222.);
+    d.until(menu_open);
+    assert_eq!(d.app.cur_tab().nav_generation, generation);
+    assert_eq!(d.app.storage.settings.dark_mode, dark);
+    d.key(Key::Escape, false);
+    d.until(|a| a.context_menu.is_none());
+    d.key(Key::Enter, false);
+    d.until(menu_open);
+    d.key(Key::Escape, false);
+
+    d.navigate(&data(r#"<title>other</title><body style="margin:0">
+        <button id="edit-preferences" style="width:200px;height:100px"
+        onclick="document.title='clicked'">open</button>"#));
+    d.until(|a| a.cur_tab().title == "other" && !a.cur_tab().is_loading());
+    d.click(60., 35.);
+    d.until(|a| a.cur_tab().title == "clicked");
+    assert!(d.app.context_menu.is_none());
+}
+
+fn page_context_menu_is_cancelable_and_bound_to_one_gesture() {
+    use ferrum_browser::ui::ContextMenuAction;
+    let mut d = Desktop::open(&data(r#"<!doctype html><title>loading</title><body style="margin:0">
+      <div id="pad" style="position:absolute;left:40px;top:50px;width:180px;height:100px;background:red"></div>
+      <a id="link" href="https://example.test/target"
+         style="position:absolute;left:260px;top:50px;width:150px;height:100px;display:block">link</a>
+      <script>
+        var events=[], menus=0;
+        for (const type of ['pointerdown','mousedown','pointerup','mouseup']) {
+          document.addEventListener(type, e => events.push(e.type+':'+e.button+':'+e.buttons));
+        }
+        document.addEventListener('contextmenu', e => {
+          if (!e.isTrusted) { document.title='synthetic'; return; }
+          if (e.target.id==='pad') {
+            e.preventDefault();
+            document.title=[events.join('/'),e.clientX,e.clientY,e.offsetX,e.offsetY,
+              e.button,e.buttons,e.ctrlKey,e.shiftKey,e.altKey,e.pointerType,
+              e.cancelable,e.defaultPrevented,navigator.userActivation.isActive].join(',');
+          } else {
+            document.title='native'+(++menus);
+          }
+          events.length=0;
+        });
+        document.addEventListener('click', e => {document.title='left:'+events.join('/');events.length=0});
+        document.getElementById('pad').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true}));
+      </script>"#));
+    d.until(|a| !a.cur_tab().is_loading() && a.cur_tab().title == "synthetic");
+    assert!(d.app.context_menu.is_none());
+    let vp = d.app.chrome_layout.webpage_viewport;
+    let right = |d: &mut Desktop, local_x: f32| {
+        let (x, y) = (vp.x + local_x, vp.y + 75.);
+        let button = MouseButton::Right;
+        let modifiers = Modifiers { shift: true, ctrl: true, alt: true, ..Default::default() };
+        d.event(WindowEvent::MouseDown { button, x: x - 2., y, modifiers });
+        assert!(d.app.context_menu.is_none());
+        d.event(WindowEvent::MouseUp { button, x, y, modifiers });
+        // The UI never blocks waiting for script execution or a frame.
+        assert!(d.app.context_menu.is_none());
+    };
+    right(&mut d, 80.);
+    d.until(|a| a.cur_tab().title != "synthetic");
+    assert_eq!(
+        d.app.cur_tab().title,
+        "pointerdown:2:2/mousedown:2:2/pointerup:2:0/mouseup:2:0,80,75,40,25,2,0,true,true,true,mouse,true,true,false"
+    );
+    assert!(d.app.context_menu.is_none());
+
+    // No preceding MouseMove. The release hit must supply the right link.
+    right(&mut d, 285.);
+    d.until(|a| a.context_menu.is_some() && a.cur_tab().title == "native1");
+    let menu = d.app.context_menu.as_ref().unwrap();
+    assert_eq!((menu.x, menu.y), (vp.x + 285., vp.y + 75.));
+    assert!(menu.items.iter().any(|(_, act)| {
+        matches!(act, ContextMenuAction::OpenLinkNewTab(link) if link == "https://example.test/target")
+    }));
+    assert!(menu.items.iter().any(|(_, act)| matches!(act, ContextMenuAction::InspectElement(Some(_)))));
+
+    // Dismissing a native menu consumes both halves of the click.
+    d.click(80., 75.);
+    assert!(d.app.context_menu.is_none());
+    d.click(80., 75.);
+    d.until(|a| a.cur_tab().title.starts_with("left:"));
+    assert_eq!(d.app.cur_tab().title, "left:pointerdown:0:1/mousedown:0:1/pointerup:0:0/mouseup:0:0");
+
+    // Cancel while the renderer's decision is still outstanding.
+    right(&mut d, 285.);
+    d.key(Key::Escape, false);
+    d.until(|a| a.cur_tab().title == "native2");
+    assert!(d.app.context_menu.is_none());
+    right(&mut d, 285.);
+    d.event(WindowEvent::MouseMove { x: vp.x+300., y: vp.y+75., modifiers: Modifiers::default() });
+    d.until(|a| a.cur_tab().title == "native3");
+    assert!(d.app.context_menu.is_none());
+    right(&mut d, 285.);
+    d.until(|a| a.context_menu.is_some() && a.cur_tab().title == "native4");
+    let row = d.app.chrome_layout.context_menu_rows.iter().find_map(|(rect, action)| {
+        matches!(action, ContextMenuAction::InspectElement(_)).then_some(*rect)
+    }).unwrap();
+    d.click(row.x - vp.x + 8., row.y - vp.y + 8.);
+    assert!(d.app.show_devtools && d.app.context_menu.is_none());
+    d.click(80., 75.);
+    d.until(|a| a.cur_tab().title.starts_with("left:"));
+    assert_eq!(d.app.cur_tab().title, "left:pointerdown:0:1/mousedown:0:1/pointerup:0:0/mouseup:0:0");
+
+    right(&mut d, 285.);
+    d.app.open_new_tab(ferrum_net::Url::parse("about:blank").unwrap(), true);
+    d.until(|a| a.active_tab == 1 && !a.cur_tab().is_loading());
+    assert!(d.app.context_menu.is_none());
+    d.key(Key::Tab, true);
+    d.until(|a| a.active_tab == 0 && a.cur_tab().title == "native5");
+    assert!(d.app.context_menu.is_none());
+    right(&mut d, 285.);
+    d.navigate(&data("<title>replacement</title>"));
+    d.until(|a| a.cur_tab().title == "replacement" && !a.cur_tab().is_loading());
+    assert!(d.app.context_menu.is_none());
+}
+
 fn slow_page() -> String {
     let (url, _server) = common::server(2, |request| {
         if request.starts_with("GET /favicon.ico ") {

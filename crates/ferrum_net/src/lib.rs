@@ -17,10 +17,13 @@ pub use resource::{EmbedderPolicy, ResourceKind, ResourcePolicy, javascript_mime
 pub use integrity::verify_integrity;
 pub use digest::Sha2;
 pub mod http;
+mod timing;
+pub use timing::{NetworkTiming, ResourceTimingAccess};
 mod progress;
 pub use progress::{ResponsePart, Receiver as ResponseReceiver};
 pub mod realtime;
 mod http1;
+pub use http1::Http1Pool;
 mod http2;
 mod http3;
 pub use http3::Http3Pool;
@@ -39,6 +42,9 @@ pub mod url;
 pub mod unicode;
 mod web_request;
 mod workers;
+mod flights;
+mod resolver;
+pub use resolver::Resolver;
 pub use workers::dispatch_http;
 pub use web_request::{Credentials, is_forbidden_script_header, forbidden_request_header, simple_header};
 

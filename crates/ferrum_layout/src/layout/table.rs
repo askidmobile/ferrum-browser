@@ -9,9 +9,15 @@ const MAX_COLS: usize = 1024;
 
 #[derive(Debug)]
 struct Cell {
-    id: NodeId,
+    content: CellContent,
     cols: Range<usize>,
     rows: Range<usize>,
+}
+
+#[derive(Debug)]
+enum CellContent {
+    Element(NodeId),
+    Inline { owner: NodeId, nodes: Box<[NodeId]> },
 }
 struct Row {
     id: Option<NodeId>,
@@ -39,6 +45,99 @@ fn visible(ctx: &LayoutSession, id: NodeId) -> bool {
         .is_some_and(|st| st.display != Display::None && !is_out_of_flow(st))
 }
 
+// Table fixup acts on the box tree. A display:contents wrapper contributes
+// its children, including non-whitespace text between actual cells and rows.
+fn table_children(ctx: &LayoutSession, id: NodeId) -> Vec<NodeId> {
+    let mut children = Vec::new();
+    collect_flow_children(ctx.doc, ctx.styles, id, 0, &mut children);
+    children.retain(|&child| match &ctx.doc.nodes[child.0].kind {
+        NodeKind::Element(_) => visible(ctx, child),
+        NodeKind::Text(t) => !t.chars().all(is_css_collapsible_ws),
+        _ => false,
+    });
+    children
+}
+
+fn cell_contents<'a>(
+    ctx: &'a LayoutSession,
+    parent: NodeId,
+    children: &'a [NodeId],
+) -> impl Iterator<Item = CellContent> + 'a {
+    let mut cursor = 0;
+    let owner = move |id: NodeId| {
+        ctx.doc.nodes[id.0]
+            .parent
+            .filter(|p| ctx.styles.contains_key(p))
+            .unwrap_or(parent)
+    };
+    std::iter::from_fn(move || {
+        let first = *children.get(cursor)?;
+        let start = cursor;
+        cursor += 1;
+        if !is_inline_level_child(ctx.doc, ctx.styles, first) {
+            return Some(CellContent::Element(first));
+        }
+        let source = owner(first);
+        while let Some(&next) = children.get(cursor)
+            && is_inline_level_child(ctx.doc, ctx.styles, next)
+            && owner(next) == source
+        {
+            cursor += 1;
+        }
+        Some(CellContent::Inline {
+            owner: source,
+            nodes: children[start..cursor].into(),
+        })
+    })
+}
+
+fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f32, f32) {
+    let style = ctx.styles[&owner].clone();
+    let mut minimum = 0f32;
+    let mut widest = 0f32;
+    let (mut line, mut leading, mut pending) = (0., 0., 0.);
+    for &id in nodes {
+        match &ctx.ctx.doc.nodes[id.0].kind {
+            NodeKind::Text(text) => {
+                generated::intrinsic_text(
+                    ctx.ctx.fonts,
+                    &style,
+                    text,
+                    false,
+                    &mut line,
+                    &mut leading,
+                    &mut pending,
+                );
+                for word in
+                    apply_text_transform(text, style.text_transform).split_ascii_whitespace()
+                {
+                    minimum = minimum.max(ctx.ctx.fonts.measure_style(word, &style));
+                }
+            }
+            NodeKind::Element(el) if el.tag_name == "br" => {
+                widest = widest.max(line);
+                (line, leading, pending) = (0., 0., 0.);
+            }
+            NodeKind::Element(_) => {
+                let w = measure_intrinsic_width(ctx, id);
+                minimum = minimum.max(min_content_width(ctx, id));
+                let (before, after) = ctx.inline_spaces.get(&id).copied().unwrap_or_default();
+                if line > 0. {
+                    line += pending.max(before);
+                }
+                line += w;
+                pending = after;
+            }
+            _ => {}
+        }
+    }
+    widest = widest.max(line);
+    if matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) {
+        minimum = widest;
+    }
+    (minimum, widest)
+}
+
 impl Model {
     fn collect(ctx: &LayoutSession, id: NodeId) -> Self {
         let mut model = Self::default();
@@ -50,16 +149,16 @@ impl Model {
             }
             if !anonymous.is_empty() {
                 let r = model.rows.len();
-                let cells = std::mem::take(anonymous)
-                    .into_iter()
+                let cells = cell_contents(ctx, id, anonymous)
                     .take(MAX_COLS)
                     .enumerate()
-                    .map(|(i, id)| Cell {
-                        id,
+                    .map(|(i, content)| Cell {
+                        content,
                         cols: i..i + 1,
                         rows: r..r + 1,
                     })
                     .collect::<Vec<_>>();
+                anonymous.clear();
                 model.count = model.count.max(cells.len());
                 model.rows.push(Row {
                     id: None,
@@ -69,13 +168,12 @@ impl Model {
             }
         };
         let mut footers = Vec::new();
-        for child in ctx
-            .doc
-            .flat_elements(id)
-            .into_iter()
-            .filter(|&c| visible(ctx, c))
-        {
-            match ctx.styles[&child].display {
+        for child in table_children(ctx, id) {
+            match ctx
+                .styles
+                .get(&child)
+                .map_or(Display::Inline, |s| s.display)
+            {
                 Display::TableRow => {
                     if !anonymous.is_empty() {
                         flush(&mut model, &mut direct, &mut anonymous);
@@ -84,12 +182,9 @@ impl Model {
                 }
                 Display::TableRowGroup => {
                     flush(&mut model, &mut direct, &mut anonymous);
-                    let group = ctx
-                        .doc
-                        .flat_elements(child)
-                        .into_iter()
-                        .filter(|&r| visible(ctx, r))
-                        .collect::<Vec<_>>();
+                    let mut group = Vec::new();
+                    collect_element_flow_children(ctx.doc, ctx.styles, child, 0, &mut group);
+                    group.retain(|&r| visible(ctx, r));
                     if ctx
                         .doc
                         .as_element(child)
@@ -142,13 +237,15 @@ impl Model {
             let mut col = 0;
             let r = self.rows.len();
             let mut cells = Vec::new();
-            for cell in ctx
-                .doc
-                .flat_elements(id)
-                .into_iter()
-                .filter(|&c| visible(ctx, c))
-            {
-                let width = span(ctx, cell, "colspan").clamp(1, 1000);
+            let children = table_children(ctx, id);
+            for content in cell_contents(ctx, id, &children) {
+                let (width, height) = match content {
+                    CellContent::Element(cell) => (
+                        span(ctx, cell, "colspan").clamp(1, 1000),
+                        span(ctx, cell, "rowspan"),
+                    ),
+                    CellContent::Inline { .. } => (1, 1),
+                };
                 // Slots from earlier rows stay reserved until the end of the
                 // span. rowspan=0 is bounded by this row group.
                 while col < busy.len() && busy[col] > r {
@@ -158,7 +255,7 @@ impl Model {
                     break;
                 }
                 let next = (col + width).min(MAX_COLS);
-                let last = match span(ctx, cell, "rowspan") {
+                let last = match height {
                     0 => end,
                     n => (r + n.min(65534)).min(end),
                 };
@@ -169,7 +266,7 @@ impl Model {
                     *slot = (*slot).max(last);
                 }
                 cells.push(Cell {
-                    id: cell,
+                    content,
                     cols: col..next,
                     rows: r..last,
                 });
@@ -216,17 +313,28 @@ impl Model {
             .take(if fixed { 1 } else { self.rows.len() })
         {
             for cell in &row.cells {
-                let st = &ctx.ctx.styles[&cell.id];
-                let specified = st.width.resolve(room);
-                let small = if fixed {
-                    0.
-                } else {
-                    min_content_width(ctx, cell.id)
-                };
-                let normal = if fixed {
-                    0.
-                } else {
-                    measure_intrinsic_width(ctx, cell.id)
+                let (specified, small, normal) = match &cell.content {
+                    CellContent::Element(id) => (
+                        ctx.styles[id].width.resolve(room),
+                        if fixed {
+                            0.
+                        } else {
+                            min_content_width(ctx, *id)
+                        },
+                        if fixed {
+                            0.
+                        } else {
+                            measure_intrinsic_width(ctx, *id)
+                        },
+                    ),
+                    CellContent::Inline { owner, nodes } => {
+                        let (small, normal) = if fixed {
+                            (0., 0.)
+                        } else {
+                            inline_widths(ctx, *owner, nodes)
+                        };
+                        (None, small, normal)
+                    }
                 };
                 let pref = specified.unwrap_or(normal).max(small);
                 if cell.cols.len() == 1 {
@@ -246,6 +354,23 @@ impl Model {
         spans.sort_unstable_by_key(|(cols, _, _)| cols.len());
         for (cols, small, pref) in spans {
             let gaps = gap * (cols.len() - 1) as f32;
+            // A span's minimum is a lower bound on the whole interval.
+            // First use the space between each track's minimum and preferred
+            // widths. Assigning this part to auto tracks alone can squeeze a
+            // 90% column even when the table already has room for the span.
+            let needed = small - gaps - minimum[cols.clone()].iter().sum::<f32>();
+            if needed > 0. {
+                let flexible = cols
+                    .clone()
+                    .map(|i| (preferred[i] - minimum[i]).max(0.))
+                    .sum::<f32>();
+                if flexible > 0. {
+                    let ratio = (needed / flexible).min(1.);
+                    for i in cols.clone() {
+                        minimum[i] += (preferred[i] - minimum[i]).max(0.) * ratio;
+                    }
+                }
+            }
             for (tracks, need) in [(&mut minimum, small), (&mut preferred, pref)] {
                 let deficit = need - gaps - tracks[cols.clone()].iter().sum::<f32>();
                 if deficit > 0. {
@@ -326,6 +451,72 @@ fn captions(
     }
 }
 
+fn row_style(mut style: ComputedStyle, collapsed: bool) -> ComputedStyle {
+    // In the separated border model only the table and its cells paint
+    // borders. Leave the computed row style intact for descendants that
+    // explicitly inherit the declarations.
+    if !collapsed
+        && (style.border_top_width != 0.
+            || style.border_right_width != 0.
+            || style.border_bottom_width != 0.
+            || style.border_left_width != 0.)
+    {
+        let s = &mut *style;
+        s.border_top_width = 0.;
+        s.border_right_width = 0.;
+        s.border_bottom_width = 0.;
+        s.border_left_width = 0.;
+    }
+    style
+}
+
+/// Rows, row groups and cells still require a table formatting context
+/// when the outer element was blockified by a flex or grid container.
+/// Leave the outer box's definite width, background and padding intact.
+pub(super) fn anonymous_table(
+    ctx: &mut LayoutSession,
+    parent: &mut LayoutNode,
+    kids: &[NodeId],
+    pos_cb: Rect,
+) -> Option<f32> {
+    let mut any = false;
+    for &id in kids {
+        match &ctx.doc.nodes[id.0].kind {
+            NodeKind::Element(_) => {
+                let s = ctx.styles.get(&id)?;
+                if s.display == Display::None || is_out_of_flow(s) {
+                    continue;
+                }
+                if !matches!(s.display, Display::TableRow | Display::TableRowGroup
+                    | Display::TableCell | Display::TableCaption | Display::TableColumn
+                    | Display::TableColumnGroup)
+                    || ctx.doc.nodes[id.0].parent != parent.dom_node
+                {
+                    return None;
+                }
+                any = true;
+            }
+            NodeKind::Text(s) if !s.chars().all(is_css_collapsible_ws) => return None,
+            _ => {}
+        }
+    }
+    if !any || parent.style.before_block.is_some() || parent.style.after_block.is_some() {
+        return None;
+    }
+    let mut style = ComputedStyle::inherit_from(&parent.style);
+    style.display = Display::Table;
+    style.border_collapse = parent.style.border_collapse;
+    style.border_spacing = parent.style.border_spacing;
+    style.border_spacing_y = parent.style.border_spacing_y;
+    let mut table = LayoutNode::new(parent.dom_node, style);
+    table.dims.content = parent.dims.content;
+    let height = layout_table_children(ctx, &mut table, Rect { height: 0., ..pos_cb });
+    table.dims.content.height = height;
+    table.dom_node = None;
+    parent.children.push(table);
+    Some(height)
+}
+
 pub(super) fn layout_table_children(
     ctx: &mut LayoutSession,
     ln: &mut LayoutNode,
@@ -385,11 +576,18 @@ pub(super) fn layout_table_children(
             .and_then(|id| ctx.styles.get(&id).cloned())
             .unwrap_or_default();
         heights[r] = st.height.resolve(pos_cb.height).unwrap_or(0.).max(0.);
-        let mut tr = LayoutNode::new(row.id, st);
+        let mut tr = LayoutNode::new(row.id, row_style(st, ln.style.border_collapse));
         for cell in &row.cells {
             let x = xs[cell.cols.start];
             let width = (xs[cell.cols.end] - x - xgap).max(0.);
-            let mut st = ctx.styles[&cell.id].clone();
+            let mut st = match &cell.content {
+                CellContent::Element(id) => ctx.styles[id].clone(),
+                CellContent::Inline { owner, .. } => {
+                    let mut style = ComputedStyle::inherit_from(&ctx.styles[owner]);
+                    style.display = Display::TableCell;
+                    style
+                }
+            };
             if st.display == Display::TableCell {
                 if let Some(p) = pad {
                     let st = &mut *st;
@@ -411,8 +609,28 @@ pub(super) fn layout_table_children(
             }
             st.width = LengthVal::Px(width);
             st.box_sizing = BoxSizing::BorderBox;
-            let mut node = LayoutNode::new(Some(cell.id), st);
-            layout_block(ctx, &mut node, origin.x + x, y, width, pos);
+            let node = match &cell.content {
+                CellContent::Element(id) => {
+                    let mut node = LayoutNode::new(Some(*id), st);
+                    layout_block(ctx, &mut node, origin.x + x, y, width, pos);
+                    node
+                }
+                CellContent::Inline { owner, nodes } => {
+                    // Text runs use the real style source, but this temporary
+                    // anonymous box must not give display:contents a rectangle.
+                    let mut node = LayoutNode::new(Some(*owner), st);
+                    node.dims.content = Rect {
+                        x: origin.x + x,
+                        y,
+                        width,
+                        height: 0.,
+                    };
+                    node.dims.content.height =
+                        layout_inline_run_group(ctx, &mut node, nodes, origin.x + x, y, width, pos);
+                    node.dom_node = None;
+                    node
+                }
+            };
             let needed = node.dims.border_box().height;
             if cell.rows.len() == 1 {
                 heights[r] = heights[r].max(needed);
@@ -463,7 +681,8 @@ pub(super) fn layout_table_children(
         }
         if let Some(group) = row.group {
             if r == 0 || model.rows[r - 1].group != Some(group) {
-                let mut section = LayoutNode::new(Some(group), ctx.styles[&group].clone());
+                let style = row_style(ctx.styles[&group].clone(), ln.style.border_collapse);
+                let mut section = LayoutNode::new(Some(group), style);
                 section.dims.content = tr.dims.content;
                 ln.children.push(section);
             }
@@ -485,7 +704,7 @@ mod tests {
     use ferrum_html::parse_html;
     use ferrum_render::FontSystem;
 
-    fn check(html: &str, f: impl Fn(&dyn Fn(&str) -> Rect)) {
+    fn layout(html: &str) -> (Document, LayoutTree) {
         let doc = parse_html(html);
         let styles = compute_styles(
             &doc,
@@ -506,7 +725,103 @@ mod tests {
             viewport_w: 800.,
             viewport_h: 600.,
         });
+        (doc, tree)
+    }
+
+    fn check(html: &str, f: impl Fn(&dyn Fn(&str) -> Rect)) {
+        let (doc, tree) = layout(html);
         f(&|id| tree.node_bounds[&doc.get_element_by_id(id).unwrap()]);
+    }
+
+    fn find(node: &LayoutNode, id: NodeId) -> Option<&LayoutNode> {
+        if node.dom_node == Some(id) {
+            return Some(node);
+        }
+        node.children.iter().find_map(|n| find(n, id))
+    }
+
+    #[test]
+    fn a_span_uses_existing_column_space_before_enlarging_auto_tracks() {
+        check(
+            r#"<table style="width:300px;border-spacing:0">
+                <tr><td id="pct" style="width:75%;padding:0"></td><td id="auto" style="padding:0"></td></tr>
+                <tr><td colspan="2" id="both" style="padding:0"><div style="width:280px"></div></td></tr>
+            </table>"#,
+            |b| {
+                assert!((b("pct").width - 225.).abs() < 0.1);
+                assert!((b("auto").width - 75.).abs() < 0.1);
+                assert_eq!(b("both").right(), b("auto").right());
+            },
+        );
+    }
+
+    #[test]
+    fn separated_rows_do_not_paint_the_borders_inherited_by_their_cells() {
+        let (doc, tree) = layout(
+            r#"<table style="border-collapse:separate">
+            <tbody id="group" style="border:10px solid">
+            <tr id="row" style="border:4px solid;padding:2px;margin:7px">
+            <td id="cell" style="border:inherit;padding:inherit;margin:inherit"></td></tr>
+            </tbody></table>
+            <table style="border-collapse:collapse">
+            <tr id="collapsed" style="border:6px solid"><td>row</td></tr></table>"#,
+        );
+        let node = |name| find(&tree.root, doc.get_element_by_id(name).unwrap()).unwrap();
+        assert_eq!(node("group").style.border_top_width, 0.);
+        assert_eq!(node("row").style.border_left_width, 0.);
+        assert_eq!(node("cell").style.border_top_width, 4.);
+        assert_eq!(node("cell").dims.padding.left, 2.);
+        assert_eq!(node("cell").dims.margin.left, 0.);
+        assert_eq!(node("collapsed").style.border_top_width, 6.);
+    }
+
+    #[test]
+    fn contents_text_and_cells_form_anonymous_rows_with_their_inherited_style() {
+        let (doc, tree) = layout(
+            r#"<div style="display:table;border-spacing:0;color:red;line-height:24px">
+               <div id="wrapper" style="display:contents;color:green">
+                 A <div style="display:table-cell">B</div> C
+                 <div style="display:table-row">D</div> E
+               </div>
+               </div>"#,
+        );
+        assert!(find(&tree.root, doc.get_element_by_id("wrapper").unwrap()).is_none());
+        fn text<'a>(node: &'a LayoutNode, name: &str) -> Option<&'a TextRun> {
+            node.text_runs
+                .iter()
+                .find(|run| run.text == name)
+                .or_else(|| node.children.iter().find_map(|child| text(child, name)))
+        }
+        let [a, b, c, d, e] = ["A", "B", "C", "D", "E"].map(|name| {
+            let run = text(&tree.root, name).unwrap();
+            assert_eq!(run.style.color, CssColor::rgb(0, 128, 0));
+            run.rect
+        });
+        assert!(a.x < b.x && b.x < c.x);
+        assert_eq!(a.y, b.y);
+        assert_eq!(b.y, c.y);
+        assert!(a.y < d.y && d.y < e.y);
+        assert_eq!(a.x, d.x);
+        assert_eq!(d.x, e.x);
+    }
+
+    #[test]
+    fn table_in_a_grid_preserves_rows_after_outer_display_is_blockified() {
+        check(
+            r#"<div style="display:grid;width:600px;grid-template-columns:200px 1fr">
+            <div>Chart</div><table style="display:inline;border-collapse:collapse;padding-left:10px">
+            <tr><td id="label">Label</td><td id="number">80</td><td id="unit">ms</td></tr>
+            <tr><td id="second">Next</td><td id="value">100</td><td>ms</td></tr></table></div>"#,
+            |bounds| {
+                let label = bounds("label");
+                let number = bounds("number");
+                assert_eq!(label.y, number.y);
+                assert!(number.x >= label.right() - 0.1);
+                assert!(bounds("unit").x >= number.right() - 0.1);
+                assert!(bounds("second").y >= label.bottom() - 0.1);
+                assert_eq!(bounds("value").x, number.x);
+            },
+        );
     }
 
     #[test]

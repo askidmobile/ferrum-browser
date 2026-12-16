@@ -906,6 +906,16 @@ fn behavior_multitab_reopen_overflow_context_menu_site_info_and_downloads() {
         },
         &mut win,
     );
+    assert!(app.context_menu.is_none(), "wait for the page's contextmenu decision");
+    app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Right,
+            x: vp.x + 40.0,
+            y: vp.y + 40.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut win,
+    );
     let cm = app.context_menu.as_ref().expect("Context menu must open on right-click");
     assert!(
         cm.items

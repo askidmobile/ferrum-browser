@@ -150,6 +150,9 @@ impl Session {
                     break;
                 }
             };
+            if job.tx.abandoned() {
+                continue;
+            }
             if Instant::now() >= job.deadline {
                 job.tx.send(Reply::Failed("HTTP/3 queue timeout".into()));
                 continue;
@@ -207,6 +210,9 @@ impl Session {
                     break;
                 }
                 let end = (p.offset + left.min(960) as usize).min(p.outgoing.len());
+                if p.offset == 0 {
+                    p.job.tx.request();
+                }
                 c.send_stream(
                     id,
                     p.offset as u64,

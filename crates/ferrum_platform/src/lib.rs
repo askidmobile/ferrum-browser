@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "windows")]
 pub mod d3d11;
+#[cfg(windows)]
+mod deadline;
 pub mod files;
 pub mod headless;
 pub mod ipc;
@@ -333,10 +335,16 @@ impl PlatformWindow {
     }
 
     pub fn wait_events_timeout(&mut self, timeout_ms: u32) -> Vec<WindowEvent> {
+        self.wait_events_for(std::time::Duration::from_millis(timeout_ms.into()))
+    }
+
+    pub fn wait_events_for(&mut self, duration: std::time::Duration) -> Vec<WindowEvent> {
         match self {
             #[cfg(target_os = "windows")]
-            PlatformWindow::Win32(w) => w.wait_events_timeout(timeout_ms),
-            PlatformWindow::Headless(w) => w.wait_events_timeout(timeout_ms),
+            PlatformWindow::Win32(w) => w.wait_events_for(duration),
+            PlatformWindow::Headless(w) => {
+                w.wait_events_timeout(duration.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32)
+            }
         }
     }
 
@@ -405,6 +413,16 @@ impl PlatformWindow {
                 let _ = (y0, y1, video);
                 w.present(pixels_bgra, width, height);
             }
+        }
+    }
+
+    /// Returns the video serial from the last successful GPU submission.
+    /// This is a local observation and never waits for monitor scanout.
+    pub fn submitted_video(&self) -> Option<u64> {
+        match self {
+            #[cfg(target_os = "windows")]
+            PlatformWindow::Win32(w) => w.submitted_video(),
+            PlatformWindow::Headless(_) => None,
         }
     }
 
@@ -529,6 +547,20 @@ impl Clipboard {
     }
 }
 
+/// Check an exclusively owned blocking socket before reusing it. EOF,
+/// pending input and errors all require the caller to handle the socket
+/// before it can be assigned a new HTTP request.
+pub fn tcp_idle(tcp: &mut TcpStream) -> io::Result<bool> {
+    tcp.set_nonblocking(true)?;
+    let peek = tcp.peek(&mut [0]);
+    tcp.set_nonblocking(false)?;
+    match peek {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+        Err(e) => Err(e),
+        Ok(_) => Ok(false),
+    }
+}
+
 /// Cross-platform TLS client stream wrapping a `TcpStream`.
 pub struct TlsStream {
     #[cfg(target_os = "windows")]
@@ -568,6 +600,15 @@ impl TlsStream {
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(timeout)
+    }
+
+    /// Also check decrypted and partially received TLS records. A quiet TCP
+    /// socket by itself does not imply that all application data was read.
+    pub fn is_idle(&mut self) -> io::Result<bool> {
+        #[cfg(target_os = "windows")]
+        { self.inner.is_idle() }
+        #[cfg(not(target_os = "windows"))]
+        { tcp_idle(&mut self.inner) }
     }
 
     pub fn connection_summary(&self) -> String {

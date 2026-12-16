@@ -21,6 +21,8 @@ fn main() {
         }};
     }
     run!(fetch_headers_and_body_cross_the_renderer_boundary_in_order);
+    run!(page_context_menu_is_cancelable_and_bound_to_one_gesture);
+    run!(internal_settings_button_opens_only_the_native_menu);
     run!(encoded_media_counters_follow_the_renderer_lifetime);
     run!(indexed_db_survives_renderer_replacement_and_worker_startup);
     run!(data_panel_keeps_another_site_and_active_session_intact);

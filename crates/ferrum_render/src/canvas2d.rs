@@ -6,10 +6,16 @@
 //! `getImageData` / `putImageData` / `drawImage` / `toDataURL`.
 
 mod bitmap;
+mod clip;
+mod dash;
+mod text;
+pub use clip::Clip;
+pub use dash::LineDash;
 
-use crate::text::FontSystem;
 use ferrum_image::RgbaImage;
 use std::f32::consts::PI;
+
+type Path = (Vec<(f32, f32)>, bool);
 
 #[derive(Debug, Clone)]
 pub enum PaintStyle {
@@ -38,6 +44,9 @@ pub struct CanvasState {
     pub fill_style: PaintStyle,
     pub stroke_style: PaintStyle,
     pub line_width: f32,
+    pub line_dash: LineDash,
+    pub line_dash_offset: f64,
+    pub clip: Option<Clip>,
     pub global_alpha: f32,
     pub image_smoothing: bool,
     pub font_family: String,
@@ -45,6 +54,7 @@ pub struct CanvasState {
     pub font_weight: u16,
     pub font_italic: bool,
     pub text_align: String,
+    pub text_baseline: &'static str,
 }
 
 impl Default for CanvasState {
@@ -54,6 +64,9 @@ impl Default for CanvasState {
             fill_style: PaintStyle::Solid([0, 0, 0, 255]),
             stroke_style: PaintStyle::Solid([0, 0, 0, 255]),
             line_width: 1.0,
+            line_dash: LineDash::default(),
+            line_dash_offset: 0.,
+            clip: None,
             global_alpha: 1.0,
             image_smoothing: true,
             font_family: String::from("Segoe UI"),
@@ -61,6 +74,7 @@ impl Default for CanvasState {
             font_weight: 400,
             font_italic: false,
             text_align: String::from("start"),
+            text_baseline: "alphabetic",
         }
     }
 }
@@ -181,14 +195,45 @@ impl Canvas2dContext {
     pub fn clear_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let p0 = self.tx(x, y);
         let p1 = self.tx(x + w, y + h);
+        if self.state.transform[1] != 0. || self.state.transform[2] != 0. {
+            // A rotated rectangle can have opposite corners on a single
+            // vertical line. Rasterize the actual quadrilateral in that case.
+            let points = vec![p0, self.tx(x + w, y), p1, self.tx(x, y + h)];
+            Self::rasterize_polygons(&[(points, true)], self.clip_bounds(), false, |x, y, cov| {
+                self.clear_pixel(x, y, cov);
+            });
+            return;
+        }
         let x0 = p0.0.min(p1.0).floor().max(0.0) as u32;
         let y0 = p0.1.min(p1.1).floor().max(0.0) as u32;
         let x1 = (p0.0.max(p1.0).ceil() as u32).min(self.surface.width);
         let y1 = (p0.1.max(p1.1).ceil() as u32).min(self.surface.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         for py in y0..y1 {
-            for px in x0..x1 {
-                self.surface.set_pixel(px, py, [0, 0, 0, 0]);
+            let row = py as usize * self.surface.width as usize;
+            if self.state.clip.is_some() {
+                for px in x0..x1 {
+                    self.clear_pixel(px as i32, py as i32, 1.);
+                }
+            } else {
+                self.surface.data[(row + x0 as usize) * 4..(row + x1 as usize) * 4].fill(0);
             }
+        }
+    }
+
+    fn clear_pixel(&mut self, x: i32, y: i32, coverage: f32) {
+        let cov = self.state.clip.as_ref().map_or(coverage, |c| c.coverage(x, y) * coverage);
+        if cov <= 0. {
+            return;
+        }
+        let i = (y as usize * self.surface.width as usize + x as usize) * 4;
+        let alpha = (self.surface.data[i + 3] as f32 * (1. - cov)).round() as u8;
+        if alpha == 0 {
+            self.surface.data[i..i + 4].fill(0);
+        } else {
+            self.surface.data[i + 3] = alpha;
         }
     }
 
@@ -337,13 +382,58 @@ impl Canvas2dContext {
         }
     }
 
-    pub fn fill(&mut self) {
+    pub fn ellipse(
+        &mut self,
+        center: (f32, f32),
+        radii: (f32, f32),
+        rotation: f32,
+        start: f32,
+        end: f32,
+        anticlockwise: bool,
+    ) {
+        let (cx, cy) = center;
+        let (rx, ry) = radii;
+        if rx < 0. || ry < 0.
+            || ![cx, cy, rx, ry, rotation, start, end].iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let tau = 2. * PI;
+        let angle = if anticlockwise { start - end } else { end - start };
+        let sweep = if angle >= tau { tau } else { angle.rem_euclid(tau) };
+        let (sin, cos) = rotation.sin_cos();
+        let [a, b, c, d, _, _] = self.state.transform;
+        let extent = rx.max(ry) * (a.hypot(b) + c.hypot(d));
+        let steps = ((sweep * extent.sqrt()).ceil() as usize).clamp(1, 2048);
+        let sign = if anticlockwise { -1. } else { 1. };
+        for i in 0..=steps {
+            let t = if i == steps && sweep == tau {
+                start
+            } else {
+                start + sign * sweep * (i as f32 / steps as f32)
+            };
+            let (s, c) = t.sin_cos();
+            let (x, y) = (rx * c, ry * s);
+            self.current_path.push(self.tx(cx + x * cos - y * sin, cy + x * sin + y * cos));
+        }
+    }
+
+    fn fill_paths(&self) -> Vec<Path> {
         let mut all = self.subpaths.clone();
         if self.current_path.len() >= 3 {
             all.push((self.current_path.clone(), true));
         }
+        all
+    }
+
+    pub fn fill(&mut self) {
+        self.fill_with_rule(false);
+    }
+
+    pub fn fill_with_rule(&mut self, even_odd: bool) {
+        let all = self.fill_paths();
         let paint = self.state.fill_style.clone();
-        self.fill_polygons(&all, &paint);
+        self.paint_polygons(&all, &paint, even_odd);
     }
 
     pub fn stroke(&mut self) {
@@ -353,183 +443,6 @@ impl Canvas2dContext {
         }
         let paint = self.state.stroke_style.clone();
         self.stroke_polylines(&all, &paint);
-    }
-
-    pub fn fill_text(&mut self, fonts: &mut FontSystem, text: &str, x: f32, y: f32) {
-        let (mut px, py) = self.tx(x, y);
-        let scale = ((self.state.transform[0].powi(2) + self.state.transform[1].powi(2)).sqrt())
-            .max(0.25);
-        let size_px = self.state.font_size * scale;
-
-        if self.state.text_align == "center" || self.state.text_align == "right" || self.state.text_align == "end" {
-            let w = fonts.measure_text(
-                text,
-                &self.state.font_family,
-                size_px,
-                self.state.font_weight,
-                self.state.font_italic,
-                0.0,
-            );
-            if self.state.text_align == "center" {
-                px -= w * 0.5;
-            } else {
-                px -= w;
-            }
-        }
-
-        let base_y = py.round() as i32;
-        for ch in text.chars() {
-            let g = fonts.get_glyph(
-                ch,
-                &self.state.font_family,
-                size_px,
-                self.state.font_weight,
-                self.state.font_italic,
-            );
-            if g.width > 0 && g.height > 0 {
-                let gx0 = px.round() as i32 + g.xmin;
-                let gy0 = base_y + g.ymin;
-                for dy in 0..(g.height as i32) {
-                    let sy = gy0 + dy;
-                    if sy < 0 || sy >= self.surface.height as i32 {
-                        continue;
-                    }
-                    for dx in 0..(g.width as i32) {
-                        let sx = gx0 + dx;
-                        if sx < 0 || sx >= self.surface.width as i32 {
-                            continue;
-                        }
-                        let cov = g.bitmap[(dy as usize) * (g.width as usize) + (dx as usize)];
-                        if cov > 0 {
-                            let col = self.eval_paint(&self.state.fill_style, sx as f32, sy as f32);
-                            self.blend_surface(sx, sy, col, (cov as f32) / 255.0);
-                        }
-                    }
-                }
-            }
-            px += g.advance_width;
-        }
-    }
-
-    pub fn stroke_text(
-        &mut self,
-        fonts: &mut FontSystem,
-        text: &str,
-        x: f32,
-        y: f32,
-        max_width: Option<f32>,
-    ) {
-        if text.is_empty() || !x.is_finite() || !y.is_finite() {
-            return;
-        }
-        let bounded_max = match max_width {
-            Some(mw) if mw.is_nan() || mw <= 0.0 => return,
-            Some(mw) if mw.is_finite() => Some(mw),
-            _ => None,
-        };
-        let (mut px, py) = self.tx(x, y);
-        let scale = ((self.state.transform[0].powi(2) + self.state.transform[1].powi(2)).sqrt())
-            .max(0.25);
-        let size_px = self.state.font_size * scale;
-        let nat_w = fonts.measure_text(
-            text,
-            &self.state.font_family,
-            size_px,
-            self.state.font_weight,
-            self.state.font_italic,
-            0.0,
-        );
-        let x_scale = match bounded_max {
-            Some(mw) => {
-                let max_px = mw * scale;
-                if nat_w > max_px && nat_w > 0.0 {
-                    (max_px / nat_w).clamp(0.05, 1.0)
-                } else {
-                    1.0
-                }
-            }
-            None => 1.0,
-        };
-        let draw_w = nat_w * x_scale;
-        if self.state.text_align == "center" {
-            px -= draw_w * 0.5;
-        } else if self.state.text_align == "right" || self.state.text_align == "end" {
-            px -= draw_w;
-        }
-
-        let r = (self.state.line_width * scale * 0.5).clamp(0.5, 16.0);
-        let eff_r = r.max(0.7);
-        let ir = eff_r.ceil() as i32;
-        let r2 = (eff_r + 0.35).powi(2);
-        let mut offsets = Vec::new();
-        for oy in -ir..=ir {
-            for ox in -ir..=ir {
-                if ((ox * ox + oy * oy) as f32) <= r2 {
-                    offsets.push((ox, oy));
-                }
-            }
-        }
-
-        let base_y = py.round() as i32;
-        let surf_w = self.surface.width as i32;
-        let surf_h = self.surface.height as i32;
-        for ch in text.chars() {
-            let g = fonts.get_glyph(
-                ch,
-                &self.state.font_family,
-                size_px,
-                self.state.font_weight,
-                self.state.font_italic,
-            );
-            if g.width > 0 && g.height > 0 {
-                let gw = ((g.width as f32) * x_scale).round().max(1.0) as i32;
-                let gh = g.height as i32;
-                let gx0 = px.round() as i32 + ((g.xmin as f32) * x_scale).round() as i32;
-                let gy0 = base_y + g.ymin;
-                let src_w = g.width as usize;
-                let sample = |lx: i32, ly: i32| -> f32 {
-                    if lx < 0 || ly < 0 || lx >= gw || ly >= gh {
-                        return 0.0;
-                    }
-                    let sx_g = if x_scale < 0.999 {
-                        (((lx as f32 + 0.5) / x_scale) as usize).min(src_w - 1)
-                    } else {
-                        lx as usize
-                    };
-                    g.bitmap[(ly as usize) * src_w + sx_g] as f32 / 255.0
-                };
-                for ly in -ir..(gh + ir) {
-                    let sy = gy0 + ly;
-                    if sy < 0 || sy >= surf_h {
-                        continue;
-                    }
-                    for lx in -ir..(gw + ir) {
-                        let sx = gx0 + lx;
-                        if sx < 0 || sx >= surf_w {
-                            continue;
-                        }
-                        let mut max_a = 0.0f32;
-                        let mut min_a = 1.0f32;
-                        for &(ox, oy) in &offsets {
-                            let a = sample(lx + ox, ly + oy);
-                            if a > max_a {
-                                max_a = a;
-                            }
-                            if a < min_a {
-                                min_a = a;
-                            }
-                        }
-                        let contour = (max_a - min_a).clamp(0.0, 1.0);
-                        if contour > 0.004 {
-                            let col =
-                                self.eval_paint(&self.state.stroke_style, sx as f32, sy as f32);
-                            self.blend_surface(sx, sy, col, contour);
-                        }
-                    }
-                }
-            }
-            px += g.advance_width * x_scale;
-        }
     }
 
     fn eval_paint(&self, paint: &PaintStyle, px: f32, py: f32) -> [u8; 4] {
@@ -572,6 +485,11 @@ impl Canvas2dContext {
         if x < 0 || y < 0 || x >= self.surface.width as i32 || y >= self.surface.height as i32 {
             return;
         }
+        let cov = if let Some(clip) = &self.state.clip {
+            cov * clip.coverage(x, y)
+        } else {
+            cov
+        };
         let alpha = ((col[3] as f32) / 255.0) * self.state.global_alpha * cov.clamp(0.0, 1.0);
         if alpha <= 0.002 {
             return;
@@ -591,9 +509,27 @@ impl Canvas2dContext {
         self.surface.data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
     }
 
-    fn fill_polygons(&mut self, paths: &[(Vec<(f32, f32)>, bool)], paint: &PaintStyle) {
+    fn fill_polygons(&mut self, paths: &[Path], paint: &PaintStyle) {
+        self.paint_polygons(paths, paint, false);
+    }
+
+    fn paint_polygons(&mut self, paths: &[Path], paint: &PaintStyle, even_odd: bool) {
+        Self::rasterize_polygons(paths, self.clip_bounds(), even_odd, |px, py, cov| {
+            let col = self.eval_paint(paint, px as f32 + 0.5, py as f32 + 0.5);
+            self.blend_surface(px, py, col, cov);
+        });
+    }
+
+    fn rasterize_polygons(
+        paths: &[Path],
+        [left, top, right, bottom]: [i32; 4],
+        even_odd: bool,
+        mut draw: impl FnMut(i32, i32, f32),
+    ) {
         let mut edges = Vec::new();
-        let mut min_y = self.surface.height as f32;
+        let mut min_x = right as f32;
+        let mut max_x = left as f32;
+        let mut min_y = bottom as f32;
         let mut max_y = 0.0f32;
         for (pts, _) in paths {
             if pts.len() < 3 {
@@ -603,6 +539,8 @@ impl Canvas2dContext {
                 let a = pts[i];
                 let b = pts[(i + 1) % pts.len()];
                 if (a.1 - b.1).abs() > 1e-5 {
+                    min_x = min_x.min(a.0.min(b.0));
+                    max_x = max_x.max(a.0.max(b.0));
                     min_y = min_y.min(a.1.min(b.1));
                     max_y = max_y.max(a.1.max(b.1));
                     edges.push((a.0, a.1, b.0, b.1));
@@ -613,10 +551,15 @@ impl Canvas2dContext {
             return;
         }
 
-        let y0 = (min_y.floor() as i32).max(0);
-        let y1 = (max_y.ceil() as i32).min(self.surface.height as i32);
-        let w = self.surface.width as usize;
-        let mut row_cov = vec![0.0f32; w];
+        let x0 = (min_x.floor() as i32).max(left);
+        let x1 = (max_x.ceil() as i32).min(right);
+        let y0 = (min_y.floor() as i32).max(top);
+        let y1 = (max_y.ceil() as i32).min(bottom);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // A small rectangle should only clear and scan its own columns.
+        let mut row_cov = vec![0.0f32; (x1 - x0) as usize];
         let mut crossings = Vec::with_capacity(32);
 
         for py in y0..y1 {
@@ -638,18 +581,22 @@ impl Canvas2dContext {
                     if winding == 0 {
                         span_x0 = cx;
                     }
-                    winding += dir;
+                    if even_odd {
+                        winding ^= 1;
+                    } else {
+                        winding += dir;
+                    }
                     if winding == 0 {
-                        let sx0 = span_x0.max(0.0);
-                        let sx1 = cx.min(w as f32);
+                        let sx0 = span_x0.max(x0 as f32);
+                        let sx1 = cx.min(x1 as f32);
                         if sx1 > sx0 {
                             let ix0 = sx0.floor() as usize;
-                            let ix1 = (sx1.ceil() as usize).min(w);
+                            let ix1 = (sx1.ceil() as usize).min(x1 as usize);
                             for px in ix0..ix1 {
                                 let l = sx0.max(px as f32);
                                 let r = sx1.min((px + 1) as f32);
                                 if r > l {
-                                    row_cov[px] += (r - l) * 0.25;
+                                    row_cov[px - x0 as usize] += (r - l) * 0.25;
                                 }
                             }
                         }
@@ -659,45 +606,60 @@ impl Canvas2dContext {
 
             for (px, &cov) in row_cov.iter().enumerate() {
                 if cov > 0.004 {
-                    let col = self.eval_paint(paint, px as f32 + 0.5, py as f32 + 0.5);
-                    self.blend_surface(px as i32, py, col, cov);
+                    draw(px as i32 + x0, py, cov);
                 }
             }
         }
     }
 
-    fn stroke_polylines(&mut self, paths: &[(Vec<(f32, f32)>, bool)], paint: &PaintStyle) {
+    fn stroke_polylines(&mut self, paths: &[Path], paint: &PaintStyle) {
         let scale = ((self.state.transform[0].powi(2) + self.state.transform[1].powi(2)).sqrt())
             .max(0.5);
         let half_w = (self.state.line_width * scale * 0.5).max(0.4);
         let pad = half_w + 1.2;
+        let dashes = self.state.line_dash.clone();
+        let [left, top, right, bottom] = self.clip_bounds();
 
         for (pts, closed) in paths {
             if pts.len() < 2 {
                 continue;
             }
             let segs = if *closed { pts.len() } else { pts.len() - 1 };
+            let mut phase = self.state.line_dash_offset;
             for i in 0..segs {
                 let a = pts[i];
                 let b = pts[(i + 1) % pts.len()];
-                let bx0 = ((a.0.min(b.0) - pad).floor() as i32).max(0);
-                let by0 = ((a.1.min(b.1) - pad).floor() as i32).max(0);
-                let bx1 = ((a.0.max(b.0) + pad).ceil() as i32).min(self.surface.width as i32);
-                let by1 = ((a.1.max(b.1) + pad).ceil() as i32).min(self.surface.height as i32);
+                let bx0 = ((a.0.min(b.0) - pad).floor() as i32).max(left);
+                let by0 = ((a.1.min(b.1) - pad).floor() as i32).max(top);
+                let bx1 = ((a.0.max(b.0) + pad).ceil() as i32).min(right);
+                let by1 = ((a.1.max(b.1) + pad).ceil() as i32).min(bottom);
 
                 let abx = b.0 - a.0;
                 let aby = b.1 - a.1;
                 let len2 = (abx * abx + aby * aby).max(1e-6);
+                let dash = if let Some(pattern) = dashes.active() {
+                    let Some(segment) = pattern.segment(self.state.transform, abx, aby, &mut phase)
+                    else {
+                        continue;
+                    };
+                    Some(segment)
+                } else {
+                    None
+                };
 
                 for py in by0..by1 {
                     let fy = py as f32 + 0.5;
                     for px in bx0..bx1 {
                         let fx = px as f32 + 0.5;
-                        let t = (((fx - a.0) * abx + (fy - a.1) * aby) / len2).clamp(0.0, 1.0);
+                        let projection = ((fx - a.0) * abx + (fy - a.1) * aby) / len2;
+                        let t = projection.clamp(0.0, 1.0);
                         let dx = fx - (a.0 + t * abx);
                         let dy = fy - (a.1 + t * aby);
                         let dist = (dx * dx + dy * dy).sqrt();
-                        let cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                        let mut cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.004 && let Some(segment) = &dash {
+                            cov *= segment.coverage(projection);
+                        }
                         if cov > 0.004 {
                             let col = self.eval_paint(paint, fx, fy);
                             self.blend_surface(px, py, col, cov);

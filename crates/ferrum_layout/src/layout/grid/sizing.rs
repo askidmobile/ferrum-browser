@@ -108,6 +108,7 @@ pub(super) fn flex(values: &mut [f32], fr: &[f32], available: Option<f32>, track
 
 fn stretch(st: &mut ComputedStyle, parent: &ComputedStyle, w: f32, h: f32) {
     if st.height.is_auto()
+        && !st.height_fit_content
         && st.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
         && !st.margin_top.is_auto()
         && !st.margin_bottom.is_auto()
@@ -134,13 +135,34 @@ fn accommodate(
     gap: f32,
     cells: &[Cell],
     boxes: &[LayoutNode],
+    constraint: Option<f32>,
 ) {
     let mut work = 2_097_152usize;
     let mut spans = Vec::new();
     for (j, p) in cells.iter().enumerate() {
         if p.r1 == p.r0 + 1 {
             if !locked[p.r0] && intrinsic[p.r0] {
-                sizes[p.r0] = sizes[p.r0].max(boxes[j].dims.margin_box().height)
+                let item = &boxes[j];
+                let dims = &item.dims;
+                let mut contribution = dims.margin_box().height;
+                // A scrollable item has no implicit content floor in a
+                // definite flexible track (CSS Grid §6.6). The scroller
+                // keeps its padding/borders, margins and explicit minimum.
+                if let Some(height) = constraint
+                    && fr[p.r0] > 0.
+                    && item.style.height.is_auto()
+                    && !item.style.height_fit_content
+                    && (!item.style.min_height.is_auto() || matches!(
+                        item.style.overflow_y,
+                        ferrum_css::style::Overflow::Auto | ferrum_css::style::Overflow::Scroll
+                            | ferrum_css::style::Overflow::Hidden
+                    ))
+                {
+                    contribution = apply_explicit_height_constraints(
+                        &item.style, height, &dims.padding, &dims.border, 0.,
+                    ) + dims.padding.vertical() + dims.border.vertical() + dims.margin.vertical();
+                }
+                sizes[p.r0] = sizes[p.r0].max(contribution);
             }
         } else if let Some(left) = work.checked_sub(p.r1 - p.r0) {
             work = left;
@@ -232,7 +254,7 @@ fn measure(
         caps[i] = maximum(t, height).unwrap_or(0.);
     }
     accommodate(
-        &mut sizes, &locked, &intrinsic, &caps, &fr, gap, cells, boxes,
+        &mut sizes, &locked, &intrinsic, &caps, &fr, gap, cells, boxes, height,
     );
     // Where the minimum is fixed, a non-spanning item can raise the
     // growth limit during intrinsic sizing, but not the initial base size.
@@ -365,6 +387,7 @@ pub(super) fn rows(
         sizes = measure(defs, Some(intrinsic), gap, cells, &boxes, s.align_content);
     }
     let rows = Axis::new(cy, &sizes, gap, height.or(Some(intrinsic)), s.align_content);
+    ln.grid_extent = [columns.end_offset(ln.dims.content.x), rows.end_offset(cy)];
     for ((p, mut child), was_indef) in cells.iter().zip(boxes).zip(indefinite) {
         align_child(
             ctx,

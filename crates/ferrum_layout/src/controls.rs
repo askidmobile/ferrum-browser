@@ -128,7 +128,7 @@ impl TextLayout {
 
 fn align(node: &LayoutNode, zoom: f32, line_width: f32) -> f32 {
     let available = (node.dims.content.width * zoom - line_width).max(0.);
-    match node.style.text_align {
+    match node.style.text_align.physical(node.style.direction_rtl) {
         ferrum_css::TextAlign::Center => available * 0.5,
         ferrum_css::TextAlign::Right => available,
         _ => 0.,

@@ -38,6 +38,73 @@ fn wav() -> Vec<u8> {
     data.resize(32044, 0);
     data
 }
+
+#[test]
+fn time_ranges_are_distinct_read_only_snapshots_with_shared_methods() {
+    let mut rt = runtime("<video id=p muted></video>");
+    assert_eq!(run(&mut rt, r#"
+        var a=p.buffered,b=p.buffered,errors=[];
+        try{a.length=4}catch(e){}
+        for(let f of [()=>a.start(),()=>a.start.call({},0),()=>a.end(0)]) {
+            try{f()}catch(e){errors.push(e.name)}
+        }
+        [a instanceof TimeRanges,a!==b,a.start===b.start,a.end===b.end,a.length,errors.join()].join()
+    "#), "true,true,true,true,0,TypeError,TypeError,IndexSizeError");
+    rt.collect_garbage();
+    assert_eq!(run(&mut rt, "a.length===0 && Object.getPrototypeOf(b)===TimeRanges.prototype"), "true");
+}
+
+#[test]
+fn played_preserves_disjoint_intervals_without_inventing_playback_across_a_seek() {
+    let mut rt = runtime("<audio id=p muted></audio>");
+    run(&mut rt, &format!("p.src='data:audio/wav;base64,{}'; p.play()", base64::encode(&wav())));
+    wait(&mut rt, "p.currentTime>0.04 && p.played.length===1");
+    run(&mut rt, "p.pause(); var initial=p.played; p.currentTime=1.5");
+    wait(&mut rt, "!p.seeking && p.currentTime===1.5");
+    assert_eq!(run(&mut rt,
+        "p.played.end(0)===initial.end(0) && initial.end(0)<1"), "true");
+    run(&mut rt, "p.play()");
+    wait(&mut rt, "p.currentTime>1.57");
+    assert_eq!(run(&mut rt, r#"
+        p.pause();
+        [p.played.length,p.played.start(1)>=1.5,p.played.end(1)>1.55,initial.length].join()
+    "#), "2,true,true,1");
+}
+
+#[test]
+fn playing_precedes_play_fulfillment_even_when_its_listener_pauses() {
+    let mut rt = runtime("<audio id=p muted></audio>");
+    run(&mut rt, &format!(r#"
+        var order=[], p=document.getElementById('p');
+        p.src='data:audio/wav;base64,{}';
+        p.oncanplay=()=>order.push('canplay');
+        p.oncanplaythrough=()=>order.push('through');
+        p.onplaying=()=>{{ order.push('playing'); p.pause(); }};
+        p.onpause=()=>order.push('pause');
+        p.play().then(()=>order.push('resolved'),e=>order.push(e.name));
+    "#, base64::encode(&wav())));
+    wait(&mut rt, "order.includes('pause') && order.includes('through')");
+    assert_eq!(run(&mut rt, "order.join()"), "canplay,playing,resolved,through,pause");
+}
+
+#[test]
+fn paused_before_playback_rejects_after_pause_and_keeps_later_play_separate() {
+    let mut rt = runtime("<audio id=p muted></audio>");
+    run(&mut rt, &format!(r#"
+        var order=[], p=document.getElementById('p');
+        p.src='data:audio/wav;base64,{}';
+        p.onplay=()=>order.push('play');
+        p.onpause=()=>order.push('pause');
+        p.onplaying=()=>order.push('playing');
+        p.play().then(()=>order.push('early'),e=>order.push(e.name));
+        p.pause();
+        p.play().then(()=>order.push('second'));
+        order.push('sync');
+    "#, base64::encode(&wav())));
+    rt.collect_garbage();
+    wait(&mut rt, "order.includes('second') && order.includes('playing')");
+    assert_eq!(run(&mut rt, "order.join()"), "sync,play,pause,AbortError,play,playing,second");
+}
 #[test]
 fn muted_play_promises_timeline_seek_and_end() {
     let mut rt = runtime("<!doctype html><body><audio id='p' controls muted></audio>");
@@ -149,6 +216,132 @@ fn video_metadata_and_frame_callback() {
 }
 
 #[test]
+#[ignore = "WPT media/movie_5.mp4 and Windows platform video decoder"]
+fn video_quality_counts_only_confirmed_gaps_for_the_active_player() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap()).join("movie_5.mp4");
+    let body = base64::encode(&std::fs::read(path).unwrap());
+    let mut rt = runtime(&format!(
+        r#"<video id="p" muted autoplay src="data:video/mp4;base64,{body}"></video>"#
+    ));
+    rt.set_gpu_video_overlay(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let serial = loop {
+        rt.tick_media_only();
+        if let Some((_, f)) = rt.active_video_nv12_nodes().first()
+            && f.serial & ((1 << 40) - 1) >= 7
+        {
+            break f.serial;
+        }
+        assert!(Instant::now() < deadline, "no NV12 pictures");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    run(&mut rt, "p.pause()");
+    std::thread::sleep(Duration::from_millis(60));
+    rt.tick_media_only();
+    run(&mut rt, "var initial=p.getVideoPlaybackQuality()");
+    rt.note_video_submission_gap(serial - 3, serial);
+    rt.note_video_submission_gap(serial - 3, serial); // duplicate
+    rt.note_video_submission_gap(serial + 1, serial + 100); // future
+    rt.note_video_submission_gap(serial + (1 << 40), serial + (1 << 40) + 4);
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            var now=p.getVideoPlaybackQuality();
+            [now.totalVideoFrames===initial.totalVideoFrames,
+             now.droppedVideoFrames-initial.droppedVideoFrames,
+             p.webkitDroppedFrameCount===now.droppedVideoFrames].join('|')
+            "#
+        ),
+        "true|2|true"
+    );
+    run(&mut rt, "p.currentTime=2.5");
+    wait(&mut rt, "!p.seeking && p.currentTime===2.5");
+    let sought = rt.active_video_nv12_nodes()[0].1.serial;
+    rt.note_video_submission_gap(serial - 1, sought);
+    assert_eq!(
+        run(&mut rt, "p.getVideoPlaybackQuality().droppedVideoFrames-now.droppedVideoFrames"),
+        "0"
+    );
+    run(&mut rt, "p.removeAttribute('src');p.load()");
+    rt.note_video_submission_gap(serial, sought + 2);
+    assert_eq!(run(&mut rt, "p.getVideoPlaybackQuality().droppedVideoFrames"), "0");
+}
+
+#[test]
+#[ignore = "WPT media/movie_5.mp4 and Windows platform video decoder"]
+fn video_callback_publishes_its_canvas_on_a_media_only_tick() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap()).join("movie_5.mp4");
+    let body = base64::encode(&std::fs::read(path).unwrap());
+    let mut rt = runtime(&format!(
+        r#"<video id="p" muted src="data:video/mp4;base64,{body}"></video>
+           <canvas id="c" width="4" height="2"></canvas>"#
+    ));
+    run(
+        &mut rt,
+        r##"
+        var x=c.getContext("2d"), callbacks=0;
+        p.requestVideoFrameCallback((now,meta)=>{
+            callbacks++;
+            x.fillStyle="#ff0000";x.fillRect(0,0,2,1);
+            x.drawImage(c,0,0,2,1,2,0,2,1);
+            x.fillStyle="#00ff00";x.fillRect(0,1,4,1);
+        });
+        "##,
+    );
+    rt.canvas_dirty = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rt.canvas_dirty {
+        rt.tick_media_only();
+        assert!(Instant::now() < deadline, "video callback not delivered");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    // No script or normal timer tick between the callback and the DOM read.
+    let c = rt.doc.get_element_by_id("c").unwrap();
+    let rgba = &rt.doc.canvas_surfaces[&c].rgba;
+    assert_eq!(&rgba[..16], [255, 0, 0, 255].repeat(4));
+    assert_eq!(&rgba[16..], [0, 255, 0, 255].repeat(4));
+    assert_eq!(run(&mut rt, "callbacks"), "1");
+}
+
+#[test]
+#[ignore = "WPT media/movie_5.mp4 and Windows platform video decoder"]
+fn video_quality_excludes_lookahead_and_unshown_seek_preroll() {
+    let path =
+        std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap()).join("movie_5.mp4");
+    let body = base64::encode(&std::fs::read(path).unwrap());
+    let mut rt = runtime(&format!(
+        r#"<video id="p" muted src="data:video/mp4;base64,{body}"></video>"#
+    ));
+    run(
+        &mut rt,
+        "var meta=null; p.requestVideoFrameCallback((now,m)=>meta=m)",
+    );
+    wait(&mut rt, "meta!==null && p.paused");
+    assert_eq!(
+        run(
+            &mut rt,
+            "[meta.presentedFrames,p.getVideoPlaybackQuality().totalVideoFrames].join('|')"
+        ),
+        "1|1"
+    );
+    run(
+        &mut rt,
+        "meta=null;p.requestVideoFrameCallback((now,m)=>meta=m);p.currentTime=2.5",
+    );
+    wait(&mut rt, "meta!==null && !p.seeking && p.paused");
+    assert_eq!(
+        run(
+            &mut rt,
+            "var q=p.getVideoPlaybackQuality();[meta.presentedFrames,q.totalVideoFrames,q.droppedVideoFrames,Math.abs(meta.mediaTime-2.5)<.05].join('|')"
+        ),
+        "2|2|0|true"
+    );
+}
+
+#[test]
 fn media_source_attachment_events_readonly_and_revoke() {
     let mut rt = runtime("<video id=p muted preload=none></video>");
     assert_eq!(
@@ -232,6 +425,69 @@ fn media_source_abort_remove_and_append_error() {
         "events.join(',')==='error,end' && p.error && p.error.code===3",
     );
 }
+#[test]
+#[cfg(windows)]
+fn media_source_mode_and_timestamp_offset_preserve_webidl_values() {
+    // WPT media-source/mediasource-sourcebuffer-mode.html and
+    // media-source/mediasource-timestamp-offset.html.
+    let mut rt = runtime("<video id=p muted></video>");
+    run(&mut rt, "var ms=new MediaSource();p.src=URL.createObjectURL(ms)");
+    wait(&mut rt, "ms.readyState==='open'");
+    assert_eq!(run(&mut rt, r#"
+        var sb=ms.addSourceBuffer('video/mp4; codecs="avc1.42E01E"'), bad=[];
+        sb.mode='sequence';
+        for(var mode of ['unknown',null,'','Segments']){
+            try { sb.mode=mode; } catch(e) { bad.push(e.name); }
+        }
+        var untouched=sb.mode;
+        sb.mode='segments';
+        sb.timestampOffset=10.123456789;
+        sb.appendWindowStart=1.123456789;
+        sb.appendWindowEnd=12.987654321;
+        [bad.length,untouched,sb.timestampOffset===10.123456789,
+         sb.appendWindowStart===1.123456789,sb.appendWindowEnd===12.987654321].join()
+    "#), "0,sequence,true,true,true");
+}
+
+#[test]
+#[ignore = "Requires WPT AVC fMP4 and a Windows decoder"]
+fn media_source_play_while_seeking_an_empty_range_reports_waiting_then_recovers() {
+    // WPT media-source/mediasource-seek-unbuffered-readystate.html.
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let mut rt = runtime("<video id=p muted></video>");
+    set_bytes(&mut rt, "segment",
+        std::fs::read(base.join("test-v-128k-320x240-30fps-10kfr.mp4")).unwrap());
+    run(&mut rt, r#"
+        var ms=new MediaSource(), sb, log=[], resolved=false;
+        ms.onsourceopen=()=>{
+            sb=ms.addSourceBuffer('video/mp4; codecs="avc1.4d401e"');
+            sb.mode='sequence'; sb.appendBuffer(segment);
+        };
+        p.src=URL.createObjectURL(ms)
+    "#);
+    wait(&mut rt, "p.readyState===4 && !sb.updating");
+    run(&mut rt, r#"
+        ms.duration=12; p.currentTime=6;
+        var settled=false;setTimeout(()=>settled=true,80);
+    "#);
+    wait(&mut rt, "settled && p.seeking && p.readyState===1");
+    run(&mut rt, r#"
+        p.onwaiting=()=>log.push('waiting');
+        p.onplaying=()=>log.push('playing');
+        p.onseeked=()=>log.push(p.readyState>=2?'seeked':'early');
+        p.play().then(()=>{resolved=true;log.push('resolved')});
+    "#);
+    rt.tick_timers_and_raf();
+    assert_eq!(run(&mut rt, "[p.seeking,p.readyState,resolved,log.join()].join('|')"),
+        "true|1|false|waiting");
+    run(&mut rt, "sb.timestampOffset=6; sb.appendBuffer(segment)");
+    wait(&mut rt, "resolved && !p.seeking && p.currentTime>6");
+    assert_eq!(run(&mut rt, r#"
+        [log.filter(x=>x==='waiting').length,log.includes('seeked'),!log.includes('early'),
+         log.indexOf('playing')>=0 && log.indexOf('playing')<log.indexOf('resolved')].join()
+    "#), "1,true,true,true");
+}
+
 fn set_bytes(rt: &mut JsRuntime, name: &str, data: Vec<u8>) {
     use ferrum_js::{JsVal, value::ObjectKind};
     let obj = rt.alloc_obj(
@@ -316,6 +572,59 @@ fn media_source_append_metadata_remove_and_play() {
 }
 
 #[test]
+#[ignore = "Requires WPT AVC fMP4 and a Windows decoder"]
+fn media_source_can_seek_beyond_buffer_and_signals_a_short_refill_margin() {
+    let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
+    let mut rt = runtime("<video id=p muted></video>");
+    set_bytes(
+        &mut rt,
+        "clip",
+        std::fs::read(base.join("test-v-128k-320x240-30fps-10kfr.mp4")).unwrap(),
+    );
+    run(
+        &mut rt,
+        r#"
+        var ms=new MediaSource(), sb, enough=0;
+        p.oncanplaythrough=()=>enough++;
+        ms.onsourceopen=()=>{
+            sb=ms.addSourceBuffer('video/mp4; codecs="avc1.4d401e"');
+            sb.mode='sequence';
+            sb.appendBuffer(clip);
+        };
+        p.src=URL.createObjectURL(ms);
+    "#,
+    );
+    wait(&mut rt, "p.readyState===4 && enough===1");
+    run(&mut rt, "p.currentTime=1.78");
+    wait(&mut rt, "!p.seeking && p.readyState===3");
+    assert_eq!(
+        run(
+            &mut rt,
+            "ms.duration=10; p.currentTime=7; [p.duration,p.currentTime,p.seeking,p.readyState].join('|')"
+        ),
+        "10|7|true|1"
+    );
+    assert_eq!(
+        run(
+            &mut rt,
+            "ms.duration=Infinity; ms.setLiveSeekableRange(0,30); p.currentTime=25; [p.currentTime,p.readyState].join('|')"
+        ),
+        "25|1"
+    );
+    assert_eq!(run(&mut rt, "p.currentTime=40; p.currentTime"), "30");
+    assert_eq!(
+        run(&mut rt, "p.currentTime=p.buffered.end(0); p.readyState"),
+        "2"
+    );
+    run(&mut rt, "p.playbackRate=2; p.currentTime=1.25");
+    wait(&mut rt, "!p.seeking && p.readyState===3");
+    run(&mut rt, "p.playbackRate=1");
+    wait(&mut rt, "p.readyState===4 && enough===2");
+    run(&mut rt, "ms.endOfStream(); p.currentTime=1.9");
+    wait(&mut rt, "!p.seeking && p.currentTime===1.9 && p.readyState===4");
+}
+
+#[test]
 #[ignore = "Requires WPT AVC test-v-128k-*-30fps-10kfr.mp4 and system codecs"]
 fn media_source_resizes_once_per_visible_representation() {
     let base = std::path::PathBuf::from(std::env::var_os("FERRUM_WPT_MEDIA").unwrap());
@@ -345,8 +654,18 @@ fn media_source_resizes_once_per_visible_representation() {
     "#,
     );
     wait(&mut rt, "done===1 && p.readyState>=2 && sizes.length===1");
+    let video = rt.doc.media_elements[0];
+    let first_end = rt.doc.media_surfaces[&video].buffered;
+    let _ = rt.take_dirty_media_nodes();
     run(&mut rt, "sb.appendBuffer(high)");
     wait(&mut rt, "done===2");
+    let appended_end = rt.doc.media_surfaces[&video].buffered;
+    assert!(appended_end > first_end + 1.9);
+    assert_eq!(
+        run(&mut rt, "p.buffered.end(0)").parse::<f64>().unwrap(),
+        appended_end
+    );
+    assert!(rt.take_dirty_media_nodes().is_empty());
     assert_eq!(
         run(
             &mut rt,

@@ -33,7 +33,9 @@ fn response(key: &str, control: &str) -> HttpResponse {
         version: None,
         headers: vec![("Cache-Control".into(), control.into())],
         body: b"test".to_vec(),
+        encoded_body_size: 4,
         duration_ms: 1,
+        timing: Default::default(),
         from_cache: false,
         origin_tainted: false,
         tls_info: None,
@@ -292,4 +294,237 @@ fn expires_age_s_maxage_and_public_control_storage() {
     cache.store(public, &response(public, "public, max-age=120"));
     assert!(matches!(cache.lookup(public), CacheLookup::Fresh(_)));
     assert_eq!(cache.stats().disk_entries, 3);
+}
+
+#[test]
+fn disk_reads_cannot_restore_an_entry_after_replacement_or_clear() {
+    let tmp = Temp::new("disk-revision");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let url = "https://example.test/asset";
+    let key = Key::new(url, "", &[]);
+    let mut resp = response(url, "max-age=300");
+    cache.save(&key, &resp);
+    let start_read = || {
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_mut()
+            .unwrap()
+            .start_read(&key)
+            .unwrap()
+    };
+    let current = |ticket: &disk::ReadTicket| {
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .unwrap()
+            .current(&key, ticket)
+    };
+    let first = start_read();
+    assert_eq!(first.read(&key).unwrap().body, b"test");
+    assert!(current(&first));
+    resp.body = b"next".to_vec();
+    cache.save(&key, &resp);
+    assert!(!current(&first));
+    let second = start_read();
+    assert_eq!(second.read(&key).unwrap().body, b"next");
+    assert!(current(&second));
+    cache.clear();
+    assert!(!current(&second));
+    assert!(matches!(cache.lookup(url), CacheLookup::Miss));
+}
+
+#[test]
+fn signed_urls_and_api_credentials_are_not_persisted() {
+    let tmp = Temp::new("sensitive-query");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    for query in [
+        "access_to%6ben=hidden",
+        "v=123&X-Signature=hidden",
+        "SESSIONID=hidden",
+    ] {
+        let url = format!("https://example.test/item.js?{query}");
+        cache.store(&url, &response(&url, "max-age=300"));
+        assert!(matches!(cache.lookup(&url), CacheLookup::Fresh(_)));
+    }
+    let url = "https://example.test/item.js";
+    let key = Key::new(
+        url,
+        "https://example.test",
+        &[("x-Api-KEY".into(), "hidden".into())],
+    );
+    assert!(cache.save(&key, &response(url, "max-age=300")));
+    assert_eq!(cache.stats().disk_entries, 0);
+    let versioned = "https://example.test/item.js?v=1";
+    cache.store(versioned, &response(versioned, "max-age=300"));
+    assert_eq!(cache.stats().disk_entries, 1);
+}
+
+#[test]
+fn regular_status_codes_share_the_memory_lru_limit() {
+    let cache = HttpCache::new();
+    let first = "https://example.test/item/0";
+    for n in 0..=RAM[0].entries {
+        let url = format!("https://example.test/item/{n}");
+        let mut resp = response(&url, "max-age=300");
+        resp.status = if n % 2 == 0 { 200 } else { 404 };
+        cache.store(&url, &resp);
+    }
+    assert_eq!(cache.stats().entries, RAM[0].entries);
+    assert!(matches!(cache.lookup(first), CacheLookup::Miss));
+    cache.clear();
+    assert_eq!(cache.stats().entries, 0);
+}
+
+#[test]
+fn legacy_disk_response_recovers_encoded_size_before_overwriting_with_frc5() {
+    let tmp = Temp::new("disk-legacy");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let url = "https://example.test/asset";
+    let key = Key::new(url, "", &[]);
+    let mut resp = response(url, "max-age=300");
+    resp.encoded_body_size = 17;
+    resp.headers
+        .push(("Content-Encoding".into(), "gzip".into()));
+    resp.headers.push(("Content-Length".into(), "17".into()));
+    cache.save(&key, &resp);
+    drop(cache);
+    let path = tmp.0.join(&key.name);
+    let mut record = fs::read(&path).unwrap();
+    assert_eq!(&record[..4], b"FRC5");
+    // FRC4 lacked the explicit wire size between the two dates and flags.
+    record.truncate(record.len() - 32);
+    record[..4].copy_from_slice(b"FRC4");
+    let position = 4 + 4 + key.name.len() + 2 + 8 + 8;
+    record.drain(position..position + 8);
+    let checksum = Sha2::Sha256.hash(&record);
+    record.extend_from_slice(&checksum);
+    fs::write(&path, record).unwrap();
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let CacheLookup::Fresh(r) = cache.lookup(url) else {
+        panic!("missing legacy record")
+    };
+    assert_eq!(r.body, resp.body);
+    assert_eq!(r.encoded_body_size, 17);
+    assert_eq!(r.transfer_size(), 0);
+    cache.save(&key, &r);
+    assert_eq!(&fs::read(&path).unwrap()[..4], b"FRC5");
+}
+
+fn style_key(cookie: &str, mode: &str) -> Key {
+    let page = Url::parse("https://example.test").unwrap();
+    let mut req = HttpRequest::subresource_get(page.join("/asset.css").unwrap(), &page);
+    req.resource = Some(crate::ResourcePolicy::new(ResourceKind::Style, None));
+    Key::request(
+        &req,
+        "https://example.test",
+        &vec![
+            ("Cookie".into(), format!("id={cookie}")),
+            ("X-Mode".into(), mode.to_string()),
+        ],
+        Instant::now(),
+        false,
+    )
+}
+
+fn static_style(key: &Key) -> HttpResponse {
+    let mut resp = response(&key.url, "max-age=600");
+    resp.headers.extend([
+        ("Content-Type".into(), "text/css".into()),
+        ("ETag".into(), "\"version\"".into()),
+        ("Vary".into(), "X-Mode".into()),
+    ]);
+    resp
+}
+
+#[test]
+fn credentialed_disk_candidate_is_bound_to_its_slot_and_legacy_is_exact_only() {
+    let tmp = Temp::new("asset-bound");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let a = style_key("A", "1");
+    let b = style_key("B", "1");
+    let other = style_key("B", "2");
+    assert_eq!(a.disk_name(), b.disk_name());
+    assert_ne!(a.disk_name(), other.disk_name());
+    assert!(cache.save(&a, &static_style(&a)));
+    drop(cache);
+
+    let path = tmp.0.join(a.disk_name());
+    let mut record = fs::read(&path).unwrap();
+    assert_eq!(&record[..4], b"FRC6");
+    // A valid checksum alone cannot authorize a file under a new name.
+    fs::write(tmp.0.join(other.disk_name()), &record).unwrap();
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    assert!(cache.validation_candidate(&other).is_none());
+    assert!(matches!(cache.find(&b, false), CacheLookup::Miss));
+    assert!(cache.validation_candidate(&b).is_some());
+    assert!(matches!(cache.find(&a, false), CacheLookup::Fresh(_)));
+    drop(cache);
+
+    // Older credentialed records bind only the complete request digest.
+    record.truncate(record.len() - 32);
+    record[..4].copy_from_slice(b"FRC5");
+    let start = 8 + a.name.len();
+    record.drain(start..start + 4 + a.disk_name().len());
+    let checksum = Sha2::Sha256.hash(&record);
+    record.extend_from_slice(&checksum);
+    fs::write(&path, record).unwrap();
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    assert!(cache.validation_candidate(&b).is_none());
+    assert!(matches!(cache.find(&b, false), CacheLookup::Miss));
+    assert!(matches!(cache.find(&a, false), CacheLookup::Fresh(_)));
+}
+
+#[test]
+fn static_cookie_effect_requires_revalidation_and_is_removed_in_memory() {
+    let cache = HttpCache::new();
+    let key = style_key("A", "1");
+    let mut resp = static_style(&key);
+    resp.headers.extend([
+        ("sEt-coOkie".into(), "sid=secret1".into()),
+        ("Set-Cookie".into(), "alt=secret2".into()),
+    ]);
+    assert!(cache.save(&key, &resp));
+    let CacheLookup::Stale { entry, .. } = cache.find(&key, false) else {
+        panic!("a cookie effect must always contact the server")
+    };
+    assert!(entry.must_revalidate);
+    assert!(values(&entry.headers, "set-cookie").next().is_none());
+    let mut validation = response(&key.url, "max-age=600");
+    validation.status = 304;
+    validation
+        .headers
+        .push(("SET-COOKIE".into(), "id=new".into()));
+    let fresh = cache.refresh(&key, entry, &validation);
+    assert!(fresh.header("set-cookie").is_none());
+    assert_eq!(cache.stats().entries, 0);
+
+    for (name, value) in [
+        ("Cache-Control", "private"),
+        ("Cache-Control", "no-store"),
+        ("Cache-Control", "no-cache"),
+        ("Vary", "Cookie"),
+        ("Vary", "Authorization"),
+        ("Vary", "Cache-Control"),
+        ("Vary", "Referer"),
+        ("Vary", "*"),
+        ("Content-Disposition", "attachment"),
+        ("Content-Type", "text/html"),
+        ("Set-Cookie2", "test"),
+        ("ETag", "W/\"weak\""),
+        ("ETag", "invalid"),
+    ] {
+        let mut r = resp.clone();
+        if matches!(name, "Content-Type" | "ETag") {
+            r.headers.retain(|(k, _)| k != name);
+        }
+        r.headers.push((name.to_string(), value.to_string()));
+        assert!(!cache.save(&key, &r), "{name}: {value}");
+        assert_eq!(cache.stats().entries, 0);
+    }
 }

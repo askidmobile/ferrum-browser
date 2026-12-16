@@ -1,7 +1,8 @@
 //! Paint order (CSS 2.2 Appendix E). Keep the layout tree in document order.
 //! The same display list drives drawing, picking and wheel targeting.
-use crate::box_model::{LayoutNode, LayoutTree, Rect};
+use crate::box_model::{ElementScroll, LayoutNode, LayoutTree, Rect, ScrollExtent};
 use ferrum_css::{Display, FloatMode, Position, matrix::Affine};
+use ferrum_css::style::Overflow;
 use ferrum_html::NodeId;
 use std::collections::HashMap;
 
@@ -46,8 +47,8 @@ pub(crate) struct StaticNode {
     pub border_box: Rect,
     pub padding_box: Rect,
     pub content_box: Rect,
-    pub margin_top: f32,
-    pub margin_bottom: f32,
+    /// Signed horizontal range and nonnegative vertical range in CSS pixels.
+    pub scroll_limits: (f32, f32),
 }
 
 pub(crate) struct PreparedPlan {
@@ -123,7 +124,8 @@ impl Planner<'_> {
         fixed_cb: Option<usize>,
         non_cullable_ancestor: bool,
         sticky_or_fixed_ancestor: bool,
-    ) {
+        measure_for_parent: bool,
+    ) -> ScrollExtent {
         let index = self.count;
         self.count += 1;
         let style = &node.style;
@@ -131,8 +133,9 @@ impl Planner<'_> {
         let has_transform = style.transforms.active();
         let has_filter = style.filters.is_some();
         let has_overflow_hidden = style.overflow_hidden;
-        let has_curved_overflow =
-            has_overflow_hidden && style.border_radius.iter().any(|&r| r > 0.);
+        let has_curved_overflow = has_overflow_hidden
+            && !single_axis_clip(style)
+            && style.border_radius.iter().any(|&r| r > 0.);
         let has_self_clip = style.clip_inset.is_some()
             || (style.clip_rect.is_some()
                 && matches!(style.position, Position::Absolute | Position::Fixed));
@@ -222,8 +225,7 @@ impl Planner<'_> {
             border_box,
             padding_box,
             content_box,
-            margin_top: node.dims.margin.top,
-            margin_bottom: node.dims.margin.bottom,
+            scroll_limits: (0., 0.),
         });
 
         let non_cullable = non_cullable_ancestor
@@ -297,7 +299,19 @@ impl Planner<'_> {
             style.display,
             Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
         );
-        for child in &node.children {
+        // Ordinary empty leaves contribute exactly their border. A grid can
+        // still have overflowing tracks even with no children or text.
+        let has_content = !node.children.is_empty() || !node.text_runs.is_empty()
+            || matches!(style.display, Display::Grid | Display::InlineGrid);
+        let scroller = has_content && (style.overflow_y_scrollable || style.overflow_hidden
+            && matches!(style.overflow_x, Overflow::Auto | Overflow::Scroll));
+        let scroll_after = scroller.then(|| self.groups[outer].len());
+        // Fold overflow into the same post-order walk used to construct the
+        // display list. Each box is visited exactly once even for deep chains
+        // of nested scrollports. Plain pages skip the measurement entirely.
+        let measure = scroller || (measure_for_parent && has_content && !node.is_fixed
+            && (!has_overflow_hidden || single_axis_clip(style)));
+        let mut visit_child = |child: &LayoutNode| {
             self.visit(
                 child,
                 Some(index),
@@ -309,12 +323,68 @@ impl Planner<'_> {
                 child_fixed_cb,
                 non_cullable,
                 is_sticky_or_fixed_subtree,
+                measure,
+            )
+        };
+        let extent = if measure {
+            node.scroll_content_extent(&mut visit_child)
+        } else {
+            for child in &node.children {
+                visit_child(child);
+            }
+            border_box.into()
+        };
+        if let Some(first) = scroll_after {
+            self.static_nodes[index].scroll_limits = (
+                node.horizontal_scroll_limit(extent),
+                (extent.bottom - padding_box.bottom()).max(0.),
             );
+            let (group, layer) = self.scrollbar_slot(index, flow, outer, first);
+            self.paint(group, index, Phase::Scrollbar, layer);
         }
-        if node.style.overflow_y_scrollable {
-            self.paint(flow, index, Phase::Scrollbar, Layer::Scrollbar);
+        if measure && measure_for_parent {
+            node.propagated_scroll_extent(extent)
+        } else {
+            border_box.into()
         }
     }
+
+    /// A positioned scroller with auto z-index groups its in-flow contents,
+    /// but positioned descendants may paint in the enclosing context. Keep
+    /// the thumb above those descendants and below later, unrelated overlays.
+    fn scrollbar_slot(&self, index: usize, flow: usize, outer: usize, first: usize) -> (usize, Layer) {
+        let local = (flow, Layer::Scrollbar);
+        if flow == outer {
+            return local;
+        }
+        let mut top = None;
+        for &(layer, item) in &self.groups[outer][first..] {
+            if !matches!(layer, Layer::Positioned | Layer::Positive(_))
+                || top.is_some_and(|prev| prev >= layer)
+            {
+                continue;
+            }
+            // Groups have not been sorted yet, so the first step is the
+            // group's own box. A viewport-fixed descendant can bypass the
+            // scroller entirely and must not lift the thumb with it.
+            let child = match item {
+                Item::Paint(step) => step.index,
+                Item::Group(group) => match self.groups[group].first() {
+                    Some((_, Item::Paint(step))) => step.index,
+                    _ => continue,
+                },
+            };
+            let mut parent = self.static_nodes[child].clip_parent;
+            while let Some(p) = parent.filter(|&p| p > index) {
+                parent = self.static_nodes[p].clip_parent;
+            }
+            if parent == Some(index) {
+                top = Some(layer);
+            }
+        }
+        top.map_or(local, |layer| (outer, layer))
+    }
+
     fn emit(&self, group: usize, output: &mut Vec<Step>) -> Option<(f32, f32)> {
         let first = output.len();
         let mut all_cullable = true;
@@ -365,7 +435,7 @@ pub(crate) fn prepare(root: &LayoutNode, modal_dialogs: &[NodeId]) -> PreparedPl
         ..Planner::default()
     };
     let root_group = planner.group();
-    planner.visit(root, None, root_group, root_group, false, 1.0, None, None, false, false);
+    planner.visit(root, None, root_group, root_group, false, 1.0, None, None, false, false, false);
     for group in &mut planner.groups {
         group.sort_by_key(|&(layer, _)| layer);
     }
@@ -384,6 +454,7 @@ pub(crate) struct Placement<'a> {
     clip_parent: Option<usize>,
     pub fixed: bool,
     pub extra_y: f32,
+    pub local_x: f32,
     pub local_y: f32,
     pub opacity: f32,
     /// Ancestor clip, in CSS pixels relative to the viewport.
@@ -412,6 +483,21 @@ pub(crate) fn mapped(r: Rect, m: Affine) -> Rect {
         height: b.abs() + d.abs(),
     }
 }
+// CSS Overflow §3.1: 'clip' paired with 'visible' clips only one axis
+// without rounding that edge or establishing a new scrolling box.
+fn single_axis_clip(style: &ferrum_css::ComputedStyle) -> bool {
+    matches!((style.overflow_x, style.overflow_y),
+        (Overflow::Clip, Overflow::Visible) | (Overflow::Visible, Overflow::Clip))
+}
+
+fn overflow_bounds(style: &ferrum_css::ComputedStyle, padding: Rect, outer: Rect) -> Rect {
+    match (style.overflow_x, style.overflow_y) {
+        (Overflow::Clip, Overflow::Visible) => Rect { y: outer.y, height: outer.height, ..padding },
+        (Overflow::Visible, Overflow::Clip) => Rect { x: outer.x, width: outer.width, ..padding },
+        _ => padding,
+    }
+}
+
 impl Placement<'_> {
     pub fn source_clip(&self) -> Rect {
         self.local
@@ -421,6 +507,10 @@ impl Placement<'_> {
     }
     pub fn overflow_curve(&self) -> (Rect, [f32; 4]) {
         let dims = &self.node.dims;
+        if single_axis_clip(&self.node.style) {
+            let bounds = self.client_rect(dims.padding_box());
+            return (overflow_bounds(&self.node.style, bounds, self.source_clip()), [0.; 4]);
+        }
         let b = dims.border;
         let inset = [
             b.left.max(b.top),
@@ -449,6 +539,7 @@ pub(crate) struct PlacedItem {
     pub clip_parent: Option<usize>,
     pub fixed: bool,
     pub extra_y: f32,
+    pub local_x: f32,
     pub local_y: f32,
     pub opacity: f32,
     pub clip: Rect,
@@ -465,6 +556,7 @@ pub(crate) struct PlacementCache {
     pub valid: bool,
     scroll_x_bits: u32,
     scroll_y_bits: u32,
+    horizontal_entries: Vec<(NodeId, u32)>,
     scroll_entries: Vec<(NodeId, u32)>,
     pub items: Vec<PlacedItem>,
     views: Vec<View>,
@@ -505,6 +597,7 @@ impl<'a> PlacedView<'a> {
             clip_parent: it.clip_parent,
             fixed: it.fixed,
             extra_y: it.extra_y,
+            local_x: it.local_x,
             local_y: it.local_y,
             opacity: it.opacity,
             clip: it.clip,
@@ -575,8 +668,10 @@ impl LayoutTree {
         &self,
         x: f32,
         y: f32,
-        scroll: Option<&HashMap<NodeId, f32>>,
+        offsets: Option<&dyn ElementScroll>,
     ) -> PlacedView<'_> {
+        let scroll = offsets.map(ElementScroll::vertical);
+        let horizontal = offsets.and_then(ElementScroll::horizontal);
         let n = self.static_nodes.len();
         let mut nodes = Vec::with_capacity(n);
         collect_node_refs(&self.root, &mut nodes);
@@ -589,6 +684,7 @@ impl LayoutTree {
                 && cache.items.len() == n
                 && cache.scroll_x_bits == xb
                 && cache.scroll_y_bits == yb
+                && scroll_matches(&cache.horizontal_entries, horizontal)
                 && scroll_matches(&cache.scroll_entries, scroll);
             if !hit {
                 let viewport = Rect {
@@ -636,6 +732,7 @@ impl LayoutTree {
                             v.clip = viewport;
                             v.curved_parent = None;
                             v.extra_y = 0.;
+                            v.scroll_x = if v.fixed { 0. } else { x };
                             v.scrollport = viewport;
                             v
                         }
@@ -655,18 +752,19 @@ impl LayoutTree {
                     if sn.is_top_layer {
                         view.plane_parent = None;
                         view.fixed = true;
+                        view.scroll_x = 0.;
                         view.clip = viewport;
                         view.curved_parent = None;
                         view.extra_y = 0.;
                         view.scrollport = viewport;
                     } else if sn.node_is_fixed {
                         view.fixed = true;
+                        view.scroll_x = 0.;
                         view.clip = viewport;
                         view.curved_parent = None;
                         view.extra_y = 0.;
                         view.scrollport = viewport;
                     }
-                    let x_scroll = if view.fixed { 0. } else { view.scroll_x };
                     let root_y = if view.fixed { 0. } else { view.scroll_y };
                     if sn.position == Position::Sticky
                         && let Some(idx) = sn.parent
@@ -676,16 +774,30 @@ impl LayoutTree {
                         let parent_box = self.static_nodes[idx].content_box;
                         let current_top = bb.y - root_y - view.extra_y;
                         let port = view.scrollport;
+                        let current_left = bb.x - view.scroll_x;
+                        if let Some(left) = node.style.left.resolve(port.width) {
+                            let delta = (port.x + left - current_left).max(0.);
+                            let room = (parent_box.right() - bb.right() - node.dims.margin.right).max(0.);
+                            view.scroll_x -= delta.min(room);
+                        } else if let Some(right) = node.style.right.resolve(port.width) {
+                            let delta = (current_left + bb.width - port.right() + right).max(0.);
+                            let room = (bb.x - parent_box.x - node.dims.margin.left).max(0.);
+                            view.scroll_x += delta.min(room);
+                        }
                         if let Some(top) = node.style.top.resolve(port.height) {
                             let delta = (port.y + top - current_top).max(0.);
-                            let room = (parent_box.bottom() - bb.bottom() - sn.margin_bottom).max(0.);
+                            let room = (parent_box.bottom() - bb.bottom() - node.dims.margin.bottom).max(0.);
                             view.extra_y -= delta.min(room);
                         } else if let Some(bottom) = node.style.bottom.resolve(port.height) {
                             let delta = (current_top + bb.height - port.bottom() + bottom).max(0.);
                             view.extra_y +=
-                                delta.min((bb.y - parent_box.y - sn.margin_top).max(0.));
+                                delta.min((bb.y - parent_box.y - node.dims.margin.top).max(0.));
                         }
                     }
+                    let x_scroll = view.scroll_x;
+                    let local_x = horizontal
+                        .and_then(|map| sn.dom_node.and_then(|id| map.get(&id).copied()))
+                        .unwrap_or(0.);
                     let local_y = if has_elem_scroll {
                         sn.dom_node
                             .and_then(|id| scroll.unwrap().get(&id).copied())
@@ -769,6 +881,7 @@ impl LayoutTree {
                         clip_parent: sn.clip_parent,
                         fixed: view.fixed,
                         extra_y: view.extra_y,
+                        local_x,
                         local_y,
                         opacity: view.opacity,
                         clip: view.clip,
@@ -791,15 +904,24 @@ impl LayoutTree {
                             view.curved_parent = None;
                         }
                         if sn.has_overflow_hidden {
+                            let style = &nodes[index].style;
                             let mut bb = sn.padding_box;
                             bb.x -= x_scroll;
                             bb.y -= y_scroll;
-                            view.clip = intersect(view.clip, bb);
+                            view.clip = intersect(view.clip, overflow_bounds(style, bb, view.clip));
                             if sn.has_curved_overflow {
                                 view.curved_parent = Some(index);
                             }
-                            view.scrollport = bb;
+                            if !matches!(style.overflow_x, Overflow::Clip | Overflow::Visible) {
+                                view.scrollport.x = bb.x;
+                                view.scrollport.width = bb.width;
+                            }
+                            if !matches!(style.overflow_y, Overflow::Clip | Overflow::Visible) {
+                                view.scrollport.y = bb.y;
+                                view.scrollport.height = bb.height;
+                            }
                         }
+                        view.scroll_x += local_x;
                         view.extra_y += local_y;
                         cache.views[index] = view;
                     }
@@ -807,6 +929,11 @@ impl LayoutTree {
 
                 cache.scroll_x_bits = xb;
                 cache.scroll_y_bits = yb;
+                cache.horizontal_entries.clear();
+                if let Some(map) = horizontal {
+                    cache.horizontal_entries
+                        .extend(map.iter().map(|(&id, &v)| (id, v.to_bits())));
+                }
                 cache.scroll_entries.clear();
                 if let Some(map) = scroll {
                     cache
@@ -829,7 +956,7 @@ impl LayoutTree {
         node_id: NodeId,
         scroll_x: f32,
         scroll_y: f32,
-        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+        elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
         // If any ancestor applies a CSS `filter`, blur/shadow halos can bleed outside the node box.
@@ -849,7 +976,8 @@ impl LayoutTree {
                 && cache.items.len() == self.static_nodes.len()
                 && cache.scroll_x_bits == xb
                 && cache.scroll_y_bits == yb
-                && scroll_matches(&cache.scroll_entries, elem_scroll_y);
+                && scroll_matches(&cache.horizontal_entries, elem_scroll_y.and_then(ElementScroll::horizontal))
+                && scroll_matches(&cache.scroll_entries, elem_scroll_y.map(ElementScroll::vertical));
             if hit {
                 Some(cache.items[index])
             } else {
@@ -891,7 +1019,7 @@ impl LayoutTree {
         node_id: NodeId,
         scroll_x: f32,
         scroll_y: f32,
-        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+        elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Option<Rect> {
         let &index = self.dom_to_index.get(&node_id)?;
         let sn = self.static_nodes.get(index)?;
@@ -946,7 +1074,7 @@ impl LayoutTree {
         &self,
         scroll_x: f32,
         scroll_y: f32,
-        elem_scroll_y: Option<&HashMap<NodeId, f32>>,
+        elem_scroll_y: Option<&dyn ElementScroll>,
     ) -> Vec<Rect> {
         let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
         let mut rects = Vec::new();
@@ -1009,7 +1137,7 @@ impl LayoutTree {
     pub fn client_boxes(
         &self,
         scroll: (f32, f32),
-        offsets: &HashMap<NodeId, f32>,
+        offsets: &dyn ElementScroll,
     ) -> HashMap<NodeId, ClientBox> {
         let boxes = self.placements(scroll.0, scroll.1, Some(offsets));
         let mut result = HashMap::with_capacity(self.node_bounds.len());
@@ -1036,7 +1164,11 @@ impl LayoutTree {
                 );
             }
             let clip = if ln.style.overflow_hidden {
-                let padding = mapped(place.client_rect(ln.dims.padding_box()), place.world);
+                // Observer root margins may extend beyond the viewport.
+                // Keep the free axis open until the observer clips it.
+                let extent = Rect { x: -1e9, y: -1e9, width: 2e9, height: 2e9 };
+                let local = overflow_bounds(&ln.style, place.client_rect(ln.dims.padding_box()), extent);
+                let padding = mapped(local, place.world);
                 Some(ancestor.map_or(padding, |prev| intersect(padding, prev)))
             } else {
                 ancestor
@@ -1049,6 +1181,7 @@ impl LayoutTree {
                 if let Some(r) = self.node_bounds.get(&run.style_node) {
                     result.entry(run.style_node).or_insert_with(|| {
                         let mut rect = place.client_rect(*r);
+                        rect.x -= place.local_x;
                         rect.y -= place.local_y;
                         ClientBox {
                             bounds: mapped(rect, place.world),
@@ -1061,6 +1194,31 @@ impl LayoutTree {
             }
         }
         result
+    }
+
+    /// Map selected portions of text runs from page coordinates to client
+    /// coordinates, using the same placement as painting. Range rectangles
+    /// remain measurable outside a scrollport and are therefore not clipped.
+    pub fn selected_text_rects(
+        &self,
+        scroll: (f32, f32),
+        offsets: &dyn ElementScroll,
+        mut select: impl FnMut(&crate::TextRun) -> Option<Rect>,
+    ) -> Vec<(NodeId, Rect)> {
+        let boxes = self.placements(scroll.0, scroll.1, Some(offsets));
+        let mut out = Vec::new();
+        for index in 0..boxes.len() {
+            for run in &boxes.node(index).text_runs {
+                if let Some(fragment) = select(run) {
+                    let place = boxes.get(index);
+                    let mut rect = place.client_rect(fragment);
+                    rect.x -= place.local_x;
+                    rect.y -= place.local_y;
+                    out.push((run.text_node, mapped(rect, place.world)));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1151,6 +1309,36 @@ mod tests {
     fn rgb_at(p: &Painter, x: usize, y: usize) -> (u8, u8, u8) {
         let px = p.pixels[y * p.width as usize + x];
         (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
+    }
+
+    #[test]
+    fn scrollbar_covers_positioned_content_but_not_a_later_overlay() {
+        for z in ["", "z-index:3"] {
+            let html = format!(r#"<body style="margin:0">
+                <div style="position:relative;width:100px;height:100px;overflow:auto">
+                    <div style="height:200px"></div>
+                    <div style="position:absolute;inset:0;background:aqua;{z}"></div>
+                </div>
+                <div style="position:absolute;left:0;top:20px;width:100px;height:10px;background:red;{z}"></div>
+            </body>"#);
+            let (_, _, painter) = render_scene(&html, "", &HashMap::new(), 160, 160);
+            assert_eq!(rgb_at(&painter, 80, 12), (0, 255, 255));
+            let thumb = rgb_at(&painter, 94, 12);
+            assert!(thumb.0 > 20 && thumb.1 < 240 && thumb.2 > 150, "{z}: {thumb:?}");
+            assert_eq!(rgb_at(&painter, 94, 25), (255, 0, 0), "{z}");
+        }
+    }
+
+    #[test]
+    fn viewport_fixed_descendant_does_not_raise_the_scrollbar() {
+        let html = r#"<body style="margin:0">
+            <div style="position:relative;width:100px;height:100px;overflow:auto">
+                <div style="height:200px"></div>
+                <div style="position:fixed;left:0;top:0;width:100px;height:50px;background:red;z-index:5"></div>
+            </div>
+        </body>"#;
+        let (_, _, painter) = render_scene(html, "", &HashMap::new(), 160, 160);
+        assert_eq!(rgb_at(&painter, 94, 15), (255, 0, 0));
     }
 
     #[test]
@@ -1337,8 +1525,11 @@ mod tests {
             }
         "#;
         let (_, tree, painter) = render_scene(html, css, &images, 200, 200);
-        // mask-image: linear-gradient must not hide solid background-color
-        assert_eq!(rgb_at(&painter, 20, 45), (0x10, 0xB9, 0x81));
+        // Sample the 40px alpha ramp at pixel centers. The solid background
+        // is visible through the mask and blends progressively into white.
+        assert_eq!(rgb_at(&painter, 20, 25), (19, 186, 130));
+        assert_eq!(rgb_at(&painter, 20, 45), (139, 221, 194));
+        assert_eq!(rgb_at(&painter, 20, 64), (252, 254, 254));
         // ::before with z-index: -1 inside will-change: transform white card stays visible
         assert_eq!(rgb_at(&painter, 20, 85), (16, 185, 129));
         // fixed_or_sticky_rects returns both fixed and sticky overlays

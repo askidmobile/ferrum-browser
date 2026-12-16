@@ -9,6 +9,7 @@
 pub(crate) mod address;
 mod menu;
 mod motion;
+mod network;
 mod paint;
 pub use menu::{BrowserCommand, MenuPage};
 pub use paint::paint_browser_chrome;
@@ -31,6 +32,20 @@ pub const fn top_height(bookmarks: bool) -> f32 {
     if bookmarks { CHROME_TOP_H } else { TAB_BAR_H + TOOLBAR_H }
 }
 pub const SCROLLBAR_W: f32 = 12.0;
+pub(crate) const ADDRESS_FONT_SIZE: f32 = 14.0;
+
+pub(crate) fn scrollbar_gutter(url: &ferrum_net::Url) -> f32 {
+    if url.scheme == "about" && url.opaque.as_deref() == Some("home") {
+        0.0
+    } else {
+        SCROLLBAR_W
+    }
+}
+
+fn text_baseline(fonts: &mut FontSystem, rect: Rect, size: f32) -> f32 {
+    let (asc, desc) = fonts.font_vertical_metrics(FONT_UI, size, 400, false);
+    (rect.y + (rect.height + asc + desc) * 0.5).round()
+}
 pub const DEVTOOLS_W: f32 = 390.0;
 
 // Метрики гайда (docs/design/guide.md): панель 44 px, кнопка 32×32,
@@ -437,6 +452,18 @@ pub struct ChromeLayout {
 }
 
 impl ChromeLayout {
+    // Let the start page backdrop reach both edges. In a short window the
+    // scrollbar overlays it, so showing a thumb never changes line wrapping.
+    pub(crate) fn for_page(mut self, tab: &Tab) -> Self {
+        if scrollbar_gutter(&tab.url) == 0.0 {
+            self.webpage_viewport.width += self.scrollbar_track.width;
+            if tab.page_height().is_none_or(|h| h * tab.zoom <= self.webpage_viewport.height + 1.) {
+                self.scrollbar_track = Rect::default();
+            }
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compute(
         win_w: f32,
@@ -775,6 +802,11 @@ mod tests {
         assert!(contrast(light.muted, light.panel_bg) >= 6.0);
         assert!(contrast(dark.on_primary, dark.primary) >= 4.9);
         assert!(contrast(light.on_primary, light.primary) >= 4.9);
+        for palette in [dark, light] {
+            for background in [palette.panel_bg, palette.selection_bg, palette.btn_hover] {
+                assert!(contrast(palette.link, background) >= 4.5);
+            }
+        }
     }
 
     #[test]

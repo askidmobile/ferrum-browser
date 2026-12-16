@@ -55,7 +55,7 @@ impl CustomProperties {
     }
 
     pub fn substitute<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !has_var_fn(input) {
+        if !has_substitution(input) {
             return Cow::Borrowed(input);
         }
         Cow::Owned(expand(input, &|name| self.get(name), 0).unwrap_or_default())
@@ -90,9 +90,9 @@ impl<'a> Resolver<'a, '_> {
         // A dependency in a fallback participates in the cycle even when
         // the first argument has a value of its own.
         let mut rest = input;
-        while let Some((_, tail)) = next_var(rest) {
+        while let Some((_, tail, is_env)) = next_substitution(rest) {
             let name = tail.split([',', ')']).next().unwrap_or_default().trim();
-            if name.starts_with("--") {
+            if !is_env && name.starts_with("--") {
                 self.resolve(name);
             }
             rest = tail;
@@ -100,7 +100,7 @@ impl<'a> Resolver<'a, '_> {
         self.path.pop();
         let value = if self.cycles.contains(key) || input.len() > self.remaining {
             None
-        } else if !has_var_fn(input) {
+        } else if !has_substitution(input) {
             Some(input.to_owned())
         } else {
             expand(
@@ -121,13 +121,13 @@ impl<'a> Resolver<'a, '_> {
         self.values.insert(key.to_owned(), value);
     }
 }
-fn has_var_fn(text: &str) -> bool {
-    text.as_bytes()
-        .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"var("))
+fn has_substitution(text: &str) -> bool {
+    text.as_bytes().windows(4).any(|w| {
+        w[3] == b'(' && (w.eq_ignore_ascii_case(b"var(") || w.eq_ignore_ascii_case(b"env("))
+    })
 }
-fn next_var(text: &str) -> Option<(&str, &str)> {
-    if !has_var_fn(text) {
+fn next_substitution(text: &str) -> Option<(&str, &str, bool)> {
+    if !has_substitution(text) {
         return None;
     }
     let mut quote = None;
@@ -151,26 +151,35 @@ fn next_var(text: &str) -> Option<(&str, &str)> {
             quote = Some(c);
             continue;
         }
-        if matches!(c, 'v' | 'V')
-            && text.len() >= i + 4
-            && text[i..i + 4].eq_ignore_ascii_case("var(")
+        if matches!(c, 'v' | 'V' | 'e' | 'E')
+            && let Some(token) = text.as_bytes().get(i..i + 4)
+            && (token.eq_ignore_ascii_case(b"var(") || token.eq_ignore_ascii_case(b"env("))
             && !text[..i]
                 .chars()
                 .next_back()
                 .is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
         {
-            return Some((&text[..i], &text[i + 4..]));
+            return Some((&text[..i], &text[i + 4..], matches!(c, 'e' | 'E')));
         }
     }
     None
 }
+
+/// The desktop content viewport is rectangular and excludes window chrome.
+/// Unknown environment variables use their CSS fallback, if supplied.
+fn environment(name: &str) -> Option<&'static str> {
+    let edge = name.strip_prefix("safe-area-inset-")
+        .or_else(|| name.strip_prefix("safe-area-max-inset-"))?;
+    matches!(edge, "top" | "right" | "bottom" | "left").then_some("0px")
+}
+
 fn expand<'a>(mut text: &str, get: &impl Fn(&str) -> Option<&'a str>, depth: u8) -> Option<String> {
     const MAX: usize = 4 * 1024 * 1024;
     if depth > 32 || text.len() > MAX {
         return None;
     }
     let mut out = String::with_capacity(text.len());
-    while let Some((before, tail)) = next_var(text) {
+    while let Some((before, tail, is_env)) = next_substitution(text) {
         out.push_str(before);
         let mut nested = 0usize;
         let mut quote = None;
@@ -205,10 +214,15 @@ fn expand<'a>(mut text: &str, get: &impl Fn(&str) -> Option<&'a str>, depth: u8)
             .split_once(',')
             .map(|(k, v)| (k.trim(), Some(v.trim())))
             .unwrap_or((inner, None));
-        if !key.starts_with("--") {
-            return None;
-        }
-        if let Some(value) = get(key) {
+        let value = if is_env {
+            environment(key)
+        } else {
+            if !key.starts_with("--") {
+                return None;
+            }
+            get(key)
+        };
+        if let Some(value) = value {
             if value.len() + out.len() > MAX {
                 return None;
             }
@@ -257,6 +271,22 @@ mod tests {
             "'var(--one)' red"
         );
         assert_eq!(child.get("--b"), None);
+    }
+
+    #[test]
+    fn environment_values_and_nested_fallbacks_resolve_before_inheritance() {
+        let mut vars = CustomProperties::default();
+        vars.cascade([
+            ("--safe", "env(safe-area-inset-left, 10px)"),
+            ("--gap", "9px"),
+            ("--fallback", "env(unknown, var(--gap))"),
+            ("--invalid", "env(unknown)"),
+        ].into_iter());
+        assert_eq!(vars.substitute("max(22px, var(--safe))"), "max(22px, 0px)");
+        assert_eq!(vars.substitute("var(--fallback) var(--invalid, 3px)"), "9px 3px");
+        assert_eq!(vars.substitute("ENV(safe-area-max-inset-top)"), "0px");
+        assert_eq!(vars.substitute("var(--missing, env(unknown, calc(5px + 2px)))"), "calc(5px + 2px)");
+        assert_eq!(vars.substitute("v😀 'env(safe-area-inset-left)' var(--gap)"), "v😀 'env(safe-area-inset-left)' 9px");
     }
 
     #[test]

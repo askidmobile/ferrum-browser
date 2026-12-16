@@ -2,8 +2,9 @@
 //! only for timeOrigin. Relative timestamps use the runtime's monotonic clock.
 use crate::structured::Snapshot;
 use crate::value::{JsVal, ObjId, ObjectKind};
+use crate::web_apis::throw_dom_exception;
 use crate::{ConsoleEntry, JsRuntime, LogLevel};
-use ferrum_net::{HttpResponse, Url};
+use ferrum_net::{HttpResponse, NetworkTiming, Url};
 use crate::value::JsString;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -120,85 +121,109 @@ fn entry(rt: &mut JsRuntime, kind: &'static str, name: &str, start: f64, duratio
         start,
     }
 }
-fn add_detail(rt: &mut JsRuntime, id: ObjId, opts: &JsVal) -> Result<(), JsVal> {
-    let mut value = JsVal::Null;
-    if matches!(opts, JsVal::Object(_)) {
-        let detail = rt.get_prop(opts, "detail")?;
-        if !matches!(detail, JsVal::Undefined) {
-            value = Snapshot::capture(rt, &detail, 1024 * 1024)?.restore(rt);
-        }
-    }
-    rt.set_prop_raw(id, "detail", value);
-    Ok(())
+fn legacy_name(name: &str) -> bool {
+    matches!(name, "navigationStart" | "domLoading") || NAV_TIMES.contains(&name)
 }
+
+// User Timing accepts the legacy PerformanceTiming attributes as names,
+// not arbitrary numeric fields of PerformanceNavigationTiming. An absent
+// milestone has an absolute stamp of zero. A real event at the navigation
+// origin also has a *relative* stamp of zero and must remain valid.
+fn legacy_time(rt: &mut JsRuntime, name: &str) -> Result<f64, JsVal> {
+    if rt.workers.dedicated() {
+        return Err(rt.throw_str("TypeError: navigation timing requires a window"));
+    }
+    if name == "navigationStart" {
+        return Ok(0.);
+    }
+    if let Some(id) = rt.timeline.timing
+        && let Some(slot) = rt.heap[id.0].props.get(name)
+        && !slot.accessor
+        && let JsVal::Number(value) = slot.value
+        && value.is_finite() && value > 0.
+    {
+        return Ok(value - rt.timeline.origin);
+    }
+    Err(throw_dom_exception(rt, 15, "InvalidAccessError"))
+}
+
 fn time(rt: &mut JsRuntime, v: &JsVal, fallback: f64) -> Result<f64, JsVal> {
     match v {
         JsVal::Undefined => Ok(fallback),
         JsVal::Number(t) if t.is_finite() && *t >= 0. => Ok(*t),
         JsVal::Number(_) => Err(rt.throw_str("TypeError: invalid performance timestamp")),
         _ => {
-            let k = rt.val_to_string(v);
+            let k = rt.checked_text(v)?;
+            if legacy_name(&k) {
+                return legacy_time(rt, &k);
+            }
             if let Some(e) = rt
                 .timeline
                 .entries
                 .iter()
                 .rev()
-                .find(|e| e.kind == "mark" && &*e.name == k)
+                .find(|e| e.kind == "mark" && e.name == k)
             {
                 return Ok(e.start);
             }
-            if let Some(n) = rt.timeline.navigation
-                && let Some(slot) = rt.heap[n.0].props.get(&k)
-                && let JsVal::Number(value) = slot.value
-            {
-                return Ok(value);
-            }
-            Err(rt.throw_str("SyntaxError: performance mark not found"))
+            Err(throw_dom_exception(rt, 12, "SyntaxError"))
         }
     }
 }
-fn user(rt: &mut JsRuntime, args: &[JsVal], kind: &'static str) -> Result<JsVal, JsVal> {
+fn user_entry(rt: &mut JsRuntime, args: &[JsVal], kind: &'static str) -> Result<Entry, JsVal> {
     let Some(arg) = args.first() else {
         return Err(rt.throw_str("TypeError: performance entry name is required"));
     };
-    let name = rt.val_to_string(arg);
+    let name = rt.checked_text(arg)?;
     let opts = args.get(1).unwrap_or(&JsVal::Undefined);
-    let now = rt.now_ms();
+    // Web IDL reads dictionary members once in lexicographic order.
+    // Clone detail only after the time options have been validated.
+    let detail = if matches!(opts, JsVal::Object(_)) {
+        rt.get_prop(opts, "detail")?
+    } else {
+        JsVal::Undefined
+    };
     let (start, duration) = if kind == "mark" {
         let raw = if matches!(opts, JsVal::Object(_)) {
             rt.get_prop(opts, "startTime")?
+        } else if !opts.is_nullish() {
+            return Err(rt.throw_str("TypeError: invalid mark options"));
         } else {
             JsVal::Undefined
         };
-        let t = raw.to_number();
-        if !matches!(raw, JsVal::Undefined) && (!t.is_finite() || t < 0.) {
+        let t = if matches!(raw, JsVal::Undefined) {
+            rt.now_ms()
+        } else {
+            rt.number_checked(&raw)?
+        };
+        if !t.is_finite() || t < 0. {
             return Err(rt.throw_str("TypeError: invalid mark startTime"));
         }
-        (
-            if matches!(raw, JsVal::Undefined) {
-                now
-            } else {
-                t
-            },
-            0.,
-        )
+        if !rt.workers.dedicated() && legacy_name(&name) {
+            return Err(throw_dom_exception(rt, 12, "SyntaxError"));
+        }
+        (t, 0.)
     } else if matches!(opts, JsVal::Object(_)) {
-        let a = rt.get_prop(opts, "start")?;
-        let b = rt.get_prop(opts, "end")?;
         let d = rt.get_prop(opts, "duration")?;
-        let duration = d.to_number();
-        let (start, end, has_duration) = (
-            !matches!(a, JsVal::Undefined),
-            !matches!(b, JsVal::Undefined),
-            !matches!(d, JsVal::Undefined),
-        );
-        if args.get(2).is_some_and(|v| !matches!(v, JsVal::Undefined))
-            || (has_duration && (start == end || duration < 0. || !duration.is_finite()))
+        let has_duration = !matches!(d, JsVal::Undefined);
+        let duration = rt.number_checked(&d)?;
+        if has_duration && !duration.is_finite() {
+            return Err(rt.throw_str("TypeError: invalid performance measure options"));
+        }
+        let b = rt.get_prop(opts, "end")?;
+        let a = rt.get_prop(opts, "start")?;
+        let start = !matches!(a, JsVal::Undefined);
+        let end = !matches!(b, JsVal::Undefined);
+        let nonempty = start || end || has_duration || !matches!(detail, JsVal::Undefined);
+        let end_mark = args.get(2).filter(|v| !matches!(v, JsVal::Undefined));
+        if nonempty && (end_mark.is_some() || !start && !end)
+            || has_duration && (start && end || duration < 0.)
         {
             return Err(rt.throw_str("TypeError: invalid performance measure options"));
         }
+        let now = rt.now_ms();
+        let mut to = time(rt, end_mark.unwrap_or(&b), now)?;
         let mut from = time(rt, &a, 0.)?;
-        let mut to = time(rt, &b, now)?;
         if has_duration {
             if start {
                 to = from + duration
@@ -208,13 +233,25 @@ fn user(rt: &mut JsRuntime, args: &[JsVal], kind: &'static str) -> Result<JsVal,
         }
         (from, to - from)
     } else {
-        let from = time(rt, opts, 0.)?;
+        let now = rt.now_ms();
         let to = time(rt, args.get(2).unwrap_or(&JsVal::Undefined), now)?;
+        let from = time(rt, opts, 0.)?;
         (from, to - from)
     };
+    let value = if matches!(detail, JsVal::Undefined) {
+        JsVal::Null
+    } else {
+        Snapshot::capture(rt, &detail, 1024 * 1024)?.restore(rt)
+    };
     let e = entry(rt, kind, &name, start, duration);
+    rt.set_prop_raw(e.id, "detail", value);
+    Ok(e)
+}
+
+fn user(rt: &mut JsRuntime, args: &[JsVal], kind: &'static str) -> Result<JsVal, JsVal> {
+    // A standalone PerformanceMark is not published to the timeline.
+    let e = user_entry(rt, args, kind)?;
     let id = e.id;
-    add_detail(rt, id, opts)?;
     queue(rt, e);
     Ok(JsVal::Object(id))
 }
@@ -395,6 +432,43 @@ fn wall_ms() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0., |d| d.as_secs_f64() * 1000.)
 }
+
+// High-resolution entries use document-relative milliseconds. Preserve
+// absent milestones separately so the legacy API never adds timeOrigin
+// to a nonexistent redirect, unencrypted TLS phase or masked timestamp.
+fn phases(
+    t: NetworkTiming, start: f64, end: f64, secure: bool, exposed: bool,
+) -> [(&'static str, Option<f64>); 10] {
+    let point = |delta: f64| (start + delta).min(end);
+    let fetch = if exposed { point(t.fetch_start) } else { start };
+    let dns_start = t.dns_start.map(point).unwrap_or(fetch);
+    let dns_end = t.dns_end.map(point).unwrap_or(dns_start);
+    let connect_start = t.connect_start.map(point).unwrap_or(dns_end);
+    let connect_end = t.connect_end.map(point).unwrap_or(connect_start);
+    let tls = t.secure_start.map(point)
+        .or_else(|| (secure && t.connect_start.is_none()).then_some(fetch));
+    let redirected = exposed && t.redirect_count > 0;
+    [
+        ("redirectStart", redirected.then_some(start)),
+        ("redirectEnd", redirected.then_some(fetch)),
+        ("fetchStart", Some(fetch)),
+        ("domainLookupStart", exposed.then_some(dns_start)),
+        ("domainLookupEnd", exposed.then_some(dns_end)),
+        ("connectStart", exposed.then_some(connect_start)),
+        ("secureConnectionStart", tls.filter(|_| exposed && secure)),
+        ("connectEnd", exposed.then_some(connect_end)),
+        ("requestStart", t.request_start.map(point).filter(|_| exposed)),
+        ("responseStart", t.response_start.map(point).filter(|_| exposed)),
+    ]
+}
+
+fn network_interval(now: f64, t: NetworkTiming, fallback: u64) -> (f64, f64) {
+    let age = t.elapsed_since_completion_ms();
+    let end = (now - age.unwrap_or(0.)).max(0.);
+    let duration = if age.is_some() { t.response_end } else { fallback as f64 };
+    ((end - duration).max(0.), end)
+}
+
 impl JsRuntime {
     pub fn navigation_clock(&mut self, start: Instant, response: Option<(u64, usize, Option<ferrum_net::HttpVersion>)>) {
         self.start_instant = start;
@@ -413,7 +487,7 @@ impl JsRuntime {
             JsVal::Number(self.timeline.origin),
         );
         self.set_prop_raw(timing, "fetchStart", JsVal::Number(self.timeline.origin));
-        self.set_prop_raw(timing, "domLoading", JsVal::Number(wall_ms()));
+        self.set_prop_raw(timing, "domLoading", JsVal::Number(self.timeline.origin + self.now_ms()));
         if let Some((duration, decoded, version)) = response {
             self.set_prop_raw(nav, "nextHopProtocol", JsVal::str(version.map(|v| v.alpn()).unwrap_or_default()));
             let response_end = (duration as f64).min(self.now_ms());
@@ -424,6 +498,35 @@ impl JsRuntime {
                 JsVal::Number(self.timeline.origin + response_end),
             );
             self.set_prop_raw(nav, "decodedBodySize", JsVal::Number(decoded as f64));
+        }
+    }
+    pub fn navigation_network(&mut self, network: NetworkTiming, status: u16) {
+        let (Some(nav), Some(legacy)) = (self.timeline.navigation, self.timeline.timing) else { return };
+        if network.masked || !matches!(self.base_url.scheme.as_str(), "http" | "https") {
+            return;
+        }
+        let (start, end) = network_interval(self.now_ms(), network, 0);
+        for (name, stamp) in phases(network, start, end, self.base_url.is_https(), true)
+            .into_iter().chain([("responseEnd", Some(end))])
+        {
+            self.set_prop_raw(nav, name, JsVal::Number(stamp.unwrap_or(0.)));
+            self.set_prop_raw(legacy, name, JsVal::Number(stamp.map_or(0., |v| self.timeline.origin + v)));
+        }
+        self.set_prop_raw(nav, "responseStatus", JsVal::Number(status as f64));
+        let count = JsVal::Number(network.redirect_count as f64);
+        self.set_prop_raw(nav, "redirectCount", count.clone());
+        if let Some(perf) = self.timeline.performance
+            && let Some(slot) = self.heap[perf.0].props.get("navigation")
+            && let JsVal::Object(old) = slot.value
+        {
+            self.set_prop_raw(old, "redirectCount", count);
+        }
+    }
+    pub fn navigation_sizes(&mut self, encoded: usize, transferred: usize, cached: bool) {
+        if let Some(nav) = self.timeline.navigation {
+            self.set_prop_raw(nav, "encodedBodySize", JsVal::Number(encoded as f64));
+            self.set_prop_raw(nav, "transferSize", JsVal::Number(transferred as f64));
+            self.set_prop_raw(nav, "deliveryType", JsVal::str(if cached { "cache" } else { "" }));
         }
     }
     pub fn navigation_event(&mut self, name: &'static str) {
@@ -445,6 +548,28 @@ impl JsRuntime {
         let e = entry(self, "paint", "first-paint", t, 0.);
         queue(self, e);
     }
+    /// Read built-in milestones without evaluating code in the page or
+    /// calling a page-supplied getter. Zero is the API's pending sentinel.
+    pub fn document_milestones(&self) -> [(&'static str, Option<f64>); 5] {
+        let timing = |name: &str| {
+            let nav = self.timeline.navigation?;
+            let slot = self.heap[nav.0].props.get(name)?;
+            match slot.value {
+                JsVal::Number(n) if !slot.accessor && n.is_finite() && n > 0. => Some(n),
+                _ => None,
+            }
+        };
+        let painted = self.timeline.entries.iter()
+            .find(|item| item.kind == "paint" && item.name.as_ref() == "first-paint")
+            .map(|item| item.start);
+        [
+            ("responseStart", timing("responseStart")),
+            ("responseEnd", timing("responseEnd")),
+            ("firstPaint", painted),
+            ("domContentLoadedEventEnd", timing("domContentLoadedEventEnd")),
+            ("loadEventEnd", timing("loadEventEnd")),
+        ]
+    }
     pub fn record_resource(&mut self, initial: &str, resp: &HttpResponse, initiator: &str) {
         self.record_resource_bytes(initial,resp,initiator,resp.body.len());
     }
@@ -455,36 +580,37 @@ impl JsRuntime {
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return;
         }
-        let end = self.now_ms();
-        let elapsed = (resp.duration_ms as f64).min(end);
-        let start = end - elapsed;
-        let e = entry(self, "resource", initial, start, elapsed);
-        let same_origin = url.same_origin(&self.base_url)
-            && resp.final_url.same_origin(&self.base_url)
-            && !self.frames.opaque;
+        let (start, end) = network_interval(self.now_ms(), resp.timing, resp.duration_ms);
+        let e = entry(self, "resource", initial, start, end - start);
+        let access = if self.frames.opaque {
+            None
+        } else {
+            resp.resource_timing_access(&self.base_url, &url)
+        };
+        // A cross-origin no-CORS fetch with TAO can reveal the network
+        // phases. Response metadata stays hidden for opaque resources.
+        let readable = access.is_some_and(|a| a.readable);
+        let secure = access.is_some_and(|a| a.secure);
         self.set_prop_raw(e.id, "initiatorType", JsVal::str(initiator));
-        self.set_prop_raw(e.id, "fetchStart", JsVal::Number(start));
         self.set_prop_raw(e.id, "responseEnd", JsVal::Number(end));
-        // Only expose data that the HTTP transport actually measured.
-        for key in [
-            "redirectStart",
-            "redirectEnd",
-            "domainLookupStart",
-            "domainLookupEnd",
-            "connectStart",
-            "connectEnd",
-            "secureConnectionStart",
-            "requestStart",
-            "responseStart",
-            "transferSize",
-            "encodedBodySize",
+        for (key, stamp) in phases(resp.timing, start, end, secure, access.is_some()) {
+            self.set_prop_raw(e.id, key, JsVal::Number(stamp.unwrap_or(0.)));
+        }
+        for (key, size) in [
+            ("transferSize", resp.transfer_size()),
+            ("encodedBodySize", resp.encoded_body_size),
         ] {
-            self.set_prop_raw(e.id, key, JsVal::Number(0.));
+            self.set_prop_raw(e.id, key, JsVal::Number(if readable { size as f64 } else { 0. }));
         }
         self.set_prop_raw(
             e.id,
+            "deliveryType",
+            JsVal::str(if readable && resp.from_cache { "cache" } else { "" }),
+        );
+        self.set_prop_raw(
+            e.id,
             "decodedBodySize",
-            JsVal::Number(if same_origin {
+            JsVal::Number(if readable {
                 decoded as f64
             } else {
                 0.
@@ -493,9 +619,9 @@ impl JsRuntime {
         self.set_prop_raw(
             e.id,
             "responseStatus",
-            JsVal::Number(if same_origin { resp.status as f64 } else { 0. }),
+            JsVal::Number(if readable { resp.status as f64 } else { 0. }),
         );
-        let protocol = resp.version.filter(|_| same_origin).map(|v| v.alpn()).unwrap_or_default();
+        let protocol = access.and_then(|a| a.protocol).map(|v| v.alpn()).unwrap_or_default();
         self.set_prop_raw(e.id, "nextHopProtocol", JsVal::str(protocol));
         queue(self, e);
     }
@@ -517,7 +643,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         };
         let proto = rt.alloc_obj(Some(base), ObjectKind::Ordinary);
         let ctor = if name == "PerformanceMark" {
-            rt.alloc_native_fn(name, |rt, _, args| user(rt, args, "mark"))
+            rt.alloc_native_fn(name, |rt, _, args| {
+                user_entry(rt, args, "mark").map(|entry| JsVal::Object(entry.id))
+            })
         } else {
             rt.alloc_native_fn(name, |rt, _, _| {
                 Err(rt.throw_str("TypeError: illegal constructor"))
@@ -573,11 +701,13 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         "transferSize",
         "encodedBodySize",
         "decodedBodySize",
+        "responseStatus",
     ] {
         rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
     }
     rt.set_prop_raw(nav.id, "type", JsVal::str("navigate"));
     rt.set_prop_raw(nav.id, "initiatorType", JsVal::str("navigation"));
+    rt.set_prop_raw(nav.id, "deliveryType", JsVal::str(""));
     rt.set_prop_raw(nav.id, "nextHopProtocol", JsVal::str(""));
     rt.set_prop_raw(perf, "timing", JsVal::Object(legacy));
     let mem = rt.alloc_plain_obj();

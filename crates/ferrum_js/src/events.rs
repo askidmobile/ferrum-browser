@@ -368,6 +368,12 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
     } else {
         kind(rt, id)
     };
+    // Inline source belongs to the node's own realm and CSP. A frame copy
+    // can expose attributes to its same-origin parent, but must never run
+    // its handler a second time in that parent or revive sandboxed code.
+    if node.is_some_and(|n| rt.doc.nodes[n.0].owner_doc != rt.doc.root()) {
+        return;
+    }
     if crate::trusted::handler(&key)
         && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
         && rt
@@ -449,7 +455,104 @@ fn dispatch_from_script(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Valu
     }
     rt.set_prop_raw(*ev, "isTrusted", JsVal::Bool(false));
     let target = object(this).unwrap_or(rt.global_obj);
-    Ok(JsVal::Bool(!dispatch(rt, target, *ev)))
+    let mut boundary = None;
+    if let Some(node) = kind(rt, target)
+        && rt.doc.nodes[node.0].owner_doc != rt.doc.root()
+        && !own(rt, *ev, "_stopped").to_bool()
+    {
+        boundary = relay_to_child(rt, node, *ev);
+    }
+    Ok(JsVal::Bool(!dispatch_inner(rt, target, *ev, true, &mut boundary).0))
+}
+
+// Count from the target in both realms. The child's Window may be absent
+// from the mirrored path, but the target and its ancestors have matching
+// indices. A normal stop still permits listeners at the same phase and node.
+#[derive(Clone, Copy)]
+struct PropagationStop {
+    index: usize,
+    capture: bool,
+    immediate: bool,
+}
+
+impl PropagationStop {
+    fn allows(self, index: usize, capture: bool) -> bool {
+        if self.capture != capture {
+            return capture;
+        }
+        if index == self.index {
+            return !self.immediate;
+        }
+        if capture { index > self.index } else { index < self.index }
+    }
+}
+
+// Each realm owns its own Event wrapper. Only event data, never foreign
+// object identifiers, may be installed in the receiving realm's heap.
+struct RelayEvent {
+    name: String,
+    interface: &'static str,
+    trusted: bool,
+    fields: Vec<(&'static str, JsVal)>,
+    detail: Option<crate::frames::live::Detail>,
+}
+
+impl RelayEvent {
+    fn capture(rt: &JsRuntime, event: ObjId) -> Self {
+        let proto = rt.heap[event.0].proto;
+        let interface = [
+            "KeyboardEvent", "MouseEvent", "PointerEvent", "WheelEvent", "FocusEvent",
+            "InputEvent", "SubmitEvent", "CustomEvent", "UIEvent",
+        ].into_iter().find(|ty| prototype(rt, ty).is_some_and(|p| Some(p) == proto))
+            .unwrap_or("Event");
+        let fields = [
+            "bubbles", "cancelable", "composed", "defaultPrevented", "returnValue",
+            "altKey", "ctrlKey", "shiftKey", "metaKey", "isComposing", "repeat", "isPrimary",
+            "detail", "data", "inputType", "key", "code", "location", "keyCode", "charCode",
+            "which", "button", "buttons", "clientX", "clientY", "screenX", "screenY",
+            "deltaX", "deltaY", "deltaZ", "deltaMode", "pointerId", "pointerType",
+        ].into_iter().filter_map(|key| {
+            let value = own(rt, event, key);
+            (!matches!(value, JsVal::Object(_) | JsVal::Symbol(_) | JsVal::Undefined))
+                .then_some((key, value))
+        }).collect();
+        let detail = match own(rt, event, "detail") {
+            v @ JsVal::Object(_) => crate::frames::live::Detail::capture(rt, &v),
+            _ => None,
+        };
+        Self {
+            name: event_type(rt, event), interface, fields, detail,
+            trusted: own(rt, event, "isTrusted").to_bool(),
+        }
+    }
+
+    fn fire(self, rt: &mut JsRuntime, node: NodeId, boundary: &mut Option<PropagationStop>) -> bool {
+        let copy = create_as(rt, self.interface, &self.name, self.trusted);
+        for (key, value) in self.fields {
+            rt.set_prop_raw(copy, key, value);
+        }
+        if let Some(detail) = self.detail {
+            let value = detail.restore(rt);
+            rt.set_prop_raw(copy, "detail", value);
+        }
+        let target = object(wrap_dom_node(rt, node)).unwrap();
+        dispatch_inner(rt, target, copy, false, boundary).0
+    }
+}
+
+fn relay_to_child(rt: &mut JsRuntime, node: NodeId, event: ObjId) -> Option<PropagationStop> {
+    let copy = RelayEvent::capture(rt, event);
+    rt.events.dispatching.insert(event);
+    let mut boundary = None;
+    let prevented = crate::frames::live::invoke(rt, node, |child, foreign| {
+        copy.fire(child, foreign, &mut boundary)
+    });
+    rt.events.dispatching.remove(&event);
+    if prevented == Some(true) {
+        rt.set_prop_raw(event, "defaultPrevented", JsVal::Bool(true));
+        rt.set_prop_raw(event, "returnValue", JsVal::Bool(false));
+    }
+    boundary
 }
 pub(crate) fn dispatch_dom(rt: &mut JsRuntime, target: Option<NodeId>, ev: ObjId) -> bool {
     let id = target
@@ -463,6 +566,13 @@ pub(crate) fn dispatch(rt: &mut JsRuntime, id: ObjId, ev: ObjId) -> bool {
 /// Returns (prevented, listener threw). IndexedDB aborts the current
 /// transaction if a request listener throws, even when the error is canceled.
 pub(crate) fn dispatch_checked(rt: &mut JsRuntime, id: ObjId, ev: ObjId) -> (bool, bool) {
+    dispatch_inner(rt, id, ev, true, &mut None)
+}
+
+fn dispatch_inner(
+    rt: &mut JsRuntime, id: ObjId, ev: ObjId, relay: bool,
+    boundary: &mut Option<PropagationStop>,
+) -> (bool, bool) {
     if rt.events.dispatching.is_empty() {
         rt.begin_task();
     }
@@ -528,17 +638,39 @@ pub(crate) fn dispatch_checked(rt: &mut JsRuntime, id: ObjId, ev: ObjId) -> (boo
         }
         phase(rt, *o, &name, ev, capture, at_target);
     };
-    for position in positions.iter().rev() {
-        run(rt, position, true);
+    let was_stopped = own(rt, ev, "_stopped").to_bool();
+    let capture = positions.iter().enumerate().rev().map(|(i, p)| (i, p, true));
+    let bubble = positions.iter().enumerate().map(|(i, p)| (i, p, false));
+    for (index, position, capture) in capture.chain(bubble) {
+        if was_stopped || boundary.is_some_and(|stop| !stop.allows(index, capture)) {
+            break;
+        }
+        if boundary.is_some_and(|stop| stop.index == index && stop.capture == capture) {
+            rt.set_prop_raw(ev, "cancelBubble", JsVal::Bool(true));
+        }
+        run(rt, position, capture);
         if own(rt, ev, "_stopped").to_bool() {
+            *boundary = Some(PropagationStop {
+                index,
+                capture,
+                immediate: own(rt, ev, "_imm_stopped").to_bool(),
+            });
             break;
         }
     }
-    for position in &positions {
-        if own(rt, ev, "_stopped").to_bool() {
-            break;
+    if relay && !was_stopped && let Some(node) = node {
+        let path = rt.events.paths[&ev].iter().filter_map(|&id| kind(rt, id));
+        let canceled = crate::frames::live::notify_parent(
+            rt, node, path,
+            |outer, n| outer.dom_wrappers.get(&n).is_some_and(|&wrapper| {
+                get_list(outer, wrapper, &name).is_some_and(|listeners| !listeners.is_empty())
+                    || outer.heap[wrapper.0].props.contains_key(&format!("on{name}"))
+            }),
+            |outer, local| RelayEvent::capture(rt, ev).fire(outer, local, boundary),
+        );
+        if canceled == Some(true) {
+            cancel(rt, ev);
         }
-        run(rt, position, false);
     }
     rt.events.paths.remove(&ev);
     if let Some((_, target, rel)) = positions.last() {

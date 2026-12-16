@@ -103,7 +103,13 @@ impl Inspector {
         if depth > 4 {
             return;
         }
-        for entry in &tab.net_logs {
+        // The IPC contract carries the most recent 28 entries. Avoid copying
+        // every URL on every panel refresh on pages with long-lived streams.
+        const ROWS: usize = 28;
+        let records = &tab.net_logs[tab.net_logs.len().saturating_sub(ROWS)..];
+        let discard = (out.len() + records.len()).saturating_sub(ROWS);
+        out.drain(..discard);
+        for entry in records {
             out.push(NetLogEntry {
                 url: entry.url.chars().take(2048).collect(),
                 method: entry.method.chars().take(24).collect(),
@@ -111,6 +117,8 @@ impl Inspector {
                 from_cache: entry.from_cache,
                 content_type: entry.content_type.chars().take(128).collect(),
                 size_bytes: entry.size_bytes,
+                encoded_body_size: entry.encoded_body_size,
+                transfer_size: entry.transfer_size,
                 duration_ms: entry.duration_ms,
             });
         }
@@ -126,12 +134,7 @@ impl Inspector {
                 Self::collect_console(tab, "", 0, &mut info.console);
             }
             DevToolsTab::Network => {
-                let mut all = Vec::new();
-                Self::collect_network(tab, 0, &mut all);
-                // Wire validation (`Update::checked`) accepts at most 28 rows,
-                // matching the DevTools panel which draws 28 reversed entries.
-                let start = all.len().saturating_sub(28);
-                info.network = all.drain(start..).collect();
+                Self::collect_network(tab, 0, &mut info.network);
             }
             DevToolsTab::Elements => {
                 let Some(doc) = tab.doc() else { return info };

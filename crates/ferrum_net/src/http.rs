@@ -88,6 +88,7 @@ pub struct HttpRequest {
     pub(crate) prepared: Option<Vec<(String,String)>>,
     pub(crate) history_entry: Option<(u32,u64,bool)>,
     pub(crate) progress: Option<crate::progress::Download>,
+    pub(crate) clock: crate::timing::Clock,
     /// True for top-level document navigations (`GET` allows `SameSite=Lax`).
     pub is_top_level_nav: bool,
     /// When true, skips returning fresh cache hits (e.g. `Ctrl+Shift+R`).
@@ -122,6 +123,7 @@ impl HttpRequest {
             prepared: None,
             history_entry: None,
             progress: None,
+            clock: Default::default(),
             is_top_level_nav: true,
             bypass_cache: false,
         }
@@ -149,6 +151,7 @@ impl HttpRequest {
             prepared: None,
             history_entry: None,
             progress: None,
+            clock: Default::default(),
             is_top_level_nav: false,
             bypass_cache: false,
         }
@@ -176,6 +179,7 @@ impl HttpRequest {
             prepared: None,
             history_entry: None,
             progress: None,
+            clock: Default::default(),
             is_top_level_nav: true,
             bypass_cache: true,
         }
@@ -191,7 +195,11 @@ pub struct HttpResponse {
     pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Representation bytes after removing transfer framing, before decoding
+    /// Content-Encoding. Still available after streaming the body to script.
+    pub encoded_body_size: usize,
     pub duration_ms: u64,
+    pub timing: crate::NetworkTiming,
     pub from_cache: bool,
     /// Cross-origin data received without CORS. May be displayed but
     /// must not be read back through canvas, including via redirects.
@@ -202,6 +210,17 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    /// Resource Timing uses a fixed overhead in place of actual header bytes.
+    /// Revalidation (304) keeps the original representation size but only
+    /// transfers headers. A local hit has no new transport.
+    pub fn transfer_size(&self) -> usize {
+        match (self.version, self.from_cache) {
+            (None, _) => 0,
+            (Some(_), true) => 300,
+            (Some(_), false) => self.encoded_body_size.saturating_add(300),
+        }
+    }
+
     /// A no-CORS or manual redirect response must not expose its internal
     /// headers, body or the redirect destination to the requesting page.
     fn opaque(mut self, manual: bool) -> Self {
@@ -213,6 +232,13 @@ impl HttpResponse {
         }
         self.headers.clear();
         self.body.clear();
+        self.encoded_body_size = 0;
+        // An explicit TAO grant may survive a no-CORS filter. It exposes
+        // only timing, never the body, status, headers or redirect target.
+        if manual || self.timing.grant.is_none() {
+            self.timing.mask();
+        }
+        self.from_cache = false;
         self.csp = None;
         self.tls_info = None;
         self.nosniff = false;
@@ -245,6 +271,8 @@ pub struct HttpClient {
     pub user_agent: String,
     /// Set for protocol tests or servers requiring a specific version.
     pub force_version: Option<HttpVersion>,
+    pub resolver: crate::Resolver,
+    pub http1: crate::Http1Pool,
     pub http2: crate::Http2Pool,
     pub http3: crate::Http3Pool,
     pub connect_timeout: Duration,
@@ -265,6 +293,8 @@ impl Default for HttpClient {
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
             ),
             force_version: None,
+            resolver: Default::default(),
+            http1: crate::Http1Pool::default(),
             http2: crate::Http2Pool::default(),
             http3: crate::Http3Pool::default(),
             connect_timeout: Duration::from_secs(10),
@@ -390,9 +420,13 @@ impl HttpClient {
         }
         let mut opaque = false;
         let mut origin_tainted = false;
+        let mut crossed_origin = false;
+        let mut timing_failed = false;
+        let mut redirect_tainted = false;
+        let mut fetch_start = 0.;
         let mut referrer = req.initiator_url.clone();
         let mut referrer_policy = req.referrer_policy.unwrap_or(self.referrer_policy);
-        for _ in 0..=self.max_redirects {
+        for redirects in 0..=self.max_redirects {
             // Automatic HSTS upgrade (`http://` -> `https://`)
             if req.url.scheme == "http" && self.hsts.should_upgrade_to_https(&req.url.host) {
                 req.url.scheme = String::from("https");
@@ -450,24 +484,49 @@ impl HttpClient {
             };
             let mut refused_retries = 0u8;
             let mut resp = loop {
+                // A retry or redirect starts a fresh set of connection
+                // samples. Only the final hop supplies transport metadata.
+                let navigation = req.is_top_level_nav || req.embedding.is_some();
+                let masked = !navigation && (timing_failed || crossed_origin
+                    || req.initiator_url.as_ref().is_some_and(|u| !u.same_origin(&req.url)));
+                // Navigations may describe their final document's transport
+                // but must not expose redirects through another origin.
+                let count = if navigation && crossed_origin { 0 } else { redirects as u32 };
+                req.clock = crate::timing::Clock::new(start, fetch_start, count, masked);
+                if masked && !timing_failed {
+                    let readable = script.is_some() && !opaque && !origin_tainted
+                        && !req.no_cors && !redirect_tainted;
+                    req.clock.check_tao(redirect_tainted, readable);
+                }
                 let result = match &script {
                     Some(policy) => policy.send_hop(client, &req, start),
                     None => client.send_single(&req, start),
                 };
                 match result {
                     Ok(resp) => break resp,
-                    // RFC 9113 §8.7: REFUSED_STREAM means the request was not
-                    // processed and may be safely retried, even for POST.
+                    // The peer disclaimed these streams with REFUSED_STREAM
+                    // or GOAWAY. Retry only bodyless reads, before any
+                    // response reached the consumer. Never replay an upload.
                     Err(err)
                         if refused_retries < 2
+                            && matches!(req.method.as_str(), "GET" | "HEAD")
+                            && req.body.is_none()
                             && !req.stream_body
-                            && err.contains("HTTP/2 stream reset (7)") =>
+                            && !req.progress.as_ref().is_some_and(|p| p.started())
+                            && matches!(err.as_str(),
+                                "HTTP/2 stream reset (7)" | "HTTP/2 connection draining") =>
                     {
                         refused_retries += 1;
                     }
                     Err(err) => return Err(err),
                 }
             };
+
+            if script.is_none() {
+                req.clock.authorize_response(req.initiator_url.as_ref(), &mut resp);
+            }
+            // A later wildcard cannot repair a failed intermediate check.
+            timing_failed |= resp.timing.masked;
 
             // Handle HTTP Redirects (`301`, `302`, `303`, `307`, `308`) with strict security checks
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
@@ -498,6 +557,11 @@ impl HttpClient {
 
                     // Strip sensitive credentials if crossing origins
                     if !req.url.same_origin(&next_url) {
+                        crossed_origin = true;
+                        // Fetch redirect-taint changes the serialized origin
+                        // to "null" when leaving an already foreign origin.
+                        redirect_tainted |= req.initiator_url.as_ref()
+                            .is_some_and(|origin| !origin.same_origin(&req.url));
                         req.headers.retain(|(k, _)| {
                             !k.eq_ignore_ascii_case("authorization")
                                 && !k.eq_ignore_ascii_case("cookie")
@@ -515,10 +579,15 @@ impl HttpClient {
                         req.method = String::from("GET");
                         req.body = None;
                         req.stream_body = false;
-                        req.headers
-                            .retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
+                        // Fetch §4.5: remove every request-body header when
+                        // changing to GET. Body-preserving redirects skip this.
+                        req.headers.retain(|(k, _)| {
+                            !["content-encoding", "content-language", "content-location", "content-type"]
+                                .iter().any(|name| k.eq_ignore_ascii_case(name))
+                        });
                     }
                     req.url = next_url;
+                    fetch_start = start.elapsed().as_secs_f64() * 1000.;
                     continue;
                 }
             }
@@ -605,8 +674,10 @@ fn decode_data_url(url: &Url, duration_ms: u64) -> Result<HttpResponse, String> 
         status: 200,
         reason: String::from("OK"),
         headers: vec![(String::from("Content-Type"), content_type)],
+        encoded_body_size: body.len(),
         body,
         duration_ms,
+        timing: Default::default(),
         from_cache: false,
         origin_tainted: false,
         version: None,
@@ -660,8 +731,10 @@ fn load_sandboxed_file(url: &Url, duration_ms: u64) -> Result<HttpResponse, Stri
         status: 200,
         reason: String::from("OK"),
         headers: vec![(String::from("Content-Type"), mime.to_string())],
+        encoded_body_size: body.len(),
         body,
         duration_ms,
+        timing: Default::default(),
         from_cache: false,
         origin_tainted: false,
         version: None,

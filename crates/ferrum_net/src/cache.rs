@@ -6,12 +6,12 @@ use crate::CacheMode;
 use crate::{SiteDataScope, site_data::Removals};
 mod ranges;
 use crate::cookie::{now_epoch_secs, parse_http_date_epoch};
-use crate::{CspPolicy, HttpClient, HttpRequest, HttpResponse, Sha2, Url};
+use crate::{CspPolicy, HttpClient, HttpRequest, HttpResponse, ResourceKind, Sha2, Url};
 pub use ranges::ByteRange;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type HeaderList = Vec<(String, String)>;
 const MIB: usize = 1024 * 1024;
@@ -50,6 +50,7 @@ pub struct CacheEntry {
     pub reason: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub encoded_body_size: usize,
     pub stored_epoch: u64,
     pub expires_epoch: u64,
     pub must_revalidate: bool,
@@ -88,11 +89,20 @@ pub enum CacheLookup {
     Miss,
 }
 
+struct AssetVariant {
+    name: String,
+    credentialed: bool,
+}
+
 #[derive(Default)]
 struct CacheInner {
     entries: HashMap<String, CacheEntry>,
+    /// Maps a static asset to the most recent candidate for a conditional
+    /// request. Neither the keys nor the values contain raw cookie data.
+    validators: HashMap<String, AssetVariant>,
     removals: Removals,
     sizes: [usize; 2],
+    counts: [usize; 2],
     disk: Option<disk::Disk>,
     seq: u64,
     hits: u64,
@@ -107,8 +117,18 @@ struct CacheInner {
 pub struct HttpCache {
     pub(crate) preflight:crate::web_request::preflight::Cache,
     inner: Arc<Mutex<CacheInner>>,
+    loading: crate::flights::Flights,
 }
 
+#[derive(Clone, Copy)]
+enum StaticAsset {
+    Script,
+    Style,
+    Image,
+    Font,
+}
+
+#[derive(Clone)]
 struct Key {
     created: Instant,
     name: String,
@@ -118,6 +138,13 @@ struct Key {
     if_range: Option<String>,
     sensitive: bool,
     history: bool,
+    /// A cookie-bearing static element may qualify for private disk storage.
+    /// Its full Cookie header remains in the digest, never the record.
+    asset: Option<StaticAsset>,
+    validator_key: Option<String>,
+    anonymous_name: Option<String>,
+    /// Secondary identity used only when the server selects on Referer.
+    by_referer: Option<Box<Key>>,
     /// Request headers `Cache-Control` / `Pragma` control the exchange but
     /// are not part of the cache identity unless the response varies on them.
     controls: bool,
@@ -152,8 +179,59 @@ fn in_scope(name: &str, hash: Option<&str>) -> bool {
 fn cache_url(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
 }
+fn credential_header(name: &str) -> bool {
+    [
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+}
+fn credential_query(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    query.split(['&', ';']).any(|part| {
+        let name = part.split('=').next().unwrap_or("");
+        let decoded = crate::url::percent_decode(name);
+        let name = String::from_utf8_lossy(&decoded)
+            .to_ascii_lowercase()
+            .replace('-', "_");
+        matches!(
+            name.as_str(),
+            "token"
+                | "auth"
+                | "authorization"
+                | "password"
+                | "secret"
+                | "session"
+                | "sessionid"
+                | "session_id"
+                | "key"
+                | "api_key"
+                | "apikey"
+                | "sig"
+                | "signature"
+                | "code"
+        ) || name.ends_with("_token")
+            || name.ends_with("_signature")
+            || name.ends_with("_credential")
+            || name.ends_with("_secret")
+    })
+}
 impl Key {
     fn new(url: &str, site: &str, fields: &[(String, String)]) -> Self {
+        Self::build(url, site, fields, false)
+    }
+    fn build<'a>(
+        url: &str,
+        site: &str,
+        fields: impl IntoIterator<Item = &'a (String, String)>,
+        share_referer: bool,
+    ) -> Self {
         let url = cache_url(url);
         let mut bytes = Vec::new();
         let mut add = |s: &str| {
@@ -169,7 +247,7 @@ impl Key {
         // creating a disjoint cache identity.
         let mut range = None;
         let mut if_range = None;
-        let mut sensitive = false;
+        let mut sensitive = credential_query(url);
         let mut controls = false;
         for (name, value) in fields {
             let name = name.to_ascii_lowercase();
@@ -184,14 +262,16 @@ impl Key {
             if name == "range" {
                 range = Some(value.to_owned());
             }
-            if matches!(
-                name.as_str(),
-                "cookie" | "authorization" | "proxy-authorization"
-            ) {
+            if name == "cookie" || credential_header(&name) {
                 sensitive = true;
             }
             add(&name);
-            add(value);
+            // This sentinel cannot occur in a validated HTTP field.
+            if share_referer && name == "referer" {
+                add("\0same-origin");
+            } else {
+                add(value);
+            }
         }
         let group = if range.is_some() { "r" } else { "o" };
         let partition = partition_hash(site, url);
@@ -210,9 +290,203 @@ impl Key {
             if_range,
             sensitive,
             history: false,
+            asset: None,
+            validator_key: None,
+            anonymous_name: None,
+            by_referer: None,
             controls,
         }
     }
+
+    fn request(
+        req: &HttpRequest,
+        site: &str,
+        fields: &HeaderList,
+        start: Instant,
+        generated_controls: bool,
+    ) -> Self {
+        let url = req.url.to_string();
+        // Fields generated by the browser have a deterministic order. For
+        // multiple caller fields, normalize distinct names while preserving
+        // the exact order of repeated values (including Cookie pairs).
+        let mut ordered;
+        let fields = if req
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !["cache-control", "pragma", "if-range"]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n))
+            })
+            .take(2)
+            .count()
+            > 1
+        {
+            ordered = fields.clone();
+            ordered.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
+            &ordered
+        } else {
+            fields
+        };
+        let mut exact = Self::new(&url, site, fields);
+        exact.created = start;
+        exact.controls |= generated_controls;
+        if req.is_top_level_nav
+            || req.embedding.is_some()
+            || !req
+                .initiator_url
+                .as_ref()
+                .is_some_and(|u| u.same_origin(&req.url))
+        {
+            return exact;
+        }
+        if exact.range.is_none()
+            && (req.url.is_https() || req.url.is_loopback())
+            && req.url.query.is_none()
+            && !req.url.path.contains([';', '%'])
+            && !fields.iter().any(|(k, _)| credential_header(k))
+        {
+            let ext = req
+                .url
+                .path
+                .rsplit_once('.')
+                .map(|(_, ext)| ext)
+                .unwrap_or("");
+            exact.asset = match (req.resource.as_ref().map(|r| r.kind), ext) {
+                (Some(ResourceKind::Style), "css") => Some(StaticAsset::Style),
+                (Some(ResourceKind::Script), "js" | "mjs") => Some(StaticAsset::Script),
+                (
+                    Some(ResourceKind::Image),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "ico",
+                ) => Some(StaticAsset::Image),
+                (None, "woff2" | "woff" | "ttf" | "otf")
+                    if values(fields, "sec-fetch-dest").any(|v| v == "font") =>
+                {
+                    Some(StaticAsset::Font)
+                }
+                (None, "js" | "mjs") if values(fields, "sec-fetch-dest").any(|v| v == "script") => {
+                    Some(StaticAsset::Script)
+                }
+                _ => None,
+            };
+        }
+        // A path change in the referring page need not duplicate all of
+        // its scripts and styles. Retain every other effective field, the
+        // entire partition, and the distinction from a missing Referer.
+        let share = req
+            .referrer
+            .as_ref()
+            .is_some_and(|u| u.same_origin(&req.url))
+            && values(fields, "referer").count() == 1;
+        let mut key = if share {
+            let mut shared = Self::build(&url, site, fields, true);
+            shared.created = start;
+            shared.controls = exact.controls;
+            shared.asset = exact.asset;
+            shared.by_referer = Some(Box::new(exact));
+            shared
+        } else {
+            exact
+        };
+        if key.asset.is_some() {
+            // One slot for rotating Cookie values, distinct from the
+            // anonymous file and every valid header value. The full digest
+            // (including the exact Cookie) remains inside each disk record.
+            let marker = ("cookie".to_owned(), "\0credentialed-asset".to_owned());
+            let anonymous = fields
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+            if key.sensitive {
+                key.anonymous_name = Some(Self::build(&url, site, anonymous.clone(), share).name);
+            }
+            let projected = anonymous.chain([&marker]);
+            key.validator_key = Some(Self::build(&url, site, projected, share).name);
+        }
+        key
+    }
+
+    fn disk_candidate(&self) -> bool {
+        !self.sensitive || self.asset.is_some()
+    }
+    fn disk_name(&self) -> &str {
+        if self.sensitive
+            && let Some(slot) = &self.validator_key
+        {
+            return slot;
+        }
+        &self.name
+    }
+
+    fn durable(&self, resp: &HttpResponse, cc: &Directives) -> bool {
+        if cc.private || cc.no_store || self.history {
+            return false;
+        }
+        !self.sensitive
+            || (!cc.no_cache && cc.max_age.unwrap_or(0) > 0 && self.cacheable_asset(resp, cc))
+    }
+
+    fn cacheable_asset(&self, resp: &HttpResponse, cc: &Directives) -> bool {
+        self.asset_headers(resp.status, &resp.headers, cc)
+    }
+
+    fn asset_headers(&self, status: u16, headers: &HeaderList, cc: &Directives) -> bool {
+        if status != 200
+            || cc.private
+            || cc.no_store
+            || values(headers, "content-disposition").next().is_some()
+            || values(headers, "set-cookie2").next().is_some()
+            || values(headers, "clear-site-data").next().is_some()
+            || varies(headers, "*")
+            || varies(headers, "cookie")
+            || varies(headers, "authorization")
+            || values(headers, "content-type").count() != 1
+        {
+            return false;
+        }
+        let mime = values(headers, "content-type")
+            .next()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        match self.asset {
+            Some(StaticAsset::Style) => mime == "text/css",
+            Some(StaticAsset::Script) => crate::javascript_mime(&mime),
+            Some(StaticAsset::Image) => mime.starts_with("image/"),
+            Some(StaticAsset::Font) => matches!(
+                mime.as_str(),
+                "font/woff"
+                    | "font/woff2"
+                    | "font/ttf"
+                    | "font/otf"
+                    | "application/font-woff"
+                    | "application/x-font-ttf"
+            ),
+            _ => false,
+        }
+    }
+
+    fn may_validate_asset(&self, status: u16, headers: &HeaderList, cc: &Directives) -> bool {
+        self.validator_key.is_some()
+            && !cc.no_cache
+            && cc.max_age.is_some_and(|age| age > 0)
+            && self.asset_headers(status, headers, cc)
+            && !varies(headers, "referer")
+            && !varies_on_controls(headers)
+            && !varies_on_validators(headers)
+            && reliable_validator(headers)
+    }
+}
+
+fn reliable_validator(headers: &HeaderList) -> bool {
+    let mut tags = values(headers, "etag");
+    if let Some(tag) = tags.next() {
+        return tags.next().is_none() && ranges::strong_etag(tag);
+    }
+    let mut dates = values(headers, "last-modified");
+    dates.next().and_then(parse_http_date_epoch).is_some() && dates.next().is_none()
 }
 
 #[derive(Default)]
@@ -233,6 +507,14 @@ fn cacheable_status(status: u16) -> bool {
         status,
         200 | 203 | 204 | 300 | 301 | 302 | 303 | 307 | 308 | 404 | 410
     )
+}
+fn varies(headers: &[(String, String)], field: &str) -> bool {
+    values(headers, "vary").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(field)))
+}
+fn varies_on_validators(headers: &HeaderList) -> bool {
+    varies(headers, "if-none-match")
+        || varies(headers, "if-modified-since")
+        || varies(headers, "if-range")
 }
 fn varies_on_controls(headers: &[(String, String)]) -> bool {
     values(headers, "vary").any(|v| {
@@ -292,6 +574,41 @@ fn age(headers: &HeaderList, now: u64) -> u64 {
         .max(apparent)
 }
 
+/// Streaming JS responses have a separate consumer. Do not make a second
+/// multi-megabyte copy for a request already known to be uncacheable. The
+/// full response still goes through the normal cache rules on completion.
+pub(crate) fn stream_candidate(req: &HttpRequest, head: &crate::http1::Head) -> bool {
+    if req.method != "GET"
+        || req.body.is_some()
+        || req.cache_mode == CacheMode::NoStore
+        || directives(&req.headers).no_store
+        || req.headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("proxy-authorization")
+        })
+        || !(cacheable_status(head.status) || head.status == 206)
+        || varies(&head.fields, "*")
+        || head.fields.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("set-cookie") || k.eq_ignore_ascii_case("clear-site-data")
+        })
+    {
+        return false;
+    }
+    let cc = directives(&head.fields);
+    if cc.no_store {
+        return false;
+    }
+    let fresh = !cc.no_cache
+        && cc.max_age.map_or_else(
+            || values(&head.fields, "expires").any(|v| parse_http_date_epoch(v).is_some()),
+            |age| age > 0,
+        );
+    let tag = values(&head.fields, "etag").next();
+    if head.status == 206 {
+        return fresh && tag.is_some_and(ranges::strong_etag);
+    }
+    fresh || tag.is_some() || values(&head.fields, "last-modified").next().is_some()
+}
+
 fn end_to_end(k: &str) -> bool {
     !matches!(
         k.to_ascii_lowercase().as_str(),
@@ -304,6 +621,7 @@ fn end_to_end(k: &str) -> bool {
             | "proxy-connection"
             | "trailer"
             | "te"
+            | "cookie"
             | "set-cookie"
             | "set-cookie2"
             | "clear-site-data"
@@ -312,6 +630,7 @@ fn end_to_end(k: &str) -> bool {
 
 impl CacheEntry {
     fn from_response(key: &Key, resp: &HttpResponse, cc: &Directives) -> Option<Self> {
+        let cookie_effect = !key.history && resp.header("set-cookie").is_some();
         if cc.no_store
             || resp.body.len() > MAX_BODY
             || resp.headers.len() > 1024
@@ -323,7 +642,8 @@ impl CacheEntry {
                 + key.url.len()
                 > MAX_META
             || values(&resp.headers, "vary").any(|v| v.split(',').any(|t| t.trim() == "*"))
-            || resp.header("set-cookie").is_some() && !key.history
+            || (cookie_effect && !key.may_validate_asset(resp.status, &resp.headers, cc))
+            || resp.header("set-cookie2").is_some()
             || resp.header("clear-site-data").is_some()
         {
             return None;
@@ -345,7 +665,10 @@ impl CacheEntry {
         let ttl = lifetime
             .min(30 * 86400)
             .saturating_sub(age(&resp.headers, now));
-        let must_revalidate = cc.no_cache;
+        // RFC 9111 §7.3 allows caching a representation with Set-Cookie.
+        // Retain only a validated static candidate, never replay a cookie
+        // or reuse this first response without a server round trip.
+        let must_revalidate = cc.no_cache || cookie_effect;
         if (ttl == 0 || must_revalidate) && etag.is_none() && last_modified.is_none() {
             return None;
         }
@@ -380,6 +703,7 @@ impl CacheEntry {
             reason: resp.reason.clone(),
             headers,
             body: resp.body.clone(),
+            encoded_body_size: resp.encoded_body_size,
             stored_epoch: now,
             expires_epoch: now + ttl,
             must_revalidate,
@@ -408,7 +732,7 @@ impl CacheEntry {
         let mut headers = self.headers;
         let current = age(&headers, self.stored_epoch)
             .saturating_add(now_epoch_secs().saturating_sub(self.stored_epoch));
-        headers.retain(|(k, _)| !k.eq_ignore_ascii_case("age"));
+        headers.retain(|(k, _)| end_to_end(k) && !k.eq_ignore_ascii_case("age"));
         headers.push(("Age".into(), current.to_string()));
         HttpResponse {
             final_url,
@@ -418,7 +742,9 @@ impl CacheEntry {
             nosniff: nosniff(&headers),
             headers,
             body: self.body,
+            encoded_body_size: self.encoded_body_size,
             duration_ms: 0,
+            timing: Default::default(),
             from_cache: true,
             origin_tainted: false,
             version: None,
@@ -449,24 +775,48 @@ impl CacheInner {
     }
     fn forget(&mut self, name: &str) {
         if let Some(previous) = self.entries.remove(name) {
-            self.sizes[(previous.status == 206) as usize] -= previous.size();
+            self.validators.retain(|_, source| source.name != name);
+            let group = (previous.status == 206) as usize;
+            self.sizes[group] -= previous.size();
+            self.counts[group] -= 1;
         }
     }
-    fn remember(&mut self, name: String, mut entry: CacheEntry) {
-        self.forget(&name);
+    fn discard(&mut self, key: &Key) {
+        self.forget(&key.name);
+        if let Some(disk) = &mut self.disk {
+            disk.forget(key.disk_name());
+        }
+    }
+    fn remember(&mut self, key: &Key, mut entry: CacheEntry, eligible: bool) {
+        self.forget(&key.name);
+        if let Some(slot) = key.validator_key.as_ref().filter(|_| eligible) {
+            // A 304 under a new Cookie replaces the old credentialed copy.
+            // An anonymous representation stays independent. Vary: Cookie,
+            // private and non-static responses never enter this index.
+            if key.sensitive
+                && let Some(old) = self.validators.remove(slot)
+                && old.credentialed
+            {
+                self.forget(&old.name);
+            }
+            self.validators
+                .entry(slot.clone())
+                .or_insert_with(|| AssetVariant {
+                    name: key.name.clone(),
+                    credentialed: key.sensitive,
+                });
+        }
         self.seq += 1;
         entry.last_access_seq = self.seq;
         let group = (entry.status == 206) as usize;
-        let status = entry.status;
         self.sizes[group] += entry.size();
-        self.entries.insert(name, entry);
-        while self.sizes[group] > RAM[group].bytes
-            || self.entries.values().filter(|e| e.status == status).count() > RAM[group].entries
-        {
+        self.counts[group] += 1;
+        self.entries.insert(key.name.clone(), entry);
+        while self.sizes[group] > RAM[group].bytes || self.counts[group] > RAM[group].entries {
             let Some(victim) = self
                 .entries
                 .iter()
-                .filter(|(_, e)| e.status == status)
+                .filter(|(_, e)| (e.status == 206) as usize == group)
                 .min_by_key(|(_, e)| e.last_access_seq)
                 .map(|(name, _)| name.clone())
             else {
@@ -521,6 +871,7 @@ impl HttpCache {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             preflight:Default::default(),
+            loading: Default::default(),
         }
     }
     pub fn stats(&self) -> CacheStats {
@@ -623,9 +974,9 @@ impl HttpCache {
     }
     fn discard_key(&self, key: &Key) {
         if let Ok(mut g) = self.inner.lock() {
-            g.forget(&key.name);
-            if let Some(disk) = &mut g.disk {
-                disk.forget(&key.name);
+            g.discard(key);
+            if let Some(exact) = &key.by_referer {
+                g.discard(exact);
             }
         }
     }
@@ -664,12 +1015,50 @@ impl HttpCache {
         let Ok(mut g) = self.inner.lock() else {
             return CacheLookup::Miss;
         };
-        if !key.sensitive
+        let key = if let Some(exact) = &key.by_referer
+            && !g.entries.contains_key(&key.name)
+            && !g
+                .disk
+                .as_ref()
+                .is_some_and(|disk| disk.contains(key.disk_name()))
+        {
+            exact.as_ref()
+        } else {
+            key
+        };
+        let other_cookie = key.sensitive
+            && key
+                .validator_key
+                .as_ref()
+                .and_then(|slot| g.validators.get(slot))
+                .is_some_and(|v| v.credentialed && v.name != key.name);
+        if key.disk_candidate()
+            && !other_cookie
             && !g.entries.contains_key(&key.name)
             && let Some(disk) = &mut g.disk
-            && let Some(e) = disk.read(key)
+            && let Some(ticket) = disk.start_read(key)
         {
-            g.remember(key.name.clone(), e);
+            drop(g);
+            let result = ticket.read(key);
+            let Ok(locked) = self.inner.lock() else {
+                return CacheLookup::Miss;
+            };
+            g = locked;
+            // A clear, eviction or replacement during I/O wins, even when
+            // the replacement happens to have the same size and timestamp.
+            if !g.entries.contains_key(&key.name)
+                && g.disk
+                    .as_ref()
+                    .is_some_and(|disk| disk.current(key, &ticket))
+            {
+                if let Some(entry) = result {
+                    g.remember(key, entry, key.sensitive);
+                } else if key.disk_name() == key.name {
+                    // A credentialed slot may contain another Cookie's
+                    // perfectly valid record. A miss must not delete it.
+                    g.discard(key);
+                }
+            }
         }
         g.seq += 1;
         let seq = g.seq;
@@ -721,6 +1110,64 @@ impl HttpCache {
         g.misses += 1;
         CacheLookup::Miss
     }
+    /// Changing a Cookie must always require a new request. Only a normal
+    /// same-origin static load may send a previously observed validator.
+    /// A different body is never returned without a matching 304, and an
+    /// anonymous request never inherits a credentialed validator.
+    fn validation_candidate(&self, key: &Key) -> Option<CacheEntry> {
+        if !key.sensitive {
+            return None;
+        }
+        let slot = key.validator_key.as_ref()?;
+        let eligible = |e: &CacheEntry| {
+            let now = now_epoch_secs();
+            e.url == key.url
+                && e.stored_epoch <= now
+                && now < e.expires_epoch
+                && key.may_validate_asset(e.status, &e.headers, &directives(&e.headers))
+        };
+        {
+            let g = self.inner.lock().ok()?;
+            if let Some(source) = g.validators.get(slot)
+                && source.name != key.name
+                && let Some(entry) = g.entries.get(&source.name)
+                && eligible(entry)
+            {
+                return Some(entry.clone());
+            }
+            g.disk.as_ref()?;
+        }
+        // After a restart there is no RAM index. A credentialed slot must
+        // prove its cookie-independent identity inside the checksum. An
+        // anonymous file must match the complete no-Cookie digest instead.
+        // This path never publishes a local hit, even in offline mode.
+        let mut anonymous = key.clone();
+        anonymous.name = key.anonymous_name.clone()?;
+        anonymous.sensitive = false;
+        for source in [key, &anonymous] {
+            let ticket = self.inner.lock().ok()?.disk.as_mut()?.start_read(source);
+            let Some(ticket) = ticket else { continue };
+            let result = if source.sensitive {
+                ticket.read_variant(source)
+            } else {
+                ticket.read(source)
+            };
+            if let Some(entry) = result
+                && eligible(&entry)
+                && self
+                    .inner
+                    .lock()
+                    .ok()?
+                    .disk
+                    .as_ref()?
+                    .current(source, &ticket)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
     pub fn store(&self, url: &str, resp: &HttpResponse) {
         let _ = self.save(&Key::new(url, "", &[]), resp);
     }
@@ -730,9 +1177,16 @@ impl HttpCache {
             self.invalidate_key(key);
             return false;
         }
+        let (key, other) = match &key.by_referer {
+            Some(exact) if varies(&resp.headers, "referer") => (exact.as_ref(), Some(key)),
+            Some(exact) => (key, Some(exact.as_ref())),
+            None => (key, None),
+        };
         let entry = CacheEntry::from_response(key, resp, &cc);
-        let durable =
-            !cc.private && !key.sensitive && self.inner.lock().is_ok_and(|g| g.disk.is_some());
+        let asset = key.validator_key.is_some()
+            && key.cacheable_asset(resp, &cc)
+            && !varies(&resp.headers, "referer");
+        let durable = key.durable(resp, &cc) && self.inner.lock().is_ok_and(|g| g.disk.is_some());
         let record = entry
             .as_ref()
             .filter(|_| durable)
@@ -745,9 +1199,12 @@ impl HttpCache {
         }) {
             return false;
         }
+        if let Some(other) = other {
+            g.discard(other);
+        }
         let stored = entry.is_some();
         if let Some(e) = entry {
-            g.remember(key.name.clone(), e);
+            g.remember(key, e, asset);
         } else {
             g.forget(&key.name);
         }
@@ -755,7 +1212,7 @@ impl HttpCache {
             if let Some(record) = record {
                 disk.write(key, &record);
             } else {
-                disk.forget(&key.name);
+                disk.forget(key.disk_name());
             }
         }
         stored
@@ -788,7 +1245,7 @@ impl HttpCache {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("date"));
         result.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("age")
+            end_to_end(k) && !k.eq_ignore_ascii_case("age")
                 // A 304 without Date must not inherit the Date of the old
                 // representation, or its freshly granted max-age would be
                 // consumed by the old apparent age.
@@ -804,10 +1261,16 @@ impl HttpCache {
         result.version = resp.version;
         result.final_url = resp.final_url.clone();
         result.duration_ms = resp.duration_ms;
+        result.timing = resp.timing;
         if let Ok(mut g) = self.inner.lock() {
             g.revalidations += 1;
         }
-        if resp.header("set-cookie").is_some() {
+        if resp.header("set-cookie").is_some()
+            || resp.header("set-cookie2").is_some()
+            || resp.header("clear-site-data").is_some()
+            || (key.controls && varies_on_controls(&result.headers))
+            || varies_on_validators(&result.headers)
+        {
             self.invalidate_key(key);
         } else {
             let _ = self.save(key, &result);
@@ -840,10 +1303,11 @@ impl HttpClient {
             return None;
         }
         let site = self.cookies.for_request(req).partition_key(&req.url);
-        let key = Key::new(&req.url.to_string(), &site, &fields);
+        let key = Key::request(req, &site, &fields, Instant::now(), false);
         match self.cache.find_constrained(&key, false, cc.max_age, false) {
             CacheLookup::Fresh(mut resp) => {
                 resp.body.clear();
+                resp.encoded_body_size = 0;
                 resp.final_url = req.url.clone();
                 Some(resp)
             }
@@ -859,6 +1323,9 @@ impl HttpClient {
             return Err("SecurityError: blocked request port".into());
         }
         let mode = req.cache_mode;
+        // Cache retrieval is an actual request phase. A real transport
+        // overwrites this stamp immediately before sending its headers.
+        req.clock.request();
         let only = mode == CacheMode::OnlyIfCached;
         let miss = || "Fetch: no matching cached response".to_string();
         if only && (!req.same_origin_only || req.bypass_cache) {
@@ -936,8 +1403,29 @@ impl HttpClient {
         // Freeze the headers once, so concurrent cookie changes cannot
         // cause the cache key and the actual request to disagree.
         let site = self.cookies.for_request(req).partition_key(&req.url);
-        let mut key = Key::new(&req.url.to_string(), &site, &fields);
-        key.created = start;
+        let key = Key::request(req, &site, &fields, start, generated);
+        // Coalesce only ordinary buffered subresource loads. A waiter
+        // repeats normal cache selection after the first response. Nothing
+        // from a no-store, failed or non-matching response is forwarded.
+        let _loading = if mode == CacheMode::Default
+            && !req.is_top_level_nav
+            && !req.bypass_cache
+            && req.progress.is_none()
+            && !key.controls
+            && key.if_range.is_none()
+        {
+            let exact = key.by_referer.as_deref().unwrap_or(&key);
+            self.cache.loading.enter(
+                &exact.name,
+                self.read_timeout.min(Duration::from_secs(1)),
+                || self.request_cancelled(req),
+            )
+        } else {
+            None
+        };
+        if self.request_cancelled(req) {
+            return Err("Request cancelled".into());
+        }
         // History traversal may reuse a fresh navigation response which set
         // cookies. Keep that copy in RAM only, under the exact post-response
         // request context and a private tab/document identity. Never replay
@@ -967,6 +1455,7 @@ impl HttpClient {
             return Ok(resp);
         }
         let mut candidate = None;
+        let mut changed_cookie = false;
         if !req.bypass_cache && mode != CacheMode::Reload {
             match self.cache.find_constrained(
                 &key,
@@ -1015,14 +1504,69 @@ impl HttpClient {
                         self.cache.record_miss();
                     }
                 }
-                CacheLookup::Miss => {}
+                CacheLookup::Miss => {
+                    if mode == CacheMode::Default
+                        && !key.controls
+                        && let Some(entry) = self.cache.validation_candidate(&key)
+                    {
+                        if let Some(tag) = entry.etag.as_deref().filter(|s| ranges::strong_etag(s))
+                        {
+                            headers.push(("If-None-Match".into(), tag.to_owned()));
+                        } else if let Some(date) = entry.last_modified.as_deref()
+                            && parse_http_date_epoch(date).is_some()
+                        {
+                            headers.push(("If-Modified-Since".into(), date.to_owned()));
+                        }
+                        changed_cookie = true;
+                        candidate = Some(entry);
+                    }
+                }
             }
         }
         if only {
             return Err(miss());
         }
         actual.prepared = Some(headers);
-        let resp = self.send_uncached(&actual, start)?;
+        let mut resp = self.send_uncached(&actual, start)?;
+        if resp.status == 304 && changed_cookie {
+            let cc = directives(&resp.headers);
+            let conflicts = candidate.as_ref().is_none_or(|entry| {
+                let conflict = |name: &str| {
+                    let mut new = values(&resp.headers, name);
+                    new.next().is_some_and(|v| {
+                        new.next().is_some() || values(&entry.headers, name).next() != Some(v)
+                    })
+                };
+                conflict("etag")
+                    || conflict("last-modified")
+                    || conflict("content-type")
+                    || conflict("content-encoding")
+            });
+            if cc.no_store
+                || cc.private
+                || varies(&resp.headers, "cookie")
+                || varies(&resp.headers, "*")
+                || varies(&resp.headers, "authorization")
+                || varies(&resp.headers, "referer")
+                || varies_on_controls(&resp.headers)
+                || varies_on_validators(&resp.headers)
+                || conflicts
+                || resp.header("clear-site-data").is_some()
+                || resp.header("content-disposition").is_some()
+                || resp.header("content-range").is_some()
+                || resp.header("set-cookie2").is_some()
+            {
+                // The server changed its selection or privacy policy. Ask
+                // for a complete body before replacing any stored variant.
+                if resp.header("set-cookie").is_some() {
+                    self.cache.invalidate_key(&key);
+                    return self.send_uncached(req, start);
+                }
+                actual.prepared = Some(fields);
+                candidate = None;
+                resp = self.send_uncached(&actual, start)?;
+            }
+        }
         if resp.status == 304
             && let Some(entry) = candidate
         {
@@ -1034,7 +1578,9 @@ impl HttpClient {
             }
             return Ok(self.cache.refresh(&key, entry, &resp));
         }
-        if varies_on_controls(&resp.headers) && (generated || key.controls) {
+        if (varies_on_controls(&resp.headers) && key.controls)
+            || varies_on_validators(&resp.headers)
+        {
             self.cache.invalidate_key(&key);
             return Ok(resp);
         }
@@ -1068,7 +1614,7 @@ impl HttpClient {
             || directives(&resp.headers).no_store
         {
             self.cache.invalidate_key(&key);
-        } else if skip && verified {
+        } else if cacheable && skip && verified {
             self.cache.discard_key(&key);
         }
         Ok(resp)

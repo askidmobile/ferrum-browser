@@ -68,11 +68,13 @@ impl Value {
     fn scalar(n: f32) -> Option<Self> {
         n.is_finite().then_some(Self::Number(n))
     }
-    fn parts(px: f32, percent: f32) -> Option<Self> {
+    fn parts(px: f32, percent: f32, has_percentage: bool) -> Option<Self> {
         if !px.is_finite() || !percent.is_finite() {
             return None;
         }
-        Some(Self::Dim(if percent == 0. {
+        // A zero percentage in a mixed expression still needs a basis
+        // during cyclic intrinsic sizing (e.g. max-width:calc(40px + 0%)).
+        Some(Self::Dim(if !has_percentage {
             LengthVal::Px(px)
         } else if px == 0. {
             LengthVal::Percent(percent)
@@ -90,9 +92,9 @@ impl Value {
         match self {
             Self::Number(x) => Self::scalar(x * k),
             Self::Dim(v) => match v {
-                LengthVal::Px(x) => Self::parts(x * k, 0.),
-                LengthVal::Percent(x) => Self::parts(0., x * k),
-                LengthVal::Calc { px, percent } => Self::parts(px * k, percent * k),
+                LengthVal::Px(x) => Self::parts(x * k, 0., false),
+                LengthVal::Percent(x) => Self::parts(0., x * k, true),
+                LengthVal::Calc { px, percent } => Self::parts(px * k, percent * k, true),
                 LengthVal::Math(m) => {
                     if k == 1. {
                         return Some(Self::Dim(LengthVal::Math(m)));
@@ -143,7 +145,8 @@ impl Value {
             _ => None,
         };
         if let (Some((x, y)), Some((u, v))) = (line(&a), line(&b)) {
-            return Self::parts(x + sign * u, y + sign * v);
+            let relative = !matches!((&a, &b), (LengthVal::Px(_), LengthVal::Px(_)));
+            return Self::parts(x + sign * u, y + sign * v, relative);
         }
         let mut terms = match a {
             LengthVal::Math(m) if matches!(*m, Expression::Sum(_)) => {
@@ -281,7 +284,7 @@ impl Math<'_> {
                 }
                 ("abs", 1) => match values.pop()? {
                     Value::Number(n) => Value::scalar(n.abs()),
-                    Value::Dim(LengthVal::Px(n)) => Value::parts(n.abs(), 0.),
+                    Value::Dim(LengthVal::Px(n)) => Value::parts(n.abs(), 0., false),
                     Value::Dim(v) => Value::math(Expression::Absolute(v)),
                 },
                 ("sqrt" | "exp" | "log" | "sign" | "sin" | "cos" | "tan", 1) => {

@@ -4,6 +4,8 @@ use crate::value::{JsVal, ObjId, ObjectKind};
 use crate::vm::JsRuntime;
 use crate::web_apis::{throw_dom_exception, unwrap_dom_node, wrap_dom_node};
 use ferrum_html::{Document, NodeId, NodeKind};
+mod geometry;
+pub(crate) use geometry::rect_list;
 
 pub const FILTER_ACCEPT: u32 = 1;
 pub const FILTER_REJECT: u32 = 2;
@@ -190,6 +192,9 @@ fn common_ancestor(doc: &Document, a: NodeId, b: NodeId) -> NodeId {
 
 /// Live DOM pre-remove hook: MUST be called BEFORE detaching `node` from its parent!
 pub fn notify_dom_pre_remove(rt: &mut JsRuntime, node: NodeId) {
+    if rt.ranges.is_empty() && rt.node_iterators.is_empty() {
+        return;
+    }
     let Some((parent, idx)) = child_index_in_parent(&rt.doc, node) else {
         return;
     };
@@ -615,7 +620,24 @@ pub fn create_range(rt: &mut JsRuntime, doc_node: NodeId) -> JsVal {
 }
 
 fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
-    let obj = rt.alloc_obj(Some(rt.object_proto), ObjectKind::DomRange(idx));
+    let proto = rt.dom_interfaces["Range"];
+    JsVal::Object(rt.alloc_obj(Some(proto), ObjectKind::DomRange(idx)))
+}
+
+pub(crate) fn install_range(rt: &mut JsRuntime) {
+    let obj = rt.alloc_plain_obj();
+    let ctor = rt.alloc_native_fn("Range", |rt, this, _| {
+        if !matches!(this, JsVal::Object(o) if o != rt.global_obj) {
+            return Err(rt.throw_str("TypeError: Range requires new"));
+        }
+        Ok(create_range(rt, rt.doc.root()))
+    });
+    rt.set_prop_raw(ctor, "prototype", JsVal::Object(obj));
+    rt.set_hidden(obj, "constructor", JsVal::Object(ctor));
+    rt.set_hidden(obj, "@@toStringTag", JsVal::str("Range"));
+    rt.dom_interfaces.insert("Range", obj);
+    rt.set_global("Range", JsVal::Object(ctor));
+    geometry::install(rt, obj);
     rt.set_prop_raw(obj, "START_TO_START", JsVal::Number(0.0));
     rt.set_prop_raw(obj, "START_TO_END", JsVal::Number(1.0));
     rt.set_prop_raw(obj, "END_TO_END", JsVal::Number(2.0));
@@ -819,7 +841,6 @@ fn wrap_range(rt: &mut JsRuntime, idx: usize) -> JsVal {
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(obj, "detach", |_, _, _| Ok(JsVal::Undefined));
-    JsVal::Object(obj)
 }
 
 fn get_range_idx(rt: &mut JsRuntime, val: &JsVal) -> Result<usize, JsVal> {

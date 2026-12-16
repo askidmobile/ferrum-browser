@@ -15,7 +15,7 @@ use ferrum_platform::{
 use std::{
     collections::HashMap,
     io,
-    net::{SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -31,6 +31,10 @@ fn random_id() -> Res<Vec<u8>> {
 }
 pub(super) struct Connection {
     socket: UdpSocket,
+    // One full receive buffer per socket. Windows reports an error for an
+    // oversized datagram if the offered buffer is too small. Reusing it
+    // avoids clearing 64 KiB for every normal ~1.4 KiB QUIC packet.
+    datagram: Vec<u8>,
     original: Vec<u8>,
     source: Vec<u8>,
     dest: Vec<u8>,
@@ -63,23 +67,28 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub fn connect(url: &Url, port: u16, deadline: Instant) -> Res<Self> {
+    pub fn connect(
+        url: &Url, port: u16, deadline: Instant, clock: &crate::timing::Clock,
+        resolver: &crate::Resolver, key: &str, cancelled: impl Fn() -> bool,
+    ) -> Res<Self> {
         if !url.is_https() || url.blocked_port() || port == 0 {
             return Err("QUIC requires a permitted HTTPS URL".into());
         }
         let host = url.host.trim_matches(['[', ']']);
-        let mut addrs = (host, port)
-            .to_socket_addrs()
-            .map_err(err)?
-            .take(16)
-            .collect::<Vec<_>>();
-        addrs.sort_by_key(|ip| ip.is_ipv6());
+        let addrs = resolver.resolve(key, host, port, deadline.saturating_duration_since(Instant::now()),
+            clock, cancelled)?;
         let address = *addrs.first().ok_or("No QUIC endpoint")?;
+        // QUIC establishes transport and TLS together (Fetch §2.6).
+        clock.stamp(|t, at| {
+            t.connect_start = Some(at);
+            t.secure_start = Some(at);
+        });
         let mut conn = Self::open(address, host)?;
         while !conn.authenticated {
             conn.progress(deadline)?;
         }
         conn.flush()?;
+        clock.stamp(|t, at| t.connect_end = Some(at));
         Ok(conn)
     }
     fn open(addr: SocketAddr, host: &str) -> Res<Self> {
@@ -98,6 +107,7 @@ impl Connection {
         let (tls, client) = Handshake::start(host, &offer(&source)).map_err(err)?;
         let mut conn = Self {
             socket,
+            datagram: vec![0; 65536],
             original: original.clone(),
             source,
             dest: original,
@@ -267,8 +277,7 @@ impl Connection {
             return Err(format!("QUIC {phase} timed out"));
         }
         self.flush()?;
-        let mut bytes = [0; 65536];
-        let n = match self.socket.recv(&mut bytes) {
+        let n = match self.socket.recv(&mut self.datagram) {
             Ok(n) => n,
             Err(e)
                 if matches!(
@@ -285,7 +294,13 @@ impl Connection {
         if n > MAX_DATAGRAM {
             return Ok(());
         }
-        let mut input = &bytes[..n];
+        let bytes = std::mem::take(&mut self.datagram);
+        let result = self.process_datagram(&bytes[..n]);
+        self.datagram = bytes;
+        result
+    }
+
+    fn process_datagram(&mut self, mut input: &[u8]) -> Res<()> {
         while !input.is_empty() {
             let start = input;
             let Ok(packet) = split_packet(&mut input, &self.source) else {
@@ -606,7 +621,8 @@ impl Drop for Connection {
 #[ignore = "Live QUIC handshake requires outbound UDP/443 and Windows TLS 1.3"]
 fn live_quic_handshake() {
     let url = Url::parse("https://www.google.com/").unwrap();
-    let mut conn = Connection::connect(&url, 443, Instant::now() + Duration::from_secs(6)).unwrap();
+    let mut conn = Connection::connect(&url, 443, Instant::now() + Duration::from_secs(6),
+        &Default::default(), &Default::default(), &url.origin(), || false).unwrap();
     println!("{} h3, TLS 1.3 AES-{}-GCM", url.host, conn.bits);
     assert!(conn.authenticated);
     let deadline = Instant::now() + Duration::from_secs(3);

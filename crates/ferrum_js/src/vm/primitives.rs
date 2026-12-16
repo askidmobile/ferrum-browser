@@ -91,7 +91,22 @@ impl JsRuntime {
         // Some intrinsics must know newTarget before the first observable
         // operation on the result (e.g. reading a subclass' add/set).
         let mut fallback=self.object_proto;
-        if let ObjectKind::Function(JsFunction::Native{name,..})=self.heap[ctor.0].kind{
+        let mut boxed = None;
+        if let ObjectKind::Function(JsFunction::Native{name,func})=self.heap[ctor.0].kind{
+            // Wrapper constructors convert their argument before reading
+            // newTarget.prototype. Only a direct call to String(symbol)
+            // returns a description; construction uses ordinary ToString.
+            if matches!(name, "Boolean" | "Number" | "String") {
+                fallback = match name {
+                    "String" => self.string_proto,
+                    "Number" => self.number_proto,
+                    _ => self.boolean_proto,
+                };
+                if name == "String" && matches!(args.first(), Some(JsVal::Symbol(_))) {
+                    return Err(self.throw_str("TypeError: Cannot convert a Symbol value to a string"));
+                }
+                boxed = Some(func(self, JsVal::Undefined, args)?);
+            }
             if crate::temporal::constructor_name(name) || matches!(name,"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator"){
                 return self.invoke(ctor,JsVal::Object(target),args,Some(target));
             }
@@ -126,16 +141,15 @@ impl JsRuntime {
                 fallback
             },
         };
-        if let ObjectKind::Function(JsFunction::Native { name, func }) = self.heap[ctor.0].kind {
+        if let Some(primitive) = boxed {
+            return Ok(JsVal::Object(
+                self.alloc_obj(Some(proto), ObjectKind::Boxed(primitive)),
+            ));
+        }
+        if let ObjectKind::Function(JsFunction::Native { name, .. }) = self.heap[ctor.0].kind {
             if ctor != target && name == "Object" {
                 return Ok(JsVal::Object(
                     self.alloc_obj(Some(proto), ObjectKind::Ordinary),
-                ));
-            }
-            if matches!(name, "Boolean" | "Number" | "String") {
-                let primitive = func(self, JsVal::Undefined, args)?;
-                return Ok(JsVal::Object(
-                    self.alloc_obj(Some(proto), ObjectKind::Boxed(primitive)),
                 ));
             }
             if matches!(name, "Symbol" | "BigInt") {

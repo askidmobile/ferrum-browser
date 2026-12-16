@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ferrum · Проверка видео MSE</title>
+<style>
+body{margin:0;background:#13161e;color:#f5f7ff;font:16px "Segoe UI",sans-serif}
+main{padding:18px;text-align:center;box-sizing:border-box;background:#13161e}
+h1{font-size:22px;margin:0 0 12px}
+video{display:block;object-fit:contain;width:100%;height:56vh;background:#07090e}
+main:fullscreen{width:100vw;height:100vh}
+main:fullscreen video{height:66vh}
+p{margin:12px 0;color:#c0ccda}
+button{background:#394251;color:white;padding:9px 16px;font-size:15px;border:1px solid #59667d;border-radius:7px;margin:0 4px}
+button:hover{background:#495a79}
+#expand{background:#9e2843;border-color:#c04a64}
+#quality{font:16px Consolas,monospace;color:#95e6bf}
+footer{margin-top:14px;color:#9faabe;font-size:13px}
+a{color:#b1d9ff}
+</style>
+<main id="player">
+<h1>Проверка MSE · H.264 · 30 кадров/с × __RATE__</h1>
+<video id="clip" muted playsinline></video>
+<p id="status">Подготовка тестовых фрагментов…</p>
+<p id="quality">320×240 ↔ 640×480 · без звука</p>
+<button id="toggle">Пауза / пуск</button>
+<button id="rewind">Назад на 10 с</button>
+<button id="expand">Во весь экран</button>
+<footer>Web Platform Tests · <a href="LICENSE.md" target="_blank" rel="noopener">BSD-3-Clause</a> · __SECONDS__ с видео</footer>
+</main>
+<script>
+"use strict";
+const seconds = __SECONDS__, rate = __RATE__, rolling = __ROLLING__;
+const video = document.getElementById("clip"), player = document.getElementById("player");
+const line = document.getElementById("status"), quality = document.getElementById("quality");
+const toggle = document.getElementById("toggle");
+let source, buffer, clips, sourceURL;
+let appended = 0, removals = 0, cut = 0, changes = 0, waits = 0;
+let started = false, active = false, done = false, manual = false;
+let period = 0, sequence = 0, callbacks = [], posting = Promise.resolve();
+let clock, frameHandle;
+
+function snapshot(reason, error) {
+    const q = video.getVideoPlaybackQuality();
+    const ranges = video.buffered;
+    const data = {
+        seq: sequence++, reason, wall: performance.now(), position: video.currentTime,
+        period, active, manual, rate: video.playbackRate, ready: video.readyState,
+        buffered: ranges.length ? ranges.end(ranges.length - 1) : 0,
+        start: ranges.length ? ranges.start(0) : 0,
+        total: q.totalVideoFrames, dropped: q.droppedVideoFrames,
+        corrupt: q.corruptedVideoFrames || 0, changes, waits, appended, removals,
+        width: video.videoWidth, height: video.videoHeight, frames: callbacks,
+        error: error ? String(error).slice(0, 240) : ""
+    };
+    callbacks = [];
+    posting = posting.then(() => fetch("report", {
+        method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(data)
+    })).then(response => {
+        if (!response.ok) throw Error("HTTP " + response.status);
+    }).catch(err => {
+        line.textContent = "Сбой отправки отчёта · " + err;
+    });
+}
+
+function show() {
+    const q = video.getVideoPlaybackQuality();
+    const label = video.ended ? "Завершено" : video.paused ? "Пауза" :
+        active ? "Воспроизведение" : "Ожидание";
+    line.textContent = label + " · " + video.currentTime.toFixed(2) + " / " + seconds +
+        " с · " + video.videoWidth + "×" + video.videoHeight +
+        " · событий resize " + changes;
+    quality.textContent = "Кадры " + q.totalVideoFrames + " · пропущено " + q.droppedVideoFrames +
+        " · ожиданий " + waits;
+}
+
+function resume() {
+    if (active || done || !started || document.hidden || video.paused ||
+        video.seeking || video.ended || video.readyState < 3) return;
+    active = true;
+    period++;
+    snapshot("playing");
+}
+function interrupt(reason) {
+    if (!active || done) return;
+    active = false;
+    if (reason === "waiting") waits++;
+    snapshot(reason);
+}
+function finish(reason, error) {
+    if (done) return;
+    done = true;
+    active = false;
+    clearInterval(clock);
+    if (frameHandle) video.cancelVideoFrameCallback(frameHandle);
+    toggle.disabled = true;
+    document.getElementById("rewind").disabled = true;
+    if (error) line.textContent = "Ошибка · " + error;
+    else show();
+    snapshot(reason, error);
+    // Presentation feedback can arrive on a later renderer turn.
+    if (!error) setTimeout(() => { show(); snapshot("done"); }, 600);
+}
+function fail(error) { finish("error", error || "MSE"); }
+
+function frame(now, meta) {
+    // The first picture can already be visible long before play(), while
+    // MediaSource is still appending fragments. Never time that poster.
+    if (active && !video.paused && !video.seeking && !video.ended && !document.hidden &&
+        meta.presentedFrames > 1 && meta.mediaTime > 0) {
+        callbacks.push([period, Math.round(now * 1000), Math.round(meta.mediaTime * 1e6),
+            meta.presentedFrames, meta.width, meta.height]);
+        if (callbacks.length >= 400) snapshot("sample");
+    }
+    if (!done) frameHandle = video.requestVideoFrameCallback(frame);
+}
+function play() {
+    if (started) return;
+    started = true;
+    video.playbackRate = rate;
+    snapshot("prepared");
+    video.play().catch(fail);
+}
+function pump() {
+    if (done || !buffer || buffer.updating || source.readyState !== "open") return;
+    try {
+        if (appended === seconds / 2) {
+            source.endOfStream();
+            play();
+            return;
+        }
+        if (rolling && appended >= 6) {
+            play();
+            // Keep enough data to survive slow JS turns. Evict only history.
+            const position = video.currentTime;
+            if (position >= cut + 30) {
+                cut = Math.floor(position) - 12;
+                removals++;
+                buffer.remove(0, cut);
+                return;
+            }
+            if (appended * 2 - position >= 24) return;
+        }
+        buffer.appendBuffer(clips[appended % 2]);
+        appended++;
+    } catch (err) { fail(err); }
+}
+function open(data) {
+    clips = data;
+    source = new MediaSource();
+    source.onsourceopen = () => {
+        if (buffer) return;
+        try {
+            // The two avcC records are H.264 High, levels 1.3 and 3.0.
+            buffer = source.addSourceBuffer('video/mp4; codecs="avc1.64001e"');
+            buffer.mode = "sequence";
+            source.duration = seconds;
+            buffer.onupdateend = pump;
+            buffer.onerror = () => fail("SourceBuffer");
+            pump();
+        } catch (err) { fail(err); }
+    };
+    sourceURL = URL.createObjectURL(source);
+    video.src = sourceURL;
+    frameHandle = video.requestVideoFrameCallback(frame);
+    clock = setInterval(() => {
+        if (started && !done) snapshot("sample");
+    }, 5000);
+}
+video.onplaying = resume;
+video.onwaiting = () => interrupt("waiting");
+video.onpause = () => { if (!video.ended) interrupt("pause"); };
+video.onseeking = () => interrupt("seek");
+video.onseeked = resume;
+video.onresize = () => { changes++; };
+video.ontimeupdate = () => { if (!done) { show(); pump(); } };
+video.onended = () => finish("ended");
+video.onerror = () => fail("MediaError " + (video.error && video.error.code));
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) interrupt("hidden"); else resume();
+});
+toggle.onclick = () => {
+    if (!started || done) return;
+    manual = true;
+    if (video.paused) video.play().catch(fail); else video.pause();
+    show();
+};
+document.getElementById("rewind").onclick = () => {
+    if (!started || done || !video.buffered.length) return;
+    manual = true;
+    video.currentTime = Math.max(video.buffered.start(0), video.currentTime - 10);
+};
+document.getElementById("expand").onclick = () => {
+    if (document.fullscreenElement) document.exitFullscreen(); else player.requestFullscreen();
+};
+function bytes(path) {
+    return fetch(path).then(r => {
+        if (!r.ok) throw Error("HTTP " + r.status);
+        return r.arrayBuffer();
+    });
+}
+Promise.all([bytes("low.mp4"), bytes("high.mp4")]).then(open).catch(fail);
+</script>
+</html>

@@ -292,7 +292,90 @@ struct VideoLayer {
     planes: VideoPlanes,
 }
 
+/// Renderer player IDs are process-local. The window's D3D texture cache is
+/// shared between tabs, so it needs a separate player ID in the high 24 bits.
+/// Keep the original serial in the layer for ordering incoming IPC packets.
+struct PresentedVideo {
+    layer: VideoLayer,
+    player: u64,
+    last_submission: Option<u64>,
+    suspended: bool,
+}
+
+impl PresentedVideo {
+    fn receive(mut layer: VideoLayer, current: Option<&mut Self>) -> Self {
+        let mut last_submission = None;
+        let mut suspended = false;
+        let player = if let Some(current) = current
+            && current.layer.serial() >> 40 == layer.serial() >> 40
+        {
+            let old_serial = current.layer.serial();
+            layer.keep_newest_picture(&mut current.layer);
+            // Publication numbers belong to the player, not its decoder or
+            // texture size. A genuine gap can straddle an ABR transition.
+            last_submission = current.last_submission;
+            suspended = current.suspended && layer.serial() == old_serial;
+            current.player
+        } else {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            // Reserve 0 and the all-ones texture initialization sentinel.
+            NEXT.fetch_add(1, Ordering::Relaxed) % 0x00ff_fffe + 1
+        };
+        Self { layer, player, last_submission, suspended }
+    }
+
+    fn suspend(&mut self) {
+        self.last_submission = None;
+        self.suspended = true;
+    }
+
+    fn display_serial(&self) -> u64 {
+        (self.player << 40) | (self.layer.serial() & ((1 << 40) - 1))
+    }
+
+    /// Discard repeated UI presents of the same texture. Never bridge a
+    /// hidden interval, a CPU fallback or a switch to another source.
+    fn submitted(&mut self, serial: Option<u64>) -> Option<(u64, u64)> {
+        if serial != Some(self.display_serial()) {
+            self.suspend();
+            return None;
+        }
+        if self.suspended {
+            return None;
+        }
+        let current = self.layer.serial();
+        let previous = self.last_submission.replace(current)?;
+        (current > previous.saturating_add(1)).then_some((previous, current))
+    }
+
+    fn as_gpu_overlay(&self, vp: Rect) -> Option<ferrum_platform::GpuVideoOverlay<'_>> {
+        let mut overlay = self.layer.as_gpu_overlay(vp)?;
+        overlay.serial = self.display_serial();
+        Some(overlay)
+    }
+}
+
 impl VideoLayer {
+    fn serial(&self) -> u64 {
+        match &self.planes {
+            VideoPlanes::Owned(frame) => frame.serial,
+            #[cfg(windows)]
+            VideoPlanes::Shm { serial, .. } => *serial,
+        }
+    }
+
+    /// A slow page paint can finish after several direct video packets. Take
+    /// the page's new geometry, but never rewind the same player's pictures.
+    /// A seek publishes a new serial even when the media timestamp goes back.
+    fn keep_newest_picture(&mut self, previous: &mut Self) {
+        let (incoming, shown) = (self.serial(), previous.serial());
+        if incoming >> 40 == shown >> 40 && incoming < shown {
+            // The caller releases displaced SHM leases outside the pipe lock.
+            std::mem::swap(&mut self.planes, &mut previous.planes);
+        }
+    }
+
     /// Translates viewport-local video coordinates into window coordinates and
     /// strictly intersects `clip_rect` with `vp` so a renderer can never paint
     /// video pixels over trusted browser chrome.
@@ -367,6 +450,7 @@ impl VideoLayer {
 
 struct Status {
     title: String,
+    preferences_request: u64,
     url: Url,
     base: Url,
     tls: Option<String>,
@@ -392,6 +476,7 @@ impl Status {
     fn new(tab: &Tab) -> Self {
         Self {
             title: tab.title.chars().take(4096).collect(),
+            preferences_request: tab.preferences_request,
             url: tab.url.clone(),
             base: tab.resolve_base_url.clone(),
             tls: tab.tls_info.clone(),
@@ -424,6 +509,8 @@ struct Cursor {
 struct Work {
     view: View,
     input: VecDeque<Input>,
+    // (document generation, previous and next submitted renderer serials).
+    video_gaps: Vec<(u64, u64, u64)>,
     version: u64,
     serial: u64,
 }
@@ -434,6 +521,7 @@ struct Output {
     video: Option<Option<VideoLayer>>,
     icon: Option<Option<RgbaImage>>,
     pointer: Option<Cursor>,
+    context: Option<ContextReply>,
     inspector: Option<Inspector>,
     opened: VecDeque<(Url, bool)>,
     ack: u64,
@@ -455,6 +543,7 @@ struct State {
     view: View,
     serial: u64,
     input: VecDeque<Input>,
+    video_gaps: Vec<(u64, u64, u64)>,
     spare: Vec<u32>,
     spare_meta: (u64, u32, u32),
     output: Output,
@@ -523,6 +612,7 @@ impl Pipe {
                 serial: 0,
                 view,
                 input: VecDeque::new(),
+                video_gaps: Vec::new(),
                 spare: Vec::new(),
                 spare_meta: (0, 0, 0),
                 output: Output::default(),
@@ -551,6 +641,7 @@ impl Pipe {
         Some(Work {
             view: state.view,
             input: std::mem::take(&mut state.input),
+            video_gaps: std::mem::take(&mut state.video_gaps),
             version: self.interrupt.version(),
             serial: state.serial,
         })
@@ -593,6 +684,7 @@ impl Pipe {
             Some(Work {
                 view: state.view,
                 input: std::mem::take(&mut state.input),
+                video_gaps: std::mem::take(&mut state.video_gaps),
                 version: self.interrupt.version(),
                 serial: state.serial,
             })
@@ -630,7 +722,7 @@ pub(super) struct Client {
     pipe: Arc<Pipe>,
     thread: Option<JoinHandle<()>>,
     frame: Option<Frame>,
-    video: Option<VideoLayer>,
+    video: Option<PresentedVideo>,
     video_dirty: bool,
     pending_dirty_rows: Option<(u32, u32)>,
     pointer: Option<Cursor>,
@@ -672,6 +764,7 @@ impl Client {
             let mut state = self.pipe.lock();
             self.pipe.interrupt.cancel();
             state.input.clear();
+            state.video_gaps.clear();
             state.input.push_back(Input::Task(command));
             state.serial = state.serial.wrapping_add(1);
             let old_out = std::mem::take(&mut state.output);
@@ -890,27 +983,18 @@ impl Client {
                 return TabAction::TitleOrUrlChanged;
             }
         }
-        let mut out = {
+        let (mut out, video_visible) = {
             let mut state = self.pipe.lock();
             if !state.closed {
                 let now = Instant::now();
-                let interval = if tab.is_loading() {
-                    12
-                } else if self.busy {
-                    16
-                } else if state.view.visible {
-                    100
-                } else {
-                    250
-                };
-                let need_tick = now.duration_since(self.last_tick) >= Duration::from_millis(interval);
-                if need_tick {
+                let interval = tick_interval(tab.is_loading(), self.busy, state.view.visible);
+                if let Some(next) = advance_tick(self.last_tick, now, interval) {
                     state.tick = true;
-                    self.last_tick = now;
+                    self.last_tick = next;
                     self.pipe.wake.notify_one();
                 }
             }
-            std::mem::take(&mut state.output)
+            (std::mem::take(&mut state.output), state.view.visible && state.view.gpu_video)
         };
         self.ack = self.ack.max(out.ack);
         self.opened.append(&mut out.opened);
@@ -918,6 +1002,13 @@ impl Client {
         if let Some(status) = out.status {
             let navigated = tab.nav_generation != status.generation
                 || (tab.url != status.url && tab.url.origin() != status.url.origin());
+            // A counter survives merged frame updates; it cannot replay a
+            // forgotten click when the tab is restored or another page loads.
+            if status.preferences_request != tab.preferences_request {
+                tab.preferences_request = status.preferences_request;
+                tab.preferences_pending = !navigated && status.url.scheme == "about"
+                    && status.url.opaque.as_deref() == Some("settings");
+            }
             change = navigated || tab.title != status.title || tab.url != status.url;
             tab.needs_repaint |= change
                 || status.loading != tab.is_loading()
@@ -965,6 +1056,9 @@ impl Client {
         if let Some(cursor) = out.pointer {
             self.pointer = Some(cursor);
         }
+        if out.context.is_some() {
+            tab.context_reply = out.context;
+        }
         if let Some(inspector) = out.inspector {
             self.inspector = inspector;
             tab.needs_repaint = true;
@@ -996,7 +1090,7 @@ impl Client {
         if let Some(video_opt) = out.video {
             match video_opt {
                 Some(layer) => {
-                    self.video = Some(layer);
+                    self.video = Some(PresentedVideo::receive(layer, self.video.as_mut()));
                     self.video_dirty = true;
                 }
                 None => {
@@ -1006,6 +1100,9 @@ impl Client {
                     self.video_dirty = false;
                 }
             }
+        }
+        if !video_visible && let Some(video) = &mut self.video {
+            video.suspend();
         }
         if change {
             TabAction::TitleOrUrlChanged
@@ -1021,8 +1118,28 @@ impl Client {
                 || self.video_dirty
                 || state.output.frame.is_some()
                 || state.output.video.is_some()
+                || state.output.context.is_some()
                 || !state.output.opened.is_empty())
     }
+}
+
+fn tick_interval(loading: bool, busy: bool, visible: bool) -> Duration {
+    if loading {
+        Duration::from_millis(12)
+    } else if busy && visible {
+        Duration::from_nanos(1_000_000_000 / 60)
+    } else if busy || visible {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
+fn advance_tick(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let elapsed = now.saturating_duration_since(last);
+    // Account for normal scheduling jitter without accumulating drift, and
+    // discard missed deadlines after a slow frame instead of bursting ticks.
+    (elapsed >= interval).then(|| if elapsed < interval * 2 { last + interval } else { now })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -1040,6 +1157,11 @@ struct PaintSig {
 
 fn paint_sig(tab: &Tab, view: View) -> PaintSig {
     let mut elem_hash = tab.elem_scroll_y.len() as u64;
+    for (&id, &v) in &tab.elem_scroll_x {
+        let key = (id.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (v.to_bits() as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        elem_hash ^= key.rotate_left(((id.0 + 17) & 63) as u32);
+    }
     for (&id, &v) in &tab.elem_scroll_y {
         let k = (id.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (v.to_bits() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1098,9 +1220,9 @@ struct Renderer {
     last_overlay_geom: Option<(Rect, Rect)>,
     last_overlay_serial: Option<u64>,
     had_video_overlay: bool,
-    /// `(player_id, dst_rect, clip_rect, serial)` for the decoupled GPU video pump.
+    /// `(player_id, dst_rect, clip_rect)` for the decoupled GPU video pump.
     #[cfg(windows)]
-    video_target: Option<(u64, Rect, Rect, u64)>,
+    video_target: Option<(u64, Rect, Rect)>,
     last_scroll_input: Option<Instant>,
 }
 impl Renderer {
@@ -1171,6 +1293,7 @@ impl Renderer {
         let Work {
             view,
             input,
+            video_gaps,
             version,
             serial,
         } = work;
@@ -1193,6 +1316,15 @@ impl Renderer {
         let mut pointer = None;
         let mut opened = VecDeque::new();
         let tab = &mut self.tab;
+        // Delivery can race a hide or a fallback. These are gaps already
+        // confirmed while visible, so retain them for the same document.
+        if !video_gaps.is_empty() && let Some(js) = &mut tab.js {
+            for (generation, previous, current) in video_gaps {
+                if generation == tab.nav_generation {
+                    js.note_video_submission_gap(previous, current);
+                }
+            }
+        }
         let old = (
             tab.nav_generation,
             tab.is_loading(),
@@ -1323,33 +1455,18 @@ impl Renderer {
                 if let Some(js) = &mut tab.js {
                     js.record_paint();
                 }
+                #[cfg(windows)]
+                {
+                    self.video_target = Some((ov.frame.serial >> 40, ov.dst_rect, ov.clip_rect));
+                }
                 if self.last_overlay_serial != Some(ov.frame.serial) || !self.had_video_overlay {
                     self.last_overlay_serial = Some(ov.frame.serial);
                     self.had_video_overlay = true;
-                    #[cfg(windows)]
-                    {
-                        self.video_target = Some((
-                            ov.frame.serial >> 40,
-                            ov.dst_rect,
-                            ov.clip_rect,
-                            ov.frame.serial,
-                        ));
-                    }
                     video_update = Some(Some(VideoLayer {
                         dst_rect: ov.dst_rect,
                         clip_rect: ov.clip_rect,
                         planes: VideoPlanes::Owned(ov.frame),
                     }));
-                } else {
-                    #[cfg(windows)]
-                    {
-                        self.video_target = Some((
-                            ov.frame.serial >> 40,
-                            ov.dst_rect,
-                            ov.clip_rect,
-                            ov.frame.serial,
-                        ));
-                    }
                 }
             } else {
                 if pre_geom != self.last_overlay_geom {
@@ -1455,7 +1572,6 @@ impl Renderer {
                                     ov.frame.serial >> 40,
                                     ov.dst_rect,
                                     ov.clip_rect,
-                                    ov.frame.serial,
                                 ));
                             }
                             video_update = Some(Some(VideoLayer {
@@ -1504,6 +1620,7 @@ impl Renderer {
                 || frame.is_some()
                 || favicon.is_some();
         let status = report.then(|| Status::new(tab));
+        let context = tab.context_reply.take().filter(|_| old.0 == tab.nav_generation);
         let inspector = view
             .panel
             .filter(|_| report && view.visible)
@@ -1521,6 +1638,7 @@ impl Renderer {
                 out.frame = None;
                 out.video = Some(None);
                 out.pointer = None;
+                out.context = None;
                 out.inspector = None;
                 self.last_overlay_geom = None;
                 self.last_overlay_serial = None;
@@ -1533,6 +1651,7 @@ impl Renderer {
             let interesting = status.is_some()
                 || favicon.is_some()
                 || pointer.is_some()
+                || context.is_some()
                 || inspector.is_some()
                 || !opened.is_empty()
                 || frame.is_some()
@@ -1545,6 +1664,9 @@ impl Renderer {
             }
             if pointer.is_some() {
                 out.pointer = pointer;
+            }
+            if context.is_some() {
+                out.context = context;
             }
             if inspector.is_some() {
                 out.inspector = inspector;
@@ -1664,6 +1786,23 @@ impl Tab {
             .as_ref()?
             .as_gpu_overlay(vp)
     }
+
+    /// Piggyback only detected losses on a normal renderer turn. No IPC or
+    /// acknowledgement is awaited by the native presentation thread.
+    pub(crate) fn note_video_submission(&mut self, serial: Option<u64>) {
+        let Some(worker) = &mut self.worker else { return };
+        let Some(video) = &mut worker.video else { return };
+        let Some((previous, current)) = video.submitted(serial) else { return };
+        let mut state = worker.pipe.lock();
+        if !state.closed && state.view.visible && state.view.gpu_video
+            && state.video_gaps.len() < MAX_INPUT
+        {
+            state.video_gaps.push((self.nav_generation, previous, current));
+            state.tick = true;
+            worker.pipe.wake.notify_one();
+        }
+    }
+
     pub(crate) fn take_video_overlay_dirty(&mut self) -> bool {
         self.worker
             .as_mut()
@@ -1761,6 +1900,15 @@ impl Tab {
     }
     pub(crate) fn worker_active(&self) -> bool {
         self.worker.as_ref().is_some_and(|w| w.active())
+    }
+    pub(crate) fn time_until_tick(&self, now: Instant) -> Option<Duration> {
+        let client = self.worker.as_ref()?;
+        let state = client.pipe.lock();
+        if state.closed {
+            return None;
+        }
+        let interval = tick_interval(self.is_loading(), client.busy, state.view.visible);
+        Some(interval.saturating_sub(now.saturating_duration_since(client.last_tick)))
     }
     pub(crate) fn opened_by_page(&mut self) -> VecDeque<(Url, bool)> {
         self.worker
@@ -1914,6 +2062,22 @@ mod frame_present_tests {
     use super::*;
 
     #[test]
+    fn early_input_wakeups_do_not_miss_the_next_animation_deadline() {
+        let start = Instant::now();
+        let period = tick_interval(false, true, true);
+        let early = start + Duration::from_millis(14);
+        assert_eq!(advance_tick(start, early, period), None);
+        let remaining = period.saturating_sub(early.duration_since(start));
+        assert!(remaining > Duration::ZERO && remaining < Duration::from_millis(3));
+        let late = start + period + Duration::from_micros(410);
+        assert_eq!(advance_tick(start, late, period), Some(start + period));
+        let stalled = start + Duration::from_millis(240);
+        assert_eq!(advance_tick(start, stalled, period), Some(stalled));
+        assert!(tick_interval(false, false, true) >= Duration::from_millis(100));
+        assert!(tick_interval(false, true, false) > period);
+    }
+
+    #[test]
     fn frame_present_anchors_top_left_without_black_top_gap_on_devtools_resize() {
         let (old_w, old_h) = (200u32, 120u32);
         let mut pixels = vec![0u32; (old_w * old_h) as usize];
@@ -1954,8 +2118,7 @@ mod frame_present_tests {
         assert_eq!(dst2.pixels[20 * 260 + 239], 0xFF00_00C7);
     }
 
-    #[test]
-    fn video_overlay_clip_cannot_escape_webpage_viewport() {
+    fn video_layer(serial: u64) -> VideoLayer {
         let nv12 = ferrum_platform::Nv12Frame {
             width: 64,
             height: 32,
@@ -1964,10 +2127,10 @@ mod frame_present_tests {
             uv_offset: 64 * 32,
             bt709: true,
             full_range: false,
-            serial: 7,
+            serial,
             data: Arc::from(vec![128u8; 64 * 48]),
         };
-        let layer = VideoLayer {
+        VideoLayer {
             dst_rect: Rect {
                 x: -50.0,
                 y: -40.0,
@@ -1981,7 +2144,142 @@ mod frame_present_tests {
                 height: 600.0,
             },
             planes: VideoPlanes::Owned(nv12),
+        }
+    }
+
+    #[test]
+    fn gpu_texture_identity_is_stable_per_picture_and_distinct_across_renderers() {
+        let vp = Rect { x: 0., y: 32., width: 640., height: 360. };
+        let serial = |v: &PresentedVideo| v.as_gpu_overlay(vp).unwrap().serial;
+        let local = 1u64 << 40;
+        let mut a = PresentedVideo::receive(video_layer(local | 1), None);
+        let b = PresentedVideo::receive(video_layer(local | 1), None);
+        let first = serial(&a);
+        assert_ne!(first, serial(&b));
+        assert_eq!(first, serial(&a));
+        a = PresentedVideo::receive(video_layer(local | 1), Some(&mut a));
+        assert_eq!(first, serial(&a));
+        a = PresentedVideo::receive(video_layer(local | 2), Some(&mut a));
+        assert_eq!(first + 1, serial(&a));
+        a = PresentedVideo::receive(video_layer(local | 1), Some(&mut a));
+        assert_eq!(first + 1, serial(&a));
+        a = PresentedVideo::receive(video_layer((2 << 40) | 1), Some(&mut a));
+        assert_ne!(first, serial(&a));
+        assert_ne!(serial(&b), serial(&a));
+    }
+
+    #[test]
+    fn video_feedback_ignores_repaints_visibility_changes_and_new_streams() {
+        let player = 7u64 << 40;
+        let mut video = PresentedVideo::receive(video_layer(player | 1), None);
+        let submit = |video: &mut PresentedVideo| video.submitted(Some(video.display_serial()));
+        assert_eq!(submit(&mut video), None);
+        assert_eq!(submit(&mut video), None);
+        video = PresentedVideo::receive(video_layer(player | 4), Some(&mut video));
+        assert_eq!(submit(&mut video), Some((player | 1, player | 4)));
+        video = PresentedVideo::receive(video_layer(player | 2), Some(&mut video));
+        assert_eq!(submit(&mut video), None, "stale UI repaint");
+        video.suspend();
+        assert_eq!(submit(&mut video), None);
+        video = PresentedVideo::receive(video_layer(player | 130), Some(&mut video));
+        assert_eq!(submit(&mut video), None, "background playback");
+        video = PresentedVideo::receive(video_layer(player | 132), Some(&mut video));
+        assert_eq!(submit(&mut video), Some((player | 130, player | 132)));
+        assert_eq!(video.submitted(None), None, "CPU fallback");
+        video = PresentedVideo::receive(video_layer(player | 200), Some(&mut video));
+        assert_eq!(submit(&mut video), None);
+        let mut switched = video_layer(player | 201);
+        match &mut switched.planes {
+            VideoPlanes::Owned(frame) => frame.width = 32,
+            #[cfg(windows)]
+            VideoPlanes::Shm { .. } => unreachable!(),
+        }
+        video = PresentedVideo::receive(switched, Some(&mut video));
+        assert_eq!(submit(&mut video), None, "seamless ABR switch");
+        video = PresentedVideo::receive(video_layer(player | 251), Some(&mut video));
+        assert_eq!(
+            submit(&mut video),
+            Some((player | 201, player | 251)),
+            "the 49 missing submissions span a resolution change"
+        );
+        video = PresentedVideo::receive(video_layer((9 << 40) | 500), Some(&mut video));
+        assert_eq!(submit(&mut video), None, "different player");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn video_submission_gaps_travel_with_their_document_generation() {
+        use ferrum_platform::ipc::Wire;
+        let work = Work {
+            version: 11,
+            serial: 56,
+            input: VecDeque::new(),
+            video_gaps: vec![(7, (1 << 40) | 10, (1 << 40) | 13)],
+            view: View {
+                w: 640, h: 480, visible: true, focused: true,
+                dark: false, caret: false, panel: None, gpu_video: true,
+            },
         };
+        let decoded = Work::decode(&work.encode().unwrap()).unwrap();
+        assert_eq!(decoded.version, work.version);
+        assert_eq!(decoded.video_gaps, work.video_gaps);
+    }
+
+    #[test]
+    fn a_slow_page_paint_cannot_rewind_video_but_can_move_or_replace_it() {
+        let player = 3u64 << 40;
+        let mut shown = video_layer(player | 42);
+        let mut paint = video_layer(player | 40);
+        paint.dst_rect.y = 128.;
+        paint.keep_newest_picture(&mut shown);
+        assert_eq!(paint.serial(), player | 42);
+        assert_eq!(paint.dst_rect.y, 128.);
+        assert_eq!(shown.serial(), player | 40);
+
+        // A backward seek still has a newer serial. A new source has a
+        // distinct player prefix and may start with a lower serial.
+        let mut seek = video_layer(player | 43);
+        seek.keep_newest_picture(&mut paint);
+        assert_eq!(seek.serial(), player | 43);
+        let mut replacement = video_layer((1 << 40) | 1);
+        replacement.keep_newest_picture(&mut seek);
+        assert_eq!(replacement.serial(), (1 << 40) | 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn merging_page_and_direct_video_updates_releases_each_displaced_layer() {
+        let tab = Tab::empty(
+            1,
+            Url::parse("about:blank").unwrap(),
+            HttpClient::new(),
+            &BrowserStorage::in_memory(),
+            640.,
+            360.,
+        );
+        let player = 2u64 << 40;
+        let update = |generation: u64, frame: Option<u64>| {
+            let mut status = Status::new(&tab);
+            status.generation = generation;
+            Output {
+                status: Some(status),
+                video: Some(frame.map(|n| video_layer(player | n))),
+                ..Output::default()
+            }
+        };
+        let mut pending = update(1, Some(8));
+        let (_, displaced) = pending.merge(update(1, Some(5)));
+        assert_eq!(displaced.flatten().unwrap().serial(), player | 5);
+        let (_, displaced) = pending.merge(update(2, Some(1)));
+        assert_eq!(displaced.flatten().unwrap().serial(), player | 8);
+        let (_, displaced) = pending.merge(update(2, None));
+        assert_eq!(displaced.flatten().unwrap().serial(), player | 1);
+        assert!(matches!(pending.video, Some(None)));
+    }
+
+    #[test]
+    fn video_overlay_clip_cannot_escape_webpage_viewport() {
+        let layer = video_layer(7);
         let vp = Rect {
             x: 0.0,
             y: 80.0,

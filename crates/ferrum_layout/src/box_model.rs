@@ -4,6 +4,46 @@ use ferrum_css::ComputedStyle;
 use ferrum_html::NodeId;
 use std::collections::HashMap;
 
+/// Borrow per-element scroll positions in CSS pixels. Existing Y-only
+/// clients can pass their map directly. A horizontal map is only consulted
+/// when at least one element has a non-zero horizontal offset.
+pub trait ElementScroll {
+    fn vertical(&self) -> &HashMap<NodeId, f32>;
+    fn horizontal(&self) -> Option<&HashMap<NodeId, f32>> { None }
+}
+
+impl ElementScroll for HashMap<NodeId, f32> {
+    fn vertical(&self) -> &HashMap<NodeId, f32> { self }
+}
+
+#[derive(Clone, Copy)]
+pub struct ScrollAxes<'a> {
+    pub x: &'a HashMap<NodeId, f32>,
+    pub y: &'a HashMap<NodeId, f32>,
+}
+
+impl ElementScroll for ScrollAxes<'_> {
+    fn vertical(&self) -> &HashMap<NodeId, f32> { self.y }
+    fn horizontal(&self) -> Option<&HashMap<NodeId, f32>> {
+        (!self.x.is_empty()).then_some(self.x)
+    }
+}
+
+/// CSS-pixel limits of the area contributing to scroll overflow. A
+/// right-to-left scroller can expose content left of its client origin.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollExtent {
+    pub left: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl From<Rect> for ScrollExtent {
+    fn from(rect: Rect) -> Self {
+        Self { left: rect.x, right: rect.right(), bottom: rect.bottom() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -110,6 +150,9 @@ pub struct LayoutNode {
     /// offset stays valid when this subtree is moved into an outer line.
     pub(crate) last_baseline: Option<f32>,
     pub(crate) natural_height: Option<f32>,
+    /// End of the laid-out tracks relative to the content origin, including
+    /// empty tracks. Relative offsets survive subtree translation.
+    pub(crate) grid_extent: [f32; 2],
     /// Flex and grid items establish a block formatting context even when
     /// their computed `overflow` is visible (CSS Flexbox §4 / Grid §6).
     pub(crate) bfc_item: bool,
@@ -129,7 +172,93 @@ impl LayoutNode {
             text_bounds: None,
             last_baseline: None,
             natural_height: None,
+            grid_extent: [0.; 2],
             bfc_item: false,
+        }
+    }
+
+    /// CSS Grid §5.3. The grid itself contributes to scrollable overflow,
+    /// including trailing padding when the grid is a scroll container.
+    pub fn grid_overflow_end(&self) -> Option<(f32, f32)> {
+        use ferrum_css::Display;
+        if !matches!(self.style.display, Display::Grid | Display::InlineGrid) {
+            return None;
+        }
+        let scroll = self.style.overflow_hidden || self.style.overflow_y_scrollable;
+        let [w, h] = self.grid_extent;
+        let (content, pad) = (self.dims.content, self.dims.padding);
+        Some((
+            content.x + w + if scroll { pad.right } else { 0. },
+            content.y + h + if scroll { pad.bottom } else { 0. },
+        ))
+    }
+
+    /// CSSOM and native scroll gestures use the same padding-box origin.
+    /// The caller supplies each child's propagated overflow, either while
+    /// walking the whole document or just the visible scroll subtree.
+    pub fn scroll_content_extent(&self, mut child_extent: impl FnMut(&Self) -> ScrollExtent) -> ScrollExtent {
+        use ferrum_css::{Position, style::Overflow};
+        let client = self.dims.padding_box();
+        let mut left = client.x;
+        let mut right = client.right();
+        let mut bottom = client.bottom();
+        let trailing = self.style.overflow_hidden
+            && matches!(self.style.overflow_x, Overflow::Auto | Overflow::Scroll | Overflow::Hidden);
+        let left_pad = if trailing { self.dims.padding.left } else { 0. };
+        let right_pad = if trailing { self.dims.padding.right } else { 0. };
+        if let Some((x, y)) = self.grid_overflow_end() {
+            right = right.max(x);
+            bottom = bottom.max(y);
+        }
+        for run in &self.text_runs {
+            left = left.min(run.rect.x - left_pad);
+            right = right.max(run.rect.right() + right_pad);
+            bottom = bottom.max(run.rect.bottom());
+        }
+        for child in &self.children {
+            let extent = child_extent(child);
+            if child.is_fixed {
+                continue;
+            }
+            left = left.min(extent.left);
+            right = right.max(extent.right);
+            bottom = bottom.max(extent.bottom);
+            // An absolute inset:0 overlay already covers the padding box.
+            // Only in-flow items need trailing space beyond their own edge.
+            if (left_pad > 0. || right_pad > 0.) && child.style.position != Position::Absolute {
+                let border = child.dims.border_box();
+                left = left.min(border.x - left_pad);
+                right = right.max(border.right() + right_pad);
+            }
+        }
+        ScrollExtent { left, right, bottom }
+    }
+
+    /// Signed distance from the initial origin. Reversed flex rows also
+    /// overflow toward the left. Never invent a range on an empty side.
+    pub fn horizontal_scroll_limit(&self, extent: ScrollExtent) -> f32 {
+        use ferrum_css::{Display, FlexDirection};
+        let client = self.dims.padding_box();
+        let reverse = matches!(self.style.display, Display::Flex | Display::InlineFlex)
+            && self.style.flex_direction == FlexDirection::RowReverse;
+        if self.style.direction_rtl ^ reverse && extent.left < client.x - 0.01 {
+            extent.left - client.x
+        } else {
+            (extent.right - client.right()).max(0.)
+        }
+    }
+
+    /// Each child contributes its border box to the parent. Only the
+    /// unmasked axes can contribute overflow outside that border.
+    pub fn propagated_scroll_extent(&self, extent: ScrollExtent) -> ScrollExtent {
+        use ferrum_css::style::Overflow;
+        let border = self.dims.border_box();
+        let clip_x = self.style.overflow_hidden && self.style.overflow_x != Overflow::Visible;
+        let clip_y = self.style.overflow_hidden && self.style.overflow_y != Overflow::Visible;
+        ScrollExtent {
+            left: if clip_x { border.x } else { extent.left.min(border.x) },
+            right: if clip_x { border.right() } else { extent.right.max(border.right()) },
+            bottom: if clip_y { border.bottom() } else { extent.bottom.max(border.bottom()) },
         }
     }
 

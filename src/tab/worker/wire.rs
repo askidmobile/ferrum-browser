@@ -153,11 +153,14 @@ wire_enum!(Input{0=>Task(command),1=>Move(view,x,y,mods),2=>Wheel(view,x,y,dx,dy
 wire_fields!(Work {
     view,
     input,
+    video_gaps,
     version,
     serial
 });
+wire_fields!(ContextReply { serial, allowed, node, link });
 wire_fields!(Status {
     title,
+    preferences_request,
     url,
     base,
     tls,
@@ -186,6 +189,8 @@ wire_fields!(NetLogEntry {
     from_cache,
     content_type,
     size_bytes,
+    encoded_body_size,
+    transfer_size,
     duration_ms
 });
 wire_fields!(Inspector {
@@ -283,6 +288,7 @@ pub(super) struct Update {
     pub request_video_shm_bytes: u32,
     icon: Option<Option<Icon>>,
     pointer: Option<Cursor>,
+    pub context: Option<ContextReply>,
     inspector: Option<Inspector>,
     pub opened: VecDeque<(Url, bool)>,
     pub ack: u64,
@@ -296,6 +302,7 @@ wire_fields!(Update {
     request_video_shm_bytes,
     icon,
     pointer,
+    context,
     inspector,
     opened,
     ack
@@ -331,6 +338,7 @@ impl Update {
                 request_video_shm_bytes,
                 icon,
                 pointer: out.pointer,
+                context: out.context,
                 inspector: out.inspector,
                 opened: out.opened,
                 ack: out.ack,
@@ -389,6 +397,7 @@ impl Update {
             video: None,
             icon,
             pointer: self.pointer,
+            context: self.context,
             inspector: self.inspector,
             opened: self.opened,
             ack: self.ack,
@@ -410,6 +419,7 @@ impl Output {
                 spare_video = self.video.replace(None);
                 self.inspector = None;
                 self.pointer = None;
+                self.context = None;
                 self.icon = None;
             }
             self.status = Some(status);
@@ -427,9 +437,14 @@ impl Output {
             }
             self.frame = Some(incoming);
         }
-        if let Some(video) = other.video.take() {
+        if let Some(mut video) = other.video.take() {
+            if let (Some(next), Some(Some(current))) = (&mut video, &mut self.video) {
+                next.keep_newest_picture(current);
+            }
             let displaced = self.video.replace(video);
-            if displaced.is_some() {
+            // A navigation above may already have displaced a real SHM layer,
+            // leaving Some(None) here. Never drop that lease under the pipe lock.
+            if spare_video.is_none() {
                 spare_video = displaced;
             }
         }
@@ -438,6 +453,9 @@ impl Output {
         }
         if other.pointer.is_some() {
             self.pointer = other.pointer;
+        }
+        if other.context.is_some() {
+            self.context = other.context;
         }
         if other.inspector.is_some() {
             self.inspector = other.inspector;

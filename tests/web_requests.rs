@@ -35,6 +35,645 @@ fn eval(rt: &mut JsRuntime, expr: &str) -> String {
     rt.val_to_string(&val)
 }
 #[test]
+fn resource_timing_distinguishes_fresh_hits_and_revalidation() {
+    let (base, peer) = server(2, |req| {
+        if req.to_ascii_lowercase().contains("if-none-match: \"one\"") {
+            thread::sleep(Duration::from_millis(24));
+            response("304 Not Modified", "ETag: \"one\"\r\nCache-Control: max-age=600\r\n", "")
+        } else {
+            response("200 OK", "ETag: \"one\"\r\nCache-Control: max-age=600\r\n", "abc")
+        }
+    });
+    let mut rt = runtime(&base);
+    eval(&mut rt, r#"
+        function read(){let x=new XMLHttpRequest();x.open('GET','/a',false);x.send()}
+        read();read();fetch('/a',{cache:'no-cache'}).then(r=>r.text());
+    "#);
+    wait(&mut rt);
+    assert_eq!(eval(&mut rt, r#"
+        var a=performance.getEntriesByType('resource');
+        [a.length,a[0].transferSize,a[1].transferSize,a[2].transferSize,
+         a[1].fetchStart===a[1].domainLookupStart,a[1].fetchStart===a[1].connectEnd,
+         a[1].requestStart>=a[1].fetchStart,a[1].responseStart>=a[1].requestStart,
+         a[2].responseStart-a[2].requestStart>=20,a[2].responseStatus,
+         a[2].encodedBodySize,a[2].decodedBodySize,a[2].responseEnd>=a[2].responseStart].join('/')
+    "#), "3/303/0/300/true/true/true/true/true/200/3/3/true");
+    peer.join().unwrap();
+}
+
+#[test]
+fn resource_timing_hides_other_origins_including_redirects_back_to_the_page() {
+    use std::sync::{Arc, OnceLock};
+    let destination = Arc::new(OnceLock::<String>::new());
+    let other = destination.clone();
+    let (base, origin) = server(2, move |req| {
+        if req.starts_with("GET /out ") {
+            response("302 Found", &format!("Location: {}/back\r\n", other.get().unwrap()), "")
+        } else {
+            response("200 OK", "Content-Type: text/plain\r\n", "ok")
+        }
+    });
+    let home = base.clone();
+    let (cross, remote) = server(3, move |req| {
+        if req.starts_with("GET /back ") {
+            response("302 Found", &format!("Location: {home}/final\r\nAccess-Control-Allow-Origin: *\r\n"), "")
+        } else {
+            response("200 OK", "Access-Control-Allow-Origin: *\r\n", "other")
+        }
+    });
+    destination.set(cross.clone()).unwrap();
+    let mut rt = runtime(&base);
+    eval(&mut rt, &format!(r#"
+        fetch('/out');fetch('{cross}/cors');fetch('{cross}/opaque',{{mode:'no-cors'}});
+    "#));
+    wait(&mut rt);
+    assert_eq!(eval(&mut rt, r#"
+        var a=performance.getEntriesByType('resource');
+        [a.length,a.every(e=>e.responseEnd>=e.fetchStart && e.nextHopProtocol===''
+          && ['redirectStart','redirectEnd','domainLookupStart','domainLookupEnd',
+              'connectStart','secureConnectionStart','connectEnd','requestStart','responseStart',
+              'transferSize','encodedBodySize','decodedBodySize','responseStatus'].every(k=>e[k]===0))].join('/')
+    "#), "3/true");
+    origin.join().unwrap();
+    remote.join().unwrap();
+}
+
+#[test]
+fn timing_allow_origin_does_not_expose_headers_or_override_cors_and_opaque_filters() {
+    let (remote, peer) = server(6, |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap();
+        let (status, fields) = match path {
+            "/exact" => (
+                "200 OK",
+                "Timing-Allow-Origin: http://wrong.example\r\ntImInG-AlLoW-oRiGiN: http://elsewhere.example, http://page.example:8080\r\n",
+            ),
+            "/wildcard" | "/opaque" => ("200 OK", "Timing-Allow-Origin: *\r\n"),
+            "/wrong" => ("200 OK", "Timing-Allow-Origin: http://page.example\r\n"),
+            "/manual" => (
+                "302 Found",
+                "Timing-Allow-Origin: *\r\nLocation: /never\r\n",
+            ),
+            "/no-cors-permission" => {
+                return response("200 OK", "Timing-Allow-Origin: *\r\n", "private");
+            }
+            _ => panic!("unexpected request {path}"),
+        };
+        response(
+            status,
+            &format!(
+                "Access-Control-Allow-Origin: http://page.example:8080\r\nAccess-Control-Allow-Credentials: true\r\nX-Private: hidden\r\n{fields}"
+            ),
+            "abc",
+        )
+    });
+    let mut rt = runtime("http://page.example:8080/path");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        var target='{remote}', hidden=true, rejected=false, opaque='', manual='';
+        for(const path of ['/exact','/wildcard','/wrong']) {{
+            fetch(target+path,{{credentials:'include'}}).then(r=>{{
+                if (r.headers.has('timing-allow-origin') || r.headers.has('x-private')) hidden=false;
+                return r.text()
+            }})
+        }}
+        fetch(target+'/opaque',{{mode:'no-cors'}}).then(async r=>{{
+            opaque=[r.type,r.status,r.url,r.body===null,await r.text()].join('|')
+        }});
+        fetch(target+'/manual',{{redirect:'manual'}}).then(r=>manual=[r.type,r.status,r.headers.has('location')].join('|'));
+        fetch(target+'/no-cors-permission').catch(e=>rejected=e instanceof TypeError)
+    "#
+        ),
+    );
+    wait(&mut rt);
+    peer.join().unwrap();
+    assert_eq!(
+        eval(&mut rt, "[hidden,rejected,opaque,manual].join('/')"),
+        "true/true/opaque|0||true|/opaqueredirect|0|false"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        function resource(path) {return performance.getEntriesByName(target+path)[0]}
+        function exposed(e) {return e.nextHopProtocol==='http/1.1' && e.requestStart>0
+           && e.responseStart>=e.requestStart && e.responseEnd>=e.responseStart}
+        function hiddenBody(e) {return e.responseStatus===0 && e.transferSize===0 &&
+            e.encodedBodySize===0 && e.decodedBodySize===0 && e.deliveryType===''}
+        var o=resource('/opaque');
+        [['/exact','/wildcard'].every(path=>{
+            let e=resource(path);return exposed(e) && e.responseStatus===200 &&
+              e.encodedBodySize===3 && e.decodedBodySize===3 && e.transferSize===303
+        }),exposed(o),hiddenBody(o),['/manual','/wrong'].every(path=>{
+            let e=resource(path);return hiddenBody(e) && e.nextHopProtocol==='' &&
+              e.requestStart===0 && e.responseStart===0 && e.connectStart===0
+        })].join('/')
+    "#
+        ),
+        "true/true/true/true"
+    );
+}
+
+#[test]
+fn timing_allow_origin_checks_the_entire_redirect_chain_and_serialized_request_origin() {
+    let (last, last_peer) = server(4, |req| {
+        let permission = match req.split_ascii_whitespace().nth(1).unwrap() {
+            "/ok" => "Timing-Allow-Origin: null\r\n",
+            "/denied-first" => "Timing-Allow-Origin: *\r\n",
+            "/wrong-final" => "Timing-Allow-Origin: http://page.example\r\n",
+            "/denied-final" => "",
+            other => panic!("unexpected destination {other}"),
+        };
+        response("200 OK", permission, "secret")
+    });
+    let (first, first_peer) = server(4, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap();
+        let permission = if path == "/denied-first" {
+            ""
+        } else {
+            "Timing-Allow-Origin: http://page.example\r\n"
+        };
+        response(
+            "302 Found",
+            &format!("Location: {last}{path}\r\n{permission}"),
+            "",
+        )
+    });
+    let mut rt = runtime("http://page.example/");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        var target='{first}', paths=['/ok','/denied-first','/wrong-final','/denied-final'];
+        for (const path of paths) fetch(target+path,{{mode:'no-cors'}})
+    "#
+        ),
+    );
+    wait(&mut rt);
+    first_peer.join().unwrap();
+    last_peer.join().unwrap();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var entries=paths.map(path=>performance.getEntriesByName(target+path)[0]);
+        var e=entries[0];
+        [entries.length,e.redirectStart===e.startTime,e.redirectEnd>e.redirectStart,
+          e.fetchStart===e.redirectEnd,e.requestStart>=e.fetchStart,e.responseStart>=e.requestStart,
+          e.nextHopProtocol,e.responseStatus,e.decodedBodySize,
+          entries.slice(1).every(r=>r.redirectStart===0 && r.redirectEnd===0
+            && r.startTime===r.fetchStart && r.requestStart===0 && r.responseStart===0
+            && r.nextHopProtocol==='' && r.transferSize===0)].join('/')
+    "#
+        ),
+        "4/true/true/true/true/true/http/1.1/0/0/true"
+    );
+}
+
+#[test]
+fn timing_allow_origin_uses_document_origin_when_redirecting_out_but_requires_each_return_hop() {
+    use std::sync::{Arc, OnceLock};
+    let destination = Arc::new(OnceLock::<String>::new());
+    let next = destination.clone();
+    let (base, origin) = server(3, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap();
+        if path == "/end" {
+            return response("200 OK", "", "back");
+        }
+        response(
+            "302 Found",
+            &format!("Location: {}{path}\r\n", next.get().unwrap()),
+            "",
+        )
+    });
+    let home = base.clone();
+    let (remote, peer) = server(2, move |req| {
+        let fields = format!("Access-Control-Allow-Origin: *\r\nTiming-Allow-Origin: {home}\r\n");
+        if req.starts_with("GET /away ") {
+            response("200 OK", &fields, "away")
+        } else {
+            response(
+                "302 Found",
+                &format!("{fields}Location: {home}/end\r\n"),
+                "",
+            )
+        }
+    });
+    destination.set(remote).unwrap();
+    let mut rt = runtime(&base);
+    eval(&mut rt, "fetch('/away'); fetch('/back')");
+    wait(&mut rt);
+    origin.join().unwrap();
+    peer.join().unwrap();
+    assert_eq!(
+        eval(
+            &mut rt,
+            &format!(
+                r#"
+        var away=performance.getEntriesByName('{base}/away')[0],
+            back=performance.getEntriesByName('{base}/back')[0];
+        [away.redirectEnd>away.redirectStart,away.requestStart>=away.redirectEnd,
+         away.responseStatus,away.decodedBodySize,back.redirectEnd,back.requestStart,
+         back.responseStatus,back.nextHopProtocol].join(',')
+    "#
+            )
+        ),
+        "true,true,200,4,0,0,0,"
+    );
+}
+
+#[test]
+fn timing_allow_origin_survives_a_local_hit_and_304_unless_replaced() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let (remote, peer) = server(3, move |req| {
+        let phase = calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            req.to_ascii_lowercase().contains("if-none-match: \"v1\""),
+            phase != 0
+        );
+        let permission = match phase {
+            0 => "Timing-Allow-Origin: *\r\n",
+            1 => "",
+            _ => "Timing-Allow-Origin: http://another.example\r\n",
+        };
+        let fields = format!(
+            "Access-Control-Allow-Origin: *\r\nCache-Control: max-age=600\r\nETag: \"v1\"\r\n{permission}"
+        );
+        if phase == 0 {
+            response("200 OK", &fields, "abc")
+        } else {
+            response("304 Not Modified", &fields, "")
+        }
+    });
+    let mut rt = runtime("http://page.example/");
+    eval(&mut rt, &format!("var url='{remote}/static';"));
+    for mode in ["default", "default", "no-cache", "no-cache", "default"] {
+        eval(
+            &mut rt,
+            &format!("fetch(url,{{cache:'{mode}'}}).then(r=>r.text())"),
+        );
+        wait(&mut rt);
+    }
+    peer.join().unwrap();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        performance.getEntriesByName(url).map(r=>[r.transferSize,r.encodedBodySize,r.responseStatus,
+          r.deliveryType,r.responseStart>0].join('/')).join(',')
+    "#
+        ),
+        "303/3/200//true,0/3/200/cache/true,300/3/200/cache/true,0/0/0//false,0/0/0//false"
+    );
+}
+
+#[test]
+fn cached_timing_header_is_checked_again_for_each_initiator_in_a_shared_partition() {
+    use ferrum_net::{HttpRequest, ReferrerPolicy, ResourceKind, ResourcePolicy};
+    let (remote, server) = server(1, |_| {
+        response(
+            "200 OK",
+            "Cache-Control: max-age=600\r\nTiming-Allow-Origin: http://allowed.example\r\nContent-Type: text/javascript\r\n",
+            "void 0",
+        )
+    });
+    let top = Url::parse("http://top.example/").unwrap();
+    let allowed = Url::parse("http://allowed.example/").unwrap();
+    let denied = Url::parse("http://unrelated.example/").unwrap();
+    let asset = Url::parse(&format!("{remote}/shared.js")).unwrap();
+    let mut client = HttpClient::new();
+    client.cookies = client.cookies.for_top_level(&top);
+    for (document, hit, visible) in [
+        (&allowed, false, true),
+        (&denied, true, false),
+        (&allowed, true, true),
+    ] {
+        let mut request = HttpRequest::subresource_get(asset.clone(), document);
+        request.referrer_policy = Some(ReferrerPolicy::NoReferrer);
+        request.resource = Some(ResourcePolicy::new(ResourceKind::Script, None));
+        let r = client.send(request).unwrap();
+        assert!(r.origin_tainted);
+        assert_eq!(r.from_cache, hit);
+        assert_eq!(r.timing.masked, !visible);
+        assert_eq!(r.timing.request_start.is_some(), visible);
+        assert_eq!(r.resource_timing_access(document, &asset).is_some(), visible);
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn detached_buffer_bodies_use_empty_bytes_without_text_conversion() {
+    let mut rt = runtime("http://sender.example/");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var buffer=new ArrayBuffer(8), view=new Uint8Array(buffer,2,4), data=new DataView(buffer,3,2);
+        buffer.transfer();
+        var types=[];
+        for (const b of [buffer,view,data]) {
+            const req=new Request('/binary',{method:'POST',body:b});
+            const res=new Response(b);
+            types.push([req.headers.has('content-type'),res.headers.has('content-type')].join('/'));
+        }
+        types.join(',')
+    "#
+        ),
+        "false/false,false/false,false/false"
+    );
+    eval(
+        &mut rt,
+        r#"
+        var sizes=[];
+        (async()=>{
+            for(const b of [buffer,view,data]) {
+                const req=new Request('/binary',{method:'POST',body:b});
+                const res=new Response(b);
+                sizes.push([(await req.bytes()).length,(await res.arrayBuffer()).byteLength].join('/'));
+            }
+        })()
+    "#,
+    );
+    rt.tick_timers_and_raf();
+    assert_eq!(eval(&mut rt, "sizes.join(',')"), "0/0,0/0,0/0");
+}
+
+#[test]
+fn binary_body_conversion_rejects_resizable_buffers_and_views() {
+    let mut rt = runtime("http://sender.example/");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var ab=new ArrayBuffer(12,{maxByteLength:32}), results=[];
+        for (const b of [ab,new Uint8Array(ab,1,4),new DataView(ab,3,2)]) {
+            for (const construct of [()=>new Request('/binary',{method:'POST',body:b}),()=>new Response(b)]) {
+                try { construct();results.push('accepted') } catch(e) { results.push(e.name) }
+            }
+        }
+        results.join(',')
+    "#
+        ),
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn shared_views_are_not_valid_fetch_body_buffers() {
+    let mut http = HttpClient::new();
+    http.embedder_policy = ferrum_net::EmbedderPolicy::RequireCorp;
+    let mut rt = JsRuntime::new_document(
+        parse_html("<body>"),
+        Url::parse("https://sender.example/").unwrap(),
+        http,
+        true,
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var shared=new SharedArrayBuffer(8), result=[];
+        for (const b of [new Uint8Array(shared), new DataView(shared)]) {
+            for (const create of [()=>new Request('/binary',{method:'POST',body:b}),()=>new Response(b)]) {
+                try { create();result.push('accepted') } catch(e) { result.push(e.name) }
+            }
+        }
+        result.join(',')
+    "#
+        ),
+        "TypeError,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn binary_post_reuses_cors_permission_without_reusing_the_previous_body() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let requests = AtomicUsize::new(0);
+    let (remote, peer) = common::server_bytes(4, move |head, bytes| {
+        let h = head.to_ascii_lowercase();
+        assert!(h.contains("origin: http://sender.example\r\n"));
+        let cors = "Access-Control-Allow-Origin: http://sender.example\r\n";
+        if h.starts_with("options ") {
+            assert!(bytes.is_empty());
+            assert!(h.contains("access-control-request-method: post\r\n"));
+            if h.starts_with("options /denied ") {
+                return response("204 No Content", cors, "").into_bytes();
+            }
+            assert_eq!(requests.fetch_add(1, Ordering::SeqCst), 0);
+            assert!(h.contains("access-control-request-headers: content-type, x-sequence\r\n"));
+            return response(
+                "204 No Content",
+                &format!("{cors}Access-Control-Allow-Headers: X-Sequence, Content-Type\r\nAccess-Control-Max-Age: 90\r\n"),
+                "",
+            ).into_bytes();
+        }
+        let i = requests.fetch_add(1, Ordering::SeqCst);
+        assert!(h.starts_with("post /allowed "));
+        assert!(h.contains(&format!("x-sequence: {i}\r\n")));
+        assert!(h.contains("content-type: application/octet-stream\r\n"));
+        assert_eq!(bytes, &[0, 255, i as u8, 128]);
+        let mut result = format!(
+            "HTTP/1.1 200 OK\r\n{cors}Access-Control-Expose-Headers: X-Result\r\nX-Result: {i}\r\nX-Secret: withheld\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+        ).into_bytes();
+        result.extend_from_slice(bytes);
+        result
+    });
+    let mut rt = runtime("http://sender.example/");
+    eval(&mut rt, &format!("var target='{remote}', results=[];"));
+    eval(
+        &mut rt,
+        r#"
+        async function send() {
+            for(let i=1;i<=3;i++) {
+                try {
+                    let r=await fetch(target+(i<3?'/allowed':'/denied'), {
+                        method:'POST', body:new Uint8Array([0,255,i,128]),
+                        headers:{'Content-Type':'application/octet-stream','X-Sequence':String(i)}
+                    });
+                    results.push([(await r.bytes()).join(','),r.headers.get('x-result'),
+                      r.headers.has('x-secret')].join('/'))
+                } catch(e) { results.push(e.name) }
+            }
+        }
+        send()
+    "#,
+    );
+    wait(&mut rt);
+    peer.join().unwrap();
+    assert_eq!(
+        eval(&mut rt, "results.join('|')"),
+        "0,255,1,128/1/false|0,255,2,128/2/false|TypeError"
+    );
+}
+
+#[test]
+fn binary_post_redirects_keep_or_remove_the_entire_body_and_its_headers() {
+    let (base, peer) = common::server_bytes(10, |head, body| {
+        let path = head.split_ascii_whitespace().nth(1).unwrap();
+        let code = path.rsplit('/').next().unwrap();
+        let redirect = path.starts_with("/send/");
+        let has_body = redirect || matches!(code, "307" | "308");
+        assert_eq!(head.starts_with("POST "), has_body);
+        assert_eq!(body, if has_body { &[0, 255, 128, 0][..] } else { &[] });
+        let fields = head.to_ascii_lowercase();
+        assert!(fields.contains("x-ordinary: retained\r\n"));
+        let expected = [
+            "content-length: 4",
+            "content-type: application/octet-stream",
+            "content-encoding: identity",
+            "content-language: en",
+            "content-location: /original",
+        ];
+        let wrong = expected
+            .into_iter()
+            .filter(|h| fields.contains(h) != has_body)
+            .collect::<Vec<_>>()
+            .join(",");
+        if redirect {
+            assert!(wrong.is_empty(), "{wrong}");
+            response(
+                &format!("{code} Redirect"),
+                &format!("Location: /final/{code}\r\n"),
+                "",
+            )
+            .into_bytes()
+        } else {
+            response("200 OK", "Content-Type: text/plain\r\n", &wrong).into_bytes()
+        }
+    });
+    let mut rt = runtime(&base);
+    eval(
+        &mut rt,
+        r#"
+        var outcomes=[];
+        for(const code of [301,302,303,307,308]) {
+            fetch('/send/'+code,{method:'POST',body:new Uint8Array([0,255,128,0]),headers:{
+                'cOnTeNt-TyPe':'application/octet-stream','Content-Encoding':'identity',
+                'Content-Language':'en','Content-Location':'/original','X-Ordinary':'retained'
+            }}).then(r=>r.text()).then(t=>outcomes.push(code+'='+t));
+        }
+    "#,
+    );
+    wait(&mut rt);
+    peer.join().unwrap();
+    assert_eq!(
+        eval(&mut rt, "outcomes.sort().join('|')"),
+        "301=|302=|303=|307=|308="
+    );
+}
+
+#[test]
+fn binary_post_snapshots_and_fragmented_replies_preserve_bytes_across_repeated_fetches() {
+    const SIZES: [usize; 10] = [123, 0, 1, 123, 65535, 65536, 65537, 131071, 131073, 200003];
+    let (base, peer) = common::server_bytes(SIZES.len(), |head, body| {
+        let path = head.split_ascii_whitespace().nth(1).unwrap();
+        let i = path.trim_start_matches('/').parse::<usize>().unwrap();
+        let size = SIZES[i];
+        let mut expected = vec![129; size];
+        if size > 0 {
+            expected[0] = i as u8;
+            expected[size / 2] = 0;
+            expected[size - 1] = 255;
+        }
+        assert_eq!(body.len(), size);
+        assert!(body == expected, "incorrect POST bytes in cycle {i}");
+        assert!(head.starts_with("POST "));
+        let h = head.to_ascii_lowercase();
+        assert_eq!(h.matches("content-length:").count(), 1);
+        assert!(h.contains(&format!("content-length: {size}\r\n")));
+        assert!(h.contains(&format!("x-sequence: {i}\r\n")));
+        if matches!(i % 4, 1 | 2) {
+            assert!(
+                !h.contains("content-type:"),
+                "binary buffers have no implicit MIME type"
+            );
+        } else {
+            assert!(h.contains("content-type: application/octet-stream\r\n"));
+        }
+        let digest = ferrum_net::Sha2::Sha256
+            .hash(body)
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Digest: {digest}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        ).into_bytes();
+        let mut offset = 0;
+        for step in [1, 7, 513, 8191, 16381, 65533].into_iter().cycle() {
+            if offset == body.len() {
+                break;
+            }
+            let end = (offset + step).min(body.len());
+            reply.extend_from_slice(format!("{:x};x=1\r\n", end - offset).as_bytes());
+            reply.extend_from_slice(&body[offset..end]);
+            reply.extend_from_slice(b"\r\n");
+            offset = end;
+        }
+        reply.extend_from_slice(b"0\r\nX-Ignored: trailer\r\n\r\n");
+        reply
+    });
+    let mut rt = runtime(&base);
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        var sizes={SIZES:?}, completed=[], failure='';
+        async function digest(b) {{
+            return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b))).join(',')
+        }}
+        async function run() {{
+            for(let i=0;i<sizes.length;i++) {{
+                const size=sizes[i], storage=new Uint8Array(size+8).fill(129),
+                    view=storage.subarray(3,size+3);
+                if (size) {{ view[0]=i;view[Math.floor(size/2)]=0;view[size-1]=255 }}
+                const headers={{'X-Sequence':String(i)}};
+                let body=view;
+                if(i%4===0) headers['Content-Type']='application/octet-stream';
+                if(i%4===1) body=new DataView(storage.buffer,3,size);
+                if(i%4===2) body=view.slice().buffer;
+                if(i%4===3) body=new Blob([view],{{type:'application/octet-stream'}});
+                const request=new Request('/'+i,{{method:'POST',headers,body}});
+                storage.fill(99);
+                const r=await fetch(request);
+                const expected=r.headers.get('X-Digest');
+                const duplicate=r.clone().arrayBuffer();
+                const reader=r.body.getReader({{mode:'byob'}});
+                const target=new Uint8Array(new ArrayBuffer(size+12),4,size+2);
+                const first=await reader.read(target,{{min:Math.max(1,size)}});
+                const second=await reader.read(new Uint8Array(2));
+                if(!request.bodyUsed || !r.bodyUsed || target.buffer.byteLength!==0 ||
+                   first.value.byteOffset!==4 || first.value.byteLength!==size ||
+                   first.done!==(size===0) || !second.done || second.value.byteLength!==0 ||
+                   (await digest(first.value))!==expected || (await digest(await duplicate))!==expected ||
+                   r.headers.get('content-type')!=='application/octet-stream') throw 'mismatch '+i;
+                completed.push(size)
+            }}
+        }}
+        run().catch(e=>failure=String(e))
+    "#
+        ),
+    );
+    wait(&mut rt);
+    assert_eq!(eval(&mut rt, "failure"), "");
+    assert_eq!(eval(&mut rt, "completed.join()===sizes.join()"), "true");
+    peer.join().unwrap();
+    assert_eq!(rt.transfers.len(), SIZES.len());
+    for (transfer, size) in rt.transfers.iter().zip(SIZES) {
+        assert_eq!(transfer.method, "POST");
+        assert_eq!(transfer.status, 200);
+        assert_eq!(transfer.content_type, "application/octet-stream");
+        assert_eq!(
+            (transfer.size_bytes, transfer.encoded_body_size),
+            (size, size)
+        );
+        assert_eq!(transfer.transfer_size, size + 300);
+    }
+}
+
+#[test]
 fn xhr_real_post_headers_events_and_gc() {
     let (base, handle) = server(1, |req| {
         assert!(req.starts_with("POST /suggest?q=abc HTTP/1.1"));
@@ -385,6 +1024,9 @@ fn no_cors_is_opaque_and_manual_redirect_does_not_leak_the_target() {
     "#)).unwrap();
     wait(&mut rt);
     assert_eq!(eval(&mut rt, "result"), "opaque|0||false|true|");
+    let transfer = rt.transfers.last().unwrap();
+    assert_eq!(transfer.url, format!("{base}/cross"));
+    assert_eq!((transfer.status, transfer.size_bytes), (0, 0));
     let mut rt = runtime(&base);
     rt.eval_script(r#"
         var manual='',blocked=false;
@@ -506,11 +1148,39 @@ fn resource_timing_uses_real_requests_and_masks_cross_origin_body_size() {
         var entries=performance.getEntriesByType('resource');
         var same=entries.find(r=>r.name.endsWith('/local')), cross=entries.find(r=>r.name.endsWith('/cross'));
         [entries.length,same instanceof PerformanceResourceTiming,same.initiatorType,
-            same.decodedBodySize,same.responseEnd>=same.startTime,cross.decodedBodySize,cross.responseStatus].join()
+            same.decodedBodySize,same.responseEnd>=same.startTime,cross.decodedBodySize,cross.responseStatus,
+            same.encodedBodySize,same.transferSize,cross.encodedBodySize,cross.transferSize,cross.deliveryType].join()
     "#
         ),
-        "2,true,fetch,4,true,0,0"
+        "2,true,fetch,4,true,0,0,4,304,0,0,"
     );
+}
+
+#[test]
+fn resource_timing_distinguishes_network_hit_and_validated_response() {
+    let (base, handle) = server(2, |request| {
+        if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+            response("304 Not Modified", "ETag: \"v1\"\r\nCache-Control: max-age=600\r\n", "")
+        } else {
+            response("200 OK", "Content-Type: text/plain\r\nETag: \"v1\"\r\nCache-Control: max-age=600\r\n", "fresh")
+        }
+    });
+    let mut rt = runtime(&base);
+    eval(&mut rt, "var bodies=[];");
+    for mode in ["default", "default", "no-cache"] {
+        eval(&mut rt, &format!("fetch('/asset',{{cache:'{mode}'}}).then(r=>r.text()).then(t=>bodies.push(t));"));
+        wait(&mut rt);
+    }
+    handle.join().unwrap();
+    assert_eq!(eval(&mut rt, "bodies.join()"), "fresh,fresh,fresh");
+    assert_eq!(
+        rt.transfers.iter().map(|t| (t.from_cache, t.size_bytes, t.transfer_size)).collect::<Vec<_>>(),
+        [(false, 5, 305), (true, 5, 0), (true, 5, 300)]
+    );
+    assert_eq!(eval(&mut rt, r#"
+        performance.getEntriesByType('resource').map(r=>
+            [r.encodedBodySize,r.decodedBodySize,r.transferSize,r.deliveryType].join('/')).join(',')
+    "#), "5/5/305/,5/5/0/cache,5/5/300/cache");
 }
 
 #[test]

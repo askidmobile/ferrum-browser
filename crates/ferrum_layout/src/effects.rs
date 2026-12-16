@@ -27,6 +27,7 @@ struct Layer {
     opacity: f32,
     absolute_opacity: f32,
     effects: Option<Filters>,
+    mask: Option<(Rect, std::rc::Rc<[ferrum_css::gradient::Gradient]>)>,
 }
 
 fn rect(r: Rect, z: f32, vp: Rect, extra: f32) -> ClipRect {
@@ -102,6 +103,7 @@ fn extent(plan: &[Step], placed: &PlacedView<'_>, vp: Rect, z: f32) -> ClipRect 
         } else if step.phase == Phase::Text {
             for run in &node.text_runs {
                 let mut r = p.client_rect(run.rect);
+                r.x -= p.local_x;
                 r.y -= p.local_y;
                 include(
                     &mut out,
@@ -155,12 +157,13 @@ impl Layers {
         let inherited = self.stack.last().map_or(1., |g| g.absolute_opacity);
         let alpha = (p.opacity / inherited).clamp(0., 1.);
         let effects = &p.node.style.filters;
+        let mask = &p.node.style.mask_gradients;
         let end = step.group_end as usize;
         if end <= index {
             return Some(alpha);
         }
         let transformed = p.local != Affine::IDENTITY;
-        if direct || (!transformed && effects.is_none() && alpha >= 1.) {
+        if direct || (!transformed && effects.is_none() && mask.is_none() && alpha >= 1.) {
             return Some(alpha);
         }
         if p.opacity <= 0.002 || p.clip.width <= 0. || p.clip.height <= 0. {
@@ -207,7 +210,7 @@ impl Layers {
         let samples = (dest.x1 - dest.x0) as usize * (dest.y1 - dest.y0) as usize;
         let cost = pixels
             .saturating_mul(
-                1 + effects
+                1 + mask.as_ref().map_or(0, |layers| layers.len()) + effects
                     .as_deref()
                     .unwrap_or_default()
                     .iter()
@@ -258,6 +261,9 @@ impl Layers {
             opacity: alpha,
             absolute_opacity: p.opacity,
             effects: effects.clone(),
+            mask: mask.as_ref().map(|layers| {
+                (p.client_rect(p.node.dims.border_box()), layers.clone())
+            }),
         });
         Some(1.)
     }
@@ -271,6 +277,9 @@ impl Layers {
             if let Some(filters) = group.effects {
                 filter::apply(&mut src.pixels, width, width, &filters, z);
             }
+            if let Some((bounds, gradients)) = group.mask {
+                apply_gradient_mask(&mut src, bounds, group.vp, z, &gradients);
+            }
             surface::composite(
                 painter,
                 &src,
@@ -282,6 +291,54 @@ impl Layers {
         }
     }
 }
+
+// CSS Masking: the default gradient mask uses border-box coordinates and
+// additive alpha compositing. Apply it once to the filtered group, including
+// descendants. The visible offscreen surface may only cover part of the box.
+fn apply_gradient_mask(
+    src: &mut Painter,
+    bounds: Rect,
+    vp: Rect,
+    zoom: f32,
+    gradients: &[ferrum_css::gradient::Gradient],
+) {
+    if bounds.width <= 0. || bounds.height <= 0. || zoom <= 0. {
+        src.pixels.fill(0);
+        return;
+    }
+    let origin_x = vp.x + bounds.x * zoom;
+    let origin_y = vp.y + bounds.y * zoom;
+    let layers: Vec<_> = gradients.iter()
+        .map(|gradient| gradient.resolve(bounds.width, bounds.height))
+        .collect();
+    for (row, pixels) in src.pixels.chunks_exact_mut(src.width as usize).enumerate() {
+        let y = (row as f32 + 0.5 - origin_y) / zoom;
+        if y < 0. || y >= bounds.height {
+            pixels.fill(0);
+            continue;
+        }
+        for (col, pixel) in pixels.iter_mut().enumerate() {
+            if *pixel == 0 {
+                continue;
+            }
+            let x = (col as f32 + 0.5 - origin_x) / zoom;
+            if x < 0. || x >= bounds.width {
+                *pixel = 0;
+                continue;
+            }
+            let mut alpha = 0u32;
+            for layer in &layers {
+                let a = layer.sample(x, y).a as u32;
+                alpha += ((255 - alpha) * a + 127) / 255;
+                if alpha == 255 {
+                    break;
+                }
+            }
+            *pixel = scale(*pixel, alpha);
+        }
+    }
+}
+
 #[inline]
 fn scale(pixel: u32, alpha: u32) -> u32 {
     if alpha >= 255 {
@@ -375,6 +432,33 @@ mod tests {
     fn pixel(p: &Painter, x: usize, y: usize) -> u32 {
         p.pixels[(y + 12) * p.width as usize + x + 9]
     }
+    #[test]
+    fn gradient_masks_combine_alpha_over_descendants_at_the_box_origin() {
+        let p = render(r#"<body style="margin:0;background:white">
+            <div style="margin-left:17px;width:90px;height:60px;
+                mask-image:linear-gradient(to top,transparent 0%,transparent 20px,black 20px,black 100%),
+                           linear-gradient(to right,black 0%,black 12px,transparent 24px,transparent 100%)">
+                <div style="background:blue;width:100%;height:60px"></div>
+            </div></body>"#);
+        assert_eq!(pixel(&p, 16, 8), 0xffffffff);
+        assert_eq!(pixel(&p, 95, 39), 0xff0000ff);
+        assert_eq!(pixel(&p, 95, 40), 0xffffffff);
+        assert_eq!(pixel(&p, 20, 47), 0xff0000ff);
+        let [b, g, r, a] = pixel(&p, 35, 47).to_le_bytes();
+        assert_eq!((a, b, g), (255, 255, r));
+        assert!((125..=150).contains(&r), "faded channel {r}");
+    }
+
+    #[test]
+    fn prefixed_mask_composes_after_a_filter_and_before_group_opacity() {
+        let p = render(r#"<body style="margin:0;background:white">
+            <div style="background:blue;width:80px;height:40px;filter:invert(100%);opacity:0.5;
+              -webkit-mask-image:linear-gradient(to right,black 40px,transparent 40px)"></div>
+            </body>"#);
+        assert_eq!(pixel(&p, 12, 20), 0xffffff7f);
+        assert_eq!(pixel(&p, 61, 20), 0xffffffff);
+    }
+
     #[test]
     fn opacity_is_applied_once_to_overlapping_children() {
         let p = render(

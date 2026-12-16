@@ -147,6 +147,7 @@ pub struct D3d11Presenter {
     has_ui_frame: bool,
 
     video: Option<Nv12GpuSurface>,
+    submitted_video: Option<u64>,
     last_video_rect: Option<(VideoRect, VideoRect, YuvConstants)>,
 }
 
@@ -284,6 +285,7 @@ impl D3d11Presenter {
             ui_height: 0,
             has_ui_frame: false,
             video: None,
+            submitted_video: None,
             last_video_rect: None,
         })
     }
@@ -301,6 +303,12 @@ impl D3d11Presenter {
     #[inline]
     pub fn has_ui_frame(&self) -> bool {
         self.has_ui_frame
+    }
+
+    /// Only an actual video draw followed by a successful DXGI submission
+    /// qualifies. A resident texture alone is not a presentation.
+    pub(crate) fn submitted_video(&self) -> Option<u64> {
+        self.submitted_video
     }
 
     /// Resizes the DXGI swap chain backbuffers cleanly when the window client area changes.
@@ -359,6 +367,7 @@ impl D3d11Presenter {
         y1: u32,
         video: Option<GpuVideoOverlay<'_>>,
     ) -> PresentStatus {
+        self.submitted_video = None;
         let Some(count) = (width as usize).checked_mul(height as usize) else {
             return PresentStatus::Ok;
         };
@@ -428,6 +437,7 @@ impl D3d11Presenter {
     /// (zero UI texture upload, zero chrome/webpage redraw) and presents immediately.
     /// Returns `Ok(true)` if presented, `Ok(false)` if no resident UI frame exists yet.
     pub fn present_video_only(&mut self, video: GpuVideoOverlay<'_>) -> Result<bool, PresentStatus> {
+        self.submitted_video = None;
         if !self.has_ui_frame || self.ui_srv.is_none() || self.rtv.is_none() {
             return Ok(false);
         }
@@ -616,6 +626,8 @@ impl D3d11Presenter {
     }
 
     fn draw_and_present(&mut self) -> PresentStatus {
+        self.submitted_video = None;
+        let mut drawn_video = None;
         let Some(rtv) = self.rtv.as_ref() else {
             return PresentStatus::Ok;
         };
@@ -711,6 +723,7 @@ impl D3d11Presenter {
                 ctx_ps_set_samplers(&self.context, 0, &[self.sampler_linear.raw()]);
                 ctx_ps_set_shader_resources(&self.context, 0, &[surf.y_srv.raw(), surf.uv_srv.raw()]);
                 ctx_draw(&self.context, 4, 0);
+                drawn_video = Some(surf.last_serial);
             }
 
             // Pass 2: Composite premultiplied BGRA UI + webpage texture ON TOP of video.
@@ -767,6 +780,9 @@ impl D3d11Presenter {
             0
         };
         let hr = dxgi_swap_chain_present(&self.swap_chain, 0, present_flags);
+        if hr == 0 {
+            self.submitted_video = drawn_video;
+        }
         if hr < 0 && is_device_lost(hr) {
             return PresentStatus::DeviceLost;
         }

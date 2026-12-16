@@ -2,6 +2,11 @@
 //! with form control states, `<canvas>` RGBA surfaces, and HTML serialization.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub usize);
@@ -31,8 +36,29 @@ impl CanvasSurface {
     }
 }
 
+/// The node owns its identity and tree links. Attribute and control data can
+/// be shared until the first write, including across document snapshots.
 #[derive(Debug, Clone)]
-pub struct ElementData {
+pub struct ElementData(Arc<ElementFields>);
+
+impl std::ops::Deref for ElementData {
+    type Target = ElementFields;
+
+    #[inline]
+    fn deref(&self) -> &ElementFields {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ElementData {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ElementFields {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ElementFields {
     pub tag_name: String,
     pub qualified_name: String,
     pub attribute_generation: u64,
@@ -75,13 +101,13 @@ impl ElementData {
             .map(|(_, l)| l)
             .unwrap_or(qualified_name)
             .to_ascii_lowercase();
-        let mut elem = Self {
+        let mut elem = Self(Arc::new(ElementFields {
             tag_name: local_lower,
             qualified_name: qualified_name.to_owned(),
             attribute_generation: 0,
             namespace,
             namespace_uri,
-            attributes: Vec::new(),
+            attributes,
             id: None,
             classes: Vec::new(),
             input_value: String::new(),
@@ -95,8 +121,7 @@ impl ElementData {
             disabled: false,
             selected: false,
             default_selected: false,
-        };
-        elem.attributes = attributes;
+        }));
         elem.sync_fast_fields(true);
         elem
     }
@@ -124,14 +149,16 @@ impl ElementData {
     }
 
     pub fn sync_fast_fields(&mut self, update_form_defaults: bool) {
-        self.id = self
-            .get_attr("id")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-
-        self.classes = self
-            .get_attr("class")
+        let fields = Arc::make_mut(&mut self.0);
+        let attr = |name: &str| fields.attributes.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str());
+        fields.id = attr("id").filter(|s| !s.is_empty()).map(str::to_owned);
+        fields.classes = attr("class")
             .map(|c| {
+                if !c.is_empty() && !c.bytes().any(|b| b.is_ascii_whitespace()) {
+                    return vec![c.to_owned()];
+                }
                 let mut seen = std::collections::HashSet::new();
                 c.split(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0C'))
                     .filter(|s| !s.is_empty() && seen.insert(*s))
@@ -140,19 +167,76 @@ impl ElementData {
             })
             .unwrap_or_default();
 
-        self.disabled = self.get_attr("disabled").is_some();
-        self.default_checked = self.get_attr("checked").is_some();
-        self.default_selected = self.get_attr("selected").is_some();
+        fields.disabled = attr("disabled").is_some();
+        fields.default_checked = attr("checked").is_some();
+        fields.default_selected = attr("selected").is_some();
         if update_form_defaults {
-            if !self.dirty_value && let Some(val) = self.get_attr("value") {
-                self.input_value = val.to_owned();
-                self.selection = None;
+            if !fields.dirty_value && let Some(val) = attr("value") {
+                fields.input_value = val.to_owned();
+                fields.selection = None;
             }
-            if !self.dirty_checked {
-                self.checked = self.default_checked;
+            if !fields.dirty_checked {
+                fields.checked = fields.default_checked;
             }
-            self.selected = self.default_selected;
+            fields.selected = fields.default_selected;
         }
+    }
+
+    fn for_clone(&self) -> Self {
+        let mut copy = self.clone();
+        // Preserve the form's value/checked state but not editing history,
+        // custom validity or the source document's mutation counter.
+        if self.attribute_generation != 0 || self.user_edited
+            || self.selection.is_some() || !self.custom_validity.is_empty()
+        {
+            let fields = Arc::make_mut(&mut copy.0);
+            fields.attribute_generation = 0;
+            fields.user_edited = false;
+            fields.selection = None;
+            fields.custom_validity.clear();
+        }
+        copy
+    }
+}
+
+/// Bounded per-document cache of *initial* parser state. A collision can
+/// only cause a miss. Holding a pristine reference means user input, ID
+/// changes and any future mutable field always detach before a write.
+#[derive(Debug, Default)]
+struct ParsedElements {
+    hash: RandomState,
+    slots: Vec<Option<ElementData>>,
+}
+
+impl Clone for ParsedElements {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ParsedElements {
+    const SLOTS: usize = 1024;
+
+    fn element(&mut self, tag: &str, ns: Namespace, attrs: Vec<(String, String)>) -> ElementData {
+        if tag.len() > 64 || attrs.capacity() > 8
+            || attrs.iter().any(|(key, _)| key.eq_ignore_ascii_case("id"))
+            || attrs.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>() > 512
+        {
+            return ElementData::new(tag, ns, attrs);
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(Self::SLOTS, || None);
+        }
+        let index = self.hash.hash_one((tag, attrs.as_slice())) as usize % Self::SLOTS;
+        let slot = &mut self.slots[index];
+        if let Some(el) = slot
+            && el.namespace == ns && el.qualified_name == tag && el.attributes == attrs
+        {
+            return el.clone();
+        }
+        let el = ElementData::new(tag, ns, attrs);
+        *slot = Some(el.clone());
+        el
     }
 }
 
@@ -276,6 +360,7 @@ impl SelectedImage {
 #[derive(Debug, Clone)]
 pub struct Document {
     pub nodes: Vec<Node>,
+    parsed_elements: ParsedElements,
     pub(crate) components:crate::component::Components,
     pub canvas_surfaces: HashMap<NodeId, CanvasSurface>,
     pub fullscreen: Vec<NodeId>,
@@ -287,6 +372,9 @@ pub struct Document {
     /// Current selected resource and its density, independent of the src attribute.
     pub image_sources: HashMap<NodeId, SelectedImage>,
     pub dirty_generation: u64,
+    /// Last change to tree order or an ID. Styling and unrelated attributes
+    /// need not invalidate the script engine's document ID index.
+    pub id_generation: u64,
     pub mutations: crate::mutation::Observers,
 }
 
@@ -310,6 +398,7 @@ impl Document {
         };
         Self {
             nodes: vec![root],
+            parsed_elements: ParsedElements::default(),
             components:Default::default(),
             canvas_surfaces: HashMap::new(),
             fullscreen: Vec::new(),
@@ -320,6 +409,7 @@ impl Document {
             media_surfaces: HashMap::new(),
             image_sources: HashMap::new(),
             dirty_generation: 1,
+            id_generation: 1,
             mutations: Default::default(),
         }
     }
@@ -331,6 +421,11 @@ impl Document {
 
     pub fn mark_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
+    fn mark_tree_dirty(&mut self) {
+        self.mark_dirty();
+        self.id_generation = self.dirty_generation;
     }
 
     pub fn show_modal_dialog(&mut self, id: NodeId) {
@@ -387,6 +482,11 @@ impl Document {
         } else {
             NodeId(0)
         };
+        // NodeIds are stable indexes, not pointers. Avoid doubling a large
+        // backing allocation when one more fragment crosses a power of two.
+        if id.0 >= 8192 && id.0 == self.nodes.capacity() {
+            self.nodes.reserve_exact(id.0 / 4);
+        }
         self.nodes.push(Node {
             id,
             kind,
@@ -427,20 +527,7 @@ impl Document {
             Namespace::Html
         };
         let el = ElementData::new_with_ns(qualified_name, ns, ns_uri.map(str::to_owned), attrs);
-        let is_canvas = el.tag_name == "canvas";
-        let cw = el
-            .get_attr("width")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(300);
-        let ch = el
-            .get_attr("height")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(150);
-        let id = self.alloc_node(NodeKind::Element(el));
-        if is_canvas {
-            self.canvas_surfaces.insert(id, CanvasSurface::new(cw, ch));
-        }
-        id
+        self.alloc_element(el)
     }
 
     pub fn create_element(
@@ -449,19 +536,31 @@ impl Document {
         ns: Namespace,
         attrs: Vec<(String, String)>,
     ) -> NodeId {
-        let el = ElementData::new(tag, ns, attrs);
-        let is_canvas = el.tag_name == "canvas";
-        let cw = el
-            .get_attr("width")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(300);
-        let ch = el
-            .get_attr("height")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(150);
+        self.alloc_element(ElementData::new(tag, ns, attrs))
+    }
+
+    pub(crate) fn parsed_element(
+        &mut self,
+        tag: &str,
+        ns: Namespace,
+        attrs: Vec<(String, String)>,
+    ) -> NodeId {
+        if self.nodes.len() < 32 {
+            return self.create_element(tag, ns, attrs);
+        }
+        let el = self.parsed_elements.element(tag, ns, attrs);
+        self.alloc_element(el)
+    }
+
+    fn alloc_element(&mut self, el: ElementData) -> NodeId {
+        let canvas = (el.tag_name == "canvas").then(|| {
+            let size = |name, default| el.get_attr(name)
+                .and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(default);
+            CanvasSurface::new(size("width", 300), size("height", 150))
+        });
         let id = self.alloc_node(NodeKind::Element(el));
-        if is_canvas {
-            self.canvas_surfaces.insert(id, CanvasSurface::new(cw, ch));
+        if let Some(surface) = canvas {
+            self.canvas_surfaces.insert(id, surface);
         }
         id
     }
@@ -500,7 +599,7 @@ impl Document {
             let subtree = self.including_shadow(child);
             self.modal_dialogs.retain(|id| !subtree.contains(id));
         }
-        self.mark_dirty();
+        self.mark_tree_dirty();
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -539,7 +638,7 @@ impl Document {
         }
         self.nodes[parent.0].last_child = Some(child);
         self.child_record(parent, child, true);
-        self.mark_dirty();
+        self.mark_tree_dirty();
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -587,14 +686,13 @@ impl Document {
             self.nodes[parent.0].first_child = Some(new_child);
         }
         self.child_record(parent, new_child, true);
-        self.mark_dirty();
+        self.mark_tree_dirty();
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
         self.mutations.begin_children(parent);
-        let kids = self.children(parent);
-        for k in kids {
-            self.detach(k);
+        while let Some(child) = self.nodes.get(parent.0).and_then(|n| n.first_child) {
+            self.detach(child);
         }
         self.end_children(parent);
     }
@@ -610,8 +708,7 @@ impl Document {
     }
 
     pub fn element_children(&self, parent: NodeId) -> Vec<NodeId> {
-        self.children(parent)
-            .into_iter()
+        self.child_ids(parent)
             .filter(|&id| self.as_element(id).is_some())
             .collect()
     }
@@ -765,8 +862,7 @@ impl Document {
     pub fn get_elements_by_tag_name(&self, root: NodeId, tag: &str) -> Vec<NodeId> {
         let lower = tag.to_ascii_lowercase();
         let all = lower == "*";
-        self.descendants(root)
-            .into_iter()
+        self.descendant_ids(root)
             .filter(|&id| {
                 self.as_element(id)
                     .map(|el| all || el.tag_name == lower)
@@ -780,8 +876,7 @@ impl Document {
         if wanted.is_empty() {
             return Vec::new();
         }
-        self.descendants(root)
-            .into_iter()
+        self.descendant_ids(root)
             .filter(|&id| {
                 self.as_element(id)
                     .map(|el| wanted.iter().all(|w| el.has_class(w)))
@@ -799,18 +894,18 @@ impl Document {
         self.attribute_record(node,name,false);
         let change = self.dirty_generation.wrapping_add(1);
         if let Some(el) = self.as_element_mut(node) {
-            if let Some(pair) = el
+            if let Some(index) = el
                 .attributes
-                .iter_mut()
-                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .iter()
+                .position(|(k, _)| k.eq_ignore_ascii_case(name))
             {
                 // Identical writes still enqueue mutation records and custom
                 // element reactions. Canvas dimensions reset even if unchanged.
-                if pair.1 == value && !(el.tag_name == "canvas"
+                if el.attributes[index].1 == value && !(el.tag_name == "canvas"
                     && (name.eq_ignore_ascii_case("width") || name.eq_ignore_ascii_case("height"))) {
                     return;
                 }
-                pair.1 = value.to_owned();
+                el.attributes[index].1 = value.to_owned();
             } else {
                 el.attributes.push((name.to_owned(), value.to_owned()));
             }
@@ -820,6 +915,9 @@ impl Document {
         }
         self.reset_canvas_attribute(node, name);
         self.mark_dirty();
+        if name.eq_ignore_ascii_case("id") {
+            self.id_generation = self.dirty_generation;
+        }
     }
 
     pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
@@ -837,6 +935,9 @@ impl Document {
         }
         self.reset_canvas_attribute(node, name);
         self.mark_dirty();
+        if name.eq_ignore_ascii_case("id") {
+            self.id_generation = self.dirty_generation;
+        }
     }
 
     fn reset_canvas_attribute(&mut self, node: NodeId, name: &str) {
@@ -939,10 +1040,8 @@ impl Document {
             .unwrap_or(Namespace::Html);
         self.mutations.begin_children(node);
         self.clear_children(node);
-        let parsed = crate::parser::parse_fragment(html, ns);
-        for root_child in parsed.children(parsed.root()) {
-            let imported = self.import_subtree(&parsed, root_child);
-            self.append_child(node, imported);
+        for child in crate::parser::fragment_roots(self, html, ns) {
+            self.append_child(node, child);
         }
         self.end_children(node);
         self.mark_dirty();
@@ -951,23 +1050,7 @@ impl Document {
     pub fn import_subtree(&mut self, other: &Document, other_id: NodeId) -> NodeId {
         let node = &other.nodes[other_id.0];
         let new_id = match &node.kind {
-            NodeKind::Element(el) => {
-                let id = self.create_element_ns(
-                    el.namespace_uri.as_deref(),
-                    &el.qualified_name,
-                    el.attributes.clone(),
-                );
-                if let Some(dst) = self.as_element_mut(id) {
-                    dst.checked = el.checked;
-                    dst.dirty_checked = el.dirty_checked;
-                    dst.default_checked = el.default_checked;
-                    dst.selected = el.selected;
-                    dst.default_selected = el.default_selected;
-                    dst.input_value = el.input_value.clone();
-                    dst.dirty_value = el.dirty_value;
-                }
-                id
-            }
+            NodeKind::Element(el) => self.alloc_element(el.for_clone()),
             NodeKind::Text(t) => self.create_text(t),
             NodeKind::Comment(c) => self.create_comment(c),
             NodeKind::Doctype {
@@ -1080,25 +1163,8 @@ impl Document {
         let owner = self.nodes[id.0].owner_doc;
         let kind = self.nodes[id.0].kind.clone();
         let new_id = match kind {
-            NodeKind::Element(el) => {
-                let nid = self.create_element_ns(
-                    el.namespace_uri.as_deref(),
-                    &el.qualified_name,
-                    el.attributes,
-                );
-                if let Some(dst) = self.as_element_mut(nid) {
-                    dst.checked = el.checked;
-                    dst.dirty_checked = el.dirty_checked;
-                    dst.default_checked = el.default_checked;
-                    dst.selected = el.selected;
-                    dst.default_selected = el.default_selected;
-                    dst.input_value = el.input_value;
-                    dst.dirty_value = el.dirty_value;
-                }
-                nid
-            }
-            NodeKind::Text(t) => self.create_text(&t),
-            NodeKind::Comment(c) => self.create_comment(&c),
+            NodeKind::Element(el) => self.alloc_element(el.for_clone()),
+            k @ (NodeKind::Text(_) | NodeKind::Comment(_)) => self.alloc_node(k),
             NodeKind::Doctype {
                 name,
                 public_id,

@@ -210,7 +210,7 @@ pub(super) fn paint(
                 500,
                 false,
                 0.,
-                if accent { pal.accent } else { pal.muted },
+                if accent { pal.link } else { pal.muted },
             );
             right -= width + 8.;
         }

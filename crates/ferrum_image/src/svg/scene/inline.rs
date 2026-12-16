@@ -5,11 +5,68 @@ use super::*;
 use ferrum_css::{ComputedStyle, Display};
 use ferrum_html::{Document, Namespace, NodeId, NodeKind};
 use std::collections::HashSet;
+use std::rc::Rc;
+
+/// Document-local inert sprite documents. The network layer is responsible
+/// for same-origin checks, redirects, CSP, and response MIME validation.
+#[derive(Default)]
+pub struct SvgSprites {
+    aliases: HashMap<String, Rc<str>>,
+    requested: HashSet<Rc<str>>,
+    documents: HashMap<Rc<str>, Rc<Scene>>,
+    bytes: usize,
+    nodes: usize,
+}
+
+impl SvgSprites {
+    /// Each URL is downloaded once, even when many fragments reference it.
+    pub fn register(&mut self, raw: &str, absolute: &str) -> bool {
+        if raw.is_empty() || raw.len() > 4096 || absolute.len() > 8192
+            || self.aliases.len() >= 1024 && !self.aliases.contains_key(raw)
+        {
+            return false;
+        }
+        if let Some(url) = self.requested.get(absolute) {
+            self.aliases.insert(raw.to_owned(), Rc::clone(url));
+            return false;
+        }
+        if self.requested.len() >= 64 {
+            return false;
+        }
+        let url: Rc<str> = absolute.into();
+        self.aliases.insert(raw.to_owned(), Rc::clone(&url));
+        self.requested.insert(url)
+    }
+
+    pub fn insert(&mut self, url: &str, bytes: &[u8]) -> bool {
+        let Some(url) = self.requested.get(url) else { return false };
+        if self.documents.contains_key(url) || bytes.len() > 2 << 20 || self.bytes + bytes.len() > 12 << 20 {
+            return false;
+        }
+        let Ok(xml) = std::str::from_utf8(bytes) else { return false };
+        let Ok(scene) = Scene::parse(xml, &[]) else { return false };
+        if self.nodes + scene.nodes.len() > 65536 {
+            return false;
+        }
+        self.bytes += bytes.len();
+        self.nodes += scene.nodes.len();
+        self.documents.insert(Rc::clone(url), Rc::new(scene));
+        true
+    }
+
+    fn target(&self, href: &str) -> Option<(Rc<Scene>, usize)> {
+        let (file, fragment) = href.split_once('#').unwrap_or((href, ""));
+        let scene = self.documents.get(self.aliases.get(file)?)?;
+        let index = if fragment.is_empty() { 0 } else { *scene.ids.get(fragment)? };
+        Some((Rc::clone(scene), index))
+    }
+}
 
 pub struct InlineSvg<'a> {
     doc: &'a Document,
     styles: &'a HashMap<NodeId, ComputedStyle>,
     indices: HashMap<NodeId, HashMap<&'a str, NodeId>>,
+    sprites: Option<&'a SvgSprites>,
 }
 
 impl<'a> InlineSvg<'a> {
@@ -18,7 +75,13 @@ impl<'a> InlineSvg<'a> {
             doc,
             styles,
             indices: HashMap::new(),
+            sprites: None,
         }
+    }
+
+    pub fn with_sprites(mut self, sprites: Option<&'a SvgSprites>) -> Self {
+        self.sprites = sprites;
+        self
     }
 
     pub fn image(
@@ -28,10 +91,22 @@ impl<'a> InlineSvg<'a> {
         h: u32,
         current_color: [u8; 4],
     ) -> Option<RgbaImage> {
+        self.image_for_viewport(root, w, h, current_color, (w as f32, h as f32))
+    }
+
+    pub fn image_for_viewport(
+        &mut self,
+        root: NodeId,
+        w: u32,
+        h: u32,
+        current_color: [u8; 4],
+        viewport: (f32, f32),
+    ) -> Option<RgbaImage> {
         let mut builder = Builder {
             scene: Scene {
                 nodes: Vec::new(),
                 ids: HashMap::new(),
+                external: HashMap::new(),
             },
             source: 16 << 20,
             attrs: 262144,
@@ -41,12 +116,24 @@ impl<'a> InlineSvg<'a> {
         if builder.scene.nodes.first()?.name != "svg" {
             return None;
         }
+        // With no viewBox the initial coordinates are CSS pixels, not
+        // those of the default square used by an SVG image decoder.
+        let first = &mut builder.scene.nodes[0];
+        if first.attr("viewBox").is_none() && viewport.0 > 0. && viewport.1 > 0. {
+            first.attrs.push(("width".into(), viewport.0.to_string()));
+            first.attrs.push(("height".into(), viewport.1.to_string()));
+        }
         let mut compared = HashSet::<NodeId>::new();
         let mut index = 0;
         let mut tree = None;
         let mut pending = Vec::new();
         while index < builder.scene.nodes.len() {
             let e = &builder.scene.nodes[index];
+            if e.name == "use" && let Some(sprites) = self.sprites
+                && let Some(target) = e.raw_href().and_then(|href| sprites.target(href))
+            {
+                builder.scene.external.insert(index, target);
+            }
             for reference in [
                 e.href(),
                 e.link("fill"),

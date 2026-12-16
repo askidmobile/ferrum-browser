@@ -43,6 +43,10 @@ struct Slot {
     counter: ferrum_net::cache::SegmentCounter,
     owner: ObjId,
     buffer: Buffer,
+    // Preserve the Web IDL double values across reads. The coded frame
+    // index uses microseconds, which cannot round-trip arbitrary setters.
+    timestamp_offset: f64,
+    append_window: (f64, f64),
     active: bool,
     operation: Option<(u64, Operation)>,
 }
@@ -53,6 +57,41 @@ enum Operation {
 enum Action {
     Event(&'static str),
     Complete(u64),
+}
+
+fn trace_buffer(rt: &JsRuntime, sb: ObjId, event: &'static str, cause: &'static str,
+                completed: Option<(u64, usize)>) {
+    if ferrum_media::trace_start().is_none() { return; }
+    let reg = &rt.media.mse;
+    let Some(slot) = reg.buffers.get(&sb) else { return };
+    let m = &reg.sources[&slot.owner];
+    let e = m.node.and_then(|node| rt.media.items.get(&node));
+    let pos = e.map_or(0, Element::position);
+    let (op, size, lo, hi) = match &slot.operation {
+        Some((serial, Operation::Append(data))) => (*serial, data.len(), -1, -1),
+        Some((serial, Operation::Remove(lo, hi))) => (*serial, 0, *lo, *hi),
+        None => {
+            let (serial, bytes) = completed.unwrap_or_default();
+            (serial, bytes, -1, -1)
+        }
+    };
+    let b = &slot.buffer;
+    let total = reg.buffers.values().map(|slot| slot.buffer.bytes() + match &slot.operation {
+        Some((_, Operation::Append(data))) => data.len(),
+        _ => 0,
+    }).sum::<usize>();
+    let ranges = m.feed.buffered();
+    ferrum_media::trace(format_args!(
+        "event={event} cause={cause} js_ms={:.3} node={} source={} sb={} player={} op={op} bytes={size} from_us={lo} to_us={hi} pos_us={pos} pending_bytes={} retained_bytes={} document_bytes={total} append_limit={MAX_APPEND} buffer_limit={MAX_BUFFER_BYTES} document_limit={MAX_DOCUMENT} tasks={} task_limit={MAX_TASKS} offset_us={} window_us={}:{} active={} updating={} ranges={} gap_us={}",
+        rt.now_ms(), m.node.map_or(0, |n| n.0), slot.owner.0, sb.0,
+        e.and_then(|e| e.player.as_ref()).map_or(0, Player::trace_id),
+        b.pending(), b.bytes(), reg.tasks.len(), b.timestamp_offset, b.window.0, b.window.1,
+        slot.active, b.updating, ferrum_media::segments::TraceRanges(&ranges),
+        ferrum_media::segments::gap_at(&ranges, pos),
+    ));
+    if completed.is_some() {
+        b.trace_tracks(format_args!("source={} sb={} op={op} pos_us={pos}", slot.owner.0, sb.0), pos);
+    }
 }
 
 impl Registry {
@@ -99,6 +138,7 @@ impl Registry {
     fn stop(&mut self, id: ObjId) {
         if let Some(slot) = self.buffers.get_mut(&id) {
             slot.buffer.abort();
+            slot.append_window = (0., f64::INFINITY);
             slot.counter.update(slot.buffer.bytes(), 0);
             if slot.operation.take().is_some() {
                 self.post(id, "abort");
@@ -140,20 +180,45 @@ impl Registry {
         let Some(m) = self.sources.get(&id) else {
             return Vec::new();
         };
-        let buffered = m.feed.buffered();
         if !seek {
-            return buffered;
+            return m.feed.buffered();
         }
         if let Some(d) = m.duration
             && d != i64::MAX
         {
             return if d > 0 { vec![(0, d)] } else { vec![] };
         }
+        let buffered = m.feed.buffered();
         match (m.live, buffered.first(), buffered.last()) {
             (Some((a, b)), Some(&(start, _)), Some(&(_, end))) => vec![(a.min(start), b.max(end))],
             (Some(range), _, _) => vec![range],
             (_, _, Some(&(_, end))) => vec![(0, end)],
             _ => vec![],
+        }
+    }
+    pub fn buffered_end(&self, id: ObjId, position: i64) -> i64 {
+        self.sources
+            .get(&id)
+            .and_then(|m| m.feed.buffered_end(position))
+            .unwrap_or(0)
+    }
+    /// MSE SourceBuffer monitoring. Allow at least half a second of wall
+    /// time for the app to refill an open range before running out of data.
+    pub fn data_state(&self, id: ObjId, position: i64, rate: f64, waiting: bool) -> u8 {
+        let Some(m) = self.sources.get(&id) else { return 0 };
+        let Some(end) = m.feed.buffered_end(position) else { return 1 };
+        if waiting {
+            return 2;
+        }
+        if m.ended && m.duration == Some(end) {
+            return 4;
+        }
+        if end == position {
+            2
+        } else if end - position < micros(0.5 * rate) {
+            3
+        } else {
+            4
         }
     }
     pub fn metadata(&self, id: ObjId) -> Option<(u32, u32)> {
@@ -292,6 +357,7 @@ pub(super) fn detach(rt: &mut JsRuntime, node: NodeId) {
     rt.media.mse.post(id, "sourceclose");
 }
 fn unlink(rt: &mut JsRuntime, id: ObjId, sb: ObjId) {
+    trace_buffer(rt, sb, "buffer_unlink", "detach_or_remove", None);
     let reg = &mut rt.media.mse;
     reg.stop(sb);
     let Some(slot) = reg.buffers.remove(&sb) else {
@@ -341,6 +407,8 @@ fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
             counter: rt.http_client.cache.track_segments(),
             owner: id,
             buffer,
+            timestamp_offset: 0.,
+            append_window: (0., f64::INFINITY),
             active: false,
             operation: None,
         },
@@ -348,6 +416,7 @@ fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     rt.media.mse.sources.get_mut(&id).unwrap().ids.push(sb);
     refresh_lists(rt, id);
     rt.media.mse.post(list, "addsourcebuffer");
+    trace_buffer(rt, sb, "buffer_add", "script", None);
     Ok(JsVal::Object(sb))
 }
 fn drop_buffer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
@@ -417,6 +486,11 @@ fn end(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
         .map(|sb| rt.media.mse.buffers[sb].buffer.duration())
         .max()
         .unwrap_or(0);
+    if let Some(node) = node {
+        trace_element(rt, node, "end_of_stream", match error.as_deref() {
+            Some("decode") => "decode", Some("network") => "network", _ => "normal",
+        });
+    }
     rt.media.mse.sources.get_mut(&id).unwrap().ended = true;
     rt.media.mse.post(id, "sourceended");
     if let (Some(why), Some(n)) = (error, node) {
@@ -459,6 +533,7 @@ fn append(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
             .node
             .is_none_or(|n| rt.media.items.get(&n).is_none_or(|e| e.error.is_some()))
     {
+        trace_buffer(rt, sb, "append_reject", "invalid_state", None);
         return Err(invalid(rt));
     }
     let Some(bytes) = args.first().and_then(|v| rt.extract_buffer_source(v)) else {
@@ -480,10 +555,15 @@ fn append(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
         || slot.buffer.bytes() + bytes.len() > MAX_BUFFER_BYTES
         || reg.tasks.len() > MAX_TASKS - 8
     {
+        if ferrum_media::trace_start().is_some() {
+            ferrum_media::trace(format_args!("event=append_reject cause=quota source={} sb={} bytes={} used_bytes={used} tasks={}",
+                id.0, sb.0, bytes.len(), reg.tasks.len()));
+        }
         return Err(limit(rt));
     }
     rt.media.mse.reopen(id);
     rt.media.mse.start(sb, Operation::Append(bytes));
+    trace_buffer(rt, sb, "append_start", "script", None);
     Ok(JsVal::Undefined)
 }
 fn remove(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
@@ -507,10 +587,12 @@ fn remove(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     }
     reg.reopen(id);
     reg.start(sb, Operation::Remove(micros(start), micros(end)));
+    trace_buffer(rt, sb, "remove_start", "script", None);
     Ok(JsVal::Undefined)
 }
 fn abort(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
     let (sb, id) = slot(rt, this)?;
+    trace_buffer(rt, sb, "abort_call", "script", None);
     let reg = &mut rt.media.mse;
     if reg.sources[&id].state() != "open"
         || matches!(reg.buffers[&sb].operation, Some((_, Operation::Remove(..))))
@@ -548,24 +630,31 @@ fn read_source(rt: &mut JsRuntime, this: JsVal, key: &str) -> ResultVal {
     })
 }
 fn read_buffer(rt: &mut JsRuntime, this: JsVal, key: &str) -> ResultVal {
-    let (sb, _) = slot(rt, this)?;
-    let b = &rt.media.mse.buffers[&sb].buffer;
+    let (sb, owner) = slot(rt, this)?;
+    let slot = &rt.media.mse.buffers[&sb];
+    let b = &slot.buffer;
     Ok(match key {
         "updating" => JsVal::Bool(b.updating),
         "buffered" => {
-            let r = b.ranges();
+            let r = b.ranges_for_state(rt.media.mse.sources[&owner].ended);
             time_ranges(rt, r)
         }
         "mode" => JsVal::str(if b.sequence { "sequence" } else { "segments" }),
-        "timestampOffset" => num(seconds(b.timestamp_offset)),
-        "appendWindowStart" => num(seconds(b.window.0)),
-        _ => num(as_time(b.window.1)),
+        "timestampOffset" => num(slot.timestamp_offset),
+        "appendWindowStart" => num(slot.append_window.0),
+        _ => num(slot.append_window.1),
     })
 }
 fn write_buffer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], key: &str) -> ResultVal {
     let value = args.first().unwrap_or(&JsVal::Undefined);
     let mode = if key == "mode" {
-        Some(rt.val_to_string(value))
+        // An invalid enum value assigned through an IDL attribute is
+        // ignored without entering the setter or reopening an ended source.
+        match rt.val_to_string(value).as_str() {
+            "sequence" => Some(true),
+            "segments" => Some(false),
+            _ => return Ok(JsVal::Undefined),
+        }
     } else {
         None
     };
@@ -584,19 +673,22 @@ fn write_buffer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], key: &str) -> R
         }
         reg.reopen(id);
     }
-    let b = &mut reg.buffers.get_mut(&sb).unwrap().buffer;
+    let slot = reg.buffers.get_mut(&sb).unwrap();
+    let b = &mut slot.buffer;
     match key {
-        "mode" => match mode.as_deref() {
-            Some("segments") => b.sequence = false,
-            Some("sequence") => {
-                b.sequence = true;
-                b.set_sequence_start(b.duration());
-            }
-            _ => return Err(rt.throw_str("TypeError: invalid buffer mode")),
-        },
-        "timestampOffset" => b.set_sequence_start(micros(n)),
-        "appendWindowStart" if n >= 0. && micros(n) < b.window.1 => b.window.0 = micros(n),
-        "appendWindowEnd" if micros(n) > b.window.0 => b.window.1 = micros(n),
+        "mode" => b.set_sequence_mode(mode.unwrap()),
+        "timestampOffset" => {
+            slot.timestamp_offset = n;
+            b.set_sequence_start(micros(n));
+        }
+        "appendWindowStart" if n >= 0. && n < slot.append_window.1 => {
+            slot.append_window.0 = n;
+            b.window.0 = micros(n);
+        }
+        "appendWindowEnd" if n > slot.append_window.0 => {
+            slot.append_window.1 = n;
+            b.window.1 = micros(n);
+        }
         _ => return Err(rt.throw_str("TypeError: invalid append window")),
     }
     Ok(JsVal::Undefined)
@@ -611,6 +703,11 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         return;
     }
     let id = slot.owner;
+    let event = if matches!(&slot.operation, Some((_, Operation::Append(_)))) {
+        "append_end"
+    } else {
+        "remove_end"
+    };
     let mut appended = 0;
     let res = match slot.operation.take().unwrap().1 {
         Operation::Append(bytes) => {
@@ -623,6 +720,9 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         }
     };
     slot.counter.update(slot.buffer.bytes(), appended);
+    if slot.buffer.timestamp_offset != micros(slot.timestamp_offset) {
+        slot.timestamp_offset = seconds(slot.buffer.timestamp_offset);
+    }
     slot.buffer.updating = false;
     let was_active = slot.active;
     let init_duration = slot.buffer.initialization().map(|m| m.duration);
@@ -646,9 +746,12 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         }
     }
     if res.is_err() || rt.media.mse.publish(id).is_err() {
+        trace_buffer(rt, sb, event, if res.is_err() { "parse_error" } else { "publish_error" },
+            Some((serial, appended)));
         let reg = &mut rt.media.mse;
         let slot = reg.buffers.get_mut(&sb).unwrap();
         slot.buffer.abort();
+        slot.append_window = (0., f64::INFINITY);
         slot.counter.update(slot.buffer.bytes(), 0);
         reg.post(sb, "error");
         reg.post(sb, "updateend");
@@ -659,6 +762,7 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         }
         return;
     }
+    trace_buffer(rt, sb, event, "ok", Some((serial, appended)));
     if let Some(node) = node {
         if let Some(dims) = rt.media.mse.metadata(id)
             && let Some(e) = rt.media.items.get_mut(&node)
@@ -684,6 +788,10 @@ pub(super) fn tick(rt: &mut JsRuntime) {
         };
         match action {
             Action::Event(name) => {
+                if ferrum_media::trace_start().is_some() {
+                    ferrum_media::trace(format_args!("event=mse_dispatch cause={name} js_ms={:.3} target={} tasks={}",
+                        rt.now_ms(), id.0, rt.media.mse.tasks.len()));
+                }
                 let ev = events::create(rt, name, true);
                 events::dispatch(rt, id, ev);
                 rt.drain_microtasks();

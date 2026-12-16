@@ -160,6 +160,9 @@ impl Decoder {
     pub fn open(_: &Configuration) -> Result<Self, String> {
         Err("No platform decoder".into())
     }
+    pub fn open_after(cfg: &Configuration, _: Option<Self>) -> Result<Self, String> {
+        Self::open(cfg)
+    }
     pub fn submit(
         &mut self,
         _data: &[u8],

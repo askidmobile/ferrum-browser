@@ -168,6 +168,9 @@ impl Policy<'_> {
         }
         let mut check = HttpRequest::subresource_get(req.url.clone(), self.origin);
         check.method = "OPTIONS".into();
+        // The preliminary authorization belongs to the same fetch. Its
+        // DNS wait must survive the page only when the original fetch can.
+        check.keepalive = req.keepalive;
         check.headers.push(("Origin".into(), self.origin_value()));
         check
             .headers

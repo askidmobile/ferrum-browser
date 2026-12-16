@@ -23,6 +23,7 @@ impl<'a> Plan<'a> {
             count: 0,
             inspected: 0,
             completion: Completion::Empty,
+            append: None,
         };
         let mut c = Compiler {
             rt,
@@ -34,9 +35,15 @@ impl<'a> Plan<'a> {
             plan: &mut p,
             nodes: 0,
         };
+        let suffix = c.append_target(body);
         let cond = c.test(test, 0)?;
         c.emit(Op::Test(cond))?;
-        c.statement(body, 0)?;
+        if let Some(expr) = suffix {
+            let unit = c.append_unit(expr)?;
+            c.plan.append.as_mut()?.unit = unit;
+        } else {
+            c.statement(body, 0)?;
+        }
         if let Some(step) = step {
             c.expression(step, 0)?;
         }
@@ -304,7 +311,7 @@ impl<'a> Compiler<'_, 'a> {
             }
             _ => return None,
         };
-        if let Some(n) = self.plan.arrays.iter().position(|s| s.id == id) {
+        if let Some(n) = self.plan.arrays.iter().position(|s| s.id == Some(id)) {
             return Some(n);
         }
         {
@@ -402,7 +409,7 @@ impl<'a> Compiler<'_, 'a> {
             _ => false,
         };
         self.plan.arrays.push(Sequence {
-            id,
+            id: Some(id),
             elements,
             length,
             writable,
@@ -411,6 +418,9 @@ impl<'a> Compiler<'_, 'a> {
         Some(index)
     }
     fn length(&mut self, object: &JsExpr) -> Option<Reg> {
+        if let Some(text) = self.str_const(object) {
+            return self.const_reg(text.utf16_len() as f64);
+        }
         let n = self.sequence(object)?;
         let array = &self.plan.arrays[n];
         let rt = &*self.rt;
@@ -420,7 +430,7 @@ impl<'a> Compiler<'_, 'a> {
         if let Elements::Typed(_, _, _, _) = array.elements {
             // "length" can be shadowed or replaced on a typed array. Only
             // the original built-in getter is free of observable JS effects.
-            let obj = &rt.heap[array.id.0];
+            let obj = &rt.heap[array.id?.0];
             if obj.props.contains_key("length") {
                 return None;
             }
@@ -472,12 +482,106 @@ impl<'a> Compiler<'_, 'a> {
     fn str_const(&self, x: &JsExpr) -> Option<crate::value::JsString> {
         match x {
             JsExpr::Str(s) => Some(s.clone()),
+            JsExpr::Ident(name) if self.plan.append.as_ref().is_some_and(|a| a.name == name) => None,
             JsExpr::Ident(name) => match self.binding(name)?.1 {
                 JsVal::Str(s) => Some(s.clone()),
                 _ => None,
             },
             _ => None,
         }
+    }
+
+    fn intrinsic(&self, object: ObjId, name: &str, expected: NativeFn) -> Option<()> {
+        let slot = self.rt.heap[object.0].props.get(name)?;
+        if slot.accessor {
+            return None;
+        }
+        let JsVal::Object(method) = slot.value else { return None };
+        matches!(self.rt.heap[method.0].kind, ObjectKind::Function(JsFunction::Native { func, .. })
+            if std::ptr::fn_addr_eq(func, expected)).then_some(())
+    }
+
+    fn append_target(&mut self, body: &'a JsStmt) -> Option<&'a JsExpr> {
+        let stmt = match body {
+            JsStmt::Block(list) if list.len() == 1 => &list[0],
+            _ => body,
+        };
+        let JsStmt::Expr(JsExpr::Assign { op, target, value, .. }) = stmt else { return None };
+        let JsExpr::Ident(name) = &**target else { return None };
+        let expr = match op {
+            JsAssignOp::Add => &**value,
+            JsAssignOp::Assign => {
+                let JsExpr::Binary(JsBinOp::Add, left, right) = &**value else { return None };
+                if !matches!(&**left, JsExpr::Ident(n) if n == name) { return None; }
+                &**right
+            }
+            _ => return None,
+        };
+        let (env, JsVal::Str(text), global, true) = self.binding(name)? else { return None };
+        if global && !matches!(&self.rt.heap[self.rt.global_obj.0].props.get(name)?.value,
+            JsVal::Str(other) if text == other)
+        {
+            return None;
+        }
+        self.plan.append = Some(Append {
+            name, env, global, original: text.clone(), unit: 0, suffix: Vec::new(),
+        });
+        Some(expr)
+    }
+
+    fn append_unit(&mut self, expr: &'a JsExpr) -> Option<Reg> {
+        match expr {
+            JsExpr::Index { object, index, optional: false } => self.character_code(object, index, 0),
+            JsExpr::Call { callee, args, optional: false } => {
+                let JsExpr::Member { object, prop, optional: false, .. } = &**callee else { return None };
+                let [ArrayElem::Single(index)] = args.as_slice() else { return None };
+                match prop.as_str() {
+                    "charAt" => {
+                        self.intrinsic(self.rt.string_proto, prop, strings::char_at_method)?;
+                        self.character_code(object, index, 0)
+                    }
+                    "fromCharCode" => {
+                        let JsExpr::Ident(name) = &**object else { return None };
+                        let JsVal::Object(ctor) = *self.binding(name)?.1 else { return None };
+                        if !matches!(self.rt.heap[ctor.0].kind, ObjectKind::Function(JsFunction::Native { .. })) {
+                            return None;
+                        }
+                        self.intrinsic(ctor, prop, strings::from_char_code)?;
+                        self.number(index, 0)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn character_code(&mut self, receiver: &JsExpr, index: &'a JsExpr, d: usize) -> Option<Reg> {
+        let text = self.str_const(receiver)?;
+        let length = text.utf16_len();
+        let elements = if text.ascii_len().is_some() {
+            Elements::Ascii(text)
+        } else {
+            // Bound the cost of converting non-ASCII UTF-8 even if a later
+            // expression makes us abandon this plan before the first read.
+            self.plan.inspected = self.plan.inspected.checked_add(length)?;
+            if self.plan.inspected > 8192 {
+                return None;
+            }
+            Elements::Utf16(text.units().collect())
+        };
+        let at = self.number(index, d + 1)?;
+        let sequence = self.plan.arrays.len();
+        self.plan.arrays.push(Sequence {
+            id: None,
+            elements,
+            length,
+            writable: false,
+            growable: false,
+        });
+        // A fractional, negative or out-of-range index exits before stores
+        // are committed. The interpreter replays it with JS coercion/NaN.
+        self.read(sequence, at)
     }
     fn bool_const(&mut self, x: &'a JsExpr, d: usize) -> Option<bool> {
         self.enter(d)?;
@@ -545,6 +649,13 @@ impl<'a> Compiler<'_, 'a> {
                 args,
                 optional: false,
             } => {
+                if let JsExpr::Member { object, prop, optional: false, .. } = &**callee
+                    && prop == "charCodeAt"
+                    && let [ArrayElem::Single(index)] = args.as_slice()
+                {
+                    self.intrinsic(self.rt.string_proto, prop, strings::char_code_at)?;
+                    return self.character_code(object, index, d);
+                }
                 let JsExpr::Ident(name) = &**callee else {
                     return None;
                 };

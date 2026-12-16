@@ -50,6 +50,9 @@ struct Batch {
 }
 #[derive(Debug, Default)]
 pub struct Observers {
+    // A small invalidation hint for synchronous layout after the ordinary
+    // reflow budget runs out. Retain neither text nor per-node state.
+    recent_content: VecDeque<(u64, NodeId)>,
     subscriptions: Vec<Registration>,
     records: HashMap<usize, Vec<Record>>,
     pending: VecDeque<usize>,
@@ -91,6 +94,20 @@ impl Observers {
     }
     pub fn roots(&self) -> impl Iterator<Item = usize> + '_ {
         self.subscriptions.iter().map(|s| s.id)
+    }
+    /// Pending records keep the referenced nodes observable until delivery,
+    /// even when script removes their subtree before the next checkpoint.
+    pub fn trace_nodes(&self, mut visit: impl FnMut(NodeId)) {
+        for record in self.records.values().flatten() {
+            visit(record.target);
+            if let Change::ChildList(kids) = record.change.as_ref() {
+                for node in kids.added.iter().chain(&kids.removed)
+                    .chain(&kids.next).chain(&kids.previous)
+                {
+                    visit(*node);
+                }
+            }
+        }
     }
     pub fn take(&mut self, id: usize) -> Vec<Record> {
         self.records.remove(&id).unwrap_or_default()
@@ -243,6 +260,37 @@ impl Observers {
 }
 
 impl Document {
+    fn note_content_change(&mut self, node: NodeId) {
+        let changes = &mut self.mutations.recent_content;
+        let next = self.dirty_generation.wrapping_add(1);
+        if let Some((generation, last)) = changes.back_mut() && *last == node {
+            *generation = next;
+            return;
+        }
+        if changes.len() == 16 {
+            changes.pop_front();
+        }
+        changes.push_back((next, node));
+    }
+
+    /// For a removed subtree the recorded target is its former parent.
+    /// This hint is bounded and is never used to skip a normal reflow.
+    pub fn has_recent_content_change(&self, root: NodeId, since: u64) -> bool {
+        for &(generation, node) in self.mutations.recent_content.iter().rev() {
+            if generation <= since {
+                break;
+            }
+            let mut current = Some(node);
+            while let Some(id) = current {
+                if id == root {
+                    return true;
+                }
+                current = self.nodes.get(id.0).and_then(|n| n.parent);
+            }
+        }
+        false
+    }
+
     pub fn end_children(&mut self, target: NodeId) {
         if let Some(batch) = self.mutations.batches.get_mut(&target) {
             batch.depth -= 1;
@@ -256,6 +304,7 @@ impl Document {
         }
     }
     pub(crate) fn child_record(&mut self, parent: NodeId, child: NodeId, added: bool) {
+        self.note_content_change(parent);
         self.component_connection(parent,child,added);
         if self.mutations.subscriptions.is_empty() {
             return;
@@ -294,6 +343,9 @@ impl Document {
         }
     }
     pub fn set_character_data(&mut self, id: NodeId, value: String) {
+        if let NodeKind::Text(old) = &self.nodes[id.0].kind && *old != value {
+            self.note_content_change(id);
+        }
         if let NodeKind::Text(old) | NodeKind::Comment(old) = &self.nodes[id.0].kind {
             self.mutations
                 .push(&self.nodes, id, Change::Data, Some(old));
