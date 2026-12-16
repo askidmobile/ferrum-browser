@@ -625,3 +625,207 @@ fn numeric_object_reads_require_own_unobservable_properties() {
         "2005,80"
     );
 }
+
+#[test]
+fn numeric_bytecode_deopts_on_holes_undefined_and_strings_after_warmup() {
+    let run_checked = |source: &str| -> (String, (u64, u64, u64, u64)) {
+        let mut rt = page();
+        rt.reset_numeric_bytecode_stats();
+        let val = rt.eval_script(source).unwrap_or_else(|e| panic!("{e}"));
+        let stats = rt.numeric_bytecode_stats();
+        (rt.val_to_string(&val), stats)
+    };
+
+    // 1. Hole read after warmup (>12) with prototype getter side effect and per-iteration hit counter.
+    let hole_for = r#"
+        let protoCalls = 0;
+        let a = new Array(100).fill(2);
+        a[20] = 0; // genuine numeric 0.0 must not deopt
+        delete a[40];
+        let hits = new Array(100).fill(0);
+        let sum = 0;
+        Object.defineProperty(Array.prototype, 40, {
+            configurable: true,
+            get() { protoCalls++; return 1000; }
+        });
+        let out;
+        try {
+            for (let i = 0; i < a.length; i++) {
+                hits[i] += 1;
+                sum += a[i];
+            }
+            out = [
+                sum, protoCalls, 40 in a, Object.hasOwn(a, 40),
+                20 in a, a[20], hits.every(h => h === 1), hits[39], hits[40], hits[41]
+            ].join('|');
+        } finally {
+            delete Array.prototype[40];
+        }
+        out
+    "#;
+    let hole_ref = hole_for.replace(
+        "for (let i = 0; i < a.length; i++) {\n                hits[i] += 1;\n                sum += a[i];\n            }",
+        "let i = 0; do { hits[i] += 1; sum += a[i]; i++; } while (i < a.length);",
+    );
+    let (res_hole, stats_hole) = run_checked(hole_for);
+    let (ref_hole, _) = run_checked(&hole_ref);
+    assert_eq!(res_hole, "1196|1|true|false|true|0|true|1|1|1");
+    assert_eq!(res_hole, ref_hole);
+    assert!(
+        stats_hole.0 > 0 && stats_hole.2 > 0 && stats_hole.3 > 0,
+        "hole loop must enter bytecode with defined bitmap: {stats_hole:?}"
+    );
+
+    // 2. Explicit undefined and string slots after warmup: verify exact JS coercion,
+    //    `i in a`, and absence of duplicated iteration effects.
+    let non_num_for = r#"
+        let a = new Array(80).fill(3);
+        a[24] = 0;
+        a[45] = undefined;
+        let hitsA = new Array(80).fill(0);
+        let sumA = 0;
+        for (let i = 0; i < a.length; i++) {
+            hitsA[i] += 1;
+            sumA += a[i];
+        }
+
+        let b = new Array(80).fill(1);
+        b[45] = "7";
+        let hitsB = new Array(80).fill(0);
+        let sumB = 0;
+        for (let i = 0; i < b.length; i++) {
+            hitsB[i] += 1;
+            sumB += b[i];
+        }
+
+        [
+            Number.isNaN(sumA), 45 in a, a[45] === undefined, hitsA.every(h => h === 1),
+            sumB, typeof sumB, 45 in b, b[45], hitsB.every(h => h === 1)
+        ].join('|')
+    "#;
+    let non_num_ref = r#"
+        let a = new Array(80).fill(3);
+        a[24] = 0;
+        a[45] = undefined;
+        let hitsA = new Array(80).fill(0);
+        let sumA = 0;
+        { let i = 0; do { hitsA[i] += 1; sumA += a[i]; i++; } while (i < a.length); }
+
+        let b = new Array(80).fill(1);
+        b[45] = "7";
+        let hitsB = new Array(80).fill(0);
+        let sumB = 0;
+        { let i = 0; do { hitsB[i] += 1; sumB += b[i]; i++; } while (i < b.length); }
+
+        [
+            Number.isNaN(sumA), 45 in a, a[45] === undefined, hitsA.every(h => h === 1),
+            sumB, typeof sumB, 45 in b, b[45], hitsB.every(h => h === 1)
+        ].join('|')
+    "#;
+    let (res_nn, stats_nn) = run_checked(non_num_for);
+    let (ref_nn, _) = run_checked(non_num_ref);
+    assert_eq!(res_nn, ref_nn);
+    let expected_nn = format!(
+        "true|true|true|true|457{}|string|true|7|true",
+        "1".repeat(34)
+    );
+    assert_eq!(res_nn, expected_nn);
+    assert!(
+        stats_nn.0 >= 2 && stats_nn.2 > 0 && stats_nn.3 >= 2,
+        "undefined/string loops must enter bytecode with defined bitmap: {stats_nn:?}"
+    );
+
+    // 3. Deferred write into hole/undefined/string + forward read + forward miss on hole.
+    let write_and_fwd = r#"
+        let a = new Array(96);
+        for (let i = 0; i < 20; i++) a[i] = i;
+        a[40] = undefined;
+        a[48] = "abc";
+        let writtenSum = 0;
+        for (let i = 0; i < 64; i++) {
+            a[i] = i * 2 + 1;
+            writtenSum += a[i];
+        }
+        let rereadSum = 0;
+        for (let i = 0; i < 64; i++) {
+            rereadSum += a[i];
+        }
+
+        // Deferred write at i followed by forwarded miss on hole at i + 1:
+        let c = new Array(80).fill(4);
+        delete c[38];
+        let side = new Array(80).fill(0);
+        let acc = 0;
+        for (let i = 0; i < 79; i++) {
+            c[i] = i + 100;
+            side[i] += 1;
+            acc += c[i + 1];
+        }
+
+        [
+            writtenSum, rereadSum,
+            25 in a, a[25], 40 in a, a[40], 48 in a, a[48], 63 in a, a[63],
+            64 in a, 95 in a,
+            Number.isNaN(acc), c[37], c[38], 38 in c, side.slice(0, 79).every(h => h === 1)
+        ].join('|')
+    "#;
+    let (res_wf, stats_wf) = run_checked(write_and_fwd);
+    assert_eq!(
+        res_wf,
+        "4096|4096|true|51|true|81|true|97|true|127|false|false|true|137|138|true|true"
+    );
+    assert!(
+        stats_wf.0 >= 3 && stats_wf.2 > 0 && stats_wf.3 >= 2,
+        "write/forward loops must enter bytecode with defined bitmap: {stats_wf:?}"
+    );
+
+    // 4. Max dense snapshot length (8192 elements), crossing the 4096-iteration chunk boundary.
+    let large_8192 = r#"
+        let a = new Array(8192);
+        for (let i = 0; i < 24; i++) a[i] = i;
+        // Fill numeric values across 0..8192 except specific holes/non-numbers after chunk boundary 4096.
+        for (let i = 24; i < 8192; i++) a[i] = 1;
+        a[100] = 0;
+        a[4096] = 0;
+        delete a[5000];
+        a[6000] = undefined;
+        a[7000] = "Z";
+
+        let hits = new Uint8Array(8192);
+        let acc = 0;
+        for (let i = 0; i < a.length; i++) {
+            hits[i] += 1;
+            acc += a[i];
+        }
+        let allOne = true;
+        for (let i = 0; i < hits.length; i++) {
+            if (hits[i] !== 1) allOne = false;
+        }
+
+        // Write numbers into an 8192-element array containing holes past 4096, verify `i in b` and values.
+        let b = new Array(8192);
+        for (let i = 0; i < 32; i++) b[i] = i;
+        for (let i = 0; i < 7500; i++) {
+            b[i] = i + 5;
+        }
+        let bSum = 0;
+        for (let i = 0; i < 7500; i++) {
+            bSum += b[i];
+        }
+
+        [
+            typeof acc, acc.startsWith("NaNZ"),
+            5000 in a, 6000 in a, 7000 in a, a[4096], allOne,
+            bSum, 5000 in b, b[5000], 7499 in b, b[7499], 7500 in b, 8191 in b
+        ].join('|')
+    "#;
+    let (res_8192, stats_8192) = run_checked(large_8192);
+    assert_eq!(
+        res_8192,
+        "string|true|false|true|true|0|true|28158750|true|5005|true|7504|false|false"
+    );
+    assert!(
+        stats_8192.0 >= 3 && stats_8192.1 >= 4 && stats_8192.2 > 8192 && stats_8192.3 >= 2,
+        "8192-element loops must cross 4096 chunk boundary in bytecode with defined bitmap: {stats_8192:?}"
+    );
+}
