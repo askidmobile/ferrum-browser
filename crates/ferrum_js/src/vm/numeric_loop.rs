@@ -24,6 +24,10 @@ std::thread_local! {
     /// Test-only switch allowing unit tests in `numeric_loop` to route
     /// `try_run_asm_x64` directly into `exec_bytecode_portable`.
     static FORCE_PORTABLE_BYTECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional deterministic hook to trigger `Interrupt::cancel` after N chunks
+    /// inside `try_run_asm_x64`, testing chunk-boundary interruption cleanly.
+    static CANCEL_AFTER_CHUNKS: std::cell::RefCell<Option<(crate::Interrupt, u64)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 enum Op {
@@ -619,6 +623,17 @@ impl Plan<'_> {
                 let (entries, chunks, iters, bitmaps) = c.get();
                 c.set((entries, chunks + 1, iters + ctx.iters_done, bitmaps));
             });
+            #[cfg(test)]
+            CANCEL_AFTER_CHUNKS.with_borrow_mut(|hook| {
+                if let Some((interrupt, remaining)) = hook.as_mut() {
+                    if *remaining <= 1 {
+                        interrupt.cancel();
+                        *hook = None;
+                    } else {
+                        *remaining -= 1;
+                    }
+                }
+            });
             let done = ctx.iters_done as usize;
             if done > 0 {
                 rt.step_budget = rt.step_budget.saturating_sub(done * cost);
@@ -962,6 +977,327 @@ mod tests {
             assert_eq!(
                 native_res, portable_res,
                 "{name}: native vs portable JS result mismatch"
+            );
+        }
+    }
+
+    struct CancelHookGuard;
+    impl Drop for CancelHookGuard {
+        fn drop(&mut self) {
+            CANCEL_AFTER_CHUNKS.with_borrow_mut(|h| *h = None);
+        }
+    }
+
+    #[test]
+    fn outer_loop_budgets_chunks_zero_budget_flush_last_and_interrupt_match_portable() {
+        // 1. Exact bytecode iteration counts 1, 2, 4095, 4096, 4097 after warmup (WARMUP - 1 = 11):
+        //    verify chunk counts, exact iters, step_budget, `last` completion value, global/local flush,
+        //    and zero duplicate writes on BOTH default (x64) and portable executors.
+        let warmup_iters = usize::from(WARMUP - 1);
+        for bc_iters in [1usize, 2, 4095, 4096, 4097] {
+            let total_n = warmup_iters + bc_iters;
+            let expected_sum: usize = (0..total_n).sum();
+            let expected_last = (total_n - 1) * 3;
+            let script = format!(
+                r#"
+                var gSum = 0;
+                let a = new Array({total_n}).fill(0);
+                let u = new Uint32Array(64);
+                let lastVal = eval("for (let i = 0; i < {total_n}; i++) {{ gSum += i; a[i] += 1; u[i & 63] += 1; i * 3; }}");
+                let emptyLoop = eval("var e = 0; for (let i = 0; i < {total_n}; i++) {{ e += 1; if (i < 0) e--; }}");
+                let allOne = true, k = 0;
+                do {{ if (a[k] !== 1) allOne = false; k++; }} while (k < a.length);
+                let uSum = 0; k = 0;
+                do {{ uSum += u[k]; k++; }} while (k < u.length);
+                [gSum, globalThis.gSum, lastVal, emptyLoop === undefined, allOne, uSum, e].join('|')
+                "#
+            );
+            let parsed = crate::parser::parse_script(&script).unwrap();
+
+            let mut results = Vec::new();
+            for force_portable in [false, true] {
+                let _guard = ForcePortableGuard::set(force_portable);
+                let mut rt = test_runtime();
+                rt.reset_numeric_bytecode_stats();
+                let start_budget = 500_000usize;
+                let val = rt.eval_parsed(&parsed, start_budget).unwrap();
+                let remaining = rt.step_budget;
+                let stats = rt.numeric_bytecode_stats();
+                assert!(
+                    remaining < start_budget,
+                    "step_budget must decrease for bc_iters={bc_iters}"
+                );
+                assert_eq!(
+                    stats.0, 2,
+                    "expected exactly 2 bytecode loop entries for bc_iters={bc_iters}, portable={force_portable}: {stats:?}"
+                );
+                assert_eq!(
+                    stats.2,
+                    (bc_iters as u64) * 2,
+                    "expected exact bytecode iter count for bc_iters={bc_iters}, portable={force_portable}: {stats:?}"
+                );
+                let expected_chunks_per_loop = if bc_iters >= 4096 { 2u64 } else { 1u64 };
+                assert_eq!(
+                    stats.1,
+                    expected_chunks_per_loop * 2,
+                    "expected exact chunk count for bc_iters={bc_iters}, portable={force_portable}: {stats:?}"
+                );
+                let text = rt.val_to_string(&val);
+                assert_eq!(
+                    text,
+                    format!("{expected_sum}|{expected_sum}|{expected_last}|true|true|{total_n}|{total_n}")
+                );
+                results.push((text, remaining, stats));
+            }
+            assert_eq!(results[0].0, results[1].0);
+            assert_eq!(results[0].1, results[1].1, "step_budget mismatch for bc_iters={bc_iters}");
+            assert_eq!(results[0].2, results[1].2, "bytecode stats mismatch for bc_iters={bc_iters}");
+        }
+
+        // 2. Zero-budget outer loop behavior (`vm/numeric_loop.rs:564-567`):
+        //    when `rt.step_budget / cost == 0`, `try_run_asm_x64` must NOT invoke `exec_bytecode`
+        //    with `budget_iters == 0`, and must leave `last`, scalars, and arrays completely untouched.
+        for force_portable in [false, true] {
+            let _guard = ForcePortableGuard::set(force_portable);
+            let mut rt = test_runtime();
+            rt.eval_script("var i = 0, s = 0, arr = [10, 20, 30, 40];").unwrap();
+            let loop_ast = crate::parser::parse_script(
+                "for (; i < 4; i++) { arr[i] = i + 100; s += i; }",
+            )
+            .unwrap();
+            let JsStmt::For {
+                cond: Some(test),
+                step,
+                body,
+                ..
+            } = &loop_ast[0]
+            else {
+                panic!("expected for loop");
+            };
+            let env = rt.global_env;
+            let this_val = JsVal::Object(rt.global_obj);
+            let mut plan =
+                Plan::compile(&mut rt, env, test, body, step.as_deref(), &this_val)
+                    .expect("loop must compile to Plan");
+            let mut bufs = Vec::new();
+            let mut last = JsVal::Number(987.5);
+
+            // Test both `step_budget == 0` and `0 < step_budget < cost` (e.g. cost = 2, step_budget = 1).
+            for (budget, cost) in [(0usize, 1usize), (1usize, 2usize)] {
+                rt.reset_numeric_bytecode_stats();
+                rt.step_budget = budget;
+                let res = plan.try_run_asm_x64(&mut rt, &mut bufs, &mut last, cost);
+                assert_eq!(
+                    res,
+                    Some((false, false, 0)),
+                    "zero max_iters must return (false, false, 0) (portable={force_portable})"
+                );
+                let (entries, chunks, iters, _) = rt.numeric_bytecode_stats();
+                assert_eq!(entries, 1);
+                assert_eq!(chunks, 0, "exec_bytecode must NOT be called when max_iters == 0");
+                assert_eq!(iters, 0);
+                assert_eq!(rt.step_budget, budget);
+                assert_eq!(rt.val_to_string(&last), "987.5");
+            }
+            let arr_after = rt.eval_script("[i, s, arr.join(',')].join('|')").unwrap();
+            assert_eq!(rt.val_to_string(&arr_after), "0|0|10,20,30,40");
+        }
+
+        // 3. Deterministic interruption between 4096-iteration chunks:
+        //    chunk 1 executes 4096 iterations, then Interrupt cancels before chunk 2.
+        //    Verify AbortError, step_budget==0, flushed chunk-1 state, and zero duplicate writes.
+        let mut interrupt_states = Vec::new();
+        for force_portable in [false, true] {
+            let _guard = ForcePortableGuard::set(force_portable);
+            let _cancel_guard = CancelHookGuard;
+            let mut rt = test_runtime();
+            rt.eval_script("var i = 0, sum = 0; var hits = new Uint8Array(6000); var arr = new Array(6000).fill(0);")
+                .unwrap();
+            let loop_prog = crate::parser::parse_script(
+                "for (; i < 6000; i++) { hits[i] += 1; arr[i] = i + 1; sum += i; }",
+            )
+            .unwrap();
+            let interrupt = crate::Interrupt::default();
+            let version = interrupt.version();
+            CANCEL_AFTER_CHUNKS.with_borrow_mut(|h| *h = Some((interrupt.clone(), 1)));
+            rt.reset_numeric_bytecode_stats();
+
+            let err = interrupt
+                .run(version, || rt.eval_parsed(&loop_prog, 500_000))
+                .expect_err("loop must abort on inter-chunk interrupt");
+            let err_str = rt.val_to_string(&err);
+            assert!(
+                err_str.contains("AbortError: Script interrupted"),
+                "unexpected error: {err_str}"
+            );
+            assert_eq!(rt.step_budget, 0, "interrupted execution must zero step_budget");
+
+            let stats = rt.numeric_bytecode_stats();
+            assert_eq!(stats.0, 1, "expected 1 bytecode entry: {stats:?}");
+            assert_eq!(stats.1, 1, "expected exactly 1 completed chunk before interrupt: {stats:?}");
+            assert_eq!(stats.2, 4096, "expected exactly 4096 bytecode iters in chunk 1: {stats:?}");
+
+            // Inspect flushed state after interruption (use a fresh budget for inspection script).
+            // Warmup executes WARMUP - 1 = 11 iterations before entering bytecode; chunk 1 runs 4096.
+            let expected_done = u64::from(WARMUP - 1) + 4096;
+            let expected_sum = expected_done * (expected_done - 1) / 2;
+            let check = rt
+                .eval_script(&format!(
+                    r#"
+                    let expectedDone = {expected_done};
+                    let preOk = true, postOk = true, k = 0;
+                    do {{
+                        if (hits[k] !== 1 || arr[k] !== k + 1) preOk = false;
+                        k++;
+                    }} while (k < expectedDone);
+                    do {{
+                        if (hits[k] !== 0 || arr[k] !== 0) postOk = false;
+                        k++;
+                    }} while (k < 6000);
+                    [i, sum, preOk, postOk].join('|')
+                    "#
+                ))
+                .unwrap();
+            let state_str = rt.val_to_string(&check);
+            assert_eq!(
+                state_str,
+                format!("{expected_done}|{expected_sum}|true|true"),
+                "inter-chunk flushed state mismatch (portable={force_portable})"
+            );
+            interrupt_states.push((state_str, stats));
+        }
+        assert_eq!(interrupt_states[0], interrupt_states[1]);
+    }
+
+    #[test]
+    fn fixed_seed_plan_generated_js_loops_match_interpreter_x64_and_portable() {
+        const SEED: u64 = 0x5EED_41A9_0002_4502;
+        const CASES: usize = 36;
+        let mut state = SEED;
+        let mut next_u64 = || -> u64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let typed_ctors = [
+            "Float64Array",
+            "Float32Array",
+            "Uint8Array",
+            "Int8Array",
+            "Uint8ClampedArray",
+            "Uint16Array",
+            "Int16Array",
+            "Uint32Array",
+            "Int32Array",
+        ];
+        let bin_ops = ["+", "-", "*", "|", "^", "&"];
+
+        for case_idx in 0..CASES {
+            let ctor = typed_ctors[case_idx % typed_ctors.len()];
+            let n = 48 + (next_u64() as usize % 48);
+            let hole_idx = 20 + (next_u64() as usize % (n - 24));
+            let op1 = bin_ops[next_u64() as usize % bin_ops.len()];
+            let op2 = bin_ops[next_u64() as usize % bin_ops.len()];
+            let k1 = 1 + (next_u64() as usize % 13);
+            let k2 = 1 + (next_u64() as usize % 7);
+            let side_at = 18 + (next_u64() as usize % (n - 20));
+            let mode = case_idx % 3;
+
+            let setup = format!(
+                r#"
+                let ta = new {ctor}(32);
+                let t = 0;
+                do {{ ta[t] = (t * {k1}) - 11.5; t++; }} while (t < 32);
+                let dense = new Array({n}).fill(0);
+                t = 0;
+                do {{ dense[t] = (t * {k2}) - 5; t++; }} while (t < {n});
+                delete dense[{hole_idx}];
+                let hits = new Uint8Array({n});
+                let acc = 17, sideCount = 0, i = 0, v = 0, f = 0, x = 0;
+                "#
+            );
+
+            let body = match mode {
+                0 => {
+                    // Dense write into hole + forwarded read + typed read then write
+                    format!(
+                        r#"
+                        hits[i] += 1;
+                        v = ta[i & 31];
+                        dense[i] = (v {op1} i) + 0.5;
+                        f = dense[i];
+                        ta[(i + 3) & 31] = (f {op2} {k1}) - 2.25;
+                        acc = ((acc + f) | 0) + (v | 0);
+                        "#
+                    )
+                }
+                1 => {
+                    // Read dense array hitting hole after warmup + side exit guard
+                    format!(
+                        r#"
+                        hits[i] += 1;
+                        if (i === {side_at}) sideCount += 1;
+                        acc = ((acc + dense[i]) | 0) + {k2};
+                        ta[i & 31] = (i * {k1}) / 2;
+                        "#
+                    )
+                }
+                _ => {
+                    // Typed read + bit shifts + typed write + dense write/forward + side exit
+                    format!(
+                        r#"
+                        hits[i] += 1;
+                        v = ta[i & 31];
+                        x = ((i * {k1}) << (i & 3)) ^ ((i + {k2}) >>> 1);
+                        ta[i & 31] = x / 4;
+                        dense[i] = (v {op1} {k2});
+                        f = dense[i];
+                        if (i === {side_at}) sideCount += 7;
+                        acc = (acc + (f | 0)) | 0;
+                        "#
+                    )
+                }
+            };
+
+            let tail = format!(
+                r#"
+                let hOk = true;
+                t = 0;
+                do {{ if (hits[t] !== 1) hOk = false; t++; }} while (t < hits.length);
+                [acc, sideCount, hOk, {hole_idx} in dense, dense[{hole_idx}], String(ta)].join('|')
+                "#
+            );
+
+            let ref_src = format!("{setup} do {{ {body} i++; }} while (i < {n}); {tail}");
+            let for_src = format!("{setup} for (; i < {n}; i++) {{ {body} }} {tail}");
+
+            let (ref_res, ref_stats) = eval_with_mode(&ref_src, false);
+            assert_eq!(
+                ref_stats.0, 0,
+                "seed={SEED:#x} case={case_idx}: do..while reference must not enter bytecode"
+            );
+
+            let (native_res, native_stats) = eval_with_mode(&for_src, false);
+            let (portable_res, portable_stats) = eval_with_mode(&for_src, true);
+
+            assert!(
+                native_stats.0 > 0 && native_stats.2 > 0,
+                "seed={SEED:#x} case={case_idx} mode={mode} ctor={ctor}: default VM did not enter bytecode: {native_stats:?}"
+            );
+            assert!(
+                portable_stats.0 > 0 && portable_stats.2 > 0,
+                "seed={SEED:#x} case={case_idx} mode={mode} ctor={ctor}: portable VM did not enter bytecode: {portable_stats:?}"
+            );
+            assert_eq!(
+                native_res, ref_res,
+                "seed={SEED:#x} case={case_idx} mode={mode} ctor={ctor}: default VM vs interpreter mismatch"
+            );
+            assert_eq!(
+                portable_res, ref_res,
+                "seed={SEED:#x} case={case_idx} mode={mode} ctor={ctor}: portable VM vs interpreter mismatch"
             );
         }
     }

@@ -1451,6 +1451,16 @@ mod tests {
     }
 
     impl SeqInit {
+        fn elem_width(kind: u32) -> usize {
+            match kind {
+                SEQ_F64 => 8,
+                SEQ_U8 | SEQ_I8 | SEQ_U8_CLAMPED => 1,
+                SEQ_U16 | SEQ_I16 => 2,
+                SEQ_U32 | SEQ_I32 | SEQ_F32 => 4,
+                _ => 1,
+            }
+        }
+
         fn f64_slice(vals: &[f64], defined: Option<Vec<u8>>) -> Self {
             if let Some(ref bits) = defined {
                 assert!(
@@ -1468,6 +1478,25 @@ mod tests {
                 len: vals.len(),
                 kind: SEQ_F64,
                 defined,
+            }
+        }
+
+        fn typed_zeros(kind: u32, len: usize) -> Self {
+            Self {
+                bytes: vec![0u8; len * Self::elem_width(kind)],
+                len,
+                kind,
+                defined: None,
+            }
+        }
+
+        fn typed_bytes(kind: u32, len: usize, bytes: Vec<u8>) -> Self {
+            assert_eq!(bytes.len(), len * Self::elem_width(kind));
+            Self {
+                bytes,
+                len,
+                kind,
+                defined: None,
             }
         }
 
@@ -1490,7 +1519,8 @@ mod tests {
         seqs_defined: Vec<Option<Vec<u8>>>,
     }
 
-    fn run_single(
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_with_completion(
         exec_fn: unsafe fn(&mut VmExecCtx),
         code: &[BcInst],
         consts: &[f64],
@@ -1499,6 +1529,7 @@ mod tests {
         stores: &[DeferredStore],
         budget: u64,
         completion_reg: i32,
+        init_completion_val: f64,
     ) -> ExecOutcome {
         let mut regs = [0.0f64; REGISTERS];
         regs[..init_regs.len()].copy_from_slice(init_regs);
@@ -1544,7 +1575,7 @@ mod tests {
             exit_status: 99,
             budget_iters: budget,
             iters_done: 0,
-            completion_val: 0.0,
+            completion_val: init_completion_val,
             completion_reg,
             _pad: 0,
         };
@@ -1594,6 +1625,56 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_both_full(
+        label: &str,
+        code: &[BcInst],
+        consts: &[f64],
+        init_regs: &[f64],
+        seqs_init: &[SeqInit],
+        stores: &[DeferredStore],
+        budget: u64,
+        completion_reg: i32,
+        init_completion_val: f64,
+    ) -> ExecOutcome {
+        let portable = run_single_with_completion(
+            exec_bytecode_portable,
+            code,
+            consts,
+            init_regs,
+            seqs_init,
+            stores,
+            budget,
+            completion_reg,
+            init_completion_val,
+        );
+        if HAS_NATIVE_X64_VM {
+            let native = run_single_with_completion(
+                exec_bytecode,
+                code,
+                consts,
+                init_regs,
+                seqs_init,
+                stores,
+                budget,
+                completion_reg,
+                init_completion_val,
+            );
+            assert_outcomes_match(label, &native, &portable);
+            native
+        } else {
+            static NOTE_SKIPPED: std::sync::Once = std::sync::Once::new();
+            NOTE_SKIPPED.call_once(|| {
+                eprintln!(
+                    "[vm::asm_x64] note: native x64 VM unavailable on this target; \
+                     machine comparison skipped (running portable assertions only)"
+                );
+            });
+            portable
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_both_with_state(
         label: &str,
         code: &[BcInst],
@@ -1604,8 +1685,8 @@ mod tests {
         budget: u64,
         completion_reg: i32,
     ) -> ExecOutcome {
-        let portable = run_single(
-            exec_bytecode_portable,
+        run_both_full(
+            label,
             code,
             consts,
             init_regs,
@@ -1613,24 +1694,8 @@ mod tests {
             stores,
             budget,
             completion_reg,
-        );
-        if HAS_NATIVE_X64_VM {
-            let native = run_single(
-                exec_bytecode,
-                code,
-                consts,
-                init_regs,
-                seqs_init,
-                stores,
-                budget,
-                completion_reg,
-            );
-            assert_outcomes_match(label, &native, &portable);
-            native
-        } else {
-            // Non-Win64 targets only compile `exec_bytecode_portable`; native comparison is skipped.
-            portable
-        }
+            0.0,
+        )
     }
 
     fn run_both(
@@ -1945,6 +2010,47 @@ mod tests {
         assert_eq!(out_e.iters_done, 1);
         assert_eq!(SeqInit::f64_values(&out_e.seqs_bytes[0])[8], 42.0);
         assert_eq!(out_e.seqs_defined[0], None);
+
+        // Case F: Forwarding & commit across -0.0 and +0.0 on originally undefined idx 0.
+        let neg_zero_fwd = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_FORWARD_F64, 3, 0, 2, 1),
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        for (store_idx, read_idx) in [(-0.0f64, 0.0f64), (0.0f64, -0.0f64)] {
+            let seqs_zero = [SeqInit::f64_slice(&[0.0; 9], Some(vec![0xFE, 0x00]))];
+            let out_z = run_both_with_state(
+                &format!("forward -0/+0 store={store_idx:?} read={read_idx:?}"),
+                &neg_zero_fwd,
+                &[],
+                &[store_idx, 123.5, read_idx, -1.0],
+                &seqs_zero,
+                &stores,
+                1,
+                -1,
+            );
+            assert_eq!(out_z.exit_status, EXIT_BUDGET);
+            assert_eq!(out_z.iters_done, 1);
+            assert_eq!(out_z.regs[3], 123.5);
+            assert_eq!(SeqInit::f64_values(&out_z.seqs_bytes[0])[0], 123.5);
+            assert_eq!(out_z.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x00u8][..]));
+        }
+    }
+
+    #[test]
+    fn differential_backend_comparison_status() {
+        if !HAS_NATIVE_X64_VM {
+            eprintln!(
+                "[vm::asm_x64] native x64 VM is not enabled on this target; \
+                 machine-vs-portable differential comparison is skipped"
+            );
+        }
+        #[cfg(all(target_arch = "x86_64", windows))]
+        assert!(
+            HAS_NATIVE_X64_VM,
+            "Windows x64 must exercise both native and portable VMs"
+        );
     }
 
     #[test]
@@ -2003,18 +2109,9 @@ mod tests {
 
     #[test]
     fn x64_threaded_vm_matches_portable_on_typed_and_forwarded_memory() {
-        let mut buf_a = [0u8; 64];
-        let mut buf_b = [0u8; 64];
-        let mut f64_a = [0.0f64; 16];
-        let mut f64_b = [0.0f64; 16];
-
-        let seqs_a = [
-            SeqDesc { ptr: buf_a.as_mut_ptr(), len: 64, kind: SEQ_U8, _pad: 0, defined: 0 },
-            SeqDesc { ptr: f64_a.as_mut_ptr().cast(), len: 16, kind: SEQ_F64, _pad: 0, defined: 0 },
-        ];
-        let seqs_b = [
-            SeqDesc { ptr: buf_b.as_mut_ptr(), len: 64, kind: SEQ_U8, _pad: 0, defined: 0 },
-            SeqDesc { ptr: f64_b.as_mut_ptr().cast(), len: 16, kind: SEQ_F64, _pad: 0, defined: 0 },
+        let seqs = [
+            SeqInit::typed_zeros(SEQ_U8, 64),
+            SeqInit::f64_slice(&[0.0f64; 16], None),
         ];
         let stores = [
             DeferredStore { seq: 0, idx_reg: 0, val_reg: 5, _pad: 0 },
@@ -2034,51 +2131,1450 @@ mod tests {
             BcInst::new(OP_INC, 0, 0, 0, 0),
             BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
         ];
+        let out = run_both_with_state(
+            "typed_and_forwarded_memory",
+            &code,
+            &[],
+            &[0.0, 64.0, 0.0, 15.0, 255.0],
+            &seqs,
+            &stores,
+            1000,
+            2,
+        );
+        assert_eq!(out.exit_status, EXIT_FINISHED);
+        assert_eq!(out.iters_done, 64);
+        assert_eq!(out.completion_val, 2016.0);
+        assert_eq!(out.seqs_bytes[0], (0u8..64).collect::<Vec<u8>>());
+        assert_eq!(
+            SeqInit::f64_values(&out.seqs_bytes[1]),
+            (48..64).map(|n| n as f64).collect::<Vec<f64>>()
+        );
+    }
 
-        let mut regs_a = [0.0f64; REGISTERS];
-        regs_a[1] = 64.0;
-        regs_a[3] = 15.0;
-        regs_a[4] = 255.0;
-        let mut regs_b = regs_a;
+    #[test]
+    fn all_36_opcodes_arithmetic_bitwise_comparisons_and_control_flow_match() {
+        const TOTAL_OPCODES: usize = (OP_RETURN as usize) + 1;
+        assert_eq!(TOTAL_OPCODES, 36);
+        let mut covered = [false; TOTAL_OPCODES];
 
-        let mut ctx_a = VmExecCtx {
-            code: code.as_ptr(),
-            regs: regs_a.as_mut_ptr(),
-            seqs: seqs_a.as_ptr(),
-            consts: std::ptr::null(),
-            stores: stores.as_ptr(),
-            store_count: 2,
-            exit_status: 99,
-            budget_iters: 1000,
-            iters_done: 0,
-            completion_val: 0.0,
-            completion_reg: 2,
-            _pad: 0,
+        let mut run_covered = |label: &str,
+                               code: &[BcInst],
+                               consts: &[f64],
+                               init_regs: &[f64],
+                               seqs: &[SeqInit],
+                               stores: &[DeferredStore],
+                               budget: u64,
+                               completion_reg: i32,
+                               init_comp: f64|
+         -> ExecOutcome {
+            for inst in code {
+                covered[inst.op as usize] = true;
+            }
+            run_both_full(
+                label,
+                code,
+                consts,
+                init_regs,
+                seqs,
+                stores,
+                budget,
+                completion_reg,
+                init_comp,
+            )
         };
-        let mut ctx_b = VmExecCtx {
-            code: code.as_ptr(),
-            regs: regs_b.as_mut_ptr(),
-            seqs: seqs_b.as_ptr(),
-            consts: std::ptr::null(),
-            stores: stores.as_ptr(),
-            store_count: 2,
-            exit_status: 99,
-            budget_iters: 1000,
-            iters_done: 0,
-            completion_val: 0.0,
-            completion_reg: 2,
-            _pad: 0,
-        };
-        // SAFETY: Valid slices and bytecode indices.
-        unsafe {
-            exec_bytecode(&mut ctx_a);
-            exec_bytecode_portable(&mut ctx_b);
+
+        let subnormal_pos = f64::from_bits(1);
+        let subnormal_neg = f64::from_bits(0x8000_0000_0000_0001);
+        let custom_qnan = f64::from_bits(0x7ff8_0000_0000_1234);
+        let max_safe_i64_f64 = 9223372036854774784.0f64; // 2^63 - 1024
+        let min_safe_i64_f64 = -9223372036854774784.0f64;
+        let pos_2p63 = 9223372036854775808.0f64; // 2^63 (deopt)
+        let neg_2p63 = -9223372036854775808.0f64; // -2^63 (deopt)
+
+        // 1. OP_LOAD_CONST, OP_MOVE, OP_DONE + completion_reg (-1 vs valid)
+        let consts = [
+            0.0,
+            -0.0,
+            subnormal_pos,
+            subnormal_neg,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            custom_qnan,
+            2147483648.0,
+            -2147483648.0,
+            pos_2p63,
+            neg_2p63,
+        ];
+        let load_move_code = [
+            BcInst::new(OP_LOAD_CONST, 0, 0, 0, 1), // -0.0
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 7), // custom_qnan
+            BcInst::new(OP_LOAD_CONST, 2, 0, 0, 2), // subnormal_pos
+            BcInst::new(OP_MOVE, 3, 0, 0, 0),       // copy -0.0
+            BcInst::new(OP_MOVE, 4, 1, 0, 0),       // copy custom_qnan
+            BcInst::new(OP_MOVE, 2, 2, 0, 0),       // self-move
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let out_neg_comp = run_covered(
+            "load_const_move_done completion_reg=-1",
+            &load_move_code,
+            &consts,
+            &[],
+            &[],
+            &[],
+            4,
+            -1,
+            777.5,
+        );
+        assert_eq!(out_neg_comp.exit_status, EXIT_FINISHED);
+        assert_eq!(out_neg_comp.completion_val, 777.5);
+        assert_eq!(out_neg_comp.regs[3].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(out_neg_comp.regs[4].to_bits(), custom_qnan.to_bits());
+
+        let out_pos_comp = run_covered(
+            "load_const_move_done completion_reg=2",
+            &load_move_code,
+            &consts,
+            &[],
+            &[],
+            &[],
+            4,
+            2,
+            777.5,
+        );
+        assert_eq!(out_pos_comp.exit_status, EXIT_FINISHED);
+        assert_eq!(out_pos_comp.completion_val.to_bits(), subnormal_pos.to_bits());
+
+        // 2. OP_RETURN ignores completion_reg even when completion_reg >= 0
+        let ret_code = [
+            BcInst::new(OP_RETURN, 0, 1, 0, 0),
+        ];
+        let out_ret = run_covered(
+            "op_return ignores completion_reg",
+            &ret_code,
+            &[],
+            &[11.0, 22.5],
+            &[],
+            &[],
+            4,
+            0,
+            777.5,
+        );
+        assert_eq!(out_ret.exit_status, EXIT_RETURN);
+        assert_eq!(out_ret.completion_val, 22.5);
+
+        // 3. Binary floating-point ops: ADD, SUB, MUL, DIV, REM, POW on edge pairs
+        let arith_pairs: &[(f64, f64)] = &[
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (-0.0, 0.0),
+            (1.0, 0.0),
+            (1.0, -0.0),
+            (-1.0, 0.0),
+            (0.0, f64::INFINITY),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+            (f64::NAN, 3.0),
+            (3.0, f64::NAN),
+            (5.5, 2.0),
+            (-5.5, 2.0),
+            (5.5, -2.0),
+            (1.0, f64::INFINITY),
+            (-1.0, f64::INFINITY),
+            (-0.0, -3.0),
+            (-2.0, 0.5),
+            (-2.0, 3.0),
+            (f64::NAN, 0.0),
+            (subnormal_pos, subnormal_pos),
+            (subnormal_pos, 0.5),
+            (subnormal_neg, -1.0),
+            (2147483648.0, -2147483648.0),
+            (pos_2p63, neg_2p63),
+        ];
+        for &op in &[OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_REM, OP_POW] {
+            let code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &(lhs, rhs) in arith_pairs {
+                let out = run_covered(
+                    &format!("arith op={op} lhs={lhs:?} rhs={rhs:?}"),
+                    &code,
+                    &[],
+                    &[lhs, rhs],
+                    &[],
+                    &[],
+                    1,
+                    2,
+                    0.0,
+                );
+                assert_eq!(out.exit_status, EXIT_FINISHED);
+            }
         }
-        assert_eq!(ctx_a.exit_status, EXIT_FINISHED);
-        assert_eq!(ctx_a.exit_status, ctx_b.exit_status);
-        assert_eq!(ctx_a.iters_done, 64);
-        assert_eq!(ctx_a.completion_val, 2016.0);
-        assert_eq!(buf_a, buf_b);
-        assert_eq!(f64_a, f64_b);
+
+        // 4. Unary ops: NEG, NOT, INC, DEC
+        let unary_vals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            42.5,
+            subnormal_pos,
+            subnormal_neg,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            custom_qnan,
+        ];
+        for &op in &[OP_NEG, OP_NOT, OP_INC, OP_DEC] {
+            let code = [
+                BcInst::new(op, 1, 0, 0, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &v in &unary_vals {
+                let out = run_covered(
+                    &format!("unary op={op} v={v:?}"),
+                    &code,
+                    &[],
+                    &[v],
+                    &[],
+                    &[],
+                    1,
+                    1,
+                    0.0,
+                );
+                assert_eq!(out.exit_status, EXIT_FINISHED);
+            }
+        }
+        // Explicit DEC value check (1 -> 0, 0 -> -1, -0 -> -1)
+        let dec_code = [
+            BcInst::new(OP_DEC, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        assert_eq!(
+            run_covered("dec 1.0", &dec_code, &[], &[1.0], &[], &[], 1, 1, 0.0)
+                .regs[1]
+                .to_bits(),
+            0.0f64.to_bits()
+        );
+        assert_eq!(
+            run_covered("dec -0.0", &dec_code, &[], &[-0.0], &[], &[], 1, 1, 0.0).regs[1],
+            -1.0
+        );
+
+        // 5. Bitwise & shift ops: BIT_AND, BIT_OR, BIT_XOR, SHL, SHR, USHR, BIT_NOT
+        let bit_lhs = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            3.9,
+            -3.9,
+            0x55AA_55AAu32 as i32 as f64,
+            2147483647.0,
+            2147483648.0,
+            -2147483648.0,
+            max_safe_i64_f64,
+            min_safe_i64_f64,
+        ];
+        let shift_counts = [0.0, -0.0, 1.0, 7.0, 31.0, 32.0, 33.0, -1.0, 2147483648.0];
+        for &op in &[OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR] {
+            let code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &a in &bit_lhs {
+                for &b in &[0.0, -1.0, 5.9, -2147483648.0, 2147483648.0, max_safe_i64_f64] {
+                    let out = run_covered(
+                        &format!("bit op={op} a={a:?} b={b:?}"),
+                        &code,
+                        &[],
+                        &[a, b],
+                        &[],
+                        &[],
+                        1,
+                        2,
+                        0.0,
+                    );
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                }
+            }
+        }
+        for &op in &[OP_SHL, OP_SHR, OP_USHR] {
+            let code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &a in &bit_lhs {
+                for &s in &shift_counts {
+                    let out = run_covered(
+                        &format!("shift op={op} a={a:?} s={s:?}"),
+                        &code,
+                        &[],
+                        &[a, s],
+                        &[],
+                        &[],
+                        1,
+                        2,
+                        0.0,
+                    );
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                }
+            }
+        }
+        // BIT_NOT valid values
+        let bit_not_code = [
+            BcInst::new(OP_BIT_NOT, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        for &a in &bit_lhs {
+            let out = run_covered(
+                &format!("bit_not a={a:?}"),
+                &bit_not_code,
+                &[],
+                &[a],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+        }
+        // Bitwise DEOPT boundaries (NaN, ±Inf, ±2^63) in both LHS and RHS
+        let bit_deopt_vals = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, pos_2p63, neg_2p63];
+        for &op in &[OP_BIT_AND, OP_BIT_OR, OP_BIT_XOR, OP_SHL, OP_SHR, OP_USHR] {
+            let code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &bad in &bit_deopt_vals {
+                let o1 = run_covered(
+                    &format!("bit deopt lhs op={op} bad={bad:?}"),
+                    &code,
+                    &[],
+                    &[bad, 1.0, 99.0],
+                    &[],
+                    &[],
+                    1,
+                    2,
+                    0.0,
+                );
+                assert_eq!(o1.exit_status, EXIT_DEOPT);
+                assert_eq!(o1.completion_val, 99.0);
+                let o2 = run_covered(
+                    &format!("bit deopt rhs op={op} bad={bad:?}"),
+                    &code,
+                    &[],
+                    &[1.0, bad, 99.0],
+                    &[],
+                    &[],
+                    1,
+                    -1,
+                    555.0,
+                );
+                assert_eq!(o2.exit_status, EXIT_DEOPT);
+                assert_eq!(o2.completion_val, 555.0);
+            }
+        }
+        for &bad in &bit_deopt_vals {
+            let o = run_covered(
+                &format!("bit_not deopt bad={bad:?}"),
+                &bit_not_code,
+                &[],
+                &[bad, 99.0],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(o.exit_status, EXIT_DEOPT);
+        }
+
+        // 6. All 6 comparisons across full Cartesian product of edge values
+        let cmp_vals = [
+            f64::NEG_INFINITY,
+            -1.0,
+            subnormal_neg,
+            -0.0,
+            0.0,
+            subnormal_pos,
+            1.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for &op in &[OP_LT, OP_LE, OP_GT, OP_GE, OP_EQ, OP_NE] {
+            let code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &a in &cmp_vals {
+                for &b in &cmp_vals {
+                    let out = run_covered(
+                        &format!("cmp op={op} a={a:?} b={b:?}"),
+                        &code,
+                        &[],
+                        &[a, b],
+                        &[],
+                        &[],
+                        1,
+                        2,
+                        0.0,
+                    );
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                }
+            }
+        }
+
+        // 7. Control flow: OP_JUMP (forward & backward), OP_JUMP_IF_FALSE (both branches),
+        //    OP_SIDE_EXIT (both branches), OP_TEST_EXIT (both branches)
+        let jump_code = [
+            // Forward jump over pc 1, then countdown loop using backward OP_JUMP:
+            // r0 = 5, r1 = 0 (acc)
+            BcInst::new(OP_JUMP, 0, 0, 0, 2),          // pc 0 -> pc 2
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 0),    // pc 1: skipped (999)
+            BcInst::new(OP_TEST_EXIT, 0, 0, 0, 0),     // pc 2: exit if r0 == 0
+            BcInst::new(OP_ADD, 1, 1, 0, 0),           // pc 3: r1 += r0
+            BcInst::new(OP_DEC, 0, 0, 0, 0),           // pc 4: r0 -= 1
+            BcInst::new(OP_JUMP, 0, 0, 0, 2),          // pc 5 -> pc 2
+        ];
+        let out_jump = run_covered(
+            "op_jump forward+backward",
+            &jump_code,
+            &[999.0],
+            &[5.0, 0.0],
+            &[],
+            &[],
+            10,
+            1,
+            0.0,
+        );
+        assert_eq!(out_jump.exit_status, EXIT_FINISHED);
+        assert_eq!(out_jump.regs[1], 15.0);
+
+        let pred_truthy = [1.0, -1.0, subnormal_pos, subnormal_neg, f64::INFINITY, f64::NEG_INFINITY];
+        let pred_falsy = [0.0, -0.0, f64::NAN];
+
+        let jif_code = [
+            BcInst::new(OP_JUMP_IF_FALSE, 0, 0, 0, 3), // pc 0 -> pc 3 if !truth(r0)
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 0),    // pc 1: r1 = 10 (truthy path)
+            BcInst::new(OP_DONE, 0, 0, 0, 0),          // pc 2
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 1),    // pc 3: r1 = 20 (falsy path)
+            BcInst::new(OP_DONE, 0, 0, 0, 0),          // pc 4
+        ];
+        for &v in &pred_truthy {
+            let out = run_covered(
+                &format!("jif truthy v={v:?}"),
+                &jif_code,
+                &[10.0, 20.0],
+                &[v],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1], 10.0);
+        }
+        for &v in &pred_falsy {
+            let out = run_covered(
+                &format!("jif falsy v={v:?}"),
+                &jif_code,
+                &[10.0, 20.0],
+                &[v],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1], 20.0);
+        }
+
+        let side_exit_code = [
+            BcInst::new(OP_SIDE_EXIT, 0, 0, 0, 0),
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        for &v in &pred_truthy {
+            let out = run_covered(
+                &format!("side_exit taken v={v:?}"),
+                &side_exit_code,
+                &[42.0],
+                &[v, 7.0],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_DEOPT);
+            assert_eq!(out.regs[1], 7.0);
+        }
+        for &v in &pred_falsy {
+            let out = run_covered(
+                &format!("side_exit not taken v={v:?}"),
+                &side_exit_code,
+                &[42.0],
+                &[v, 7.0],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1], 42.0);
+        }
+
+        let test_exit_code = [
+            BcInst::new(OP_TEST_EXIT, 0, 0, 0, 0),
+            BcInst::new(OP_LOAD_CONST, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        for &v in &pred_truthy {
+            let out = run_covered(
+                &format!("test_exit continue v={v:?}"),
+                &test_exit_code,
+                &[42.0],
+                &[v, 7.0],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1], 42.0);
+        }
+        for &v in &pred_falsy {
+            let out = run_covered(
+                &format!("test_exit finish early v={v:?}"),
+                &test_exit_code,
+                &[42.0],
+                &[v, 7.0],
+                &[],
+                &[],
+                1,
+                1,
+                0.0,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1], 7.0);
+        }
+
+        // 8. Sequence & backedge opcodes (OP_CHECK_INDEX, OP_LOAD_SEQ, OP_FORWARD_F64,
+        //    OP_COMMIT_STORES, OP_BACKEDGE) so all 36 opcodes are explicitly checked in this test.
+        let mem_code = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_LOAD_SEQ, 2, 0, 0, 0),
+            BcInst::new(OP_ADD, 1, 2, 3, 0),
+            BcInst::new(OP_FORWARD_F64, 4, 0, 0, 1),
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let mem_stores = [DeferredStore {
+            seq: 0,
+            idx_reg: 0,
+            val_reg: 1,
+            _pad: 0,
+        }];
+        let mem_seqs = [SeqInit::f64_slice(&[5.0, 10.0], Some(vec![0b11]))];
+        let out_mem = run_covered(
+            "mem_and_backedge_budget",
+            &mem_code,
+            &[],
+            &[1.0, 0.0, 0.0, 2.5, 0.0],
+            &mem_seqs,
+            &mem_stores,
+            2,
+            4,
+            0.0,
+        );
+        assert_eq!(out_mem.exit_status, EXIT_BUDGET);
+        assert_eq!(out_mem.iters_done, 2);
+        assert_eq!(out_mem.completion_val, 15.0);
+        assert_eq!(SeqInit::f64_values(&out_mem.seqs_bytes[0]), vec![5.0, 15.0]);
+
+        for (op, is_cov) in covered.iter().enumerate() {
+            assert!(is_cov, "opcode {op} was not explicitly covered");
+        }
+    }
+
+    #[test]
+    fn all_nine_seq_kinds_reads_writes_clamped_helper_and_index_validation_match() {
+        let all_kinds: [u32; 9] = [
+            SEQ_F64,
+            SEQ_U8,
+            SEQ_I8,
+            SEQ_U16,
+            SEQ_I16,
+            SEQ_U32,
+            SEQ_I32,
+            SEQ_F32,
+            SEQ_U8_CLAMPED,
+        ];
+        const LEN: usize = 8;
+
+        // 1. Seed representative bytes for every SEQ_* kind and verify reads at 0, -0.0, len - 1
+        let seeded_seqs: Vec<SeqInit> = all_kinds
+            .iter()
+            .map(|&kind| {
+                let mut bytes = Vec::new();
+                match kind {
+                    SEQ_F64 => {
+                        for v in [
+                            -0.0f64,
+                            1.5,
+                            f64::MIN_POSITIVE,
+                            f64::from_bits(1),
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NAN,
+                            -123456.75,
+                        ] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    SEQ_U8 | SEQ_U8_CLAMPED => {
+                        bytes.extend_from_slice(&[0, 1, 127, 128, 200, 254, 255, 42]);
+                    }
+                    SEQ_I8 => {
+                        for v in [0i8, 1, 127, -128, -1, -42, 64, -100] {
+                            bytes.push(v as u8);
+                        }
+                    }
+                    SEQ_U16 => {
+                        for v in [0u16, 1, 255, 256, 32767, 32768, 65534, 65535] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    SEQ_I16 => {
+                        for v in [0i16, 1, -1, 32767, -32768, 12345, -12345, -2] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    SEQ_U32 => {
+                        for v in [0u32, 1, 65535, 0x7FFF_FFFF, 0x8000_0000, 0xDEAD_BEEF, u32::MAX - 1, u32::MAX] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    SEQ_I32 => {
+                        for v in [0i32, 1, -1, i32::MAX, i32::MIN, 1_000_000, -1_000_000, -42] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    SEQ_F32 => {
+                        for v in [
+                            -0.0f32,
+                            0.5,
+                            f32::MIN_POSITIVE,
+                            f32::from_bits(1),
+                            f32::INFINITY,
+                            f32::NEG_INFINITY,
+                            f32::NAN,
+                            -42.25,
+                        ] {
+                            bytes.extend_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                SeqInit::typed_bytes(kind, LEN, bytes)
+            })
+            .collect();
+
+        let load_code = [
+            BcInst::new(OP_LOAD_SEQ, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let check_code = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let invalid_indices = [
+            -1.0,
+            -0.5,
+            0.5,
+            1.25,
+            LEN as f64,
+            (LEN + 1) as f64,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9223372036854775808.0,
+            -9223372036854775808.0,
+        ];
+
+        for (k_idx, &kind) in all_kinds.iter().enumerate() {
+            let seq = std::slice::from_ref(&seeded_seqs[k_idx]);
+
+            // Valid reads including -0.0 and len - 1
+            for idx in [0.0, -0.0, 1.0, 3.0, (LEN - 1) as f64] {
+                let out = run_both_with_state(
+                    &format!("seq read kind={kind} idx={idx:?}"),
+                    &load_code,
+                    &[],
+                    &[idx, 999.0],
+                    seq,
+                    &[],
+                    1,
+                    1,
+                );
+                assert_eq!(out.exit_status, EXIT_FINISHED);
+            }
+
+            // Invalid indices must DEOPT on both OP_CHECK_INDEX and OP_LOAD_SEQ
+            for &bad_idx in &invalid_indices {
+                let o_chk = run_both_with_state(
+                    &format!("check_index invalid kind={kind} idx={bad_idx:?}"),
+                    &check_code,
+                    &[],
+                    &[bad_idx],
+                    seq,
+                    &[],
+                    1,
+                    -1,
+                );
+                assert_eq!(o_chk.exit_status, EXIT_DEOPT);
+
+                let o_ld = run_both_with_state(
+                    &format!("load_seq invalid kind={kind} idx={bad_idx:?}"),
+                    &load_code,
+                    &[],
+                    &[bad_idx, 999.0],
+                    seq,
+                    &[],
+                    1,
+                    -1,
+                );
+                assert_eq!(o_ld.exit_status, EXIT_DEOPT);
+                assert_eq!(o_ld.regs[1], 999.0);
+            }
+
+            // Valid writes with BOTH fast-path values and slow-path conversion values
+            // (NaN, ±Inf, ±2^63, 1e20 -> valid index MUST NOT deopt; slow helper converts value).
+            let write_vals = [
+                0.0,
+                -0.0,
+                1.0,
+                -1.0,
+                0.5,
+                1.5,
+                2.5,
+                3.5,
+                -1.7,
+                1.9,
+                127.0,
+                128.0,
+                254.5,
+                255.0,
+                255.5,
+                256.0,
+                32767.0,
+                -32768.0,
+                65535.0,
+                65536.0,
+                2147483647.0,
+                -2147483648.0,
+                2147483648.0,
+                4294967295.0,
+                4294967296.0,
+                9223372036854775808.0,  // +2^63 -> triggers x64 .L_cs_slow
+                -9223372036854775808.0, // -2^63 -> triggers x64 .L_cs_slow
+                1e20,                   // slow conversion
+                -1e20,                  // slow conversion
+                f64::NAN,               // slow conversion
+                f64::INFINITY,          // slow conversion
+                f64::NEG_INFINITY,      // slow conversion
+            ];
+            let store_and_reload = [
+                BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+                BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+                BcInst::new(OP_LOAD_SEQ, 2, 0, 0, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            let stores = [DeferredStore {
+                seq: 0,
+                idx_reg: 0,
+                val_reg: 1,
+                _pad: 0,
+            }];
+            for &idx in &[-0.0, 0.0, (LEN - 1) as f64] {
+                for &val in &write_vals {
+                    let target_seq = [SeqInit::typed_zeros(kind, LEN)];
+                    let out = run_both_with_state(
+                        &format!("seq write kind={kind} idx={idx:?} val={val:?}"),
+                        &store_and_reload,
+                        &[],
+                        &[idx, val, -1.0],
+                        &target_seq,
+                        &stores,
+                        1,
+                        2,
+                    );
+                    assert_eq!(
+                        out.exit_status, EXIT_FINISHED,
+                        "valid index must succeed even for slow value conversion (kind={kind}, val={val:?})"
+                    );
+                }
+            }
+        }
+
+        // 2. Explicit SEQ_U8_CLAMPED rounding/clamping helper table verification
+        let clamped_cases: &[(f64, u8)] = &[
+            (f64::NAN, 0),
+            (f64::NEG_INFINITY, 0),
+            (-1e20, 0),
+            (-1.0, 0),
+            (-0.0, 0),
+            (0.0, 0),
+            (0.49, 0),
+            (0.5, 0),
+            (0.51, 1),
+            (1.5, 2),
+            (2.5, 2),
+            (3.5, 4),
+            (254.5, 254),
+            (255.0, 255),
+            (255.5, 255),
+            (1e20, 255),
+            (f64::INFINITY, 255),
+        ];
+        let clamped_code = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_LOAD_SEQ, 2, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let clamped_stores = [DeferredStore {
+            seq: 0,
+            idx_reg: 0,
+            val_reg: 1,
+            _pad: 0,
+        }];
+        for &(input, expected) in clamped_cases {
+            let seq = [SeqInit::typed_zeros(SEQ_U8_CLAMPED, 4)];
+            let out = run_both_with_state(
+                &format!("u8_clamped input={input:?}"),
+                &clamped_code,
+                &[],
+                &[2.0, input, -1.0],
+                &seq,
+                &clamped_stores,
+                1,
+                2,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.seqs_bytes[0][2], expected, "u8_clamped byte for {input:?}");
+            assert_eq!(out.regs[2], f64::from(expected));
+        }
+
+        // 3. Unknown SeqDesc::kind on OP_LOAD_SEQ must EXIT_DEOPT in both executors
+        let bad_kind_seq = [SeqInit {
+            bytes: vec![0u8; 8],
+            len: 4,
+            kind: 99,
+            defined: None,
+        }];
+        let out_bad_kind = run_both_with_state(
+            "load_seq unknown kind=99",
+            &load_code,
+            &[],
+            &[0.0, 123.0],
+            &bad_kind_seq,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(out_bad_kind.exit_status, EXIT_DEOPT);
+        assert_eq!(out_bad_kind.regs[1], 123.0);
+    }
+
+    #[test]
+    fn bytecode_budgets_1_2_4095_4096_4097_and_chunked_resumption_have_no_duplicate_writes() {
+        // Loop for i = 0..5000:
+        //   slot = i & 63
+        //   u32_counts[slot] += 1
+        //   f64_last[slot] = i + 1  (starts with defined bitmap all 0 -> sets bits on commit)
+        //   sum += i
+        //   i += 1
+        let code = [
+            BcInst::new(OP_LT, 5, 0, 1, 0),          // r5 = i < 5000
+            BcInst::new(OP_TEST_EXIT, 0, 5, 0, 0),   // exit if done
+            BcInst::new(OP_BIT_AND, 6, 0, 3, 0),     // r6 = i & 63
+            BcInst::new(OP_LOAD_SEQ, 7, 0, 6, 0),    // r7 = u32_counts[slot]
+            BcInst::new(OP_INC, 8, 7, 0, 0),         // r8 = r7 + 1
+            BcInst::new(OP_INC, 9, 0, 0, 0),         // r9 = i + 1
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 6, 0), // check u32_counts[slot]
+            BcInst::new(OP_CHECK_INDEX, 0, 1, 6, 0), // check f64_last[slot]
+            BcInst::new(OP_ADD, 2, 2, 0, 0),         // sum += i
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_INC, 0, 0, 0, 0),         // i += 1
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),    // back to pc 0
+        ];
+        let stores = [
+            DeferredStore { seq: 0, idx_reg: 6, val_reg: 8, _pad: 0 },
+            DeferredStore { seq: 1, idx_reg: 6, val_reg: 9, _pad: 0 },
+        ];
+        let init_regs = [0.0, 5000.0, 0.0, 63.0];
+        let init_seqs = [
+            SeqInit::typed_zeros(SEQ_U32, 64),
+            SeqInit::f64_slice(&[0.0; 64], Some(vec![0u8; 8])),
+        ];
+
+        // Single-shot budgets: 1, 2, 4095, 4096, 4097
+        for budget in [1u64, 2, 4095, 4096, 4097] {
+            let out = run_both_with_state(
+                &format!("budget={budget}"),
+                &code,
+                &[],
+                &init_regs,
+                &init_seqs,
+                &stores,
+                budget,
+                2,
+            );
+            assert_eq!(out.exit_status, EXIT_BUDGET, "budget={budget}");
+            assert_eq!(out.iters_done, budget, "budget={budget}");
+            assert_eq!(out.regs[0], budget as f64);
+            let expected_sum = (budget * (budget - 1) / 2) as f64;
+            assert_eq!(out.completion_val, expected_sum);
+            let counts: Vec<u32> = out.seqs_bytes[0]
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+                .collect();
+            let total_writes: u64 = counts.iter().map(|&c| u64::from(c)).sum();
+            assert_eq!(total_writes, budget, "duplicate or missing writes for budget={budget}");
+            if budget >= 64 {
+                assert_eq!(out.seqs_defined[1].as_deref(), Some(&[0xFFu8; 8][..]));
+            }
+        }
+
+        // Full reference run in one shot (budget = 5001 -> hits OP_TEST_EXIT -> EXIT_FINISHED)
+        let full = run_both_with_state(
+            "budget=5001 full",
+            &code,
+            &[],
+            &init_regs,
+            &init_seqs,
+            &stores,
+            5001,
+            2,
+        );
+        assert_eq!(full.exit_status, EXIT_FINISHED);
+        assert_eq!(full.iters_done, 5000);
+        assert_eq!(full.completion_val, (5000u64 * 4999 / 2) as f64);
+
+        // Multi-chunk resumption across mixed boundary schedules must match `full` bit-for-bit
+        for schedule in [&[1u64, 1, 4095, 1, 1, 901, 1][..], &[4096u64, 4096][..]] {
+            let mut regs = [0.0f64; REGISTERS];
+            regs[..init_regs.len()].copy_from_slice(&init_regs);
+            let mut seqs = init_seqs.to_vec();
+            let mut total_iters = 0u64;
+            let mut last_status = 99u32;
+            let mut last_comp = 0.0f64;
+
+            for (step_idx, &chunk) in schedule.iter().enumerate() {
+                let out = run_both_with_state(
+                    &format!("chunked schedule={schedule:?} step={step_idx}"),
+                    &code,
+                    &[],
+                    &regs,
+                    &seqs,
+                    &stores,
+                    chunk,
+                    2,
+                );
+                total_iters += out.iters_done;
+                last_status = out.exit_status;
+                last_comp = out.completion_val;
+                regs = out.regs;
+                for i in 0..seqs.len() {
+                    seqs[i].bytes = out.seqs_bytes[i].clone();
+                    seqs[i].defined = out.seqs_defined[i].clone();
+                }
+                if last_status != EXIT_BUDGET {
+                    break;
+                }
+            }
+            assert_eq!(last_status, EXIT_FINISHED, "schedule={schedule:?}");
+            assert_eq!(total_iters, 5000, "schedule={schedule:?}");
+            assert_eq!(last_comp.to_bits(), full.completion_val.to_bits());
+            assert_eq!(regs.map(f64::to_bits), full.regs.map(f64::to_bits));
+            assert_eq!(seqs[0].bytes, full.seqs_bytes[0]);
+            assert_eq!(seqs[1].bytes, full.seqs_bytes[1]);
+            assert_eq!(seqs[1].defined, full.seqs_defined[1]);
+        }
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn gen_range(&mut self, upper: usize) -> usize {
+            (self.next_u64() as usize) % upper
+        }
+    }
+
+    /// Independently proves all safety invariants before passing generated bytecode
+    /// to `unsafe exec_bytecode` / `exec_bytecode_portable`.
+    fn validate_bytecode_program(
+        code: &[BcInst],
+        consts: &[f64],
+        seqs: &[SeqInit],
+        stores: &[DeferredStore],
+        budget: u64,
+        completion_reg: i32,
+    ) {
+        const MAX_STORES: usize = 8;
+        assert!(!code.is_empty(), "empty bytecode");
+        assert!(budget >= 1, "budget must be >= 1");
+        assert!(stores.len() <= MAX_STORES, "store_count exceeds MAX_STORES");
+        assert!(
+            completion_reg == -1 || (completion_reg >= 0 && (completion_reg as usize) < REGISTERS),
+            "invalid completion_reg {completion_reg}"
+        );
+
+        for st in stores {
+            assert!((st.seq as usize) < seqs.len(), "store seq out of bounds");
+            assert!((st.idx_reg as usize) < REGISTERS, "store idx_reg out of bounds");
+            assert!((st.val_reg as usize) < REGISTERS, "store val_reg out of bounds");
+        }
+
+        // Track forward-only jump targets and straight-line checked stores.
+        let mut checked = vec![false; stores.len()];
+        let mut reachable_jump_target = vec![false; code.len()];
+        let mut terminated_end = false;
+
+        for (pc, inst) in code.iter().enumerate() {
+            assert!(inst.op <= OP_RETURN, "invalid opcode {} at pc {pc}", inst.op);
+            assert!((inst.dst as usize) < REGISTERS, "dst out of range at pc {pc}");
+            if !matches!(inst.op, OP_CHECK_INDEX | OP_LOAD_SEQ | OP_FORWARD_F64) {
+                assert!((inst.a as usize) < REGISTERS, "a out of range at pc {pc}");
+            }
+            assert!((inst.b as usize) < REGISTERS, "b out of range at pc {pc}");
+
+            if reachable_jump_target[pc] {
+                // Any jump landing here could have skipped prior checks.
+                checked.fill(false);
+            }
+
+            // Writing to a store's idx_reg invalidates its prior OP_CHECK_INDEX.
+            let writes_dst = matches!(
+                inst.op,
+                OP_LOAD_CONST
+                    | OP_MOVE
+                    | OP_ADD
+                    | OP_SUB
+                    | OP_MUL
+                    | OP_DIV
+                    | OP_REM
+                    | OP_POW
+                    | OP_BIT_AND
+                    | OP_BIT_OR
+                    | OP_BIT_XOR
+                    | OP_SHL
+                    | OP_SHR
+                    | OP_USHR
+                    | OP_NEG
+                    | OP_BIT_NOT
+                    | OP_NOT
+                    | OP_INC
+                    | OP_DEC
+                    | OP_LT
+                    | OP_LE
+                    | OP_GT
+                    | OP_GE
+                    | OP_EQ
+                    | OP_NE
+                    | OP_LOAD_SEQ
+                    | OP_FORWARD_F64
+            );
+            if writes_dst {
+                for (j, st) in stores.iter().enumerate() {
+                    if st.idx_reg == inst.dst {
+                        checked[j] = false;
+                    }
+                }
+            }
+
+            match inst.op {
+                OP_LOAD_CONST => {
+                    assert!(
+                        inst.imm >= 0 && (inst.imm as usize) < consts.len(),
+                        "const index out of range at pc {pc}"
+                    );
+                }
+                OP_JUMP | OP_JUMP_IF_FALSE => {
+                    assert!(
+                        inst.imm >= 0 && (inst.imm as usize) > pc && (inst.imm as usize) < code.len(),
+                        "jump at pc {pc} must be strictly forward and in-bounds (target={})",
+                        inst.imm
+                    );
+                    reachable_jump_target[inst.imm as usize] = true;
+                }
+                OP_CHECK_INDEX => {
+                    assert!((inst.a as usize) < seqs.len(), "seq out of bounds at pc {pc}");
+                    for (j, st) in stores.iter().enumerate() {
+                        if st.seq as u8 == inst.a && st.idx_reg == inst.b {
+                            checked[j] = true;
+                        }
+                    }
+                }
+                OP_LOAD_SEQ => {
+                    assert!((inst.a as usize) < seqs.len(), "seq out of bounds at pc {pc}");
+                    for (j, st) in stores.iter().enumerate() {
+                        if st.seq as u8 == inst.a && st.idx_reg == inst.b {
+                            checked[j] = true;
+                        }
+                    }
+                }
+                OP_FORWARD_F64 => {
+                    let seq_idx = inst.a as usize;
+                    assert!(seq_idx < seqs.len(), "forward seq out of bounds at pc {pc}");
+                    assert_eq!(seqs[seq_idx].kind, SEQ_F64, "OP_FORWARD_F64 requires SEQ_F64");
+                    let mask = inst.imm as u32;
+                    let allowed = if stores.is_empty() {
+                        0u32
+                    } else {
+                        (1u32 << stores.len()) - 1
+                    };
+                    assert_eq!(mask & !allowed, 0, "forward mask sets out-of-range store bit");
+                    for (j, st) in stores.iter().enumerate() {
+                        if mask & (1u32 << j) != 0 {
+                            assert_eq!(
+                                st.seq as usize, seq_idx,
+                                "forward mask bit {j} targets different sequence"
+                            );
+                        }
+                    }
+                }
+                OP_COMMIT_STORES => {
+                    for (j, &is_checked) in checked.iter().enumerate() {
+                        assert!(
+                            is_checked,
+                            "deferred store #{j} not proven index-checked before OP_COMMIT_STORES at pc {pc}"
+                        );
+                    }
+                }
+                OP_BACKEDGE => {
+                    assert!(
+                        inst.imm >= 0 && (inst.imm as usize) < code.len(),
+                        "backedge target out of bounds at pc {pc}"
+                    );
+                    if pc + 1 == code.len() {
+                        terminated_end = true;
+                    }
+                }
+                OP_DONE | OP_RETURN => {
+                    if pc + 1 == code.len() {
+                        terminated_end = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(terminated_end, "bytecode stream must end with DONE, RETURN, or BACKEDGE");
+    }
+
+    #[test]
+    fn fixed_seed_valid_bytecode_generator_matches_x64_and_portable() {
+        const SEED: u64 = 0x5EED_F344_0002_4501;
+        const CASES: usize = 240;
+        let mut rng = SplitMix64(SEED);
+
+        let const_pool: [f64; 24] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            2.0,
+            3.0,
+            7.0,
+            8.0,
+            15.0,
+            31.0,
+            32.0,
+            0.5,
+            1.5,
+            2.5,
+            254.5,
+            255.5,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            2147483648.0,
+            -2147483648.0,
+            9223372036854774784.0,
+            -9223372036854774784.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        let all_seq_kinds = [
+            SEQ_F64,
+            SEQ_U8,
+            SEQ_I8,
+            SEQ_U16,
+            SEQ_I16,
+            SEQ_U32,
+            SEQ_I32,
+            SEQ_F32,
+            SEQ_U8_CLAMPED,
+        ];
+
+        let mut seen_opcodes = [false; (OP_RETURN as usize) + 1];
+        let mut seen_exits = [false; 4];
+
+        for case_idx in 0..CASES {
+            // Build 3..=5 sequences: seq 0 is SEQ_F64 with defined bitmap, seq 1 is SEQ_F64 with defined==0,
+            // remaining are random typed sequences covering all 9 SEQ_* kinds.
+            let extra_seqs = 1 + rng.gen_range(3);
+            let mut seqs = Vec::with_capacity(2 + extra_seqs);
+
+            let len0 = 9 + rng.gen_range(16);
+            let mut vals0 = vec![0.0f64; len0];
+            let mut bits0 = vec![0u8; len0.div_ceil(8)];
+            for i in 0..len0 {
+                if rng.gen_range(4) != 0 {
+                    vals0[i] = const_pool[rng.gen_range(18)];
+                    bits0[i >> 3] |= 1u8 << (i & 7);
+                }
+            }
+            seqs.push(SeqInit::f64_slice(&vals0, Some(bits0)));
+
+            let len1 = 8 + rng.gen_range(12);
+            let vals1: Vec<f64> = (0..len1)
+                .map(|_| const_pool[rng.gen_range(18)])
+                .collect();
+            seqs.push(SeqInit::f64_slice(&vals1, None));
+
+            for s in 0..extra_seqs {
+                let kind = all_seq_kinds[(case_idx + s) % all_seq_kinds.len()];
+                let len = 8 + rng.gen_range(12);
+                let width = SeqInit::elem_width(kind);
+                let bytes: Vec<u8> = (0..len * width)
+                    .map(|_| (rng.next_u64() & 0xFF) as u8)
+                    .collect();
+                seqs.push(SeqInit::typed_bytes(kind, len, bytes));
+            }
+
+            // Initial registers:
+            // r0 = i (0), r1 = limit (2..=20), r2..r10 = small values, r26..r42 = working regs
+            let limit = (2 + rng.gen_range(18)) as f64;
+            let mut init_regs = vec![0.0f64; 44];
+            init_regs[0] = 0.0;
+            init_regs[1] = limit;
+            for r in 2..10 {
+                init_regs[r] = const_pool[rng.gen_range(16)];
+            }
+            for r in 26..44 {
+                init_regs[r] = const_pool[rng.gen_range(18)];
+            }
+
+            let mut code: Vec<BcInst> = Vec::new();
+            // Loop header: r26 = r0 < r1; TEST_EXIT r26
+            code.push(BcInst::new(OP_LT, 26, 0, 1, 0));
+            code.push(BcInst::new(OP_TEST_EXIT, 0, 26, 0, 0));
+
+            // Generate 8..=18 valid working instructions across registers 26..44
+            let body_len = 8 + rng.gen_range(11);
+            for _ in 0..body_len {
+                let dst = (26 + rng.gen_range(18)) as u8;
+                let a = if rng.gen_range(3) == 0 {
+                    rng.gen_range(10) as u8
+                } else {
+                    (26 + rng.gen_range(18)) as u8
+                };
+                let b = if rng.gen_range(3) == 0 {
+                    rng.gen_range(10) as u8
+                } else {
+                    (26 + rng.gen_range(18)) as u8
+                };
+
+                match rng.gen_range(29) {
+                    0 => {
+                        let cidx = rng.gen_range(const_pool.len()) as i32;
+                        code.push(BcInst::new(OP_LOAD_CONST, dst, 0, 0, cidx));
+                    }
+                    1 => code.push(BcInst::new(OP_MOVE, dst, a, 0, 0)),
+                    2 => code.push(BcInst::new(OP_ADD, dst, a, b, 0)),
+                    3 => code.push(BcInst::new(OP_SUB, dst, a, b, 0)),
+                    4 => code.push(BcInst::new(OP_MUL, dst, a, b, 0)),
+                    5 => code.push(BcInst::new(OP_DIV, dst, a, b, 0)),
+                    6 => code.push(BcInst::new(OP_REM, dst, a, b, 0)),
+                    7 => code.push(BcInst::new(OP_POW, dst, a, b, 0)),
+                    8 => code.push(BcInst::new(OP_BIT_AND, dst, a, b, 0)),
+                    9 => code.push(BcInst::new(OP_BIT_OR, dst, a, b, 0)),
+                    10 => code.push(BcInst::new(OP_BIT_XOR, dst, a, b, 0)),
+                    11 => code.push(BcInst::new(OP_SHL, dst, a, b, 0)),
+                    12 => code.push(BcInst::new(OP_SHR, dst, a, b, 0)),
+                    13 => code.push(BcInst::new(OP_USHR, dst, a, b, 0)),
+                    14 => code.push(BcInst::new(OP_NEG, dst, a, 0, 0)),
+                    15 => code.push(BcInst::new(OP_BIT_NOT, dst, a, 0, 0)),
+                    16 => code.push(BcInst::new(OP_NOT, dst, a, 0, 0)),
+                    17 => code.push(BcInst::new(OP_INC, dst, a, 0, 0)),
+                    18 => code.push(BcInst::new(OP_DEC, dst, a, 0, 0)),
+                    19 => code.push(BcInst::new(OP_LT, dst, a, b, 0)),
+                    20 => code.push(BcInst::new(OP_LE, dst, a, b, 0)),
+                    21 => code.push(BcInst::new(OP_GT, dst, a, b, 0)),
+                    22 => code.push(BcInst::new(OP_GE, dst, a, b, 0)),
+                    23 => code.push(BcInst::new(OP_EQ, dst, a, b, 0)),
+                    24 => code.push(BcInst::new(OP_NE, dst, a, b, 0)),
+                    25 => {
+                        // Forward conditional jump skipping one instruction
+                        let j_pc = code.len();
+                        code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, a, 0, (j_pc + 2) as i32));
+                        code.push(BcInst::new(OP_ADD, dst, a, b, 0));
+                    }
+                    26 => {
+                        // Forward unconditional jump skipping an optional DONE/RETURN
+                        let j_pc = code.len();
+                        if rng.gen_range(2) == 0 {
+                            code.push(BcInst::new(OP_JUMP, 0, 0, 0, (j_pc + 2) as i32));
+                            code.push(BcInst::new(OP_DONE, 0, 0, 0, 0));
+                        } else {
+                            // Guarded early RETURN or DONE when i >= 3
+                            code.push(BcInst::new(OP_LOAD_CONST, 27, 0, 0, 5)); // 3.0
+                            code.push(BcInst::new(OP_GE, 28, 0, 27, 0));
+                            let jif = code.len();
+                            code.push(BcInst::new(OP_JUMP_IF_FALSE, 0, 28, 0, (jif + 2) as i32));
+                            if rng.gen_range(2) == 0 {
+                                code.push(BcInst::new(OP_RETURN, 0, a, 0, 0));
+                            } else {
+                                code.push(BcInst::new(OP_DONE, 0, 0, 0, 0));
+                            }
+                        }
+                    }
+                    27 => {
+                        // Safe OP_LOAD_SEQ using masked index or edge index
+                        let seq_idx = rng.gen_range(seqs.len()) as u8;
+                        let idx_reg = if rng.gen_range(5) == 0 {
+                            a // may trigger out-of-bounds / fractional / NaN deopt
+                        } else {
+                            code.push(BcInst::new(OP_LOAD_CONST, 27, 0, 0, 6)); // 7.0
+                            code.push(BcInst::new(OP_BIT_AND, 28, 0, 27, 0));
+                            28
+                        };
+                        code.push(BcInst::new(OP_LOAD_SEQ, dst, seq_idx, idx_reg, 0));
+                    }
+                    _ => {
+                        // Occasional guarded SIDE_EXIT
+                        if rng.gen_range(4) == 0 {
+                            code.push(BcInst::new(OP_SIDE_EXIT, 0, a, 0, 0));
+                        } else {
+                            code.push(BcInst::new(OP_LOAD_CONST, 27, 0, 0, 0)); // 0.0 -> non-taken
+                            code.push(BcInst::new(OP_SIDE_EXIT, 0, 27, 0, 0));
+                        }
+                    }
+                }
+            }
+
+            // Straight-line deferred stores block (0..=8 stores, dedicated r10..r18 idx, r18..r26 val)
+            let store_count = rng.gen_range(9); // 0..=8 (<= MAX_STORES)
+            let mut stores = Vec::with_capacity(store_count);
+            for j in 0..store_count {
+                let seq_idx = rng.gen_range(seqs.len()) as u32;
+                let idx_reg = (10 + j) as u8;
+                let val_reg = (18 + j) as u8;
+
+                // Pick valid index inside seq most of the time, occasionally an invalid one to test deopt
+                if rng.gen_range(6) == 0 {
+                    let cidx = rng.gen_range(const_pool.len()) as i32;
+                    code.push(BcInst::new(OP_LOAD_CONST, idx_reg, 0, 0, cidx));
+                } else {
+                    // Use i & 7 (always < 8 <= seq.len), or 8 when len > 8 (to hit byte-1 bitmap!)
+                    if seqs[seq_idx as usize].len > 8 && rng.gen_range(3) == 0 {
+                        code.push(BcInst::new(OP_LOAD_CONST, idx_reg, 0, 0, 7)); // 8.0
+                    } else {
+                        code.push(BcInst::new(OP_LOAD_CONST, 27, 0, 0, 6)); // 7.0
+                        code.push(BcInst::new(OP_BIT_AND, idx_reg, 0, 27, 0));
+                    }
+                }
+                let src_val = (26 + rng.gen_range(18)) as u8;
+                code.push(BcInst::new(OP_MOVE, val_reg, src_val, 0, 0));
+                code.push(BcInst::new(OP_CHECK_INDEX, 0, seq_idx as u8, idx_reg, 0));
+
+                stores.push(DeferredStore {
+                    seq: seq_idx,
+                    idx_reg,
+                    val_reg,
+                    _pad: 0,
+                });
+
+                // Emit OP_FORWARD_F64 against seq 0 or seq 1 (both SEQ_F64) using valid store mask
+                if seqs[seq_idx as usize].kind == SEQ_F64 {
+                    let mut mask = 0i32;
+                    for (prev, prev_st) in stores.iter().enumerate() {
+                        if prev_st.seq == seq_idx {
+                            mask |= 1 << prev;
+                        }
+                    }
+                    let probe_idx_reg = if rng.gen_range(2) == 0 {
+                        idx_reg // likely hit
+                    } else {
+                        code.push(BcInst::new(OP_LOAD_CONST, 29, 0, 0, 7)); // 8.0 (tests miss on byte 1!)
+                        29
+                    };
+                    let fwd_dst = (26 + rng.gen_range(18)) as u8;
+                    code.push(BcInst::new(OP_FORWARD_F64, fwd_dst, seq_idx as u8, probe_idx_reg, mask));
+                }
+            }
+
+            // Occasional SIDE_EXIT right before OP_COMMIT_STORES to test rollback of stores & bitmaps
+            if !stores.is_empty() && rng.gen_range(5) == 0 {
+                let pred_reg = (26 + rng.gen_range(18)) as u8;
+                code.push(BcInst::new(OP_SIDE_EXIT, 0, pred_reg, 0, 0));
+            }
+
+            if !stores.is_empty() {
+                code.push(BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0));
+            }
+            code.push(BcInst::new(OP_INC, 0, 0, 0, 0));
+            code.push(BcInst::new(OP_BACKEDGE, 0, 0, 0, 0));
+
+            let budget = (1 + rng.gen_range(24)) as u64;
+            let completion_reg = if rng.gen_range(3) == 0 {
+                -1
+            } else {
+                (26 + rng.gen_range(18)) as i32
+            };
+
+            validate_bytecode_program(&code, &const_pool, &seqs, &stores, budget, completion_reg);
+            for inst in &code {
+                seen_opcodes[inst.op as usize] = true;
+            }
+
+            let out = run_both_full(
+                &format!("seeded_gen seed={SEED:#x} case={case_idx}"),
+                &code,
+                &const_pool,
+                &init_regs,
+                &seqs,
+                &stores,
+                budget,
+                completion_reg,
+                -42.25,
+            );
+            assert!(out.exit_status < 4, "invalid exit status {}", out.exit_status);
+            seen_exits[out.exit_status as usize] = true;
+        }
+
+        for (op, &seen) in seen_opcodes.iter().enumerate() {
+            assert!(seen, "fixed-seed generator never emitted opcode {op}");
+        }
+        for (exit, &seen) in seen_exits.iter().enumerate() {
+            assert!(seen, "fixed-seed generator never observed exit status {exit}");
+        }
     }
 }
