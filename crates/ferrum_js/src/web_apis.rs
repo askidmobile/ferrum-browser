@@ -443,7 +443,7 @@ const CSS_PROPERTIES: &[&str] = &[
     "inset-inline-end", "inset-inline-start", "interactivity", "interest-delay",
     "interest-delay-end", "interest-delay-start", "interpolate-size", "isolation",
     "justify-content", "justify-items", "justify-self", "left",
-    "letter-spacing", "lighting-color", "line-break", "line-gap-override",
+    "letter-spacing", "lighting-color", "line-break", "line-clamp", "line-gap-override",
     "line-height", "list-style", "list-style-image", "list-style-position",
     "list-style-type", "margin", "margin-block", "margin-block-end",
     "margin-block-start", "margin-bottom", "margin-inline", "margin-inline-end",
@@ -560,8 +560,8 @@ const CSS_PROPERTIES: &[&str] = &[
     "zoom",
 ];
 
-/// Honest `CSS.supports(property, value)` & `prop in element.style` check against Ferrum's CSS engine.
-pub fn is_supported_css_prop(prop: &str) -> bool {
+/// Recognised CSS property names exposed as CSSStyleDeclaration attributes.
+pub fn is_css_property_name(prop: &str) -> bool {
     let raw = prop.trim();
     if raw.is_empty() {
         return false;
@@ -571,7 +571,185 @@ pub fn is_supported_css_prop(prop: &str) -> bool {
         return true;
     }
     let p = p.strip_prefix('-').unwrap_or(&p);
-    CSS_PROPERTIES.binary_search(&p).is_ok() || p == "moz-appearance"
+    CSS_PROPERTIES.binary_search(&p).is_ok() || p == "line-clamp" || p == "moz-appearance"
+}
+
+/// Honest `CSS.supports(property, value)` check against Ferrum's CSS engine.
+pub fn is_supported_css_prop(prop: &str) -> bool {
+    let raw = prop.trim();
+    if raw.is_empty() || raw.starts_with("webkit") || raw.starts_with("moz") || raw.starts_with("ms") || raw.starts_with("o") && raw.len() > 1 && raw.as_bytes()[1].is_ascii_uppercase() {
+        return false;
+    }
+    let p = camel_to_kebab(raw).to_ascii_lowercase();
+    if p.starts_with("--") {
+        return true;
+    }
+    matches!(
+        p.as_str(),
+        "display"
+            | "position"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "z-index"
+            | "float"
+            | "clear"
+            | "width"
+            | "min-width"
+            | "max-width"
+            | "height"
+            | "min-height"
+            | "max-height"
+            | "aspect-ratio"
+            | "inset-inline"
+            | "inset-block"
+            | "box-sizing"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-inline"
+            | "margin-block"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline"
+            | "padding-block"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-style"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "border-collapse"
+            | "border-spacing"
+            | "color"
+            | "color-scheme"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-repeat"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-size"
+            | "background-attachment"
+            | "background-clip"
+            | "-webkit-background-clip"
+            | "mask"
+            | "mask-image"
+            | "-webkit-mask"
+            | "-webkit-mask-image"
+            | "filter"
+            | "-webkit-filter"
+            | "appearance"
+            | "-webkit-appearance"
+            | "-moz-appearance"
+            | "pointer-events"
+            | "outline"
+            | "outline-offset"
+            | "object-fit"
+            | "object-position"
+            | "isolation"
+            | "will-change"
+            | "text-overflow"
+            | "line-clamp"
+            | "-webkit-line-clamp"
+            | "fill"
+            | "stroke"
+            | "transform-origin"
+            | "animation"
+            | "transition"
+            | "box-shadow"
+            | "text-shadow"
+            | "opacity"
+            | "visibility"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "font"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "letter-spacing"
+            | "text-align"
+            | "text-decoration"
+            | "text-transform"
+            | "white-space"
+            | "vertical-align"
+            | "list-style"
+            | "list-style-type"
+            | "cursor"
+            | "content"
+            | "transform"
+            | "flex"
+            | "container"
+            | "container-name"
+            | "container-type"
+            | "flex-direction"
+            | "flex-wrap"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex-basis"
+            | "justify-content"
+            | "align-content"
+            | "place-content"
+            | "place-items"
+            | "place-self"
+            | "justify-items"
+            | "justify-self"
+            | "order"
+            | "flex-flow"
+            | "align-items"
+            | "align-self"
+            | "gap"
+            | "row-gap"
+            | "column-gap"
+            | "grid"
+            | "grid-template"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-template-areas"
+            | "grid-auto-flow"
+            | "grid-auto-rows"
+            | "grid-auto-columns"
+            | "grid-area"
+            | "grid-column"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-gap"
+            | "grid-row-gap"
+            | "grid-column-gap"
+    )
 }
 
 fn css_supports_prop_val(prop: &str, val: &str) -> bool {

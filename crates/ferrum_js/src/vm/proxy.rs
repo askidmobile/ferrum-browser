@@ -152,7 +152,7 @@ impl JsRuntime {
                 ObjectKind::ModuleNamespace{deferred:Some(_)}=>self.trigger_deferred(id,Some(key))?,
                 ObjectKind::NodeCollection(c) if c.has(&self.doc, key) => return Ok(true),
                 ObjectKind::DomStyle(_) | ObjectKind::ResolvedStyle(..)
-                    if key == "cssText" || crate::web_apis::is_supported_css_prop(key) =>
+                    if key == "cssText" || crate::web_apis::is_css_property_name(key) =>
                 {
                     return Ok(true);
                 }

@@ -31,6 +31,7 @@ pub(crate) struct State {
     paths: HashMap<ObjId, Vec<ObjId>>,
     passive: HashSet<ObjId>,
     events: HashSet<ObjId>,
+    fields: HashMap<ObjId, HashSet<String>>,
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
@@ -87,6 +88,7 @@ impl State {
         self.handlers.retain(|o, _| marked[o.0]);
         self.signals.retain(|o, _| marked[o.0]);
         self.events.retain(|o| marked[o.0]);
+        self.fields.retain(|o, _| marked[o.0]);
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
@@ -383,7 +385,8 @@ fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at
     if own(rt, ev, "_stopped").to_bool() {
         return;
     }
-    rt.set_prop_raw(
+    set_event_field(
+        rt,
         ev,
         "eventPhase",
         JsVal::Number(if at_target {
@@ -607,7 +610,11 @@ fn event_interface_for(rt: &JsRuntime, ev: ObjId) -> &'static str {
 }
 
 fn set_event_field(rt: &mut JsRuntime, ev: ObjId, key: &str, val: JsVal) {
+    rt.events.fields.entry(ev).or_default().insert(key.to_owned());
     rt.set_hidden(ev, key, val);
+}
+pub(crate) fn is_internal_event_field(rt: &JsRuntime, ev: ObjId, key: &str) -> bool {
+    rt.events.fields.get(&ev).is_some_and(|fields| fields.contains(key))
 }
 
 /// Initialise WebIDL event fields with their default values so legacy
@@ -853,29 +860,7 @@ const EVENT_MEMBERS: &[(&str, &[(&str, u8)])] = &[
     ("SubmitEvent", &[("submitter",0), ("constructor",3)]),
     ("FormDataEvent", &[("formData",0), ("constructor",3)]),
 ];
-const EVENT_INTERNAL_FIELDS: &[&str] = &[
-    "__initialized", "_imm_stopped", "_stopped", "altKey", "altitudeAngle", "animation",
-    "animationName", "azimuthAngle", "bubbles", "button", "buttons", "cancelBubble",
-    "cancelable", "charCode", "clientX", "clientY", "code", "colno",
-    "composed", "ctrlKey", "currentTarget", "data", "dataTransfer", "defaultPrevented",
-    "deltaMode", "deltaX", "deltaY", "deltaZ", "detail", "elapsedTime",
-    "error", "eventPhase", "filename", "formData", "fromElement", "hasUAVisualTransition",
-    "height", "inputType", "isComposing", "isPrimary", "key", "keyCode",
-    "lastEventId", "layerX", "layerY", "lengthComputable", "lineno", "loaded",
-    "location", "matches", "media", "message", "metaKey", "momentum",
-    "movementX", "movementY", "newURL", "newValue", "offsetX", "offsetY",
-    "oldURL", "oldValue", "origin", "pageX", "pageY", "persistentDeviceId",
-    "pointerId", "pointerType", "ports", "pressure", "propertyName", "pseudoElement",
-    "pseudoTarget", "reason", "relatedTarget", "repeat", "returnValue", "screenX",
-    "screenY", "shiftKey", "source", "sourceCapabilities", "srcElement", "state",
-    "storageArea", "submitter", "tangentialPressure", "target", "tiltX", "tiltY",
-    "timeStamp", "toElement", "total", "twist", "type", "url",
-    "userActivation", "view", "wasClean", "wheelDelta", "wheelDeltaX", "wheelDeltaY",
-    "which", "width", "x", "y",
-];
-pub(crate) fn is_internal_field(key: &str) -> bool {
-    EVENT_INTERNAL_FIELDS.binary_search(&key).is_ok()
-}
+
 
 fn event_const(name: &str) -> f64 {
     match name {
@@ -916,17 +901,28 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         _ => JsVal::Null,
     }
 }
+fn event_number_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
+    match args.get(i) {
+        None | Some(JsVal::Undefined) => Ok(0.),
+        Some(JsVal::Number(n)) => Ok(*n),
+        Some(other) => rt.number_checked(other),
+    }
+}
 fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     legacy_init(rt, this.clone(), args)?;
+    let location = event_number_arg(rt, args, 5)? as u32 as f64;
     if let Some(id) = object(this)
         && !rt.events.dispatching.contains(&id)
     {
         set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
         let key = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
         set_event_field(rt, id, "key", JsVal::str(key));
-        let location = args.get(5).map(JsVal::to_u32).unwrap_or(0) as f64;
         set_event_field(rt, id, "location", JsVal::Number(location));
-        set_event_field(rt, id, "repeat", JsVal::Bool(args.get(7).is_some_and(JsVal::to_bool)));
+        for (i, key) in [
+            (6, "ctrlKey"), (7, "altKey"), (8, "shiftKey"), (9, "metaKey"),
+        ] {
+            set_event_field(rt, id, key, JsVal::Bool(args.get(i).is_some_and(JsVal::to_bool)));
+        }
     }
     Ok(JsVal::Undefined)
 }
@@ -1090,7 +1086,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 if let Some(id) = object(this)
                     && !rt.events.dispatching.contains(&id)
                 {
-                    rt.set_prop_raw(id, "detail", args.get(3).cloned().unwrap_or(JsVal::Null));
+                    set_event_field(rt, id, "detail", args.get(3).cloned().unwrap_or(JsVal::Null));
                 }
                 Ok(JsVal::Undefined)
             });
@@ -1101,8 +1097,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 if let Some(id) = object(this)
                     && !rt.events.dispatching.contains(&id)
                 {
-                    rt.set_prop_raw(id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-                    rt.set_prop_raw(
+                    set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
+                    set_event_field(
+                        rt,
                         id,
                         "detail",
                         args.get(4).cloned().unwrap_or(JsVal::Number(0.)),
@@ -1136,32 +1133,20 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                     for (i, key) in [
                         (5, "screenX"), (6, "screenY"), (7, "clientX"), (8, "clientY"),
                     ] {
-                        let v = match args.get(i) {
-                            Some(JsVal::Number(n)) => *n,
-                            Some(other) => rt.number_checked(other).unwrap_or(0.),
-                            None => 0.,
-                        };
-                        rt.set_prop_raw(id, key, JsVal::Number(v));
+                        let v = event_number_arg(rt, args, i)?;
+                        set_event_field(rt, id, key, JsVal::Number(v));
                     }
                     for (i, key) in [
                         (9, "ctrlKey"), (10, "altKey"), (11, "shiftKey"), (12, "metaKey"),
                     ] {
-                        rt.set_prop_raw(id, key, JsVal::Bool(args.get(i).is_some_and(JsVal::to_bool)));
+                        set_event_field(rt, id, key, JsVal::Bool(args.get(i).is_some_and(JsVal::to_bool)));
                     }
-                    let button = match args.get(13) {
-                        Some(JsVal::Number(n)) => *n,
-                        Some(other) => rt.number_checked(other).unwrap_or(0.),
-                        None => 0.,
-                    };
-                    rt.set_prop_raw(id, "button", JsVal::Number(button));
-                    rt.set_prop_raw(id, "relatedTarget", args.get(14).cloned().unwrap_or(JsVal::Null));
-                    rt.set_prop_raw(id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
-                    let detail = match args.get(4) {
-                        Some(JsVal::Number(n)) => *n,
-                        Some(other) => rt.number_checked(other).unwrap_or(0.),
-                        None => 0.,
-                    };
-                    rt.set_prop_raw(id, "detail", JsVal::Number(detail));
+                    let button = event_number_arg(rt, args, 13)?;
+                    set_event_field(rt, id, "button", JsVal::Number(button));
+                    set_event_field(rt, id, "relatedTarget", args.get(14).cloned().unwrap_or(JsVal::Null));
+                    set_event_field(rt, id, "view", args.get(3).cloned().unwrap_or(JsVal::Null));
+                    let detail = event_number_arg(rt, args, 4)?;
+                    set_event_field(rt, id, "detail", JsVal::Number(detail));
                 }
                 Ok(JsVal::Undefined)
             });
