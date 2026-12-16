@@ -124,6 +124,28 @@ fn user_defined_event_properties_remain_reflectable() {
 }
 
 #[test]
+fn frozen_and_sealed_events_keep_integrity_during_updates() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e=new Event('x',{cancelable:true});
+            Object.freeze(e);
+            e.preventDefault();
+            var node=document.createElement('div'), seen=false;
+            var ev=new Event('test');
+            Object.freeze(ev);
+            node.addEventListener('test',function(evt){seen=evt.target===node});
+            node.dispatchEvent(ev);
+            [Object.isFrozen(e),e.defaultPrevented,Object.isFrozen(ev),seen,ev.target===node].join('|')
+        "#
+        ),
+        "true|true|true|true|true"
+    );
+}
+
+#[test]
 fn legacy_initializers_convert_arguments_and_modifiers() {
     let mut rt = runtime();
     assert_eq!(
