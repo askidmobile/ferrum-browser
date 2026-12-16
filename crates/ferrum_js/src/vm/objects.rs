@@ -181,7 +181,7 @@ impl JsRuntime {
 
         }
         for (k, s) in &o.props {
-            if event_instance && crate::events::is_internal_field(k) {
+            if event_instance && crate::events::is_internal_event_field(self, id, k) {
                 continue;
             }
             if enumerable_only && !s.enumerable {
@@ -364,8 +364,7 @@ impl JsRuntime {
     }
     fn describe(&mut self, v: &JsVal, k: &str) -> Result<JsVal, JsVal> {
         if let JsVal::Object(o) = v
-            && crate::events::is_event(self, *o)
-            && crate::events::is_internal_field(k)
+            && crate::events::is_internal_event_field(self, *o, k)
         {
             return Ok(JsVal::Undefined);
         }
@@ -519,7 +518,7 @@ fn has(
     }
     let result = match this {
         JsVal::Object(id)
-            if crate::events::is_event(rt, *id) && crate::events::is_internal_field(&key) =>
+            if crate::events::is_internal_event_field(rt, *id, &key) =>
         {
             false
         }

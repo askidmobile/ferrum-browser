@@ -75,22 +75,70 @@ fn event_prototypes_expose_webidl_enumerable_members() {
 #[test]
 fn dom_interfaces_and_style_properties_match_webidl_surface() {
     let mut rt = runtime();
+    assert_eq!(eval(&mut rt, "Object.prototype.toString.call(window)"), "[object Window]");
+    assert_eq!(
+        eval(&mut rt, "Object.prototype.toString.call(document.createElement('img'))"),
+        "[object HTMLImageElement]"
+    );
     assert_eq!(
         eval(
             &mut rt,
             r#"
             var s=document.createElement('div').style;
-            [
-                Object.prototype.toString.call(window),
-                Object.prototype.toString.call(document.createElement('img')),
-                s.vectorEffect,
-                s.positionAnchor,
-                s.webkitLineClamp,
-                CSS.supports('-webkit-line-clamp','2')
-            ].join(';')
+            [s.vectorEffect==='',s.positionAnchor==='',s.webkitLineClamp==='',
+             s.lineClamp==='',('lineClamp' in s),
+             CSS.supports('-webkit-line-clamp','2'),CSS.supports('line-clamp','2'),
+             CSS.supports('position-anchor','--tooltip'),CSS.supports('vector-effect','none')].join(',')
         "#
         ),
-        "[object Window];[object HTMLImageElement];;;;true"
+        "true,true,true,true,true,true,true,false,false"
+    );
+}
+
+#[test]
+fn user_defined_event_properties_remain_reflectable() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e=new Event('test'); e.data=123;
+            Object.defineProperty(e,'custom',{value:7,enumerable:false,configurable:true,writable:true});
+            var e2=document.createEvent('MouseEvents'); e2.data=5;
+            [
+                e.data,
+                Object.keys(e).includes('data'),
+                e.hasOwnProperty('data'),
+                Object.getOwnPropertyDescriptor(e,'data').value,
+                Object.getOwnPropertyDescriptor(e,'custom').value,
+                'custom' in e,
+                Object.prototype.hasOwnProperty.call(e,'custom'),
+                e2.data,
+                Object.keys(e2).includes('data'),
+                e2.hasOwnProperty('data')
+            ].join('|')
+        "#
+        ),
+        "123|true|true|123|7|true|true|5|true|true"
+    );
+}
+
+#[test]
+fn legacy_initializers_convert_arguments_and_modifiers() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var mv=new MouseEvent('x'), threw=false;
+            try{mv.initMouseEvent('x',false,false,null,0,{valueOf:function(){throw new RangeError('x')}})}
+            catch(e){threw=e instanceof RangeError}
+            var ke=document.createEvent('KeyboardEvent');
+            ke.initKeyboardEvent('keydown',true,true,null,'a',0,true,false,true,true);
+            [threw,ke.ctrlKey,ke.altKey,ke.shiftKey,ke.metaKey,ke.getModifierState('Control')].join('|')
+        "#
+        ),
+        "true|true|false|true|true|true"
     );
 }
 
