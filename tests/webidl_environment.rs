@@ -476,6 +476,41 @@ fn legacy_event_numeric_arguments_use_webidl_integer_conversion() {
 }
 
 #[test]
+fn legacy_initializers_enforce_interface_brands_before_conversion() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var base = new Event('x'), converted = false, wrong = false;
+            try{MouseEvent.prototype.initMouseEvent.call(base,'changed',false,false,null,{valueOf:function(){converted=true;return 0}})}
+            catch(err){wrong = err instanceof TypeError && /Illegal invocation/.test(err.message)}
+            var nonEvent = false;
+            try{KeyboardEvent.prototype.initKeyboardEvent.call({},'k')}catch(err){nonEvent = err instanceof TypeError}
+            var wrongKeyboard = false;
+            try{KeyboardEvent.prototype.initKeyboardEvent.call(new MouseEvent('m'),'k')}catch(err){wrongKeyboard = err instanceof TypeError}
+            var wrongMessage = false;
+            try{MessageEvent.prototype.initMessageEvent.call(new Event('e'),'m')}catch(err){wrongMessage = err instanceof TypeError}
+            var wrongCustom = false;
+            try{CustomEvent.prototype.initCustomEvent.call(new Event('e'),'c')}catch(err){wrongCustom = err instanceof TypeError}
+            var wrongUi = false;
+            try{UIEvent.prototype.initUIEvent.call(new Event('e'),'u')}catch(err){wrongUi = err instanceof TypeError}
+            var wrongInitEvent = false;
+            try{Event.prototype.initEvent.call({},'e')}catch(err){wrongInitEvent = err instanceof TypeError}
+            class MyMouse extends MouseEvent {}
+            var sub = new MyMouse('m');
+            sub.initMouseEvent('changed',false,false,null,0,0,0,5,6);
+            [
+                wrong,converted,base.type,nonEvent,wrongKeyboard,wrongMessage,
+                wrongCustom,wrongUi,wrongInitEvent,sub.type,sub.clientX===5
+            ].join('|')
+        "#
+        ),
+        "true|false|x|true|true|true|true|true|true|changed|true"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(
