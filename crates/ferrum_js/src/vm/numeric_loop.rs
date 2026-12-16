@@ -11,6 +11,21 @@ const MAX_CODE: usize = 384;
 const MAX_STORES: usize = 8;
 type Reg = u8;
 
+#[cfg(any(test, feature = "conformance"))]
+std::thread_local! {
+    /// Per-thread observability counters for `Plan::try_run_asm_x64`:
+    /// `(entries, chunks, iters, defined_bitmap_snapshots)`.
+    static NUMERIC_BYTECODE_STATS: std::cell::Cell<(u64, u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Test-only switch allowing unit tests in `numeric_loop` to route
+    /// `try_run_asm_x64` directly into `exec_bytecode_portable`.
+    static FORCE_PORTABLE_BYTECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 enum Op {
     Arithmetic(JsBinOp, Reg, Reg, Reg),
     Unary(JsUnaryOp, Reg, Reg),
@@ -553,6 +568,13 @@ impl Plan<'_> {
             });
         }
 
+        #[cfg(any(test, feature = "conformance"))]
+        NUMERIC_BYTECODE_STATS.with(|c| {
+            let (entries, chunks, iters, bitmaps) = c.get();
+            let defined_snaps = seqs.iter().filter(|d| d.defined != 0).count() as u64;
+            c.set((entries + 1, chunks, iters, bitmaps + defined_snaps));
+        });
+
         // 4. Execute in 4096-iteration chunks inside x86-64 direct-threaded asm so
         //    interrupts remain responsive within microseconds with zero per-iter overhead.
         let mut total_iters = 0u32;
@@ -582,7 +604,21 @@ impl Plan<'_> {
             };
             // SAFETY: All pointers, register indices (< 128), sequence bounds, and jump
             // targets were validated during lowering above and live across this call.
-            unsafe { exec_bytecode(&mut ctx) };
+            #[cfg(test)]
+            if FORCE_PORTABLE_BYTECODE.with(|f| f.get()) {
+                unsafe { exec_bytecode_portable(&mut ctx) };
+            } else {
+                unsafe { exec_bytecode(&mut ctx) };
+            }
+            #[cfg(not(test))]
+            unsafe {
+                exec_bytecode(&mut ctx)
+            };
+            #[cfg(any(test, feature = "conformance"))]
+            NUMERIC_BYTECODE_STATS.with(|c| {
+                let (entries, chunks, iters, bitmaps) = c.get();
+                c.set((entries, chunks + 1, iters + ctx.iters_done, bitmaps));
+            });
             let done = ctx.iters_done as usize;
             if done > 0 {
                 rt.step_budget = rt.step_budget.saturating_sub(done * cost);
@@ -664,6 +700,19 @@ impl Plan<'_> {
 }
 
 impl JsRuntime {
+    /// Resets per-thread numeric bytecode observability counters.
+    #[cfg(any(test, feature = "conformance"))]
+    pub fn reset_numeric_bytecode_stats(&self) {
+        NUMERIC_BYTECODE_STATS.with(|c| c.set((0, 0, 0, 0)));
+    }
+
+    /// Returns `(entries, chunks, iters, defined_bitmap_snapshots)` recorded by
+    /// `Plan::try_run_asm_x64` on the current thread since the last reset.
+    #[cfg(any(test, feature = "conformance"))]
+    pub fn numeric_bytecode_stats(&self) -> (u64, u64, u64, u64) {
+        NUMERIC_BYTECODE_STATS.with(|c| c.get())
+    }
+
     /// Enter after the ordinary initializer and increment, before the
     /// condition. The current per-iteration lexical environment is fresh.
     pub(super) fn numeric_loop(
@@ -757,4 +806,163 @@ pub(super) fn warm_start(hot: bool) -> u8 {
 pub(super) fn hot(warm: &mut u8) -> bool {
     *warm = warm.saturating_add(1);
     *warm == WARMUP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    struct ForcePortableGuard(bool);
+
+    impl ForcePortableGuard {
+        fn set(force: bool) -> Self {
+            let prev = FORCE_PORTABLE_BYTECODE.with(|f| f.replace(force));
+            Self(prev)
+        }
+    }
+
+    impl Drop for ForcePortableGuard {
+        fn drop(&mut self) {
+            FORCE_PORTABLE_BYTECODE.with(|f| f.set(self.0));
+        }
+    }
+
+    fn test_runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body>"),
+            Url::parse("https://test.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval_with_mode(source: &str, force_portable: bool) -> (String, (u64, u64, u64, u64)) {
+        let _guard = ForcePortableGuard::set(force_portable);
+        let mut rt = test_runtime();
+        rt.reset_numeric_bytecode_stats();
+        let val = rt.eval_script(source).unwrap_or_else(|e| panic!("{e}"));
+        let stats = rt.numeric_bytecode_stats();
+        (rt.val_to_string(&val), stats)
+    }
+
+    #[test]
+    fn js_sparse_and_non_numeric_loops_match_across_portable_and_default_vm() {
+        let scenarios: &[(&str, &str)] = &[
+            (
+                "hole_read_with_proto_getter_and_no_duplicate_effects",
+                r#"
+                let protoHits = 0;
+                let a = new Array(80).fill(1);
+                a[25] = 0;
+                delete a[40];
+                let hits = new Array(80).fill(0);
+                let sum = 0;
+                Object.defineProperty(Array.prototype, 40, {
+                    configurable: true,
+                    get() { protoHits++; return 1000; }
+                });
+                let out;
+                try {
+                    for (let i = 0; i < a.length; i++) {
+                        hits[i] += 1;
+                        sum += a[i];
+                    }
+                    let allOnce = hits.every(x => x === 1);
+                    out = [sum, protoHits, 40 in a, Object.hasOwn(a, 40), allOnce, a[25]].join('|');
+                } finally {
+                    delete Array.prototype[40];
+                }
+                out
+                "#,
+            ),
+            (
+                "undefined_and_string_after_warmup",
+                r#"
+                let a = new Array(64).fill(2);
+                a[20] = 0;
+                a[35] = undefined;
+                let hits1 = new Array(64).fill(0);
+                let s1 = 0;
+                for (let i = 0; i < a.length; i++) {
+                    hits1[i] += 1;
+                    s1 += a[i];
+                }
+
+                let b = new Array(64).fill(1);
+                b[35] = "X";
+                let hits2 = new Array(64).fill(0);
+                let s2 = 0;
+                for (let i = 0; i < b.length; i++) {
+                    hits2[i] += 1;
+                    s2 += b[i];
+                }
+                [
+                    Number.isNaN(s1), 35 in a, hits1.every(x => x === 1),
+                    s2, 35 in b, hits2.every(x => x === 1)
+                ].join('|')
+                "#,
+            ),
+            (
+                "write_into_holes_sets_defined_and_keeps_untouched_holes",
+                r#"
+                let a = new Array(80);
+                for (let i = 0; i < 20; i++) a[i] = i;
+                a[45] = undefined;
+                a[50] = "str";
+                for (let i = 0; i < 60; i++) {
+                    a[i] = i * 3 + 1;
+                }
+                let readSum = 0;
+                for (let i = 0; i < 60; i++) {
+                    readSum += a[i];
+                }
+                [
+                    readSum,
+                    30 in a, a[30],
+                    45 in a, a[45],
+                    50 in a, a[50],
+                    59 in a, a[59],
+                    60 in a, 79 in a
+                ].join('|')
+                "#,
+            ),
+            (
+                "deferred_write_then_forward_miss_on_hole_does_not_commit_or_duplicate",
+                r#"
+                let a = new Array(64).fill(5);
+                delete a[36];
+                let writes = new Array(64).fill(0);
+                let sum = 0;
+                for (let i = 0; i < 63; i++) {
+                    a[i] = i + 10;
+                    writes[i] += 1;
+                    sum += a[i + 1];
+                }
+                [
+                    Number.isNaN(sum),
+                    a[35], a[36], 36 in a,
+                    writes.slice(0, 63).every(x => x === 1)
+                ].join('|')
+                "#,
+            ),
+        ];
+
+        for &(name, src) in scenarios {
+            let (native_res, native_stats) = eval_with_mode(src, false);
+            let (portable_res, portable_stats) = eval_with_mode(src, true);
+            assert!(
+                native_stats.0 > 0 && native_stats.2 > 0 && native_stats.3 > 0,
+                "{name}: default VM did not enter bytecode with defined bitmap: {native_stats:?}"
+            );
+            assert!(
+                portable_stats.0 > 0 && portable_stats.2 > 0 && portable_stats.3 > 0,
+                "{name}: portable VM did not enter bytecode with defined bitmap: {portable_stats:?}"
+            );
+            assert_eq!(
+                native_res, portable_res,
+                "{name}: native vs portable JS result mismatch"
+            );
+        }
+    }
 }

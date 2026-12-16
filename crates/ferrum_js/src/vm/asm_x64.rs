@@ -148,6 +148,7 @@ const _: () = {
     assert!(offset_of!(SeqDesc, ptr) == 0);
     assert!(offset_of!(SeqDesc, len) == 8);
     assert!(offset_of!(SeqDesc, kind) == 16);
+    assert!(offset_of!(SeqDesc, defined) == 24);
 
     assert!(size_of::<DeferredStore>() == 8);
     assert!(offset_of!(DeferredStore, seq) == 0);
@@ -197,6 +198,10 @@ unsafe fn store_seq_elem(s: &SeqDesc, idx: usize, val: f64) {
         match s.kind {
             SEQ_F64 => {
                 s.ptr.cast::<f64>().add(idx).write_unaligned(val);
+                if s.defined != 0 {
+                    let slot = (s.defined as *mut u8).add(idx >> 3);
+                    *slot |= 1u8 << (idx & 7);
+                }
             }
             SEQ_U8 => {
                 let b = crate::value::JsVal::Number(val).to_i32() as u8;
@@ -242,19 +247,36 @@ unsafe fn store_seq_elem(s: &SeqDesc, idx: usize, val: f64) {
 
 #[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
 #[inline]
-unsafe fn load_seq_elem(s: &SeqDesc, idx: usize) -> f64 {
+unsafe fn seq_f64_is_defined(s: &SeqDesc, idx: usize) -> bool {
+    if s.defined == 0 {
+        return true;
+    }
+    // SAFETY: Caller guarantees `idx < s.len` and `s.defined` points to at least
+    // `s.len.div_ceil(8)` readable bytes when non-zero.
+    let byte = unsafe { *(s.defined as *const u8).add(idx >> 3) };
+    (byte & (1u8 << (idx & 7))) != 0
+}
+
+#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[inline]
+unsafe fn load_seq_elem(s: &SeqDesc, idx: usize) -> Option<f64> {
     // SAFETY: Caller guarantees `idx < s.len` and `s.ptr` is readable for `s.kind`.
     unsafe {
         match s.kind {
-            SEQ_F64 => s.ptr.cast::<f64>().add(idx).read_unaligned(),
-            SEQ_U8 | SEQ_U8_CLAMPED => s.ptr.add(idx).read() as f64,
-            SEQ_I8 => s.ptr.add(idx).read() as i8 as f64,
-            SEQ_U16 => s.ptr.cast::<u16>().add(idx).read_unaligned() as f64,
-            SEQ_I16 => s.ptr.cast::<i16>().add(idx).read_unaligned() as f64,
-            SEQ_U32 => s.ptr.cast::<u32>().add(idx).read_unaligned() as f64,
-            SEQ_I32 => s.ptr.cast::<i32>().add(idx).read_unaligned() as f64,
-            SEQ_F32 => s.ptr.cast::<f32>().add(idx).read_unaligned() as f64,
-            _ => f64::NAN,
+            SEQ_F64 => {
+                if !seq_f64_is_defined(s, idx) {
+                    return None;
+                }
+                Some(s.ptr.cast::<f64>().add(idx).read_unaligned())
+            }
+            SEQ_U8 | SEQ_U8_CLAMPED => Some(s.ptr.add(idx).read() as f64),
+            SEQ_I8 => Some(s.ptr.add(idx).read() as i8 as f64),
+            SEQ_U16 => Some(s.ptr.cast::<u16>().add(idx).read_unaligned() as f64),
+            SEQ_I16 => Some(s.ptr.cast::<i16>().add(idx).read_unaligned() as f64),
+            SEQ_U32 => Some(s.ptr.cast::<u32>().add(idx).read_unaligned() as f64),
+            SEQ_I32 => Some(s.ptr.cast::<i32>().add(idx).read_unaligned() as f64),
+            SEQ_F32 => Some(s.ptr.cast::<f32>().add(idx).read_unaligned() as f64),
+            _ => None,
         }
     }
 }
@@ -1325,7 +1347,11 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
                         ctx.exit_status = EXIT_DEOPT;
                         break;
                     };
-                    regs[dst] = load_seq_elem(s, idx);
+                    let Some(val) = load_seq_elem(s, idx) else {
+                        ctx.exit_status = EXIT_DEOPT;
+                        break;
+                    };
+                    regs[dst] = val;
                 }
                 OP_FORWARD_F64 => {
                     let s = &*ctx.seqs.add(a);
@@ -1337,7 +1363,7 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
                     let mask = inst.imm as u32;
                     let mut hit = None;
                     for j in (0..ctx.store_count as usize).rev() {
-                        if mask & (1u32 << j) != 0 {
+                        if j < 32 && (mask & (1u32 << j)) != 0 {
                             let st = &*ctx.stores.add(j);
                             if regs[st.idx_reg as usize] == at {
                                 hit = Some(regs[st.val_reg as usize]);
@@ -1345,7 +1371,15 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
                             }
                         }
                     }
-                    regs[dst] = hit.unwrap_or_else(|| load_seq_elem(s, idx));
+                    regs[dst] = if let Some(val) = hit {
+                        val
+                    } else {
+                        if !seq_f64_is_defined(s, idx) {
+                            ctx.exit_status = EXIT_DEOPT;
+                            break;
+                        }
+                        s.ptr.cast::<f64>().add(idx).read_unaligned()
+                    };
                 }
                 OP_COMMIT_STORES => {
                     for j in 0..ctx.store_count as usize {
@@ -1406,6 +1440,199 @@ pub unsafe fn exec_bytecode(ctx: &mut VmExecCtx) {
 mod tests {
     use super::*;
 
+    const HAS_NATIVE_X64_VM: bool = cfg!(all(target_arch = "x86_64", windows));
+
+    #[derive(Clone, Debug)]
+    struct SeqInit {
+        bytes: Vec<u8>,
+        len: usize,
+        kind: u32,
+        defined: Option<Vec<u8>>,
+    }
+
+    impl SeqInit {
+        fn f64_slice(vals: &[f64], defined: Option<Vec<u8>>) -> Self {
+            if let Some(ref bits) = defined {
+                assert!(
+                    bits.len() >= vals.len().div_ceil(8),
+                    "defined bitmap too small for {} elements",
+                    vals.len()
+                );
+            }
+            let mut bytes = Vec::with_capacity(vals.len() * 8);
+            for &v in vals {
+                bytes.extend_from_slice(&v.to_ne_bytes());
+            }
+            Self {
+                bytes,
+                len: vals.len(),
+                kind: SEQ_F64,
+                defined,
+            }
+        }
+
+        fn f64_values(bytes: &[u8]) -> Vec<f64> {
+            assert_eq!(bytes.len() % 8, 0);
+            bytes
+                .chunks_exact(8)
+                .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+                .collect()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct ExecOutcome {
+        exit_status: u32,
+        iters_done: u64,
+        completion_val: f64,
+        regs: [f64; REGISTERS],
+        seqs_bytes: Vec<Vec<u8>>,
+        seqs_defined: Vec<Option<Vec<u8>>>,
+    }
+
+    fn run_single(
+        exec_fn: unsafe fn(&mut VmExecCtx),
+        code: &[BcInst],
+        consts: &[f64],
+        init_regs: &[f64],
+        seqs_init: &[SeqInit],
+        stores: &[DeferredStore],
+        budget: u64,
+        completion_reg: i32,
+    ) -> ExecOutcome {
+        let mut regs = [0.0f64; REGISTERS];
+        regs[..init_regs.len()].copy_from_slice(init_regs);
+
+        let mut seq_buffers: Vec<Vec<u8>> = seqs_init.iter().map(|s| s.bytes.clone()).collect();
+        let mut seq_bitmaps: Vec<Option<Vec<u8>>> =
+            seqs_init.iter().map(|s| s.defined.clone()).collect();
+
+        let seq_descs: Vec<SeqDesc> = seqs_init
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SeqDesc {
+                ptr: seq_buffers[i].as_mut_ptr(),
+                len: s.len,
+                kind: s.kind,
+                _pad: 0,
+                defined: match &mut seq_bitmaps[i] {
+                    Some(bits) => bits.as_mut_ptr() as usize,
+                    None => 0,
+                },
+            })
+            .collect();
+
+        let mut ctx = VmExecCtx {
+            code: code.as_ptr(),
+            regs: regs.as_mut_ptr(),
+            seqs: if seq_descs.is_empty() {
+                std::ptr::null()
+            } else {
+                seq_descs.as_ptr()
+            },
+            consts: if consts.is_empty() {
+                std::ptr::null()
+            } else {
+                consts.as_ptr()
+            },
+            stores: if stores.is_empty() {
+                std::ptr::null()
+            } else {
+                stores.as_ptr()
+            },
+            store_count: stores.len() as u32,
+            exit_status: 99,
+            budget_iters: budget,
+            iters_done: 0,
+            completion_val: 0.0,
+            completion_reg,
+            _pad: 0,
+        };
+
+        // SAFETY: Test harness allocates independent buffers, bitmaps, and registers
+        // matching all invariants of `VmExecCtx`.
+        unsafe { exec_fn(&mut ctx) };
+
+        ExecOutcome {
+            exit_status: ctx.exit_status,
+            iters_done: ctx.iters_done,
+            completion_val: ctx.completion_val,
+            regs,
+            seqs_bytes: seq_buffers,
+            seqs_defined: seq_bitmaps,
+        }
+    }
+
+    fn assert_outcomes_match(label: &str, a: &ExecOutcome, b: &ExecOutcome) {
+        assert_eq!(a.exit_status, b.exit_status, "{label}: exit_status mismatch");
+        assert_eq!(a.iters_done, b.iters_done, "{label}: iters_done mismatch");
+        assert_eq!(
+            a.completion_val.to_bits(),
+            b.completion_val.to_bits(),
+            "{label}: completion_val mismatch: primary={} portable={}",
+            a.completion_val,
+            b.completion_val
+        );
+        for i in 0..REGISTERS {
+            assert_eq!(
+                a.regs[i].to_bits(),
+                b.regs[i].to_bits(),
+                "{label}: register {i} bit mismatch: primary={} ({:#018x}) portable={} ({:#018x})",
+                a.regs[i],
+                a.regs[i].to_bits(),
+                b.regs[i],
+                b.regs[i].to_bits()
+            );
+        }
+        assert_eq!(a.seqs_bytes.len(), b.seqs_bytes.len(), "{label}: seq count mismatch");
+        for (i, (ba, bb)) in a.seqs_bytes.iter().zip(&b.seqs_bytes).enumerate() {
+            assert_eq!(ba, bb, "{label}: seq[{i}] memory bytes mismatch");
+        }
+        assert_eq!(
+            a.seqs_defined, b.seqs_defined,
+            "{label}: seq defined bitmaps mismatch"
+        );
+    }
+
+    fn run_both_with_state(
+        label: &str,
+        code: &[BcInst],
+        consts: &[f64],
+        init_regs: &[f64],
+        seqs_init: &[SeqInit],
+        stores: &[DeferredStore],
+        budget: u64,
+        completion_reg: i32,
+    ) -> ExecOutcome {
+        let portable = run_single(
+            exec_bytecode_portable,
+            code,
+            consts,
+            init_regs,
+            seqs_init,
+            stores,
+            budget,
+            completion_reg,
+        );
+        if HAS_NATIVE_X64_VM {
+            let native = run_single(
+                exec_bytecode,
+                code,
+                consts,
+                init_regs,
+                seqs_init,
+                stores,
+                budget,
+                completion_reg,
+            );
+            assert_outcomes_match(label, &native, &portable);
+            native
+        } else {
+            // Non-Win64 targets only compile `exec_bytecode_portable`; native comparison is skipped.
+            portable
+        }
+    }
+
     fn run_both(
         code: &[BcInst],
         consts: &[f64],
@@ -1413,61 +1640,311 @@ mod tests {
         budget: u64,
         completion_reg: i32,
     ) -> (u32, u64, f64, [f64; REGISTERS]) {
-        let mut regs_a = [0.0f64; REGISTERS];
-        let mut regs_b = [0.0f64; REGISTERS];
-        regs_a[..init_regs.len()].copy_from_slice(init_regs);
-        regs_b[..init_regs.len()].copy_from_slice(init_regs);
-
-        let mut ctx_a = VmExecCtx {
-            code: code.as_ptr(),
-            regs: regs_a.as_mut_ptr(),
-            seqs: std::ptr::null(),
-            consts: consts.as_ptr(),
-            stores: std::ptr::null(),
-            store_count: 0,
-            exit_status: 99,
-            budget_iters: budget,
-            iters_done: 0,
-            completion_val: 0.0,
+        let out = run_both_with_state(
+            "run_both",
+            code,
+            consts,
+            init_regs,
+            &[],
+            &[],
+            budget,
             completion_reg,
-            _pad: 0,
-        };
-        let mut ctx_b = VmExecCtx {
-            code: code.as_ptr(),
-            regs: regs_b.as_mut_ptr(),
-            seqs: std::ptr::null(),
-            consts: consts.as_ptr(),
-            stores: std::ptr::null(),
-            store_count: 0,
-            exit_status: 99,
-            budget_iters: budget,
-            iters_done: 0,
-            completion_val: 0.0,
-            completion_reg,
-            _pad: 0,
-        };
-        // SAFETY: Valid test buffers and in-bounds register indices.
-        unsafe {
-            exec_bytecode(&mut ctx_a);
-            exec_bytecode_portable(&mut ctx_b);
-        }
-        assert_eq!(ctx_a.exit_status, ctx_b.exit_status, "exit_status mismatch");
-        assert_eq!(ctx_a.iters_done, ctx_b.iters_done, "iters_done mismatch");
-        assert_eq!(
-            ctx_a.completion_val.to_bits(),
-            ctx_b.completion_val.to_bits(),
-            "completion_val mismatch"
         );
-        for i in 0..REGISTERS {
+        (out.exit_status, out.iters_done, out.completion_val, out.regs)
+    }
+
+    #[test]
+    fn defined_bitmap_load_seq_respects_present_missing_boundaries_and_null_bitmap() {
+        // §4.5 table: 9-elem f64 snapshot of zeros, bitmap [0xFF, 0x00], budget=1, completion_reg=-1
+        let load_code = [
+            BcInst::new(OP_LOAD_SEQ, 1, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+
+        // Indices 0 and 7 have bit set -> genuine 0.0 read succeeds, EXIT_BUDGET, 1 iter.
+        for idx in [0.0f64, 7.0f64] {
+            let seqs = [SeqInit::f64_slice(&[0.0; 9], Some(vec![0xFF, 0x00]))];
+            let out = run_both_with_state(
+                &format!("load_seq present idx={idx}"),
+                &load_code,
+                &[],
+                &[idx, 99.0],
+                &seqs,
+                &[],
+                1,
+                -1,
+            );
+            assert_eq!(out.exit_status, EXIT_BUDGET);
+            assert_eq!(out.iters_done, 1);
+            assert_eq!(out.regs[1].to_bits(), 0.0f64.to_bits());
+            assert_eq!(out.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x00u8][..]));
+        }
+
+        // Index 8 has bit 0 -> must EXIT_DEOPT with 0 iterations without writing dst.
+        let seqs_missing = [SeqInit::f64_slice(&[0.0; 9], Some(vec![0xFF, 0x00]))];
+        let out_missing = run_both_with_state(
+            "load_seq missing idx=8",
+            &load_code,
+            &[],
+            &[8.0, 99.0],
+            &seqs_missing,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(out_missing.exit_status, EXIT_DEOPT);
+        assert_eq!(out_missing.iters_done, 0);
+        assert_eq!(out_missing.regs[1], 99.0);
+        assert_eq!(
+            out_missing.seqs_defined[0].as_deref(),
+            Some(&[0xFFu8, 0x00u8][..])
+        );
+
+        // Multi-byte array (25 elems): check last index (24) both unset and set, plus neighbor bytes.
+        let seqs_last_unset = [SeqInit::f64_slice(&[0.0; 25], Some(vec![0xFF, 0xFF, 0xFF, 0x00]))];
+        let out_last_unset = run_both_with_state(
+            "load_seq last idx=24 unset",
+            &load_code,
+            &[],
+            &[24.0, -7.0],
+            &seqs_last_unset,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(out_last_unset.exit_status, EXIT_DEOPT);
+        assert_eq!(out_last_unset.iters_done, 0);
+
+        let seqs_last_set = [SeqInit::f64_slice(&[0.0; 25], Some(vec![0x00, 0x00, 0x00, 0x01]))];
+        let out_last_set = run_both_with_state(
+            "load_seq last idx=24 set",
+            &load_code,
+            &[],
+            &[24.0, -7.0],
+            &seqs_last_set,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(out_last_set.exit_status, EXIT_BUDGET);
+        assert_eq!(out_last_set.iters_done, 1);
+        assert_eq!(out_last_set.regs[1].to_bits(), 0.0f64.to_bits());
+
+        // defined == 0 (null bitmap): all elements numeric, index 8 reads 0.0 cleanly.
+        let seqs_null = [SeqInit::f64_slice(&[0.0; 9], None)];
+        let out_null = run_both_with_state(
+            "load_seq defined==0 idx=8",
+            &load_code,
+            &[],
+            &[8.0, 99.0],
+            &seqs_null,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(out_null.exit_status, EXIT_BUDGET);
+        assert_eq!(out_null.iters_done, 1);
+        assert_eq!(out_null.regs[1].to_bits(), 0.0f64.to_bits());
+        assert_eq!(out_null.seqs_defined[0], None);
+    }
+
+    #[test]
+    fn defined_bitmap_forward_miss_deopts_before_committing_deferred_store() {
+        // §4.5 table: defer store 42 at idx 7, then OP_FORWARD_F64 miss at idx 8 (mask 1).
+        // Must EXIT_DEOPT with 0 iters and leave idx 7 and bitmap completely unchanged.
+        let code = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),    // check seq[0] at r0 (=7)
+            BcInst::new(OP_FORWARD_F64, 3, 0, 2, 1),    // forward seq[0] at r2 (=8), mask=1 -> miss
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let stores = [DeferredStore {
+            seq: 0,
+            idx_reg: 0,
+            val_reg: 1,
+            _pad: 0,
+        }];
+        let seqs = [SeqInit::f64_slice(&[0.0; 9], Some(vec![0xFF, 0x00]))];
+        // r0 = 7 (store idx), r1 = 42 (store val), r2 = 8 (read idx), r3 = -1 (sentinel)
+        let out = run_both_with_state(
+            "forward miss on idx=8 after deferred store at idx=7",
+            &code,
+            &[],
+            &[7.0, 42.0, 8.0, -1.0],
+            &seqs,
+            &stores,
+            1,
+            -1,
+        );
+        assert_eq!(out.exit_status, EXIT_DEOPT);
+        assert_eq!(out.iters_done, 0);
+        assert_eq!(out.regs[3], -1.0);
+        assert_eq!(SeqInit::f64_values(&out.seqs_bytes[0]), vec![0.0; 9]);
+        assert_eq!(out.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x00u8][..]));
+    }
+
+    #[test]
+    fn defined_bitmap_commit_sets_bit_with_and_without_forward_hit_and_allows_subsequent_read() {
+        // Case A: store 42 at idx 8 WITHOUT OP_FORWARD_F64, then read idx 8 on next execution.
+        let store_only = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let stores = [DeferredStore {
+            seq: 0,
+            idx_reg: 0,
+            val_reg: 1,
+            _pad: 0,
+        }];
+        let seqs = [SeqInit::f64_slice(&[0.0; 9], Some(vec![0xFF, 0x00]))];
+        let out_a = run_both_with_state(
+            "commit store at idx=8 without forward",
+            &store_only,
+            &[],
+            &[8.0, 42.0],
+            &seqs,
+            &stores,
+            1,
+            -1,
+        );
+        assert_eq!(out_a.exit_status, EXIT_BUDGET);
+        assert_eq!(out_a.iters_done, 1);
+        let vals_a = SeqInit::f64_values(&out_a.seqs_bytes[0]);
+        assert_eq!(vals_a[8], 42.0);
+        assert_eq!(out_a.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x01u8][..]));
+
+        // Subsequent OP_LOAD_SEQ on idx 8 using committed snapshot + bitmap must succeed and read 42.
+        let load_code = [
+            BcInst::new(OP_LOAD_SEQ, 2, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let after_a = [SeqInit::f64_slice(&vals_a, out_a.seqs_defined[0].clone())];
+        let read_a = run_both_with_state(
+            "load_seq idx=8 after commit",
+            &load_code,
+            &[],
+            &[8.0, 0.0, -1.0],
+            &after_a,
+            &[],
+            1,
+            -1,
+        );
+        assert_eq!(read_a.exit_status, EXIT_BUDGET);
+        assert_eq!(read_a.iters_done, 1);
+        assert_eq!(read_a.regs[2], 42.0);
+
+        // Case B: store 42 at idx 8 WITH OP_FORWARD_F64 hit (mask 1), then commit.
+        let store_and_fwd = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_FORWARD_F64, 2, 0, 0, 1),
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let out_b = run_both_with_state(
+            "commit store at idx=8 with forward hit",
+            &store_and_fwd,
+            &[],
+            &[8.0, 42.0, -1.0],
+            &seqs,
+            &stores,
+            1,
+            -1,
+        );
+        assert_eq!(out_b.exit_status, EXIT_BUDGET);
+        assert_eq!(out_b.iters_done, 1);
+        assert_eq!(out_b.regs[2], 42.0);
+        assert_eq!(SeqInit::f64_values(&out_b.seqs_bytes[0])[8], 42.0);
+        assert_eq!(out_b.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x01u8][..]));
+
+        // Case C: OP_FORWARD_F64 hit on originally undefined idx 8 followed by true SIDE_EXIT before commit.
+        let fwd_then_side_exit = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_FORWARD_F64, 2, 0, 0, 1), // hits -> r2 = 42
+            BcInst::new(OP_SIDE_EXIT, 0, 3, 0, 0),   // r3 = 1 -> deopt before commit
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let out_c = run_both_with_state(
+            "forward hit on idx=8 then side_exit before commit",
+            &fwd_then_side_exit,
+            &[],
+            &[8.0, 42.0, -1.0, 1.0],
+            &seqs,
+            &stores,
+            1,
+            -1,
+        );
+        assert_eq!(out_c.exit_status, EXIT_DEOPT);
+        assert_eq!(out_c.iters_done, 0);
+        assert_eq!(out_c.regs[2], 42.0);
+        assert_eq!(SeqInit::f64_values(&out_c.seqs_bytes[0]), vec![0.0; 9]);
+        assert_eq!(out_c.seqs_defined[0].as_deref(), Some(&[0xFFu8, 0x00u8][..]));
+
+        // Case D: Multiple deferred stores to the same undefined index (last store wins)
+        // plus checking every bit 0..=7 of modified byte 1 without disturbing neighbor bytes 0 and 2.
+        let multi_code = [
+            BcInst::new(OP_CHECK_INDEX, 0, 0, 0, 0),
+            BcInst::new(OP_FORWARD_F64, 3, 0, 0, 0b01), // sees first store (11)
+            BcInst::new(OP_FORWARD_F64, 4, 0, 0, 0b11), // sees second store (42)
+            BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let multi_stores = [
+            DeferredStore {
+                seq: 0,
+                idx_reg: 0,
+                val_reg: 1,
+                _pad: 0,
+            },
+            DeferredStore {
+                seq: 0,
+                idx_reg: 0,
+                val_reg: 2,
+                _pad: 0,
+            },
+        ];
+        for bit in 0usize..8 {
+            let idx = 8 + bit;
+            let seqs_24 = [SeqInit::f64_slice(&[0.0; 24], Some(vec![0xA5, 0x00, 0x5A]))];
+            let out_d = run_both_with_state(
+                &format!("multi deferred store bit={bit} idx={idx}"),
+                &multi_code,
+                &[],
+                &[idx as f64, 11.0, 42.0, -1.0, -1.0],
+                &seqs_24,
+                &multi_stores,
+                1,
+                -1,
+            );
+            assert_eq!(out_d.exit_status, EXIT_BUDGET);
+            assert_eq!(out_d.iters_done, 1);
+            assert_eq!(out_d.regs[3], 11.0);
+            assert_eq!(out_d.regs[4], 42.0);
+            let vals = SeqInit::f64_values(&out_d.seqs_bytes[0]);
+            assert_eq!(vals[idx], 42.0);
             assert_eq!(
-                regs_a[i].to_bits(),
-                regs_b[i].to_bits(),
-                "register {i} bit mismatch: asm={} portable={}",
-                regs_a[i],
-                regs_b[i]
+                out_d.seqs_defined[0].as_deref(),
+                Some(&[0xA5u8, 1u8 << bit, 0x5Au8][..])
             );
         }
-        (ctx_a.exit_status, ctx_a.iters_done, ctx_a.completion_val, regs_a)
+
+        // Case E: Commit store when defined == 0 (null bitmap) writes value cleanly.
+        let seqs_null = [SeqInit::f64_slice(&[0.0; 9], None)];
+        let out_e = run_both_with_state(
+            "commit store at idx=8 with defined==0",
+            &store_only,
+            &[],
+            &[8.0, 42.0],
+            &seqs_null,
+            &stores,
+            1,
+            -1,
+        );
+        assert_eq!(out_e.exit_status, EXIT_BUDGET);
+        assert_eq!(out_e.iters_done, 1);
+        assert_eq!(SeqInit::f64_values(&out_e.seqs_bytes[0])[8], 42.0);
+        assert_eq!(out_e.seqs_defined[0], None);
     }
 
     #[test]
