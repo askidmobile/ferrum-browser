@@ -839,6 +839,10 @@ fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
     if interface == "CustomEvent" {
         set_event_field(rt, ev, "detail", JsVal::Null);
     }
+    if interface == "MessageEvent" {
+        let ports = JsVal::Object(rt.alloc_array(Vec::new()));
+        set_event_field(rt, ev, "ports", ports);
+    }
 }
 
 fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
@@ -1189,7 +1193,10 @@ fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueR
     let origin = event_string_arg(rt, args, 4)?;
     let last_event_id = event_string_arg(rt, args, 5)?;
     let source = args.get(6).cloned().unwrap_or(JsVal::Null);
-    let ports = args.get(7).cloned().unwrap_or(JsVal::Null);
+    let ports = match args.get(7) {
+        None | Some(JsVal::Undefined) => JsVal::Object(rt.alloc_array(Vec::new())),
+        Some(v) => v.clone(),
+    };
     if let Some(id) = object(this)
         && rt.events.events.contains(&id)
         && !rt.events.dispatching.contains(&id)
@@ -1352,7 +1359,8 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         }
         if matches!(name, "MouseEvent" | "KeyboardEvent") {
             rt.set_native_method(proto, "getModifierState", |rt, this, args| {
-                let key = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+                let arg = args.first().cloned().unwrap_or(JsVal::Undefined);
+                let key = rt.checked_text(&arg)?.to_string();
                 let field = match key.as_str() {
                     "Alt" => "altKey",
                     "Control" => "ctrlKey",

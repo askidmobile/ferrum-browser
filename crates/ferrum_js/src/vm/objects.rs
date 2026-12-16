@@ -254,6 +254,7 @@ impl JsRuntime {
                 return Ok(out);
             }
             if matches!(o.kind, ObjectKind::Ordinary)
+                && !crate::events::is_event(self, *id)
                 && let Some(keys) = ordered_names(o, enumerable)
             {
                 return Ok(keys);

@@ -290,6 +290,82 @@ fn frozen_and_sealed_mouse_dispatch_preserves_related_target() {
 }
 
 #[test]
+fn proxied_and_frozen_events_hide_internal_fields() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('test');
+            var p = new Proxy(e,{});
+            var keys = Object.getOwnPropertyNames(p);
+            var frozen = new Event('test');
+            Object.freeze(frozen);
+            var p2 = new Proxy(frozen,{
+                getOwnPropertyDescriptor:function(t,k){
+                    return Reflect.getOwnPropertyDescriptor(t,k);
+                }
+            });
+            var threw = false, desc;
+            try{desc = Object.getOwnPropertyDescriptor(p2,'type')}catch(err){threw=true}
+            [
+                Object.getOwnPropertyDescriptor(e,'type')===undefined,
+                Object.getOwnPropertyDescriptor(p,'type')===undefined,
+                e.hasOwnProperty('type'),
+                Object.prototype.hasOwnProperty.call(p,'type'),
+                keys.includes('type'),
+                keys.includes('isTrusted'),
+                threw,desc===undefined
+            ].join('|')
+        "#
+        ),
+        "true|true|false|false|false|true|false|true"
+    );
+}
+
+#[test]
+fn get_modifier_state_converts_argument_and_propagates_errors() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new MouseEvent('m'), range = false, symbolic = false;
+            try{e.getModifierState({toString:function(){throw new RangeError('bad')}})}
+            catch(err){range=err instanceof RangeError}
+            try{e.getModifierState(Symbol())}catch(err){symbolic=err instanceof TypeError}
+            [range,symbolic,e.getModifierState('Control'),e.getModifierState('Foo')].join('|')
+        "#
+        ),
+        "true|true|false|false"
+    );
+}
+
+#[test]
+fn legacy_message_event_ports_default_to_empty_array() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = document.createEvent('MessageEvent');
+            e.initMessageEvent('message',false,false,'hello');
+            var e2 = document.createEvent('MessageEvent');
+            e2.initMessageEvent('message',false,false,'hello','','',null,undefined);
+            var m = new MessageEvent('m');
+            [
+                Array.isArray(e.ports),e.ports.length,
+                Array.isArray(e2.ports),e2.ports.length,
+                Array.isArray(m.ports),m.ports.length,
+                e.ports===e2.ports
+            ].join('|')
+        "#
+        ),
+        "true|0|true|0|true|0|false"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(

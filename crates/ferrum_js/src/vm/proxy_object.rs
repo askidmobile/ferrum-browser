@@ -147,6 +147,9 @@ impl JsRuntime {
     }
     pub(crate) fn checked_slot(&mut self, id: ObjId, key: &str) -> ResultOf<Option<PropSlot>> {
         let Some((target, handler)) = self.proxy_pair(id)? else {
+            if crate::events::is_internal_event_field(self, id, key) {
+                return Ok(None);
+            }
             if key == "prototype" {
                 self.materialize_prototype(id);
             }
