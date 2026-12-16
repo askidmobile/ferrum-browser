@@ -2,8 +2,17 @@
 /target/
 **/*.rs.bk
 
+# Python bytecode
+__pycache__/
+*.py[co]
+
 # Runtime local browser profile data (bookmarks, history, cookies, localStorage)
 /browser_data/
+
+# Local design sources, promotional materials and session exports
+/docs/design/
+/telegram-ferrum/
+/pi-session-*.html
 
 # OS & IDE files
 .DS_Store
