@@ -4,6 +4,8 @@
 use super::*;
 mod operations;
 mod codec;
+#[cfg(test)]
+mod tests;
 pub(super) use crate::value::Storage;
 pub(super) type Buffers = HashMap<*const (), ObjId>;
 pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -193,6 +195,327 @@ fn array_buffer_view(
     })
 }
 
+#[inline]
+fn same_byte_layout(src: TypedKind, dst: TypedKind) -> bool {
+    src == dst
+        || (src.is_big() && dst.is_big())
+        || matches!(
+            (src, dst),
+            (TypedKind::Int8, TypedKind::Uint8)
+                | (TypedKind::Uint8, TypedKind::Int8 | TypedKind::Uint8Clamped)
+                | (TypedKind::Uint8Clamped, TypedKind::Uint8 | TypedKind::Int8)
+                | (TypedKind::Int16, TypedKind::Uint16)
+                | (TypedKind::Uint16, TypedKind::Int16)
+                | (TypedKind::Int32, TypedKind::Uint32)
+                | (TypedKind::Uint32, TypedKind::Int32)
+        )
+}
+
+#[inline]
+fn clamp_f64_to_u8(val: f64) -> u8 {
+    // IEEE-754 round-ties-to-even in [0, 255]: clamp NaN/negative to +0.0 and
+    // >=255/+Inf to 255.0, then add 2^52 so hardware addition rounds ties to
+    // even with the exact integer in the low 8 mantissa bits.
+    let c = if val > 0.0 { val } else { 0.0 };
+    let c = if c < 255.0 { c } else { 255.0 };
+    (c + 4503599627370496.0_f64).to_bits() as u8
+}
+
+#[inline]
+fn clamp_f32_to_u8(val: f32) -> u8 {
+    // Every finite f32 has the exact same real value as `val as f64`, so
+    // binary32 ties-to-even via +2^23 matches binary64 ties-to-even exactly.
+    let c = if val > 0.0 { val } else { 0.0 };
+    let c = if c < 255.0 { c } else { 255.0 };
+    (c + 8388608.0_f32).to_bits() as u8
+}
+
+#[inline]
+fn f16_to_int_bits(raw: u16) -> u32 {
+    let n = crate::value::float16::number(raw);
+    if n.is_finite() {
+        n as i32 as u32
+    } else {
+        0
+    }
+}
+
+#[inline(never)]
+fn map_chunks<const SW: usize, const DW: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    f: impl Fn([u8; SW]) -> [u8; DW],
+) {
+    let (src_elems, srem) = src.as_chunks::<SW>();
+    let (dst_elems, drem) = dst.as_chunks_mut::<DW>();
+    debug_assert!(srem.is_empty() && drem.is_empty());
+    assert_eq!(src_elems.len(), dst_elems.len());
+    for (&s, d) in src_elems.iter().zip(dst_elems.iter_mut()) {
+        *d = f(s);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn integer_bits_cold(n: f64) -> u32 {
+    crate::value::integer_bits(n)
+}
+
+#[inline(never)]
+fn convert_f64_to_int<const DW: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    pack: impl Fn(u32) -> [u8; DW],
+) {
+    let (src_elems, srem) = src.as_chunks::<8>();
+    let (dst_elems, drem) = dst.as_chunks_mut::<DW>();
+    debug_assert!(srem.is_empty() && drem.is_empty());
+    assert_eq!(src_elems.len(), dst_elems.len());
+    let (src_blocks, src_tail) = src_elems.as_chunks::<8>();
+    let (dst_blocks, dst_tail) = dst_elems.as_chunks_mut::<8>();
+    for (sb, db) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let mut vals = [0.0f64; 8];
+        let mut all_fast = true;
+        for i in 0..8 {
+            let x = f64::from_le_bytes(sb[i]);
+            vals[i] = x;
+            all_fast &= (x >= -2147483648.0) & (x < 2147483648.0);
+        }
+        if all_fast {
+            for i in 0..8 {
+                db[i] = pack(vals[i] as i32 as u32);
+            }
+        } else {
+            for i in 0..8 {
+                db[i] = pack(integer_bits_cold(vals[i]));
+            }
+        }
+    }
+    for (s, d) in src_tail.iter().zip(dst_tail.iter_mut()) {
+        *d = pack(integer_bits_cold(f64::from_le_bytes(*s)));
+    }
+}
+
+#[inline(never)]
+fn convert_f32_to_int<const DW: usize>(
+    src: &[u8],
+    dst: &mut [u8],
+    pack: impl Fn(u32) -> [u8; DW],
+) {
+    let (src_elems, srem) = src.as_chunks::<4>();
+    let (dst_elems, drem) = dst.as_chunks_mut::<DW>();
+    debug_assert!(srem.is_empty() && drem.is_empty());
+    assert_eq!(src_elems.len(), dst_elems.len());
+    let (src_blocks, src_tail) = src_elems.as_chunks::<8>();
+    let (dst_blocks, dst_tail) = dst_elems.as_chunks_mut::<8>();
+    for (sb, db) in src_blocks.iter().zip(dst_blocks.iter_mut()) {
+        let mut vals = [0.0f32; 8];
+        let mut all_fast = true;
+        for i in 0..8 {
+            let x = f32::from_le_bytes(sb[i]);
+            vals[i] = x;
+            all_fast &= (x >= -2147483648.0_f32) & (x < 2147483648.0_f32);
+        }
+        if all_fast {
+            for i in 0..8 {
+                db[i] = pack(vals[i] as i32 as u32);
+            }
+        } else {
+            for i in 0..8 {
+                db[i] = pack(integer_bits_cold(vals[i] as f64));
+            }
+        }
+    }
+    for (s, d) in src_tail.iter().zip(dst_tail.iter_mut()) {
+        *d = pack(integer_bits_cold(f32::from_le_bytes(*s) as f64));
+    }
+}
+
+/// Convert non-overlapping Number TypedArray element slices with `(src_kind, dst_kind)`
+/// hoisted outside the element loop. Matches `read_elem`/`write_elem` bit-for-bit.
+pub(super) fn convert_number_elements(
+    src_kind: TypedKind,
+    src: &[u8],
+    dst_kind: TypedKind,
+    dst: &mut [u8],
+) {
+    use TypedKind::*;
+    debug_assert!(!src_kind.is_big() && !dst_kind.is_big());
+    if src.is_empty() {
+        debug_assert!(dst.is_empty());
+        return;
+    }
+    if same_byte_layout(src_kind, dst_kind) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    match (src_kind, dst_kind) {
+        // Int8 source
+        (Int8, Uint8Clamped) => map_chunks::<1, 1>(src, dst, |[s]| [(s as i8).max(0) as u8]),
+        (Int8, Int16 | Uint16) => map_chunks::<1, 2>(src, dst, |[s]| (s as i8 as i16).to_le_bytes()),
+        (Int8, Int32 | Uint32) => map_chunks::<1, 4>(src, dst, |[s]| (s as i8 as i32).to_le_bytes()),
+        (Int8, Float16) => {
+            map_chunks::<1, 2>(src, dst, |[s]| crate::value::float16::bits((s as i8) as f64).to_le_bytes())
+        }
+        (Int8, Float32) => map_chunks::<1, 4>(src, dst, |[s]| ((s as i8) as f32).to_le_bytes()),
+        (Int8, Float64) => map_chunks::<1, 8>(src, dst, |[s]| ((s as i8) as f64).to_le_bytes()),
+
+        // Uint8 / Uint8Clamped source
+        (Uint8 | Uint8Clamped, Int16 | Uint16) => {
+            map_chunks::<1, 2>(src, dst, |[s]| (s as u16).to_le_bytes())
+        }
+        (Uint8 | Uint8Clamped, Int32 | Uint32) => {
+            map_chunks::<1, 4>(src, dst, |[s]| (s as u32).to_le_bytes())
+        }
+        (Uint8 | Uint8Clamped, Float16) => {
+            map_chunks::<1, 2>(src, dst, |[s]| crate::value::float16::bits(s as f64).to_le_bytes())
+        }
+        (Uint8 | Uint8Clamped, Float32) => {
+            map_chunks::<1, 4>(src, dst, |[s]| (s as f32).to_le_bytes())
+        }
+        (Uint8 | Uint8Clamped, Float64) => {
+            map_chunks::<1, 8>(src, dst, |[s]| (s as f64).to_le_bytes())
+        }
+
+        // Int16 / Uint16 narrowing to 8-bit wrapping integers
+        (Int16 | Uint16, Int8 | Uint8) => map_chunks::<2, 1>(src, dst, |s| [s[0]]),
+
+        // Int16 source
+        (Int16, Uint8Clamped) => {
+            map_chunks::<2, 1>(src, dst, |s| [i16::from_le_bytes(s).clamp(0, 255) as u8])
+        }
+        (Int16, Int32 | Uint32) => {
+            map_chunks::<2, 4>(src, dst, |s| (i16::from_le_bytes(s) as i32).to_le_bytes())
+        }
+        (Int16, Float16) => map_chunks::<2, 2>(src, dst, |s| {
+            crate::value::float16::bits(i16::from_le_bytes(s) as f64).to_le_bytes()
+        }),
+        (Int16, Float32) => {
+            map_chunks::<2, 4>(src, dst, |s| (i16::from_le_bytes(s) as f32).to_le_bytes())
+        }
+        (Int16, Float64) => {
+            map_chunks::<2, 8>(src, dst, |s| (i16::from_le_bytes(s) as f64).to_le_bytes())
+        }
+
+        // Uint16 source
+        (Uint16, Uint8Clamped) => {
+            map_chunks::<2, 1>(src, dst, |s| [u16::from_le_bytes(s).min(255) as u8])
+        }
+        (Uint16, Int32 | Uint32) => {
+            map_chunks::<2, 4>(src, dst, |s| (u16::from_le_bytes(s) as u32).to_le_bytes())
+        }
+        (Uint16, Float16) => map_chunks::<2, 2>(src, dst, |s| {
+            crate::value::float16::bits(u16::from_le_bytes(s) as f64).to_le_bytes()
+        }),
+        (Uint16, Float32) => {
+            map_chunks::<2, 4>(src, dst, |s| (u16::from_le_bytes(s) as f32).to_le_bytes())
+        }
+        (Uint16, Float64) => {
+            map_chunks::<2, 8>(src, dst, |s| (u16::from_le_bytes(s) as f64).to_le_bytes())
+        }
+
+        // Int32 / Uint32 narrowing to 8-bit or 16-bit wrapping integers
+        (Int32 | Uint32, Int8 | Uint8) => map_chunks::<4, 1>(src, dst, |s| [s[0]]),
+        (Int32 | Uint32, Int16 | Uint16) => map_chunks::<4, 2>(src, dst, |s| [s[0], s[1]]),
+
+        // Int32 source
+        (Int32, Uint8Clamped) => {
+            map_chunks::<4, 1>(src, dst, |s| [i32::from_le_bytes(s).clamp(0, 255) as u8])
+        }
+        (Int32, Float16) => map_chunks::<4, 2>(src, dst, |s| {
+            crate::value::float16::bits(i32::from_le_bytes(s) as f64).to_le_bytes()
+        }),
+        (Int32, Float32) => {
+            map_chunks::<4, 4>(src, dst, |s| (i32::from_le_bytes(s) as f32).to_le_bytes())
+        }
+        (Int32, Float64) => {
+            map_chunks::<4, 8>(src, dst, |s| (i32::from_le_bytes(s) as f64).to_le_bytes())
+        }
+
+        // Uint32 source
+        (Uint32, Uint8Clamped) => {
+            map_chunks::<4, 1>(src, dst, |s| [u32::from_le_bytes(s).min(255) as u8])
+        }
+        (Uint32, Float16) => map_chunks::<4, 2>(src, dst, |s| {
+            crate::value::float16::bits(u32::from_le_bytes(s) as f64).to_le_bytes()
+        }),
+        (Uint32, Float32) => {
+            map_chunks::<4, 4>(src, dst, |s| (u32::from_le_bytes(s) as f32).to_le_bytes())
+        }
+        (Uint32, Float64) => {
+            map_chunks::<4, 8>(src, dst, |s| (u32::from_le_bytes(s) as f64).to_le_bytes())
+        }
+
+        // Float16 source
+        (Float16, Int8 | Uint8) => {
+            map_chunks::<2, 1>(src, dst, |s| [f16_to_int_bits(u16::from_le_bytes(s)) as u8])
+        }
+        (Float16, Uint8Clamped) => map_chunks::<2, 1>(src, dst, |s| {
+            [clamp_f64_to_u8(crate::value::float16::number(u16::from_le_bytes(s)))]
+        }),
+        (Float16, Int16 | Uint16) => map_chunks::<2, 2>(src, dst, |s| {
+            (f16_to_int_bits(u16::from_le_bytes(s)) as u16).to_le_bytes()
+        }),
+        (Float16, Int32 | Uint32) => map_chunks::<2, 4>(src, dst, |s| {
+            f16_to_int_bits(u16::from_le_bytes(s)).to_le_bytes()
+        }),
+        (Float16, Float32) => map_chunks::<2, 4>(src, dst, |s| {
+            (crate::value::float16::number(u16::from_le_bytes(s)) as f32).to_le_bytes()
+        }),
+        (Float16, Float64) => map_chunks::<2, 8>(src, dst, |s| {
+            crate::value::float16::number(u16::from_le_bytes(s)).to_le_bytes()
+        }),
+
+        // Float32 source
+        (Float32, Int8 | Uint8) => convert_f32_to_int::<1>(src, dst, |bits| [bits as u8]),
+        (Float32, Uint8Clamped) => {
+            map_chunks::<4, 1>(src, dst, |s| [clamp_f32_to_u8(f32::from_le_bytes(s))])
+        }
+        (Float32, Int16 | Uint16) => {
+            convert_f32_to_int::<2>(src, dst, |bits| (bits as u16).to_le_bytes())
+        }
+        (Float32, Int32 | Uint32) => convert_f32_to_int::<4>(src, dst, u32::to_le_bytes),
+        (Float32, Float16) => map_chunks::<4, 2>(src, dst, |s| {
+            crate::value::float16::bits(f32::from_le_bytes(s) as f64).to_le_bytes()
+        }),
+        (Float32, Float64) => {
+            map_chunks::<4, 8>(src, dst, |s| (f32::from_le_bytes(s) as f64).to_le_bytes())
+        }
+
+        // Float64 source
+        (Float64, Int8 | Uint8) => convert_f64_to_int::<1>(src, dst, |bits| [bits as u8]),
+        (Float64, Uint8Clamped) => {
+            map_chunks::<8, 1>(src, dst, |s| [clamp_f64_to_u8(f64::from_le_bytes(s))])
+        }
+        (Float64, Int16 | Uint16) => {
+            convert_f64_to_int::<2>(src, dst, |bits| (bits as u16).to_le_bytes())
+        }
+        (Float64, Int32 | Uint32) => convert_f64_to_int::<4>(src, dst, u32::to_le_bytes),
+        (Float64, Float16) => map_chunks::<8, 2>(src, dst, |s| {
+            crate::value::float16::bits(f64::from_le_bytes(s)).to_le_bytes()
+        }),
+        (Float64, Float32) => {
+            map_chunks::<8, 4>(src, dst, |s| (f64::from_le_bytes(s) as f32).to_le_bytes())
+        }
+
+        _ => unreachable!("same_byte_layout and BigInt guard handle all remaining pairs"),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn convert_number_elements_reference(
+    src_kind: TypedKind,
+    src: &[u8],
+    dst_kind: TypedKind,
+    dst: &mut [u8],
+) {
+    let length = src.len() / src_kind.bytes_per_element();
+    assert_eq!(dst.len(), length * dst_kind.bytes_per_element());
+    for i in 0..length {
+        dst_kind.write_elem(dst, 0, i, src_kind.read_elem(src, 0, i));
+    }
+}
+
 fn copy_elements(
     rt: &mut JsRuntime,
     kind: TypedKind,
@@ -209,25 +532,23 @@ fn copy_elements(
     if sk.is_big() != kind.is_big() {
         return Err(rt.throw_str("TypeError: Cannot mix BigInt and Number typed arrays"));
     }
-    if sk == kind || kind.is_big() {
+    if same_byte_layout(sk, kind) {
         if sb.aliases(buffer) {
             buffer.copy_within(so..so + size, off);
         } else if sb.is_shared() {
-            buffer.write(off,&sb.copy(so..so+size));
+            buffer.write(off, &sb.copy(so..so + size));
         } else {
-            buffer.write(off,&sb.borrow()[so..so + size]);
+            buffer.write(off, &sb.borrow()[so..so + size]);
         }
     } else {
         let convert = |src: &[u8]| {
-            let end=off+length*kind.bytes_per_element();
-            buffer.edit(off..end,|dst|{
-                for i in 0..length {
-                    kind.write_elem(dst, 0, i, sk.read_elem(src, 0, i))
-                }
+            let end = off + length * kind.bytes_per_element();
+            buffer.edit(off..end, |dst| {
+                convert_number_elements(sk, src, kind, dst);
             });
         };
         if sb.aliases(buffer) || sb.is_shared() {
-            convert(&sb.copy(so..so+size))
+            convert(&sb.copy(so..so + size))
         } else {
             convert(&sb.borrow()[so..so + size]);
         }
@@ -417,24 +738,142 @@ impl JsRuntime {
     }
 }
 
+#[inline(never)]
+fn reverse_bpe1(bytes: &mut [u8]) {
+    let half = bytes.len() / 2;
+    let (lo, rest) = bytes.split_at_mut(half);
+    let (_, hi) = rest.split_at_mut(rest.len() - half);
+    let (lo_b, lo_t) = lo.as_chunks_mut::<16>();
+    let (hi_t, hi_b) = hi.as_rchunks_mut::<16>();
+    for (a, b) in lo_b.iter_mut().zip(hi_b.iter_mut().rev()) {
+        let mut va = *a;
+        let mut vb = *b;
+        va.reverse();
+        vb.reverse();
+        *a = vb;
+        *b = va;
+    }
+    for (a, b) in lo_t.iter_mut().zip(hi_t.iter_mut().rev()) {
+        std::mem::swap(a, b);
+    }
+}
+
+#[inline(never)]
+fn reverse_bpe2(bytes: &mut [u8]) {
+    debug_assert_eq!(bytes.len() % 2, 0);
+    let half_bytes = ((bytes.len() / 2) / 2) * 2;
+    let (lo, rest) = bytes.split_at_mut(half_bytes);
+    let (_, hi) = rest.split_at_mut(rest.len() - half_bytes);
+    let (lo_b, lo_t) = lo.as_chunks_mut::<16>();
+    let (hi_t, hi_b) = hi.as_rchunks_mut::<16>();
+    for (a, b) in lo_b.iter_mut().zip(hi_b.iter_mut().rev()) {
+        let ta = *a;
+        let tb = *b;
+        *a = [
+            tb[14], tb[15], tb[12], tb[13], tb[10], tb[11], tb[8], tb[9],
+            tb[6], tb[7], tb[4], tb[5], tb[2], tb[3], tb[0], tb[1],
+        ];
+        *b = [
+            ta[14], ta[15], ta[12], ta[13], ta[10], ta[11], ta[8], ta[9],
+            ta[6], ta[7], ta[4], ta[5], ta[2], ta[3], ta[0], ta[1],
+        ];
+    }
+    let (lt, _) = lo_t.as_chunks_mut::<2>();
+    let (ht, _) = hi_t.as_chunks_mut::<2>();
+    for (a, b) in lt.iter_mut().zip(ht.iter_mut().rev()) {
+        std::mem::swap(a, b);
+    }
+}
+
+#[inline(never)]
+fn reverse_bpe4(bytes: &mut [u8]) {
+    debug_assert_eq!(bytes.len() % 4, 0);
+    let half_bytes = ((bytes.len() / 4) / 2) * 4;
+    let (lo, rest) = bytes.split_at_mut(half_bytes);
+    let (_, hi) = rest.split_at_mut(rest.len() - half_bytes);
+    let (lo_b, lo_t) = lo.as_chunks_mut::<16>();
+    let (hi_t, hi_b) = hi.as_rchunks_mut::<16>();
+    for (a, b) in lo_b.iter_mut().zip(hi_b.iter_mut().rev()) {
+        let ta = *a;
+        let tb = *b;
+        *a = [
+            tb[12], tb[13], tb[14], tb[15], tb[8], tb[9], tb[10], tb[11],
+            tb[4], tb[5], tb[6], tb[7], tb[0], tb[1], tb[2], tb[3],
+        ];
+        *b = [
+            ta[12], ta[13], ta[14], ta[15], ta[8], ta[9], ta[10], ta[11],
+            ta[4], ta[5], ta[6], ta[7], ta[0], ta[1], ta[2], ta[3],
+        ];
+    }
+    let (lt, _) = lo_t.as_chunks_mut::<4>();
+    let (ht, _) = hi_t.as_chunks_mut::<4>();
+    for (a, b) in lt.iter_mut().zip(ht.iter_mut().rev()) {
+        std::mem::swap(a, b);
+    }
+}
+
+#[inline(never)]
+fn reverse_bpe8(bytes: &mut [u8]) {
+    debug_assert_eq!(bytes.len() % 8, 0);
+    let half_bytes = ((bytes.len() / 8) / 2) * 8;
+    let (lo, rest) = bytes.split_at_mut(half_bytes);
+    let (_, hi) = rest.split_at_mut(rest.len() - half_bytes);
+    let (lo_b, lo_t) = lo.as_chunks_mut::<16>();
+    let (hi_t, hi_b) = hi.as_rchunks_mut::<16>();
+    for (a, b) in lo_b.iter_mut().zip(hi_b.iter_mut().rev()) {
+        let ta = *a;
+        let tb = *b;
+        *a = [
+            tb[8], tb[9], tb[10], tb[11], tb[12], tb[13], tb[14], tb[15],
+            tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], tb[6], tb[7],
+        ];
+        *b = [
+            ta[8], ta[9], ta[10], ta[11], ta[12], ta[13], ta[14], ta[15],
+            ta[0], ta[1], ta[2], ta[3], ta[4], ta[5], ta[6], ta[7],
+        ];
+    }
+    let (lt, _) = lo_t.as_chunks_mut::<8>();
+    let (ht, _) = hi_t.as_chunks_mut::<8>();
+    for (a, b) in lt.iter_mut().zip(ht.iter_mut().rev()) {
+        std::mem::swap(a, b);
+    }
+}
+
+/// Reverse whole elements of width 1, 2, 4, or 8 bytes in place without
+/// reordering bytes inside each element, preserving all bit patterns.
+pub(super) fn reverse_elements(bytes: &mut [u8], bpe: usize) {
+    match bpe {
+        1 => reverse_bpe1(bytes),
+        2 => reverse_bpe2(bytes),
+        4 => reverse_bpe4(bytes),
+        8 => reverse_bpe8(bytes),
+        _ => unreachable!("TypedArray element width is 1, 2, 4, or 8 bytes"),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn reverse_elements_reference(bytes: &mut [u8], bpe: usize) {
+    let len = bytes.len() / bpe;
+    for i in 0..len / 2 {
+        for j in 0..bpe {
+            bytes.swap(i * bpe + j, (len - 1 - i) * bpe + j);
+        }
+    }
+}
+
 fn reverse(rt: &mut JsRuntime, t: JsVal, copy: bool) -> Result<JsVal, JsVal> {
     let (kind, buffer, off, len) = typed(rt, &t)?;
-    if !copy {rt.require_mutable(&buffer)?;}
+    if !copy {
+        rt.require_mutable(&buffer)?;
+    }
     let bpe = kind.bytes_per_element();
     let (buf, start) = if copy {
-        (
-            buffer.copy(off..off+len*bpe).into(),
-            0,
-        )
+        (buffer.copy(off..off + len * bpe).into(), 0)
     } else {
         (buffer, off)
     };
-    buf.edit(start..start+len*bpe,|bytes|{
-        for i in 0..len/2 {
-            for j in 0..bpe {
-                bytes.swap(i*bpe+j,(len-1-i)*bpe+j);
-            }
-        }
+    buf.edit(start..start + len * bpe, |bytes| {
+        reverse_elements(bytes, bpe);
     });
     if copy {
         Ok(wrap(rt, kind, buf, start, len))

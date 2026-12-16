@@ -98,6 +98,13 @@ fn slice(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
         } else {
             dst.write(base,&b.borrow()[start..start+count*width]);
         }
+    } else if !dst.aliases(&b) && !b.is_shared() && !dst.is_shared() {
+        let src_bytes = b.borrow();
+        let src_slice = &src_bytes[start..start + count * width];
+        let dst_end = base + count * dst_type.bytes_per_element();
+        dst.edit(base..dst_end, |out| {
+            convert_number_elements(kind, src_slice, dst_type, out);
+        });
     } else {
         for i in 0..count {
             let mut source=[0;8];
@@ -336,6 +343,434 @@ fn with(rt: &mut JsRuntime, t: JsVal, args: &[JsVal]) -> ResultVal {
     }
     Ok(wrap(rt, kind, bytes.into(), 0, n))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchTarget {
+    Byte(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    ZeroF16,
+    NanF16,
+    ZeroF32,
+    NanF32,
+    ZeroF64,
+    NanF64,
+}
+
+#[inline]
+fn classify_number_search(kind: TypedKind, v: f64, includes: bool) -> Option<SearchTarget> {
+    use TypedKind::*;
+    match kind {
+        Int8 => {
+            let t = v as i8;
+            ((t as f64) == v).then_some(SearchTarget::Byte(t as u8))
+        }
+        Uint8 | Uint8Clamped => {
+            let t = v as u8;
+            ((t as f64) == v).then_some(SearchTarget::Byte(t))
+        }
+        Int16 => {
+            let t = v as i16;
+            ((t as f64) == v).then_some(SearchTarget::U16(t as u16))
+        }
+        Uint16 => {
+            let t = v as u16;
+            ((t as f64) == v).then_some(SearchTarget::U16(t))
+        }
+        Int32 => {
+            let t = v as i32;
+            ((t as f64) == v).then_some(SearchTarget::U32(t as u32))
+        }
+        Uint32 => {
+            let t = v as u32;
+            ((t as f64) == v).then_some(SearchTarget::U32(t))
+        }
+        Float16 => {
+            if v.is_nan() {
+                includes.then_some(SearchTarget::NanF16)
+            } else if v == 0.0 {
+                Some(SearchTarget::ZeroF16)
+            } else {
+                let bits = crate::value::float16::bits(v);
+                (crate::value::float16::number(bits) == v).then_some(SearchTarget::U16(bits))
+            }
+        }
+        Float32 => {
+            if v.is_nan() {
+                includes.then_some(SearchTarget::NanF32)
+            } else if v == 0.0 {
+                Some(SearchTarget::ZeroF32)
+            } else {
+                let f = v as f32;
+                ((f as f64) == v).then_some(SearchTarget::U32(f.to_bits()))
+            }
+        }
+        Float64 => {
+            if v.is_nan() {
+                includes.then_some(SearchTarget::NanF64)
+            } else if v == 0.0 {
+                Some(SearchTarget::ZeroF64)
+            } else {
+                Some(SearchTarget::U64(v.to_bits()))
+            }
+        }
+        BigInt64 | BigUint64 => None,
+    }
+}
+
+#[inline(never)]
+fn find_first_u8(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (i, &w) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        let has_zero = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if has_zero != 0 {
+            return Some(i * 8 + (has_zero.trailing_zeros() as usize >> 3));
+        }
+    }
+    let base = words.len() * 8;
+    tail.iter().position(|&b| b == needle).map(|j| base + j)
+}
+
+#[inline(never)]
+fn find_last_u8(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 8;
+    if let Some(j) = tail.iter().rposition(|&b| b == needle) {
+        return Some(base + j);
+    }
+    for (i, &w) in words.iter().enumerate().rev() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        // Borrow-free per-byte zero detection so leading_zeros finds the exact highest byte.
+        let has_zero = !(((x & 0x7F7F_7F7F_7F7F_7F7F).wrapping_add(0x7F7F_7F7F_7F7F_7F7F))
+            | x
+            | 0x7F7F_7F7F_7F7F_7F7F);
+        if has_zero != 0 {
+            return Some(i * 8 + 7 - (has_zero.leading_zeros() as usize >> 3));
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn find_first_u16(bytes: &[u8], needle: u16) -> Option<usize> {
+    let splat = (needle as u64) * 0x0001_0001_0001_0001;
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (i, &w) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        let has_zero = x.wrapping_sub(0x0001_0001_0001_0001) & !x & 0x8000_8000_8000_8000;
+        if has_zero != 0 {
+            return Some(i * 4 + (has_zero.trailing_zeros() as usize >> 4));
+        }
+    }
+    let base = words.len() * 4;
+    let (rem, _) = tail.as_chunks::<2>();
+    rem.iter()
+        .position(|&c| u16::from_le_bytes(c) == needle)
+        .map(|j| base + j)
+}
+
+#[inline(never)]
+fn find_last_u16(bytes: &[u8], needle: u16) -> Option<usize> {
+    let splat = (needle as u64) * 0x0001_0001_0001_0001;
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 4;
+    let (rem, _) = tail.as_chunks::<2>();
+    if let Some(j) = rem.iter().rposition(|&c| u16::from_le_bytes(c) == needle) {
+        return Some(base + j);
+    }
+    for (i, &w) in words.iter().enumerate().rev() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        let has_zero = !(((x & 0x7FFF_7FFF_7FFF_7FFF).wrapping_add(0x7FFF_7FFF_7FFF_7FFF))
+            | x
+            | 0x7FFF_7FFF_7FFF_7FFF);
+        if has_zero != 0 {
+            return Some(i * 4 + 3 - (has_zero.leading_zeros() as usize >> 4));
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn find_zero_f16(bytes: &[u8], reverse: bool) -> Option<usize> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 4;
+    let (rem, _) = tail.as_chunks::<2>();
+    if reverse {
+        if let Some(j) = rem
+            .iter()
+            .rposition(|&c| (u16::from_le_bytes(c) & 0x7FFF) == 0)
+        {
+            return Some(base + j);
+        }
+        for (i, &w) in words.iter().enumerate().rev() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_7FFF_7FFF_7FFF;
+            let has_zero = !(x.wrapping_add(0x7FFF_7FFF_7FFF_7FFF) | 0x7FFF_7FFF_7FFF_7FFF);
+            if has_zero != 0 {
+                return Some(i * 4 + 3 - (has_zero.leading_zeros() as usize >> 4));
+            }
+        }
+        None
+    } else {
+        for (i, &w) in words.iter().enumerate() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_7FFF_7FFF_7FFF;
+            let has_zero = x.wrapping_sub(0x0001_0001_0001_0001) & !x & 0x8000_8000_8000_8000;
+            if has_zero != 0 {
+                return Some(i * 4 + (has_zero.trailing_zeros() as usize >> 4));
+            }
+        }
+        rem.iter()
+            .position(|&c| (u16::from_le_bytes(c) & 0x7FFF) == 0)
+            .map(|j| base + j)
+    }
+}
+
+#[inline(never)]
+fn find_nan_f16(bytes: &[u8], reverse: bool) -> Option<usize> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 4;
+    let (rem, _) = tail.as_chunks::<2>();
+    if reverse {
+        if let Some(j) = rem
+            .iter()
+            .rposition(|&c| (u16::from_le_bytes(c) & 0x7FFF) > 0x7C00)
+        {
+            return Some(base + j);
+        }
+        for (i, &w) in words.iter().enumerate().rev() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_7FFF_7FFF_7FFF;
+            let has_nan = x.wrapping_add(0x03FF_03FF_03FF_03FF) & 0x8000_8000_8000_8000;
+            if has_nan != 0 {
+                return Some(i * 4 + 3 - (has_nan.leading_zeros() as usize >> 4));
+            }
+        }
+        None
+    } else {
+        for (i, &w) in words.iter().enumerate() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_7FFF_7FFF_7FFF;
+            let has_nan = x.wrapping_add(0x03FF_03FF_03FF_03FF) & 0x8000_8000_8000_8000;
+            if has_nan != 0 {
+                return Some(i * 4 + (has_nan.trailing_zeros() as usize >> 4));
+            }
+        }
+        rem.iter()
+            .position(|&c| (u16::from_le_bytes(c) & 0x7FFF) > 0x7C00)
+            .map(|j| base + j)
+    }
+}
+
+#[inline(never)]
+fn find_first_u32(bytes: &[u8], needle: u32) -> Option<usize> {
+    let splat = (needle as u64) | ((needle as u64) << 32);
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (i, &w) in words.iter().enumerate() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        if (x as u32) == 0 {
+            return Some(i * 2);
+        }
+        if (x >> 32) == 0 {
+            return Some(i * 2 + 1);
+        }
+    }
+    let base = words.len() * 2;
+    let (rem, _) = tail.as_chunks::<4>();
+    rem.iter()
+        .position(|&c| u32::from_le_bytes(c) == needle)
+        .map(|j| base + j)
+}
+
+#[inline(never)]
+fn find_last_u32(bytes: &[u8], needle: u32) -> Option<usize> {
+    let splat = (needle as u64) | ((needle as u64) << 32);
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 2;
+    let (rem, _) = tail.as_chunks::<4>();
+    if let Some(j) = rem.iter().rposition(|&c| u32::from_le_bytes(c) == needle) {
+        return Some(base + j);
+    }
+    for (i, &w) in words.iter().enumerate().rev() {
+        let x = u64::from_le_bytes(w) ^ splat;
+        if (x >> 32) == 0 {
+            return Some(i * 2 + 1);
+        }
+        if (x as u32) == 0 {
+            return Some(i * 2);
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn find_zero_f32(bytes: &[u8], reverse: bool) -> Option<usize> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 2;
+    let (rem, _) = tail.as_chunks::<4>();
+    if reverse {
+        if let Some(j) = rem
+            .iter()
+            .rposition(|&c| (u32::from_le_bytes(c) & 0x7FFF_FFFF) == 0)
+        {
+            return Some(base + j);
+        }
+        for (i, &w) in words.iter().enumerate().rev() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_FFFF_7FFF_FFFF;
+            if (x >> 32) == 0 {
+                return Some(i * 2 + 1);
+            }
+            if (x as u32) == 0 {
+                return Some(i * 2);
+            }
+        }
+        None
+    } else {
+        for (i, &w) in words.iter().enumerate() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_FFFF_7FFF_FFFF;
+            if (x as u32) == 0 {
+                return Some(i * 2);
+            }
+            if (x >> 32) == 0 {
+                return Some(i * 2 + 1);
+            }
+        }
+        rem.iter()
+            .position(|&c| (u32::from_le_bytes(c) & 0x7FFF_FFFF) == 0)
+            .map(|j| base + j)
+    }
+}
+
+#[inline(never)]
+fn find_nan_f32(bytes: &[u8], reverse: bool) -> Option<usize> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let base = words.len() * 2;
+    let (rem, _) = tail.as_chunks::<4>();
+    if reverse {
+        if let Some(j) = rem
+            .iter()
+            .rposition(|&c| (u32::from_le_bytes(c) & 0x7FFF_FFFF) > 0x7F80_0000)
+        {
+            return Some(base + j);
+        }
+        for (i, &w) in words.iter().enumerate().rev() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_FFFF_7FFF_FFFF;
+            let has_nan = x.wrapping_add(0x007F_FFFF_007F_FFFF) & 0x8000_0000_8000_0000;
+            if has_nan != 0 {
+                return Some(i * 2 + 1 - (has_nan.leading_zeros() as usize >> 5));
+            }
+        }
+        None
+    } else {
+        for (i, &w) in words.iter().enumerate() {
+            let x = u64::from_le_bytes(w) & 0x7FFF_FFFF_7FFF_FFFF;
+            let has_nan = x.wrapping_add(0x007F_FFFF_007F_FFFF) & 0x8000_0000_8000_0000;
+            if has_nan != 0 {
+                return Some(i * 2 + (has_nan.trailing_zeros() as usize >> 5));
+            }
+        }
+        rem.iter()
+            .position(|&c| (u32::from_le_bytes(c) & 0x7FFF_FFFF) > 0x7F80_0000)
+            .map(|j| base + j)
+    }
+}
+
+#[inline(never)]
+fn find_u64_matching(bytes: &[u8], reverse: bool, pred: impl Fn(u64) -> bool) -> Option<usize> {
+    let (elems, rem) = bytes.as_chunks::<8>();
+    debug_assert!(rem.is_empty());
+    if reverse {
+        elems.iter().rposition(|&c| pred(u64::from_le_bytes(c)))
+    } else {
+        elems.iter().position(|&c| pred(u64::from_le_bytes(c)))
+    }
+}
+
+fn search_target(slice: &[u8], target: SearchTarget, reverse: bool) -> Option<usize> {
+    match target {
+        SearchTarget::Byte(needle) => {
+            if reverse {
+                find_last_u8(slice, needle)
+            } else {
+                find_first_u8(slice, needle)
+            }
+        }
+        SearchTarget::U16(needle) => {
+            if reverse {
+                find_last_u16(slice, needle)
+            } else {
+                find_first_u16(slice, needle)
+            }
+        }
+        SearchTarget::U32(needle) => {
+            if reverse {
+                find_last_u32(slice, needle)
+            } else {
+                find_first_u32(slice, needle)
+            }
+        }
+        SearchTarget::U64(needle) => find_u64_matching(slice, reverse, |w| w == needle),
+        SearchTarget::ZeroF16 => find_zero_f16(slice, reverse),
+        SearchTarget::NanF16 => find_nan_f16(slice, reverse),
+        SearchTarget::ZeroF32 => find_zero_f32(slice, reverse),
+        SearchTarget::NanF32 => find_nan_f32(slice, reverse),
+        SearchTarget::ZeroF64 => {
+            find_u64_matching(slice, reverse, |w| (w & 0x7FFF_FFFF_FFFF_FFFF) == 0)
+        }
+        SearchTarget::NanF64 => find_u64_matching(slice, reverse, |w| {
+            (w & 0x7FFF_FFFF_FFFF_FFFF) > 0x7FF0_0000_0000_0000
+        }),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn search_number_slice(
+    kind: TypedKind,
+    slice: &[u8],
+    value: f64,
+    reverse: bool,
+    includes: bool,
+) -> Option<usize> {
+    let target = classify_number_search(kind, value, includes)?;
+    search_target(slice, target, reverse)
+}
+
+#[cfg(test)]
+pub(super) fn search_u64_slice(slice: &[u8], needle: u64, reverse: bool) -> Option<usize> {
+    search_target(slice, SearchTarget::U64(needle), reverse)
+}
+
+#[cfg(test)]
+pub(super) fn search_number_slice_reference(
+    kind: TypedKind,
+    slice: &[u8],
+    value: f64,
+    reverse: bool,
+    includes: bool,
+) -> Option<usize> {
+    let count = slice.len() / kind.bytes_per_element();
+    for k in 0..count {
+        let i = if reverse { count - 1 - k } else { k };
+        let n = kind.read_elem(slice, 0, i);
+        if n == value || (includes && value.is_nan() && n.is_nan()) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn search_u64_slice_reference(slice: &[u8], needle: u64, reverse: bool) -> Option<usize> {
+    let count = slice.len() / 8;
+    for k in 0..count {
+        let i = if reverse { count - 1 - k } else { k };
+        let at = i * 8;
+        if u64::from_le_bytes(slice[at..at + 8].try_into().unwrap()) == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn search(
     rt: &mut JsRuntime,
     t: JsVal,
@@ -364,45 +799,45 @@ fn search(
         return Ok(missing);
     }
     let first = (index as usize).min(n - 1);
-    let count = if reverse { first + 1 } else { n - first };
     let live = dimensions(rt, &t)?.2;
     if includes && matches!(value, JsVal::Undefined) && live < n {
         return Ok(JsVal::Bool(true));
     }
-    if !matches!(
-        (kind.is_big(), value),
-        (false, JsVal::Number(_)) | (true, JsVal::BigInt(_))
-    ) {
+    let target = match (kind.is_big(), value) {
+        (false, JsVal::Number(v)) => match classify_number_search(kind, *v, includes) {
+            Some(target) => target,
+            None => return Ok(missing),
+        },
+        (true, JsVal::BigInt(v)) => {
+            if v.bits() > 64 || v.truncate(64, kind == TypedKind::BigInt64).as_ref() != Ok(v) {
+                return Ok(missing);
+            }
+            SearchTarget::U64(v.modulo64())
+        }
+        _ => return Ok(missing),
+    };
+    let (lo, hi) = if reverse {
+        (0, (first + 1).min(live))
+    } else {
+        (first, n.min(live))
+    };
+    if lo >= hi {
         return Ok(missing);
     }
-    let needle = if let JsVal::BigInt(v) = value {
-        if v.bits() > 64 || v.truncate(64, kind == TypedKind::BigInt64).as_ref() != Ok(v) {
-            return Ok(missing);
-        }
-        v.modulo64()
-    } else {
-        0
-    };
+    let bpe = kind.bytes_per_element();
     let b = view.buffer.borrow();
-    for k in 0..count {
-        let i = if reverse { first - k } else { first + k };
-        if i >= live {
-            continue;
-        }
-        let found = if let JsVal::Number(v) = value {
-            let n = kind.read_elem(&b, view.byte_offset, i);
-            n == *v || includes && v.is_nan() && n.is_nan()
+    let max_elems = b.len().saturating_sub(view.byte_offset) / bpe;
+    let hi = hi.min(max_elems);
+    if lo >= hi {
+        return Ok(missing);
+    }
+    let slice = &b[view.byte_offset + lo * bpe..view.byte_offset + hi * bpe];
+    if let Some(rel) = search_target(slice, target, reverse) {
+        return Ok(if includes {
+            JsVal::Bool(true)
         } else {
-            let at = view.byte_offset + i * 8;
-            u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) == needle
-        };
-        if found {
-            return Ok(if includes {
-                JsVal::Bool(true)
-            } else {
-                JsVal::Number(i as f64)
-            });
-        }
+            JsVal::Number((lo + rel) as f64)
+        });
     }
     Ok(missing)
 }
