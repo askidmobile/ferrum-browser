@@ -2854,6 +2854,56 @@ mod tests {
                 );
                 assert_eq!(o_ld.exit_status, EXIT_DEOPT);
                 assert_eq!(o_ld.regs[1], 999.0);
+
+                if kind == SEQ_F64 {
+                    let fwd_no_store = [
+                        BcInst::new(OP_FORWARD_F64, 1, 0, 0, 0),
+                        BcInst::new(OP_DONE, 0, 0, 0, 0),
+                    ];
+                    let o_fwd0 = run_both_with_state(
+                        &format!("forward_f64 invalid (mask=0) idx={bad_idx:?}"),
+                        &fwd_no_store,
+                        &[],
+                        &[bad_idx, 999.0],
+                        seq,
+                        &[],
+                        1,
+                        -1,
+                    );
+                    assert_eq!(o_fwd0.exit_status, EXIT_DEOPT);
+                    assert_eq!(o_fwd0.iters_done, 0);
+                    assert_eq!(o_fwd0.regs[1], 999.0);
+                    assert_eq!(o_fwd0.seqs_bytes[0], seq[0].bytes);
+
+                    // Even with an active pending deferred store at valid idx 0, invalid lookup
+                    // index on OP_FORWARD_F64 must DEOPT without touching dst or memory.
+                    let fwd_with_store = [
+                        BcInst::new(OP_CHECK_INDEX, 0, 0, 2, 0),
+                        BcInst::new(OP_FORWARD_F64, 1, 0, 0, 1),
+                        BcInst::new(OP_COMMIT_STORES, 0, 0, 0, 0),
+                        BcInst::new(OP_DONE, 0, 0, 0, 0),
+                    ];
+                    let pending = [DeferredStore {
+                        seq: 0,
+                        idx_reg: 2,
+                        val_reg: 3,
+                        _pad: 0,
+                    }];
+                    let o_fwd1 = run_both_with_state(
+                        &format!("forward_f64 invalid (mask=1) idx={bad_idx:?}"),
+                        &fwd_with_store,
+                        &[],
+                        &[bad_idx, 999.0, 0.0, 77.0],
+                        seq,
+                        &pending,
+                        1,
+                        -1,
+                    );
+                    assert_eq!(o_fwd1.exit_status, EXIT_DEOPT);
+                    assert_eq!(o_fwd1.iters_done, 0);
+                    assert_eq!(o_fwd1.regs[1], 999.0);
+                    assert_eq!(o_fwd1.seqs_bytes[0], seq[0].bytes);
+                }
             }
 
             // Valid writes with BOTH fast-path values and slow-path conversion values
@@ -3171,45 +3221,6 @@ mod tests {
                 checked.fill(false);
             }
 
-            // Writing to a store's idx_reg invalidates its prior OP_CHECK_INDEX.
-            let writes_dst = matches!(
-                inst.op,
-                OP_LOAD_CONST
-                    | OP_MOVE
-                    | OP_ADD
-                    | OP_SUB
-                    | OP_MUL
-                    | OP_DIV
-                    | OP_REM
-                    | OP_POW
-                    | OP_BIT_AND
-                    | OP_BIT_OR
-                    | OP_BIT_XOR
-                    | OP_SHL
-                    | OP_SHR
-                    | OP_USHR
-                    | OP_NEG
-                    | OP_BIT_NOT
-                    | OP_NOT
-                    | OP_INC
-                    | OP_DEC
-                    | OP_LT
-                    | OP_LE
-                    | OP_GT
-                    | OP_GE
-                    | OP_EQ
-                    | OP_NE
-                    | OP_LOAD_SEQ
-                    | OP_FORWARD_F64
-            );
-            if writes_dst {
-                for (j, st) in stores.iter().enumerate() {
-                    if st.idx_reg == inst.dst {
-                        checked[j] = false;
-                    }
-                }
-            }
-
             match inst.op {
                 OP_LOAD_CONST => {
                     assert!(
@@ -3270,9 +3281,10 @@ mod tests {
                     }
                 }
                 OP_BACKEDGE => {
-                    assert!(
-                        inst.imm >= 0 && (inst.imm as usize) < code.len(),
-                        "backedge target out of bounds at pc {pc}"
+                    assert_eq!(
+                        inst.imm, 0,
+                        "backedge at pc {pc} must target loop header pc 0 (got {})",
+                        inst.imm
                     );
                     if pc + 1 == code.len() {
                         terminated_end = true;
@@ -3284,6 +3296,46 @@ mod tests {
                     }
                 }
                 _ => {}
+            }
+
+            // Writing to a store's idx_reg invalidates its prior check (including
+            // OP_LOAD_SEQ when inst.dst == inst.b).
+            let writes_dst = matches!(
+                inst.op,
+                OP_LOAD_CONST
+                    | OP_MOVE
+                    | OP_ADD
+                    | OP_SUB
+                    | OP_MUL
+                    | OP_DIV
+                    | OP_REM
+                    | OP_POW
+                    | OP_BIT_AND
+                    | OP_BIT_OR
+                    | OP_BIT_XOR
+                    | OP_SHL
+                    | OP_SHR
+                    | OP_USHR
+                    | OP_NEG
+                    | OP_BIT_NOT
+                    | OP_NOT
+                    | OP_INC
+                    | OP_DEC
+                    | OP_LT
+                    | OP_LE
+                    | OP_GT
+                    | OP_GE
+                    | OP_EQ
+                    | OP_NE
+                    | OP_LOAD_SEQ
+                    | OP_FORWARD_F64
+            );
+            if writes_dst {
+                for (j, st) in stores.iter().enumerate() {
+                    if st.idx_reg == inst.dst {
+                        checked[j] = false;
+                    }
+                }
             }
         }
         assert!(terminated_end, "bytecode stream must end with DONE, RETURN, or BACKEDGE");

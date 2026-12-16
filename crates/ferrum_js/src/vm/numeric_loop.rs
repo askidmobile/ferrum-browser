@@ -863,7 +863,9 @@ mod tests {
 
     #[test]
     fn js_sparse_and_non_numeric_loops_match_across_portable_and_default_vm() {
-        let scenarios: &[(&str, &str)] = &[
+        let expected_undefined_and_string =
+            format!("true|true|true|35X{}|true|true", "1".repeat(28));
+        let scenarios: &[(&str, &str, &str)] = &[
             (
                 "hole_read_with_proto_getter_and_no_duplicate_effects",
                 r#"
@@ -890,6 +892,7 @@ mod tests {
                 }
                 out
                 "#,
+                "1078|1|true|false|true|0",
             ),
             (
                 "undefined_and_string_after_warmup",
@@ -917,6 +920,7 @@ mod tests {
                     s2, 35 in b, hits2.every(x => x === 1)
                 ].join('|')
                 "#,
+                &expected_undefined_and_string,
             ),
             (
                 "write_into_holes_sets_defined_and_keeps_untouched_holes",
@@ -941,6 +945,7 @@ mod tests {
                     60 in a, 79 in a
                 ].join('|')
                 "#,
+                "5370|true|91|true|136|true|151|true|178|false|false",
             ),
             (
                 "deferred_write_then_forward_miss_on_hole_does_not_commit_or_duplicate",
@@ -960,10 +965,11 @@ mod tests {
                     writes.slice(0, 63).every(x => x === 1)
                 ].join('|')
                 "#,
+                "true|45|46|true|true",
             ),
         ];
 
-        for &(name, src) in scenarios {
+        for &(name, src, expected) in scenarios {
             let (native_res, native_stats) = eval_with_mode(src, false);
             let (portable_res, portable_stats) = eval_with_mode(src, true);
             assert!(
@@ -975,8 +981,12 @@ mod tests {
                 "{name}: portable VM did not enter bytecode with defined bitmap: {portable_stats:?}"
             );
             assert_eq!(
-                native_res, portable_res,
-                "{name}: native vs portable JS result mismatch"
+                native_res, expected,
+                "{name}: default VM result differed from expected output"
+            );
+            assert_eq!(
+                portable_res, expected,
+                "{name}: portable VM result differed from expected output"
             );
         }
     }
