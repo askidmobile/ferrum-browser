@@ -162,7 +162,7 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
             };
         }
         if e.user_edited && (textual || kind == "textarea") {
-            let len = text.encode_utf16().count();
+            let len = crate::value::JsString::utf16_len_str(&text);
             let limit = |name| e.get_attr(name).and_then(|s| s.parse::<usize>().ok());
             flags[3] = limit("maxlength").is_some_and(|n| len > n);
             flags[4] = limit("minlength").is_some_and(|n| len < n);

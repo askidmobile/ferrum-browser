@@ -3,11 +3,7 @@
 use super::*;
 
 pub(super) fn len(s: &str) -> usize {
-    if s.is_ascii() {
-        s.len()
-    } else {
-        s.encode_utf16().count()
-    }
+    JsString::utf16_len_str(s)
 }
 // Rust strings are UTF-8. Repeatedly seeking a UTF-16 index from the
 // beginning makes even a simple JS character loop quadratic. Cache the
@@ -36,7 +32,7 @@ impl IndexCache {
             while self.entries.len() >= 16 || self.bytes + s.len() > Self::LIMIT {
                 self.bytes -= self.entries.pop_back().unwrap().0.len();
             }
-            let units = (!s.is_ascii()).then(|| s.encode_utf16().collect());
+            let units = (s.utf16_len() != s.len()).then(|| s.encode_utf16().collect());
             self.bytes += s.len();
             self.entries.push_front((s.clone(), units));
         }
@@ -76,9 +72,6 @@ impl IndexCache {
         }
         if let Some(units) = self.units(s) {
             return JsString::from_units(&units[start..end]);
-        }
-        if s.is_ascii() {
-            return JsString::from(&s[start..end]);
         }
         let units = s
             .encode_utf16()

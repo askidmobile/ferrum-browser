@@ -246,7 +246,7 @@ impl<'a> TextSpan<'a> {
             let mut units = 0;
             let mut prev = 0;
             for byte in grapheme_boundaries(source) {
-                units += source[prev..byte].encode_utf16().count();
+                units += crate::value::JsString::utf16_len_str(&source[prev..byte]);
                 if units <= start {
                     lo = byte;
                 }

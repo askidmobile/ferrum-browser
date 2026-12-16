@@ -3,6 +3,7 @@
 //! index creation or when a different tab receives a committed database.
 use super::*;
 use crate::indexed::{key::Key, schema::Path};
+use crate::value::JsString;
 use std::collections::{BTreeSet, HashSet};
 
 const KEY_BYTES: usize = 1 << 20;
@@ -32,7 +33,7 @@ impl<'a> Walk<'a> {
             let k = name.as_str();
             value = match value {
                 Part::Computed(Key::Text(s)) if k == "length" => num(s.len()),
-                Part::Value(Value::Text(s)) if k == "length" => num(s.encode_utf16().count()),
+                Part::Value(Value::Text(s)) if k == "length" => num(JsString::utf16_len_str(s)),
                 Part::Value(Value::Units(s)) if k == "length" => num(s.len()),
                 Part::Value(Value::Ref(i)) => match self.clone.objects.get(*i)? {
                     Node::Array(len, _) if k == "length" => num(*len),
@@ -63,8 +64,20 @@ impl<'a> Walk<'a> {
         match v {
             Value::Number(n) => Key::number(*n),
             Value::Text(s) => {
-                self.left = self.left.checked_sub(s.encode_utf16().count() * 2)?;
-                Some(Key::text(s.encode_utf16()))
+                // Every UTF-16 code unit takes at most 3 UTF-8 bytes; reject
+                // obviously oversized keys before scanning or allocating.
+                if (s.len() / 3).saturating_mul(2) > self.left {
+                    return None;
+                }
+                let units = JsString::utf16_len_str(s);
+                self.left = self.left.checked_sub(units.checked_mul(2)?)?;
+                let mut buf = Vec::with_capacity(units);
+                if units == s.len() {
+                    buf.extend(s.bytes().map(u16::from));
+                } else {
+                    buf.extend(s.encode_utf16());
+                }
+                Some(Key::Text(buf.into()))
             }
             Value::Units(s) => {
                 self.left = self.left.checked_sub(s.len() * 2)?;
@@ -206,5 +219,82 @@ impl Snapshot {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot_text(s: impl Into<String>) -> Snapshot {
+        Snapshot {
+            root: Value::Text(s.into()),
+            objects: Vec::new(),
+            buffers: Vec::new(),
+            shared: HashMap::new(),
+            modules: Vec::new(),
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn text_key_length_and_budget_enforcement_use_utf16_units() {
+        // `.length` keyPath lookup on Value::Text counts UTF-16 code units
+        let length_path = Path::Single(vec!["length".to_owned()]);
+        for s in ["", "ascii_text", "café", "€中\u{FFFD}", "a😀🪐b"] {
+            let snap = snapshot_text(s);
+            let key = snap.extract(&length_path).unwrap().unwrap();
+            assert_eq!(key.numeric(), Some(s.encode_utf16().count() as f64));
+        }
+
+        // Exact KEY_BYTES budget boundary: Walk::make reserves 5 bytes header,
+        // then 2 bytes per UTF-16 code unit, so max text key is (KEY_BYTES - 5) / 2 = 524_285 units.
+        let max_units = (KEY_BYTES - 5) / 2;
+        let root_path = Path::Single(Vec::new());
+
+        // Pure ASCII at exact limit vs 1 unit over
+        let ok_ascii = snapshot_text("a".repeat(max_units));
+        let key = ok_ascii.extract(&root_path).unwrap().unwrap();
+        assert_eq!(key.size(), 5 + 2 * max_units);
+        let over_ascii = snapshot_text("a".repeat(max_units + 1));
+        assert!(over_ascii.extract(&root_path).is_err());
+
+        // 3-byte BMP at exact limit (byte len = 3 * max_units > KEY_BYTES,
+        // UTF-16 size = 5 + 2 * max_units <= KEY_BYTES -> MUST succeed!)
+        let ok_bmp3 = snapshot_text("€".repeat(max_units));
+        let key = ok_bmp3.extract(&root_path).unwrap().unwrap();
+        assert_eq!(key.size(), 5 + 2 * max_units);
+        let over_bmp3 = snapshot_text("€".repeat(max_units + 1));
+        assert!(over_bmp3.extract(&root_path).is_err());
+
+        // 4-byte astral (2 UTF-16 units per 4 UTF-8 bytes) at exact limit vs over
+        let astral_pairs = max_units / 2;
+        let mut exact_astral = "😀".repeat(astral_pairs);
+        if max_units % 2 == 1 {
+            exact_astral.push('a');
+        }
+        assert_eq!(exact_astral.encode_utf16().count(), max_units);
+        let key = snapshot_text(exact_astral).extract(&root_path).unwrap().unwrap();
+        assert_eq!(key.size(), 5 + 2 * max_units);
+        let over_astral = snapshot_text("😀".repeat(astral_pairs + 1));
+        assert!(over_astral.extract(&root_path).is_err());
+
+        // Array of two strings whose combined UTF-16 bytes exceed KEY_BYTES
+        let half = (KEY_BYTES / 4) + 16;
+        let arr_snap = Snapshot {
+            root: Value::Ref(0),
+            objects: vec![Node::Array(
+                2,
+                vec![
+                    ("0".to_owned(), Value::Text("é".repeat(half))),
+                    ("1".to_owned(), Value::Text("€".repeat(half))),
+                ],
+            )],
+            buffers: Vec::new(),
+            shared: HashMap::new(),
+            modules: Vec::new(),
+            size: 0,
+        };
+        assert!(arr_snap.extract(&root_path).is_err());
     }
 }

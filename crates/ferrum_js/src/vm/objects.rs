@@ -184,7 +184,7 @@ impl JsRuntime {
             ObjectKind::Dataset(n) => return crate::element_maps::data_keys(self, *n),
             ObjectKind::DomClassList(n) => Some(crate::element_maps::tokens(self, *n).len()),
             ObjectKind::Array(a) => Some(a.len()),
-            ObjectKind::Boxed(JsVal::Str(s)) => Some(s.encode_utf16().count()),
+            ObjectKind::Boxed(JsVal::Str(s)) => Some(s.utf16_len()),
             ObjectKind::TypedArray { .. } => Some(self.typed_info(id).map_or(0, |t| t.3)),
             _ => None,
         };

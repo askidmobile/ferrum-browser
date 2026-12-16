@@ -1,6 +1,6 @@
 //! W3C DOM Level 2 / WHATWG DOM Traversal (`NodeIterator`, `TreeWalker`) and `Range` implementation.
 
-use crate::value::{JsVal, ObjId, ObjectKind};
+use crate::value::{JsString, JsVal, ObjId, ObjectKind};
 use crate::vm::JsRuntime;
 use crate::web_apis::{throw_dom_exception, unwrap_dom_node, wrap_dom_node};
 use ferrum_html::{Document, NodeId, NodeKind};
@@ -53,7 +53,7 @@ fn node_type_bit(doc: &Document, nid: NodeId) -> u32 {
 
 fn node_length(doc: &Document, nid: NodeId) -> usize {
     match &doc.nodes[nid.0].kind {
-        NodeKind::Text(t) | NodeKind::Comment(t) => t.encode_utf16().count(),
+        NodeKind::Text(t) | NodeKind::Comment(t) => JsString::utf16_len_str(t),
         NodeKind::Doctype { .. } => 0,
         _ => doc.children(nid).len(),
     }
@@ -957,6 +957,11 @@ fn range_set_end(
 }
 
 fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> String {
+    if s.is_ascii() {
+        let a = start_u16.min(s.len());
+        let b = end_u16.min(s.len()).max(a);
+        return s[a..b].to_owned();
+    }
     let units: Vec<u16> = s.encode_utf16().collect();
     let a = start_u16.min(units.len());
     let b = end_u16.min(units.len()).max(a);
@@ -976,8 +981,7 @@ fn range_to_string(doc: &Document, r: &RangeState) -> String {
     let mut out = String::new();
 
     if let NodeKind::Text(t) = &doc.nodes[r.start_container.0].kind {
-        let len = t.encode_utf16().count();
-        out.push_str(&utf16_slice(t, r.start_offset, len));
+        out.push_str(&utf16_slice(t, r.start_offset, usize::MAX));
     }
 
     for nid in doc.descendants(lca) {
@@ -987,7 +991,7 @@ fn range_to_string(doc: &Document, r: &RangeState) -> String {
         if let NodeKind::Text(t) = &doc.nodes[nid.0].kind {
             let after_start = compare_points(doc, r.start_container, r.start_offset, nid, 0)
                 .is_some_and(|c| c <= 0);
-            let before_end = compare_points(doc, nid, t.encode_utf16().count(), r.end_container, r.end_offset)
+            let before_end = compare_points(doc, nid, JsString::utf16_len_str(t), r.end_container, r.end_offset)
                 .is_some_and(|c| c <= 0);
             if after_start && before_end {
                 out.push_str(t);
@@ -1030,9 +1034,8 @@ fn range_insert_node(rt: &mut JsRuntime, idx: usize, node: NodeId) -> Result<(),
     let r = rt.ranges[idx].clone();
 
     if let NodeKind::Text(orig_text) = rt.doc.nodes[r.start_container.0].kind.clone() {
-        let len = orig_text.encode_utf16().count();
         let left_part = utf16_slice(&orig_text, 0, r.start_offset);
-        let right_part = utf16_slice(&orig_text, r.start_offset, len);
+        let right_part = utf16_slice(&orig_text, r.start_offset, usize::MAX);
         let owner = rt.doc.nodes[r.start_container.0].owner_doc;
         if let NodeKind::Text(t) = &mut rt.doc.nodes[r.start_container.0].kind {
             *t = left_part;
@@ -1160,11 +1163,10 @@ fn range_clone_or_extract(
                 rt.doc.nodes[clone_t.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_t);
                 if extract {
-                    let len = t.encode_utf16().count();
                     let remaining = format!(
                         "{}{}",
                         utf16_slice(&t, 0, original_start_off),
-                        utf16_slice(&t, original_end_off, len)
+                        utf16_slice(&t, original_end_off, usize::MAX)
                     );
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[original_start.0].kind {
                         *dst = remaining;
@@ -1180,11 +1182,10 @@ fn range_clone_or_extract(
                 rt.doc.nodes[clone_c.0].owner_doc = owner;
                 rt.doc.append_child(frag, clone_c);
                 if extract {
-                    let len = c.encode_utf16().count();
                     let remaining = format!(
                         "{}{}",
                         utf16_slice(&c, 0, original_start_off),
-                        utf16_slice(&c, original_end_off, len)
+                        utf16_slice(&c, original_end_off, usize::MAX)
                     );
                     if let NodeKind::Comment(dst) = &mut rt.doc.nodes[original_start.0].kind {
                         *dst = remaining;
@@ -1295,8 +1296,7 @@ fn range_clone_or_extract(
     if let Some(fp) = first_partial {
         match rt.doc.nodes[fp.0].kind.clone() {
             NodeKind::Text(t) => {
-                let len = t.encode_utf16().count();
-                let sub = utf16_slice(&t, original_start_off, len);
+                let sub = utf16_slice(&t, original_start_off, usize::MAX);
                 let ct = rt.doc.create_text(&sub);
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
@@ -1344,9 +1344,8 @@ fn range_clone_or_extract(
                 rt.doc.nodes[ct.0].owner_doc = owner;
                 rt.doc.append_child(frag, ct);
                 if extract {
-                    let len = t.encode_utf16().count();
                     if let NodeKind::Text(dst) = &mut rt.doc.nodes[lp.0].kind {
-                        *dst = utf16_slice(&t, original_end_off, len);
+                        *dst = utf16_slice(&t, original_end_off, usize::MAX);
                     }
                 }
             }
