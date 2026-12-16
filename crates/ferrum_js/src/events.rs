@@ -678,10 +678,7 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let Some(ev) = object(this).filter(|&o| o != rt.global_obj) else {
         return Err(rt.throw_str("TypeError: Event requires new"));
     };
-    let name = args
-        .first()
-        .map(|v| rt.val_to_string(v))
-        .unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     init(rt, ev, &name, false, false);
     let interface = event_interface_for(rt, ev);
     apply_event_defaults(rt, ev, interface);
@@ -763,10 +760,7 @@ fn legacy_init(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         && rt.events.events.contains(&ev)
         && !rt.events.dispatching.contains(&ev)
     {
-        let name = args
-            .first()
-            .map(|v| rt.val_to_string(v))
-            .unwrap_or_default();
+        let name = event_string_arg(rt, args, 0)?;
         init(
             rt,
             ev,
@@ -904,6 +898,12 @@ fn event_attr_default(interface: &str, name: &str) -> JsVal {
         _ => JsVal::Null,
     }
 }
+fn event_string_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<String, JsVal> {
+    match args.get(i) {
+        None => Ok(String::new()),
+        Some(v) => Ok(rt.checked_text(v)?.to_string()),
+    }
+}
 fn event_number_arg(rt: &mut JsRuntime, args: &[JsVal], i: usize) -> Result<f64, JsVal> {
     match args.get(i) {
         None | Some(JsVal::Undefined) => Ok(0.),
@@ -928,7 +928,7 @@ fn sync_mouse_aliases(rt: &mut JsRuntime, ev: ObjId) {
     }
 }
 fn init_ui_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
@@ -944,7 +944,7 @@ fn init_ui_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult
     Ok(JsVal::Undefined)
 }
 fn init_mouse_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
@@ -985,11 +985,11 @@ fn init_mouse_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueRes
     Ok(JsVal::Undefined)
 }
 fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let view = args.get(3).cloned().unwrap_or(JsVal::Null);
-    let key = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let key = event_string_arg(rt, args, 4)?;
     let location = event_number_arg(rt, args, 5)? as u32 as f64;
     let mut modifiers = [false; 4];
     for (slot, i) in modifiers.iter_mut().zip(6..=9) {
@@ -1015,12 +1015,12 @@ fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value
     Ok(JsVal::Undefined)
 }
 fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
-    let name = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let name = event_string_arg(rt, args, 0)?;
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
     let cancelable = args.get(2).is_some_and(JsVal::to_bool);
     let data = args.get(3).cloned().unwrap_or(JsVal::Null);
-    let origin = args.get(4).map(|v| rt.val_to_string(v)).unwrap_or_default();
-    let last_event_id = args.get(5).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let origin = event_string_arg(rt, args, 4)?;
+    let last_event_id = event_string_arg(rt, args, 5)?;
     let source = args.get(6).cloned().unwrap_or(JsVal::Null);
     let ports = args.get(7).cloned().unwrap_or(JsVal::Null);
     if let Some(id) = object(this)
