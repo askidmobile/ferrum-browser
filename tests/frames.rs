@@ -101,6 +101,40 @@ fn parent(html: String) -> (String, std::thread::JoinHandle<()>) {
 }
 
 #[test]
+fn a_frame_without_a_surface_keeps_running_without_repainting_the_parent() {
+    let (url, root) = parent(
+        r#"<!doctype html>
+        <iframe id="frame" style="display:none;border:0;width:120px;height:100px"
+          srcdoc="<body style='margin:0;background:#158b6e'><script>
+            onmessage = () => {document.body.style.backgroundColor='#db6421'; parent.postMessage('changed','*')};
+          </script>"></iframe>
+        <script>var f=document.getElementById('frame'), changed=false;
+        onmessage = e => {if (e.data==='changed') changed=true};</script>"#.to_owned(),
+    );
+    let mut page = Page::open(&url);
+    root.join().unwrap();
+    page.eval("f.contentWindow.postMessage('go','*')");
+    page.tick();
+    assert_eq!(page.eval("changed"), "true", "hidden child lost its tasks");
+    for style in [
+        "display:none",
+        "display:block;border:0;width:0;height:0",
+        "display:block;border:0;width:4500px;height:5px",
+    ] {
+        page.eval(&format!("f.setAttribute('style','{style}')"));
+        page.tick();
+        page.app.tick(&mut page.win);
+        assert!(!page.app.cur_tab().needs_repaint, "permanent repaint for {style}");
+    }
+    page.eval("f.setAttribute('style','display:block;border:0;width:120px;height:100px')");
+    page.tick();
+    let (x, y) = page.point(50., 40.);
+    let paint = &page.app.painter;
+    let pixel = paint.pixels[(y as usize) * (paint.width as usize) + (x as usize)] & 0xffffff;
+    assert_eq!(pixel, 0xdb6421, "showing the frame must paint its current document");
+}
+
+#[test]
 fn cross_origin_frame_has_its_own_pixels_input_messages_and_no_dom_access() {
     let (other, child) = server(1, |_| {
         response(
@@ -134,6 +168,7 @@ fn cross_origin_frame_has_its_own_pixels_input_messages_and_no_dom_access() {
     let mut p = Page::open(&base);
     root.join().unwrap();
     child.join().unwrap();
+    assert_eq!(p.app.cur_tab().embedded_tabs().count(), 0);
     assert_eq!(p.eval("ready && typeof privateValue==='undefined' && frame.contentDocument===null && !frame.contentWindow.document"),"true");
     assert_eq!(p.app.storage.history.len(), 1);
     let (x, y) = p.point(80., 75.);
@@ -259,5 +294,247 @@ fn sandboxed_handlers_and_javascript_urls_cannot_call_the_host() {
     let mut p = Page::open(&url);
     root.join().unwrap();
     p.click_and_type();
+    p.eval("requestAnimationFrame(()=>{const a=document.getElementById('frame').contentDocument.querySelector('a'); a.click(); a.dispatchEvent(new Event('click'))})");
+    p.tick();
     assert_eq!(p.eval("called"), "0");
+}
+
+#[test]
+fn same_origin_controls_dispatch_in_the_child_and_keep_live_node_identity() {
+    let (url, server) = server(3, |request| {
+        let html = match request.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html><iframe id="frame" src="/form"></iframe>
+            <script>
+            var audit=[], calls=0, element, doc, oldNodes;
+            function record(n){ calls+=n; return calls }
+            const frame=document.getElementById('frame');
+            frame.onload=()=>{
+              doc=frame.contentDocument;
+              element=doc.getElementById('entry');
+              element.focus();
+              audit.push(doc.defaultView===frame.contentWindow, doc.activeElement===element,
+                         document.activeElement===frame);
+              requestAnimationFrame(()=>{
+                for (let i=0;i<100;i++) {
+                  element.value='row '+i;
+                  element.dispatchEvent(new Event('change',{bubbles:true}));
+                  const ev=new KeyboardEvent('keypress',{key:'Enter',which:13,keyCode:13,bubbles:true,cancelable:true});
+                  if(element.dispatchEvent(ev) || !ev.defaultPrevented || ev.target!==element) audit.push('bad-event');
+                }
+                oldNodes=doc.querySelectorAll('button.row');
+                audit.push(oldNodes.length, element.value, doc.getElementById('changes').textContent);
+                requestAnimationFrame(()=>{
+                  const first=oldNodes[0], last=oldNodes[99];
+                  for (const button of oldNodes) button.click();
+                  audit.push(doc.querySelectorAll('.complete').length, first===doc.querySelector('button'),
+                    last===doc.querySelectorAll('.complete')[99], last.textContent, calls);
+                  for(let i=oldNodes.length-1;i>=0;--i) oldNodes[i].click();
+                  audit.push(doc.querySelectorAll('button').length, oldNodes.length, element===doc.querySelector('input'));
+                });
+              });
+            };
+            </script>"#,
+            "/form" => r#"<!doctype html><input id="entry"><span id="changes"></span><main></main>
+            <script>
+            const input=document.getElementById('entry');
+            let changes=0;
+            document.body.addEventListener('change',()=>document.getElementById('changes').textContent=String(++changes));
+            input.addEventListener('keypress',e=>{
+              if(!(e instanceof KeyboardEvent) || e.isTrusted || e.key!=='Enter' || e.which!==13 || e.keyCode!==13)return;
+              e.preventDefault();
+              const button=document.createElement('button');
+              button.className='row'; button.textContent=input.value; input.value='';
+              button.addEventListener('click',()=>{
+                if(button.className==='complete') button.remove();
+                else { button.className='complete'; parent.record(1); }
+              });
+              document.querySelector('main').appendChild(button);
+            });
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+    let mut p = Page::open(&url);
+    server.join().unwrap();
+    p.tick();
+    assert_eq!(p.app.cur_tab().embedded_tabs().count(), 1);
+    assert_eq!(
+        p.eval("audit.join('|')"),
+        "true|true|true|100||100|100|true|true|row 99|100|0|100|true"
+    );
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.eval("requestAnimationFrame(()=>{element.value='again';element.dispatchEvent(new Event('change',{bubbles:true}))})");
+    p.tick();
+    assert_eq!(
+        p.eval("[element===doc.getElementById('entry'),doc.getElementById('changes').textContent,oldNodes[99].textContent].join('|')"),
+        "true|101|row 99"
+    );
+}
+
+#[test]
+fn child_gc_keeps_a_detached_listener_reachable_only_through_a_parent_snapshot() {
+    let (base, server) = parent(
+        r#"<!doctype html>
+        <iframe id="frame" srcdoc="<button>old</button><script>
+          var calls=0;
+          document.querySelector('button').stamp=17;
+          document.querySelector('button').addEventListener('click',function(){calls+=this.stamp});
+          function discard(n) {
+            document.querySelector('button').remove();
+            const scratch=[];
+            for (let i=0;i&lt;n;i++) scratch.push({i});
+            return scratch.length;
+          }
+        </script>"></iframe>
+        <script>
+          var f=document.getElementById('frame'), old, audit=[];
+          f.onload=()=>{
+            old=f.contentDocument.querySelectorAll('button');
+            audit.push(f.contentWindow.discard(70000));
+            // No indexed lookup before the child has dropped its last reference.
+            old[0].click();
+            audit.push(f.contentWindow.calls,f.contentDocument.querySelectorAll('button').length);
+          };
+        </script>"#.to_owned(),
+    );
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    assert_eq!(p.eval("audit.join()"), "70000,17,0");
+    let child = p.app.cur_tab().embedded_tabs().next().unwrap();
+    assert!(child.js.as_ref().unwrap().gc_live_counts().0 < 30_000);
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.eval("requestAnimationFrame(()=>{old[0].click();audit.push(f.contentWindow.calls)})");
+    p.tick();
+    assert_eq!(p.eval("audit.join()"), "70000,17,0,34");
+}
+
+#[test]
+fn replaced_and_opaque_frames_do_not_reuse_live_references() {
+    let (base, server) = parent(r#"<!doctype html>
+      <iframe id="frame" srcdoc="&lt;button id='b'&gt;first&lt;/button&gt;&lt;script&gt;document.getElementById('b').onclick=()=>parent.record(1)&lt;/script&gt;"></iframe>
+      <script>
+        var calls=0, frame=document.getElementById('frame'), oldButton, oldWindow;
+        function record(value){calls+=value}
+        frame.onload=()=>{
+          if(!oldButton) {
+            oldWindow=frame.contentWindow;
+            oldButton=frame.contentDocument.getElementById('b');
+            oldButton.click();
+          }
+        };
+      </script>"#.into());
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    assert_eq!(p.eval("calls"), "1");
+    p.eval(r#"frame.srcdoc="<button id='b'>new</button><script>document.getElementById('b').onclick=()=>parent.record(5)</script>""#);
+    p.tick();
+    p.eval("requestAnimationFrame(()=>{ oldButton.click();frame.contentDocument.getElementById('b').click() })");
+    p.tick();
+    assert_eq!(
+        p.eval("[calls,oldButton.textContent,frame.contentDocument.getElementById('b').textContent].join()"),
+        "6,first,new"
+    );
+    p.eval("frame.setAttribute('sandbox','allow-scripts')");
+    p.tick();
+    assert_eq!(p.app.cur_tab().embedded_tabs().count(), 0);
+    assert_eq!(
+        p.eval("frame.contentDocument===null && !frame.contentWindow.document && !oldWindow.document && calls===6"),
+        "true"
+    );
+}
+
+#[test]
+fn child_window_functions_return_local_wrappers_and_expire_on_navigation() {
+    let (base, server) = server(3, |request| {
+        let html = match request.split_whitespace().nth(1).unwrap() {
+            "/" => r#"<!doctype html>
+            <iframe id="frame" src="/child"></iframe>
+            <script>
+              var f=document.getElementById('frame'), audit=[], saved, executed=0, count=0;
+              function watch(){count++}
+              f.onload=()=>{
+                if(saved) return;
+                const win=f.contentWindow, doc=f.contentDocument;
+                win.caption='child';
+                saved=win.make;
+                const result=saved({id:'created'});
+                audit.push(typeof saved, 'make' in win, saved===win.make,
+                  result===doc.querySelector('#created'), result.textContent);
+                result.stamp='keep';
+                result.addEventListener('click',watch);
+                result.click();
+                result.dispatchEvent(new Event('click'));
+                audit.push(count,win.executed,executed);
+                requestAnimationFrame(()=>{
+                  const range=doc.createRange();
+                  range.selectNodeContents(result.firstChild);
+                  audit.push(result.getBoundingClientRect().width>0,range.getClientRects()[0].width>0);
+                });
+              };
+            </script>"#,
+            "/child" => r#"<!doctype html><button onclick="window.executed++">before</button>
+            <script>
+              var executed=0;
+              function make(o) {
+                const b=document.querySelector('button');
+                b.id=o.id;
+                b.textContent=window.caption;
+                return b;
+              }
+            </script>"#,
+            _ => return response("204 No Content", "", ""),
+        };
+        response("200 OK", "Content-Type: text/html\r\n", html)
+    });
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    p.tick();
+    assert_eq!(
+        p.eval("audit.join('|')"),
+        "function|true|true|true|child|2|2|0|true|true"
+    );
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.eval("requestAnimationFrame(()=>{const b=f.contentDocument.querySelector('button'); b.dispatchEvent(new Event('click'));audit.push(b.stamp,count)})");
+    p.tick();
+    assert_eq!(p.eval("audit.slice(-2).join()"), "keep,3");
+    p.eval("f.srcdoc='<script>function make(){return 55}</script>'");
+    p.tick();
+    p.eval("requestAnimationFrame(()=>{try{saved({})}catch(e){audit.push(e.name)}audit.push(f.contentWindow.make())})");
+    p.tick();
+    assert_eq!(p.eval("audit.slice(-2).join()"), "SecurityError,55");
+}
+
+#[test]
+fn parent_listeners_observe_child_script_and_real_input_once() {
+    let (base, server) = parent(
+        r#"<!doctype html><iframe id="frame" style="width:320px;height:140px;border:0"
+           srcdoc="&lt;body style='margin:0'&gt;&lt;input style='width:160px;height:30px'&gt;
+           &lt;script&gt;
+             function ask() {
+               const ev = new CustomEvent('question', {detail:{n:7},bubbles:true,cancelable:true});
+               return document.querySelector('input').dispatchEvent(ev);
+             }
+           &lt;/script&gt;"></iframe>
+        <script>
+          var f=document.getElementById('frame'), audit=[];
+          f.onload=()=>{
+            const doc=f.contentDocument, field=doc.querySelector('input');
+            doc.addEventListener('question',e=>{
+              audit.push(e.target===field,e.currentTarget===doc,e.detail.n);
+              e.preventDefault();
+            });
+            doc.addEventListener('input',e=>audit.push(e.target.value,e.isTrusted));
+            audit.push(f.contentWindow.ask());
+            const local=new CustomEvent('question',{detail:{n:8},bubbles:true,cancelable:true});
+            audit.push(field.dispatchEvent(local));
+          };
+        </script>"#.into(),
+    );
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    assert_eq!(p.eval("audit.join()"), "true,true,7,false,true,true,8,false");
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.click_and_type();
+    assert_eq!(p.eval("audit.slice(8).join()"), "g,true");
 }

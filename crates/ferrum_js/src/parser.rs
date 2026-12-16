@@ -170,9 +170,10 @@ impl Parser {
         let span = self.source.get(from as usize..to as usize)?;
         // Nested arrows can capture arguments. Escaped identifiers,
         // templates and direct eval must not lose access to it either.
-        let needs_arguments = span.contains("arguments") || span.contains("eval") || span.contains("\\u");
-        let needs_target=span.contains("target") || span.contains("eval");
-        Some(FunctionSource { text: Arc::clone(&self.source), start: from, end: to, needs_arguments, needs_target })
+        let may_eval = span.contains("eval") || span.contains("\\u");
+        let needs_arguments = span.contains("arguments") || may_eval;
+        let needs_target = span.contains("target") || may_eval;
+        Some(FunctionSource { text: Arc::clone(&self.source), start: from, end: to, needs_arguments, needs_target, may_eval })
     }
 
     fn annotate(&self,source:&str,err:String)->String {
@@ -1018,6 +1019,8 @@ impl Parser {
                     let pat = if self.eat(&JsTok::Colon) {
                         self.parse_binding_pattern()?
                     } else if let PropKey::Static(ref name) = key {
+                        // A shorthand BindingProperty is an identifier in
+                        // the current context, including class static blocks.
                         if self.bad_name(name) {
                             return Err("SyntaxError: restricted binding name".into());
                         }
@@ -1297,6 +1300,7 @@ impl Parser {
         }
 
         let mut frames: Vec<AssignFrame> = Vec::new();
+        let mut rhs_cover = None;
         let mut acc = loop {
             // ES6 generator `yield expr` / `yield* expr`
             if self.in_generator && self.is_kw("yield") {
@@ -1391,6 +1395,7 @@ impl Parser {
                 {
                     let pat = self.assignment_pattern(&lhs, start)?;
                     self.cover_inits = cover;
+                    rhs_cover.get_or_insert(cover);
                     self.bump();
                     frames.push(AssignFrame::Destructure { pattern: pat });
                     continue;
@@ -1402,6 +1407,7 @@ impl Parser {
                 }
                 self.check_target(&lhs)?;
                 self.bump();
+                rhs_cover.get_or_insert(self.cover_inits);
                 frames.push(AssignFrame::Assign {
                     op: aop,
                     infer_name: self.tokens[start].tok != JsTok::LParen,
@@ -1413,6 +1419,12 @@ impl Parser {
             break lhs;
         };
 
+        // An assignment nested inside a pattern can supply a default, but
+        // its RHS is still an expression. Do not let an enclosing pattern
+        // legalize a malformed object literal in that initializer.
+        if rhs_cover.is_some_and(|before| before != self.cover_inits) {
+            return Err("SyntaxError: invalid object initializer".into());
+        }
         while let Some(frame) = frames.pop() {
             acc = match frame {
                 AssignFrame::Yield(delegate) => JsExpr::Yield(Box::new(acc), delegate),
@@ -1475,6 +1487,7 @@ impl Parser {
     }
 
     fn parse_binary_expr_meta(&mut self, min_prec: u8) -> Result<(JsExpr, bool), String> {
+        let mut nullish_chain = None;
         let (mut lhs, mut lhs_unary) = if matches!(self.peek(), JsTok::Private(_)) {
             (self.private_in(min_prec)?, false)
         } else {
@@ -1488,6 +1501,13 @@ impl Parser {
                 return Err(
                     "SyntaxError: unparenthesized unary expression on the left of **".into(),
                 );
+            }
+            if matches!(op, JsBinOp::Nullish | JsBinOp::And | JsBinOp::Or) {
+                let nullish = op == JsBinOp::Nullish;
+                if nullish_chain.is_some_and(|prev| prev != nullish) {
+                    return Err("SyntaxError: mixing ?? with && or || requires parentheses".into());
+                }
+                nullish_chain = Some(nullish);
             }
             self.bump();
             if right_assoc {
@@ -1518,7 +1538,9 @@ impl Parser {
                 lhs = acc;
                 lhs_unary = false;
             } else {
-                let rhs = self.parse_binary_expr_meta(prec + 1)?.0;
+                // The RHS of ?? is a BitwiseORExpression. Keep subsequent
+                // && / || in this loop so only parentheses reset the check.
+                let rhs = self.parse_binary_expr(if op == JsBinOp::Nullish { 4 } else { prec + 1 })?;
                 lhs = JsExpr::Binary(op, Box::new(lhs), Box::new(rhs));
                 lhs_unary = false;
             }
@@ -2027,8 +2049,17 @@ impl Parser {
             }
 
             let start = self.pos;
-            let is_async = if self.plain_keyword("async") && !self.tokens[self.pos+1].had_newline_before
-                && !matches!(self.peek_at(1), JsTok::Colon | JsTok::LParen | JsTok::Comma | JsTok::RBrace)
+            // A modifier can also be a method name or an identifier in
+            // a shorthand property, including a destructuring default.
+            let modifier = |p: &Self, name: &str| {
+                p.plain_keyword(name)
+                    && !matches!(
+                        p.peek_at(1),
+                        JsTok::Colon | JsTok::LParen | JsTok::Comma | JsTok::RBrace | JsTok::Eq
+                    )
+            };
+            let is_async = if modifier(self, "async")
+                && !self.tokens[self.pos + 1].had_newline_before
             {
                 self.bump();
                 true
@@ -2036,14 +2067,10 @@ impl Parser {
                 false
             };
 
-            let kind = if self.plain_keyword("get")
-                && !matches!(self.peek_at(1), JsTok::Colon | JsTok::LParen | JsTok::Comma | JsTok::RBrace)
-            {
+            let kind = if modifier(self, "get") {
                 self.bump();
                 MethodKind::Getter
-            } else if self.plain_keyword("set")
-                && !matches!(self.peek_at(1), JsTok::Colon | JsTok::LParen | JsTok::Comma | JsTok::RBrace)
-            {
+            } else if modifier(self, "set") {
                 self.bump();
                 MethodKind::Setter
             } else {
@@ -2051,6 +2078,13 @@ impl Parser {
             };
 
             let is_generator = self.eat(&JsTok::Star);
+            if (is_async || is_generator) && kind != MethodKind::Method {
+                return Err("SyntaxError: invalid accessor modifier".into());
+            }
+            // A shorthand property needs an IdentifierReference. Numeric
+            // and quoted names are valid only as keys of explicit fields
+            // or methods, even if their string values resemble identifiers.
+            let identifier = matches!(self.peek(), JsTok::Ident(_));
             let key = if self.eat(&JsTok::LBracket) {
                 let ce = self.parse_assign_expr()?;
                 self.expect(&JsTok::RBracket)?;
@@ -2092,11 +2126,16 @@ impl Parser {
                     val: fn_expr,
                     kind,
                 });
+            } else if is_async || is_generator || kind != MethodKind::Method {
+                return Err("SyntaxError: expected a method parameter list".into());
             } else if self.eat(&JsTok::Colon) {
                 let val = self.parse_assign_expr()?;
                 if matches!(&key, PropKey::Static(s) if s == "__proto__") {
                     if props.iter().any(|p| matches!(p, PropDef::Prototype(_))) {
-                        return Err("Duplicate __proto__ property".into());
+                        // Assignment patterns may read __proto__ repeatedly.
+                        // As for shorthand defaults, defer this early error
+                        // until we know whether the object is a pattern.
+                        self.cover_inits += 1;
                     }
                     props.push(PropDef::Prototype(val));
                 } else {
@@ -2107,17 +2146,22 @@ impl Parser {
                     });
                 }
             } else if let PropKey::Static(shorthand) = key {
-                if Self::reserved_word(&shorthand)
+                if !identifier
                     || (self.bad_name(&shorthand)
-                        && !matches!(shorthand.as_str(), "eval" | "arguments"))
+                        && !matches!(shorthand.as_str(), "arguments" | "eval"))
                 {
-                    return Err("SyntaxError: invalid shorthand property".into());
+                    return Err("SyntaxError: invalid shorthand identifier".into());
                 }
                 if self.home==Home::Initializer && shorthand=="arguments"{return Err("SyntaxError: arguments in class initializer".into())}
                 let ident=JsExpr::Ident(shorthand.clone());
                 let val=if self.eat(&JsTok::Eq){
                     self.cover_inits+=1;
-                    JsExpr::Assign{op:JsAssignOp::Assign,infer_name:true,target:Box::new(ident),value:Box::new(self.parse_assign_expr()?)}
+                    let before = self.cover_inits;
+                    let init = self.parse_assign_expr()?;
+                    if self.cover_inits != before {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
+                    JsExpr::Assign{op:JsAssignOp::Assign,infer_name:true,target:Box::new(ident),value:Box::new(init)}
                 }else{ident};
                 props.push(PropDef::KeyVal {
                     key: PropKey::Static(shorthand),

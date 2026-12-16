@@ -14,6 +14,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 
+mod frame_trace;
+
 type HWND = *mut c_void;
 type HDC = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -869,6 +871,7 @@ struct Win32State {
     cursor: CursorIcon,
     events: Vec<WindowEvent>,
     d3d11: Option<D3d11Presenter>,
+    trace: Option<frame_trace::FrameTrace>,
     dib: Option<DibBackbuffer>,
     wake: Arc<WakeInner>,
     high_surrogate: Option<u16>,
@@ -897,6 +900,7 @@ pub struct Win32Window {
     restore: Option<(isize, WindowPlacement)>,
     hwnd: HWND,
     state: Box<Win32State>,
+    frame_timer: Option<crate::deadline::Timer>,
 }
 
 impl Win32Window {
@@ -991,6 +995,7 @@ impl Win32Window {
                 cursor: CursorIcon::Default,
                 events: Vec::with_capacity(64),
                 d3d11,
+                trace: frame_trace::FrameTrace::open(),
                 dib: None,
                 wake,
                 high_surrogate: None,
@@ -1004,7 +1009,7 @@ impl Win32Window {
             let state_ptr: *mut Win32State = &mut *state;
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-            Ok(Self { hwnd, state, restore: None })
+            Ok(Self { hwnd, state, restore: None, frame_timer: crate::deadline::Timer::new() })
         }
     }
 
@@ -1020,11 +1025,27 @@ impl Win32Window {
     }
 
     pub fn wait_events_timeout(&mut self, timeout_ms: u32) -> Vec<WindowEvent> {
-        if self.state.events.is_empty() && timeout_ms > 0 {
+        self.wait_events_for(std::time::Duration::from_millis(timeout_ms.into()))
+    }
+
+    pub fn wait_events_for(&mut self, duration: std::time::Duration) -> Vec<WindowEvent> {
+        if self.state.events.is_empty() && !duration.is_zero() {
+            let timeout_ms = duration.as_nanos().div_ceil(1_000_000).min(u32::MAX as u128) as u32;
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, 0) == 0 {
-                    let _ = MsgWaitForMultipleObjects(0, null(), 0, timeout_ms, QS_ALLINPUT);
+                    // The normal message timeout can round to a whole system
+                    // tick. Wait on the frame deadline and input together.
+                    if timeout_ms <= 20
+                        && let Some(timer) = &self.frame_timer
+                        && let Some(handle) = timer.arm(duration)
+                    {
+                        if MsgWaitForMultipleObjects(1, &handle, 0, timeout_ms + 16, QS_ALLINPUT) != 0 {
+                            timer.cancel();
+                        }
+                    } else {
+                        let _ = MsgWaitForMultipleObjects(0, null(), 0, timeout_ms, QS_ALLINPUT);
+                    }
                 }
             }
         }
@@ -1039,6 +1060,10 @@ impl Win32Window {
 
     pub fn supports_gpu_video_overlay(&self) -> bool {
         self.state.d3d11.is_some()
+    }
+
+    pub fn submitted_video(&self) -> Option<u64> {
+        self.state.d3d11.as_ref()?.submitted_video()
     }
 
     pub fn present(&mut self, pixels_bgra: &[u32], width: u32, height: u32) {
@@ -1077,6 +1102,9 @@ impl Win32Window {
                 .unwrap()
                 .present_with_video(pixels_bgra, width, height, y0, y1, video);
             if status == PresentStatus::Ok {
+                if let Some(trace) = &mut self.state.trace {
+                    trace.present("ui", video);
+                }
                 return;
             }
             // Device removed/reset: drop old D3D11 resources and attempt one clean recreate.
@@ -1086,12 +1114,18 @@ impl Win32Window {
                     == PresentStatus::Ok
                 {
                     self.state.d3d11 = Some(fresh);
+                    if let Some(trace) = &mut self.state.trace {
+                        trace.present("ui", video);
+                    }
                     return;
                 }
             }
         }
 
         self.present_gdi_rows(pixels_bgra, width, height, y0, y1);
+        if let Some(trace) = &mut self.state.trace {
+            trace.present("gdi", None);
+        }
     }
 
     /// Fast-path video-only presentation updating ONLY the D3D11 NV12 textures.
@@ -1100,7 +1134,12 @@ impl Win32Window {
             return false;
         };
         match gpu.present_video_only(video) {
-            Ok(presented) => presented,
+            Ok(presented) => {
+                if presented && let Some(trace) = &mut self.state.trace {
+                    trace.present("video", Some(video));
+                }
+                presented
+            }
             Err(PresentStatus::DeviceLost) => {
                 self.state.d3d11 = None;
                 let (w, h) = (self.state.width.max(1), self.state.height.max(1));

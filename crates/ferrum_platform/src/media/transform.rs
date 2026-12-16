@@ -2,7 +2,7 @@
 //! resolver or pluggable third-party filter graph. Only the explicitly
 //! selected OS decoder classes and approved video extensions are used.
 use super::{Codec, Configuration, Format, Sample, com::*, dxva::{DxvaContext, MF_SA_D3D11_AWARE}};
-use std::{ptr, sync::OnceLock};
+use std::{cell::RefCell, ptr, rc::Rc, sync::OnceLock};
 
 // Public GUIDs in Windows SDK mfapi.h, mftransform.h and wmcodecdsp.h.
 const MAJOR_TYPE: Guid = guid(0x48eba18e_f8c9_4687_bf11_0a74c9f96a8f);
@@ -215,6 +215,23 @@ impl Platform {
         a.guid(&SUBTYPE, sub)?;
         Ok(a)
     }
+    fn video_input(&self, cfg: &Configuration) -> Res<Attributes> {
+        let Configuration::Video { codec, width, height, fps_num, fps_den } = cfg else {
+            return Err("Expected video configuration".into());
+        };
+        let sub = match codec {
+            Codec::H264 => H264,
+            Codec::Vp9 => VP9,
+            Codec::Av1 => AV1,
+            _ => return Err("Invalid video codec".into()),
+        };
+        let input = self.media_type(&VIDEO, &sub)?;
+        input.pair(&FRAME_SIZE, *width, *height)?;
+        input.pair(&FRAME_RATE, *fps_num, *fps_den)?;
+        input.pair(&PIXEL_ASPECT_RATIO, 1, 1)?;
+        input.uint(&INTERLACE_MODE, 7)?; // MFVideoInterlace_MixedInterlaceOrProgressive
+        Ok(input)
+    }
     fn sample(&self, size: usize, alignment: u32, data: Option<&[u8]>) -> Res<Attributes> {
         if !(1..=MAX_OUTPUT).contains(&size)
             || alignment > 65536
@@ -390,7 +407,7 @@ pub struct Decoder {
     // Fields drop in declaration order. Release the transform before the D3D11
     // DXVA context, and release both before MFShutdown / CoUninitialize.
     transform: Com,
-    dxva: Option<DxvaContext>,
+    dxva: Option<Rc<RefCell<DxvaContext>>>,
     _activation: Option<Activation>,
     platform: Platform,
     input: Configuration,
@@ -402,6 +419,15 @@ pub struct Decoder {
     fallback_pts: i64,
 }
 impl Decoder {
+    // For standard-definition AVC the D3D video surfaces must be copied
+    // straight back to CPU memory for cross-process presentation. The software
+    // MFT avoids that readback and surface-pool allocation at each ABR switch.
+    fn prefer_software(cfg: &Configuration) -> bool {
+        matches!(cfg, Configuration::Video {
+            codec: Codec::H264, width, height, fps_num, fps_den
+        } if u64::from(*width) * u64::from(*height) <= 854 * 480
+            && u64::from(*fps_num) <= 60 * u64::from(*fps_den))
+    }
     pub fn supports(codec: Codec) -> bool {
         static H: OnceLock<bool> = OnceLock::new();
         static V: OnceLock<bool> = OnceLock::new();
@@ -441,7 +467,7 @@ impl Decoder {
             // A UI thread may already be in the STA, probe in a fresh MTA.
             std::thread::Builder::new()
                 .name("codec-probe".into())
-                .spawn(move || Self::open_inner(&config, false).is_ok())
+                .spawn(move || Self::open_inner(&config, false, None).is_ok())
                 .is_ok_and(|j| j.join().unwrap_or(false))
         })
     }
@@ -449,14 +475,49 @@ impl Decoder {
         self.dxva.is_some()
     }
     pub fn open(cfg: &Configuration) -> Res<Self> {
-        if matches!(cfg, Configuration::Video { .. }) {
-            if let Ok(hw) = Self::open_inner(cfg, true) {
-                return Ok(hw);
-            }
-        }
-        Self::open_inner(cfg, false)
+        Self::open_after(cfg, None)
     }
-    fn open_inner(cfg: &Configuration, allow_hw: bool) -> Res<Self> {
+    /// After draining a representation (or seeking), try renegotiating a
+    /// same-codec video stream in place. Otherwise reuse the DXGI manager
+    /// when creating the replacement. No context crosses a thread boundary.
+    pub fn open_after(cfg: &Configuration, mut previous: Option<Self>) -> Res<Self> {
+        cfg.validate()?;
+        let software = Self::prefer_software(cfg);
+        if let Some(decoder) = &mut previous
+            && matches!(cfg, Configuration::Video { .. })
+            && decoder.input.codec() == cfg.codec()
+            && Self::prefer_software(&decoder.input) == software
+            && decoder.change_video_format(cfg).is_ok()
+        {
+            return Ok(previous.unwrap());
+        }
+        if software && let Ok(sw) = Self::open_inner(cfg, false, None) {
+            return Ok(sw);
+        }
+        if matches!(cfg, Configuration::Video { .. })
+            && let Ok(hw) = Self::open_inner(cfg, true, previous.as_ref())
+        {
+            return Ok(hw);
+        }
+        Self::open_inner(cfg, false, None)
+    }
+    fn change_video_format(&mut self, cfg: &Configuration) -> Res<()> {
+        let input = self.platform.video_input(cfg)?;
+        self.message(0)?; // MFT_MESSAGE_COMMAND_FLUSH
+        // SAFETY: SetInputType for the same video decoder, after drain/flush.
+        check(
+            unsafe { invoke!(self.transform,15,u32=>0,Raw=>input.0.raw(),u32=>0) },
+            "SetInputType",
+        )?;
+        self.input = cfg.clone();
+        self.choose_output()?;
+        self.message(0x10000003)?; // MFT_MESSAGE_NOTIFY_START_OF_STREAM
+        self.draining = false;
+        self.discontinuity = true;
+        self.fallback_pts = 0;
+        Ok(())
+    }
+    fn open_inner(cfg: &Configuration, allow_hw: bool, previous: Option<&Self>) -> Res<Self> {
         cfg.validate()?;
         let platform = Platform::start()?;
         let sub = match cfg.codec() {
@@ -485,14 +546,17 @@ impl Decoder {
                 d3d11_aware = a.get(&MF_SA_D3D11_AWARE) == Some(1);
             }
             if allow_hw && d3d11_aware {
-                if let Ok(ctx) = DxvaContext::create() {
+                let ctx = previous
+                    .and_then(|decoder| decoder.dxva.clone())
+                    .or_else(|| DxvaContext::create().ok().map(|c| Rc::new(RefCell::new(c))));
+                if let Some(ctx) = ctx {
                     // SAFETY: IMFTransform::ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, IMFDXGIDeviceManager*).
                     let hr = unsafe {
                         invoke!(
                             transform,
                             23,
                             u32 => MFT_MESSAGE_SET_D3D_MANAGER,
-                            usize => ctx.manager_raw() as usize
+                            usize => ctx.borrow().manager_raw() as usize
                         )
                     };
                     if hr >= 0 {
@@ -510,20 +574,7 @@ impl Decoder {
             Ok(t)
         };
         let input = match cfg {
-            Configuration::Video {
-                codec: _,
-                width,
-                height,
-                fps_num,
-                fps_den,
-            } => {
-                let t = platform.media_type(&VIDEO, &sub)?;
-                t.pair(&FRAME_SIZE, *width, *height)?;
-                t.pair(&FRAME_RATE, *fps_num, *fps_den)?;
-                t.pair(&PIXEL_ASPECT_RATIO, 1, 1)?;
-                t.uint(&INTERLACE_MODE, 7)?; // MFVideoInterlace_MixedInterlaceOrProgressive
-                t
-            }
+            Configuration::Video { .. } => platform.video_input(cfg)?,
             Configuration::Aac {
                 rate,
                 channels,
@@ -788,8 +839,8 @@ impl Decoder {
                 }
             }
             let mut format = self.format.ok_or("Missing output media type")?;
-            let read_dxva = if let Some(dxva) = &mut self.dxva {
-                dxva.read_nv12_sample(&sample.0, &mut format, reuse)?
+            let read_dxva = if let Some(dxva) = &self.dxva {
+                dxva.borrow_mut().read_nv12_sample(&sample.0, &mut format, reuse)?
             } else {
                 false
             };

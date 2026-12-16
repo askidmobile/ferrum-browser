@@ -1186,6 +1186,100 @@ pub fn closest(doc: &Document, node: NodeId, selector: &str) -> Result<Option<No
     InteractionState::default().closest(doc, node, selector)
 }
 
+/// Parsed DOM selector. Reuse the syntax across calls while supplying the
+/// current document, query root and interaction state for every match.
+pub struct DomQuery {
+    list: Vec<ComplexSelector>,
+    direct_children: bool,
+    stateful: bool,
+}
+
+impl DomQuery {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let list = parse_selector_list(text)?;
+        let direct_children = scope_direct_children(&list);
+        // Conservative by design. A nested :is(), :has() or :not() can
+        // contain dynamic tests such as :checked, :focus and :hover.
+        let stateful = list.iter().flat_map(|s| &s.parts).any(|part| {
+            part.pseudos.iter().any(|p| !matches!(p, PseudoClass::Scope))
+        });
+        Ok(Self { list, direct_children, stateful })
+    }
+
+    pub fn depends_on_state(&self) -> bool {
+        self.stateful
+    }
+
+    pub fn simple_id(&self) -> Option<&str> {
+        let [selector] = self.list.as_slice() else { return None };
+        let [part] = selector.parts.as_slice() else { return None };
+        if selector.pseudo_element.is_some() || part.tag.is_some()
+            || !part.classes.is_empty() || !part.attrs.is_empty() || !part.pseudos.is_empty()
+        {
+            return None;
+        }
+        part.id.as_deref()
+    }
+
+    fn visit(
+        &self,
+        doc: &Document,
+        root: NodeId,
+        state: &InteractionState,
+        mut stop: impl FnMut(NodeId) -> bool,
+    ) {
+        let scope = query_scope(doc, root);
+        let visit = |id| {
+            doc.as_element(id).is_some()
+                && query_matches(doc, scope, id, &self.list, state)
+                && stop(id)
+        };
+        if self.direct_children {
+            // For document.querySelector(":scope > body"), :scope is
+            // the document element, one level below the Document node.
+            if let Some(parent) = scope.query {
+                doc.child_ids(parent).any(visit);
+            }
+        } else {
+            doc.descendant_ids(root).any(visit);
+        }
+    }
+
+    pub fn first(&self, doc: &Document, root: NodeId, state: &InteractionState) -> Option<NodeId> {
+        let mut first = None;
+        self.visit(doc, root, state, |id| {
+            first = Some(id);
+            true
+        });
+        first
+    }
+
+    pub fn all(&self, doc: &Document, root: NodeId, state: &InteractionState) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.visit(doc, root, state, |id| {
+            out.push(id);
+            false
+        });
+        out
+    }
+
+    pub fn matches(&self, doc: &Document, node: NodeId, state: &InteractionState) -> bool {
+        query_matches(doc, query_scope(doc, node), node, &self.list, state)
+    }
+
+    pub fn closest(&self, doc: &Document, node: NodeId, state: &InteractionState) -> Option<NodeId> {
+        let scope = query_scope(doc, node);
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            if doc.as_element(id).is_some() && query_matches(doc, scope, id, &self.list, state) {
+                return Some(id);
+            }
+            cur = doc.nodes[id.0].parent;
+        }
+        None
+    }
+}
+
 impl InteractionState {
     pub fn query_selector(
         &self,
@@ -1193,22 +1287,7 @@ impl InteractionState {
         root: NodeId,
         selector_str: &str,
     ) -> Result<Option<NodeId>, String> {
-        let list = parse_selector_list(selector_str)?;
-        let scope = query_scope(doc, root);
-        if scope_direct_children(&list) {
-            for id in doc.child_ids(root) {
-                if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
-                    return Ok(Some(id));
-                }
-            }
-            return Ok(None);
-        }
-        for id in doc.descendant_ids(root) {
-            if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
+        Ok(DomQuery::parse(selector_str)?.first(doc, root, self))
     }
 
     pub fn query_selector_all(
@@ -1217,23 +1296,7 @@ impl InteractionState {
         root: NodeId,
         selector_str: &str,
     ) -> Result<Vec<NodeId>, String> {
-        let list = parse_selector_list(selector_str)?;
-        let mut out = Vec::new();
-        let scope = query_scope(doc, root);
-        if scope_direct_children(&list) {
-            for id in doc.child_ids(root) {
-                if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
-                    out.push(id);
-                }
-            }
-            return Ok(out);
-        }
-        for id in doc.descendant_ids(root) {
-            if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
-                out.push(id);
-            }
-        }
-        Ok(out)
+        Ok(DomQuery::parse(selector_str)?.all(doc, root, self))
     }
 
     pub fn element_matches_selector(
@@ -1242,14 +1305,7 @@ impl InteractionState {
         node: NodeId,
         selector_str: &str,
     ) -> Result<bool, String> {
-        let list = parse_selector_list(selector_str)?;
-        Ok(query_matches(
-            doc,
-            query_scope(doc, node),
-            node,
-            &list,
-            self,
-        ))
+        Ok(DomQuery::parse(selector_str)?.matches(doc, node, self))
     }
 
     pub fn closest(
@@ -1258,15 +1314,6 @@ impl InteractionState {
         node: NodeId,
         selector: &str,
     ) -> Result<Option<NodeId>, String> {
-        let list = parse_selector_list(selector)?;
-        let scope = query_scope(doc, node);
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            if doc.as_element(id).is_some() && query_matches(doc, scope, id, &list, self) {
-                return Ok(Some(id));
-            }
-            cur = doc.nodes[id.0].parent;
-        }
-        Ok(None)
+        Ok(DomQuery::parse(selector)?.closest(doc, node, self))
     }
 }

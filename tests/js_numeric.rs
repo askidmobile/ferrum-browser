@@ -350,6 +350,99 @@ fn hot_numeric_loops_keep_the_last_value_and_global_bindings() {
 }
 
 #[test]
+fn string_code_units_are_read_in_hot_loops_without_losing_surrogates() {
+    let mut rt = page();
+    let code = ferrum_js::parser::parse_script(
+        r#"
+        function read(text) {
+            let sum=0;
+            for (let i=0; i<text.length; ++i) sum+=text.charCodeAt(i);
+            return sum;
+        }
+        let text="AЖ\ud83d\ude80\ud800Béx", sum=0;
+        for (let i=0; i<2048; i++) sum+=text.charCodeAt(i&7);
+        let source='aA09'.repeat(256), bytes=new Uint8Array(source.length);
+        for (let i=0; i<source.length; ++i) bytes[i]=source.charCodeAt(i);
+        [sum,read(source),read("ёж".repeat(512)), bytes[1000],bytes[1023]].join()
+        "#,
+    )
+    .unwrap();
+    let result = rt.eval_parsed(&code, 12_000).unwrap();
+    assert_eq!(rt.val_to_string(&result), "43300608,68352,1117696,97,57");
+}
+
+#[test]
+fn optimized_string_reads_respect_replaced_methods_and_index_coercion() {
+    assert_eq!(
+        result(
+            r#"
+            function read(s){let sum=0;for(let i=0;i<s.length;i++)sum+=s.charCodeAt(i);return sum}
+            let s="x".repeat(64), first=read(s), calls=0;
+            let partial=0, invalid=0, extra=0, count=0;
+            for(let i=0; i<64; i++) partial+=s.charCodeAt(i+0.5);
+            for(let i=0; i<65; i++){count++;invalid+=s.charCodeAt(i)}
+            for(let i=0; i<64; i++) s.charCodeAt(i, extra++);
+            String.prototype.charCodeAt=function(i){calls++;return i};
+            let replaced=read(s);
+            let getters=0;
+            Object.defineProperty(String.prototype,'charCodeAt',{get(){getters++;return function(){return 3}}});
+            [first,partial,count,Number.isNaN(invalid),extra,replaced,calls,read(s),getters].join()
+            "#
+        ),
+        "7680,7680,65,true,64,2016,64,192,64"
+    );
+}
+
+#[test]
+fn character_loops_commit_only_completed_iterations_and_keep_prior_values() {
+    let mut rt = page();
+    let program = ferrum_js::parser::parse_script(r#"
+        function key(alphabet,n){
+            let text='';
+            for(let i=0;i<n;i++) text+=alphabet.charAt((i+1)&7);
+            return text;
+        }
+        var out='abcdefghijklmnop', old=out, source="AЖ\ud83d\ude80\ud800Béx";
+        for(var i=0;i<1024;i++){ out=out+source[i&7]; }
+        let bytes=new Uint16Array(4096);
+        for(let i=0;i<bytes.length;i++)bytes[i]=0xd800+(i&2047);
+        let converted='';
+        for(let i=0;i<bytes.length;i++)converted+=String.fromCharCode(bytes[i]);
+        let text=key(source,2048);
+        [out===old+source.repeat(128),old,window.out===out,text.length,text.charCodeAt(3),
+         converted.length,converted.charCodeAt(4095)].join()
+    "#).unwrap();
+    let result = rt.eval_parsed(&program, 24_000).unwrap();
+    assert_eq!(rt.val_to_string(&result), "true,abcdefghijklmnop,true,2048,55296,4096,57343");
+}
+
+#[test]
+fn character_loops_bail_out_for_observable_properties_and_changing_lengths() {
+    assert_eq!(result(r#"
+        function read(src,n) { let s='';for(let i=0;i<n;i++)s+=src.charAt(i);return s; }
+        let letters='ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+        let first=read(letters,30), boxed='';
+        for(let i=0;i<29;i++) boxed+=letters[i];
+        let s=''; for(let i=0;s.length<32;i++) s+=letters.charAt(i&7);
+        let t='0123456789abcdef'; for(let i=0;i<64;i++)t+=t.charAt(i);
+        let count=0, charCalls=0;
+        Object.defineProperty(String.prototype,'charAt',{get(){
+            count++;return function(i){charCalls++;return i&1?'y':'x'}
+        }});
+        let replaced=read(letters,70);
+        let fromCalls=0, again='';
+        String.fromCharCode=function(n){fromCalls++;return '!'};
+        for(let i=0;i<70;i++)again+=String.fromCharCode(i);
+        [first===letters,boxed===letters+'undefined'.repeat(3),s==='ABCDEFGH'.repeat(4),
+         t==='0123456789abcdef'.repeat(5),replaced==='xy'.repeat(35),
+         count,charCalls,fromCalls,again.length].join()
+    "#), "true,true,true,true,true,70,70,70,70");
+    assert_eq!(result(r#"
+        let text='', source='A'.repeat(100);for(let i=0;i<100;i++) text+=source.charAt(i)
+    "#), "A".repeat(100));
+}
+
+#[test]
 fn bytecode_compiles_many_iterations_with_bounded_fuel() {
     let mut rt = page();
     let program = ferrum_js::parser::parse_script(

@@ -2,11 +2,40 @@
 //! after parsing. The script thread publishes a new index, while an
 //! in-progress decode retains the previous view until its next poll.
 use crate::*;
-use std::{collections::BTreeMap, sync::Mutex, thread::Thread};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}},
+    thread::Thread,
+};
 const ADDRESS_SPACE: u64 = 1 << 48;
 pub const MAX_BUFFER_BYTES: usize = 96 * 1024 * 1024;
 pub const MAX_APPEND: usize = 32 * 1024 * 1024;
 pub type Ranges = Vec<(i64, i64)>;
+
+/// Bounded range display for diagnostics. Include both the first and last
+/// intervals on highly fragmented timelines. Units are microseconds.
+pub struct TraceRanges<'a>(pub &'a [(i64, i64)]);
+impl std::fmt::Display for TraceRanges<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.is_empty() {
+            return f.write_str("empty");
+        }
+        for (i, &(a, b)) in self.0.iter().take(4).enumerate() {
+            if i != 0 { f.write_str(",")?; }
+            write!(f, "{a}:{b}")?;
+        }
+        if self.0.len() > 4 && let Some(&(a, b)) = self.0.last() {
+            write!(f, ",..,{a}:{b}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Forward distance to the first playable sample, or -1 for an empty tail.
+pub fn gap_at(ranges: &[(i64, i64)], position: i64) -> i64 {
+    let index = ranges.partition_point(|&(_, end)| end <= position);
+    ranges.get(index).map_or(-1, |&(start, _)| (start - position).max(0))
+}
 
 pub(crate) struct Unit {
     pub movie: Movie,
@@ -140,8 +169,12 @@ impl Storage {
         for t in &mut self.movie.tracks {
             t.duration = t.frames.iter().map(Frame::end).max().unwrap_or(0);
             self.movie.duration = self.movie.duration.max(t.duration);
+            let mut span = 0..0;
             for f in &t.frames {
-                if let Some((&base, _)) = self.bytes.range(..=f.offset).next_back() {
+                if !span.contains(&f.offset)
+                    && let Some((&base, bytes)) = self.bytes.range(..=f.offset).next_back()
+                {
+                    span = base..base + bytes.len() as u64;
                     keep.insert(base);
                 }
             }
@@ -155,12 +188,20 @@ pub struct Buffer {
     need_key: bool,
     kind: MediaType,
     storage: Storage,
+    revision: u64,
+    cached_ranges: OnceLock<Ranges>,
     next: u64,
     pub timestamp_offset: i64,
     pub window: (i64, i64),
     pub sequence: bool,
     sequence_start: Option<i64>,
     pub updating: bool,
+}
+// Unique across buffers: removeSourceBuffer + a new buffer can reuse a list
+// index, timestamps and offsets, but not the previously published timeline.
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) {
     let video = t.is_video();
@@ -177,6 +218,36 @@ fn remove_frames(t: &mut Track, start: i64, end: i64, dependencies: bool) {
         }
     });
 }
+
+/// A retry may cover a GOP the decoder is currently reading. Preserve its
+/// packet offsets only when both the coded data and the timeline are equal.
+/// Comparing the full unit also distinguishes equal-length ABR replacements.
+fn identical_samples(
+    existing: &[Frame],
+    incoming: &[Frame],
+    packets: &BTreeMap<u64, Arc<[u8]>>,
+    base: u64,
+    data: &[u8],
+) -> bool {
+    let Some(old) = existing.get(..incoming.len()) else {
+        return false;
+    };
+    let Some((a, b)) = old.first().zip(incoming.first()) else {
+        return false;
+    };
+    let Some(origin) = a.offset.checked_sub(b.offset - base) else {
+        return false;
+    };
+    old.iter().zip(incoming).all(|(a, b)| {
+        a.offset.checked_sub(origin) == Some(b.offset - base)
+            && a.pts == b.pts
+            && a.duration == b.duration
+            && a.description == b.description
+            && a.size == b.size
+            && a.key == b.key
+    }) && packets.get(&origin).is_some_and(|old| old.as_ref() == data)
+}
+
 impl Buffer {
     pub fn new(kind: &MediaType) -> Res<Self> {
         Ok(Self {
@@ -185,6 +256,8 @@ impl Buffer {
             need_key: true,
             kind: kind.clone(),
             storage: Storage::default(),
+            revision: next_revision(),
+            cached_ranges: OnceLock::new(),
             next: 0,
             timestamp_offset: 0,
             window: (0, i64::MAX),
@@ -224,7 +297,37 @@ impl Buffer {
         self.pending() + self.storage.len()
     }
     pub fn ranges(&self) -> Ranges {
-        ranges(&self.storage.movie, false)
+        self.ranges_for_state(false)
+    }
+    /// Log only byte counts and presentation intervals, never media bytes.
+    pub fn trace_tracks(&self, context: std::fmt::Arguments<'_>, position: i64) {
+        let tracks = &self.storage.movie.tracks;
+        for track in tracks {
+            let ranges = if tracks.len() == 1 { self.ranges() } else { track_ranges(track) };
+            let largest = ranges.windows(2).map(|w| w[1].0 - w[0].1).max().unwrap_or(0);
+            trace(format_args!(
+                "event=mse_track {context} kind={} rev={} frames={} ranges={} count={} gap_us={} largest_gap_us={} end_us={}",
+                if track.is_video() { "video" } else { "audio" }, self.revision,
+                track.frames.len(), TraceRanges(&ranges), ranges.len(), gap_at(&ranges, position),
+                largest, track.duration,
+            ));
+        }
+    }
+    pub fn ranges_for_state(&self, ended: bool) -> Ranges {
+        // An initialized track with no samples participates in the intersection.
+        if self.schema.tracks.is_some_and(|(v, a)| self.storage.movie.tracks.len() < v + a) {
+            return Vec::new();
+        }
+        if ended {
+            return ranges(&self.storage.movie, true);
+        }
+        self.cached_ranges
+            .get_or_init(|| ranges(&self.storage.movie, false))
+            .clone()
+    }
+    fn timeline_changed(&mut self) {
+        self.revision = next_revision();
+        self.cached_ranges.take();
     }
     pub fn duration(&self) -> i64 {
         self.storage.movie.duration
@@ -242,11 +345,23 @@ impl Buffer {
         self.timestamp_offset = us;
         self.sequence_start = Some(us);
     }
+    pub fn set_sequence_mode(&mut self, enabled: bool) {
+        self.sequence = enabled;
+        // Setting mode establishes a group start. The public offset
+        // changes only when the first coded frames give it a timestamp.
+        self.sequence_start = enabled.then_some(self.duration());
+    }
     pub fn remove(&mut self, start: i64, end: i64) {
+        let mut removed = false;
         for t in &mut self.storage.movie.tracks {
+            let before = t.frames.len();
             remove_frames(t, start, end, true);
+            removed |= before != t.frames.len();
         }
-        self.storage.trim();
+        if removed {
+            self.storage.trim();
+            self.timeline_changed();
+        }
     }
     pub fn append(&mut self, data: &[u8]) -> Res<()> {
         if data.len() > MAX_APPEND || self.bytes() + data.len() > MAX_BUFFER_BYTES {
@@ -258,10 +373,14 @@ impl Buffer {
             Parser::Webm(p) => p.append(data, &mut schema, &self.kind)?,
         };
         if units.is_empty() {
+            if self.schema.tracks != schema.tracks {
+                self.timeline_changed();
+            }
             self.schema = schema;
             return Ok(());
         }
         let mut need_key = self.need_key;
+        let mut changed = self.schema.tracks != schema.tracks;
         let mut result = self.storage.clone();
         let mut next = self.next;
         let mut offset = self.timestamp_offset;
@@ -275,6 +394,7 @@ impl Buffer {
         for unit in units {
             need_key |= unit.new_init;
             let base = next;
+            let mut retained = false;
             next = base
                 .checked_add(unit.bytes.len() as u64)
                 .filter(|&p| p < ADDRESS_SPACE)
@@ -368,6 +488,9 @@ impl Buffer {
                 }
                 let hi = frames.iter().map(Frame::end).max().unwrap();
                 if lo < t.duration - 2000 {
+                    if identical_samples(&t.frames[i..], &frames, &result.bytes, base, &unit.bytes) {
+                        continue;
+                    }
                     let before = t.frames.len();
                     remove_frames(t, lo, hi, true);
                     count -= before - t.frames.len();
@@ -384,18 +507,27 @@ impl Buffer {
                     return Err(LIMIT.into());
                 }
                 t.frames.splice(i..i, frames);
+                retained = true;
                 t.duration = t.duration.max(hi);
                 result.movie.duration = result.movie.duration.max(hi);
+            }
+            if !retained {
+                next = base;
+                continue;
             }
             if result.bytes.len() >= 32768 {
                 return Err(LIMIT.into());
             }
             result.bytes.insert(base, unit.bytes);
+            changed = true;
         }
-        result.trim();
         self.schema = schema;
         self.need_key = need_key;
-        self.storage = result;
+        if changed {
+            result.trim();
+            self.storage = result;
+            self.timeline_changed();
+        }
         self.next = next;
         self.timestamp_offset = offset;
         self.sequence_start = sequence_start;
@@ -412,6 +544,7 @@ pub struct Feed(Arc<Mutex<Head>>);
 #[derive(Default)]
 struct Head {
     revision: u64,
+    published: Vec<u64>,
     view: View,
     consumer: Option<Thread>,
     wakers: Vec<ferrum_platform::media::WakeSignal>,
@@ -419,6 +552,9 @@ struct Head {
 #[derive(Default, Clone)]
 pub(crate) struct View {
     storage: Arc<Storage>,
+    pub(crate) initialized: bool,
+    pub(crate) audio_revision: Option<(usize, u64)>,
+    pub(crate) video_revision: Option<(usize, u64)>,
     pub(crate) ended: bool,
     pub(crate) ranges: Arc<[(i64, i64)]>,
     pub(crate) duration: i64,
@@ -452,7 +588,25 @@ impl Feed {
         if buffers.len() > MAX_TRACKS {
             return Err(LIMIT.into());
         }
+        let highest_end = buffers.iter().map(|b| b.duration()).max().unwrap_or(0);
+        let duration = declared
+            .filter(|&v| v >= 0 && v != i64::MAX)
+            .unwrap_or(highest_end);
+        {
+            let head = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // Partial appendBuffer chunks often contain no complete unit. The
+            // parser keeps their bytes, but no decoder/index work is needed.
+            if head.revision != 0
+                && head.view.duration == duration
+                && head.view.ended == ended
+                && head.published.iter().copied().eq(buffers.iter().map(|b| b.revision))
+            {
+                return Ok(());
+            }
+        }
         let mut total = 0;
+        let mut audio_revision = None;
+        let mut video_revision = None;
         let mut storage = Storage::default();
         for (index, buf) in buffers.iter().enumerate() {
             let prefix = index as u64 * ADDRESS_SPACE;
@@ -473,6 +627,11 @@ impl Feed {
                 {
                     return Err("A track of this kind is already active".into());
                 }
+                if t.is_video() {
+                    video_revision = Some((index, buf.revision));
+                } else {
+                    audio_revision = Some((index, buf.revision));
+                }
                 let mut t = t.clone();
                 for f in &mut t.frames {
                     f.offset += prefix;
@@ -486,21 +645,33 @@ impl Feed {
                     .map(|(&at, bytes)| (at + prefix, bytes.clone())),
             );
         }
-        let duration = declared
-            .filter(|&v| v >= 0 && v != i64::MAX)
-            .unwrap_or(storage.movie.duration);
-        let ranges = ranges(&storage.movie, ended);
+        let ranges = buffers.iter()
+            .filter(|b| b.schema.tracks.is_some())
+            .map(|b| {
+                let mut ranges = b.ranges_for_state(ended);
+                if ended && let Some(last) = ranges.last_mut() {
+                    last.1 = highest_end;
+                }
+                ranges
+            })
+            .reduce(|a, b| intersect(&a, &b))
+            .unwrap_or_default();
         if ranges.len() > 32768 {
             return Err(LIMIT.into());
         }
         let view = View {
             storage: Arc::new(storage),
+            initialized: buffers.iter().all(|b| b.schema.tracks.is_some()),
+            audio_revision,
+            video_revision,
             ended,
             ranges: ranges.into(),
             duration,
         };
         let mut head = self.0.lock().unwrap_or_else(|e| e.into_inner());
         head.revision = head.revision.wrapping_add(1);
+        head.published.clear();
+        head.published.extend(buffers.iter().map(|b| b.revision));
         head.view = view;
         if let Some(t) = &head.consumer {
             t.unpark();
@@ -524,6 +695,14 @@ impl Feed {
             .view
             .ranges
             .to_vec()
+    }
+    /// Read the current published range without copying the entire index.
+    pub fn buffered_end(&self, position: i64) -> Option<i64> {
+        let head = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = &head.view.ranges;
+        let i = ranges.partition_point(|&(start, _)| start <= position);
+        let end = ranges.get(i.checked_sub(1)?)?.1;
+        (position <= end).then_some(end)
     }
     pub(crate) fn observe(&self, revision: &mut u64) -> Option<View> {
         let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());

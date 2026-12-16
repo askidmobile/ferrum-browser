@@ -450,11 +450,12 @@ fn builtin(rt: &mut JsRuntime, obj: ObjId, input: &JsString, only_test: bool) ->
     let this = JsVal::Object(obj);
     let idx = read_index(rt, &this)?;
     let update = rx.flags.contains(['g', 'y']);
-    let found = rx
-        .code
-        .matches(input, if update { idx } else { 0 }, false, false)
-        .into_iter()
-        .next();
+    let start = if update { idx } else { 0 };
+    let found = if only_test {
+        rx.code.test_match(input, start)
+    } else {
+        rx.code.matches(input, start, false, false).into_iter().next()
+    };
     if update {
         write_index(
             rt,

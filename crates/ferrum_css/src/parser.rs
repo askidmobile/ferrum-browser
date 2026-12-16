@@ -86,6 +86,15 @@ impl FontFace {
 mod font_tests {
     use super::*;
     #[test]
+    fn malformed_url_does_not_trigger_font_requests() {
+        let sheet = parse_stylesheet(r#"
+            @font-face {font-family:Icons;src:url(path("bad.woff", "fallback")) format("woff"),
+                url("good(1).woff2"),url(good\(2\).ttf),url(шрифт.woff)}
+        "#);
+        assert_eq!(sheet.font_faces[0].sources, ["good(1).woff2","good(2).ttf","шрифт.woff"]);
+    }
+
+    #[test]
     fn font_descriptors_include_src_order_and_ranges() {
         let sheet=parse_stylesheet(r#"@media screen {
             @font-face {font-family:"Example";font-style:oblique 0deg 16deg;

@@ -17,9 +17,11 @@ pub struct BoxMetrics {
     pub client_width: f32,
     pub client_height: f32,
     pub scroll_width: f32,
+    pub scroll_left_min: f32,
     pub scroll_height: f32,
     pub left: f32,
     pub top: f32,
+    pub margin: ferrum_layout::EdgeSizes,
 }
 
 #[derive(Default)]
@@ -30,15 +32,50 @@ pub struct View {
     prepared: bool,
     layout_cost: std::time::Duration,
     pending_measurements: u8,
+    positioned_measurements: u8,
+    overflow_measurements: u8,
     pub(crate) observers: crate::observers::Observations,
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
+    pub offsets_x: HashMap<NodeId, f32>,
     pub offsets: HashMap<NodeId, f32>,
     pub pending_elements: HashSet<NodeId>,
     pub content_size: (f32, f32),
-    pending_target: Option<(NodeId, Block)>,
+    pending_target: Option<(NodeId, Alignment)>,
+}
+impl View {
+    pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
+        ferrum_layout::ScrollAxes { x: &self.offsets_x, y: &self.offsets }
+    }
+
+    pub fn scroll_limits(&self, id: NodeId) -> (f32, f32) {
+        let (Some(s), Some(m)) = (self.styles.get(&id), self.boxes.get(&id)) else {
+            return (0., 0.);
+        };
+        m.limits(s)
+    }
+}
+impl BoxMetrics {
+    fn limits(&self, s: &ComputedStyle) -> (f32, f32) {
+        (
+            if !scrollable(s.overflow_x) {
+                0.
+            } else if self.scroll_left_min < 0. {
+                self.scroll_left_min
+            } else {
+                (self.scroll_width - self.client_width).max(0.)
+            },
+            if scrollable(s.overflow_y) { (self.scroll_height - self.client_height).max(0.) } else { 0. },
+        )
+    }
+}
+#[derive(Clone, Copy)]
+struct Alignment {
+    block: Block,
+    inline: Block,
+    nearest_container: bool,
 }
 #[derive(Clone, Copy)]
 enum Block {
@@ -48,6 +85,13 @@ enum Block {
     Nearest,
 }
 impl Block {
+    fn reversed(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::End => Self::Start,
+            other => other,
+        }
+    }
     fn delta(self, start: f32, end: f32, extent: f32) -> f32 {
         match self {
             Self::Start => start,
@@ -79,28 +123,30 @@ struct Projection {
     tree: std::rc::Weak<ferrum_layout::LayoutTree>,
     scroll: (f32, f32),
     offsets: HashMap<NodeId, f32>,
+    offsets_x: HashMap<NodeId, f32>,
     boxes: HashMap<NodeId, ferrum_layout::ClientBox>,
 }
 pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let &(mut x, mut y, w, h) = rt.node_bounds.get(&id)?;
-    if rt
-        .view
-        .styles
-        .get(&id)
-        .is_some_and(|s| s.position == Position::Sticky || s.transforms.active())
-    {
+    // An absolute descendant can skip a DOM ancestor's scrollport when
+    // its containing block is outside that ancestor. Use actual placements
+    // for this case and retain the direct path for ordinary flow boxes.
+    let has_x = !rt.view.offsets_x.is_empty();
+    let projected = |s: &ComputedStyle| {
+        s.position == Position::Sticky || s.transforms.active()
+            || (has_x && s.position == Position::Absolute)
+    };
+    if rt.view.styles.get(&id).is_some_and(projected) {
         return projected_rect(rt, id);
     }
     if !fixed(rt, id) {
         let mut cur = rt.doc.nodes[id.0].parent;
         while let Some(n) = cur {
-            if rt
-                .view
-                .styles
-                .get(&n)
-                .is_some_and(|s| s.position == Position::Sticky || s.transforms.active())
-            {
+            if rt.view.styles.get(&n).is_some_and(projected) {
                 return projected_rect(rt, id);
+            }
+            if has_x {
+                x -= rt.view.offsets_x.get(&n).copied().unwrap_or_default();
             }
             y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
             if fixed(rt, n) {
@@ -117,14 +163,15 @@ fn projected_rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let tree = rt.view.layout.as_ref()?;
     let mut cache = rt.view.projected.borrow_mut();
     if cache.as_ref().is_none_or(|v| {
-        v.scroll != rt.scroll_pos || v.offsets != rt.view.offsets
+        v.scroll != rt.scroll_pos || v.offsets != rt.view.offsets || v.offsets_x != rt.view.offsets_x
             || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
     }) {
         *cache = Some(Projection {
             tree: Rc::downgrade(tree),
             scroll: rt.scroll_pos,
             offsets: rt.view.offsets.clone(),
-            boxes: tree.client_boxes(rt.scroll_pos, &rt.view.offsets),
+            offsets_x: rt.view.offsets_x.clone(),
+            boxes: tree.client_boxes(rt.scroll_pos, &rt.view.scroll_axes()),
         });
     }
     let b = cache.as_ref()?.boxes.get(&id)?.bounds;
@@ -189,7 +236,7 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     if rt.doc.as_element(id).is_none() {
         return None;
     }
-    rt.flush_element_layout(id);
+    rt.flush_box_metric(id, k);
     let m = metrics(rt, id);
     let b = rt.node_bounds.get(&id).copied().unwrap_or_default();
     let val = match k {
@@ -233,28 +280,40 @@ fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
     if let Some(id) = id
         && Some(id) != rt.doc.document_element()
     {
-        (0., rt.view.offsets.get(&id).copied().unwrap_or_default())
+        (rt.view.offsets_x.get(&id).copied().unwrap_or_default(),
+         rt.view.offsets.get(&id).copied().unwrap_or_default())
     } else {
         rt.scroll_pos
     }
+}
+fn scrollable(overflow: ferrum_css::style::Overflow) -> bool {
+    use ferrum_css::style::Overflow;
+    matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+}
+
+fn update_offset(map: &mut HashMap<NodeId, f32>, id: NodeId, value: f32) -> bool {
+    if (map.get(&id).copied().unwrap_or_default() - value).abs() <= 0.01 {
+        return false;
+    }
+    if value != 0. {
+        map.insert(id, value);
+    } else {
+        map.remove(&id);
+    }
+    true
 }
 fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
     rt.view_changed();
     if let Some(id) = id
         && Some(id) != rt.doc.document_element()
     {
-        if !rt
-            .view
-            .styles
-            .get(&id)
-            .is_some_and(|s| s.overflow_hidden || s.overflow_y_scrollable)
-        {
-            return;
-        }
-        let m = metrics(rt, id);
-        let y = y.max(0.).min((m.scroll_height - m.client_height).max(0.));
-        if (y - position(rt, Some(id)).1).abs() > 0.01 {
-            rt.view.offsets.insert(id, y);
+        // Inline scripts can scroll before the first paint or immediately
+        // after a resize. Clamp against the same snapshot as scrollHeight.
+        rt.flush_element_layout(id);
+        let (limit_x, max_y) = rt.view.scroll_limits(id);
+        let moved_x = update_offset(&mut rt.view.offsets_x, id, x.clamp(limit_x.min(0.), limit_x.max(0.)));
+        let moved_y = update_offset(&mut rt.view.offsets, id, y.max(0.).min(max_y));
+        if moved_x || moved_y {
             rt.view.pending_elements.insert(id);
         }
     } else {
@@ -272,6 +331,7 @@ pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool 
     if !matches!(key, "scrollTop" | "scrollLeft") {
         return false;
     }
+    rt.flush_element_layout(id);
     let (x, y) = position(rt, Some(id));
     let (x, y) = if key == "scrollTop" {
         (x, num(v))
@@ -287,6 +347,9 @@ fn scroll(
     args: &[JsVal],
     relative: bool,
 ) -> Result<JsVal, JsVal> {
+    if let Some(id) = id {
+        rt.flush_element_layout(id);
+    }
     let (x, y) = position(rt, id);
     let (fallback_x, fallback_y) = if relative { (0., 0.) } else { (x, y) };
     let (a, b) = if let Some(v @ JsVal::Object(_)) = args.first() {
@@ -314,8 +377,8 @@ fn scroll(
     scroll_to(rt, id, nx, ny);
     Ok(JsVal::Undefined)
 }
-fn reveal(rt: &mut JsRuntime, id: NodeId, block: Block) {
-    let Some((_, mut y, _, h)) = rt.node_bounds.get(&id).copied() else {
+fn reveal(rt: &mut JsRuntime, id: NodeId, alignment: Alignment) {
+    let Some((mut x, mut y, w, h)) = rt.node_bounds.get(&id).copied() else {
         return;
     };
     if fixed(rt, id) {
@@ -329,23 +392,37 @@ fn reveal(rt: &mut JsRuntime, id: NodeId, block: Block) {
             .view
             .styles
             .get(&p)
-            .is_some_and(|s| s.overflow_hidden || s.overflow_y_scrollable)
+            .is_some_and(|s| scrollable(s.overflow_x) || scrollable(s.overflow_y))
             && let Some(b) = rt.node_bounds.get(&p)
         {
             let m = metrics(rt, p);
-            let prev = position(rt, Some(p)).1;
-            let rel = y - prev - b.1 - m.top;
-            let delta = block.delta(rel, rel + h, m.client_height);
-            scroll_to(rt, Some(p), 0., prev + delta);
-            y -= position(rt, Some(p)).1;
+            let (px, py) = position(rt, Some(p));
+            let left = x - px - b.0 - m.left;
+            let top = y - py - b.1 - m.top;
+            let inline = if rt.view.styles[&p].direction_rtl {
+                alignment.inline.reversed()
+            } else {
+                alignment.inline
+            };
+            let dx = inline.delta(left, left + w, m.client_width);
+            let dy = alignment.block.delta(top, top + h, m.client_height);
+            scroll_to(rt, Some(p), px + dx, py + dy);
+            let (sx, sy) = position(rt, Some(p));
+            x -= sx;
+            y -= sy;
+            if alignment.nearest_container {
+                return;
+            }
         }
         if fixed(rt, p) {
             return;
         }
     }
-    let rel = y - rt.scroll_pos.1;
-    let dy = block.delta(rel, rel + h, rt.viewport_size.1);
-    scroll_to(rt, None, rt.scroll_pos.0, rt.scroll_pos.1 + dy);
+    let left = x - rt.scroll_pos.0;
+    let top = y - rt.scroll_pos.1;
+    let dx = alignment.inline.delta(left, left + w, rt.viewport_size.0);
+    let dy = alignment.block.delta(top, top + h, rt.viewport_size.1);
+    scroll_to(rt, None, rt.scroll_pos.0 + dx, rt.scroll_pos.1 + dy);
 }
 impl JsRuntime {
     /// DOM mutations and viewport changes are independent. A resize
@@ -393,10 +470,21 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
         let Some(id) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Undefined);
         };
+        let mut inline = Block::Nearest;
+        let mut nearest_container = false;
         let block = match args.first() {
             Some(JsVal::Bool(false)) => Block::End,
             Some(v @ JsVal::Object(_)) => {
                 let val = rt.get_prop(v, "block")?;
+                let inline_val = rt.get_prop(v, "inline")?;
+                inline = match rt.val_to_string(&inline_val).as_str() {
+                    "start" => Block::Start,
+                    "center" => Block::Center,
+                    "end" => Block::End,
+                    _ => Block::Nearest,
+                };
+                let container = rt.get_prop(v, "container")?;
+                nearest_container = rt.val_to_string(&container) == "nearest";
                 match rt.val_to_string(&val).as_str() {
                     "end" => Block::End,
                     "center" => Block::Center,
@@ -406,12 +494,13 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
             }
             _ => Block::Start,
         };
+        let alignment = Alignment { block, inline, nearest_container };
         rt.flush_layout();
         if rt.dom_mutated || !rt.node_bounds.contains_key(&id) {
-            rt.view.pending_target = Some((id, block));
+            rt.view.pending_target = Some((id, alignment));
         }
         if rt.node_bounds.contains_key(&id) {
-            reveal(rt, id, block);
+            reveal(rt, id, alignment);
         }
         Ok(JsVal::Undefined)
     });
@@ -440,7 +529,7 @@ fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVa
                 x.to_number() as f32,
                 y.to_number() as f32,
                 rt.scroll_pos,
-                &rt.view.offsets,
+                &rt.view.scroll_axes(),
                 first,
             )
         })

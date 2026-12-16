@@ -263,7 +263,7 @@ impl Worker {
     }
     fn tcp(&self, url: &Url) -> Result<TcpStream, String> {
         self.check()?;
-        let tcp = self.client.connect_tcp(url)?;
+        let tcp = self.client.connect_tcp(url, || self.stopped())?;
         let mut slot = self.shared.socket.lock().map_err(|_| "Stream closed")?;
         self.check()?;
         *slot = Some(tcp.try_clone().map_err(|e| e.to_string())?);

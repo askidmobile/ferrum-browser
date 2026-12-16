@@ -205,8 +205,9 @@ struct Branch {
     mark: usize,
     last: usize,
 }
-struct State {
-    slots: Vec<Reg>,
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) slots: Vec<Reg>,
     trail: Vec<(usize, Reg)>,
     choices: Vec<Branch>,
 }
@@ -247,9 +248,90 @@ impl State {
     }
 }
 
+/// A necessary first character for the whole program, including alternatives.
+/// Only inspect paths that reach a consuming atom without running assertions,
+/// reading registers or taking a possibly empty repeat. Non-ASCII input is
+/// always left to the full matcher.
+#[derive(Clone, Debug)]
+pub(super) enum StartFilter {
+    Beginning,
+    Ascii { mask: [u64; 2], miss_cost: usize },
+}
+
+impl Program {
+    pub(super) fn start_filter(&self) -> Option<StartFilter> {
+        if matches!(self.ops.first(), Some(Op::Atom(Node::AnchorStart, m)) if !m.multiline) {
+            return Some(StartFilter::Beginning);
+        }
+        let mut mask = [0u64; 2];
+        let mut include = |ch: u8| mask[(ch >> 6) as usize] |= 1 << (ch & 63);
+        let mut pc = 0;
+        let mut branches = Vec::new();
+        let mut work = 0;
+        loop {
+            // Bound the work of compiling a filter even on a very large
+            // disjunction. Count the exact interpreter cost of each miss.
+            if work >= 64 {
+                return None;
+            }
+            let op = self.ops.get(pc)?;
+            pc += 1;
+            work += 1;
+            let (atom, mode) = match op {
+                Op::Open(_) => continue,
+                Op::Branch(other) => {
+                    branches.push(*other);
+                    continue;
+                }
+                Op::Atom(atom, mode) => (atom, mode),
+                Op::Scan { atom, mode, min, max } if *min > 0 && *max > 0 => {
+                    work += 1;
+                    (atom, mode)
+                }
+                _ => return None,
+            };
+            match atom {
+                Node::Literal(c) if *c < 128 => {
+                    let c = *c as u8;
+                    include(c);
+                    if mode.ignore_case {
+                        include(c.to_ascii_uppercase());
+                        include(c.to_ascii_lowercase());
+                    }
+                }
+                Node::CharClass { negated, items } if items.len() <= 32
+                    && !items.iter().any(|item| matches!(item, ClassItem::Expression(_) | ClassItem::Property(..))) =>
+                {
+                    work += items.len();
+                    for ch in 0..128u8 {
+                        if items.iter().any(|it| class_item_matches(it, ch as u32, mode)) != *negated {
+                            include(ch);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            let Some(next) = branches.pop() else { break };
+            pc = next;
+        }
+        (mask != [u64::MAX; 2]).then_some(StartFilter::Ascii {
+            mask,
+            miss_cost: self.slots + work,
+        })
+    }
+}
+
 pub(super) struct Matcher<'a> {
-    pub(super) text: &'a Input<'a>,
-    pub(super) remaining: usize,
+    text: &'a Input<'a>,
+    remaining: usize,
+}
+impl<'a> Matcher<'a> {
+    pub(super) fn new(text: &'a Input<'a>) -> Self {
+        Self {
+            text,
+            remaining: (text.len() * 96).clamp(500_000, 16_000_000),
+        }
+    }
 }
 impl Matcher<'_> {
     fn tick(&mut self, n: usize) -> Result<(), ()> {
@@ -338,22 +420,78 @@ impl Matcher<'_> {
         };
         Ok(ok.then_some(end))
     }
-    pub(super) fn run(
+    pub(super) fn find(
+        &mut self,
+        prog: &Program,
+        filter: Option<&StartFilter>,
+        mut pos: usize,
+        sticky: bool,
+        state: &mut State,
+    ) -> Result<Option<(usize, usize)>, ()> {
+        let n = self.text.len();
+        while pos <= n {
+            if !sticky {
+                match filter {
+                    Some(StartFilter::Beginning) if pos != 0 => return Ok(None),
+                    Some(&StartFilter::Ascii { mask, miss_cost }) => {
+                        let limit = n.min(pos + self.remaining / miss_cost + 1);
+                        let allowed = |c: u8| mask[(c >> 6) as usize] & (1 << (c & 63)) != 0;
+                        let skipped = match self.text {
+                            Input::Ascii(bytes) => bytes[pos..limit].iter().position(|&c| allowed(c)),
+                            Input::Mapped(chars, ..) => chars[pos..limit].iter()
+                                .position(|&(_, c, _)| c >= 128 || allowed(c as u8)),
+                        }.unwrap_or(limit - pos);
+                        self.tick(skipped * miss_cost)?;
+                        pos += skipped;
+                        if pos == n {
+                            return Ok(None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = self.run_into(prog, pos, &[], 0, state)? {
+                return Ok(Some((pos, end)));
+            }
+            if sticky {
+                break;
+            }
+            pos += 1;
+        }
+        Ok(None)
+    }
+
+    fn run(
         &mut self,
         prog: &Program,
         start: usize,
         initial: &[Reg],
         depth: usize,
     ) -> Result<Match, ()> {
+        // Lookarounds need private registers while the outer run is live.
+        let mut state = State::default();
+        let end = self.run_into(prog, start, initial, depth, &mut state)?;
+        Ok(end.map(|end| (end, state.slots)))
+    }
+
+    fn run_into(
+        &mut self,
+        prog: &Program,
+        start: usize,
+        initial: &[Reg],
+        depth: usize,
+        state: &mut State,
+    ) -> Result<Option<usize>, ()> {
         if depth > 48 || ferrum_platform::stack_is_low() {
             return Err(());
         }
         self.tick(prog.slots)?;
-        let mut state = State {
-            slots: vec![None; prog.slots],
-            trail: Vec::new(),
-            choices: Vec::new(),
-        };
+        // Reuse backing storage across start positions. Failed branches and
+        // the captures of an earlier global match must never remain visible.
+        state.slots.clear();
+        state.slots.resize(prog.slots, None);
+        state.trail.clear();
+        state.choices.clear();
         state.slots[..initial.len()].copy_from_slice(initial);
         let (mut pc, mut pos) = (0, start);
         while let Some(op) = prog.ops.get(pc) {
@@ -520,6 +658,33 @@ impl Matcher<'_> {
                 (pc, pos) = retry;
             }
         }
-        Ok(Some((pos, state.slots)))
+        Ok(Some(pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipping_rejected_starts_preserves_the_work_limit() {
+        for pattern in ["(a|b)|[0-9]+", "((x)|[ab]+)|c", "q+", "[^z]"] {
+            let re = CompiledRegex::compile(pattern, "i").unwrap();
+            assert!(re.start_filter.is_some());
+            let text = Input::new("zzzzzzzzzzQxB", None, false);
+            for limit in [1, 23, 64, 120, 256] {
+                let run = |filter: Option<&StartFilter>| {
+                    let mut matcher = Matcher { text: &text, remaining: limit };
+                    let result = matcher.find(&re.program, filter, 0, false, &mut State::default());
+                    (result, matcher.remaining)
+                };
+                let (expected, remaining) = run(None);
+                let (actual, left) = run(re.start_filter.as_ref());
+                assert_eq!(actual, expected, "{pattern} budget={limit}");
+                if matches!(actual, Ok(Some(_))) {
+                    assert_eq!(left, remaining, "{pattern} budget={limit}");
+                }
+            }
+        }
     }
 }

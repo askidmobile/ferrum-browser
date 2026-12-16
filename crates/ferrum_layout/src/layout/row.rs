@@ -13,6 +13,7 @@ struct Line {
 fn stretch(style: &ComputedStyle, parent: &ComputedStyle) -> bool {
     style.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
         && style.height.is_auto()
+        && !style.height_fit_content
         && !style.margin_top.is_auto()
         && !style.margin_bottom.is_auto()
 }
@@ -61,7 +62,7 @@ fn lay_item(
 pub(super) fn arrange(
     ctx: &mut LayoutSession<'_, '_>,
     ln: &mut LayoutNode,
-    item_ids: Vec<NodeId>,
+    item_ids: Vec<FlexChild>,
     pos_cb: Rect,
     definite_height: Option<f32>,
     containing_height: f32,
@@ -72,21 +73,53 @@ pub(super) fn arrange(
     let main_gap = ln.style.column_gap;
     let cross_gap = ln.style.row_gap;
     let single = ln.style.flex_wrap == FlexWrap::Nowrap;
-    let reverse = ln.style.flex_direction == FlexDirection::RowReverse;
+    let reverse = (ln.style.flex_direction == FlexDirection::RowReverse) ^ ln.style.direction_rtl;
     let cross_reverse = ln.style.flex_wrap == FlexWrap::WrapReverse;
     // Measure base widths of flex items
     struct RowItem {
-        id: NodeId,
+        child: FlexChild,
         style: ComputedStyle,
         size: crate::flex::Size,
     }
     let mut items = Vec::with_capacity(item_ids.len());
-    for id in item_ids {
+    for child in item_ids {
+        let FlexChild::Node(id) = child else {
+            let (style, text) = child.generated(&ln.style).unwrap();
+            let (pad, border, margin) = resolve_edges(style, cw);
+            let edges = pad.horizontal() + border.horizontal() + margin.horizontal();
+            let outer = |w: f32| {
+                if style.box_sizing == BoxSizing::BorderBox {
+                    (w + margin.horizontal()).max(edges)
+                } else {
+                    w.max(0.) + edges
+                }
+            };
+            let text = apply_text_transform(text, style.text_transform);
+            let natural = ctx.fonts.measure_style(&text, style) + edges;
+            let specified = style.width.resolve(cw).map(outer);
+            let base = style.flex_basis.resolve(cw).map(outer).or(specified).unwrap_or(natural);
+            let max = style.max_width.resolve(cw).map(outer).unwrap_or(f32::INFINITY);
+            let min = style.min_width.resolve(cw).map(outer).unwrap_or_else(|| {
+                if style.overflow_hidden || style.overflow_y_scrollable {
+                    edges
+                } else {
+                    let word = text.split_ascii_whitespace()
+                        .map(|s| ctx.fonts.measure_style(s, style)).fold(0_f32, f32::max);
+                    (word + edges).min(specified.unwrap_or(f32::INFINITY)).min(max)
+                }
+            });
+            items.push(RowItem {
+                child,
+                style: style.clone(),
+                size: crate::flex::Size { base, edges, min, max, grow: style.flex_grow, shrink: style.flex_shrink },
+            });
+            continue;
+        };
         if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
             let txt = collapse_whitespace(&ctx.doc.text_content(id));
             let tw = ctx.fonts.measure_style(&txt, &ln.style);
             items.push(RowItem {
-                id,
+                child,
                 style: ComputedStyle::inherit_from(&ln.style),
                 size: crate::flex::Size {
                     base: tw,
@@ -146,13 +179,13 @@ pub(super) fn arrange(
             } else if cst.overflow_hidden || cst.overflow_y_scrollable {
                 pb_m
             } else {
-                min_content_width(ctx, id)
+                flex_min_content_width(ctx, id)
                     .min(specified.or(transferred).unwrap_or(f32::INFINITY))
                     .min(max)
                     .max(pb_m)
             };
             items.push(RowItem {
-                id,
+                child,
                 size: crate::flex::Size {
                     base,
                     edges: pb_m,
@@ -197,12 +230,18 @@ pub(super) fn arrange(
         let mut line_cross_h = 0.0f32;
 
         for (item, target_outer_w) in fline.iter().zip(widths) {
-            if matches!(ctx.doc.nodes[item.id.0].kind, NodeKind::Text(_)) {
+            let FlexChild::Node(id) = item.child else {
+                let node = generated::flex_box(ctx, ln, item.child, Some(target_outer_w), definite_height.unwrap_or(0.));
+                line_cross_h = line_cross_h.max(node.dims.margin_box().height);
+                line_boxes.push(node);
+                continue;
+            };
+            if matches!(ctx.doc.nodes[id.0].kind, NodeKind::Text(_)) {
                 let mut tbox = LayoutNode::new(None, item.style.clone());
                 let used_h = layout_inline_run_group(
                     ctx,
                     &mut tbox,
-                    &[item.id],
+                    &[id],
                     0.0,
                     0.0,
                     target_outer_w.max(1.0),
@@ -227,7 +266,7 @@ pub(super) fn arrange(
                 };
                 let node = lay_item(
                     ctx,
-                    item.id,
+                    id,
                     &item.style,
                     target_outer_w,
                     height,
@@ -349,7 +388,9 @@ pub(super) fn arrange(
                     matches!(
                         c.style.height,
                         LengthVal::Percent(_) | LengthVal::Math(_)
-                    )
+                    ) || (matches!(ibox.style.display, Display::Flex | Display::InlineFlex)
+                        && matches!(ibox.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+                        && matches!(c.style.flex_basis, LengthVal::Percent(p) if p != 0.))
                 });
                 if ((target - ibox.dims.content.height).abs() > 0.01
                     || ibox.style.height.is_auto() && percentage_child)
@@ -387,6 +428,14 @@ pub(super) fn arrange(
             );
             let x = cx + physical(reverse, cw, cursor, mb.width);
             ibox.translate_subtree(x - mb.x, line_y + dy - mb.y);
+            // Auto margins have already moved the item. Record their used
+            // values for CSSOM without counting them again in the cursor.
+            if left { ibox.dims.margin.left = auto_margin_unit; }
+            if right { ibox.dims.margin.right = auto_margin_unit; }
+            if ibox.style.margin_top.is_auto() { ibox.dims.margin.top = dy; }
+            if ibox.style.margin_bottom.is_auto() {
+                ibox.dims.margin.bottom = (line_cross_h - mb.height - dy).max(0.);
+            }
             cursor += mb.width + main_gap + main.between;
             if if reverse { left } else { right } {
                 cursor += auto_margin_unit;

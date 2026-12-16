@@ -11,6 +11,7 @@ dependencies = [
  "ferrum_image",
  "ferrum_js",
  "ferrum_layout",
+ "ferrum_media",
  "ferrum_net",
  "ferrum_platform",
  "ferrum_render",

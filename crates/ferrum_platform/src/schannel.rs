@@ -353,6 +353,13 @@ impl SchannelStream {
         self.tcp.set_read_timeout(timeout)
     }
 
+    pub(super) fn is_idle(&mut self) -> io::Result<bool> {
+        if self.eof || !self.enc_in.is_empty() || self.dec_pos < self.dec_out.len() {
+            return Ok(false);
+        }
+        super::tcp_idle(&mut self.tcp)
+    }
+
     pub fn connection_info(&self) -> &TlsConnectionInfo {
         &self.conn_info
     }

@@ -3,6 +3,8 @@
 //! preventing video decode or JS stalls from starving sound. The video worker
 //! maintains a bounded lookahead queue with pooled RGBA buffers and high-res
 //! frame pacing; a single replaceable frame crosses into the document.
+mod decode;
+mod telemetry;
 use crate::{
     audio,
     remote::{Cancel, Remote},
@@ -85,7 +87,10 @@ pub struct Snapshot {
     pub buffered: Vec<(i64, i64)>,
     pub picture: Option<Picture>,
     pub origin_tainted: bool,
+    /// Actual decoder output, including seek preroll and future pictures.
     pub decoded: u64,
+    /// Pictures submitted for presentation, excluding unshown lookahead.
+    pub presented: u64,
     pub dropped: u64,
     pub failed: Option<String>,
     pub audio_error: Option<String>,
@@ -105,6 +110,7 @@ struct Shared {
 type FrameWaker = Arc<dyn Fn() + Send + Sync>;
 
 struct State {
+    player_id: u64,
     shared: Mutex<Shared>,
     cancel: Cancel,
     video_wake: WakeSignal,
@@ -134,7 +140,9 @@ impl State {
 }
 
 const MAX_WORKERS: usize = 12;
-const LOOKAHEAD_FRAMES: usize = 3;
+const LOOKAHEAD_FRAMES: usize = 12;
+const LOOKAHEAD_BYTES: usize = 24 * 1024 * 1024;
+const LOOKAHEAD_WALL_US: f64 = 180_000.;
 const RGBA_POOL_SLOTS: usize = 4;
 const MAX_NORMAL_DECODES_PER_TICK: usize = 16;
 const KEYFRAME_SKIP_THRESHOLD_US: i64 = 500_000;
@@ -177,6 +185,7 @@ impl Player {
         let (video_waiter, video_wake) = Waiter::pair();
         let (audio_waiter, audio_wake) = Waiter::pair();
         let state = Arc::new(State {
+            player_id: next_player_id(),
             shared: Mutex::new(Shared {
                 status: Snapshot::default(),
                 controls: Controls {
@@ -204,6 +213,10 @@ impl Player {
                 }))
                 .unwrap_or_else(|_| Err("Playback worker failed".into()));
                 if let Err(error) = result {
+                    if trace_start().is_some() {
+                        trace(format_args!("event=worker_exit player={} cause={}", handle.player_id,
+                            if handle.cancel.check().is_err() { "cancelled" } else { "error" }));
+                    }
                     let mut s = handle.lock();
                     s.status.failed = Some(error);
                     s.status.running = false;
@@ -232,8 +245,19 @@ impl Player {
     pub fn frame_serial(&self) -> u64 {
         self.state.frame_serial.load(Ordering::Acquire)
     }
+    /// Process-local source identity used by the frame serial and diagnostics.
+    pub fn trace_id(&self) -> u64 {
+        self.state.player_id
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().status.clone()
+    }
+    /// Published pictures plus video-clock drops, and the number of those
+    /// drops. A query need not clone the picture or buffered range list.
+    pub fn playback_quality(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        let snap = &state.status;
+        (snap.presented.saturating_add(snap.dropped), snap.dropped)
     }
     pub fn play(&self) {
         let mut s = self.state.lock();
@@ -325,55 +349,48 @@ impl Bytes for SourceHandle {
 }
 
 struct Stream {
-    track: Track,
+    track: Arc<Track>,
     codec: Option<Decoder>,
     description: u8,
     index: usize,
+    in_decoder: usize,
     draining: bool,
 }
 impl Stream {
-    fn decoder(track: &Track, description: u8) -> Res<Option<Decoder>> {
+    fn decoder(track: &Track, description: u8, previous: Option<Decoder>) -> Res<Option<Decoder>> {
         match &track.description(description)?.format {
-            Encoding::Encoded(config) => Decoder::open(config).map(Some),
+            Encoding::Encoded(config) => Decoder::open_after(config, previous).map(Some),
             Encoding::Pcm { .. } => Ok(None),
         }
     }
-    fn open(track: Track) -> Res<Self> {
+    fn open(track: Arc<Track>) -> Res<Self> {
+        Self::open_after(track, None)
+    }
+    fn open_after(track: Arc<Track>, previous: Option<Decoder>) -> Res<Self> {
         let description = track.frames.first().map_or(0, |f| f.description);
-        let codec = Self::decoder(&track, description)?;
+        let codec = Self::decoder(&track, description, previous)?;
         Ok(Self {
             track,
             codec,
             description,
             index: 0,
+            in_decoder: 0,
             draining: false,
         })
     }
     fn seek(&mut self, t: i64) -> Res<()> {
-        self.index = self.track.seek(t);
-        let description = self
-            .track
-            .frames
-            .get(self.index)
-            .map_or(0, |f| f.description);
-        if self.description != description {
-            self.codec = Self::decoder(&self.track, description)?;
-            self.description = description;
-        } else if let Some(c) = &mut self.codec {
-            c.flush()?;
-        }
-        self.draining = false;
-        Ok(())
+        self.jump_to_frame(self.track.seek(t))
     }
     fn jump_to_frame(&mut self, index: usize) -> Res<()> {
         self.index = index;
+        self.in_decoder = 0;
         let description = self
             .track
             .frames
             .get(self.index)
             .map_or(self.description, |f| f.description);
         if self.description != description {
-            self.codec = Self::decoder(&self.track, description)?;
+            self.codec = Self::decoder(&self.track, description, self.codec.take())?;
             self.description = description;
         } else if let Some(c) = &mut self.codec {
             c.flush()?;
@@ -418,16 +435,18 @@ impl Stream {
         for _ in 0..128 {
             let c = self.codec.as_mut().ok_or(INVALID)?;
             if let Some(out) = c.receive_into(reuse)? {
+                self.in_decoder = self.in_decoder.saturating_sub(1);
                 return Ok(Some(out));
             }
             let next = self.track.frames.get(self.index);
             if self.draining {
+                self.in_decoder = 0;
                 let Some(f) = next else { return Ok(None) };
                 if self.track.is_video() && !f.key {
                     return Err("Track changed without a random access point".into());
                 }
                 let description = f.description;
-                self.codec = Self::decoder(&self.track, description)?;
+                self.codec = Self::decoder(&self.track, description, self.codec.take())?;
                 self.description = description;
                 self.draining = false;
                 continue;
@@ -436,6 +455,7 @@ impl Stream {
                 Some(f) if f.description == self.description => {
                     let data = self.track.packet(f, src)?;
                     c.submit(&data, f.pts, f.duration as i64, f.key)?;
+                    self.in_decoder += 1;
                     self.index += 1;
                 }
                 Some(_) => {
@@ -462,7 +482,7 @@ impl Stream {
 
 /// Keep a live decoder and its reorder queue across MSE appends and sliding-window
 /// front `SourceBuffer.remove()` evictions.
-fn refresh_stream(old: Option<&mut Stream>, track: &Track) -> bool {
+fn refresh_stream(old: Option<&mut Stream>, track: &Arc<Track>) -> bool {
     let Some(stream) = old else {
         return false;
     };
@@ -474,7 +494,7 @@ fn refresh_stream(old: Option<&mut Stream>, track: &Track) -> bool {
     else {
         return false;
     };
-    stream.track = track.clone();
+    stream.track = Arc::clone(track);
     stream.index = new_index;
     stream.description = new_desc;
     true
@@ -535,7 +555,10 @@ impl AudioClock {
         if !s.active || s.epoch != expected_epoch {
             return None;
         }
-        let dt = s.measured_at.elapsed().as_secs_f64().min(0.25);
+        let dt = s.measured_at.elapsed().as_secs_f64();
+        if dt > 0.25 {
+            return None;
+        }
         Some(s.pts_us.saturating_add((dt * 1e6 * s.rate).round() as i64))
     }
     fn audio_error(&self) -> Option<String> {
@@ -546,10 +569,9 @@ impl AudioClock {
     }
 }
 
-#[derive(Clone)]
 struct AudioCommand {
     track_gen: u64,
-    track: Option<Track>,
+    track: Option<Arc<Track>>,
     source: Option<SourceHandle>,
     final_stream: bool,
     seek_epoch: u64,
@@ -560,6 +582,18 @@ struct AudioCommand {
     gain: f32,
     rate: f64,
     position_hint: i64,
+}
+impl AudioCommand {
+    /// Controls are sampled every few milliseconds. Transfer the immutable
+    /// track index and its matching bytes once per generation, rather than
+    /// copying every compressed frame entry while holding the command lock.
+    fn take_update(&mut self) -> Self {
+        Self {
+            track: self.track.take(),
+            source: self.source.take(),
+            ..*self
+        }
+    }
 }
 impl Default for AudioCommand {
     fn default() -> Self {
@@ -581,6 +615,7 @@ impl Default for AudioCommand {
 }
 
 struct AudioShared {
+    player_id: u64,
     cmd: Mutex<AudioCommand>,
     clock: AudioClock,
     cancel: Cancel,
@@ -618,6 +653,9 @@ impl Sound {
     }
     fn record_device_error(&mut self, err: ferrum_platform::media::AudioError, clock: &AudioClock) {
         self.device = None;
+        // Pending samples belonged to the lost device. Keeping them here traps
+        // fill() in the submission branch, which has no endpoint to write to.
+        self.reset();
         clock.set_inactive();
         clock.set_audio_error(Some(err.message));
         self.consecutive_errors = self.consecutive_errors.saturating_add(1);
@@ -659,6 +697,7 @@ impl Sound {
                 return Ok(());
             }
             self.retry_after = None;
+            track.seek(us)?;
         }
         // Jump directly if the audio cursor fell far behind target playback time
         // instead of burning decode iterations discarding stale packets.
@@ -801,20 +840,21 @@ fn run_audio_worker(shared: Arc<AudioShared>, waiter: Waiter, initial_epoch: u64
 
 fn audio_loop(shared: &AudioShared, waiter: &Waiter, initial_epoch: u64) -> Res<()> {
     let mut stream: Option<Stream> = None;
-    let mut pending_track: Option<Track> = None;
+    let mut pending_track: Option<Arc<Track>> = None;
     let mut source: Option<SourceHandle> = None;
     let mut sound = Sound::default();
     let mut last_track_gen = 0u64;
     let mut last_seek_epoch = initial_epoch;
     let mut last_rate = 1.0f64;
     let mut was_feeding = false;
+    let mut monitor = telemetry::Monitor::new();
 
     loop {
         if shared.cancel.check().is_err() {
             sound.reset();
             return Ok(());
         }
-        let cmd = shared.cmd.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let cmd = shared.cmd.lock().unwrap_or_else(|e| e.into_inner()).take_update();
         let will_feed = cmd.play && !cmd.waiting && !cmd.ended && cmd.gain > 0.0;
 
         if cmd.track_gen != last_track_gen {
@@ -888,6 +928,10 @@ fn audio_loop(shared: &AudioShared, waiter: &Waiter, initial_epoch: u64) -> Res<
                 was_feeding = false;
             }
             last_rate = cmd.rate;
+            if monitor.due() {
+                telemetry::audio(shared.player_id, &sound, stream.as_ref(), cmd.position_hint,
+                    cmd.track_gen, cmd.rate, false);
+            }
             waiter.wait(None);
             continue;
         }
@@ -929,6 +973,10 @@ fn audio_loop(shared: &AudioShared, waiter: &Waiter, initial_epoch: u64) -> Res<
             )?;
         }
 
+        if monitor.due() {
+            telemetry::audio(shared.player_id, &sound, stream.as_ref(), cmd.position_hint,
+                cmd.track_gen, cmd.rate, true);
+        }
         let sleep = if let Some((pts, dev_us)) = sound.position(cmd.rate) {
             shared.clock.publish(pts, cmd.rate, last_seek_epoch);
             let wait_us = (dev_us / 4).clamp(4_000, 14_000) as u64;
@@ -948,6 +996,7 @@ struct AudioHandle {
 }
 impl AudioHandle {
     fn spawn(
+        player_id: u64,
         cancel: Cancel,
         video_wake: WakeSignal,
         wake: WakeSignal,
@@ -957,6 +1006,7 @@ impl AudioHandle {
         let mut initial_cmd = AudioCommand::default();
         initial_cmd.seek_epoch = initial_epoch;
         let shared = Arc::new(AudioShared {
+            player_id,
             cmd: Mutex::new(initial_cmd),
             clock: AudioClock::new(initial_epoch),
             cancel,
@@ -992,33 +1042,33 @@ impl Drop for AudioHandle {
 }
 
 struct Video {
-    stream: Stream,
+    stream: decode::Reader,
     queue: VecDeque<Sample>,
     pool: Vec<Arc<[u8]>>,
     nv12_arc_pool: Vec<Arc<[u8]>>,
     nv12_pool: Vec<Vec<u8>>,
     ended: bool,
+    needs_input: bool,
     player_id: u64,
-    seq: u64,
 }
 impl Video {
-    fn new(stream: Stream, player_id: u64) -> Self {
+    fn new(stream: decode::Reader, player_id: u64) -> Self {
         Self {
             stream,
             queue: VecDeque::with_capacity(LOOKAHEAD_FRAMES + 1),
             pool: Vec::with_capacity(RGBA_POOL_SLOTS),
             nv12_arc_pool: Vec::with_capacity(RGBA_POOL_SLOTS),
-            nv12_pool: Vec::with_capacity(LOOKAHEAD_FRAMES + 1),
+            nv12_pool: Vec::with_capacity(3),
             ended: false,
+            needs_input: false,
             player_id,
-            seq: 0,
         }
     }
     fn take_nv12_buf(&mut self) -> Vec<u8> {
         self.nv12_pool.pop().unwrap_or_default()
     }
     fn recycle_nv12_buf(&mut self, mut buf: Vec<u8>) {
-        if self.nv12_pool.len() <= LOOKAHEAD_FRAMES && buf.capacity() <= 16 * 1024 * 1024 {
+        if self.nv12_pool.len() < 3 && buf.capacity() <= 16 * 1024 * 1024 {
             buf.clear();
             self.nv12_pool.push(buf);
         }
@@ -1028,10 +1078,12 @@ impl Video {
             self.recycle_nv12_buf(s.data);
         }
     }
-    fn seek(&mut self, position: i64) -> Res<()> {
-        self.stream.seek(position)?;
+    fn seek(&mut self, snap: &mut Snapshot) -> Res<()> {
+        self.collect(snap, true)?;
+        self.stream.jump_to_frame(self.stream.track.seek(snap.position))?;
         self.clear_queue();
         self.ended = false;
+        self.needs_input = false;
         Ok(())
     }
     fn convert_pooled(&mut self, sample: &Sample) -> Res<(u32, u32, Arc<[u8]>)> {
@@ -1122,7 +1174,7 @@ impl Video {
         snap: &mut Snapshot,
         rate: f64,
     ) -> Res<()> {
-        if rate > 2.0 {
+        if rate > 2.0 || self.stream.pending {
             return Ok(());
         }
         let behind_pts = self
@@ -1155,43 +1207,52 @@ impl Video {
             }
         }
         if let Some(key_idx) = best {
-            let skipped = self.queue.len() as u64 + (key_idx - start) as u64;
-            snap.decoded = snap.decoded.saturating_add(skipped);
+            // Flushing also discards packets in the B-frame reorder queue.
+            let skipped = (self.queue.len() + self.stream.in_decoder + key_idx - start) as u64;
             snap.dropped = snap.dropped.saturating_add(skipped);
             self.clear_queue();
             self.stream.jump_to_frame(key_idx)?;
         }
         Ok(())
     }
-    fn predecode_one(
-        &mut self,
-        source: &mut dyn Bytes,
-        final_stream: bool,
-        snap: &mut Snapshot,
-        cancel: &Cancel,
-    ) -> Res<()> {
-        if self.ended || self.queue.len() >= LOOKAHEAD_FRAMES {
+    fn collect(&mut self, snap: &mut Snapshot, wait: bool) -> Res<()> {
+        let Some(decoded) = self.stream.take(wait)? else {
             return Ok(());
-        }
-        cancel.check()?;
-        let mut buf = self.take_nv12_buf();
-        match self.stream.next_into(source, final_stream, &mut buf)? {
-            Some(sample) => {
-                snap.decoded += 1;
-                self.queue.push_back(sample);
-            }
-            None => {
-                self.recycle_nv12_buf(buf);
-                if final_stream {
-                    self.ended = true;
-                }
-            }
+        };
+        if let Some(sample) = decoded.sample {
+            snap.decoded += 1;
+            self.queue.push_back(sample);
+        } else {
+            self.recycle_nv12_buf(decoded.spare);
+            self.ended = decoded.final_stream;
+            self.needs_input = !self.ended;
         }
         Ok(())
     }
+    fn predecode_one(
+        &mut self,
+        source: &SourceHandle,
+        final_stream: bool,
+        position: i64,
+        rate: f64,
+    ) -> Res<()> {
+        if self.stream.pending || self.ended || self.needs_input || self.queue.len() >= LOOKAHEAD_FRAMES {
+            return Ok(());
+        }
+        if let Some(last) = self.queue.back() {
+            let queued = self.queue.iter().map(|s| s.data.capacity()).sum::<usize>();
+            if queued + last.data.len() > LOOKAHEAD_BYTES
+                || last.pts_us.saturating_sub(position) as f64 >= LOOKAHEAD_WALL_US * rate
+            {
+                return Ok(());
+            }
+        }
+        let buf = self.take_nv12_buf();
+        self.stream.read(source, final_stream, buf, true)
+    }
     fn update(
         &mut self,
-        source: &mut dyn Bytes,
+        source: &SourceHandle,
         snap: &mut Snapshot,
         first: bool,
         unbounded: bool,
@@ -1200,29 +1261,31 @@ impl Video {
         gpu_nv12_only: bool,
         cancel: &Cancel,
     ) -> Res<()> {
+        self.collect(snap, false)?;
+        if final_stream {
+            self.needs_input = false;
+        }
         if !first && !unbounded {
             self.maybe_skip_to_keyframe(snap, rate)?;
         }
         let mut due: Option<Sample> = None;
         let mut decoded = 0usize;
         let started = Instant::now();
-        while !self.ended {
+        // The decoder may be drained while the lookahead queue still holds
+        // displayable pictures. Leaving one in the past also spins the waiter.
+        while !self.ended || !self.queue.is_empty() {
             cancel.check()?;
             if self.queue.is_empty() {
-                let mut buf = self.take_nv12_buf();
-                match self.stream.next_into(source, final_stream, &mut buf)? {
-                    Some(sample) => {
-                        snap.decoded += 1;
-                        self.queue.push_back(sample);
-                    }
-                    None => {
-                        self.recycle_nv12_buf(buf);
-                        if final_stream {
-                            self.ended = true;
-                        }
-                        break;
-                    }
+                // Only first frame, explicit seek and end-of-stream need a
+                // synchronous answer. Otherwise present the due picture now.
+                if self.needs_input || (!first && !unbounded) {
+                    break;
                 }
+                if !self.stream.pending {
+                    let buf = self.take_nv12_buf();
+                    self.stream.read(source, final_stream, buf, false)?;
+                }
+                self.collect(snap, true)?;
             }
             let Some(sample) = self.queue.front() else {
                 break;
@@ -1238,6 +1301,9 @@ impl Video {
             }
             due = self.queue.pop_front();
             decoded += 1;
+            if first && due.as_ref().is_some_and(|s| s.pts_us >= snap.position) {
+                break;
+            }
             if !unbounded {
                 if !first
                     && (decoded >= MAX_NORMAL_DECODES_PER_TICK
@@ -1252,8 +1318,12 @@ impl Video {
         }
         if let Some(sample) = due {
             let pts = sample.pts_us;
-            self.seq = (self.seq.wrapping_add(1) & 0x00FF_FFFF_FFFF).max(1);
-            let serial = (self.player_id << 40) | self.seq;
+            // Serial numbers outlive the decoder and an empty MSE track.
+            // A backward seek must still supersede the old overlay.
+            // Reserve the next number. Commit it only after checking for a
+            // superseding seek or pause under the player lock.
+            let serial = (self.player_id << 40)
+                | (snap.presented.saturating_add(1) & 0x00FF_FFFF_FFFF);
             let (width, height, rgba, nv12) = if gpu_nv12_only {
                 let (w, h, frame) = self.package_nv12(&sample, serial)?;
                 (w, h, Arc::default(), Some(frame))
@@ -1304,32 +1374,30 @@ fn buffered(track: &Track, cursor: usize, source: &dyn Bytes, position: i64) -> 
     ranges
 }
 
-fn refresh_video(movie: &Movie, video: &mut Option<Video>, player_id: u64) -> Res<bool> {
+fn refresh_video(
+    movie: &Movie,
+    video: &mut Option<Video>,
+    player_id: u64,
+    wake: &WakeSignal,
+    snap: &mut Snapshot,
+) -> Res<bool> {
     if let Some(track) = movie.tracks.iter().find(|t| t.is_video()) {
+        let track = Arc::new(track.clone());
         if let Some(v) = video.as_mut() {
-            if refresh_stream(Some(&mut v.stream), track) {
-                v.ended = false;
-                return Ok(false);
+            v.collect(snap, true)?;
+            v.ended = false;
+            v.needs_input = false;
+            let continued = v.stream.refresh(track)?;
+            if !continued {
+                v.clear_queue();
             }
+            return Ok(!continued);
         }
-        let prev_seq = video.as_ref().map_or(0, |v| v.seq);
-        let mut next = Video::new(Stream::open(track.clone())?, player_id);
-        next.seq = prev_seq;
-        *video = Some(next);
+        *video = Some(Video::new(decode::Reader::open(track, wake.clone())?, player_id));
         Ok(true)
     } else {
         Ok(video.take().is_some())
     }
-}
-
-fn track_fingerprint(track: Option<&Track>) -> Option<(usize, i64, Option<(u64, i64, u32)>, Option<(u64, i64, u32)>)> {
-    let t = track?;
-    Some((
-        t.frames.len(),
-        t.duration,
-        t.frames.first().map(|f| (f.offset, f.pts, f.size)),
-        t.frames.last().map(|f| (f.offset, f.pts, f.size)),
-    ))
 }
 
 fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter) -> Res<()> {
@@ -1354,20 +1422,25 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
     };
     state.cancel.check()?;
 
-    let player_id = next_player_id();
+    let player_id = state.player_id;
+    let mut monitor = telemetry::Monitor::new();
     let mut video: Option<Video> = None;
-    let mut audio_track: Option<Track> = None;
+    let mut audio_track: Option<Arc<Track>> = None;
     let mut audio_worker: Option<AudioHandle> = None;
     let mut audio_waiter = Some(audio_waiter);
     let mut audio_track_gen = 0u64;
+    let mut audio_revision = None;
+    let mut video_revision = None;
+    let mut initialized = feed.is_none();
     let mut duration = 0i64;
     let mut final_stream = feed.is_none();
+    let mut snap = Snapshot::default();
 
     if final_stream {
         let movie = Movie::open(&mut source)?;
         state.cancel.check()?;
-        refresh_video(&movie, &mut video, player_id)?;
-        audio_track = movie.tracks.iter().find(|t| !t.is_video()).cloned();
+        refresh_video(&movie, &mut video, player_id, &state.video_wake, &mut snap)?;
+        audio_track = movie.tracks.into_iter().find(|t| !t.is_video()).map(Arc::new);
         duration = video
             .as_ref()
             .map_or(0, |v| v.stream.track.duration)
@@ -1378,6 +1451,7 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         if audio_track.is_some() {
             audio_track_gen = 1;
             let worker = AudioHandle::spawn(
+                player_id,
                 state.cancel.clone(),
                 state.video_wake.clone(),
                 state.audio_wake.clone(),
@@ -1394,10 +1468,7 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         }
     }
 
-    let mut snap = Snapshot {
-        duration,
-        ..Default::default()
-    };
+    snap.duration = duration;
     let mut prev = state.lock().controls;
     let mut seek_epoch = 0u64;
     let mut then = Instant::now();
@@ -1428,11 +1499,20 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         if let Some(feed) = &feed
             && let Some(view) = feed.observe(&mut revision)
         {
-            video_reload = refresh_video(view.movie(), &mut video, player_id)?;
-            let next_audio_ref = view.movie().tracks.iter().find(|t| !t.is_video());
-            audio_updated = track_fingerprint(next_audio_ref) != track_fingerprint(audio_track.as_ref());
+            // An audio append should not rebuild a video decoder's frame index,
+            // and an interior replacement must be noticed even with identical
+            // first/last timestamps and the same number of samples.
+            initialized = view.initialized;
+            if view.video_revision != video_revision {
+                video_reload = refresh_video(
+                    view.movie(), &mut video, player_id, &state.video_wake, &mut snap,
+                )?;
+                video_revision = view.video_revision;
+            }
+            audio_updated = view.audio_revision != audio_revision;
             if audio_updated {
-                audio_track = next_audio_ref.cloned();
+                audio_track = view.movie().tracks.iter().find(|t| !t.is_video()).cloned().map(Arc::new);
+                audio_revision = view.audio_revision;
             }
             final_stream = view.ended;
             duration = view.duration;
@@ -1445,6 +1525,7 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             if audio_updated && audio_worker.is_none() && audio_track.is_some() {
                 if let Some(w) = audio_waiter.take() {
                     audio_worker = Some(AudioHandle::spawn(
+                        player_id,
                         state.cancel.clone(),
                         state.video_wake.clone(),
                         state.audio_wake.clone(),
@@ -1455,6 +1536,13 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             }
             if audio_updated {
                 audio_track_gen = audio_track_gen.wrapping_add(1).max(1);
+            }
+            if trace_start().is_some() {
+                trace(format_args!(
+                    "event=feed player={player_id} rev={revision} pos_us={} duration_us={duration} initialized={initialized} ended={final_stream} video_reload={video_reload} audio_updated={audio_updated} ranges={} gap_us={}",
+                    snap.position, segments::TraceRanges(&snap.buffered),
+                    segments::gap_at(&snap.buffered, snap.position),
+                ));
             }
         }
 
@@ -1503,10 +1591,11 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
 
         let waiting = feed.is_some()
             && !(final_stream && snap.position >= duration)
-            && !snap
-                .buffered
-                .iter()
-                .any(|&(a, b)| a <= snap.position + 100_000 && snap.position < b);
+            && ((!snap.ready && !initialized)
+                || !snap
+                    .buffered
+                    .iter()
+                    .any(|&(a, b)| a <= snap.position + 100_000 && snap.position < b));
 
         if waiting {
             snap.waiting = true;
@@ -1535,6 +1624,9 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
                 guard.status = snap.clone();
             }
             let sig = snap_sig(&snap);
+            if monitor.due() || (!was_waiting || seeking) && trace_start().is_some() {
+                telemetry::video(player_id, &snap, video.as_ref(), revision, c.rate);
+            }
             if sig != last_notified {
                 last_notified = sig;
                 state.notify_frame();
@@ -1555,10 +1647,11 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             });
         let need_video_seek =
             effective_seeking || cursor_ahead || (video_reload && (snap.ready || snap.position > 0));
-        let need_first_frame = !snap.ready || need_video_seek;
+        let need_first_frame = !snap.ready || need_video_seek
+            || (video.is_some() && snap.picture.is_none());
         if need_video_seek {
             if let Some(v) = &mut video {
-                v.seek(snap.position)?;
+                v.seek(&mut snap)?;
             }
         }
 
@@ -1573,7 +1666,10 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
 
         snap.seeking = false;
         snap.waiting = false;
-        snap.ended = final_stream && c.play && snap.position >= duration;
+        // Ending clears the play control below. An unrelated wake (gain,
+        // playbackRate, etc.) must not turn an ended player into a paused one
+        // at the duration, otherwise play() cannot rewind it.
+        snap.ended = final_stream && (c.play || snap.ended) && snap.position >= duration;
         snap.running = c.play && !snap.ended;
 
         // Publish controls to the dedicated audio worker BEFORE video decoding so
@@ -1615,7 +1711,7 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         let gpu_nv12_only = state.gpu_nv12_mode.load(Ordering::Acquire);
         if let Some(v) = &mut video {
             v.update(
-                &mut source,
+                &source,
                 &mut snap,
                 need_first_frame,
                 unbounded,
@@ -1626,7 +1722,8 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             )?;
         }
 
-        if feed.is_none()
+        let read_pending = video.as_ref().is_some_and(|v| v.stream.pending);
+        if feed.is_none() && !read_pending
             && (need_first_frame
                 || last_buffer.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(250)))
         {
@@ -1641,7 +1738,11 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             last_buffer = Some(now);
         }
 
-        snap.origin_tainted |= source.tainted();
+        // A pending range read may own the network lock. Its new frame cannot
+        // be published before collect(), so sample taint when the read retires.
+        if !read_pending {
+            snap.origin_tainted |= source.tainted();
+        }
         snap.ready = true;
         if let Some(worker) = &audio_worker {
             snap.audio_error = worker.shared.clock.audio_error();
@@ -1653,7 +1754,15 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         {
             let mut guard = state.lock();
             if guard.controls.seek.is_some() || guard.controls.play != c.play {
+                if guard.controls.seek.is_some() {
+                    snap.picture = guard.status.picture.clone();
+                }
                 continue;
+            }
+            if let Some(pic) = &snap.picture
+                && guard.status.picture.as_ref().is_none_or(|p| p.serial != pic.serial)
+            {
+                snap.presented = snap.presented.saturating_add(1);
             }
             guard.status = snap.clone();
             if snap.ended {
@@ -1662,6 +1771,11 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         }
         let sig = snap_sig(&snap);
         state.frame_serial.store(sig.0, Ordering::Release);
+        if monitor.due() || (need_first_frame || was_waiting || snap.ended && sig != last_notified)
+            && trace_start().is_some()
+        {
+            telemetry::video(player_id, &snap, video.as_ref(), revision, c.rate);
+        }
         if let Some(pic) = snap.picture.as_ref()
             && let Some(nv12) = pic.nv12.as_ref()
             && nv12.serial != last_direct_serial
@@ -1680,31 +1794,20 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
             continue;
         }
 
-        // Pre-decode one lookahead frame during idle budget so the next frame is
-        // ready before its presentation deadline arrives.
-        if let Some(v) = &mut video
-            && !v.ended
-            && v.queue.len() < LOOKAHEAD_FRAMES
-        {
-            let spare_us = v
-                .next_pts()
-                .map_or(10_000, |pts| pts.saturating_sub(snap.position));
-            if v.queue.is_empty() || spare_us > 4_000 {
-                v.predecode_one(&mut source, final_stream, &mut snap, &state.cancel)?;
-                if let Ok(mut guard) = state.shared.try_lock() {
-                    guard.status.decoded = snap.decoded;
-                }
-            }
+        // Decode in parallel with the clock. The worker wakes the presenter
+        // when the read completes, up to the bounded lookahead horizon.
+        if let Some(v) = &mut video {
+            v.predecode_one(&source, final_stream, snap.position, c.rate)?;
         }
 
         let wait_dur = if let Some(next_pts) = video.as_ref().and_then(Video::next_pts) {
+            let wall_clock = snap.position
+                + (then.elapsed().as_secs_f64() * 1e6 * c.rate).round() as i64;
             let live_pos = audio_worker
                 .as_ref()
                 .and_then(|w| w.shared.clock.now(seek_epoch))
-                .unwrap_or_else(|| {
-                    snap.position
-                        + (then.elapsed().as_secs_f64() * 1e6 * c.rate).round() as i64
-                });
+                .filter(|p| p.abs_diff(wall_clock) < 500_000)
+                .unwrap_or(wall_clock);
             let rem_media_us = next_pts.saturating_sub(live_pos);
             if rem_media_us <= 1_000 {
                 Duration::ZERO
@@ -1724,6 +1827,91 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_eof_does_not_hide_frames_already_in_the_presentation_queue() {
+        // No system codec required. An exhausted stream will never be asked
+        // for a packet, and its last two decoded pictures are still pending.
+        let track = Track::new(
+            1,
+            Encoding::Pcm {
+                rate: 8000,
+                channels: 1,
+                bits: 16,
+                float: false,
+            },
+            8000,
+        )
+        .unwrap();
+        let (_, wake) = Waiter::pair();
+        let mut video = Video::new(decode::Reader::open(Arc::new(track), wake).unwrap(), 1);
+        let source = SourceHandle::Memory(Arc::default());
+        let cancel = Cancel::default();
+        let mut snap = Snapshot::default();
+        for pts in [33_333, 66_666] {
+            video.queue.push_back(Sample {
+                format: Format::Nv12 {
+                    width: 4,
+                    height: 4,
+                    pitch: 4,
+                    rows: 4,
+                    bt709: false,
+                    full: false,
+                },
+                pts_us: pts,
+                duration_us: 33_333,
+                data: vec![128; 24],
+            });
+            snap.decoded += 1;
+        }
+        video.predecode_one(&source, true, 0, 1.).unwrap();
+        video.collect(&mut snap, true).unwrap();
+        assert!(video.ended);
+        for pts in [33_333, 66_666] {
+            snap.position = pts;
+            video
+                .update(&source, &mut snap, false, false, true, 1., true, &cancel)
+                .unwrap();
+            assert_eq!(snap.picture.as_ref().map(|p| p.pts), Some(pts));
+        }
+        assert_eq!(video.next_pts(), None);
+        assert_eq!(snap.dropped, 0);
+    }
+
+    #[test]
+    fn stale_audio_clock_never_holds_the_video_timeline() {
+        let clock = AudioClock::new(7);
+        clock.publish(1_000_000, 1., 7);
+        assert!(clock.now(7).is_some());
+        clock.lock().measured_at = Instant::now() - Duration::from_secs(1);
+        assert_eq!(clock.now(7), None);
+        clock.invalidate(8);
+        clock.publish(10_000_000, 1., 7);
+        assert_eq!(clock.now(8), None);
+        clock.publish(2_000_000, 1., 8);
+        assert!(clock.now(8).is_some_and(|pts| pts >= 2_000_000));
+    }
+
+    #[test]
+    fn a_disconnected_audio_endpoint_does_not_strand_the_unsent_queue() {
+        let mut sound = Sound {
+            queued: vec![0; 960],
+            at: 240,
+            started: true,
+            end: 1_200_000,
+            ..Sound::default()
+        };
+        let clock = AudioClock::new(0);
+        clock.publish(1_000_000, 1., 0);
+        sound.record_device_error(
+            ferrum_platform::media::AudioError::recoverable("disconnected"),
+            &clock,
+        );
+        assert!(sound.queued.is_empty() && sound.at == 0);
+        assert!(!sound.started);
+        assert!(sound.retry_after.is_some());
+        assert_eq!(clock.now(0), None);
+    }
 
     #[test]
     fn picture_to_rgba_lazily_converts_nv12_and_matches_sample_rgba() {

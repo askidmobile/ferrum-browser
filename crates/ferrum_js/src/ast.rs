@@ -223,6 +223,7 @@ pub struct FunctionSource {
     /// Conservative lexical test performed once at parse time.
     pub needs_arguments: bool,
     pub needs_target: bool,
+    pub may_eval: bool,
     pub start: u32,
     pub end: u32,
 }

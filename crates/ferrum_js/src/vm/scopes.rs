@@ -810,6 +810,7 @@ impl JsRuntime {
             }
             let env = self.alloc_env(Some(parent), strict);
             self.envs[env.0].strict = strict;
+            self.envs[env.0].may_eval = !strict;
             // Strict eval uses its own environment as the variable environment;
             // sloppy eval hoists into the running variable environment.
             let var_env = if strict {

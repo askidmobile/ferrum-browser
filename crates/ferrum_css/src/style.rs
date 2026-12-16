@@ -18,6 +18,10 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 mod grid;
 pub use grid::{GridLine, GridPlacement};
+mod background;
+pub use background::{BgBox, BgPattern, BgRepeat};
+mod vector;
+pub use vector::VectorStyle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow { Visible, Hidden, Clip, Scroll, Auto }
@@ -112,10 +116,71 @@ pub enum ClearMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
+    Start,
+    End,
     Left,
     Center,
     Right,
     Justify,
+}
+
+impl TextAlign {
+    pub fn physical(self, rtl: bool) -> Self {
+        match (self, rtl) {
+            (Self::Start, false) | (Self::End, true) => Self::Left,
+            (Self::Start, true) | (Self::End, false) => Self::Right,
+            _ => self,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MultiColumn {
+    /// Zero means automatic; a fixed width can determine the count.
+    pub count: u16,
+    pub width: Option<f32>,
+    pub fill_auto: bool,
+    pub explicit_gap: bool,
+}
+
+impl MultiColumn {
+    fn set(&mut self, property: &str, value: &str, ctx: UnitContext) {
+        if property == "column-fill" {
+            match value.to_ascii_lowercase().as_str() {
+                "auto" => self.fill_auto = true,
+                "balance" | "balance-all" => self.fill_auto = false,
+                _ => {}
+            }
+            return;
+        }
+        let parts = split_top_level_spaces(value);
+        if parts.is_empty() || parts.len() > if property == "columns" { 2 } else { 1 } {
+            return;
+        }
+        let mut count = None;
+        let mut width = None;
+        for part in parts {
+            if part.eq_ignore_ascii_case("auto") {
+                continue;
+            }
+            if property != "column-width" && let Ok(n) = part.parse::<u32>() {
+                if n == 0 || count.is_some() {
+                    return;
+                }
+                count = Some(n.min(1000) as u16);
+            } else if property != "column-count"
+                && width.is_none()
+                && let Some(LengthVal::Px(w)) = parse_length(part, ctx)
+                && w >= 0.
+            {
+                width = Some(w.max(1.));
+            } else {
+                return;
+            }
+        }
+        if property != "column-width" { self.count = count.unwrap_or_default(); }
+        if property != "column-count" { self.width = width; }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +311,7 @@ pub struct BackgroundLayer {
     pub pos_x: BgPos,
     pub pos_y: BgPos,
     pub size: BgSize,
-    pub no_repeat: bool,
+    pub pattern: BgPattern,
     pub fixed: bool,
 }
 
@@ -257,7 +322,7 @@ impl Default for BackgroundLayer {
             pos_x: BgPos::Ratio(0.0),
             pos_y: BgPos::Ratio(0.0),
             size: BgSize::Auto,
-            no_repeat: false,
+            pattern: BgPattern::default(),
             fixed: false,
         }
     }
@@ -359,6 +424,7 @@ pub struct StyleData {
     pub border_left_width: f32,
     pub raw_border_width: [f32; 4],
     pub border_style_none: [bool; 4],
+    pub border_current_color: [bool; 4],
     pub border_top_color: CssColor,
     pub border_right_color: CssColor,
     pub border_bottom_color: CssColor,
@@ -369,13 +435,14 @@ pub struct StyleData {
     pub background_gradient: Option<std::rc::Rc<[Gradient]>>,
     pub background_image_url: Option<String>,
     pub background_layers: Vec<BackgroundLayer>,
-    pub background_no_repeat: bool,
+    pub background_pattern: BgPattern,
     pub background_fixed: bool,
     pub background_size: BgSize,
     pub background_pos_x: BgPos,
     pub background_pos_y: BgPos,
     pub has_mask_image: bool,
     pub mask_image_url: Option<String>,
+    pub mask_gradients: Option<std::rc::Rc<[Gradient]>>,
     pub content_url: Option<String>,
     pub appearance_none: bool,
     pub accent_color: Option<CssColor>,
@@ -386,6 +453,7 @@ pub struct StyleData {
     pub color: CssColor,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
+    pub vector: Option<std::rc::Rc<VectorStyle>>,
     pub opacity: f32,
     pub filters: Option<crate::effects::Filters>,
     pub visibility_hidden: bool,
@@ -405,6 +473,7 @@ pub struct StyleData {
     leading: FontLineHeight,
     pub letter_spacing: f32,
     pub text_align: TextAlign,
+    pub direction_rtl: bool,
     pub underline: bool,
     pub line_through: bool,
     pub text_transform: TextTransform,
@@ -426,6 +495,7 @@ pub struct StyleData {
     pub order: i32,
     pub row_gap: f32,
     pub column_gap: f32,
+    pub multicol: MultiColumn,
 
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
@@ -460,6 +530,10 @@ pub struct StyleData {
     pub cursor_pointer: bool,
     pub cursor: String,
     pub outline_none: bool,
+    pub outline_visible: bool,
+    pub outline_width: f32,
+    pub outline_offset: f32,
+    pub outline_color: Option<CssColor>,
     pub pointer_events_none: bool,
     pub background_clip_text: bool,
     pub aspect_ratio: Option<f32>,
@@ -523,6 +597,7 @@ impl Default for StyleData {
             raw_border_width: [3.0; 4],
             border_style_none: [true; 4],
             border_top_color: CssColor::BLACK,
+            border_current_color: [true; 4],
             border_right_color: CssColor::BLACK,
             border_bottom_color: CssColor::BLACK,
             border_left_color: CssColor::BLACK,
@@ -532,13 +607,14 @@ impl Default for StyleData {
             background_gradient: None,
             background_image_url: None,
             background_layers: Vec::new(),
-            background_no_repeat: false,
+            background_pattern: BgPattern::default(),
             background_fixed: false,
             background_size: BgSize::Auto,
             background_pos_x: BgPos::Ratio(0.0),
             background_pos_y: BgPos::Ratio(0.0),
             has_mask_image: false,
             mask_image_url: None,
+            mask_gradients: None,
             content_url: None,
             appearance_none: false,
             accent_color: None,
@@ -549,6 +625,7 @@ impl Default for StyleData {
             color: CssColor::rgb(24, 24, 27),
             fill: SvgPaint::Unspecified,
             stroke: SvgPaint::Unspecified,
+            vector: None,
             opacity: 1.0,
             filters: None,
             visibility_hidden: false,
@@ -567,7 +644,8 @@ impl Default for StyleData {
             line_height: 19.2,
             leading: FontLineHeight::Normal,
             letter_spacing: 0.0,
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
+            direction_rtl: false,
             underline: false,
             line_through: false,
             text_transform: TextTransform::None,
@@ -589,6 +667,7 @@ impl Default for StyleData {
             order: 0,
             row_gap: 0.0,
             column_gap: 0.0,
+            multicol: MultiColumn::default(),
 
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
@@ -623,6 +702,10 @@ impl Default for StyleData {
             cursor_pointer: false,
             cursor: String::from("auto"),
             outline_none: false,
+            outline_visible: false,
+            outline_width: 3.,
+            outline_offset: 0.,
+            outline_color: None,
             pointer_events_none: false,
             background_clip_text: false,
             aspect_ratio: None,
@@ -730,6 +813,7 @@ impl ComputedStyle {
             color: parent.color,
             fill: parent.fill,
             stroke: parent.stroke,
+            vector: parent.vector.clone(),
             visibility_hidden: parent.visibility_hidden,
             font_family: parent.font_family.clone(),
             font_size: parent.font_size,
@@ -740,6 +824,7 @@ impl ComputedStyle {
             leading: parent.leading,
             letter_spacing: parent.letter_spacing,
             text_align: parent.text_align,
+            direction_rtl: parent.direction_rtl,
             underline: parent.underline,
             line_through: parent.line_through,
             text_transform: parent.text_transform,
@@ -1164,7 +1249,17 @@ fn compute_node<'a, 'b>(
         if m.pseudo_el.is_some() {
             continue;
         }
-        if m.decl.property == "all" {
+        if m.decl.property == "direction" {
+            // Resolve the writing direction before mapping logical edges
+            // even if direction comes last in the declaration list.
+            let value = style.custom_props.substitute(&m.decl.value);
+            style.direction_rtl = match value.trim().to_ascii_lowercase().as_str() {
+                "rtl" => true,
+                "ltr" | "initial" => false,
+                "inherit" | "unset" => parent_style.direction_rtl,
+                _ => style.direction_rtl,
+            };
+        } else if m.decl.property == "all" {
             let value = style.custom_props.substitute(&m.decl.value);
             let value = value.trim();
             if value.eq_ignore_ascii_case("initial") {
@@ -1378,7 +1473,7 @@ fn compute_node<'a, 'b>(
         );
     }
     style.finish_line_height();
-    finalize_border_widths(&mut style);
+    finalize_box_paint(&mut style);
     if style.after_out_of_flow
         && let Some(ap) = after_pos_decl
         && !ap.content.is_empty()
@@ -1441,7 +1536,7 @@ fn compute_node<'a, 'b>(
         if style.before_content.is_some() {
             bst.content_url = before_content_url;
             bst.finish_line_height();
-            finalize_border_widths(&mut bst);
+            finalize_box_paint(&mut bst);
             style.before_out_of_flow = matches!(bst.position,Position::Absolute|Position::Fixed);
             if bst.display != Display::None {
                 style.before_block = Some(Box::new(bst));
@@ -1483,7 +1578,7 @@ fn compute_node<'a, 'b>(
         if style.after_content.is_some() {
             ast.content_url = after_content_url;
             ast.finish_line_height();
-            finalize_border_widths(&mut ast);
+            finalize_box_paint(&mut ast);
             style.after_out_of_flow = matches!(ast.position,Position::Absolute|Position::Fixed);
             let has_rich_box = ast.background_image_url.is_some()
                 || !ast.background_layers.is_empty()
@@ -1536,9 +1631,21 @@ fn compute_node<'a, 'b>(
 fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaration> {
     let mut out = Vec::new();
     let tag = el.tag_name.as_str();
+    if let Some(dir) = el.get_attr("dir")
+        && (dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl"))
+    {
+        out.push(Declaration {
+            property: "direction".into(),
+            value: dir.to_owned(),
+            important: false,
+        });
+    }
 
     if el.namespace == ferrum_html::Namespace::Svg {
-        for name in ["fill","stroke","color","opacity"] {
+        for name in [
+            "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
+            "stroke-width", "fill-rule", "text-anchor", "dominant-baseline",
+        ] {
             if let Some(v)=el.get_attr(name){
                 out.push(Declaration { property:name.to_owned(), value:v.to_owned(), important:false });
             }
@@ -1672,6 +1779,24 @@ fn expand_box_4<T: Clone>(vals: &[T]) -> Option<[T; 4]> {
     Some(indices.map(|i| vals[i].clone()))
 }
 
+// A shorthand is invalid as a whole if any component is invalid. Dropping
+// just one token can turn a single horizontal margin into four margins.
+fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool) -> Option<Vec<LengthVal>> {
+    let parts = split_top_level_spaces(val);
+    if parts.is_empty() || parts.len() > max {
+        return None;
+    }
+    parts.into_iter().map(|part| {
+        let length = parse_length(part, ctx)?;
+        match length {
+            LengthVal::None => None,
+            LengthVal::Auto if padding => None,
+            LengthVal::Px(v) | LengthVal::Percent(v) if padding && v < 0. && !part.contains('(') => None,
+            _ => Some(length),
+        }
+    }).collect()
+}
+
 fn apply_declaration(
     st: &mut ComputedStyle,
     parent: &ComputedStyle,
@@ -1680,6 +1805,17 @@ fn apply_declaration(
     ctx: UnitContext,
     parent_ctx: UnitContext,
 ) {
+    let prop = if st.direction_rtl {
+        match prop {
+            "inset-inline-start" => "right",
+            "inset-inline-end" => "left",
+            "margin-inline-start" => "margin-right",
+            "margin-inline-end" => "margin-left",
+            "padding-inline-start" => "padding-right",
+            "padding-inline-end" => "padding-left",
+            _ => prop,
+        }
+    } else { prop };
     if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
     {
@@ -1961,10 +2097,7 @@ fn apply_declaration(
         }
         "transform-origin" | "-webkit-transform-origin" => st.transforms.set_origin(val, ctx),
         "inset" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 4, false) else { return };
             if let Some([t, r, b, l]) = expand_box_4(&parts) {
                 st.top = t;
                 st.right = r;
@@ -1973,20 +2106,15 @@ fn apply_declaration(
             }
         }
         "inset-inline" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, false) else { return };
             if let Some(first) = parts.first() {
-                st.left = first.clone();
-                st.right = parts.get(1).unwrap_or(first).clone();
+                let end = parts.get(1).unwrap_or(first);
+                st.left = if st.direction_rtl { end } else { first }.clone();
+                st.right = if st.direction_rtl { first } else { end }.clone();
             }
         }
         "inset-block" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, false) else { return };
             if let Some(first) = parts.first() {
                 st.top = first.clone();
                 st.bottom = parts.get(1).unwrap_or(first).clone();
@@ -2081,10 +2209,7 @@ fn apply_declaration(
             }
         }
         "margin" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 4, false) else { return };
             if let Some([t, r, b, l]) = expand_box_4(&parts) {
                 st.margin_top = t;
                 st.margin_right = r;
@@ -2113,30 +2238,22 @@ fn apply_declaration(
             }
         }
         "margin-inline" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, false) else { return };
             if let Some(first) = parts.first() {
-                st.margin_left = first.clone();
-                st.margin_right = parts.get(1).unwrap_or(first).clone();
+                let end = parts.get(1).unwrap_or(first);
+                st.margin_left = if st.direction_rtl { end } else { first }.clone();
+                st.margin_right = if st.direction_rtl { first } else { end }.clone();
             }
         }
         "margin-block" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, false) else { return };
             if let Some(first) = parts.first() {
                 st.margin_top = first.clone();
                 st.margin_bottom = parts.get(1).unwrap_or(first).clone();
             }
         }
         "padding" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 4, true) else { return };
             if let Some([t, r, b, l]) = expand_box_4(&parts) {
                 st.padding_top = t;
                 st.padding_right = r;
@@ -2165,20 +2282,15 @@ fn apply_declaration(
             }
         }
         "padding-inline" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, true) else { return };
             if let Some(first) = parts.first() {
-                st.padding_left = first.clone();
-                st.padding_right = parts.get(1).unwrap_or(first).clone();
+                let end = parts.get(1).unwrap_or(first);
+                st.padding_left = if st.direction_rtl { end } else { first }.clone();
+                st.padding_right = if st.direction_rtl { first } else { end }.clone();
             }
         }
         "padding-block" => {
-            let parts: Vec<LengthVal> = split_top_level_spaces(val)
-                .into_iter()
-                .filter_map(|p| parse_length(p, ctx))
-                .collect();
+            let Some(parts) = box_lengths(val, ctx, 2, true) else { return };
             if let Some(first) = parts.first() {
                 st.padding_top = first.clone();
                 st.padding_bottom = parts.get(1).unwrap_or(first).clone();
@@ -2193,12 +2305,18 @@ fn apply_declaration(
             };
             st.has_mask_image = low != "none"
                 && (url.is_some() || low.contains("url(") || low.contains("gradient("));
+            st.mask_gradients = if !low.contains("url(") && low.contains("gradient(") {
+                parse_layers(val, cc, dark, ctx)
+            } else {
+                None
+            };
             st.mask_image_url = url;
         }
         "border" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width = [raw_w; 4];
             st.border_style_none = [is_none; 4];
+            st.border_current_color = [col.is_none(); 4];
             let c = col.unwrap_or(cc);
             st.border_top_color = c;
             st.border_right_color = c;
@@ -2209,24 +2327,28 @@ fn apply_declaration(
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[0] = raw_w;
             st.border_style_none[0] = is_none;
+            st.border_current_color[0] = col.is_none();
             st.border_top_color = col.unwrap_or(cc);
         }
         "border-right" | "border-inline-end" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[1] = raw_w;
             st.border_style_none[1] = is_none;
+            st.border_current_color[1] = col.is_none();
             st.border_right_color = col.unwrap_or(cc);
         }
         "border-bottom" | "border-block-end" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[2] = raw_w;
             st.border_style_none[2] = is_none;
+            st.border_current_color[2] = col.is_none();
             st.border_bottom_color = col.unwrap_or(cc);
         }
         "border-left" | "border-inline-start" => {
             let (raw_w, is_none, col) = parse_border_shorthand_full(val, ctx, cc, dark);
             st.raw_border_width[3] = raw_w;
             st.border_style_none[3] = is_none;
+            st.border_current_color[3] = col.is_none();
             st.border_left_color = col.unwrap_or(cc);
         }
         "border-width" => {
@@ -2259,11 +2381,13 @@ fn apply_declaration(
             }
         }
         "border-color" => {
-            let parts: Vec<CssColor> = split_top_level_spaces(val)
+            let parts: Option<Vec<_>> = split_top_level_spaces(val)
                 .into_iter()
-                .filter_map(|p| parse_color_themed(p, cc, dark))
+                .map(|p| parse_color_themed(p, cc, dark).map(|c| (c, p.eq_ignore_ascii_case("currentcolor"))))
                 .collect();
-            if let Some([t, r, b, l]) = expand_box_4(&parts) {
+            if let Some(values) = parts.and_then(|p| expand_box_4(&p)) {
+                st.border_current_color = values.map(|(_, current)| current);
+                let [t, r, b, l] = values.map(|(color, _)| color);
                 st.border_top_color = t;
                 st.border_right_color = r;
                 st.border_bottom_color = b;
@@ -2273,29 +2397,37 @@ fn apply_declaration(
         "border-top-color" => {
             if val.eq_ignore_ascii_case("inherit") {
                 st.border_top_color = parent.border_top_color;
+                st.border_current_color[0] = parent.border_current_color[0];
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_top_color = c;
+                st.border_current_color[0] = val.eq_ignore_ascii_case("currentcolor");
             }
         }
         "border-right-color" => {
             if val.eq_ignore_ascii_case("inherit") {
                 st.border_right_color = parent.border_right_color;
+                st.border_current_color[1] = parent.border_current_color[1];
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_right_color = c;
+                st.border_current_color[1] = val.eq_ignore_ascii_case("currentcolor");
             }
         }
         "border-bottom-color" => {
             if val.eq_ignore_ascii_case("inherit") {
                 st.border_bottom_color = parent.border_bottom_color;
+                st.border_current_color[2] = parent.border_current_color[2];
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_bottom_color = c;
+                st.border_current_color[2] = val.eq_ignore_ascii_case("currentcolor");
             }
         }
         "border-left-color" => {
             if val.eq_ignore_ascii_case("inherit") {
                 st.border_left_color = parent.border_left_color;
+                st.border_current_color[3] = parent.border_current_color[3];
             } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.border_left_color = c;
+                st.border_current_color[3] = val.eq_ignore_ascii_case("currentcolor");
             }
         }
         "border-style" => {
@@ -2351,6 +2483,8 @@ fn apply_declaration(
                 st.border_radius[3] = r;
             }
         }
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => vector::apply(st, prop, val, ctx),
         "fill" | "stroke" => {
             let value = if val.eq_ignore_ascii_case("none") {
                 Some(SvgPaint::Color(CssColor::TRANSPARENT))
@@ -2366,7 +2500,9 @@ fn apply_declaration(
             }
         }
         "color" => {
-            if let Some(c) = parse_color_themed(val, cc, dark) {
+            if val.eq_ignore_ascii_case("currentcolor") {
+                st.color = parent.color;
+            } else if let Some(c) = parse_color_themed(val, cc, dark) {
                 st.color = c;
             }
         }
@@ -2407,7 +2543,7 @@ fn apply_declaration(
                                 pos_x: p.pos_x,
                                 pos_y: p.pos_y,
                                 size: p.size,
-                                no_repeat: p.no_repeat,
+                                pattern: p.pattern,
                                 fixed: p.fixed,
                             }
                         } else {
@@ -2416,7 +2552,7 @@ fn apply_declaration(
                                 pos_x: st.background_pos_x,
                                 pos_y: st.background_pos_y,
                                 size: st.background_size,
-                                no_repeat: st.background_no_repeat,
+                                pattern: st.background_pattern,
                                 fixed: st.background_fixed,
                             }
                         };
@@ -2435,18 +2571,37 @@ fn apply_declaration(
             }
         }
         "background-repeat" => {
-            let parts = crate::values::split_top_level_commas(val);
-            let flags: Vec<bool> = parts
-                .iter()
-                .map(|p| p.to_ascii_lowercase().contains("no-repeat"))
-                .collect();
-            if let Some(&first) = flags.first() {
-                st.background_no_repeat = first;
-            }
-            if !flags.is_empty() && (!st.background_layers.is_empty() || flags.len() > 1) {
-                ensure_bg_layer_slots(st, flags.len());
+            let Some(modes) = crate::values::split_top_level_commas(val).into_iter()
+                .map(background::repeat).collect::<Option<Vec<_>>>() else { return };
+            let Some(&first) = modes.first() else { return };
+            st.background_pattern.repeat = first;
+            if !st.background_layers.is_empty() || modes.len() > 1 {
+                ensure_bg_layer_slots(st, modes.len());
                 for (i, layer) in st.background_layers.iter_mut().enumerate() {
-                    layer.no_repeat = flags[i % flags.len()];
+                    layer.pattern.repeat = modes[i % modes.len()];
+                }
+            }
+        }
+        "background-origin" | "background-clip" | "-webkit-background-clip" => {
+            let origin = prop == "background-origin";
+            if !origin && val.eq_ignore_ascii_case("text") {
+                st.background_clip_text = true;
+                return;
+            }
+            let Some(boxes) = crate::values::split_top_level_commas(val).into_iter()
+                .map(background::visual_box).collect::<Option<Vec<_>>>() else { return };
+            let Some(&first) = boxes.first() else { return };
+            if origin {
+                st.background_pattern.origin = first;
+            } else {
+                st.background_clip_text = false;
+                st.background_pattern.clip = first;
+            }
+            if !st.background_layers.is_empty() || boxes.len() > 1 {
+                ensure_bg_layer_slots(st, boxes.len());
+                for (i, layer) in st.background_layers.iter_mut().enumerate() {
+                    let area = boxes[i % boxes.len()];
+                    if origin { layer.pattern.origin = area; } else { layer.pattern.clip = area; }
                 }
             }
         }
@@ -2492,7 +2647,8 @@ fn apply_declaration(
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_layers.clear();
-                st.background_no_repeat = false;
+                st.background_pattern = BgPattern::default();
+                st.background_clip_text = false;
                 st.background_fixed = false;
                 st.background_size = BgSize::Auto;
                 st.background_pos_x = BgPos::Ratio(0.0);
@@ -2518,23 +2674,22 @@ fn apply_declaration(
                 if color_count > 1 {
                     return;
                 }
+                let raw_layers = crate::values::split_top_level_commas(val);
+                let Some(patterns) = raw_layers.iter().map(|layer| background::shorthand(layer))
+                    .collect::<Option<Vec<_>>>() else { return };
                 // Shorthand resets unspecified sub-properties to initial values
                 st.background_color = CssColor::TRANSPARENT;
                 st.background_gradient = None;
                 st.background_image_url = None;
                 st.background_layers.clear();
-                st.background_no_repeat = false;
+                st.background_pattern = patterns.first().copied().unwrap_or_default();
+                st.background_clip_text = false;
                 st.background_fixed = false;
                 st.background_size = BgSize::Auto;
                 st.background_pos_x = BgPos::Ratio(0.0);
                 st.background_pos_y = BgPos::Ratio(0.0);
 
-                let raw_layers = crate::values::split_top_level_commas(val);
                 let first_layer = raw_layers.first().copied().unwrap_or(val);
-                let low = first_layer.to_ascii_lowercase();
-                if low.contains("no-repeat") {
-                    st.background_no_repeat = true;
-                }
                 if split_top_level_spaces(first_layer)
                     .iter()
                     .any(|t| t.trim_end_matches(',').eq_ignore_ascii_case("fixed"))
@@ -2551,7 +2706,7 @@ fn apply_declaration(
                 if raw_layers.len() > 1 {
                     let mut layers = Vec::with_capacity(raw_layers.len());
                     let mut first_url: Option<String> = None;
-                    for raw_layer in &raw_layers {
+                    for (raw_layer, pattern) in raw_layers.iter().zip(patterns) {
                         let image = parse_bg_layer_image(raw_layer, cc, dark, ctx);
                         if first_url.is_none()
                             && let BackgroundLayerImage::Url(ref u) = image
@@ -2564,8 +2719,6 @@ fn apply_declaration(
                         let size = ls
                             .and_then(|s| parse_background_size_shorthand_prefix(s, ctx))
                             .unwrap_or(BgSize::Auto);
-                        let llow = raw_layer.to_ascii_lowercase();
-                        let no_repeat = llow.contains("no-repeat");
                         let fixed = split_top_level_spaces(raw_layer)
                             .iter()
                             .any(|t| t.trim_end_matches(',').eq_ignore_ascii_case("fixed"));
@@ -2574,7 +2727,7 @@ fn apply_declaration(
                             pos_x: px,
                             pos_y: py,
                             size,
-                            no_repeat,
+                            pattern,
                             fixed,
                         });
                     }
@@ -2696,10 +2849,8 @@ fn apply_declaration(
             }
         }
         "opacity" => {
-            if let Some(op) = val.strip_suffix('%').and_then(|n| n.parse::<f32>().ok()).map(|n| n / 100.)
-                .or_else(|| crate::values::parse_number(val,ctx)).filter(|n| n.is_finite())
-            {
-                st.opacity = op.clamp(0.0, 1.0);
+            if let Some(op) = vector::alpha(val, ctx) {
+                st.opacity = op;
             }
         }
         "visibility" => {
@@ -2714,21 +2865,38 @@ fn apply_declaration(
             }
         }
         "outline" => {
-            let low = val.trim().to_ascii_lowercase();
-            st.outline_none = low == "none"
-                || low == "0"
-                || low == "0px"
-                || low.split_whitespace().any(|t| t == "none" || t == "0" || t == "0px");
+            let (width, none, color) = parse_border_shorthand_full(val, ctx, cc, dark);
+            let auto = val.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("auto"));
+            st.outline_visible = !none;
+            st.outline_none = none && !auto;
+            st.outline_width = width;
+            st.outline_color = color;
         }
         "outline-style" => {
-            st.outline_none = val.trim().eq_ignore_ascii_case("none");
+            let low = val.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "none" | "auto" | "solid" | "dashed" | "dotted"
+                | "double" | "groove" | "ridge" | "inset" | "outset")
+            {
+                st.outline_none = low == "none";
+                st.outline_visible = !matches!(low.as_str(), "none" | "auto");
+            }
         }
         "outline-width" => {
-            let low = val.trim().to_ascii_lowercase();
-            st.outline_none = low == "0" || low == "0px";
+            if let Some(width) = parse_border_width_token(val, ctx) {
+                st.outline_width = width;
+            }
         }
-        "background-clip" | "-webkit-background-clip" => {
-            st.background_clip_text = val.trim().eq_ignore_ascii_case("text");
+        "outline-offset" => {
+            if let Some(LengthVal::Px(offset)) = parse_length(val, ctx) {
+                st.outline_offset = offset;
+            }
+        }
+        "outline-color" => {
+            if val.eq_ignore_ascii_case("currentcolor") {
+                st.outline_color = None;
+            } else if let Some(color) = parse_color_themed(val, cc, dark) {
+                st.outline_color = Some(color);
+            }
         }
         "aspect-ratio" => {
             let low = val.trim().to_ascii_lowercase();
@@ -2856,9 +3024,11 @@ fn apply_declaration(
         }
         "text-align" => {
             st.text_align = match val.to_ascii_lowercase().as_str() {
-                "left" | "start" => TextAlign::Left,
+                "left" => TextAlign::Left,
+                "start" => TextAlign::Start,
                 "center" => TextAlign::Center,
-                "right" | "end" => TextAlign::Right,
+                "right" => TextAlign::Right,
+                "end" => TextAlign::End,
                 "justify" => TextAlign::Justify,
                 _ => st.text_align,
             };
@@ -3035,6 +3205,9 @@ fn apply_declaration(
                 st.flex_basis = basis.unwrap_or(LengthVal::Percent(0.));
             }
         }
+        "columns" | "column-count" | "column-width" | "column-fill" => {
+            st.multicol.set(prop, val, ctx);
+        }
         "gap" | "grid-gap" => {
             let parts: Vec<f32> = split_top_level_spaces(val)
                 .into_iter()
@@ -3043,6 +3216,7 @@ fn apply_declaration(
             if let Some(&rg) = parts.first() {
                 st.row_gap = rg.max(0.0);
                 st.column_gap = parts.get(1).copied().unwrap_or(rg).max(0.0);
+                st.multicol.explicit_gap = true;
             }
         }
         "row-gap" | "grid-row-gap" => {
@@ -3051,8 +3225,12 @@ fn apply_declaration(
             }
         }
         "column-gap" | "grid-column-gap" => {
-            if let Some(g) = parse_px(val, ctx) {
+            if val.eq_ignore_ascii_case("normal") {
+                st.column_gap = 0.;
+                st.multicol.explicit_gap = false;
+            } else if let Some(g) = parse_px(val, ctx) {
                 st.column_gap = g.max(0.0);
+                st.multicol.explicit_gap = true;
             }
         }
         prop @ ("grid-template" | "grid") => {
@@ -3316,7 +3494,19 @@ fn parse_border_width_token(s: &str, ctx: UnitContext) -> Option<f32> {
     }
 }
 
-fn finalize_border_widths(st: &mut ComputedStyle) {
+fn finalize_box_paint(st: &mut ComputedStyle) {
+    // Resolve after the complete cascade. In particular, the winning color
+    // can come from an inline rule after an inherited shadow was copied.
+    let color = st.color;
+    if st.border_current_color[0] { st.border_top_color = color; }
+    if st.border_current_color[1] { st.border_right_color = color; }
+    if st.border_current_color[2] { st.border_bottom_color = color; }
+    if st.border_current_color[3] { st.border_left_color = color; }
+    for shadow in &mut st.box_shadows {
+        if shadow.current_color {
+            shadow.color = color;
+        }
+    }
     st.border_top_width = if st.border_style_none[0] { 0.0 } else { st.raw_border_width[0] };
     st.border_right_width = if st.border_style_none[1] { 0.0 } else { st.raw_border_width[1] };
     st.border_bottom_width = if st.border_style_none[2] { 0.0 } else { st.raw_border_width[2] };
@@ -3345,6 +3535,8 @@ fn parse_border_shorthand_full(
             has_visible_style = true;
         } else if let Some(w) = parse_border_width_token(tok, ctx) {
             width = w;
+        } else if low == "currentcolor" {
+            color = None;
         } else if let Some(c) = parse_color_themed(tok, current_color, dark_mode) {
             color = Some(c);
         }
@@ -3526,7 +3718,7 @@ fn ensure_bg_layer_slots(st: &mut StyleData, count: usize) {
             pos_x: st.background_pos_x,
             pos_y: st.background_pos_y,
             size: st.background_size,
-            no_repeat: st.background_no_repeat,
+            pattern: st.background_pattern,
             fixed: st.background_fixed,
         });
     }
@@ -3536,7 +3728,7 @@ fn ensure_bg_layer_slots(st: &mut StyleData, count: usize) {
             pos_x: st.background_pos_x,
             pos_y: st.background_pos_y,
             size: st.background_size,
-            no_repeat: st.background_no_repeat,
+            pattern: st.background_pattern,
             fixed: st.background_fixed,
         };
         st.background_layers.resize(count, fallback);
@@ -4046,7 +4238,7 @@ fn parse_url_fn_at(s: &str) -> Option<(String, usize)> {
         return None;
     }
     let bytes = after_ws.as_bytes();
-    let is_data = after_ws.len() >= 5 && after_ws[..5].eq_ignore_ascii_case("data:");
+    let is_data = bytes.get(..5).is_some_and(|v| v.eq_ignore_ascii_case(b"data:"));
     let mut out = String::new();
     let mut i = 0usize;
     let mut nested_parens = 0usize;
@@ -4066,6 +4258,13 @@ fn parse_url_fn_at(s: &str) -> Option<(String, usize)> {
             out.push('(');
             i += 1;
             continue;
+        }
+        // An unquoted URL cannot contain a literal opening parenthesis or
+        // quote. In particular, url(path(...)) is not a relative filename.
+        // Escaped delimiters were consumed above. Keep the existing tolerant
+        // handling of inline data URLs used for SVG backgrounds.
+        if !is_data && matches!(b, b'(' | b'\'' | b'"') {
+            return None;
         }
         if b == b')' {
             if nested_parens > 0 {
@@ -4523,6 +4722,23 @@ mod stacking_and_bg_tests {
         }
         assert!(st("zcalc").has_z_index);
         assert_eq!(st("zcalc").z_index, 5);
+    }
+
+    #[test]
+    fn invalid_box_shorthand_cannot_drop_only_the_bad_component() {
+        let (doc, styles) = styles_for(
+            "<div id='shelf'></div>",
+            "#shelf { margin:2px 3px; margin:unset -16px; margin-block:bad 4px;
+               padding:16px 0; padding:inline 2px; padding-inline:4px 5px 6px;
+               padding-block:auto 7px; padding:-4px 5px; inset:0 auto; inset:none 3px }",
+        );
+        let st = &styles[&doc.get_element_by_id("shelf").unwrap()];
+        assert_eq!(st.margin_top, LengthVal::Px(2.));
+        assert_eq!(st.margin_left, LengthVal::Px(3.));
+        assert_eq!(st.padding_top, LengthVal::Px(16.));
+        assert_eq!(st.padding_right, LengthVal::Px(0.));
+        assert_eq!(st.top, LengthVal::Px(0.));
+        assert_eq!(st.left, LengthVal::Auto);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! language-level object layouts are interpreted by the other process.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub type Result<T> = io::Result<T>;
 /// A 64 MiB HTTP response plus the URL, headers and envelope.
@@ -439,7 +439,14 @@ wire_enum!(Service {1=>Http,2=>Cookie,3=>Socket,4=>Storage,5=>Channel,6=>Interna
 /// Optional ordered intermediate packets for an in-flight RPC. Implementations
 /// run on the pipe reader: they must neither block on RPC nor run script.
 pub type Progress = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
-type Call = dyn Fn(Service, Vec<u8>, Option<Progress>) -> Result<Vec<u8>> + Send + Sync;
+/// Local observations only. The lifetime token is never serialized or
+/// retained strongly by the worker that is waiting for its reply.
+#[derive(Default)]
+pub struct RequestOptions {
+    pub progress: Option<Progress>,
+    pub lifetime: Option<Weak<()>>,
+}
+type Call = dyn Fn(Service, Vec<u8>, RequestOptions) -> Result<Vec<u8>> + Send + Sync;
 #[derive(Clone)]
 pub struct Peer(Arc<Call>);
 impl Peer {
@@ -449,6 +456,11 @@ impl Peer {
     pub fn with_progress(
         call: impl Fn(Service, Vec<u8>, Option<Progress>) -> Result<Vec<u8>> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_options(move |kind, bytes, options| call(kind, bytes, options.progress))
+    }
+    pub fn with_options(
+        call: impl Fn(Service, Vec<u8>, RequestOptions) -> Result<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(call))
     }
     pub fn request<T: Wire>(&self, service: Service, body: &impl Wire) -> Result<T> {
@@ -457,7 +469,12 @@ impl Peer {
     pub fn request_with_progress<T: Wire>(
         &self, service: Service, body: &impl Wire, progress: Option<Progress>,
     ) -> Result<T> {
-        T::decode(&(self.0)(service, body.encode()?, progress)?)
+        self.request_with_options(service, body, RequestOptions { progress, lifetime: None })
+    }
+    pub fn request_with_options<T: Wire>(
+        &self, service: Service, body: &impl Wire, options: RequestOptions,
+    ) -> Result<T> {
+        T::decode(&(self.0)(service, body.encode()?, options)?)
     }
 }
 

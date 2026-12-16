@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Browser checks · @@LABEL@@</title>
+<link rel="icon" href="data:,">
+@@RESOURCES@@
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#111318;color:#f5f6f8;font:16px/1.5 Arial,sans-serif}
+main {width:900px;margin:48px 0 0 72px}
+h1 {font-size:32px;margin:8px 0 22px}
+p {color:#bbc3cf;margin:8px 0}
+#suite {font-weight:bold;color:#ff7089;letter-spacing:2px}
+#geometry {width:800px;height:216px;position:relative;background:#242934}
+#grid {display:grid;width:800px;grid-template-columns:150px 1fr 2fr;gap:16px}
+#grid div {background:#ab2f49;height:48px}
+#row {display:flex;margin-top:12px;align-items:center;justify-content:space-between;
+       padding-inline:max(22px,env(safe-area-inset-left));height:64px;background:#353e4b}
+#row b {display:block;width:80px;height:36px;background:#e9b665}
+#bar {position:relative;margin-top:12px;line-height:36px;padding:3px 14px;border:3px solid #697486}
+#dot {position:absolute;background:#41c9c2;width:12px;height:12px;border-radius:6px}
+#copy {display:inline-block;vertical-align:top;width:120px;height:28px;background:#375e68}
+#tag {position:absolute;right:14px;top:9px;width:50px;height:22px;background:#97b6ef}
+#move {height:16px;width:16px;background:#ff526f}
+#samples {display:flex;visibility:hidden;height:1px;overflow:hidden}
+#items {display:grid;width:800px;grid-template-columns:repeat(30,1fr);gap:4px}
+.item {height:5px;background:#424e64}
+.on {background:#52c7a0}
+button {font:inherit;color:white;background:#b5183e;border:0;padding:8px 18px;margin:16px 0}
+</style>
+</head>
+<body>
+<main>
+<div id="suite">@@LABEL@@ · RUN <span id="step"></span> / @@RUNS@@</div>
+<h1 id="status">Loading resources</h1>
+<div id="geometry">
+  <div id="grid"><div id="a"></div><div id="b"></div><div id="c"></div></div>
+  <div id="row"><b id="start"></b><b id="middle"></b><b id="end"></b></div>
+  <div id="bar"><span><i id="dot"></i><span id="copy"></span></span><i id="tag"></i></div>
+  <div id="move"></div>
+</div>
+<div id="samples"></div>
+<button id="action" type="button">Toggle rows</button>
+<div id="items"></div>
+<p id="result" aria-live="polite"></p>
+</main>
+<script>
+const runIndex = @@INDEX@@;
+const byId = id => document.getElementById(id);
+byId("step").textContent = runIndex + 1;
+const data = {checks: {}, geometry: {}};
+const round = x => Math.round(x * 1000) / 1000;
+const now = () => performance.now();
+function finish() {
+    const allOK = Object.keys(data.checks).every(k => data.checks[k]);
+    byId("status").textContent = allOK ? "Saving results" : "Failed checks";
+    byId("result").textContent = JSON.stringify(data.checks);
+    const request = new XMLHttpRequest();
+    request.open("POST", "/@@LABEL@@/results/" + runIndex);
+    request.setRequestHeader("Content-Type", "application/json");
+    request.onload = function () {
+        if (request.status !== 200) {
+            byId("status").textContent = "Report rejected";
+        } else if (runIndex + 1 < @@RUNS@@) {
+            setTimeout(() => location.href = "/@@LABEL@@/run/" + (runIndex + 1), 100);
+        } else {
+            byId("status").textContent = allOK ? "Complete" : "Complete with failures";
+            document.title = byId("status").textContent + " · @@LABEL@@";
+        }
+    };
+    request.onerror = () => byId("status").textContent = "Report failed";
+    request.send(JSON.stringify(data));
+}
+function animate() {
+    const start = now();
+    let n = 0, last = start;
+    data.intervals = [];
+    function step() {
+        const stamp = now();
+        data.intervals.push(round(stamp - last));
+        last = stamp;
+        byId("move").style.width = (n + 1) * 32 + "px";
+        if (++n < 25) requestAnimationFrame(step);
+        else {
+            data.raf_ms = round((stamp - start) / n);
+            data.checks.animation = byId("move").offsetWidth === 800;
+            finish();
+        }
+    }
+    requestAnimationFrame(step);
+}
+function measure() {
+    data.paint_ms = round(now());
+    byId("status").textContent = "Measuring layout and events";
+    const expected = [];
+    let cssOK = true;
+    for (let i = 0; i < @@COUNT@@; i++) {
+        expected.push(i);
+        const el = document.createElement("div");
+        el.className = "sample" + i;
+        byId("samples").appendChild(el);
+        cssOK = cssOK && el.offsetWidth === 40 + i;
+    }
+    data.checks.style = cssOK;
+    data.checks.scripts = (window.parts || []).join() === expected.join();
+    const list = byId("items");
+    let events = 0;
+    byId("action").addEventListener("click", function () {
+        events++;
+        for (const item of list.querySelectorAll(".item")) item.classList.toggle("on");
+    });
+    let start = now();
+    for (let i = 0; i < 300; i++) {
+        const el = document.createElement("div");
+        el.className = "item";
+        el.id = "row-" + i;
+        list.appendChild(el);
+    }
+    for (let i = 0; i < 3; i++) byId("action").click();
+    const count = list.querySelectorAll(".item.on").length;
+    let found = 0;
+    for (let i = 0; i < 1200; i++) {
+        if (document.querySelector("#row-" + (i % 300))) found++;
+    }
+    data.dom_ms = round(now() - start);
+    data.checks.events = count === 300 && events === 3 && found === 1200;
+    start = now();
+    for (const id of ["a","b","c","start","middle","end","bar","dot","copy","tag","items"]) {
+        const r = byId(id).getBoundingClientRect();
+        data.geometry[id] = [r.x, r.y, r.width, r.height].map(round);
+    }
+    const g = data.geometry;
+    data.checks.grid = Math.abs(g.c[0] + g.c[2] - g.a[0] - 800) < 1;
+    data.checks.flex = g.start[0] === g.a[0] + 22 && g.end[0] === g.a[0] + 698;
+    data.checks.absolute = g.dot[1] === g.copy[1] && g.tag[0] === g.bar[0] + 733;
+    data.layout_ms = round(now() - start);
+    const order = [];
+    queueMicrotask(() => order.push(1));
+    Promise.resolve().then(() => order.push(2));
+    setTimeout(function () {
+        data.checks.microtasks = order.join() === "1,2";
+        animate();
+    }, 0);
+}
+window.addEventListener("load", () => requestAnimationFrame(() => requestAnimationFrame(measure)));
+</script>
+</body></html>

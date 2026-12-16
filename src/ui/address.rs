@@ -13,7 +13,7 @@ struct Parts {
     path: String,
 }
 
-fn elide(s: &str, right: bool, mut fits: impl FnMut(&str) -> bool) -> String {
+pub(super) fn elide(s: &str, right: bool, mut fits: impl FnMut(&str) -> bool) -> String {
     // Bound measuring work even for an embedded data URL or a huge label.
     const LIMIT: usize = 768;
     let mut buf;
@@ -128,7 +128,7 @@ pub(super) fn display(
     full: &str,
     pal: &UiPalette,
 ) {
-    const SIZE: f32 = 14.0;
+    const SIZE: f32 = ADDRESS_FONT_SIZE;
     let Parts {
         prefix,
         domain,
@@ -136,8 +136,7 @@ pub(super) fn display(
     } = parts(url, full, (rect.width - 1.).max(0.), |s, bold| {
         fonts.measure_text(s, FONT_UI, SIZE, if bold { 500 } else { 400 }, false, 0.)
     });
-    let (asc, _) = fonts.font_vertical_metrics(FONT_UI, SIZE, 400, false);
-    let y = rect.y + ((rect.height - SIZE) * 0.5).max(0.) + asc;
+    let y = text_baseline(fonts, rect, SIZE);
     painter.push_clip(rect.x, rect.y, rect.width, rect.height);
     let mut x = rect.x;
     for (s, w, c) in [

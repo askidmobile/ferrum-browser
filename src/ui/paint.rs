@@ -8,7 +8,6 @@ use super::motion;
 use super::*;
 use crate::assets::{FONT_MONO, FONT_UI, icon_path, mark_image};
 
-const ADDRESS_FONT_SIZE: f32 = 13.5;
 const TAB_TITLE_SIZE: f32 = 13.0;
 const SUGGESTION_ICON_SIZE: f32 = 18.0;
 
@@ -19,6 +18,50 @@ fn with_alpha(c: [u8; 4], a: f32) -> [u8; 4] {
 
 fn item_center_y(rect: Rect, font_size: f32) -> f32 {
     rect.y + rect.height * 0.5 + font_size * 0.36
+}
+
+fn console_lines<'a>(fonts: &mut FontSystem, text: &'a str, max_width: f32) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let stops = fonts.char_x_positions(line, FONT_MONO, 12., 400, false, 0.);
+        let mut start = 0;
+        let mut origin = 0.;
+        let mut word = None;
+        for (i, (offset, ch)) in line.char_indices().enumerate() {
+            let Some(&end) = stops.get(i + 1) else { break };
+            if end - origin > max_width && offset > start {
+                let (next, x) = word.take().filter(|&(at, pen)| {
+                    at > start && end - pen <= max_width
+                }).unwrap_or((offset, stops[i]));
+                lines.push(&line[start..next]);
+                start = next;
+                origin = x;
+            }
+            if ch.is_whitespace() {
+                word = Some((offset + ch.len_utf8(), end));
+            }
+        }
+        lines.push(&line[start..]);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_console_messages_and_long_unbroken_names_remain_readable() {
+        let mut fonts = FontSystem::new();
+        let text = "Ошибка: тест с пробелами\nverylongidentifier😀suffix";
+        let lines = console_lines(&mut fonts, text, 94.);
+        assert_eq!(lines.concat(), text.replace('\n', ""));
+        assert!(lines.len() >= 4);
+        for line in lines {
+            assert!(fonts.measure_text(line, FONT_MONO, 12., 400, false, 0.) <= 95., "{line}");
+        }
+    }
 }
 
 /// Активная вкладка: трапеция с более широким низом, скошенным левым краем
@@ -104,7 +147,7 @@ fn draw_icon_btn_sized(
         );
     }
     let mut col = if toggled {
-        pal.accent
+        pal.link
     } else if enabled {
         pal.text
     } else {
@@ -387,6 +430,10 @@ pub fn paint_browser_chrome(
         let text_w = (cr.x - text_x - 4.0).max(8.0);
         painter.push_clip(text_x, tr.y, text_w, tr.height);
         let title = crate::storage::links::text(&tab.title, 240);
+        let weight = if is_active { 600 } else { 400 };
+        let title = address::elide(&title, false, |label| {
+            fonts.measure_text(label, FONT_UI, TAB_TITLE_SIZE, weight, false, 0.) <= text_w
+        });
         painter.draw_text(
             fonts,
             text_x,
@@ -394,7 +441,7 @@ pub fn paint_browser_chrome(
             &title,
             FONT_UI,
             TAB_TITLE_SIZE,
-            if is_active { 600 } else { 400 },
+            weight,
             false,
             0.0,
             if is_active { pal.text } else { pal.muted },
@@ -637,12 +684,13 @@ pub fn paint_browser_chrome(
         &pal,
     );
     let scheme = active.url.scheme.as_str();
-    let connected = active.has_verified_connection()
-        && (!omni_focused || state.omnibox.text == active.url.to_string());
-    if scheme == "about" {
+    let editing = omni_focused && state.omnibox.text != active.url.to_string();
+    if editing {
+        stroke_icon(painter, "search", lb.x + 4.0, lb.y + 4.0, 16.0, 1.7, pal.muted);
+    } else if scheme == "about" {
         let img = mark_image(dark);
         painter.draw_image(lb.x + 4.0, lb.y + 4.0, 16.0, 16.0, [0.0; 4], img, 1.0);
-    } else if connected {
+    } else if active.has_verified_connection() {
         painter.stroke_svg_icon(
             "M 7 11 L 17 11 L 17 20 L 7 20 Z M 9 11 L 9 7 A 3 3 0 0 1 15 7 L 15 11",
             lb.x + 4.0,
@@ -652,7 +700,7 @@ pub fn paint_browser_chrome(
             1.8,
             pal.ok_green,
         );
-    } else if scheme == "http" {
+    } else if scheme == "http" || active.is_loading() || active.loaded_from_cache {
         stroke_icon(painter, "globe", lb.x + 4.0, lb.y + 4.0, 16.0, 1.7, pal.muted);
     } else {
         stroke_icon(
@@ -700,7 +748,7 @@ pub fn paint_browser_chrome(
         16.0,
         if is_bm { 2.0 } else { 1.7 },
         if is_bm {
-            pal.accent
+            pal.link
         } else if sb.contains(mx, my) {
             pal.text
         } else {
@@ -816,7 +864,7 @@ pub fn paint_browser_chrome(
         more.y + (more.height - NAV_ICON_SIZE) * 0.5,
         NAV_ICON_SIZE,
         1.8,
-        if open { pal.accent } else { pal.text },
+        if open { pal.link } else { pal.text },
     );
 
     // 5. Панель закладок (30 px): папка + подпись
@@ -872,14 +920,10 @@ pub fn paint_browser_chrome(
 
     // 7. Вертикальная полоса прокрутки
     let sb_track = layout.scrollbar_track;
-    painter.fill_rect(
-        sb_track.x,
-        sb_track.y,
-        sb_track.width,
-        sb_track.height,
-        pal.page_bg,
-    );
-    if let Some(content_height) = active.page_height() {
+    if sb_track.width > 0.0 && sb_track.x >= layout.webpage_viewport.right() {
+        painter.fill_rect(sb_track.x, sb_track.y, sb_track.width, sb_track.height, pal.page_bg);
+    }
+    if sb_track.width > 0.0 && let Some(content_height) = active.page_height() {
         let total_h = (content_height * active.zoom).max(sb_track.height);
         if total_h > sb_track.height + 1.0 {
             let ratio = sb_track.height / total_h;
@@ -1200,8 +1244,7 @@ fn draw_text_input(
     pal: &UiPalette,
 ) {
     painter.push_clip(rect.x, rect.y, rect.width, rect.height);
-    let (asc, _) = fonts.font_vertical_metrics(FONT_UI, font_size, 400, false);
-    let base_y = rect.y + ((rect.height - font_size) * 0.5).max(0.0) + asc;
+    let base_y = text_baseline(fonts, rect, font_size);
 
     let positions = if focused {
         fonts.char_x_positions(&input.text, FONT_UI, font_size, 400, false, 0.0)
@@ -1324,7 +1367,7 @@ fn paint_devtools_panel(
             600,
             false,
             0.0,
-            if active { pal.accent } else { pal.text },
+            if active { pal.link } else { pal.text },
         );
     }
 
@@ -1395,19 +1438,26 @@ fn paint_devtools_panel(
             let mut y = body_y + 14.0;
             if !info.console.is_empty() {
                 let max_rows = ((log_area_bottom - body_y) / 17.0).floor().max(1.0) as usize;
-                let skip = info.console.len().saturating_sub(max_rows);
-                for entry in info.console.iter().skip(skip) {
+                let mut rows = Vec::with_capacity(max_rows);
+                for entry in info.console.iter().rev() {
                     let col = match entry.level {
                         LogLevel::Error => pal.danger,
                         LogLevel::Warn => pal.warning,
                         LogLevel::Info => pal.link,
                         LogLevel::Log => pal.text,
                     };
+                    let lines = console_lines(fonts, &entry.text, (dr.width - 22.).max(1.));
+                    rows.extend(lines.into_iter().rev().take(max_rows - rows.len()).map(|s| (s, col)));
+                    if rows.len() == max_rows {
+                        break;
+                    }
+                }
+                for (line, col) in rows.into_iter().rev() {
                     painter.draw_text(
                         fonts,
                         dr.x + 10.0,
                         y,
-                        &entry.text,
+                        line,
                         FONT_MONO,
                         12.0,
                         400,
@@ -1450,7 +1500,7 @@ fn paint_devtools_panel(
                 700,
                 false,
                 0.0,
-                pal.accent,
+                pal.link,
             );
             draw_text_input(
                 painter,
@@ -1471,62 +1521,8 @@ fn paint_devtools_panel(
             return;
         }
         DevToolsTab::Network => {
-            let mut y = body_y + 14.0;
-            for entry in info.network.iter().rev().take(28) {
-                let status_col = if entry.status == 0 || entry.status >= 400 {
-                    pal.danger
-                } else {
-                    pal.ok_green
-                };
-                let status_str = if entry.status == 0 {
-                    String::from("ERR")
-                } else if entry.from_cache {
-                    format!("{}*", entry.status)
-                } else {
-                    format!("{}", entry.status)
-                };
-                painter.draw_text(
-                    fonts,
-                    dr.x + 10.0,
-                    y,
-                    &status_str,
-                    FONT_MONO,
-                    11.5,
-                    700,
-                    false,
-                    0.0,
-                    status_col,
-                );
-                let char_count = entry.url.chars().count();
-                let short_url = if char_count > 34 {
-                    let tail: String = entry.url.chars().skip(char_count - 31).collect();
-                    format!("...{tail}")
-                } else {
-                    entry.url.clone()
-                };
-                let timing = if entry.from_cache {
-                    String::from("cache")
-                } else {
-                    format!("{}ms", entry.duration_ms)
-                };
-                painter.draw_text(
-                    fonts,
-                    dr.x + 48.0,
-                    y,
-                    &format!(
-                        "{} ({:.1} KB, {timing})",
-                        short_url,
-                        entry.size_bytes as f32 / 1024.0,
-                    ),
-                    FONT_MONO,
-                    11.0,
-                    400,
-                    false,
-                    0.0,
-                    pal.text,
-                );
-                y += 18.0;
-            }
+            let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
+            network::paint(painter, fonts, body, &info.network, state.mouse_pos, pal);
         }
     }
 

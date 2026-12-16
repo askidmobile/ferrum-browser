@@ -3,6 +3,36 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// External SVG use references go through the regular image policy and
+/// must stay same-origin on every hop. A raw fragment is local to the DOM.
+pub(super) fn sprite_request(
+    sprites: &mut ferrum_image::svg::SvgSprites,
+    el: &ferrum_html::ElementData,
+    base: &Url,
+    origin: &Url,
+    csp: Option<&ferrum_net::CspPolicy>,
+) -> Option<HttpRequest> {
+    let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?.trim();
+    let path = href.split('#').next()?;
+    if path.is_empty() || href.len() > 4096 {
+        return None;
+    }
+    let mut url = base.join_subresource(path).ok()?;
+    url.fragment = None;
+    if !matches!(url.scheme.as_str(), "http" | "https")
+        || url.includes_credentials()
+        || !url.same_origin(origin)
+        || csp.is_some_and(|policy| !policy.allows_url("img-src", origin, &url))
+        || !sprites.register(path, &url.to_string())
+    {
+        return None;
+    }
+    let mut req = HttpRequest::subresource_get(url, origin);
+    req.same_origin_only = true;
+    req.resource = Some(ferrum_net::ResourcePolicy::new(ferrum_net::ResourceKind::Image, csp.cloned()));
+    Some(req)
+}
+
 #[derive(Default)]
 pub(super) struct ImageQueue {
     lazy: BTreeSet<NodeId>,

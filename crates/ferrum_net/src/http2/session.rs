@@ -39,6 +39,9 @@ const MAX_WINDOW: i64 = 0x7fff_ffff;
 const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const CONN_WINDOW: u32 = 8 * 1024 * 1024;
 const MAX_BUFFERED: usize = 128 * 1024 * 1024;
+// Reuse an established connection across short pauses in browsing.
+// An incomplete handshake or a peer refusing all streams gets no extension.
+const IDLE_LIMIT: Duration = Duration::from_secs(45);
 
 fn frame(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, payload: &[u8]) {
     debug_assert!(payload.len() <= FRAME);
@@ -93,6 +96,7 @@ struct Session {
     received: u32,
     buffered: usize,
     pending: Option<Block>,
+    waiting: Option<Job>,
     decoder: hpack::Decoder,
     streams: BTreeMap<u32, Response>,
     out: Vec<u8>,
@@ -101,6 +105,14 @@ struct Session {
     timeout: Duration,
 }
 impl Session {
+    fn idle_limit(&self) -> Duration {
+        if self.settings && !self.draining && self.max_streams > 0 && self.pending.is_none() {
+            IDLE_LIMIT
+        } else {
+            self.timeout.min(Duration::from_secs(15))
+        }
+    }
+
     fn new(timeout: Duration) -> Self {
         Self {
             next: 1,
@@ -110,6 +122,7 @@ impl Session {
             received: 0,
             buffered: 0,
             pending: None,
+            waiting: None,
             decoder: hpack::Decoder::default(),
             streams: BTreeMap::new(),
             out: preface(),
@@ -119,6 +132,7 @@ impl Session {
         }
     }
     fn start(&mut self, mut job: Job) {
+        job.tx.request();
         let id = self.next;
         self.next += 2;
         let mut pieces = job.headers.chunks(FRAME).peekable();
@@ -407,7 +421,11 @@ impl Session {
                 if data.len() != 4 {
                     return Err("Invalid RST_STREAM".into());
                 }
-                self.reject(id, &format!("HTTP/2 stream reset ({})", uint(data)), None);
+                if uint(data) == 7 && self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
+                    self.reject(id, "HTTP/2 refusal after response headers", None);
+                } else {
+                    self.reject(id, &format!("HTTP/2 stream reset ({})", uint(data)), None);
+                }
             }
             WINDOW => self.window(id, data)?,
             PING => {
@@ -431,7 +449,12 @@ impl Session {
                     .filter(|&id| id > last)
                     .collect::<Vec<_>>();
                 for id in refused {
-                    self.reject(id, "HTTP/2 connection draining", None);
+                    let reason = if self.streams.get(&id).is_some_and(|r| r.head.is_some()) {
+                        "HTTP/2 GOAWAY after response headers"
+                    } else {
+                        "HTTP/2 connection draining"
+                    };
+                    self.reject(id, reason, None);
                 }
             }
             _ => {}
@@ -496,7 +519,13 @@ impl Session {
                 && self.streams.len() < self.max_streams
                 && self.out.len() < MAX_HEADER_BYTES
             {
-                match jobs.try_recv() {
+                match self
+                    .waiting
+                    .take()
+                    .map(Ok)
+                    .unwrap_or_else(|| jobs.try_recv())
+                {
+                    Ok(job) if job.tx.abandoned() => continue,
                     Ok(job) if job.deadline <= now => job.fail("HTTP/2 queue timeout"),
                     Ok(job) => self.start(job),
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -507,7 +536,7 @@ impl Session {
                 }
             }
             if self.streams.is_empty() {
-                if !first && (self.draining || last_use.elapsed() >= Duration::from_secs(15)) {
+                if !first && (self.draining || last_use.elapsed() >= self.idle_limit()) {
                     return Ok(());
                 }
             } else {
@@ -525,6 +554,35 @@ impl Session {
                 }
             }
             first = false;
+            if self.streams.is_empty()
+                && self.settings
+                && !self.draining
+                && self.max_streams > 0
+                && self.waiting.is_none()
+                && self.pending.is_none()
+                && input.is_empty()
+            {
+                // A blocking read on an idle connection used to add one
+                // socket timeout to every dependent request. Wake directly
+                // on a new job, checking the peer for FIN, PING or GOAWAY
+                // before assigning a stream. Still service idle control frames.
+                let poll = if last_use.elapsed() < Duration::from_secs(2) {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_millis(250)
+                };
+                match jobs.recv_timeout(poll) {
+                    Ok(job) => self.waiting = Some(job),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if stream
+                    .is_idle()
+                    .map_err(|e| format!("HTTP/2 socket: {e}"))?
+                {
+                    continue;
+                }
+            }
             match stream.read(&mut data) {
                 Ok(0) => return Err("HTTP/2 connection closed".into()),
                 Ok(n) => {
@@ -554,6 +612,18 @@ fn without_padding(flags: u8, bytes: &[u8]) -> Result<&[u8], String> {
         .checked_sub(pad as usize)
         .ok_or("Invalid HTTP/2 padding")?;
     Ok(&rest[..size])
+}
+
+#[test]
+fn only_an_established_usable_session_gets_the_longer_idle_budget() {
+    let timeout = Duration::from_secs(5);
+    let mut session = Session::new(timeout);
+    assert_eq!(session.idle_limit(), timeout);
+    session.settings(0, &[]).unwrap();
+    assert!(session.idle_limit() > Duration::from_secs(17));
+    assert!(session.idle_limit() <= Duration::from_secs(60));
+    session.settings(0, &[0, 3, 0, 0, 0, 0]).unwrap();
+    assert_eq!(session.idle_limit(), timeout);
 }
 
 pub(crate) fn validate_fields(
@@ -621,7 +691,10 @@ pub(super) fn drive(
     for r in state.streams.into_values() {
         r.job.fail(reason);
     }
+    if let Some(job) = state.waiting {
+        job.not_sent(reason);
+    }
     for job in jobs.try_iter() {
-        job.fail(reason);
+        job.not_sent(reason);
     }
 }

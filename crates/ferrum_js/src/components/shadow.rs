@@ -127,22 +127,6 @@ fn access(rt: &mut JsRuntime, this: JsVal, key: &str) -> ResultVal {
         _ => JsVal::Undefined,
     })
 }
-fn get_by_id(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
-    let root = node(rt, &this)?;
-    let name = args
-        .first()
-        .map(|v| rt.val_to_string(v))
-        .unwrap_or_default();
-    if name.is_empty() {
-        return Ok(JsVal::Null);
-    }
-    let hit = rt
-        .doc
-        .descendants(root)
-        .into_iter()
-        .find(|&n| rt.doc.as_element(n).and_then(|e| e.id.as_deref()) == Some(&name));
-    Ok(hit.map_or(JsVal::Null, |n| wrap_dom_node(rt, n)))
-}
 fn get_html(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     let id = node(rt, &this)?;
     let mut serializable = false;
@@ -252,7 +236,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
         "shadowRootSerializable",
         "shadowRootSlotAssignment"
     );
-    rt.set_native_method(frag, "getElementById", get_by_id);
+    rt.set_native_method(frag, "getElementById", crate::web_apis::selectors::get_by_id);
     rt.set_native_method(slot, "assign", assign);
     rt.set_native_method(slot, "assignedElements", |rt, t, args| {
         assigned(rt, t, args, true)

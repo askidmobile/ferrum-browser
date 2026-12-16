@@ -182,3 +182,132 @@ fn observer_delivery_is_buffered_ordered_and_tracks_clearing() {
             .is_err()
     );
 }
+
+#[test]
+fn wall_and_document_timestamps_survive_collection_and_negative_marks_stay_invalid() {
+    use std::time::{Duration, Instant};
+    let mut rt = runtime();
+    rt.navigation_clock(Instant::now() - Duration::from_secs(1), None);
+    eval(
+        &mut rt,
+        r#"
+        const clock = window.performance, origin = clock.timeOrigin;
+        const navigation = clock.getEntriesByType("navigation")[0];
+        const timings = {};
+        function stamp(name, t) {
+            const wall = t || (clock.timing.navigationStart + clock.now());
+            timings[name] = wall;
+            return wall - origin;
+        }
+        for (let i=0; i<16; ++i) {
+            const name = "stage-"+i;
+            clock.mark(name, {startTime:stamp(name, 0)});
+        }
+        "#,
+    );
+    rt.collect_garbage();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            const restored = JSON.parse(JSON.stringify(timings));
+            let caught = false;
+            try {
+                clock.mark("fallback", {startTime:navigation.startTime-origin});
+            } catch (e) {
+                caught = e instanceof TypeError;
+                clock.mark("fallback");
+            }
+            const marks = clock.getEntriesByType("mark");
+            [clock === window.performance, origin > 1e12, navigation.startTime,
+             Date.now() > 1e12, (new Date).getTime() > 1e12,
+             Object.keys(restored).every(k => restored[k] === timings[k] && restored[k] >= origin),
+             marks.every(e => e.startTime >= 0 && e.startTime <= clock.now()+0.01),
+             caught, marks.length].join()
+            "#,
+        ),
+        "true,true,0,true,true,true,true,true,17"
+    );
+}
+
+#[test]
+fn user_timing_converts_numeric_objects_once_and_preserves_thrown_errors() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            const log = [];
+            const mark = performance.mark("record", {
+                get detail() {log.push("detail");return {n:7}},
+                get startTime() {log.push("start");return {valueOf(){log.push("value");return 2.5}}}
+            });
+            const standalone = new PerformanceMark("standalone", {startTime:new Date(17)});
+            const measure = performance.measure("interval", {
+                get duration(){log.push("duration");return new Number(4)},
+                get start(){log.push("from");return "record"},
+                get end(){log.push("to")}
+            });
+            let invalid = 0;
+            for (const startTime of [-1, new Date(-1), NaN, Infinity, 2n, Symbol()]) {
+                try {performance.mark("invalid", {startTime})}
+                catch (e) {if (e instanceof TypeError) ++invalid}
+            }
+            for (const run of [
+                () => performance.mark("bad", 1),
+                () => performance.measure("bad", {detail:5}),
+                () => performance.measure("bad", {start:0,duration:-1})
+            ]) {
+                try {run()} catch (e) {if (e instanceof TypeError) ++invalid}
+            }
+            try {
+                performance.mark("conversion", {startTime:{valueOf(){throw new RangeError()}}});
+            } catch (e) {log.push(e.name)}
+            try {
+                performance.mark({toString(){throw new URIError()}});
+            } catch (e) {log.push(e.name)}
+            [log.join(), mark.startTime, mark.detail.n, standalone.startTime, measure.duration,
+             performance.measure("until", {}, "record").duration,
+             invalid, performance.getEntriesByType("mark").length].join("|")
+            "#,
+        ),
+        "detail,start,value,duration,to,from,RangeError,URIError|2.5|7|17|4|2.5|9|1"
+    );
+}
+
+#[test]
+fn named_navigation_milestones_use_relative_time_and_reject_missing_events() {
+    use std::time::{Duration, Instant};
+    let mut rt = runtime();
+    rt.navigation_clock(Instant::now() - Duration::from_secs(1), None);
+    rt.navigation_event("domInteractive");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            const timing = performance.timing;
+            const span = performance.measure("startup","navigationStart","domInteractive");
+            const out = [span.startTime,
+                Math.abs(span.duration-(timing.domInteractive-timing.navigationStart)) < 0.01,
+                performance.measure("parsing", "domLoading").startTime > 0];
+            for (const f of [
+                () => performance.mark("navigationStart"),
+                () => performance.measure("load", "loadEventEnd"),
+                () => performance.measure("size", "responseStatus")
+            ]) {
+                try {f()} catch(e) {out.push(e instanceof DOMException, e.name)}
+            }
+            out.join()
+            "#,
+        ),
+        "0,true,true,true,SyntaxError,true,InvalidAccessError,true,SyntaxError"
+    );
+    rt.navigation_event("loadEventEnd");
+    assert_eq!(
+        eval(
+            &mut rt,
+            "performance.measure('loaded', 'loadEventEnd').startTime > 0"
+        ),
+        "true"
+    );
+}

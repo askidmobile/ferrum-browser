@@ -170,6 +170,12 @@ fn player_play_pause_seek_and_replay() {
         player.play();
         let done = wait_until(&player, |s| s.ended);
         assert_eq!(done.position, first.duration);
+        let last_pts = t.frames.iter().map(|f| f.pts).max().unwrap();
+        assert_eq!(
+            done.picture.as_ref().map(|pic| pic.pts),
+            Some(last_pts),
+            "{file} must present the final decoded picture"
+        );
         player.play();
         let replayed = wait_until(&player, |s| s.running && !s.seeking);
         assert!(replayed.position < 300_000);
@@ -336,6 +342,10 @@ fn adaptive_avc_retains_parameter_sets_and_drains_delayed_frames() {
     p.play();
     let ended = wait_until(&p, |s| s.ended);
     assert_eq!(ended.decoded as usize, cursor);
+    assert_eq!(
+        ended.picture.as_ref().unwrap().pts,
+        track.frames.iter().map(|f| f.pts).max().unwrap()
+    );
     assert_eq!(ended.picture.unwrap().width, 320);
     for (i, width) in [(1, 640), (0, 320), (2, 320), (1, 640)] {
         let t = offsets[i] + 250_000;
@@ -355,6 +365,78 @@ fn adaptive_avc_retains_parameter_sets_and_drains_delayed_frames() {
         "Decoded {} frames. Representation boundaries at {:?} us",
         ended.decoded, offsets
     );
+}
+
+#[test]
+#[ignore = "WPT AVC media-source fixtures and OS codecs. Measures NV12 delivery, not screen refresh."]
+fn mse_nv12_delivery_at_sixty_frames_per_second() {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    let small = asset("test-v-128k-320x240-30fps-10kfr.mp4");
+    let large = asset("test-v-128k-640x480-30fps-10kfr.mp4");
+    let mut buffer = segments::Buffer::new(&MediaType::parse("video/mp4").unwrap()).unwrap();
+    buffer.sequence = true;
+    for clip in [&small, &large, &small, &large] {
+        buffer.append(clip).unwrap();
+    }
+    let feed = segments::Feed::default();
+    let player = Arc::new(Player::open(Source::Segmented(feed.clone())).unwrap());
+    player.set_gpu_nv12_mode(true);
+    player.configure(0., 2.);
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::clone(&frames);
+    let weak = Arc::downgrade(&player);
+    player.set_frame_waker(Arc::new(move || {
+        let Some(player) = weak.upgrade() else { return };
+        let Some(picture) = player.snapshot().picture else { return };
+        let mut frames = count.lock().unwrap();
+        if frames.last().is_none_or(|&(_, t)| picture.pts != t) {
+            frames.push((Instant::now(), picture.pts));
+        }
+    }));
+    player.play();
+    feed.publish(&[&buffer], None, true).unwrap();
+    let view = feed.observe(&mut 0).unwrap();
+    let track = &view.movie().tracks[0];
+    let end = Instant::now() + Duration::from_secs(15);
+    let done = loop {
+        let s = player.snapshot();
+        assert!(s.failed.is_none(), "{:?}", s.failed);
+        if s.ended {
+            break s;
+        }
+        assert!(Instant::now() < end, "timeout at {} us", s.position);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let frames = frames.lock().unwrap();
+    assert!(frames.len() >= 2);
+    assert!(frames.windows(2).all(|p| p[0].1 < p[1].1));
+    for pair in frames.windows(2) {
+        let gap = pair[1].0.duration_since(pair[0].0);
+        if gap > Duration::from_millis(30) {
+            println!("NV12 gap {gap:?} at {} -> {} us", pair[0].1, pair[1].1);
+        }
+    }
+    let mut intervals: Vec<_> = frames
+        .windows(2)
+        .map(|p| p[1].0.duration_since(p[0].0).as_micros())
+        .collect();
+    intervals.sort_unstable();
+    println!(
+        "NV12 worker: {} of {} unique, {} dropped, p50={} us p95={} us max={} us",
+        frames.len(), track.frames.len(), done.dropped,
+        intervals[intervals.len() / 2],
+        intervals[intervals.len() * 95 / 100],
+        intervals.last().unwrap(),
+    );
+    // If the clock skips to a keyframe, unsubmitted packets are dropped but
+    // are not decoder output. Every picture must still be accounted for.
+    assert_eq!(done.presented + done.dropped, track.frames.len() as u64);
+    assert!(done.decoded >= done.presented && done.decoded <= track.frames.len() as u64);
+    let last = done.picture.unwrap();
+    assert!(last.nv12.as_ref().is_some_and(|f| f.is_valid()));
+    assert_eq!(last.pts, track.frames.iter().map(|f| f.pts).max().unwrap());
 }
 
 // Tiny EBML track and block records. These opaque sample bytes exercise
@@ -388,6 +470,133 @@ fn block(id: u8, time: u8, key: bool) -> [u8; 15] {
         time,
     ]
 }
+#[test]
+fn mse_identical_segment_retry_preserves_cursor_but_changed_content_replaces_it() {
+    let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut buffer = segments::Buffer::new(&mime).unwrap();
+    let mut data = vp9_init(1, 320);
+    data.extend(block(1, 0, true));
+    data.extend(block(1, 33, false));
+    data.extend(block(1, 66, false));
+    buffer.append(&data).unwrap();
+    let mut revision = 0;
+    let feed = segments::Feed::default();
+    feed.publish(&[&buffer], None, false).unwrap();
+    let original = feed.observe(&mut revision).unwrap();
+    let retained = buffer.bytes();
+    let before = buffer.ranges();
+    assert_eq!(feed.buffered_end(0), Some(buffer.duration()));
+    assert_eq!(feed.buffered_end(1_000_000), None);
+    buffer.append(&data).unwrap();
+    feed.publish(&[&buffer], None, false).unwrap();
+    assert_eq!(buffer.bytes(), retained);
+    assert_eq!(buffer.ranges(), before);
+    assert!(feed.observe(&mut revision).is_none(), "retry replaced the decoder cursor");
+    buffer.append(&block(1, 0, true)).unwrap();
+    assert_eq!(buffer.bytes(), retained, "retrying the keyframe lost dependent frames");
+    assert_eq!(buffer.ranges(), before);
+
+    // Same timestamps, frame count, resolution and byte lengths. A changed
+    // packet must still replace its old contents and invalidate the feed.
+    *data.last_mut().unwrap() = 99;
+    buffer.append(&data).unwrap();
+    feed.publish(&[&buffer], None, false).unwrap();
+    let mut changed = feed.observe(&mut revision).unwrap();
+    let track = changed.movie().tracks[0].clone();
+    let last = track.frames.last().unwrap();
+    assert_eq!(track.packet(last, &mut changed).unwrap(), [99]);
+    assert_ne!(last.offset, original.movie().tracks[0].frames.last().unwrap().offset);
+    assert_eq!(buffer.bytes(), retained);
+    assert_eq!(buffer.ranges(), before);
+
+    // Identical bytes appended at a new timestamp are a new interval.
+    buffer.timestamp_offset = 1_000_000;
+    buffer.append(&data).unwrap();
+    feed.publish(&[&buffer], None, false).unwrap();
+    assert_eq!(buffer.ranges().len(), 2);
+    assert_eq!(feed.buffered_end(500_000), None);
+    assert_eq!(feed.buffered_end(1_000_000), Some(buffer.duration()));
+}
+
+#[test]
+#[ignore = "WPT muxed fMP4 and WebM, no decoder required"]
+fn mse_retried_muxed_segments_keep_the_published_index() {
+    for (filename, mime) in [("test.mp4", "video/mp4"), ("movie_5.webm", "video/webm")] {
+        let input = asset(filename);
+        let mut b = buffer(&input, mime);
+        let feed = segments::Feed::default();
+        let mut revision = 0;
+        feed.publish(&[&b], None, false).unwrap();
+        feed.observe(&mut revision).unwrap();
+        let before = (b.bytes(), b.ranges());
+        b.append(&input).unwrap();
+        feed.publish(&[&b], None, false).unwrap();
+        assert_eq!((b.bytes(), b.ranges()), before, "{filename}");
+        assert!(feed.observe(&mut revision).is_none(), "{filename}");
+    }
+}
+
+#[test]
+fn incomplete_appends_do_not_republish_the_same_decoder_index() {
+    let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
+    let mut b = segments::Buffer::new(&mime).unwrap();
+    let mut start = vp9_init(1, 320);
+    start.extend(block(1, 0, true));
+    start.extend(block(1, 33, false));
+    b.append(&start).unwrap();
+    let feed = segments::Feed::default();
+    let mut revision = 0;
+    feed.publish(&[&b], None, false).unwrap();
+    let first = feed.observe(&mut revision).unwrap();
+    let before = b.ranges();
+    let tail = block(1, 66, false);
+    for byte in &tail[..tail.len() - 1] {
+        b.append(std::slice::from_ref(byte)).unwrap();
+        feed.publish(&[&b], None, false).unwrap();
+        assert_eq!(b.ranges(), before);
+        assert!(feed.observe(&mut revision).is_none());
+    }
+    b.append(&tail[tail.len() - 1..]).unwrap();
+    feed.publish(&[&b], None, false).unwrap();
+    let next = feed.observe(&mut revision).unwrap();
+    assert_eq!(first.movie().tracks[0].frames.len(), 2);
+    assert_eq!(next.movie().tracks[0].frames.len(), 3);
+    assert_ne!(b.ranges(), before);
+    feed.publish(&[&b], Some(5_000_000), false).unwrap();
+    assert_eq!(feed.observe(&mut revision).unwrap().duration, 5_000_000);
+    feed.publish(&[&b], None, true).unwrap();
+    assert!(feed.observe(&mut revision).unwrap().ended);
+    b.remove(0, i64::MAX);
+    feed.publish(&[&b], None, false).unwrap();
+    assert!(b.ranges().is_empty());
+    assert!(feed.observe(&mut revision).unwrap().ranges.is_empty());
+}
+
+#[test]
+#[ignore = "WPT independent AVC/AAC fragments, no decoder required"]
+fn mse_buffered_is_empty_until_every_active_track_has_samples() {
+    let video = buffer(&asset("test-v-128k-320x240-24fps-8kfr.mp4"), "video/mp4");
+    let input = asset("test-a-128k-44100Hz-1ch.mp4");
+    let cut = input.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let mut audio = buffer(&input[..cut], "audio/mp4");
+    let feed = segments::Feed::default();
+    feed.publish(&[&video, &audio], None, false).unwrap();
+    assert!(feed.buffered().is_empty());
+    audio.append(&input[cut..]).unwrap();
+    feed.publish(&[&video, &audio], None, false).unwrap();
+    assert_eq!(
+        feed.buffered(),
+        [(video.ranges()[0].0, video.duration().min(audio.duration()))]
+    );
+    feed.publish(&[&video, &audio], None, true).unwrap();
+    assert_eq!(feed.buffered()[0].1, video.duration().max(audio.duration()));
+    audio.remove(0, i64::MAX);
+    feed.publish(&[&video, &audio], None, false).unwrap();
+    assert!(feed.buffered().is_empty());
+    feed.publish(&[&video], None, false).unwrap();
+    assert_eq!(feed.buffered(), video.ranges());
+}
+
 #[test]
 fn adaptive_webm_preserves_descriptions_and_requires_random_access() {
     let mime = MediaType::parse("video/webm; codecs=vp9").unwrap();
@@ -636,6 +845,11 @@ fn pcm_player_rate_seek_and_replay_without_codecs() {
     player.play();
     let done = wait_until(&player, |s| s.ended);
     assert_eq!(done.position, 2_000_000);
+    // A volume/rate change wakes the stopped worker. It must not clear
+    // "ended" and strand the next play() at the duration.
+    player.configure(0.0, 1.25);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(player.snapshot().ended);
 
     player.play();
     let replayed = wait_until(&player, |s| s.running && !s.seeking && s.position < 500_000);

@@ -364,6 +364,13 @@ impl Tab {
         if key == Key::Tab && !mods.ctrl && !mods.alt {
             return self.focus_next(mods.shift);
         }
+        if matches!(key, Key::Enter | Key::Space) && !mods.ctrl && !mods.alt && !repeat
+            && let Some(id) = self.interaction.focused
+            && self.request_preferences(id)
+        {
+            self.suppress_char = key == Key::Space;
+            return true;
+        }
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
             && let Some(el) = js.doc.as_element_mut(id).filter(|e| !e.disabled)

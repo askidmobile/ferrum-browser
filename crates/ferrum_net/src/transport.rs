@@ -7,8 +7,8 @@ use crate::{
     is_valid_header_value,
 };
 use ferrum_platform::TlsStream;
-use std::io::{self, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,21 @@ pub(crate) enum Stream {
     Secure(Box<TlsStream>),
 }
 
+#[test]
+fn stream_body_has_no_known_content_length_even_if_staged() {
+    let client = HttpClient::new();
+    let page = Url::parse("https://sender.example/").unwrap();
+    let mut req = HttpRequest::post(page, "application/octet-stream", vec![0, 255, 128]);
+    for (streamed, expected) in [(false, Some("3")), (true, None)] {
+        req.stream_body = streamed;
+        let fields = client.request_fields(&req).unwrap();
+        let length = fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        assert_eq!(length.map(|(_, v)| v.as_str()), expected);
+    }
+}
+
 impl Stream {
     pub fn connect(url: &Url, tcp: TcpStream) -> Result<Self, String> {
         if url.is_https() {
@@ -66,6 +81,13 @@ impl Stream {
         match self {
             Self::Plain(_) => None,
             Self::Secure(tls) => Some(tls.connection_summary()),
+        }
+    }
+
+    pub(crate) fn is_idle(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Plain(tcp) => ferrum_platform::tcp_idle(tcp),
+            Self::Secure(tls) => tls.is_idle(),
         }
     }
 }
@@ -94,8 +116,90 @@ impl Write for Stream {
     }
 }
 
+/// Check cancellation below HTTP framing. Retrying read_head or Body::read
+/// after an idle interval would discard partial lines, CRLFs or trailers.
+struct ResponseReader<'a> {
+    stream: Stream,
+    client: &'a HttpClient,
+    request: &'a HttpRequest,
+    poll: bool,
+}
+
+impl<'a> ResponseReader<'a> {
+    fn new(
+        stream: Stream,
+        client: &'a HttpClient,
+        request: &'a HttpRequest,
+    ) -> Result<Self, String> {
+        let interval = crate::resolver::RESPONSE_CANCEL_CHECK;
+        let poll = client.request_lifetime(request).is_some() && interval < client.read_timeout;
+        if poll {
+            stream.timeout(interval)?;
+        }
+        Ok(Self {
+            stream,
+            client,
+            request,
+            poll,
+        })
+    }
+
+    fn reusable(self) -> Option<Stream> {
+        if self.poll {
+            self.stream.timeout(self.client.read_timeout).ok()?;
+        }
+        Some(self.stream)
+    }
+}
+
+impl Read for ResponseReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.poll {
+            return self.stream.read(buf);
+        }
+        let start = Instant::now();
+        loop {
+            if self.client.request_cancelled(self.request) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Request cancelled",
+                ));
+            }
+            match self.stream.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) && start.elapsed() < self.client.read_timeout =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 impl HttpClient {
-    pub(crate) fn connect_tcp(&self, url: &Url) -> Result<TcpStream, String> {
+    /// No transport state is shared across origins or top-level sites,
+    /// even when the two hostnames resolve to the same IP address.
+    pub(crate) fn connection_key(&self, req: &HttpRequest) -> String {
+        let site = self.cookies.for_request(req).partition_key(&req.url);
+        format!("{}\0{site}", req.url.origin())
+    }
+
+    pub(crate) fn connect_tcp(&self, url: &Url, cancelled: impl Fn() -> bool) -> Result<TcpStream, String> {
+        let partition = format!("{}\0{}", url.origin(), self.cookies.partition_key(url));
+        self.connect_tcp_observed(url, &partition, &Default::default(), cancelled)
+    }
+
+    fn connect_tcp_observed(
+        &self,
+        url: &Url,
+        key: &str,
+        clock: &crate::timing::Clock,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<TcpStream, String> {
         if !matches!(url.scheme.as_str(), "http" | "https") {
             return Err("HTTP URL required".into());
         }
@@ -103,15 +207,18 @@ impl HttpClient {
             return Err("SecurityError: blocked request port".into());
         }
         let host = url.host.trim_matches(['[', ']']);
-        let addrs = (host, url.effective_port())
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-        let mut error = "no addresses".to_owned();
         let start = Instant::now();
-        for addr in addrs.take(32) {
-            let Some(remaining) = self.connect_timeout.checked_sub(start.elapsed()) else {
+        let addrs = self.resolver.resolve(key, host, url.effective_port(), self.connect_timeout, clock, &cancelled)?;
+        let mut error = "connection timed out".to_owned();
+        for addr in addrs {
+            if cancelled() {
+                return Err("Connection cancelled".into());
+            }
+            let remaining = self.connect_timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
                 break;
-            };
+            }
+            clock.stamp(|t, at| t.connect_start = Some(at));
             match TcpStream::connect_timeout(&addr, remaining) {
                 Ok(tcp) => {
                     tcp.set_read_timeout(Some(self.read_timeout))
@@ -326,10 +433,14 @@ impl HttpClient {
             }
             push(k, v);
         }
-        if let Some(body) = &req.body {
-            push("Content-Length", &body.len().to_string());
-        } else if matches!(req.method.as_str(), "POST" | "PUT") {
-            push("Content-Length", "0");
+        // Fetch §4.6: a ReadableStream source has null length, even when
+        // the implementation has already staged its chunks for upload.
+        if !req.stream_body {
+            if let Some(body) = &req.body {
+                push("Content-Length", &body.len().to_string());
+            } else if matches!(req.method.as_str(), "POST" | "PUT") {
+                push("Content-Length", "0");
+            }
         }
         if !is_valid_header_name(&req.method)
             || !is_valid_header_value(&req.url.host_header())
@@ -349,7 +460,7 @@ impl HttpClient {
 
     pub(crate) fn send_h1_head(
         &self,
-        mut stream: Stream,
+        stream: Stream,
         req: &HttpRequest,
         version: HttpVersion,
         upgrade: bool,
@@ -359,6 +470,20 @@ impl HttpClient {
         } else {
             "Connection: close"
         };
+        let stream = self.write_h1(stream, req, version, connection)?;
+        let mut reader = BufReader::with_capacity(16 * 1024, stream);
+        let head = http1::read_head(&mut reader, upgrade)
+            .map_err(|e| format!("HTTP response error: {e}"))?;
+        Ok((head, reader))
+    }
+
+    fn write_h1(
+        &self,
+        mut stream: Stream,
+        req: &HttpRequest,
+        version: HttpVersion,
+        connection: &'static str,
+    ) -> Result<Stream, String> {
         let fields = self.request_fields(req)?;
         let wire = format!(
             "{} {} {}\r\nHost: {}\r\n{connection}\r\n",
@@ -376,6 +501,10 @@ impl HttpClient {
         }
         wire.extend_from_slice(b"\r\n");
         let error = |e| format!("HTTP write failed: {e}");
+        if self.request_cancelled(req) {
+            return Err("Request cancelled".into());
+        }
+        req.clock.request();
         stream.write_all(&wire).map_err(error)?;
         let data = req.body.as_deref().unwrap_or_default();
         if req.track_upload
@@ -400,28 +529,19 @@ impl HttpClient {
                 .and_then(|_| stream.flush())
                 .map_err(error)?;
         }
-        let mut reader = BufReader::with_capacity(16 * 1024, stream);
-        let head = http1::read_head(&mut reader, upgrade)
-            .map_err(|e| format!("HTTP response error: {e}"))?;
-        Ok((head, reader))
+        Ok(stream)
     }
 
-    pub(crate) fn send_uncached(
-        &self,
-        req: &HttpRequest,
-        start: Instant,
-    ) -> Result<HttpResponse, String> {
-        if matches!(self.force_version, None | Some(HttpVersion::Http3))
-            && let Some(resp) = self.http3.exchange(self, req, start)?
-        {
-            return Ok(resp);
+    pub(crate) fn open_stream(&self, req: &HttpRequest, negotiate: bool) -> Result<Stream, String> {
+        let tcp = self.connect_tcp_observed(&req.url, &self.connection_key(req), &req.clock, || {
+            self.request_cancelled(req)
+        })?;
+        if self.request_cancelled(req) {
+            return Err("Connection cancelled".into());
         }
-        let negotiate = self.force_version == Some(HttpVersion::Http2)
-            || (self.force_version.is_none() && req.url.is_https());
-        if negotiate && let Some(response) = self.http2.exchange(self, req, start, None)? {
-            return Ok(response);
+        if req.url.is_https() {
+            req.clock.stamp(|t, at| t.secure_start = Some(at));
         }
-        let tcp = self.connect_tcp(&req.url)?;
         let stream = if req.url.is_https() && negotiate {
             let protocols: &[&[u8]] = if self.force_version.is_some() {
                 &[b"h2"]
@@ -435,18 +555,62 @@ impl HttpClient {
         } else {
             Stream::connect(&req.url, tcp)?
         };
+        req.clock.stamp(|t, at| t.connect_end = Some(at));
+        Ok(stream)
+    }
+
+    pub(crate) fn send_uncached(
+        &self,
+        req: &HttpRequest,
+        start: Instant,
+    ) -> Result<HttpResponse, String> {
+        if self.request_cancelled(req) {
+            return Err("Request cancelled".into());
+        }
+        if matches!(self.force_version, None | Some(HttpVersion::Http3))
+            && let Some(resp) = self.http3.exchange(self, req, start)?
+        {
+            return Ok(resp);
+        }
+        let pool_key = (matches!(self.force_version, None | Some(HttpVersion::Http11))
+            && req.method == "GET"
+            && req.body.is_none()
+            && !req.stream_body
+            && !req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")))
+        .then(|| self.connection_key(req));
+        if let Some(key) = &pool_key
+            && let Some(stream) = self.http1.take(key)
+            && let Some(response) = self.exchange_h1(req, start, stream, Some(key), true)?
+        {
+            return Ok(response);
+        }
         // Cleartext HTTP/2 is opt-in prior knowledge, never an unsolicited
         // upgrade of a normal http:// navigation.
-        let h2 = match &stream {
-            Stream::Secure(tls) => tls.negotiated_protocol() == b"h2",
-            Stream::Plain(_) => self.force_version == Some(HttpVersion::Http2),
+        let negotiate = self.force_version == Some(HttpVersion::Http2)
+            || (self.force_version.is_none() && req.url.is_https());
+        let stream = if negotiate {
+            match self.http2.exchange(self, req, start)? {
+                crate::http2::Negotiated::Http2(response) => return Ok(response),
+                crate::http2::Negotiated::Http1(stream) => stream,
+            }
+        } else {
+            self.open_stream(req, false)?
         };
-        if h2 {
-            return self
-                .http2
-                .exchange(self, req, start, Some(stream))?
-                .ok_or_else(|| "HTTP/2 worker unavailable".into());
-        }
+        self.exchange_h1(req, start, stream, pool_key.as_deref(), false)?
+            .ok_or_else(|| "New HTTP/1 connection closed".into())
+    }
+
+    fn exchange_h1(
+        &self,
+        req: &HttpRequest,
+        start: Instant,
+        stream: Stream,
+        pool_key: Option<&str>,
+        reused: bool,
+    ) -> Result<Option<HttpResponse>, String> {
         let summary = stream.summary();
         let version = self.force_version.unwrap_or(HttpVersion::Http11);
         if !matches!(version, HttpVersion::Http10 | HttpVersion::Http11) {
@@ -455,26 +619,72 @@ impl HttpClient {
         if req.stream_body {
             return Err("Fetch stream upload requires HTTP/2 or HTTP/3".into());
         }
-        let (head, reader) = self.send_h1_head(stream, req, version, false)?;
+        let connection = if pool_key.is_some() {
+            "Connection: keep-alive"
+        } else {
+            "Connection: close"
+        };
+        // An idle socket can close between the probe and our request.
+        // Only bodyless GETs enter this path, and only before a single
+        // response byte was observed. Never replay a malformed response.
+        let stream = match self.write_h1(stream, req, version, connection) {
+            Ok(stream) => stream,
+            Err(_) if reused => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut reader =
+            BufReader::with_capacity(16 * 1024, ResponseReader::new(stream, self, req)?);
+        if reused {
+            match reader.fill_buf() {
+                Ok([]) => return Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::BrokenPipe
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("HTTP response error: {e}")),
+                Ok(_) => {}
+            }
+        }
+        let head = http1::read_head(&mut reader, false)
+            .map_err(|e| format!("HTTP response error: {e}"))?;
+        req.clock.headers();
+        let reuse = pool_key.and_then(|key| head.keep_alive().map(|ttl| (key, ttl)));
         let mut raw = Vec::new();
         let body_error = |e| format!("HTTP body error: {e}");
         let mut body = http1::Body::new(reader, &head, &req.method, MAX_RESPONSE_BODY_BYTES as u64)
             .map_err(body_error)?;
-        if let Some(progress) = self.begin_download(req, &head, summary.as_deref(), start)? {
-            let mut chunk = [0; 16 * 1024];
-            loop {
-                let n = body.read(&mut chunk).map_err(body_error)?;
-                if n == 0 {
-                    break;
+        let result =
+            if let Some(progress) = self.begin_download(req, &head, summary.as_deref(), start)? {
+                let mut chunk = [0; 16 * 1024];
+                let mut encoded = 0;
+                loop {
+                    let n = body.read(&mut chunk).map_err(body_error)?;
+                    if n == 0 {
+                        break;
+                    }
+                    encoded += n;
+                    progress.bytes(&chunk[..n])?;
                 }
-                progress.bytes(&chunk[..n])?;
-            }
-            let decoded = progress.finish()?;
-            return self.finish_response_decoded(req, head, decoded, summary, start);
-        } else {
-            body.read_to_end(&mut raw).map_err(body_error)?;
+                let decoded = progress.finish()?;
+                self.finish_response_decoded(req, head, decoded, encoded, summary, start)?
+            } else {
+                body.read_to_end(&mut raw).map_err(body_error)?;
+                self.finish_response(req, head, raw, summary, start)?
+            };
+        if let Some((key, ttl)) = reuse
+            && let Some(reader) = body.complete_reader()
+            && reader.buffer().is_empty()
+            && let Some(stream) = reader.into_inner().reusable()
+        {
+            self.http1.put(key.to_owned(), stream, ttl);
         }
-        self.finish_response(req, head, raw, summary, start)
+        Ok(Some(result))
     }
 
     pub(crate) fn record_headers(&self, req: &HttpRequest, fields: &Fields, start: Instant) {
@@ -504,12 +714,13 @@ impl HttpClient {
             .map(|(_, v)| v.to_ascii_lowercase())
             .collect::<Vec<_>>()
             .join(",");
-        let body = if head.bodyless(&req.method) {
-            Vec::new()
+        let (body, encoded) = if head.bodyless(&req.method) {
+            (Vec::new(), 0)
         } else {
-            decode_content(raw, &encoding)?
+            let encoded = raw.len();
+            (decode_content(raw, &encoding)?, encoded)
         };
-        self.finish_response_decoded(req, head, body, tls_info, start)
+        self.finish_response_decoded(req, head, body, encoded, tls_info, start)
     }
 
     pub(crate) fn finish_response_decoded(
@@ -517,13 +728,14 @@ impl HttpClient {
         req: &HttpRequest,
         head: Head,
         body: Vec<u8>,
+        encoded_body_size: usize,
         tls_info: Option<String>,
         start: Instant,
     ) -> Result<HttpResponse, String> {
         // A streaming response already recorded the header side effects.
         if !req.progress.as_ref().is_some_and(|p| p.started()) {
             if tls_info.is_some() {
-                self.http3.observe(&req.url, &head.fields);
+                self.http3.observe(self, req, &head.fields);
             }
             self.record_headers(req, &head.fields, start);
         }
@@ -538,7 +750,9 @@ impl HttpClient {
             reason: head.reason,
             headers: head.fields,
             body,
+            encoded_body_size,
             duration_ms: start.elapsed().as_millis() as u64,
+            timing: req.clock.finish(),
             from_cache: false,
             origin_tainted: false,
             tls_info,

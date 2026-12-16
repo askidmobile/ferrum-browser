@@ -265,7 +265,10 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>, String> {
 /// Decompresses a raw RFC 1951 DEFLATE stream with an explicit maximum output byte limit.
 pub fn inflate_raw_limited(input: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(input);
-    let mut out = Vec::with_capacity(input.len().saturating_mul(3).clamp(256, max_out.min(1024 * 1024)));
+    // A tiny image or font table can legitimately have an exact decoded
+    // limit below our preferred initial capacity, including an empty block.
+    let initial = input.len().saturating_mul(3).clamp(256, 1024 * 1024);
+    let mut out = Vec::with_capacity(initial.min(max_out));
 
     loop {
         let bfinal = reader.read_bits(1)?;
@@ -1285,5 +1288,17 @@ mod tests {
         bad_crc[len - 6] ^= 0xFF;
         assert!(decompress_gzip(&bad_crc).is_err());
         assert!(decompress_gzip(&gz[..len - 2]).is_err());
+    }
+
+    #[test]
+    fn small_exact_limits_do_not_panic_or_accept_one_extra_byte() {
+        for size in [0, 1, 66, 255, 256] {
+            let data = vec![b'f'; size];
+            let zipped = compress_zlib(&data);
+            assert_eq!(decompress_zlib_limited(&zipped, size).unwrap(), data);
+            if size > 0 {
+                assert!(decompress_zlib_limited(&zipped, size - 1).is_err());
+            }
+        }
     }
 }

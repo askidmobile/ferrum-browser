@@ -12,6 +12,8 @@ use std::{
     cell::RefCell,
     rc::{Rc, Weak},
 };
+pub(crate) mod live;
+pub use live::{link_child, refresh_child};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Endpoint {
@@ -31,6 +33,8 @@ pub struct FrameState {
     pub waiting: usize,
     pub written_docs: HashMap<NodeId, (u64, String)>,
     pub write_seq: u64,
+    mirrors: HashMap<NodeId, live::Mirror>,
+    embedding: Option<(NodeId, NodeId)>,
     parent: Weak<RefCell<JsRuntime>>,
 }
 
@@ -194,9 +198,9 @@ pub(crate) fn proxy(rt: &mut JsRuntime, target: Endpoint) -> JsVal {
         return JsVal::Object(id);
     }
     if let Endpoint::Child(frame) = target {
-        if !rt.frames.restricted.contains(&frame) {
-            return child_window_proxy(rt, frame);
-        }
+        // An initially restricted window may later commit a same-origin
+        // document. Check access in every trap, including retained references.
+        return child_window_proxy(rt, frame);
     }
     let win = rt.alloc_plain_obj();
     rt.frames.proxies.insert(target, win);
@@ -204,14 +208,17 @@ pub(crate) fn proxy(rt: &mut JsRuntime, target: Endpoint) -> JsVal {
     rt.set_prop_raw(win, "closed", JsVal::Bool(false));
     rt.set_prop_raw(win, "self", JsVal::Object(win));
     rt.set_prop_raw(win, "window", JsVal::Object(win));
-    if let Endpoint::Child(id) = target
-        && !rt.frames.restricted.contains(&id)
-        && let Some(&doc) = rt.iframe_docs.get(&id)
-    {
-        let val = wrap_sub_document(rt, doc);
-        rt.set_prop_raw(win, "document", val);
-    }
     JsVal::Object(win)
+}
+
+fn current_frame(rt: &JsRuntime, handler: ObjId) -> Option<NodeId> {
+    let JsVal::Number(n) = rt.heap[handler.0].props.get("__frame")?.value else {
+        return None;
+    };
+    let frame = NodeId(n as usize);
+    let proxy = rt.frames.proxies.get(&Endpoint::Child(frame))?;
+    matches!(rt.heap[proxy.0].kind, ObjectKind::Proxy { handler: current, .. } if current == handler)
+        .then_some(frame)
 }
 
 fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -225,9 +232,8 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     };
     let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
     let receiver = args.get(2).cloned().unwrap_or(JsVal::Object(handler));
-    let frame = match rt.get_prop(&JsVal::Object(handler), "__frame")? {
-        JsVal::Number(n) => NodeId(n as usize),
-        _ => return Ok(JsVal::Undefined),
+    let Some(frame) = current_frame(rt, handler) else {
+        return Ok(if key == "closed" { JsVal::Bool(true) } else { JsVal::Undefined });
     };
     let proxy_val = match &receiver {
         JsVal::Object(_) => receiver.clone(),
@@ -251,6 +257,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             rt.set_hidden(handler, "__post", JsVal::Object(id));
             return Ok(JsVal::Object(id));
         }
+        _ if rt.frames.restricted.contains(&frame) => return Ok(JsVal::Undefined),
         "document" => {
             let sub = if let Some(&doc) = rt.iframe_docs.get(&frame) {
                 doc
@@ -271,6 +278,9 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     }
     if rt.heap[target.0].props.contains_key(key.as_str()) {
         return rt.get_prop(&JsVal::Object(target), &key);
+    }
+    if let Some(result) = live::window_get(rt, frame, handler, &key) {
+        return result;
     }
     let global = rt.global_obj;
     let val = rt.get_prop(&JsVal::Object(global), &key)?;
@@ -312,7 +322,12 @@ fn frame_function_wrapper(rt: &mut JsRuntime, target: ObjId) -> ObjId {
     wrapper
 }
 
-fn frame_window_set(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
+    let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(false)) };
+    if rt.frames.restricted.contains(&frame) {
+        return Ok(JsVal::Bool(false));
+    }
     let Some(JsVal::Object(target)) = args.first() else {
         return Ok(JsVal::Bool(true));
     };
@@ -321,14 +336,29 @@ fn frame_window_set(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<
     if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
         return Ok(JsVal::Bool(true));
     }
+    if let Some(result) = live::window_set(rt, frame, &key, &val) {
+        return result;
+    }
     rt.set_prop_raw(*target, &key, val);
     Ok(JsVal::Bool(true))
 }
 
-fn frame_window_has(rt: &mut JsRuntime, _this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+fn frame_window_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
+    let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
+    let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(key == "closed")) };
+    if rt.frames.restricted.contains(&frame) {
+        return Ok(JsVal::Bool(matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage")));
+    }
     if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
         return Ok(JsVal::Bool(true));
+    }
+    if let Some(&sub) = rt.iframe_docs.get(&frame)
+        && let Some(found) = live::invoke(rt, sub, |child, _| {
+            child.has_property(child.global_obj, &key).unwrap_or(false)
+        })
+    {
+        return Ok(JsVal::Bool(found));
     }
     if rt.has_property(rt.global_obj, &key)? {
         return Ok(JsVal::Bool(true));
@@ -389,14 +419,21 @@ pub fn detach(rt: &mut JsRuntime, id: NodeId) {
         rt.set_prop_raw(win, "closed", JsVal::Bool(true));
         rt.heap[win.0].props.remove("document");
     }
-    rt.iframe_docs.remove(&id);
+    if let Some(sub) = rt.iframe_docs.remove(&id) {
+        rt.frames.mirrors.remove(&sub);
+    }
     rt.frames.restricted.remove(&id);
 }
 
 pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
-    rt.iframe_docs.remove(&id);
+    if let Some(sub) = rt.iframe_docs.remove(&id) {
+        rt.frames.mirrors.remove(&sub);
+    }
     if let Some(&o) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         rt.heap[o.0].props.remove("document");
+        if let ObjectKind::Proxy { handler, .. } = rt.heap[o.0].kind {
+            rt.heap[handler.0].props.remove("__childMethods");
+        }
     }
     let Some(doc) = doc else {
         rt.frames.restricted.insert(id);
@@ -404,11 +441,7 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
     };
     rt.frames.restricted.remove(&id);
     let sub = rt.doc.alloc_node(NodeKind::Document);
-    for child in doc.children(doc.root()) {
-        let node = rt.doc.import_subtree(doc, child);
-        rt.doc.append_child(sub, node);
-    }
-    rt.doc.set_subtree_owner_doc(sub, sub);
+    live::install(rt, id, sub, doc);
     rt.iframe_docs.insert(id, sub);
     if let Some(&o) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         let val = wrap_sub_document(rt, sub);

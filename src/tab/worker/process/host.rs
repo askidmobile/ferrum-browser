@@ -223,7 +223,7 @@ impl Host {
                 if live.upgrade().is_none() {
                     return Err("Navigation cancelled".into());
                 }
-                network.fetch_streaming(
+                network.with_request_lifetime(live.clone(), alive.clone()).fetch_streaming(
                     &bytes,
                     Arc::new(move |part| {
                         live.upgrade().is_some()
@@ -643,6 +643,7 @@ impl Host {
                     || other.status.is_some()
                     || other.icon.is_some()
                     || other.pointer.is_some()
+                    || other.context.is_some()
                     || other.inspector.is_some()
                     || !other.opened.is_empty();
                 let (old_frame, old_video) = state.output.merge(other);
@@ -708,6 +709,7 @@ impl Pipe {
             }
             state.tick = true;
             state.shm_releases.clear();
+            state.video_gaps.clear();
             state.request_video_shm_bytes = 0;
             let old_out = std::mem::take(&mut state.output);
             state.starting = None;
@@ -820,6 +822,7 @@ pub(super) fn launch(
             serial: state.serial,
             view: state.view,
             input: std::mem::take(&mut state.input),
+            video_gaps: Vec::new(),
         };
         state.tick = false;
     }

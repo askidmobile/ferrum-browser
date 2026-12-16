@@ -13,6 +13,49 @@ pub(in crate::vm) fn receiver(rt: &mut JsRuntime, value: JsVal) -> ValueResult {
     primitives::object(rt, JsVal::Undefined, &[value])
 }
 
+pub(in crate::vm) fn get_species(_: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ValueResult {
+    Ok(this)
+}
+
+// The intrinsic getter just returns Array. Verify the two live descriptors
+// on every call: callbacks can replace either property between operations.
+// Never bypass an own constructor, a proxy or a user-defined accessor.
+fn default_species(rt: &JsRuntime, source: &JsVal) -> bool {
+    let JsVal::Object(id) = source else {
+        return false;
+    };
+    let o = &rt.heap[id.0];
+    if !matches!(o.kind, ObjectKind::Array(_))
+        || o.proto != Some(rt.array_proto)
+        || o.props.contains_key("constructor")
+    {
+        return false;
+    }
+    let Some(slot) = rt.heap[rt.array_proto.0].props.get("constructor") else {
+        return false;
+    };
+    let JsVal::Object(ctor) = slot.value else {
+        return false;
+    };
+    let c = &rt.heap[ctor.0];
+    if slot.accessor
+        || !matches!(c.kind, ObjectKind::Function(JsFunction::Native { func, .. })
+            if std::ptr::fn_addr_eq(func, super::construct as NativeFn))
+    {
+        return false;
+    }
+    let Some(getter) = c
+        .props
+        .get("@@species")
+        .filter(|s| s.accessor)
+        .and_then(PropSlot::getter)
+    else {
+        return false;
+    };
+    matches!(rt.heap[getter.0].kind, ObjectKind::Function(JsFunction::Native { func, .. })
+        if std::ptr::fn_addr_eq(func, get_species as NativeFn))
+}
+
 fn construct(rt: &mut JsRuntime, ctor: ObjId, n: usize) -> Result<Option<ObjId>, JsVal> {
     if matches!(
         rt.heap[ctor.0].kind,
@@ -46,7 +89,8 @@ impl Output {
         }
     }
     pub fn new(rt: &mut JsRuntime, source: &JsVal, n: usize) -> Result<Self, JsVal> {
-        if rt.array_brand(source)?
+        if !default_species(rt, source)
+            && rt.array_brand(source)?
             && let Some(c) = rt.species_constructor(source)?
         {
             return Ok(Self::initial(construct(rt, c, n)?));

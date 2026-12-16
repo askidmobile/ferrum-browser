@@ -460,7 +460,7 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
     let Some(tree) = rt.view.layout.as_ref() else {
         return false;
     };
-    let boxes = tree.client_boxes(rt.scroll_pos, &rt.view.offsets);
+    let boxes = tree.client_boxes(rt.scroll_pos, &rt.view.scroll_axes());
     let viewport = Rect {
         x: 0.,
         y: 0.,

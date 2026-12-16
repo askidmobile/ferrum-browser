@@ -92,6 +92,99 @@ impl Page {
     }
 }
 #[test]
+fn context_menu_uses_scrolled_zoomed_release_and_keeps_selection() {
+    use ferrum_browser::ui::ContextMenuAction;
+    use ferrum_platform::MouseButton;
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0;height:1600px">
+      <div id="pad" style="position:absolute;left:40px;top:120px;width:160px;height:80px;background:blue"></div>
+      <script>
+        document.getElementById('pad').oncontextmenu = e => {
+          document.title=[e.clientX,e.clientY,e.pageX,e.pageY,e.offsetX,e.offsetY,e.button,e.buttons].join(',');
+          return false;
+        };
+      </script>"#);
+    p.app.cur_tab_mut().set_zoom(1.5);
+    p.load();
+    p.app.cur_tab_mut().scroll_by(0., 120.);
+    p.load();
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let right = |p: &mut Page, x: f32| {
+        let (x, y) = (vp.x + x, vp.y + 90.);
+        let button = MouseButton::Right;
+        let modifiers = Modifiers::default();
+        p.app.handle_event(WindowEvent::MouseDown { button, x: x-2., y, modifiers }, &mut p.window);
+        assert_eq!(p.app.cur_tab().mouse_buttons_mask, 2);
+        assert!(p.app.context_menu.is_none());
+        p.app.handle_event(WindowEvent::MouseUp { button, x, y, modifiers }, &mut p.window);
+        assert_eq!(p.app.cur_tab().mouse_buttons_mask, 0);
+    };
+    right(&mut p, 150.);
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().title, "100,60,100,140,60,20,2,0");
+    assert!(p.app.context_menu.is_none());
+
+    p.app.cur_tab_mut().selected_text = "selection".into();
+    right(&mut p, 420.);
+    let menu = p.app.context_menu.as_ref().unwrap();
+    assert_eq!((menu.x, menu.y), (vp.x + 420., vp.y + 90.));
+    assert!(menu.items.iter().any(|(_, act)| matches!(act, ContextMenuAction::CopySelection)));
+    assert_eq!(p.app.cur_tab().selected_text, "selection");
+}
+
+#[test]
+fn context_menu_on_blank_viewport_bubbles_and_has_an_independent_default() {
+    use ferrum_platform::MouseButton;
+    let mut p = Page::new(r#"<!doctype html><title>empty</title><body>
+      <script>
+        document.addEventListener('mousedown', e => e.preventDefault());
+        document.addEventListener('contextmenu', e => {
+          document.title = [e.isTrusted, e.bubbles, e.defaultPrevented].join('/');
+        });
+      </script>"#);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 120., vp.y + 315.);
+    let button = MouseButton::Right;
+    let modifiers = Modifiers::default();
+    p.app.handle_event(WindowEvent::MouseDown { button, x, y, modifiers }, &mut p.window);
+    p.app.handle_event(WindowEvent::MouseUp { button, x, y, modifiers }, &mut p.window);
+    p.app.tick(&mut p.window);
+    assert_eq!(p.app.cur_tab().title, "true/true/false");
+    assert!(p.app.context_menu.is_some());
+}
+
+#[test]
+fn context_menu_in_iframe_is_canceled_by_the_child_and_blur_drops_a_press() {
+    use ferrum_platform::MouseButton;
+    let mut p = Page::new(r#"<!doctype html><title>ready</title><body style="margin:0">
+      <iframe style="width:320px;height:160px;border:0" srcdoc="<body style='margin:0;height:160px'>
+        <script>document.addEventListener('contextmenu',e=>{
+          e.preventDefault();parent.postMessage('child:'+e.clientX+','+e.clientY,'*')
+        })</script>"></iframe>
+      <script>addEventListener('message',e=>document.title=e.data)</script>"#);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 72., vp.y + 34.);
+    let button = MouseButton::Right;
+    let modifiers = Modifiers::default();
+    p.app.handle_event(WindowEvent::MouseDown { button, x, y, modifiers }, &mut p.window);
+    p.app.handle_event(WindowEvent::MouseUp { button, x, y, modifiers }, &mut p.window);
+    let start = Instant::now();
+    while p.app.cur_tab().title == "ready" && start.elapsed() < Duration::from_secs(2) {
+        p.app.tick(&mut p.window);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(p.app.cur_tab().title, "child:72,34");
+    assert!(p.app.context_menu.is_none());
+
+    let x = vp.x + 500.;
+    p.app.handle_event(WindowEvent::MouseDown { button, x, y, modifiers }, &mut p.window);
+    p.app.handle_event(WindowEvent::FocusChanged(false), &mut p.window);
+    assert_eq!(p.app.cur_tab().mouse_buttons_mask, 0);
+    p.app.handle_event(WindowEvent::FocusChanged(true), &mut p.window);
+    p.app.handle_event(WindowEvent::MouseUp { button, x, y, modifiers }, &mut p.window);
+    assert!(p.app.context_menu.is_none());
+}
+
+#[test]
 fn script_lifecycle_dynamic_script_and_inert_markup() {
     let mut p = Page::new(
         r#"<!doctype html><html><body><div id="out"></div>
@@ -279,6 +372,278 @@ fn floated_icons_reserve_only_overlapping_lines() {
         ),
         "36,0,true"
     );
+}
+
+#[test]
+fn element_scroll_before_first_paint_and_after_resize_uses_current_tracks() {
+    let mut page = Page::new(r#"<!doctype html>
+        <div id="port" style="display:grid;width:100px;height:100px;overflow:scroll;
+             padding:10px;border:4px solid;grid-template-columns:120px 20px;
+             grid-template-rows:110px 10px"></div>
+        <script>
+          var port = document.getElementById("port");
+          port.scrollBy(0, 100);
+          var firstTop = port.scrollTop;
+        </script>"#);
+    assert_eq!(
+        page.eval("[firstTop,port.scrollTop,port.clientHeight,port.scrollHeight,port.scrollWidth].join()"),
+        "20,20,120,140,160"
+    );
+    assert_eq!(
+        page.eval("port.style.height='80px'; port.scrollTop=1000; [port.scrollTop,port.clientHeight].join()"),
+        "40,100"
+    );
+    assert_eq!(
+        page.eval("port.style.height='120px'; port.scrollTo(0,100); port.scrollTop"),
+        "0"
+    );
+}
+
+#[test]
+fn horizontal_scroll_matches_cssom_paint_pointer_and_dynamic_bounds() {
+    let mut p = Page::new(r#"<!doctype html><style>
+        body{margin:0;background:#222233}
+        #port{width:100px;height:60px;border:2px solid;overflow:auto}
+        #lane{position:relative;width:300px;height:180px;background:#111133}
+        #tile{position:absolute;left:170px;top:50px;width:30px;height:30px;background:#00aa77}
+        </style><div id=port><div id=lane><div id=tile></div></div></div>
+        <script>
+          var port=document.getElementById('port'),tile=document.getElementById('tile');
+          port.scrollTo({left:140,top:30});
+          var initial=[port.scrollLeft,port.scrollTop].join();
+        </script>"#);
+    assert_eq!(p.eval(r#"
+        var r=tile.getBoundingClientRect();
+        [initial,port.scrollWidth,port.scrollHeight,r.x,r.y,tile.offsetLeft,
+         document.elementFromPoint(40,30).id,window.scrollX].join()
+    "#), "140,30,300,180,32,22,170,tile,0");
+    assert_front(&mut p, 40., 30., "tile", 0x00aa77);
+    assert_front(&mut p, 75., 30., "lane", 0x111133);
+    assert_eq!(p.eval("port.scrollBy({left:10}); [port.scrollLeft,port.scrollTop].join()"), "150,30");
+    assert_front(&mut p, 25., 30., "tile", 0x00aa77);
+    assert_eq!(p.eval("port.scrollLeft=999; [port.scrollLeft,port.scrollTop].join()"), "200,30");
+    assert_eq!(p.eval("port.style.width='180px'; port.scrollLeft"), "120");
+    assert_eq!(p.eval("port.style.overflow='clip'; port.scrollTo(100,100); [port.scrollLeft,port.scrollTop].join()"), "0,0");
+    assert_eq!(p.eval("port.style.overflow='hidden'; port.scrollBy(50,20); [port.scrollLeft,port.scrollTop].join()"), "50,20");
+    assert_eq!(p.eval("port.style.overflow='visible'; [port.scrollLeft,port.scrollTop].join()"), "0,0");
+}
+
+#[test]
+fn horizontal_and_vertical_scrollbars_share_the_padding_box_without_overlap() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=port style="width:100px;height:80px;overflow:auto;border:solid;border-width:1px 12px 6px 6px">
+          <div id=lane style="width:260px;height:180px;background:#003344"></div>
+        </div>"#);
+    p.eval("document.getElementById('port').scrollTo(999,999)");
+    assert_front(&mut p, 100., 75., "lane", 0x003344);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let pixel = |x: usize, y: usize| {
+        p.app.painter.pixels[(vp.y as usize + y) * p.app.painter.width as usize + vp.x as usize + x]
+            & 0xffffff
+    };
+    assert_ne!(pixel(100, 60), 0x003344, "vertical thumb hidden by border");
+    assert_eq!(pixel(86, 75), pixel(100, 60), "horizontal thumb not painted");
+}
+
+#[test]
+fn horizontal_scroll_padding_follows_in_flow_content_but_not_absolute_overlays() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=port style="width:100px;height:60px;padding:10px;position:relative;overflow:auto">
+            <div style="position:absolute;inset:0"></div>
+            <div id=row style="height:20px"></div>
+        </div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'),row=document.getElementById('row');
+        port.scrollLeft=999;
+        [port.clientWidth,port.scrollWidth,port.scrollLeft].join()
+    "#), "120,120,0");
+    assert_eq!(p.eval("row.style.width='260px';port.scrollLeft=999;[port.scrollWidth,port.scrollLeft,row.getBoundingClientRect().right].join()"), "280,160,110");
+    assert_eq!(p.eval("row.style.width='80px';[port.scrollLeft,port.scrollWidth].join()"), "0,120");
+}
+
+#[test]
+fn scroll_into_view_aligns_both_axes_and_stops_at_the_nearest_port() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div style="height:1100px"></div>
+        <div id=port style="width:100px;height:60px;border:2px solid;overflow:auto">
+          <div style="position:relative;width:300px;height:180px">
+            <div id=tile style="position:absolute;left:170px;top:50px;width:30px;height:30px"></div>
+          </div>
+        </div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'),tile=document.getElementById('tile');
+        tile.scrollIntoView({block:'nearest',container:'nearest'});
+        [port.scrollLeft,port.scrollTop,window.scrollX,window.scrollY].join()
+    "#), "100,20,0,0");
+    assert_eq!(p.eval("tile.scrollIntoView({inline:'center',block:'center',container:'nearest'}); [port.scrollLeft,port.scrollTop].join()"), "135,35");
+    assert_eq!(p.eval("tile.scrollIntoView({inline:'start',block:'end'}); [port.scrollLeft,port.scrollTop,window.scrollY>0].join()"), "170,20,true");
+}
+
+#[test]
+fn horizontal_wheel_and_shift_scroll_inner_axes_then_bubble_independently() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=outer style="width:120px;height:90px;overflow:auto">
+            <section style="width:280px"><div id=inner style="width:100px;height:70px;overflow:auto">
+                <div style="width:220px;height:150px;background:#112233"></div>
+            </div></section>
+        </div>"#);
+    p.eval("var inner=document.getElementById('inner'),outer=document.getElementById('outer'),events=0; inner.addEventListener('scroll',()=>events++)");
+    let wheel = |p: &mut Page, dx, dy, shift| {
+        let vp = p.app.chrome_layout.webpage_viewport;
+        p.app.handle_event(WindowEvent::MouseWheel {
+            delta_x: dx, delta_y: dy, x: vp.x + 20., y: vp.y + 20.,
+            modifiers: Modifiers { shift, ..Default::default() },
+        }, &mut p.window);
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+        p.eval("[inner.scrollLeft,inner.scrollTop,outer.scrollLeft,window.scrollX,events].join()")
+    };
+    assert_eq!(wheel(&mut p, 1., 0., false), "48,0,0,0,1");
+    assert_eq!(wheel(&mut p, 0., -1., true), "96,0,0,0,2");
+    assert_eq!(wheel(&mut p, 0.5, -0.5, false), "120,32,0,0,3");
+    assert_eq!(wheel(&mut p, 1., -0.5, false), "120,64,48,0,4");
+    assert_eq!(wheel(&mut p, -1., 0., false), "72,64,48,0,5");
+}
+
+#[test]
+fn horizontal_scroll_rtl_uses_a_signed_range_for_actual_left_overflow() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=port dir=rtl style="position:relative;width:120px;height:70px;overflow:auto">
+          <div id=tile style="position:absolute;left:-96px;top:5px;width:70px;height:40px;background:#338855"></div>
+        </div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'),tile=document.getElementById('tile');
+        port.scrollLeft=150;
+        [port.scrollWidth,port.clientWidth,port.scrollLeft,tile.getBoundingClientRect().left].join()
+    "#), "216,120,0,-96");
+    let vp = p.app.chrome_layout.webpage_viewport;
+    p.app.handle_event(WindowEvent::MouseWheel {
+        delta_x: -1., delta_y: 0., x: vp.x + 40., y: vp.y + 20.,
+        modifiers: Modifiers::default(),
+    }, &mut p.window);
+    p.app.tick(&mut p.window);
+    assert_eq!(p.eval("[port.scrollLeft,tile.getBoundingClientRect().left].join()"), "-48,-48");
+    assert_front(&mut p, 10., 20., "tile", 0x338855);
+    assert_eq!(p.eval("port.scrollBy({left:-500}); [port.scrollLeft,tile.getBoundingClientRect().left].join()"), "-96,0");
+    assert_eq!(p.eval("port.scrollTo(0,0); tile.scrollIntoView({inline:'nearest',block:'nearest'}); port.scrollLeft"), "-96");
+    assert_eq!(p.eval("tile.style.left='-40px'; [port.scrollLeft,port.scrollWidth].join()"), "-40,160");
+    assert_eq!(p.eval("port.style.direction='ltr'; [port.scrollLeft,port.scrollWidth].join()"), "0,120");
+}
+
+#[test]
+fn horizontal_scroll_reversed_flex_rows_can_reach_the_last_item() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=port style="display:flex;flex-direction:row-reverse;width:120px;height:60px;overflow:auto">
+          <div style="flex:none;width:100px;height:45px"></div>
+          <div id=last style="flex:none;width:100px;height:45px;background:#6644cc"></div>
+        </div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'),last=document.getElementById('last');
+        port.scrollLeft=-1000;
+        [port.scrollWidth,port.scrollLeft,last.getBoundingClientRect().left].join()
+    "#), "200,-80,0");
+    assert_front(&mut p, 12., 18., "last", 0x6644cc);
+}
+
+#[test]
+fn horizontal_scroll_does_not_move_an_absolute_box_anchored_outside_the_port() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <section style="position:relative;width:400px">
+            <div id=port style="width:100px;height:60px;overflow:auto">
+                <div id=row style="width:260px;height:50px;background:#333344"></div>
+                <div id=overlay style="position:absolute;left:70px;top:0;width:60px;height:30px;background:#4466aa"></div>
+            </div>
+        </section>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'),overlay=document.getElementById('overlay');
+        port.scrollLeft=80;
+        [document.getElementById('row').getBoundingClientRect().left,
+         overlay.getBoundingClientRect().left,document.elementFromPoint(112,15).id].join()
+    "#), "-80,70,overlay");
+    assert_front(&mut p, 112., 15., "overlay", 0x4466aa);
+}
+
+#[test]
+fn horizontal_scroll_intersection_observer_uses_the_same_clip_as_hit_testing() {
+    let mut p = Page::new(r#"<!doctype html><body style="margin:0">
+        <div id=port style="width:100px;height:60px;overflow:auto">
+          <section style="width:260px;height:50px;position:relative">
+            <div id=tile style="position:absolute;left:130px;width:60px;height:40px;background:#77ccaa"></div>
+          </section>
+        </div>"#);
+    p.eval(r#"
+        var port=document.getElementById('port'),tile=document.getElementById('tile'),entries=[];
+        var io=new IntersectionObserver(([e])=>{
+            entries.push([e.intersectionRatio,e.boundingClientRect.left,e.intersectionRect.width].join());
+        },{root:port,threshold:[0,0.5,1]});
+        io.observe(tile);
+    "#);
+    p.frame();
+    assert_eq!(p.eval("entries[0]"), "0,130,0");
+    p.eval("port.scrollLeft=60");
+    p.frame();
+    assert_eq!(p.eval("entries[1]"), "0.5,70,30");
+    assert_front(&mut p, 80., 16., "tile", 0x77ccaa);
+    assert_eq!(p.eval("document.elementFromPoint(105,16)===tile"), "false");
+    p.eval("port.scrollLeft=100");
+    p.frame();
+    assert_eq!(p.eval("entries[2]"), "1,30,60");
+}
+
+#[test]
+fn horizontal_scroll_paints_transformed_canvas_and_clicks_original_coordinates() {
+    let mut p = Page::new(r#"<!doctype html><style>
+        body{margin:0;background:#556688}
+        #port{width:120px;height:80px;overflow:auto;border:2px solid}
+        #lane{position:relative;width:320px;height:60px;background:#224477}
+        canvas{position:absolute;left:190px;top:10px;transform:scale(1.5);transform-origin:0 0}
+        </style><div id=port><div id=lane><canvas width=40 height=30 id=tile></canvas></div></div>
+        <script>
+          var port=document.getElementById('port'),tile=document.getElementById('tile');
+          var ctx=tile.getContext('2d'),clicked='';
+          ctx.fillStyle='#22aa77';ctx.fillRect(0,0,40,30);
+          tile.onclick=function(e){clicked=[Math.round(e.offsetX),Math.round(e.offsetY)].join()};
+          port.scrollLeft=140;
+        </script>"#);
+    assert_eq!(p.eval("[tile.getBoundingClientRect().left,document.elementFromPoint(67,27).id].join()"), "52,tile");
+    assert_front(&mut p, 67., 27., "tile", 0x22aa77);
+    assert_front(&mut p, 32., 27., "lane", 0x224477);
+    let vp = p.app.chrome_layout.webpage_viewport;
+    let (x, y) = (vp.x + 67., vp.y + 27.);
+    let modifiers = Modifiers::default();
+    let button = ferrum_platform::MouseButton::Left;
+    for event in [
+        WindowEvent::MouseMove { x, y, modifiers },
+        WindowEvent::MouseDown { x, y, button, modifiers },
+        WindowEvent::MouseUp { x, y, button, modifiers },
+    ] {
+        p.app.handle_event(event, &mut p.window);
+        p.app.tick(&mut p.window);
+    }
+    assert_eq!(p.eval("clicked"), "10,10");
+    assert_eq!(p.eval("port.scrollLeft=95; [tile.getBoundingClientRect().left,document.elementFromPoint(130,27).id==='tile'].join()"), "97,false");
+    assert_front(&mut p, 105., 27., "tile", 0x22aa77);
+}
+
+#[test]
+fn horizontal_scroll_moves_direct_text_but_not_sticky_or_viewport_fixed_boxes() {
+    let mut p = Page::new(r#"<!doctype html><style>
+        body{margin:0} #port{width:100px;height:100px;overflow:auto;white-space:nowrap}
+        #lane{width:300px;height:50px} #mark{position:sticky;left:0;width:24px;height:24px;background:#ef6789}
+        #fixed{position:fixed;left:150px;top:0;width:30px;height:30px;background:#123abc}
+        </style><div id=port><span id=txt>abcdefghijklmnopqrstuvwxyz0123456789</span>
+        <div id=lane><div id=mark></div><div id=fixed></div></div></div>"#);
+    assert_eq!(p.eval(r#"
+        var port=document.getElementById('port'), span=document.getElementById('txt');
+        var rg=document.createRange(); rg.selectNodeContents(span);
+        var before=rg.getBoundingClientRect().left;
+        port.scrollLeft=64;
+        [span.getBoundingClientRect().left,rg.getBoundingClientRect().left-before,
+         document.getElementById('mark').getBoundingClientRect().left,
+         document.getElementById('fixed').getBoundingClientRect().left].join()
+    "#), "-64,-64,0,150");
+    assert_front(&mut p, 10., 32., "mark", 0xef6789);
+    assert_front(&mut p, 160., 12., "fixed", 0x123abc);
 }
 
 #[test]
@@ -704,9 +1069,197 @@ fn root_margin_prefetches_before_the_target_enters_the_viewport() {
 }
 
 #[test]
+fn inspector_and_navigation_timing_use_the_actual_http_cache() {
+    let html = "<!doctype html><title>timing</title><link rel=icon href='data:,'>";
+    let (base, server) = common::server(2, move |req| {
+        if req.starts_with("GET /asset ") {
+            common::response("200 OK", "Cache-Control: max-age=600\r\n", "abc")
+        } else {
+            common::response("200 OK", "Content-Type: text/html\r\nCache-Control: max-age=600\r\n", html)
+        }
+    });
+    let mut page = Page::open(&base);
+    assert_eq!(
+        page.eval("performance.getEntriesByType('navigation')[0].transferSize"),
+        (300 + html.len()).to_string()
+    );
+    for _ in 0..2 {
+        page.eval("var x=new XMLHttpRequest();x.open('GET','/asset',false);x.send();x.responseText");
+    }
+    let logs: Vec<_> = page.app.cur_tab().net_logs.iter()
+        .filter(|entry| entry.url.ends_with("/asset"))
+        .map(|entry| (entry.from_cache, entry.transfer_size, entry.size_bytes))
+        .collect();
+    assert_eq!(logs, [(false, 303, 3), (true, 0, 3)]);
+    server.join().unwrap();
+}
+
+#[test]
+fn navigation_timing_exposes_measured_phases_to_inline_scripts() {
+    let (base, server) = common::server(2, |req| {
+        if req.starts_with("GET / ") {
+            return common::response("302 Found", "Location: /final\r\n", "");
+        }
+        assert!(req.starts_with("GET /final "));
+        std::thread::sleep(Duration::from_millis(25));
+        common::response("200 OK", "Content-Type: text/html\r\n", r#"<!doctype html>
+          <title>timing</title><script>
+            var t=performance.timing, n=performance.getEntriesByType('navigation')[0];
+            var names=['fetchStart','domainLookupStart','domainLookupEnd','connectStart',
+                       'connectEnd','requestStart','responseStart','responseEnd'];
+            var valid=true, prev=0;
+            for (const k of names) {
+              let relative=t[k]-t.navigationStart;
+              performance.mark('sample-'+k,{startTime:relative});
+              if (relative<prev || Math.abs(relative-n[k])>.001) valid=false;
+              prev=relative;
+            }
+            var rejected=false;
+            try {performance.mark('negative',{startTime:-1})} catch(e) {rejected=true}
+            document.title=[valid,rejected,n.redirectCount,performance.navigation.redirectCount,
+              t.redirectStart>=t.navigationStart,t.redirectEnd===t.fetchStart,
+              n.secureConnectionStart,t.secureConnectionStart,n.responseStatus,
+              t.responseStart-t.requestStart>=20,performance.getEntriesByType('mark').length].join('/');
+          </script>"#)
+    });
+    let page = Page::open(&base);
+    assert_eq!(page.app.cur_tab().title, "true/true/1/1/true/true/0/0/200/true/8");
+    server.join().unwrap();
+}
+
+#[test]
+fn anonymous_flex_whitespace_does_not_reserve_space_in_preformatted_rows() {
+    let mut page = Page::new(r#"<style>
+        .row, .row>span { display:flex; white-space:pre }
+        .row>span+span { white-space:pre-wrap }
+        .row i { overflow:hidden; display:flex }
+    </style>
+    <div class="row">
+        <span>
+              <b hidden>inactive</b>
+              <i></i>
+        </span>
+        <span>   <i></i>   </span>
+        <strong>views</strong>
+        <span id="preserved">&nbsp;</span>
+    </div>"#);
+    assert_eq!(page.eval(r#"
+        const row=document.querySelector('.row');
+        const views=document.querySelector('strong');
+        [views.getBoundingClientRect().left-row.getBoundingClientRect().left,
+         document.querySelector('#preserved').offsetWidth>0].join('/')
+    "#), "0/true");
+}
+
+#[test]
+fn independent_flex_and_grid_items_contain_their_first_childs_margin() {
+    let mut page = Page::new(r#"<style>
+        body{margin:0}
+        .card{margin-top:12px}
+        .card>div{margin:12px;height:20px}
+    </style>
+    <section style="display:flex"><div class="card"><div></div></div></section>
+    <section style="display:flex;flex-direction:column"><div class="card"><div></div></div></section>
+    <section style="display:grid"><div class="card"><div></div></div></section>"#);
+    assert_eq!(page.eval(r#"
+        Array.from(document.querySelectorAll('.card'),item=>{
+            const r=item.getBoundingClientRect();
+            return [item.firstElementChild.getBoundingClientRect().top-r.top,r.height].join('/')
+        }).join('|')
+    "#), "12/44|12/44|12/44");
+}
+
+#[test]
+fn padded_toolbar_buttons_resolve_normal_and_absolute_percentages_separately() {
+    let mut page = Page::new(
+        r#"<style>
+        body{margin:0}
+        .toolbar{display:flex;align-items:center;height:56px}
+        .icon{position:relative;width:40px;height:40px;padding:8px;box-sizing:border-box}
+        button{width:100%;height:100%;padding:0;border:0;vertical-align:top}
+        svg{display:block;width:100%;height:100%}
+        .logo{position:relative;width:93px;height:20px;padding:18px 16px}
+        .target{position:absolute;inset:0}
+        .transformed{position:static;transform:translateX(0)}
+        </style><div class="toolbar">
+        <div class="icon"><button><svg id="menu"></svg></button><div class="target"></div></div>
+        <div class="logo"><svg id="brand"></svg></div>
+        <div class="icon transformed"><button><svg id="more"></svg></button></div>
+        </div>"#,
+    );
+    assert_eq!(page.eval(r#"
+        ['#menu','#brand','#more','.target'].map(selector=>{
+            const r=document.querySelector(selector).getBoundingClientRect();
+            return [r.width,r.height,r.y+r.height/2].join('/')
+        }).join('|')
+    "#), "24/24/28|93/20/28|24/24/28|40/40/28");
+}
+
+#[test]
+fn parser_scripts_observe_preceding_styles_and_resolved_auto_margins() {
+    let (url, server) = common::server(4, |request| {
+        if request.starts_with("GET /layout.css ") {
+            std::thread::sleep(Duration::from_millis(45));
+            return common::response("200 OK", "Content-Type: text/css\r\n",
+                "#box{display:flex;width:120px;height:100px} #child{width:20px;height:30px;margin:auto}");
+        }
+        if request.starts_with("GET /missing.css ") {
+            return common::response("404 Not Found", "Content-Type: text/css\r\n", "");
+        }
+        if request.starts_with("GET /defer.js ") {
+            return common::response("200 OK", "Content-Type: text/javascript\r\n",
+                "seen.push('defer-'+document.readyState+'-'+getComputedStyle(child).marginRight)");
+        }
+        common::response("200 OK", "Content-Type: text/html\r\n", r#"<!DOCTYPE html>
+            <link rel="icon" href="data:,"><script src="/defer.js" defer></script>
+            <div id="box"><div id="child"></div></div>
+            <script>var seen=[],box=document.getElementById('box'),child=box.firstElementChild;
+                seen.push(getComputedStyle(box).display);</script>
+            <link rel="stylesheet" href="/layout.css">
+            <script>
+                const s=getComputedStyle(child);
+                seen.push(document.readyState,getComputedStyle(box).display,
+                    s.marginLeft,s.marginRight,s.marginTop,s.marginBottom);
+            </script>
+            <link rel="stylesheet" href="/missing.css">
+            <script>seen.push('after-error')</script>"#)
+    });
+    let mut page = Page::open(&url);
+    server.join().unwrap();
+    assert_eq!(page.eval("seen.join()"),
+        "block,loading,flex,50px,50px,35px,35px,after-error,defer-interactive-50px");
+    assert_eq!(page.eval(r#"box.style.flexDirection='column';
+        [s.marginLeft,s.marginRight,s.marginTop,s.marginBottom].join()"#),
+        "50px,50px,35px,35px");
+}
+
+#[test]
+fn inactive_link_and_style_media_do_not_apply_to_the_screen() {
+    let (url, server) = common::server(2, |request| {
+        if request.starts_with("GET /print.css ") {
+            return common::response("200 OK", "Content-Type: text/css\r\n", "#a{width:321px}");
+        }
+        common::response("200 OK", "Content-Type: text/html\r\n", r#"<!DOCTYPE html>
+            <link rel="icon" href="data:,">
+            <style>#a{width:100px;height:20px}</style>
+            <link rel="stylesheet" media="print" href="/print.css">
+            <style media="(min-width: 1300px)">#a{height:50px}</style>
+            <div id="a"></div>"#)
+    });
+    let mut page = Page::open(&url);
+    server.join().unwrap();
+    assert_eq!(page.eval("var a=document.getElementById('a');[a.offsetWidth,a.offsetHeight].join()"), "100,20");
+    assert_eq!(page.eval("document.querySelector('link[media]').media='screen';a.offsetWidth"), "321");
+}
+
+#[test]
 fn navigation_timing_tracks_events_in_order_without_synthetic_values() {
     let mut page = Page::new(r#"<!doctype html><title>Timing</title><body>Test</body>"#);
     page.frame();
+    let marks = page.app.cur_tab().js.as_ref().unwrap().document_milestones();
+    let event = |key| marks.iter().find(|(name, _)| *name == key).unwrap().1.unwrap();
+    assert!(event("firstPaint").is_finite());
+    assert!(event("loadEventEnd") >= event("domContentLoadedEventEnd"));
     assert_eq!(page.eval(r#"
         var nav=performance.getEntriesByType('navigation')[0];
         [nav instanceof PerformanceNavigationTiming,nav.domContentLoadedEventStart>=nav.domInteractive,
@@ -715,6 +1268,93 @@ fn navigation_timing_tracks_events_in_order_without_synthetic_values() {
         nav.duration<=performance.now(),performance.timeOrigin===performance.timing.navigationStart,
         performance.getEntriesByType('paint')[0].name].join()
     "#),"true,true,true,true,true,true,true,first-paint");
+}
+
+#[test]
+fn external_svg_symbols_share_a_fetch_keep_local_ids_and_inherit_color() {
+    let (url, server) = common::server(2, |request| {
+        if request.starts_with("GET /icons.svg ") {
+            return common::response("200 OK", "Content-Type: image/svg+xml; charset=utf-8\r\n",
+                r##"<svg xmlns="http://www.w3.org/2000/svg">
+                 <script>document.title='unexpected'</script>
+                 <symbol id="tag" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></symbol>
+                 <symbol id="more" viewBox="0 0 10 10"><use href="#tag"/></symbol>
+                 <symbol id="cycle"><use href="#cycle"/></symbol>
+                </svg>"##);
+        }
+        assert!(request.starts_with("GET / "));
+        common::response("200 OK", "Content-Type: text/html\r\n",
+            r##"<!DOCTYPE html><title>host</title><link rel="icon" href="data:,">
+            <body style="margin:0;background:#123456">
+            <svg width="170" height="40">
+              <defs><symbol id="tag" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></symbol></defs>
+              <use href="/icons.svg#tag" width="40" height="40" color="#bb4488"/>
+              <use xlink:href="./icons.svg#more" x="40" width="40" height="40" color="#669911"/>
+              <use href="#tag" x="80" width="40" height="40"/>
+              <use href="/icons.svg#cycle" x="120" width="40" height="40"/>
+            </svg>"##)
+    });
+    let page = Page::open(&url);
+    server.join().unwrap();
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let p = &page.app.painter;
+    let pixel = |x| p.pixels[(vp.y as usize + 20) * p.width as usize + vp.x as usize + x] & 0xffffff;
+    assert_eq!(page.app.cur_tab().title, "host");
+    assert_eq!(page.app.cur_tab().net_logs.iter().filter(|r| r.url.ends_with("/icons.svg")).count(), 1);
+    assert_eq!([pixel(20usize), pixel(60), pixel(100), pixel(140)],
+               [0xbb4488, 0x669911, 0xff0000, 0x123456]);
+}
+
+#[test]
+fn external_use_rejects_non_svg_content_and_obeys_the_image_policy() {
+    let (url, server) = common::server(2, |request| {
+        if request.starts_with("GET /bad.svg ") {
+            return common::response("200 OK", "Content-Type: text/html\r\n",
+                r##"<svg><rect id="paint" width="100" height="100" fill="red"/></svg>"##);
+        }
+        common::response("200 OK", "Content-Type: text/html\r\n",
+            r##"<!DOCTYPE html><link rel="icon" href="data:,"><body style="margin:0;background:#123456">
+            <svg width="90" height="30"><use href="/bad.svg#paint"/>
+              <use href="https://other.invalid/not-requested.svg#paint"/></svg>"##)
+    });
+    let page = Page::open(&url);
+    server.join().unwrap();
+    let vp = page.app.chrome_layout.webpage_viewport;
+    let p = &page.app.painter;
+    assert_eq!(p.pixels[(vp.y as usize+10)*p.width as usize + vp.x as usize+20] & 0xffffff, 0x123456);
+    assert!(!page.app.cur_tab().net_logs.iter().any(|r| r.url.contains("other.invalid")));
+    let (url, server) = common::server(1, |_| common::response("200 OK",
+        "Content-Type: text/html\r\nContent-Security-Policy: img-src 'none'\r\n",
+        r##"<!DOCTYPE html><link rel="icon" href="data:,"><svg><use href="/denied.svg#tag"/></svg>"##));
+    let page = Page::open(&url);
+    server.join().unwrap();
+    assert!(!page.app.cur_tab().net_logs.iter().any(|r| r.url.contains("denied.svg")));
+}
+
+#[test]
+fn vector_presentation_properties_are_live_in_computed_style() {
+    let mut page = Page::new(
+        r#"<style>
+        svg { --alpha:25%; fill-opacity:var(--alpha); stroke-width:5%; text-anchor:end }
+        .axis {dominant-baseline:hanging; stroke-opacity:40%; fill-rule:evenodd}
+        </style><svg><text id="label" class="axis">ABC</text></svg>"#,
+    );
+    page.frame();
+    assert_eq!(
+        page.eval(r#"
+            var label=document.getElementById('label'), cs=getComputedStyle(label);
+            [cs.fillOpacity,cs.strokeOpacity,cs.strokeWidth,cs.fillRule,
+             cs.getPropertyValue('dominant-baseline'),cs.textAnchor].join()
+        "#),
+        "0.25,0.4,5%,evenodd,hanging,end"
+    );
+    assert_eq!(
+        page.eval(r#"
+            label.style.fillOpacity='initial'; label.style.strokeWidth='2';
+            [cs.fillOpacity,cs.strokeWidth,cs.textAnchor].join()
+        "#),
+        "1,2px,end"
+    );
 }
 
 #[test]
@@ -910,6 +1550,94 @@ fn opacity_and_translation_update_paint_and_hit_test_in_place() {
     p.eval("anim.cancel()");
     p.app.render_and_present(&mut p.window);
     assert_eq!(p.eval("document.elementFromPoint(10,20)===chip"), "true");
+}
+
+#[test]
+fn floats_keep_their_minimum_and_defer_percentage_caps_until_layout() {
+    let mut page = Page::new(
+        r#"<style>
+          .parent{width:0;clear:both}
+          .float{float:left;border-inline:0;border-left:4px solid;border-right:4px solid}
+          .item{border-right:5px solid}
+          .child{width:80px;height:12px}
+        </style>
+        <div class="parent"><div class="float" id="raw">
+          <div class="item" style="max-width:50%"><div class="child"></div></div></div></div>
+        <div class="parent"><div class="float" id="calc">
+          <div class="item" style="max-width:calc(40px + 0%)"><div class="child"></div></div></div></div>
+        <div class="parent"><div class="float" id="fixed">
+          <div class="item" style="max-width:40px"><div class="child"></div></div></div></div>"#,
+    );
+    assert_eq!(page.eval(r#"
+        ['raw','calc','fixed'].map(id=>document.getElementById(id).offsetWidth).join()
+    "#), "93,93,53");
+}
+
+#[test]
+fn empty_anchors_provide_scroll_targets_without_creating_a_phantom_line() {
+    let mut page = Page::new(
+        r#"<style>
+            body{margin:0}
+            #port {height:100px;overflow:hidden}
+            .item {height:100px;background:#358124}
+            .first {background:#fc4b40}
+            #decorated {border:1px solid blue}
+            #rows {line-height:24px;margin:0}
+        </style>
+        <div id="port"><div class="item first"></div><span id="anchor"></span><div class="item"></div></div>
+        <div id="line"><span id="decorated"></span></div>
+        <ul id="rows"><li></li><li></li></ul>
+        <script>document.getElementById('anchor').scrollIntoView()</script>"#,
+    );
+    page.frame();
+    assert_eq!(
+        page.eval(r#"
+            var port=document.getElementById('port');
+            [port.scrollHeight,port.scrollTop,document.getElementById('anchor').offsetHeight,
+             document.getElementById('line').offsetHeight>0,
+             document.getElementById('rows').offsetHeight].join()
+        "#),
+        "200,100,0,true,48"
+    );
+}
+
+#[test]
+fn styled_outlines_paint_outside_the_box_without_affecting_hit_testing() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}
+        #base {background:#123456;width:300px;height:100px}
+        #box {position:absolute;left:40px;top:20px;width:70px;height:40px;
+              outline:3px solid currentColor;outline-offset:2px;color:#cc33ff;background:#00bb77}
+        </style><div id="base"><div id="box"></div></div>"#,
+    );
+    assert_front(&mut page, 36., 36., "base", 0xcc33ff);
+    assert_front(&mut page, 39., 36., "base", 0x123456);
+    assert_front(&mut page, 42., 36., "box", 0x00bb77);
+    assert_eq!(page.eval("document.getElementById('box').offsetWidth"), "70");
+}
+
+#[test]
+fn overflow_clip_on_one_axis_keeps_the_other_visible_and_clickable() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}
+        #base {width:400px;height:200px;background:#123456}
+        .clip {position:absolute;top:50px;left:50px;width:50px;height:50px;overflow-x:clip}
+        #vertical {left:220px;overflow-x:visible;overflow-y:clip}
+        .child {position:relative;top:-30px;left:-30px;width:110px;height:110px;background:#00bb77}
+        </style><div id="base">
+        <div class="clip" id="horizontal"><div class="child" id="one"></div></div>
+        <div class="clip" id="vertical"><div class="child" id="two"></div></div></div>"#,
+    );
+    assert_front(&mut page, 75., 30., "one", 0x00bb77);
+    assert_front(&mut page, 75., 125., "one", 0x00bb77);
+    assert_front(&mut page, 40., 75., "base", 0x123456);
+    assert_front(&mut page, 200., 75., "two", 0x00bb77);
+    assert_front(&mut page, 290., 75., "two", 0x00bb77);
+    assert_front(&mut page, 240., 40., "base", 0x123456);
+    assert_eq!(page.eval(r#"
+        var clip=document.getElementById('vertical');
+        clip.scrollTop=30;clip.scrollTop
+    "#), "0");
 }
 
 #[test]
@@ -1172,6 +1900,40 @@ fn absolute_generated_content_is_outside_the_inline_flow() {
     let vp = page.app.chrome_layout.webpage_viewport;
     let index = (vp.y as usize + 16) * page.app.painter.width as usize + vp.x as usize + 17;
     assert_eq!(page.app.painter.pixels[index] & 0xffffff, 0x22ab63);
+}
+
+#[test]
+fn canvas_batches_repaint_at_css_size_and_page_zoom() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}canvas{display:block;width:128px;height:64px}</style>
+           <canvas id="surface" width="8" height="4"></canvas>
+           <script>var pen=document.getElementById('surface').getContext('2d')</script>"#,
+    );
+    for (i, zoom) in [1.0, 1.5, 0.75, 2.0].into_iter().enumerate() {
+        page.app.cur_tab_mut().set_zoom(zoom);
+        page.load();
+        let (left, right) = if i % 2 == 0 {
+            (0xdb2850, 0x18c989)
+        } else {
+            (0x18c989, 0xdb2850)
+        };
+        page.eval(&format!(
+            "for(var k=0;k<8;k++){{pen.fillStyle=k<4?'#{left:06x}':'#{right:06x}';pen.fillRect(k,0,1,4)}}"
+        ));
+        assert!(page.app.needs_redraw, "missing canvas invalidation at {zoom}");
+        page.app.render_and_present(&mut page.window);
+        let vp = page.app.chrome_layout.webpage_viewport;
+        let painter = &page.app.painter;
+        for (x, color) in [(32., left), (96., right)] {
+            let col = (vp.x + x * zoom).round() as usize;
+            let row = (vp.y + 32. * zoom).round() as usize;
+            assert_eq!(
+                painter.pixels[row * painter.width as usize + col] & 0xffffff,
+                color,
+                "unexpected composited pixel at CSS x={x}, zoom={zoom}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2477,6 +3239,27 @@ fn menu_owns_keyboard_and_mouse_even_when_actions_close_it() {
     p.key(Key::Char('a'), 65, none, Some('a'));
     assert_eq!(p.eval("document.getElementById('q').value"), "a");
     assert_eq!(p.eval("received.join(',')"), "keydown,keyup");
+}
+
+#[test]
+fn new_tab_backdrop_uses_the_whole_viewport_and_normal_tabs_restore_the_gutter() {
+    let mut p = Page::open("about:home");
+    let cl = &p.app.chrome_layout;
+    assert_eq!(cl.webpage_viewport.width, 1000.);
+    assert_eq!(cl.scrollbar_track.width, 0.);
+    assert_eq!(p.app.cur_tab().viewport_w, 1000.);
+    p.app.open_new_tab(ferrum_net::Url::parse("about:demo").unwrap(), true);
+    p.load();
+    let cl = &p.app.chrome_layout;
+    assert_eq!(cl.webpage_viewport.width, 1000. - ferrum_browser::ui::SCROLLBAR_W);
+    assert_eq!(cl.scrollbar_track.right(), 1000.);
+    p.app.close_tab(1);
+    p.load();
+    assert_eq!(p.app.chrome_layout.webpage_viewport.width, 1000.);
+    p.key(Key::F12, 123, Modifiers::default(), None);
+    p.load();
+    let cl = &p.app.chrome_layout;
+    assert_eq!(cl.webpage_viewport.right(), cl.devtools_rect.x);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use crate::{
     CacheMode, Credentials, CspPolicy, EmbedPolicy, HttpRequest, HttpResponse, HttpVersion,
-    RedirectMode, ReferrerPolicy, ResourceKind, ResourcePolicy, Url,
+    NetworkTiming, RedirectMode, ReferrerPolicy, ResourceKind, ResourcePolicy, Url,
 };
 use ferrum_platform::ipc::{self, Decoder, Encoder, Result, Wire};
 use ferrum_platform::{wire_enum, wire_fields};
@@ -59,6 +59,30 @@ wire_fields!(ResourcePolicy {
     parser_inserted,
     cors
 });
+impl Wire for crate::timing::Completion {
+    fn write(&self, _: &mut Encoder) -> Result<()> { Ok(()) }
+    fn read(_: &mut Decoder<'_>) -> Result<Self> { Ok(Self(Some(std::time::Instant::now()))) }
+}
+impl Wire for crate::timing::Grant {
+    fn write(&self, out: &mut Encoder) -> Result<()> {
+        out.blob(&self.recipient)?;
+        self.protocol.write(out)?;
+        self.secure.write(out)?;
+        self.readable.write(out)
+    }
+    fn read(input: &mut Decoder<'_>) -> Result<Self> {
+        Ok(Self {
+            recipient: input.blob(32)?.try_into().map_err(|_| ipc::invalid())?,
+            protocol: input.read()?,
+            secure: input.read()?,
+            readable: input.read()?,
+        })
+    }
+}
+wire_fields!(NetworkTiming {
+    fetch_start, dns_start, dns_end, connect_start, secure_start, connect_end,
+    request_start, response_start, response_end, redirect_count, masked, completion, grant
+});
 wire_fields!(HttpResponse {
     final_url,
     version,
@@ -66,7 +90,9 @@ wire_fields!(HttpResponse {
     reason,
     headers,
     body,
+    encoded_body_size,
     duration_ms,
+    timing,
     from_cache,
     origin_tainted,
     tls_info,
@@ -129,6 +155,7 @@ impl Wire for HttpRequest {
             resource: input.read()?,
             history_entry: input.read()?,
             progress: None,
+            clock: Default::default(),
             is_top_level_nav: input.read()?,
             bypass_cache: input.read()?,
             referrer: None,
@@ -144,6 +171,8 @@ mod tests {
     fn bound_metadata_is_recomputed() {
         let url = Url::parse("https://пример.рф:443/путь?тест#часть").unwrap();
         let mut request = HttpRequest::get(url.clone());
+        request.clock = crate::timing::Clock::new(std::time::Instant::now(), 0., 0, false);
+        request.clock.request();
         request.prepared = Some(vec![("Cookie".into(), "test".into())]);
         request.referrer = Some(url.clone());
         request.resource = Some(ResourcePolicy::new(
@@ -152,6 +181,7 @@ mod tests {
         ));
         let result = HttpRequest::decode(&request.encode().unwrap()).unwrap();
         assert_eq!(result.url, url);
+        assert!(result.clock.finish().request_start.is_none());
         assert!(result.prepared.is_none() && result.referrer.is_none());
         assert!(
             !result
@@ -164,5 +194,22 @@ mod tests {
         assert!(
             Url::decode(&"https://somebody@example.org/".to_owned().encode().unwrap()).is_err()
         );
+    }
+
+    #[test]
+    fn network_timing_preserves_offsets_without_a_foreign_instant() {
+        let clock = crate::timing::Clock::new(std::time::Instant::now(), 0., 1, false);
+        clock.request();
+        clock.headers();
+        let timing = clock.finish();
+        let bytes = timing.encode().unwrap();
+        let before = std::time::Instant::now();
+        let copy = NetworkTiming::decode(&bytes).unwrap();
+        assert!(copy.completion.0.unwrap() >= before);
+        assert_eq!(copy.redirect_count, 1);
+        assert_eq!(timing.request_start, copy.request_start);
+        assert_eq!(timing.response_start, copy.response_start);
+        assert_eq!(timing.response_end, copy.response_end);
+        assert!(copy.secure_start.is_none());
     }
 }

@@ -92,6 +92,7 @@ impl IndexCache {
 fn integer(rt: &mut JsRuntime, v: Option<&JsVal>, fallback: i64) -> Result<i64, JsVal> {
     match v {
         None | Some(JsVal::Undefined) => Ok(fallback),
+        Some(JsVal::Number(n)) => Ok(*n as i64),
         Some(x) => Ok(rt.number_checked(x)?.trunc() as i64),
     }
 }
@@ -111,6 +112,47 @@ fn string(rt: &mut JsRuntime, this: JsVal) -> Result<JsString, JsVal> {
         _ => as_text(rt, &this),
     }
 }
+
+fn trim(rt: &mut JsRuntime, this: JsVal, start: bool, end: bool) -> Result<JsVal, JsVal> {
+    let text = string(rt, this)?;
+    let left = if start {
+        text.trim_start_matches(js_space)
+    } else {
+        &text
+    };
+    let trimmed = if end { left.trim_end_matches(js_space) } else { left };
+    if trimmed.len() == text.len() {
+        return Ok(JsVal::Str(text));
+    }
+    // Only whitespace was discarded. Each trimmed code point outside
+    // the string is a single code unit, including FEFF. Keep the original
+    // spelling of any unpaired surrogates in the retained portion.
+    if let Some(raw) = text.raw_units() {
+        let from = text[..text.len() - left.len()].chars().count();
+        let to = raw.len() - left[trimmed.len()..].chars().count();
+        return Ok(JsVal::Str(JsString::from_units(&raw[from..to])));
+    }
+    Ok(JsVal::str(trimmed))
+}
+
+fn change_case(rt: &mut JsRuntime, this: JsVal, upper: bool) -> Result<JsVal, JsVal> {
+    let text = string(rt, this)?;
+    text.transform(|s| Ok(if upper { s.to_uppercase() } else { s.to_lowercase() }))
+        .map(JsVal::Str)
+        .map_err(|e| rt.throw_str(format!("RangeError: {e}")))
+}
+
+fn normalize(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let text = string(rt, this)?;
+    let form = match args.first() {
+        None | Some(JsVal::Undefined) => JsString::from("NFC"),
+        Some(form) => as_text(rt, form)?,
+    };
+    text.transform(|s| ferrum_net::unicode::normalize(s, &form))
+        .map(JsVal::Str)
+        .map_err(|e| rt.throw_str(format!("RangeError: {e}")))
+}
+
 enum Slice {
     Slice,
     Substring,
@@ -331,6 +373,25 @@ fn char_at(
         None => JsVal::str(""),
     })
 }
+
+// Kept as a named intrinsic so the numeric loop compiler can check its
+// identity before specializing a call on a primitive string.
+pub(super) fn char_at_method(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    char_at(rt, this, args, false)
+}
+
+pub(super) fn char_code_at(
+    rt: &mut JsRuntime,
+    this: JsVal,
+    args: &[JsVal],
+) -> Result<JsVal, JsVal> {
+    let text = string(rt, this)?;
+    let i = integer(rt, args.first(), 0)? as usize;
+    Ok(JsVal::Number(
+        rt.string_index.unit(&text, i).map(f64::from).unwrap_or(f64::NAN),
+    ))
+}
+
 fn next(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
     let ch = if let JsVal::Object(id) = this
         && let ObjectKind::StringIterator { text, cursor } = &mut rt.heap[id.0].kind
@@ -384,13 +445,10 @@ fn pad(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], start: bool) -> Result<J
         return Err(rt.throw_str("TypeError: Invalid string receiver"));
     }
     let text = as_text(rt, &this)?;
-    let target = rt.primitive(args.first().unwrap_or(&JsVal::Undefined), "number")?;
-    if matches!(target, JsVal::Symbol(_)) {
-        return Err(rt.throw_str("TypeError: Cannot convert a Symbol value to a number"));
-    }
+    let target = rt.number_checked(args.first().unwrap_or(&JsVal::Undefined))?;
     // ToLength clamps negative integers to zero. Casting the value to a
     // wrapping u32 would attempt a multi-gigabyte allocation for -1.
-    let n = target.to_number().trunc().clamp(0., 9_007_199_254_740_991.) as usize;
+    let n = target.trunc().clamp(0., 9_007_199_254_740_991.) as usize;
     let count = n.saturating_sub(text.utf16_len());
     if count == 0 {
         return Ok(JsVal::Str(text));
@@ -509,6 +567,16 @@ fn legacy_method(
 }
 
 pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
+    rt.set_native_method(sp, "toLowerCase", |rt, t, _| change_case(rt, t, false));
+    rt.set_native_method(sp, "toUpperCase", |rt, t, _| change_case(rt, t, true));
+    rt.set_native_method(sp, "normalize", normalize);
+    rt.set_native_method(sp, "trim", |rt, t, _| trim(rt, t, true, true));
+    rt.set_native_method(sp, "trimStart", |rt, t, _| trim(rt, t, true, false));
+    rt.set_native_method(sp, "trimEnd", |rt, t, _| trim(rt, t, false, true));
+    for (alias, name) in [("trimLeft", "trimStart"), ("trimRight", "trimEnd")] {
+        let method = rt.heap[sp.0].props.get(name).unwrap().value.clone();
+        rt.set_hidden(sp, alias, method);
+    }
     rt.set_native_method(sp, "concat", |rt, this, args| {
         let mut result = string(rt, this)?;
         for item in args {
@@ -522,11 +590,7 @@ pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
     });
     rt.set_native_method(sp, "repeat", |rt, this, args| {
         let s = string(rt, this)?;
-        let n = rt.primitive(args.first().unwrap_or(&JsVal::Undefined), "number")?;
-        if matches!(n, JsVal::Symbol(_)) {
-            return Err(rt.throw_str("TypeError: Cannot convert Symbol to number"));
-        }
-        let count = n.to_number().trunc();
+        let count = rt.number_checked(args.first().unwrap_or(&JsVal::Undefined))?.trunc();
         if count < 0.0 || count.is_infinite() || s.len().saturating_mul(count as usize) > MAX_CONCAT
         {
             return Err(rt.throw_str("RangeError: Invalid string length"));
@@ -558,14 +622,16 @@ pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
     rt.string_iterator_proto = proto;
     rt.set_native_method(proto, "next", next);
     rt.set_hidden(proto, "@@toStringTag", JsVal::str("String Iterator"));
-    rt.set_native_method(sp, "@@iterator", |rt, this, _| {
+    let iterator = rt.alloc_native_fn("[Symbol.iterator]", |rt, this, _| {
         let text = string(rt, this)?;
         Ok(JsVal::Object(rt.alloc_obj(
             Some(rt.string_iterator_proto),
             ObjectKind::StringIterator { text, cursor: 0 },
         )))
     });
-    rt.set_native_method(sp, "charAt", |rt, t, a| char_at(rt, t, a, false));
+    rt.heap[iterator.0].constructible = false;
+    rt.set_hidden(sp, "@@iterator", JsVal::Object(iterator));
+    rt.set_native_method(sp, "charAt", char_at_method);
     rt.set_native_method(sp, "at", |rt, t, a| char_at(rt, t, a, true));
     rt.set_native_method(sp, "slice", |rt, t, a| slice(rt, t, a, Slice::Slice));
     rt.set_native_method(sp, "substr", |rt, t, a| slice(rt, t, a, Slice::Substr));
@@ -581,16 +647,7 @@ pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
         search(rt, t, a, Search::Starts)
     });
     rt.set_native_method(sp, "endsWith", |rt, t, a| search(rt, t, a, Search::Ends));
-    rt.set_native_method(sp, "charCodeAt", |rt, this, args| {
-        let text = string(rt, this)?;
-        let i = integer(rt, args.first(), 0)? as usize;
-        Ok(JsVal::Number(
-            rt.string_index
-                .unit(&text, i)
-                .map(f64::from)
-                .unwrap_or(f64::NAN),
-        ))
-    });
+    rt.set_native_method(sp, "charCodeAt", char_code_at);
     rt.set_native_method(sp, "codePointAt", |rt, this, args| {
         let text = string(rt, this)?;
         let i = integer(rt, args.first(), 0)? as usize;
@@ -646,14 +703,16 @@ pub(super) fn install(rt: &mut JsRuntime, sp: ObjId) {
     });
 }
 
+pub(super) fn from_char_code(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let mut units = Vec::with_capacity(args.len());
+    for value in args {
+        units.push(integer_bits(rt.number_checked(value)?) as u16);
+    }
+    Ok(JsVal::Str(JsString::from_units(&units)))
+}
+
 pub(super) fn install_static(rt: &mut JsRuntime, ctor: ObjId) {
-    rt.set_native_method(ctor, "fromCharCode", |rt, _, args| {
-        let mut units = Vec::with_capacity(args.len());
-        for value in args {
-            units.push(integer_bits(rt.number_checked(value)?) as u16);
-        }
-        Ok(JsVal::Str(JsString::from_units(&units)))
-    });
+    rt.set_native_method(ctor, "fromCharCode", from_char_code);
     rt.set_native_method(ctor, "fromCodePoint", |rt, _, args| {
         let mut units = Vec::new();
         for v in args {
@@ -675,7 +734,7 @@ impl JsRuntime {
     // Both operands have already undergone ToPrimitive. In particular, an
     // RHS getter, valueOf or a nested assignment may have replaced the
     // original binding or copied the old value. Check identity only *after*
-    // these effects and let Rc guard snapshots retained by other consumers.
+    // these effects and let Arc guard snapshots retained by other consumers.
     pub(super) fn add_text(
         &mut self,
         a: JsVal,
@@ -699,17 +758,37 @@ impl JsRuntime {
             return Err(self.throw_str("RangeError: Invalid string length"));
         }
         if let Some((mut env, name)) = local {
-            while env != self.global_env {
+            loop {
                 if self.modules.alias(env, name) {
                     break;
                 }
                 let scope = &mut self.envs[env.0];
                 if let Some(binding) = scope.bindings.get_mut(name) {
                     if !binding.is_const
+                        && !binding.uninitialized
                         && !binding.readonly_silent
                         && let JsVal::Str(current) = &mut binding.val
                         && current.same_buffer(&left)
                     {
+                        // A global var has two references to the same value.
+                        // Reuse its buffer only for a plain writable data slot
+                        // still mirroring the binding after RHS side effects.
+                        // No JS, getters or setters execute in this section.
+                        if env == self.global_env && !binding.lexical {
+                            let Some(slot) = self.heap[self.global_obj.0].props.get_mut(name) else {
+                                break;
+                            };
+                            if slot.accessor || !slot.writable
+                                || !matches!(&slot.value, JsVal::Str(s) if current.same_buffer(s))
+                            {
+                                break;
+                            }
+                            drop(left);
+                            slot.value = JsVal::Undefined;
+                            current.append_js(&right);
+                            slot.value = JsVal::Str(current.clone());
+                            return Ok(slot.value.clone());
+                        }
                         drop(left);
                         current.append_js(&right);
                         return Ok(JsVal::Str(current.clone()));
@@ -730,16 +809,23 @@ pub(super) fn raw(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal,
     let raw = rt.get_prop(template, "raw")?;
     let n = array::length(rt, &raw)?;
     let mut out = String::new();
+    let mut units = Vec::new();
     for i in 0..n {
         let seg = rt.get_prop(&raw, &i.to_string())?;
         let substitution = args.get(i + 1).filter(|_| i + 1 < n);
         for item in std::iter::once(&seg).chain(substitution) {
             let text = as_text(rt, item)?;
-            if text.len().saturating_add(out.len()) > MAX_CONCAT {
+            if units.len() + out.len() + text.len() > MAX_CONCAT {
                 return Err(rt.throw_str("RangeError: Invalid string length"));
             }
-            out.push_str(&text);
+            if let Some(raw) = text.raw_units() {
+                units.extend(out.encode_utf16());
+                out.clear();
+                units.extend_from_slice(raw);
+            } else {
+                out.push_str(&text);
+            }
         }
     }
-    Ok(JsVal::Str(out.into()))
+    Ok(JsVal::Str(JsString::finish_literal(units, out)))
 }

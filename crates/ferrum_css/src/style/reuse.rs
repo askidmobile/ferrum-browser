@@ -537,7 +537,9 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.color != new.color
         || old.background_color != new.background_color
         || old.background_image_url != new.background_image_url
+        || old.background_pattern != new.background_pattern
         || old.background_layers.len() != new.background_layers.len()
+        || old.background_layers.iter().zip(&new.background_layers).any(|(a, b)| a.pattern != b.pattern)
         || !match (&old.background_gradient, &new.background_gradient) {
             (None, None) => true,
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -574,13 +576,18 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.pointer_events_none != new.pointer_events_none
         || old.dark_color_scheme != new.dark_color_scheme
         || old.text_shadow != new.text_shadow
-        || old.box_shadows.len() != new.box_shadows.len()
+        || old.box_shadows != new.box_shadows
         || old.before_content != new.before_content
         || old.after_content != new.after_content
         || old.before_block.is_some() != new.before_block.is_some()
         || old.after_block.is_some() != new.after_block.is_some()
         || old.after_positioned.is_some() != new.after_positioned.is_some()
         || old.mask_image_url != new.mask_image_url
+        || match (&old.mask_gradients, &new.mask_gradients) {
+            (Some(a), Some(b)) => !std::rc::Rc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        }
         || old.content_url != new.content_url
         || old.appearance_none != new.appearance_none
         || old.accent_color != new.accent_color

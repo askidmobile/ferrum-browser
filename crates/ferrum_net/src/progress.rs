@@ -2,7 +2,7 @@
 //! OPTIONS check) gets an observer. Intermediates, opaque requests and
 //! integrity-protected downloads stay on the fully validated path.
 use crate::{
-    CacheMode, Credentials, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url,
+    Credentials, CspPolicy, HttpClient, HttpRequest, HttpResponse, Url,
     coding::{self, ContentDecoder},
     http::MAX_RESPONSE_BODY_BYTES,
     http1::Head,
@@ -79,6 +79,13 @@ impl Download {
         }
         Ok(())
     }
+    fn emit_owned(&self, bytes: Vec<u8>) -> Result<(), String> {
+        if !bytes.is_empty() && bytes.len() <= 64 * 1024 {
+            self.send(ResponsePart::Bytes(bytes))
+        } else {
+            self.emit_decoded(&bytes)
+        }
+    }
     fn record_cache(state: &mut StreamState, slice: &[u8]) {
         if let Some(buf) = &mut state.cache_buf {
             if buf.len().saturating_add(slice.len()) <= crate::cache::MAX_BODY {
@@ -89,26 +96,30 @@ impl Download {
             }
         }
     }
+    fn decode(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(decoder) = &mut state.decoder {
+            let mut out = Vec::new();
+            decoder.push(bytes, &mut out)?;
+            Self::record_cache(&mut state, &out);
+            Ok(Some(out))
+        } else {
+            Self::record_cache(&mut state, bytes);
+            Ok(None)
+        }
+    }
     pub fn bytes(&self, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let decoded = {
-            let mut state = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(decoder) = &mut state.decoder {
-                let mut out = Vec::new();
-                decoder.push(bytes, &mut out)?;
-                Self::record_cache(&mut state, &out);
-                Some(out)
-            } else {
-                Self::record_cache(&mut state, bytes);
-                None
-            }
-        };
-        match decoded {
-            Some(out) => self.emit_decoded(&out),
+        match self.decode(bytes)? {
+            Some(out) => self.emit_owned(out),
             None => self.emit_decoded(bytes),
         }
+    }
+    fn owned_bytes(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let data = self.decode(&bytes)?.unwrap_or(bytes);
+        self.emit_owned(data)
     }
     pub fn finish(&self) -> Result<Vec<u8>, String> {
         let (tail, cached) = {
@@ -122,21 +133,13 @@ impl Download {
             (tail, cached)
         };
         if !tail.is_empty() {
-            self.emit_decoded(&tail)?;
+            self.emit_owned(tail)?;
         }
         Ok(cached)
     }
 }
 
 pub(crate) mod multiplex;
-
-fn has_no_store(fields: &[(String, String)]) -> bool {
-    fields.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("cache-control")
-            && v.split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
-    })
-}
 
 fn eligible(head: &Head, method: &str) -> bool {
     !(head.bodyless(method)
@@ -194,10 +197,13 @@ impl HttpClient {
             return Ok(None);
         }
         let decoder = ContentDecoder::from_headers(&head.fields, MAX_RESPONSE_BODY_BYTES)?;
-        let keep_cache = req.method == "GET"
-            && req.body.is_none()
-            && req.cache_mode != CacheMode::NoStore
-            && !has_no_store(&head.fields);
+        let keep_cache = self.force_version.is_none()
+            && crate::cache::stream_candidate(req, head)
+            && (decoder.is_some()
+                || crate::http1::content_length(&head.fields)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|n| n <= crate::cache::MAX_BODY as u64));
         {
             let mut state = download.stream.lock().unwrap_or_else(|e| e.into_inner());
             state.decoder = decoder;
@@ -211,10 +217,17 @@ impl HttpClient {
             credentials: download.credentials,
             destination: Destination::Connect,
         };
-        let mut response =
-            self.finish_response_decoded(req, head.clone(), Vec::new(), tls.map(str::to_owned), start)?;
+        let mut response = self.finish_response_decoded(
+            req,
+            head.clone(),
+            Vec::new(),
+            0,
+            tls.map(str::to_owned),
+            start,
+        )?;
         // Apply the identical credentials and CORS header filter before
         // either the renderer or an in-process caller sees anything.
+        req.clock.authorize_response(Some(origin), &mut response);
         policy.filter_response(&mut response)?;
         if download.started.swap(true, Ordering::AcqRel) {
             return Err("Duplicate response headers".into());

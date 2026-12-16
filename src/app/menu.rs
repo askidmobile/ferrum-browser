@@ -3,7 +3,101 @@
 use super::*;
 use crate::ui::{BrowserCommand as Command, MenuPage as Page};
 
+/// Only the window owns the authorization and coordinates. A renderer can
+/// cancel an outstanding gesture, but cannot originate or position a menu.
+pub(super) struct PageMenuGesture {
+    tab: u32,
+    generation: u64,
+    url: Url,
+    serial: u64,
+    release: Option<(f32, f32, Instant)>,
+}
+
+impl PageMenuGesture {
+    fn valid(&self, app: &BrowserApp) -> bool {
+        let tab = app.cur_tab();
+        self.tab == tab.id
+            && self.generation == tab.nav_generation
+            && self.url == tab.url
+            && app.window_visible && app.window_focused
+            && app.focus == ActiveFocus::Page
+            && app.context_menu.is_none() && !app.is_fullscreen()
+            && self.release.is_none_or(|(x, y, at)| {
+                at.elapsed() < Duration::from_secs(5)
+                    && app.chrome_layout.webpage_viewport.contains(x, y)
+                    && !app.is_point_in_floating_ui(x, y)
+            })
+    }
+}
+
 impl BrowserApp {
+    pub(super) fn update_page_menu_gesture(&mut self, event: &WindowEvent) {
+        let Some(gesture) = &self.pending_page_menu else { return };
+        let keep = match event {
+            WindowEvent::RedrawRequested => true,
+            WindowEvent::MouseMove { x, y, .. } => {
+                gesture.release.is_none_or(|(px, py, _)| (*x, *y) == (px, py))
+            }
+            WindowEvent::MouseUp { button: MouseButton::Right, .. } => gesture.release.is_none(),
+            _ => false,
+        };
+        if !keep {
+            if gesture.release.is_none() && gesture.tab == self.cur_tab().id {
+                self.cur_tab_mut().cancel_pointer_drag();
+            }
+            self.pending_page_menu = None;
+        }
+    }
+
+    pub(super) fn begin_page_menu(&mut self) {
+        if !self.window_visible || !self.window_focused {
+            return;
+        }
+        // Focus may just have moved from the omnibox in this same event.
+        if self.cur_tab().is_remote() {
+            let panel = self.show_devtools.then_some(self.devtools_tab);
+            self.cur_tab_mut().prepare_panel(true, true, panel);
+        }
+        self.page_menu_serial = self.page_menu_serial.wrapping_add(1);
+        let tab = self.cur_tab();
+        self.pending_page_menu = Some(PageMenuGesture {
+            tab: tab.id,
+            generation: tab.nav_generation,
+            url: tab.url.clone(),
+            serial: self.page_menu_serial,
+            release: None,
+        });
+    }
+
+    pub(super) fn release_page_menu(&mut self, button: MouseButton, x: f32, y: f32) -> Option<u64> {
+        let gesture = self.pending_page_menu.as_ref()?;
+        if button != MouseButton::Right || !gesture.valid(self) || gesture.release.is_some() {
+            self.pending_page_menu = None;
+            return None;
+        }
+        let gesture = self.pending_page_menu.as_mut()?;
+        gesture.release = Some((x, y, Instant::now()));
+        Some(gesture.serial)
+    }
+
+    pub(super) fn finish_page_menu(&mut self) {
+        let reply = self.cur_tab_mut().context_reply.take();
+        let Some(gesture) = &self.pending_page_menu else { return };
+        if !gesture.valid(self) {
+            self.pending_page_menu = None;
+            return;
+        }
+        if let Some((x, y, _)) = gesture.release
+            && let Some(reply) = reply
+            && reply.serial == gesture.serial
+        {
+            self.pending_page_menu = None;
+            if reply.allowed {
+                self.open_context_menu(x, y, Some(reply));
+            }
+        }
+    }
+
     pub(super) fn open_menu(&mut self, page: Page, selected: Option<usize>) {
         self.show_site_info = false;
         self.suggestions.clear();

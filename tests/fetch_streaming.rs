@@ -63,6 +63,7 @@ fn headers_then_chunk_then_end_with_clone_and_byob() {
     "#,
     );
     until(&mut rt, "200,false,false");
+    eval(&mut rt, "var headerObserved=performance.now()");
     rt.collect_garbage();
     site.permit.send(()).unwrap();
     until(&mut rt, "200,false,false|abc:true");
@@ -71,6 +72,228 @@ fn headers_then_chunk_then_end_with_clone_and_byob() {
     until(&mut rt, "200,false,false|abc:true|def|true|abcdef");
     site.server.join().unwrap();
     assert_eq!(rt.transfers.last().unwrap().size_bytes, 6);
+    assert_eq!(eval(&mut rt, r#"
+        var entry=performance.getEntriesByType('resource')[0];
+        [entry.requestStart>=entry.fetchStart,entry.responseStart>=entry.requestStart,
+         entry.responseStart<=headerObserved,entry.responseEnd>headerObserved,
+         entry.encodedBodySize,entry.decodedBodySize,entry.transferSize].join('/')
+    "#), "true/true/true/true/6/6/306");
+}
+
+#[test]
+fn timing_allow_origin_applies_to_streamed_headers_without_exposing_them() {
+    let site = origin(
+        "Access-Control-Allow-Origin: *\r\nTiming-Allow-Origin: http://timing.example\r\nX-Hidden: no\r\nTransfer-Encoding: chunked\r\n",
+        &["3\r\nabc\r\n", "3\r\ndef\r\n0\r\n\r\n"],
+    );
+    let mut rt = page("http://timing.example/page");
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        var log=[], headerTime=0, url='{}/body';
+        fetch(url).then(async r=>{{
+            headerTime=performance.now();
+            log.push([r.status,r.headers.has('timing-allow-origin'),r.headers.has('x-hidden'),
+                      performance.getEntriesByName(url).length].join(','));
+            let reader=r.body.getReader(), decoder=new TextDecoder();
+            for (;;) {{
+                let part=await reader.read();
+                if (part.done) break;
+                log.push(decoder.decode(part.value));
+            }}
+            log.push('done')
+        }}).catch(e=>log.push(e.name))
+    "#,
+            site.base
+        ),
+    );
+    until(&mut rt, "200,false,false,0");
+    site.permit.send(()).unwrap();
+    until(&mut rt, "200,false,false,0|abc");
+    site.permit.send(()).unwrap();
+    until(&mut rt, "200,false,false,0|abc|def|done");
+    site.server.join().unwrap();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var entries=performance.getEntriesByName(url), r=entries[0];
+        [entries.length,r.responseStatus,r.requestStart>0,r.responseStart>=r.requestStart,
+          r.responseStart<=headerTime,r.responseEnd>headerTime,r.nextHopProtocol,
+          r.encodedBodySize,r.decodedBodySize,r.transferSize].join('/')
+    "#
+        ),
+        "1/200/true/true/true/true/http/1.1/6/6/306"
+    );
+}
+
+#[test]
+fn binary_post_reader_cancel_after_headers_or_first_chunk_releases_the_network_request() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    for after_first in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(1500)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut head).unwrap() > 0);
+            }
+            assert!(head.starts_with("POST "));
+            let mut posted = [0; 3];
+            reader.read_exact(&mut posted).unwrap();
+            assert_eq!(posted, [0, 129, 255]);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 8\r\nConnection: close\r\n\r\n").unwrap();
+            if after_first {
+                socket.write_all(&[255, 0, 129]).unwrap();
+            }
+            match socket.read(&mut [0]) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+                result => panic!("cancelled POST socket did not close: {result:?}"),
+            }
+        });
+        let mut rt = page(&base);
+        eval(&mut rt, &r#"
+            var log=[];
+            fetch('/stream',{method:'POST',body:new Uint8Array([0,129,255])}).then(async r=>{
+                const reader=r.body.getReader({mode:'byob'});
+                log.push('headers');
+                if (AFTER_FIRST) {
+                    const first=await reader.read(new Uint8Array(3),{min:3});
+                    log.push(first.value.join(','));
+                }
+                const waiting=reader.read(new Uint8Array(8),{min:8});
+                await Promise.resolve();
+                await reader.cancel('stop');
+                const cancelled=await waiting;
+                await reader.closed;
+                const next=await reader.read(new Uint8Array(1));
+                log.push([cancelled.done,cancelled.value===undefined,next.done,next.value.byteLength].join(','));
+            }).catch(e=>log.push(String(e)))
+        "#.replace("AFTER_FIRST", if after_first { "true" } else { "false" }));
+        until(
+            &mut rt,
+            if after_first {
+                "headers|255,0,129|true,true,true,0"
+            } else {
+                "headers|true,true,true,0"
+            },
+        );
+        peer.join().unwrap();
+        let start = Instant::now();
+        while rt.has_pending_requests() {
+            assert!(start.elapsed() < WAIT);
+            rt.tick_timers_and_raf();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn binary_post_stream_chunks_and_offset_byob_views_survive_http2() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let page = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (permit, gate) = std::sync::mpsc::channel();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(WAIT)).unwrap();
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        socket.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        let mut posted = Vec::new();
+        let mut got_headers = false;
+        loop {
+            let mut frame = [0; 9];
+            socket.read_exact(&mut frame).unwrap();
+            let len = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            assert!(len <= 16384);
+            let mut data = vec![0; len];
+            socket.read_exact(&mut data).unwrap();
+            match frame[3] {
+                1 => {
+                    assert_eq!(data[0], 0x83, "indexed :method POST");
+                    assert!(data.windows(24).any(|v| v == b"application/octet-stream"));
+                    got_headers = true;
+                }
+                0 => {
+                    assert!(got_headers);
+                    assert_eq!(&frame[5..], &[0, 0, 0, 1]);
+                    posted.extend_from_slice(&data);
+                    if frame[4] & 1 != 0 {
+                        break;
+                    }
+                }
+                4 | 8 => {}
+                other => panic!("unexpected HTTP/2 frame {other}"),
+            }
+        }
+        assert_eq!(posted, [0, 255, 128, 1, 2, 3, 4, 5, 6, 7]);
+        // HEADERS with :status 200, followed by a DATA frame ending
+        // halfway through the second Uint16 element of a pending read.
+        socket
+            .write_all(&[
+                0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, 0, 0, 3, 0, 0, 0, 0, 0, 1, 0, 255, 128,
+            ])
+            .unwrap();
+        gate.recv_timeout(WAIT).unwrap();
+        socket
+            .write_all(&[0, 0, 7, 0, 1, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7])
+            .unwrap();
+    });
+    let mut rt = JsRuntime::new(
+        ferrum_html::parse_html("<body>"),
+        page,
+        HttpClient {
+            force_version: Some(ferrum_net::HttpVersion::Http2),
+            ..Default::default()
+        },
+    );
+    eval(
+        &mut rt,
+        r#"
+        var log=[];
+        const stream=new ReadableStream({start(c){
+          c.enqueue(new Uint8Array([99,0,255,128,99]).subarray(1,4));
+          c.enqueue(new Uint8Array(0));
+          c.enqueue(new Uint8Array([1,2,3,4,5,6,7]));
+          c.close();
+        }});
+        fetch('/upload',{method:'POST',body:stream,duplex:'half',
+          headers:{'Content-Type':'application/octet-stream'}}).then(async r=>{
+            const reader=r.body.getReader({mode:'byob'});
+            const words=new Uint16Array(new ArrayBuffer(12),2,4);
+            const pending=reader.read(words,{min:4});
+            log.push([r.status,words.buffer.byteLength].join(','));
+            const first=await pending;
+            const bytes=new Uint8Array(first.value.buffer,first.value.byteOffset,first.value.byteLength);
+            log.push([first.done,first.value instanceof Uint16Array,first.value.byteOffset,bytes.join(',')].join(','));
+            const rest=await reader.read(new DataView(new ArrayBuffer(8),2,4),{min:2});
+            log.push([rest.done,rest.value instanceof DataView,rest.value.byteOffset,
+              rest.value.byteLength,rest.value.getUint8(0),rest.value.getUint8(1)].join(','));
+            log.push((await reader.read(new Uint8Array(2))).done)
+        }).catch(e=>log.push(String(e)))
+    "#,
+    );
+    until(&mut rt, "200,0");
+    permit.send(()).unwrap();
+    until(
+        &mut rt,
+        "200,0|false,true,2,0,255,128,1,2,3,4,5|false,true,2,2,6,7|true",
+    );
+    peer.join().unwrap();
+    assert_eq!(rt.transfers.last().unwrap().size_bytes, 10);
 }
 
 #[test]
@@ -488,6 +711,10 @@ fn incremental_gzip_deflate_brotli_and_stacked_streaming() {
         site.permit.send(()).unwrap();
         until(&mut rt, "hdr:200|c1:hello1|c2:world2");
         site.server.join().unwrap();
+        let transfer = rt.transfers.last().unwrap();
+        assert_eq!(transfer.encoded_body_size, total, "{encoding}");
+        assert_eq!(transfer.size_bytes, 12, "{encoding}");
+        assert_eq!(transfer.transfer_size, 300 + total, "{encoding}");
     }
 }
 

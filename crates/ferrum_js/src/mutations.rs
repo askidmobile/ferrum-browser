@@ -97,8 +97,8 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
             }
         };
         let target = wrap_dom_node(rt, record.target);
-        let added = collections::create(rt, record.target, Source::Snapshot(added));
-        let removed = collections::create(rt, record.target, Source::Snapshot(removed));
+        let added = collections::create(rt, record.target, Source::Snapshot(added.into()));
+        let removed = collections::create(rt, record.target, Source::Snapshot(removed.into()));
         for (k, v) in [
             ("target", target),
             ("type", JsVal::str(ty)),
