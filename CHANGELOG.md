@@ -13,6 +13,13 @@
 - **Runtime-края (`ferrum_js`)**: корректные дескрипторы и `newTarget.prototype` у `WeakRef`/`FinalizationRegistry`; запрет добавления приватных элементов на non-extensible объект; `PutValue` через `ToObject` для примитивной базы; резолв идентификатора до RHS простого присваивания (strict unresolvable -> `ReferenceError`).
 - **Тесты**: добавлен `tests/ecma_conformance.rs` (6 регрессий); репозиторные JS-тесты 126 passed; точечные прогоны Test262: `language/eval-code` 452/452, `annexB/language` 763/763, `annexB/built-ins/String` 208/210 (только `instruction budget`), `annexB/built-ins/RegExp` 106/110 (только `instruction budget`), `built-ins/WeakRef` + `FinalizationRegistry` 148/148, private-fields 3373/3373, целевой parser-набор 1903/1915 (12 `instruction budget`, 0 семантических провалов).
 
+### WebIDL-окружение событий и DOM (`ferrum_js`)
+- **События (`events.rs`, `objects.rs`)**: для `Event`, `UIEvent`, `MouseEvent`, `KeyboardEvent`, `PointerEvent`, `WheelEvent`, `FocusEvent`, `InputEvent`, `CustomEvent`, `MessageEvent` и других реализованы WebIDL-дефолты полей (`metaKey=false`, нулевые координаты, `relatedTarget=null` и т. д.) и legacy-инициализаторы (`getModifierState`, `initMouseEvent`, `initKeyboardEvent`, `initMessageEvent`). Прототипы событий получили перечислимые WebIDL-члены в порядке Chromium; собственные поля события скрыты из `Object.keys`/`for..in`/`Object.getOwnPropertyNames`/`hasOwnProperty`/дескрипторов, кроме `isTrusted`.
+- **DOM-интерфейсы (`interfaces.rs`)**: прототипы получили корректный `@@toStringTag` (`Window`, `HTMLImageElement`, `HTMLDivElement`, `EventTarget` и др.).
+- **CSSStyleDeclaration и Navigator (`web_apis.rs`)**: распознаются все стандартные CSS-свойства, включая `vector-effect`/`position-anchor` и vendor-префиксы (`webkit-*`), с возвратом пустой строки для незаданных значений, как в Chromium; `Navigator.prototype` получил WebIDL-геттеры `plugins`, `mimeTypes`, `permissions`, `webdriver` с brand-check, `Permissions.prototype.query` работает без жёсткой проверки receiver.
+- **Медиа и JS-семантика (`media.rs`, `vm.rs`, `lexer.rs`, `vm/*.rs`)**: `HTMLMediaElement.prototype.canPlayType` проверяет brand (`Illegal invocation`); сообщения об ошибках чтения/записи/удаления свойств `null`/`undefined`, `toString(radix)`, незавершённых строк и `Function.prototype.toString` приведены к формату V8; порядок вычисления ключа и `delete` для `null`/`undefined` уточнён; исправлен дедлайн `requestIdleCallback` относительно `start`.
+- **Тесты**: добавлен `tests/webidl_environment.rs` (4 регрессии: дефолты и энумерация событий, WebIDL-члены прототипов, DOM-теги и CSS-свойства, brand-check медиа и V8-сообщения об ошибках).
+
 ## [0.3.0] - 2026-12-14
 
 ### Новые возможности и стандарты

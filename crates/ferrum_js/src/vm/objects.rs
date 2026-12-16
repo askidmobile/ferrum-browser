@@ -125,6 +125,7 @@ impl JsRuntime {
                 break;
             }
         }
+        let event_instance = crate::events::is_event(self, id);
         let o = &self.heap[id.0];
         if matches!(o.kind,ObjectKind::ModuleNamespace{..}){
             let mut keys:Vec<_>=o.props.iter().filter(|(key,slot)|
@@ -180,6 +181,9 @@ impl JsRuntime {
 
         }
         for (k, s) in &o.props {
+            if event_instance && crate::events::is_internal_field(k) {
+                continue;
+            }
             if enumerable_only && !s.enumerable {
                 continue;
             }
@@ -359,6 +363,12 @@ impl JsRuntime {
         Ok(true)
     }
     fn describe(&mut self, v: &JsVal, k: &str) -> Result<JsVal, JsVal> {
+        if let JsVal::Object(o) = v
+            && crate::events::is_event(self, *o)
+            && crate::events::is_internal_field(k)
+        {
+            return Ok(JsVal::Undefined);
+        }
         let slot = match v {
             JsVal::Object(o) => self.checked_slot(*o, k)?,
             JsVal::Str(s) => {
@@ -508,6 +518,11 @@ fn has(
         return Err(rt.throw_str("TypeError: Cannot convert null or undefined to object"));
     }
     let result = match this {
+        JsVal::Object(id)
+            if crate::events::is_event(rt, *id) && crate::events::is_internal_field(&key) =>
+        {
+            false
+        }
         JsVal::Object(id) => rt
             .checked_slot(*id, &key)?
             .is_some_and(|slot| !enumerable || slot.enumerable),

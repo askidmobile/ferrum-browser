@@ -359,6 +359,20 @@
   - Репозиторные JS-тесты (`ecma_conformance`, `js_classes`, `js_regexp`, `js_scopes`, `js_promises`, `js_iterators`, `js_async_iterators`, `js_intl`, `js_temporal`): **126 passed; 0 failed**.
   - Ограничения: 12 режимов lone-surrogate/BMP упираются в бюджет/UTF-8 парсер; 5 файлов `property-escapes/generated` — расхождение Unicode 18.0 vs Test262 17.0.0; `staging/` и `$262.*` host hooks не прогонялись.
 
+---
+
+## Этап 21. WebIDL-окружение событий и DOM для аттестации BotGuard — PR
+- Работа велась в ветке `fix/js-webidl-botguard-env` (worktree `.zcode/worktrees/yt-fix`, база `origin/main` b04057a); изменения оформлены отдельным PR без снимка RC10 и временной диагностики.
+- **События** (`crates/ferrum_js/src/events.rs`, `vm/objects.rs`): WebIDL-дефолты полей (`metaKey=false`, нулевые координаты, `relatedTarget=null` и т. д.), `getModifierState`, `initMouseEvent`, `initKeyboardEvent`, `initMessageEvent`; прототипы получили перечислимые WebIDL-члены в порядке Chromium; собственные поля экземпляра скрыты из `Object.keys`/`for..in`/`Object.getOwnPropertyNames`/`hasOwnProperty`/дескрипторов (кроме `isTrusted`).
+- **DOM/CSS/Navigator** (`interfaces.rs`, `web_apis.rs`): `@@toStringTag` для DOM-интерфейсов; полный список стандартных CSS-свойств (включая `vector-effect`, `position-anchor`, `webkit-*`); WebIDL-геттеры `Navigator.prototype` (`plugins`, `mimeTypes`, `permissions`, `webdriver`); `Permissions.prototype.query` без жёсткой проверки receiver; `HTMLMediaElement.prototype.canPlayType` с brand-check.
+- **JS-семантика** (`vm.rs`, `lexer.rs`, `vm/*.rs`): V8-совместимые сообщения о чтении/записи/удалении свойств `null`/`undefined`, `toString(radix)`, незавершённых строках, `Function.prototype.toString`; уточнён порядок вычисления ключа и `delete`; исправлен дедлайн `requestIdleCallback` от `start`.
+- **Тесты**: добавлен `tests/webidl_environment.rs` (4 регрессии).
+- **Верификация**:
+  - `cargo check --workspace --locked` — PASS.
+  - `cargo test --workspace --locked` — PASS (879 passed, 0 failed, 73 test-бинарника/doc-тестов).
+  - Test262 (релевантные наборы: `language/expressions/assignment`, `language/types/reference`, `language/expressions/delete`, `language/expressions/optional-chaining`, `built-ins/Function/prototype/toString`, `language/statements/for-in`, `language/expressions/call`): 1586/1598 режимов passed (903 файла); 8 `instruction budget`, 4 известных несвязанных падения (`assignment-operator-calls-putvalue-lref` и duplicate `__proto__` в парсере), 9 файлов пропущено (host hook/async-module).
+- **Ограничение**: полное устранение остановки YouTube в этом PR не заявляется; изменения — часть расследования отклонения BotGuard/PoToken-аттестации, следующий агент продолжит проверку по логу `integrityToken`/`webResponse`.
+
 
 
 

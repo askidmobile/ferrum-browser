@@ -180,7 +180,7 @@ pub(super) fn install(rt: &mut JsRuntime, proto: ObjId) {
             integer(rt, args.first())?
         };
         if !(2..=36).contains(&radix) {
-            return Err(rt.throw_str("RangeError: radix must be between 2 and 36"));
+            return Err(rt.throw_str("RangeError: toString() radix argument must be between 2 and 36"));
         }
         Ok(JsVal::str(format_with_radix(x, radix as u32)))
     });

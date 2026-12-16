@@ -837,7 +837,7 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
             i += ch.len_utf8();
         }
     }
-    Err(String::from("Unterminated JavaScript string literal"))
+    Err(String::from("Invalid or unexpected token"))
 }
 
 fn decode_escape(src: &str, i: usize) -> Result<(String, usize, bool), String> {

@@ -49,6 +49,7 @@ pub(crate) fn known_element(tag: &str) -> bool {
 }
 fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
     let proto = rt.alloc_obj(Some(parent), ObjectKind::Ordinary);
+    rt.set_hidden(proto, "@@toStringTag", JsVal::str(name));
     let ctor = match name {
         "EventTarget" => rt.alloc_native_fn(name, |rt, this, _| {
             if matches!(this,JsVal::Object(o) if o!=rt.global_obj) {
