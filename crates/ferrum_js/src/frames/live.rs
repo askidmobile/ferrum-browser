@@ -10,6 +10,55 @@ pub(super) struct Mirror {
     remote: HashMap<NodeId, NodeId>,
     generation: Option<u64>,
     focused: Option<NodeId>,
+    // Weak cache in the parent heap. A reachable wrapper keeps its ticket
+    // alive in the child even after the corresponding property changes.
+    methods: HashMap<u32, (ObjId, Rc<u32>)>,
+}
+
+// Only tickets cross the realm boundary. The child alone owns its heap IDs.
+#[derive(Default)]
+pub(super) struct Functions {
+    next: u32,
+    keys: HashMap<ObjId, u32>,
+    targets: HashMap<u32, (ObjId, Weak<u32>)>,
+}
+
+impl Functions {
+    fn capture(&mut self, target: ObjId) -> Option<Rc<u32>> {
+        let key = match self.keys.get(&target) {
+            Some(&key) => key,
+            None => {
+                self.next = self.next.checked_add(1)?;
+                self.keys.insert(target, self.next);
+                self.next
+            }
+        };
+        if let Some(ticket) = self.targets.get(&key).and_then(|(_, weak)| weak.upgrade()) {
+            return Some(ticket);
+        }
+        let ticket = Rc::new(key);
+        self.targets.insert(key, (target, Rc::downgrade(&ticket)));
+        Some(ticket)
+    }
+}
+
+pub(crate) fn trace_functions(frames: &mut FrameState, mut mark: impl FnMut(ObjId)) {
+    let Functions { keys, targets, .. } = &mut frames.functions;
+    targets.retain(|_, (id, ticket)| {
+        if ticket.strong_count() == 0 {
+            keys.remove(id);
+            false
+        } else {
+            mark(*id);
+            true
+        }
+    });
+}
+
+pub(crate) fn sweep_functions(frames: &mut FrameState, marked: &[bool]) {
+    for mirror in frames.mirrors.values_mut() {
+        mirror.methods.retain(|_, (id, _)| marked[id.0]);
+    }
 }
 
 fn permitted(parent: &JsRuntime, frame: NodeId, child: &JsRuntime) -> bool {
@@ -131,6 +180,7 @@ pub(super) fn install(rt: &mut JsRuntime, frame: NodeId, sub: NodeId, doc: &Docu
         remote: HashMap::new(),
         generation: None,
         focused: None,
+        methods: HashMap::new(),
     };
     mirror.remember(doc.root(), sub);
     mirror.sync(&mut rt.doc, doc, sub);
@@ -518,16 +568,16 @@ pub(crate) fn range<T>(
 enum Export {
     Value(Data),
     Node(NodeId),
-    Function,
+    Function(Rc<u32>),
 }
 
-fn export(child: &JsRuntime, value: &JsVal) -> Option<Export> {
+fn export(child: &mut JsRuntime, value: &JsVal) -> Option<Export> {
     if let JsVal::Object(o) = value {
         if let ObjectKind::DomNode(id) = child.heap[o.0].kind {
             return Some(Export::Node(id));
         }
         if callable(child, *o) {
-            return Some(Export::Function);
+            return child.frames.functions.capture(*o).map(Export::Function);
         }
     }
     copy_data(child, value, 0, &mut 1_048_576, &mut HashSet::new()).map(Export::Value)
@@ -546,17 +596,21 @@ fn returned(rt: &mut JsRuntime, sub: NodeId, value: Export) -> Result<JsVal, JsV
                 .copied();
             Ok(id.map_or(JsVal::Null, |n| wrap_dom_node(rt, n)))
         }
-        Export::Function => Err(throw_dom_exception(rt, 25, "DataCloneError")),
+        Export::Function(_) => Err(throw_dom_exception(rt, 25, "DataCloneError")),
     }
 }
 
-/// Bind by document and name, never by a foreign heap object. A retained
-/// method cannot be redirected to the next occupant of the iframe.
+/// Bind to the function read from this document. Do not run the property
+/// getter again, or redirect a saved method after navigation.
 fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
-    let (JsVal::Number(doc), Some((JsVal::Str(key), args))) = (this, args.split_first()) else {
+    let (JsVal::Number(doc), Some((JsVal::Number(key), args))) = (this, args.split_first()) else {
         return Err(rt.throw_str("TypeError: invalid child method"));
     };
     let sub = NodeId(doc as usize);
+    let ticket = rt.frames.mirrors.get(&sub)
+        .and_then(|m| m.methods.get(&(*key as u32)))
+        .map(|(_, ticket)| Rc::clone(ticket))
+        .ok_or_else(|| throw_dom_exception(rt, 18, "SecurityError"))?;
     let mut limit = 1_048_576;
     let mut params = Vec::with_capacity(args.len());
     for arg in args {
@@ -567,13 +621,10 @@ fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
     }
     let result = invoke(rt, sub, |child, _| {
         let global = JsVal::Object(child.global_obj);
-        let method = child
-            .get_prop(&global, key)
-            .map_err(|e| child.format_console_val(&e, 0))?;
-        let JsVal::Object(f) = method else {
-            return Err("TypeError: child method was removed".to_owned());
+        let Some(&(f, ref weak)) = child.frames.functions.targets.get(&*ticket) else {
+            return Err("TypeError: child method is no longer available".to_owned());
         };
-        if !callable(child, f) {
+        if !weak.ptr_eq(&Rc::downgrade(&ticket)) || !callable(child, f) {
             return Err("TypeError: not a page function".to_owned());
         }
         let values: Vec<_> = params
@@ -594,7 +645,6 @@ fn call_child(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, 
 pub(super) fn window_get(
     rt: &mut JsRuntime,
     frame: NodeId,
-    handler: ObjId,
     key: &str,
 ) -> Option<Result<JsVal, JsVal>> {
     let sub = *rt.iframe_docs.get(&frame)?;
@@ -610,23 +660,13 @@ pub(super) fn window_get(
         Ok(None) => return None, // native interfaces are constructed locally
         Err(e) => return Some(Err(rt.throw_str(e))),
     };
-    if !matches!(value, Export::Function) {
+    let Export::Function(ticket) = value else {
         return Some(returned(rt, sub, value));
-    }
-    let methods = match rt.heap[handler.0]
-        .props
-        .get("__childMethods")
-        .map(|p| &p.value)
-    {
-        Some(JsVal::Object(o)) => *o,
-        _ => {
-            let o = rt.alloc_obj(None, ObjectKind::Ordinary);
-            rt.set_hidden(handler, "__childMethods", JsVal::Object(o));
-            o
-        }
     };
-    if let Some(slot) = rt.heap[methods.0].props.get(key) {
-        return Some(Ok(slot.value.clone()));
+    if let Some((id, saved)) = rt.frames.mirrors.get(&sub)?.methods.get(&*ticket)
+        && Rc::ptr_eq(saved, &ticket)
+    {
+        return Some(Ok(JsVal::Object(*id)));
     }
     let target = rt.alloc_native_fn("Window", call_child);
     rt.heap[target.0].constructible = false;
@@ -635,11 +675,11 @@ pub(super) fn window_get(
         ObjectKind::Function(JsFunction::Bound {
             target,
             bound_this: JsVal::Number(sub.0 as f64),
-            bound_args: vec![JsVal::str(key)],
+            bound_args: vec![JsVal::Number(f64::from(*ticket))],
         }),
     );
     rt.heap[bound.0].constructible = false;
-    rt.set_hidden(methods, key, JsVal::Object(bound));
+    rt.frames.mirrors.get_mut(&sub)?.methods.insert(*ticket, (bound, ticket));
     Some(Ok(JsVal::Object(bound)))
 }
 

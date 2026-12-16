@@ -445,6 +445,44 @@ fn replaced_and_opaque_frames_do_not_reuse_live_references() {
 }
 
 #[test]
+fn saved_child_functions_keep_identity_across_replacement_and_gc() {
+    let (base, server) = parent(r#"<!doctype html>
+      <iframe id="frame" srcdoc="<script>
+        var foo = (()=>{ const captured = 'original'; return ()=>captured; })();
+        var alias = foo;
+        function replace() {
+          window.foo = ()=>'new';
+          delete window.alias;
+          window.alias = null;
+          for (let k=0;k<70000;k++) ({k});
+        }
+      </script>"></iframe>
+      <script>
+        var f=document.getElementById('frame'), saved, audit=[];
+        f.onload=()=>{
+          if (saved) return;
+          const w=f.contentWindow;
+          saved=w.foo;
+          audit.push(saved===w.foo,saved===w.alias);
+          w.replace();
+          audit.push(saved===w.foo,saved(),w.foo());
+        };
+      </script>"#.to_owned());
+    let mut p = Page::open(&base);
+    server.join().unwrap();
+    assert_eq!(p.eval("audit.join()"), "true,true,false,original,new");
+    p.app.cur_tab_mut().js.as_mut().unwrap().collect_garbage();
+    p.eval("requestAnimationFrame(()=>audit.push(saved()))");
+    p.tick();
+    assert_eq!(p.eval("audit.pop()"), "original");
+    p.eval("f.srcdoc='<script>function foo(){return 23}</script>'");
+    p.tick();
+    p.eval("requestAnimationFrame(()=>{try{saved()}catch(e){audit.push(e.name)}audit.push(f.contentWindow.foo())})");
+    p.tick();
+    assert_eq!(p.eval("audit.slice(-2).join()"), "SecurityError,23");
+}
+
+#[test]
 fn child_window_functions_return_local_wrappers_and_expire_on_navigation() {
     let (base, server) = server(3, |request| {
         let html = match request.split_whitespace().nth(1).unwrap() {

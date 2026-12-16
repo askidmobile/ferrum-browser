@@ -34,6 +34,7 @@ pub struct FrameState {
     pub written_docs: HashMap<NodeId, (u64, String)>,
     pub write_seq: u64,
     mirrors: HashMap<NodeId, live::Mirror>,
+    functions: live::Functions,
     embedding: Option<(NodeId, NodeId)>,
     parent: Weak<RefCell<JsRuntime>>,
 }
@@ -279,7 +280,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     if rt.heap[target.0].props.contains_key(key.as_str()) {
         return rt.get_prop(&JsVal::Object(target), &key);
     }
-    if let Some(result) = live::window_get(rt, frame, handler, &key) {
+    if let Some(result) = live::window_get(rt, frame, &key) {
         return result;
     }
     let global = rt.global_obj;
@@ -431,9 +432,6 @@ pub fn set_document(rt: &mut JsRuntime, id: NodeId, doc: Option<&Document>) {
     }
     if let Some(&o) = rt.frames.proxies.get(&Endpoint::Child(id)) {
         rt.heap[o.0].props.remove("document");
-        if let ObjectKind::Proxy { handler, .. } = rt.heap[o.0].kind {
-            rt.heap[handler.0].props.remove("__childMethods");
-        }
     }
     let Some(doc) = doc else {
         rt.frames.restricted.insert(id);

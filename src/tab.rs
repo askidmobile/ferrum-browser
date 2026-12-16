@@ -2547,6 +2547,10 @@ impl Tab {
             || old.cursor_pointer != new.cursor_pointer
             || old.cursor != new.cursor
             || old.outline_none != new.outline_none
+            || old.outline_visible != new.outline_visible
+            || old.outline_width != new.outline_width
+            || old.outline_color != new.outline_color
+            || old.outline_offset != new.outline_offset
             || old.pointer_events_none != new.pointer_events_none
             || old.background_clip_text != new.background_clip_text
             || old.background_image_url != new.background_image_url

@@ -993,6 +993,9 @@ impl JsRuntime {
         {
             mark_obj(w, &mut obj_marked, &mut obj_work);
         }
+        crate::frames::live::trace_functions(&mut self.frames, |id| {
+            mark_obj(id, &mut obj_marked, &mut obj_work);
+        });
         for read in &self.reads { mark_obj(read.id, &mut obj_marked, &mut obj_work); }
         for id in self.web_storage.roots() {mark_obj(id,&mut obj_marked,&mut obj_work);}
         self.trace_waiters(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
@@ -1317,6 +1320,7 @@ impl JsRuntime {
         self.requests.xhr.retain(|id, _| obj_marked[id.0]);
         self.requests.targets.retain(|id,_|obj_marked[id.0]);
         self.dom_wrappers.retain(|_, id| obj_marked[id.0]);
+        crate::frames::live::sweep_functions(&mut self.frames, &obj_marked);
         self.attributes.retain(|_, id| obj_marked[id.0]);
         self.attribute_maps.retain(|_, id| obj_marked[id.0]);
         self.dom_collections.retain(|_, id| obj_marked[id.0]);

@@ -1602,6 +1602,23 @@ fn empty_anchors_provide_scroll_targets_without_creating_a_phantom_line() {
 }
 
 #[test]
+fn hover_repaints_outline_without_changing_the_target_box() {
+    let mut page = Page::new(
+        r#"<style>body{margin:0}
+        #base {background:#123456;width:300px;height:100px}
+        #box {position:absolute;left:40px;top:20px;width:70px;height:40px;background:#00bb77}
+        #box:hover {outline:3px solid #cc33ff;outline-offset:2px}
+        </style><div id="base"><div id="box"></div></div>"#,
+    );
+    assert_front(&mut page, 36., 36., "base", 0x123456);
+    page.hover(55., 32.);
+    assert_front(&mut page, 36., 36., "base", 0xcc33ff);
+    assert_front(&mut page, 39., 36., "base", 0x123456);
+    page.hover(180., 32.);
+    assert_front(&mut page, 36., 36., "base", 0x123456);
+}
+
+#[test]
 fn styled_outlines_paint_outside_the_box_without_affecting_hit_testing() {
     let mut page = Page::new(
         r#"<style>body{margin:0}
