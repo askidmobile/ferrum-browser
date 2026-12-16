@@ -366,6 +366,90 @@ fn legacy_message_event_ports_default_to_empty_array() {
 }
 
 #[test]
+fn non_extensible_event_does_not_expose_hidden_field_definition() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('x');
+            Object.preventExtensions(e);
+            var reflected = Reflect.defineProperty(e,'type',{value:'custom',enumerable:true});
+            var threw = false;
+            try{Object.defineProperty(e,'type',{value:'custom'})}
+            catch(err){threw = err instanceof TypeError}
+            [
+                e.type,reflected,e.hasOwnProperty('type'),
+                Object.keys(e).includes('type'),threw
+            ].join('|')
+        "#
+        ),
+        "x|false|false|false|true"
+    );
+}
+
+#[test]
+fn proxy_and_target_event_integrity_agree() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var e = new Event('x'), p = new Proxy(e,{});
+            Object.freeze(p);
+            var e2 = new Event('x'), p2 = new Proxy(e2,{});
+            Object.seal(p2);
+            [
+                Object.isFrozen(p),Object.isFrozen(e),Object.isSealed(e),
+                Object.isSealed(p2),Object.isSealed(e2),Object.isFrozen(e2)
+            ].join('|')
+        "#
+        ),
+        "true|true|true|true|true|false"
+    );
+}
+
+#[test]
+fn message_event_ports_sequence_is_converted_and_snapshotted() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var a = new MessageChannel().port1, b = new MessageChannel().port1;
+            var input = [a];
+            var e = document.createEvent('MessageEvent');
+            e.initMessageEvent('message',false,false,'hi','','',null,input);
+            input.push(b);
+            var fromSet = document.createEvent('MessageEvent');
+            fromSet.initMessageEvent('message',false,false,'hi','','',null,new Set([a,b]));
+            var threw = false, bad = document.createEvent('MessageEvent');
+            var iterable = {};
+            iterable[Symbol.iterator] = function(){
+                return { next:function(){ throw new RangeError('bad'); } };
+            };
+            try{bad.initMessageEvent('message',false,false,'hi','','',null,iterable)}
+            catch(err){threw = err instanceof RangeError}
+            var disp = '';
+            try{document.body.dispatchEvent(bad)}catch(err){disp = err.name}
+            var nonPort = false, bad2 = document.createEvent('MessageEvent');
+            try{bad2.initMessageEvent('message',false,false,'hi','','',null,[1])}
+            catch(err){nonPort = err instanceof TypeError}
+            var ctorPort = false;
+            try{new MessageEvent('m',{ports:[{}]})}catch(err){ctorPort = err instanceof TypeError}
+            [
+                e.ports.length,e.ports[0]===a,Array.isArray(e.ports),
+                fromSet.ports.length,fromSet.ports[0]===a,fromSet.ports[1]===b,
+                Array.isArray(fromSet.ports),threw,bad.type,disp,
+                nonPort,ctorPort
+            ].join('|')
+        "#
+        ),
+        "1|true|true|2|true|true|true|true||InvalidStateError|true|true"
+    );
+}
+
+#[test]
 fn media_brand_checks_and_v8_error_messages() {
     let mut rt = runtime();
     assert_eq!(

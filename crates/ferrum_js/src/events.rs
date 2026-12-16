@@ -917,6 +917,11 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         ] {
             let v = rt.get_prop(opts, k)?;
             if !matches!(v, JsVal::Undefined) {
+                let v = if k == "ports" && interface == "MessageEvent" {
+                    message_ports_value(rt, Some(&v))?
+                } else {
+                    v
+                };
                 set_event_field(rt, ev, k, v);
             }
         }
@@ -1185,6 +1190,27 @@ fn init_keyboard_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value
     }
     Ok(JsVal::Undefined)
 }
+fn message_ports_value(rt: &mut JsRuntime, value: Option<&JsVal>) -> Result<JsVal, JsVal> {
+    let items = match value {
+        None | Some(JsVal::Undefined) => Vec::new(),
+        Some(v) => {
+            let items = rt.collect_iterated(v)?;
+            let mut ports = Vec::with_capacity(items.len());
+            for item in items {
+                let JsVal::Object(oid) = item else {
+                    return Err(rt.throw_str("TypeError: expected MessagePort"));
+                };
+                if !matches!(rt.heap[oid.0].kind, ObjectKind::MessagePort(_)) {
+                    return Err(rt.throw_str("TypeError: expected MessagePort"));
+                }
+                ports.push(JsVal::Object(oid));
+            }
+            ports
+        }
+    };
+    Ok(JsVal::Object(rt.alloc_array(items)))
+}
+
 fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
     let name = event_string_arg(rt, args, 0)?;
     let bubbles = args.get(1).is_some_and(JsVal::to_bool);
@@ -1193,10 +1219,7 @@ fn init_message_event(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueR
     let origin = event_string_arg(rt, args, 4)?;
     let last_event_id = event_string_arg(rt, args, 5)?;
     let source = args.get(6).cloned().unwrap_or(JsVal::Null);
-    let ports = match args.get(7) {
-        None | Some(JsVal::Undefined) => JsVal::Object(rt.alloc_array(Vec::new())),
-        Some(v) => v.clone(),
-    };
+    let ports = message_ports_value(rt, args.get(7))?;
     if let Some(id) = object(this)
         && rt.events.events.contains(&id)
         && !rt.events.dispatching.contains(&id)

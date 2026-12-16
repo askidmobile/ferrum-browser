@@ -390,7 +390,11 @@ impl JsRuntime {
         if k=="length" && matches!(self.heap[id.0].kind,ObjectKind::Array(_)){
             return array::define_length(self,id,d)
         }
-        let prior = self.own_slot(id, k);
+        let prior = if crate::events::is_internal_event_field(self, id, k) {
+            None
+        } else {
+            self.own_slot(id, k)
+        };
         let obj = &self.heap[id.0];
         if matches!(obj.kind,ObjectKind::ModuleNamespace{..}) && !k.starts_with("@@"){
             let Some(current)=self.namespace_value(id,k) else{return Ok(false)};
@@ -502,9 +506,15 @@ impl JsRuntime {
         if freeze && self.typed_info(*id).is_some_and(|v| v.3 > 0 && !self.immutable(&v.1)) {
             return false;
         }
+        let event = crate::events::is_event(self, *id);
         obj.props
-            .values()
-            .all(|slot| !slot.configurable && (!freeze || slot.accessor || !slot.writable))
+            .iter()
+            .filter(|(k, _)| {
+                !event || !crate::events::is_internal_event_field(self, *id, k)
+            })
+            .all(|(_, slot)| {
+                !slot.configurable && (!freeze || slot.accessor || !slot.writable)
+            })
     }
     pub(super) fn lock_properties(&mut self, args: &[JsVal], freeze: bool) -> Result<JsVal, JsVal> {
         let value = args.first().cloned().unwrap_or(JsVal::Undefined);
