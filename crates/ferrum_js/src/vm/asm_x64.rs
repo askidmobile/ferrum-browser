@@ -169,19 +169,19 @@ const _: () = {
 };
 
 /// Slow-path helpers called from x86-64 assembly via Windows x64 ABI (never panic).
-#[cfg(all(target_arch = "x86_64", windows))]
+#[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
 #[unsafe(no_mangle)]
 extern "win64" fn ferrum_js_vm_fmod(a: f64, b: f64) -> f64 {
     a % b
 }
 
-#[cfg(all(target_arch = "x86_64", windows))]
+#[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
 #[unsafe(no_mangle)]
 extern "win64" fn ferrum_js_vm_pow(a: f64, b: f64) -> f64 {
     crate::vm::bigints::numeric(crate::ast::JsBinOp::Pow, a, b)
 }
 
-#[cfg(all(target_arch = "x86_64", windows))]
+#[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
 #[unsafe(no_mangle)]
 extern "win64" fn ferrum_js_vm_store_slow(seq: *const SeqDesc, idx: usize, val: f64) {
     // SAFETY: `seq` points to a validated `SeqDesc` and `idx < seq.len` was checked by OP_CHECK_INDEX.
@@ -245,7 +245,10 @@ unsafe fn store_seq_elem(s: &SeqDesc, idx: usize, val: f64) {
     }
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 #[inline]
 unsafe fn seq_f64_is_defined(s: &SeqDesc, idx: usize) -> bool {
     if s.defined == 0 {
@@ -257,7 +260,10 @@ unsafe fn seq_f64_is_defined(s: &SeqDesc, idx: usize) -> bool {
     (byte & (1u8 << (idx & 7))) != 0
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 #[inline]
 unsafe fn load_seq_elem(s: &SeqDesc, idx: usize) -> Option<f64> {
     // SAFETY: Caller guarantees `idx < s.len` and `s.ptr` is readable for `s.kind`.
@@ -292,7 +298,7 @@ unsafe fn load_seq_elem(s: &SeqDesc, idx: usize) -> Option<f64> {
 // - `r14`: `regs: *mut f64`
 // - `r15`: `budget_iters: u64`
 // - `rbp`: callee-saved loop scratch (survives slow-path helper calls)
-#[cfg(all(target_arch = "x86_64", windows))]
+#[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
 core::arch::global_asm!(
     ".text",
     ".p2align 4",
@@ -1180,18 +1186,24 @@ core::arch::global_asm!(
     ".long .L_op_return - .L_vm_jt",
 );
 
-#[cfg(all(target_arch = "x86_64", windows))]
+#[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
 unsafe extern "win64" {
     fn ferrum_js_vm_exec_x64(ctx: *mut VmExecCtx);
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 #[inline]
 fn js_truth(v: f64) -> bool {
     v != 0.0 && !v.is_nan()
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 #[inline]
 fn fast_to_i32(v: f64) -> Option<i32> {
     // Mirrors `cvttsd2si rax, xmm0` + `0x8000_0000_0000_0000` sentinel check.
@@ -1205,7 +1217,10 @@ fn fast_to_i32(v: f64) -> Option<i32> {
     Some(i as i32)
 }
 
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 #[inline]
 fn check_index(v: f64, len: usize) -> Option<usize> {
     if !v.is_finite() || v < 0.0 || v >= 9223372036854775808.0 {
@@ -1220,12 +1235,16 @@ fn check_index(v: f64, len: usize) -> Option<usize> {
 }
 
 /// Portable reference bytecode interpreter (100% identical semantics to
-/// `ferrum_js_vm_exec_x64`; used on non-Win64 targets and in equivalence tests).
+/// `ferrum_js_vm_exec_x64`; used on non-Win64 targets, under `portable-kernels`,
+/// and in equivalence tests).
 ///
 /// # Safety
 /// - All pointers in `ctx` (`code`, `regs`, `seqs`, `consts`, `stores`) and
 ///   jump targets / register indices (`< 128`) must be valid as produced by the compiler.
-#[cfg(any(test, not(all(target_arch = "x86_64", windows))))]
+#[cfg(any(
+    test,
+    not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))
+))]
 pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
     let mut pc = 0usize;
     let mut budget = ctx.budget_iters;
@@ -1417,19 +1436,31 @@ pub unsafe fn exec_bytecode_portable(ctx: &mut VmExecCtx) {
     }
 }
 
+/// Returns `true` when [`exec_bytecode`] dispatches to the hand-written
+/// Windows x64 `global_asm!` VM rather than [`exec_bytecode_portable`].
+#[inline]
+pub const fn uses_native_vm() -> bool {
+    cfg!(all(
+        target_arch = "x86_64",
+        windows,
+        not(feature = "portable-kernels")
+    ))
+}
+
 /// Executes compiled bytecode using the x86-64 `global_asm!` direct-threaded VM
-/// on Windows x64, or [`exec_bytecode_portable`] elsewhere.
+/// on Windows x64 (unless `portable-kernels` is enabled), or
+/// [`exec_bytecode_portable`] elsewhere.
 ///
 /// # Safety
 /// Same invariants as [`exec_bytecode_portable`].
 #[inline]
 pub unsafe fn exec_bytecode(ctx: &mut VmExecCtx) {
-    #[cfg(all(target_arch = "x86_64", windows))]
+    #[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
     {
         // SAFETY: Validated `VmExecCtx` passed to ABI-compliant `ferrum_js_vm_exec_x64`.
         unsafe { ferrum_js_vm_exec_x64(ctx as *mut VmExecCtx) };
     }
-    #[cfg(not(all(target_arch = "x86_64", windows)))]
+    #[cfg(not(all(target_arch = "x86_64", windows, not(feature = "portable-kernels"))))]
     {
         // SAFETY: Validated `VmExecCtx`.
         unsafe { exec_bytecode_portable(ctx) };
@@ -1440,7 +1471,7 @@ pub unsafe fn exec_bytecode(ctx: &mut VmExecCtx) {
 mod tests {
     use super::*;
 
-    const HAS_NATIVE_X64_VM: bool = cfg!(all(target_arch = "x86_64", windows));
+    const HAS_NATIVE_X64_VM: bool = uses_native_vm();
 
     #[derive(Clone, Debug)]
     struct SeqInit {
@@ -2042,14 +2073,19 @@ mod tests {
     fn differential_backend_comparison_status() {
         if !HAS_NATIVE_X64_VM {
             eprintln!(
-                "[vm::asm_x64] native x64 VM is not enabled on this target; \
+                "[vm::asm_x64] native x64 VM is not enabled on this target/configuration; \
                  machine-vs-portable differential comparison is skipped"
             );
         }
-        #[cfg(all(target_arch = "x86_64", windows))]
+        #[cfg(all(target_arch = "x86_64", windows, not(feature = "portable-kernels")))]
         assert!(
             HAS_NATIVE_X64_VM,
-            "Windows x64 must exercise both native and portable VMs"
+            "Windows x64 default build must exercise both native and portable VMs"
+        );
+        #[cfg(feature = "portable-kernels")]
+        assert!(
+            !HAS_NATIVE_X64_VM,
+            "portable-kernels build must execute exec_bytecode_portable rather than native x64 VM"
         );
     }
 

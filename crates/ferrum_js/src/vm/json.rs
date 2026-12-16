@@ -58,51 +58,12 @@ impl Wide {
     }
 }
 
-/// Scan forward from `start` until a JSON string terminator (`"`), escape
-/// (`\`) or control byte (< 0x20). AVX2 processes 32 bytes per iteration with
-/// a scalar fallback for tail bytes and non-x86_64 targets.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn scan_json_string_avx2(bytes: &[u8], start: usize) -> usize {
-    use core::arch::x86_64::*;
-    let ptr = bytes.as_ptr();
-    let quote = _mm256_set1_epi8(b'"' as i8);
-    let slash = _mm256_set1_epi8(b'\\' as i8);
-    let max_ctrl = _mm256_set1_epi8(31);
-    let zero = _mm256_setzero_si256();
-    let mut i = start;
-    while i + 32 <= bytes.len() {
-        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
-        let q = _mm256_cmpeq_epi8(v, quote);
-        let s = _mm256_cmpeq_epi8(v, slash);
-        let c = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, max_ctrl), zero);
-        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(q, s), c)) as u32;
-        if mask != 0 {
-            return i + mask.trailing_zeros() as usize;
-        }
-        i += 32;
-    }
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\\' || b < 32 {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
+/// Portable reference scanner: scans `bytes[start..]` until a JSON string
+/// terminator (`"`), escape (`\`), or ASCII control byte (`< 0x20`), returning
+/// the absolute byte index in `bytes` (`start..=bytes.len()`, or `start` if
+/// `start > bytes.len()`).
 #[inline]
-fn scan_json_string(bytes: &[u8], start: usize) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len().saturating_sub(start) >= 32
-            && crate::lexer::asm_x64::has_avx2()
-        {
-            // SAFETY: AVX2 verified; the kernel stays within `bytes[start..]`.
-            return unsafe { scan_json_string_avx2(bytes, start) };
-        }
-    }
+pub(crate) fn scan_json_string_scalar(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while let Some(&b) = bytes.get(i) {
         if b == b'"' || b == b'\\' || b < 32 {
@@ -111,6 +72,17 @@ fn scan_json_string(bytes: &[u8], start: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Safe dispatcher: scans forward from `start` until `"`, `\`, or `< 0x20`,
+/// delegating to `ferrum_platform::js_kernels::try_scan_json_string` when
+/// enabled and preconditions hold, otherwise using [`scan_json_string_scalar`].
+#[inline]
+fn scan_json_string(bytes: &[u8], start: usize) -> usize {
+    if let Some(pos) = ferrum_platform::js_kernels::try_scan_json_string(bytes, start) {
+        return pos;
+    }
+    scan_json_string_scalar(bytes, start)
 }
 
 // Capture offsets only if a reviver is present. The same primitive at a
@@ -798,5 +770,301 @@ pub(crate) fn stringify(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultV
         Ok(JsVal::str(w.out))
     } else {
         Ok(JsVal::Str(w.wide.slice(&w.out, 0, w.out.len())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrum_platform::js_kernels::{self, KernelBackend};
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+    }
+
+    fn build_mode() -> &'static str {
+        if cfg!(feature = "portable-kernels") {
+            "portable-kernels"
+        } else {
+            "default"
+        }
+    }
+
+    fn check_json_scan(bytes: &[u8], start: usize, label: &str, seed: Option<u64>) {
+        let mode = build_mode();
+        let remaining = bytes.len().saturating_sub(start);
+        let expected_backend = js_kernels::select_scanner_backend(remaining, js_kernels::has_avx2());
+        let expected = scan_json_string_scalar(bytes, start);
+        let dispatched = scan_json_string(bytes, start);
+        let (direct, actual_backend) = match js_kernels::try_scan_json_string(bytes, start) {
+            Some(pos) => (pos, KernelBackend::Avx2),
+            None => (scan_json_string_scalar(bytes, start), KernelBackend::Portable),
+        };
+        assert_eq!(
+            actual_backend, expected_backend,
+            "json backend mismatch ({label}) seed={seed:?} mode={mode} start={start} len={}",
+            bytes.len()
+        );
+        assert_eq!(
+            dispatched, expected,
+            "json dispatcher mismatch ({label}) seed={seed:?} mode={mode} backend={actual_backend:?} start={start} len={} input={bytes:02x?}",
+            bytes.len()
+        );
+        assert_eq!(
+            direct, expected,
+            "json direct kernel mismatch ({label}) seed={seed:?} mode={mode} backend={actual_backend:?} start={start} len={} input={bytes:02x?}",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn json_scanner_dispatch_and_portable_mode_observability() {
+        let buf96 = [b'a'; 96];
+
+        // Negative AVX2 branch check without forging CPU capability.
+        for len in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 96] {
+            assert_eq!(
+                js_kernels::select_scanner_backend(len, false),
+                KernelBackend::Portable
+            );
+        }
+
+        if cfg!(feature = "portable-kernels") {
+            assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Portable);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), None);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 17), None);
+        } else if js_kernels::has_avx2() {
+            assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Avx2);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), Some(96));
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 64), Some(96));
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 65), None);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 96), None);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 97), None);
+        } else {
+            assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Portable);
+        }
+    }
+
+    #[test]
+    fn json_scanner_all_256_bytes_every_position_0_to_64_in_96_byte_buffer() {
+        let mut buf = [b'a'; 96];
+        for start in [0usize, 1, 7, 15, 16, 31] {
+            // Plant hostile stop bytes strictly before `start` — must always be ignored!
+            for i in 0..start {
+                buf[i] = match i % 4 {
+                    0 => b'"',
+                    1 => b'\\',
+                    2 => 0x00,
+                    _ => 0x1f,
+                };
+            }
+            buf[start..].fill(b'a');
+            for pos in 0..=64usize {
+                for b in 0u8..=255 {
+                    let prev = buf[pos];
+                    buf[pos] = b;
+                    check_json_scan(&buf, start, "all256", None);
+                    buf[pos] = prev;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_scanner_lengths_0_to_96_starts_0_to_31_boundaries_and_utf8() {
+        // 1. Lengths 0..=96 x start offsets 0..=31 plus start == len and start > len.
+        for len in 0..=96usize {
+            let mut buf = vec![b'z'; len];
+            // No stop bytes
+            for start in 0..=31usize {
+                check_json_scan(&buf, start, "no-stop", None);
+            }
+            check_json_scan(&buf, len, "start-eq-len", None);
+            check_json_scan(&buf, len + 1, "start-gt-len", None);
+
+            // Stop bytes strictly before `start`, no stop at or after `start`
+            for start in 1..=31usize.min(len) {
+                buf[..start].fill(b'"');
+                buf[start..].fill(b'z');
+                check_json_scan(&buf, start, "stop-before-start-quote", None);
+                buf[..start].fill(0x00);
+                check_json_scan(&buf, start, "stop-before-start-ctrl", None);
+            }
+
+            // All stop bytes (controls 0x00..=0x1F, quote, backslash)
+            for stop in [0x00u8, 0x09, 0x0a, 0x0d, 0x1f, b'"', b'\\'] {
+                buf.fill(stop);
+                for start in [0usize, 1, 15, 16, 31, len] {
+                    if start <= len {
+                        check_json_scan(&buf, start, "all-stop", None);
+                    }
+                }
+            }
+
+            // All non-ASCII bytes 0x80..=0xFF must NOT be treated as control chars (< 0x20).
+            for (idx, b) in buf.iter_mut().enumerate() {
+                *b = 0x80u8.wrapping_add((idx as u8) & 0x7f);
+            }
+            for start in [0usize, 1, 15, 16, 31] {
+                if start <= len {
+                    let res = scan_json_string(&buf, start);
+                    assert_eq!(res, len, "non-ASCII misclassified as stop len={len} start={start}");
+                    check_json_scan(&buf, start, "non-ascii", None);
+                }
+            }
+        }
+
+        // 2. Boundaries 15/16, 31/32, 63/64 (relative to both 0 and start), multiple stops,
+        //    and tail-only stops after the last full 32-byte block.
+        let rel_positions = [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65];
+        for start in [0usize, 1, 15, 16, 31] {
+            for rem in [0usize, 1, 15, 16, 31, 32, 33, 47, 63, 64, 65, 95, 96] {
+                let len = start + rem;
+                let mut buf = vec![b'k'; len];
+                if start > 0 {
+                    buf[..start].fill(b'\\');
+                }
+                for &rel in &rel_positions {
+                    if rel >= rem {
+                        continue;
+                    }
+                    for stop in [0x00u8, 0x1f, b'"', b'\\'] {
+                        buf[start..].fill(b'k');
+                        buf[start + rel] = stop;
+                        if start + rel + 1 < len {
+                            buf[start + rel + 1] = b'"';
+                        }
+                        if rem > 0 {
+                            buf[len - 1] = 0x01;
+                        }
+                        check_json_scan(&buf, start, "boundary-multi-stop", None);
+                    }
+                }
+                // Tail-only stop after the last full 32-byte block
+                let tail_off = rem & !31;
+                if tail_off < rem {
+                    for tail_pos in tail_off..rem {
+                        buf[start..].fill(b'k');
+                        buf[start + tail_pos] = b'"';
+                        check_json_scan(&buf, start, "tail-only-stop", None);
+                    }
+                }
+            }
+        }
+
+        // 3. Valid multi-byte UTF-8 sequences crossing 16/32/64-byte boundaries.
+        for pad in [0usize, 14, 15, 16, 30, 31, 32, 62, 63, 64] {
+            let s = format!("\"{}é€😀\u{2028}\u{2029}{}\"", "a".repeat(pad), "b".repeat(40));
+            let bytes = s.as_bytes();
+            check_json_scan(bytes, 1, "utf8-boundary", None);
+            assert_eq!(scan_json_string(bytes, 1), bytes.len() - 1);
+        }
+    }
+
+    #[test]
+    fn json_scanner_seeded_random_differential() {
+        const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rng = XorShift64::new(SEED);
+
+        for case_idx in 0..2500usize {
+            let len = rng.next_usize(161);
+            let start = if len == 0 { 0 } else { rng.next_usize(len + 2) };
+            let mut buf = vec![0u8; len];
+            match case_idx % 3 {
+                0 => {
+                    for b in &mut buf {
+                        *b = rng.next_u8();
+                    }
+                }
+                1 => {
+                    // Sparse stops over ASCII + high bytes so scans cross multiple 32B blocks
+                    for b in &mut buf {
+                        let r = rng.next_u8();
+                        *b = if r < 240 {
+                            0x20 + (r % 95)
+                        } else if r < 248 {
+                            0x80 | r
+                        } else {
+                            match r & 3 {
+                                0 => b'"',
+                                1 => b'\\',
+                                2 => rng.next_u8() & 0x1f,
+                                _ => 0x1f,
+                            }
+                        };
+                        if r < 240 && (*b == b'"' || *b == b'\\') {
+                            *b = b'x';
+                        }
+                    }
+                }
+                _ => {
+                    // Hostile prefix before `start`, sparse tail after `start`
+                    for (idx, b) in buf.iter_mut().enumerate() {
+                        if idx < start {
+                            *b = if idx % 2 == 0 { b'"' } else { (idx as u8) & 0x1f };
+                        } else {
+                            let r = rng.next_u8();
+                            *b = if r < 246 {
+                                if r & 1 == 0 { b'a' + (r % 26) } else { 0x80 | r }
+                            } else {
+                                [b'"', b'\\', 0x00, 0x1f][(r as usize) & 3]
+                            };
+                        }
+                    }
+                }
+            }
+            let label = format!("json-rand-{case_idx}");
+            check_json_scan(&buf, start, &label, Some(SEED));
+        }
+    }
+
+    #[test]
+    fn json_parse_valid_utf8_strings_across_simd_boundaries() {
+        let doc = ferrum_html::parse_html("<!DOCTYPE html><html><body></body></html>");
+        let url = ferrum_net::Url::parse("https://ferrum.local/json-test").unwrap();
+        let mut rt = JsRuntime::new(doc, url, ferrum_net::HttpClient::new());
+
+        for pad in [0usize, 15, 16, 31, 32, 33, 63, 64, 65, 95, 96] {
+            let plain = format!("{}é€😀{}", "a".repeat(pad), "z".repeat(pad));
+            let json_plain = format!("\"{plain}\"");
+            let parsed = json_parse_str(&mut rt, &json_plain)
+                .expect("valid plain UTF-8 JSON string must parse");
+            assert_eq!(rt.val_to_string(&parsed), plain);
+
+            let escaped_input = format!(
+                "\"{}\\n\\\"\\\\\\u0041{}\"",
+                "b".repeat(pad),
+                "c".repeat(pad)
+            );
+            let expected_escaped = format!("{}\n\"\\A{}", "b".repeat(pad), "c".repeat(pad));
+            let parsed_esc = json_parse_str(&mut rt, &escaped_input)
+                .expect("valid escaped UTF-8 JSON string must parse");
+            assert_eq!(rt.val_to_string(&parsed_esc), expected_escaped);
+
+            // Control character inside string must be rejected at any position.
+            let bad = format!("\"{}\x01{}\"", "d".repeat(pad), "e".repeat(pad));
+            assert!(
+                json_parse_str(&mut rt, &bad).is_err(),
+                "unescaped control byte must fail JSON.parse at pad={pad}"
+            );
+        }
     }
 }

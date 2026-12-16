@@ -33,6 +33,7 @@ pub(crate) mod atomics;
 mod buffers;
 pub(crate) mod bigints;
 mod asm_x64;
+pub use asm_x64::uses_native_vm;
 mod numeric_loop;
 mod math;
 mod timers;
