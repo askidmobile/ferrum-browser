@@ -350,6 +350,133 @@ pub(super) unsafe fn scan_template_run_avx2_asm(bytes: &[u8]) -> usize {
     ptr as usize - base as usize
 }
 
+/// 32-byte/iter AVX2 `asm!` prefix scanner for JS block comments (`/* ... */`):
+/// stops at the first occurrence of `'*'`, `'\n'`, `'\r'`, or `0xE2` (UTF-8 lead
+/// byte of U+2028 / U+2029 line separators).
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback, verify `*/`
+/// closing and full U+2028/U+2029 sequences across block boundaries, and advance
+/// past unproductive `*` or non-separator `0xE2` bytes.
+///
+/// # Safety
+/// - Caller must verify AVX2 CPU support.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn scan_block_comment_avx2_asm(bytes: &[u8]) -> usize {
+    let base = bytes.as_ptr();
+    let mut ptr = base;
+    let end32 = base.wrapping_add(bytes.len() & !31);
+
+    let c_star = _mm256_set1_epi8(b'*' as i8);
+    let c_lf = _mm256_set1_epi8(b'\n' as i8);
+    let c_cr = _mm256_set1_epi8(b'\r' as i8);
+    let c_e2 = _mm256_set1_epi8(0xe2u8 as i8);
+
+    // SAFETY: AVX2 verified by caller; every load at `[ptr..ptr+32]` stays strictly
+    // inside `bytes[..bytes.len() & !31]`.
+    unsafe {
+        asm!(
+            "cmp {ptr}, {end32}",
+            "jae 4f",
+            "2:",
+            "vmovdqu {v}, ymmword ptr [{ptr}]",
+            "vpcmpeqb {t0}, {v}, {c_star}",
+            "vpcmpeqb {t1}, {v}, {c_lf}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpcmpeqb {t1}, {v}, {c_cr}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpcmpeqb {t1}, {v}, {c_e2}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpmovmskb {mask:e}, {t0}",
+            "test {mask:e}, {mask:e}",
+            "jnz 3f",
+            "add {ptr}, 32",
+            "cmp {ptr}, {end32}",
+            "jb 2b",
+            "jmp 4f",
+            "3:",
+            "bsf {mask:e}, {mask:e}",
+            "add {ptr}, {mask}",
+            "4:",
+            ptr = inout(reg) ptr,
+            end32 = in(reg) end32,
+            mask = out(reg) _,
+            v = out(ymm_reg) _,
+            t0 = out(ymm_reg) _,
+            t1 = out(ymm_reg) _,
+            c_star = in(ymm_reg) c_star,
+            c_lf = in(ymm_reg) c_lf,
+            c_cr = in(ymm_reg) c_cr,
+            c_e2 = in(ymm_reg) c_e2,
+            options(nostack, readonly)
+        );
+    }
+    ptr as usize - base as usize
+}
+
+/// 32-byte/iter AVX2 `asm!` prefix scanner for strict JSON whitespace:
+/// skips ONLY `0x20` (`' '`), `0x09` (`'\t'`), `0x0A` (`'\n'`), and `0x0D` (`'\r'`).
+/// Never treats JS VT (`0x0B`), FF (`0x0C`), or any other byte as whitespace.
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback.
+///
+/// # Safety
+/// - Caller must verify AVX2 CPU support.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn scan_json_ws_avx2_asm(bytes: &[u8]) -> usize {
+    let base = bytes.as_ptr();
+    let mut ptr = base;
+    let end32 = base.wrapping_add(bytes.len() & !31);
+
+    let c_sp = _mm256_set1_epi8(b' ' as i8);
+    let c_tab = _mm256_set1_epi8(b'\t' as i8);
+    let c_lf = _mm256_set1_epi8(b'\n' as i8);
+    let c_cr = _mm256_set1_epi8(b'\r' as i8);
+
+    // SAFETY: AVX2 verified by caller; every load at `[ptr..ptr+32]` stays strictly
+    // inside `bytes[..bytes.len() & !31]`.
+    unsafe {
+        asm!(
+            "cmp {ptr}, {end32}",
+            "jae 4f",
+            "2:",
+            "vmovdqu {v}, ymmword ptr [{ptr}]",
+            "vpcmpeqb {t0}, {v}, {c_sp}",
+            "vpcmpeqb {t1}, {v}, {c_tab}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpcmpeqb {t1}, {v}, {c_lf}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpcmpeqb {t1}, {v}, {c_cr}",
+            "vpor {t0}, {t0}, {t1}",
+            "vpmovmskb {mask:e}, {t0}",
+            "not {mask:e}",
+            "test {mask:e}, {mask:e}",
+            "jnz 3f",
+            "add {ptr}, 32",
+            "cmp {ptr}, {end32}",
+            "jb 2b",
+            "jmp 4f",
+            "3:",
+            "bsf {mask:e}, {mask:e}",
+            "add {ptr}, {mask}",
+            "4:",
+            ptr = inout(reg) ptr,
+            end32 = in(reg) end32,
+            mask = out(reg) _,
+            v = out(ymm_reg) _,
+            t0 = out(ymm_reg) _,
+            t1 = out(ymm_reg) _,
+            c_sp = in(ymm_reg) c_sp,
+            c_tab = in(ymm_reg) c_tab,
+            c_lf = in(ymm_reg) c_lf,
+            c_cr = in(ymm_reg) c_cr,
+            options(nostack, readonly)
+        );
+    }
+    ptr as usize - base as usize
+}
+
 /// 32-byte/iter AVX2 full scanner for JSON strings: scans `bytes[start..]`
 /// until the first `"`, `\`, or ASCII control byte (`< 0x20`), including any
 /// trailing `< 32`-byte scalar tail.

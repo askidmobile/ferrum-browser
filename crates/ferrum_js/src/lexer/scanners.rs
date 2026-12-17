@@ -99,6 +99,56 @@ pub(crate) fn scan_template_run_scalar(bytes: &[u8]) -> usize {
     i
 }
 
+const BLOCK_COMMENT_STOP: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'*' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[0xe2usize] = 1;
+    t
+};
+
+/// Portable reference: length of block comment bytes before `*`, `\n`, `\r`, or `0xE2`
+/// (UTF-8 lead byte of U+2028/U+2029).
+///
+/// Uses endian-independent 8-byte SWAR (`u64::from_le_bytes`) for `>= 8`-byte runs
+/// and a 256-byte LUT for the `< 8`-byte tail.
+#[inline]
+pub(crate) fn scan_block_comment_scalar(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const C_STAR: u64 = LO * b'*' as u64;
+    const C_LF: u64 = LO * b'\n' as u64;
+    const C_CR: u64 = LO * b'\r' as u64;
+    const C_E2: u64 = LO * 0xe2u64;
+
+    let mut i = 0;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let x0 = w ^ C_STAR;
+        let x1 = w ^ C_LF;
+        let x2 = w ^ C_CR;
+        let x3 = w ^ C_E2;
+        let m = ((x0.wrapping_sub(LO) & !x0)
+            | (x1.wrapping_sub(LO) & !x1)
+            | (x2.wrapping_sub(LO) & !x2)
+            | (x3.wrapping_sub(LO) & !x3))
+            & HI;
+        if m != 0 {
+            return i + (m.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if BLOCK_COMMENT_STOP[bytes[i] as usize] != 0 {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 /// Safe dispatcher: skips ASCII whitespace and tracks `\n`/`\r`.
 #[inline]
 pub(crate) fn scan_whitespace(bytes: &[u8]) -> (usize, bool) {
@@ -143,6 +193,15 @@ pub(crate) fn scan_template_run(bytes: &[u8]) -> usize {
         return n + scan_template_run_scalar(&bytes[n..]);
     }
     scan_template_run_scalar(bytes)
+}
+
+/// Safe dispatcher: scans block-comment bytes stopping at `*`, `\n`, `\r`, or `0xE2`.
+#[inline]
+pub(crate) fn scan_block_comment(bytes: &[u8]) -> usize {
+    if let Some(n) = js_kernels::try_scan_block_comment_prefix(bytes) {
+        return n + scan_block_comment_scalar(&bytes[n..]);
+    }
+    scan_block_comment_scalar(bytes)
 }
 
 #[cfg(test)]
@@ -321,6 +380,41 @@ mod tests {
             "template direct kernel mismatch ({ctx_label}) seed={seed:?} mode={mode} backend={t_backend:?} offset={offset} len={} input={slice:02x?}",
             slice.len()
         );
+
+        // 6. Block comment scanner (A1)
+        let bc_ref = slice
+            .iter()
+            .position(|&b| matches!(b, b'*' | b'\n' | b'\r' | 0xe2))
+            .unwrap_or(slice.len());
+        let bc_scalar = scan_block_comment_scalar(slice);
+        let bc_disp = scan_block_comment(slice);
+        let (bc_direct, bc_backend) = match js_kernels::try_scan_block_comment_prefix(slice) {
+            Some(n) => (
+                n + scan_block_comment_scalar(&slice[n..]),
+                KernelBackend::Avx2,
+            ),
+            None => (scan_block_comment_scalar(slice), KernelBackend::Portable),
+        };
+        assert_eq!(
+            bc_backend, expected_backend,
+            "block_comment backend mismatch ({ctx_label}) seed={seed:?} mode={mode} offset={offset} len={}",
+            slice.len()
+        );
+        assert_eq!(
+            bc_scalar, bc_ref,
+            "block_comment portable SWAR mismatch ({ctx_label}) seed={seed:?} mode={mode} offset={offset} len={} input={slice:02x?}",
+            slice.len()
+        );
+        assert_eq!(
+            bc_disp, bc_ref,
+            "block_comment dispatcher mismatch ({ctx_label}) seed={seed:?} mode={mode} backend={bc_backend:?} offset={offset} len={} input={slice:02x?}",
+            slice.len()
+        );
+        assert_eq!(
+            bc_direct, bc_ref,
+            "block_comment direct kernel mismatch ({ctx_label}) seed={seed:?} mode={mode} backend={bc_backend:?} offset={offset} len={} input={slice:02x?}",
+            slice.len()
+        );
     }
 
     #[test]
@@ -347,6 +441,7 @@ mod tests {
             assert_eq!(js_kernels::try_scan_string_run_prefix(&id96, b'"'), None);
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), None);
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), None);
+            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96), None);
         } else if js_kernels::has_avx2() {
             assert!(!js_kernels::is_portable_mode());
             assert_eq!(active_backend(), KernelBackend::Avx2);
@@ -355,12 +450,14 @@ mod tests {
             assert_eq!(js_kernels::try_scan_string_run_prefix(&id96, b'"'), Some(96));
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), Some(96));
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), Some(96));
+            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96), Some(96));
             // Short inputs (< 32) fall back to portable even with AVX2.
             assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96[..31]), None);
             assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96[..31]), None);
             assert_eq!(js_kernels::try_scan_string_run_prefix(&id96[..31], b'"'), None);
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96[..31]), None);
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96[..31]), None);
+            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96[..31]), None);
         } else {
             assert_eq!(active_backend(), KernelBackend::Portable);
             assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96), None);
@@ -368,6 +465,7 @@ mod tests {
             assert_eq!(js_kernels::try_scan_string_run_prefix(&id96, b'"'), None);
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), None);
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), None);
+            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96), None);
         }
     }
 
@@ -475,6 +573,18 @@ mod tests {
                 );
                 tbuf[pos] = b't';
             }
+
+            // 6. Block comment scanner (A1): all 256 bytes at `pos`.
+            let mut bcbuf = [b'b'; 96];
+            for b in 0u8..=255 {
+                bcbuf[pos] = b;
+                assert_eq!(
+                    scan_block_comment(&bcbuf),
+                    scan_block_comment_scalar(&bcbuf),
+                    "block_comment mismatch pos={pos} b={b:#04x} mode={mode} backend={backend:?}"
+                );
+                bcbuf[pos] = b'b';
+            }
         }
     }
 
@@ -534,7 +644,7 @@ mod tests {
                     }
 
                     // Multiple stop bytes across blocks for all non-ws scanners
-                    for stop_byte in [b'"', b'\'', b'\\', b'\n', b'\r', 0xe2, b'`', b'$', b'!'] {
+                    for stop_byte in [b'*', b'"', b'\'', b'\\', b'\n', b'\r', 0xe2, b'`', b'$', b'!'] {
                         slice.fill(b'm');
                         slice[stop1] = stop_byte;
                         if stop1 + 1 < len {
@@ -606,7 +716,7 @@ mod tests {
                             let c = b'a' + (r % 26);
                             if r % 19 == 0 { 0xc3 } else { c }
                         } else {
-                            const STOPS: &[u8] = &[b'"', b'\'', b'\\', b'\n', b'\r', 0xe2, b'`', b'$', 0];
+                            const STOPS: &[u8] = &[b'*', b'"', b'\'', b'\\', b'\n', b'\r', 0xe2, b'`', b'$', 0];
                             STOPS[(r as usize) % STOPS.len()]
                         };
                     }
@@ -635,5 +745,312 @@ mod tests {
         assert!(tokens.iter().any(|t| matches!(&t.tok, JsTok::Template(_))));
         // First token `const` had a newline in the leading whitespace run.
         assert!(tokens[0].had_newline_before);
+    }
+
+    /// Reference pre-A1 byte-by-byte block comment skipper for differential checks.
+    fn skip_block_comment_ref(bytes: &[u8], start: usize, mut had_nl: bool) -> Result<(usize, bool), &'static str> {
+        let line_at = |pos: usize| {
+            matches!(bytes[pos], b'\n' | b'\r')
+                || matches!(bytes.get(pos..pos + 3), Some([0xe2, 0x80, 0xa8 | 0xa9]))
+        };
+        let mut i = start + 2;
+        while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            had_nl |= line_at(i);
+            i += 1;
+        }
+        if i + 1 >= bytes.len() {
+            return Err("SyntaxError: unterminated block comment");
+        }
+        Ok((i + 2, had_nl))
+    }
+
+    /// Runs the A1 block comment loop using `scan_block_comment` on raw bytes starting at `/*`.
+    fn skip_block_comment_a1(bytes: &[u8], start: usize, mut had_nl: bool) -> Result<(usize, bool), &'static str> {
+        let mut i = start + 2;
+        loop {
+            i += scan_block_comment(&bytes[i..]);
+            if i + 1 >= bytes.len() {
+                return Err("SyntaxError: unterminated block comment");
+            }
+            let cur = bytes[i];
+            if cur == b'*' {
+                if bytes[i + 1] == b'/' {
+                    return Ok((i + 2, had_nl));
+                }
+                i += 1;
+            } else if cur == b'\n' || cur == b'\r' {
+                had_nl = true;
+                i += 1;
+            } else if matches!(bytes.get(i..i + 3), Some([0xe2, 0x80, 0xa8 | 0xa9])) {
+                had_nl = true;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a1_block_comments_match_reference_and_asi_across_boundaries() {
+        // 1. Direct loop comparison against pre-A1 reference across tricky cases & boundaries.
+        let cases: Vec<String> = vec![
+            "/**/".into(),
+            "/***/".into(),
+            "/*/".into(),
+            "/*".into(),
+            "/*abc".into(),
+            "/*abc*".into(),
+            "/*abc\n".into(),
+            "/*\r\n*/".into(),
+            "/*\u{2028}*/".into(),
+            "/*\u{2029}*/".into(),
+            "/*€*/".into(),
+            "/*€\u{2028}*/".into(),
+            "/*\u{2028}".into(),
+            "/* inline */ \n".into(),
+            "/* a * b ** c ***/x\n".into(),
+        ];
+        for src in &cases {
+            for init_nl in [false, true] {
+                assert_eq!(
+                    skip_block_comment_a1(src.as_bytes(), 0, init_nl),
+                    skip_block_comment_ref(src.as_bytes(), 0, init_nl),
+                    "block comment mismatch on {src:?} init_nl={init_nl}"
+                );
+            }
+        }
+
+        // Cross every 15/16/31/32/63/64 boundary with `*/`, `*x`, CRLF, U+2028/U+2029, and `€`.
+        for pad in [0usize, 1, 14, 15, 16, 29, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96] {
+            let prefix = "a".repeat(pad);
+            let variants = [
+                format!("/*{prefix}*/\n"),
+                format!("/*{prefix}**/*/\n"),
+                format!("/*{prefix}*x*/\n"),
+                format!("/*{prefix}\r\n{prefix}*/"),
+                format!("/*{prefix}\u{2028}{prefix}*/"),
+                format!("/*{prefix}\u{2029}{prefix}*/"),
+                format!("/*{prefix}€{prefix}*/\n"),
+                format!("/*{prefix}€{prefix}*"),
+            ];
+            for src in &variants {
+                for init_nl in [false, true] {
+                    assert_eq!(
+                        skip_block_comment_a1(src.as_bytes(), 0, init_nl),
+                        skip_block_comment_ref(src.as_bytes(), 0, init_nl),
+                        "boundary mismatch pad={pad} init_nl={init_nl} src={src:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Full `tokenize_js` verification: tokens, start/end, had_newline_before, errors.
+        let check_toks = |src: &str, expect_second_nl: bool, expect_second_tok: JsTok| {
+            let toks = tokenize_js(src).unwrap_or_else(|e| panic!("failed on {src:?}: {e}"));
+            assert_eq!(toks[0].tok, JsTok::Ident("return".into()));
+            assert_eq!(toks[0].start, 0);
+            assert_eq!(toks[0].end, 6);
+            assert_eq!(toks[1].tok, expect_second_tok, "src={src:?}");
+            assert_eq!(
+                toks[1].had_newline_before, expect_second_nl,
+                "had_newline_before mismatch on {src:?}"
+            );
+            let expected_start = src.rfind('1').unwrap() as u32;
+            assert_eq!(toks[1].start, expected_start, "start mismatch on {src:?}");
+            assert_eq!(toks[1].end, expected_start + 1, "end mismatch on {src:?}");
+        };
+
+        check_toks("return/**/1", false, JsTok::Number(1.0));
+        check_toks("return/***/1", false, JsTok::Number(1.0));
+        check_toks("return/* inline € *** */1", false, JsTok::Number(1.0));
+        check_toks(&format!("return/*{}€{}*/1", "x".repeat(31), "y".repeat(35)), false, JsTok::Number(1.0));
+        check_toks("return/*\r\n*/1", true, JsTok::Number(1.0));
+        check_toks(&format!("return/*{}\n{}*/1", "x".repeat(31), "y".repeat(35)), true, JsTok::Number(1.0));
+        check_toks(&format!("return/*{}\u{2028}{}*/1", "x".repeat(31), "y".repeat(35)), true, JsTok::Number(1.0));
+        check_toks(&format!("return/*{}\u{2029}{}*/1", "x".repeat(30), "y".repeat(35)), true, JsTok::Number(1.0));
+        // Prior newline preserved through inline comment without newline:
+        check_toks(&format!("return\n/*{}*/1", "x".repeat(40)), true, JsTok::Number(1.0));
+        // Newline AFTER comment close still sets had_newline_before on next token, NOT before close:
+        let after_nl = format!("return/*{}*/\n1", "x".repeat(40));
+        check_toks(&after_nl, true, JsTok::Number(1.0));
+
+        // Unterminated block comments must fail with exact SyntaxError.
+        for bad in [
+            "/*/",
+            "/*",
+            "/* unterminated *",
+            &format!("/*{}*", "z".repeat(65)),
+            &format!("/*{}\n{}", "z".repeat(33), "w".repeat(33)),
+        ] {
+            let err = tokenize_js(bad).expect_err(&format!("expected unterminated error on {bad:?}"));
+            assert_eq!(err, "SyntaxError: unterminated block comment");
+        }
+
+        // 3. End-to-end JS ASI semantics: `return /* ... \n ... */ 1` returns undefined,
+        //    whereas `return /* ... € ... */ 1` returns 1.
+        let doc = ferrum_html::parse_html("<!DOCTYPE html><html><body></body></html>");
+        let url = ferrum_net::Url::parse("https://ferrum.local/a1-asi").unwrap();
+        let mut rt = crate::JsRuntime::new(doc, url, ferrum_net::HttpClient::new());
+        let pad = "a".repeat(40);
+        let script = format!(
+            "function fInline() {{ return /*{pad}€{pad}***/ 1; }}\n\
+             function fLf() {{ return /*{pad}\n{pad}*/ 1; }}\n\
+             function fCrLf() {{ return /*{pad}\r\n{pad}*/ 1; }}\n\
+             function fLs() {{ return /*{pad}\u{2028}{pad}*/ 1; }}\n\
+             function fPs() {{ return /*{pad}\u{2029}{pad}*/ 1; }}\n\
+             [fInline(), fLf(), fCrLf(), fLs(), fPs()].map(String).join(\"|\");"
+        );
+        let res = rt.eval_script(&script).expect("ASI block comment script");
+        assert_eq!(rt.val_to_string(&res), "1|undefined|undefined|undefined|undefined");
+    }
+
+    /// Runs the A1 block comment loop using portable scalar `scan_block_comment_scalar`.
+    fn skip_block_comment_scalar_loop(bytes: &[u8], start: usize, mut had_nl: bool) -> Result<(usize, bool), &'static str> {
+        let mut i = start + 2;
+        loop {
+            i += scan_block_comment_scalar(&bytes[i..]);
+            if i + 1 >= bytes.len() {
+                return Err("SyntaxError: unterminated block comment");
+            }
+            let cur = bytes[i];
+            if cur == b'*' {
+                if bytes[i + 1] == b'/' {
+                    return Ok((i + 2, had_nl));
+                }
+                i += 1;
+            } else if cur == b'\n' || cur == b'\r' {
+                had_nl = true;
+                i += 1;
+            } else if matches!(bytes.get(i..i + 3), Some([0xe2, 0x80, 0xa8 | 0xa9])) {
+                had_nl = true;
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "§7.4 A1 block-comment AB/BA microbenchmark; run with --release -- --ignored --nocapture --test-threads=1"]
+    fn bench_a1_block_comments() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn stats(mut xs: Vec<f64>) -> (f64, f64) {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            let n = xs.len();
+            let med = xs[n / 2];
+            let iqr = xs[(3 * n) / 4] - xs[n / 4];
+            (med, iqr)
+        }
+
+        const PAIRS: usize = 11;
+        println!(
+            "A1 block-comment benchmark (mode={}, backend={:?})",
+            build_mode(),
+            active_backend()
+        );
+
+        // 1. Direct scanner loop: old byte-by-byte vs portable scalar vs dispatched (AVX2 in default)
+        for &(label, body_len) in &[
+            ("empty_0B", 0usize),
+            ("short_15B", 15),
+            ("thresh_31B", 31),
+            ("thresh_32B", 32),
+            ("thresh_33B", 33),
+            ("med_256B", 256),
+            ("long_4096B", 4096),
+            ("huge_65536B", 65536),
+        ] {
+            let src = format!("/*{}*/", "a".repeat(body_len));
+            let bytes = src.as_bytes();
+            // Verify equivalence before timing
+            let expected = skip_block_comment_ref(bytes, 0, false);
+            assert_eq!(skip_block_comment_scalar_loop(bytes, 0, false), expected);
+            assert_eq!(skip_block_comment_a1(bytes, 0, false), expected);
+            let iters = (400_000usize / (body_len.max(16) / 16)).clamp(200, 100_000);
+            // Warmup
+            for _ in 0..64 {
+                black_box(skip_block_comment_ref(black_box(bytes), 0, false).unwrap());
+                black_box(skip_block_comment_scalar_loop(black_box(bytes), 0, false).unwrap());
+                black_box(skip_block_comment_a1(black_box(bytes), 0, false).unwrap());
+            }
+            let mut t_ref = Vec::with_capacity(PAIRS);
+            let mut t_scl = Vec::with_capacity(PAIRS);
+            let mut t_new = Vec::with_capacity(PAIRS);
+            for p in 0..PAIRS {
+                let run_ref = || {
+                    let t0 = Instant::now();
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc ^= skip_block_comment_ref(black_box(bytes), 0, false).unwrap().0;
+                    }
+                    black_box(acc);
+                    t0.elapsed().as_nanos() as f64 / iters as f64
+                };
+                let run_scl = || {
+                    let t0 = Instant::now();
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc ^= skip_block_comment_scalar_loop(black_box(bytes), 0, false).unwrap().0;
+                    }
+                    black_box(acc);
+                    t0.elapsed().as_nanos() as f64 / iters as f64
+                };
+                let run_new = || {
+                    let t0 = Instant::now();
+                    let mut acc = 0usize;
+                    for _ in 0..iters {
+                        acc ^= skip_block_comment_a1(black_box(bytes), 0, false).unwrap().0;
+                    }
+                    black_box(acc);
+                    t0.elapsed().as_nanos() as f64 / iters as f64
+                };
+                if p % 2 == 0 {
+                    t_ref.push(run_ref());
+                    t_scl.push(run_scl());
+                    t_new.push(run_new());
+                } else {
+                    t_new.push(run_new());
+                    t_scl.push(run_scl());
+                    t_ref.push(run_ref());
+                }
+            }
+            let (m_ref, i_ref) = stats(t_ref);
+            let (m_scl, i_scl) = stats(t_scl);
+            let (m_new, i_new) = stats(t_new);
+            println!(
+                "  kernel {label:12}: old={m_ref:8.1}ns ({i_ref:5.1}) | scalar={m_scl:8.1}ns ({i_scl:5.1}) | disp={m_new:8.1}ns ({i_new:5.1}) | speedup={:.2}x",
+                m_ref / m_new.max(0.01)
+            );
+        }
+
+        // 2. Full `tokenize_js` workloads: absent, short, and long block comments
+        let absent = "const x = a + b * 2; function f(n) { return n + 1; }\n".repeat(400);
+        let short_comments = "/* a */ const x = /* b */ 1 + /* c */ 2;\n".repeat(400);
+        let long_comments = format!("/* {} */\nconst x = 1;\n", "license header text ".repeat(120)).repeat(40);
+        for (name, src) in [
+            ("tokenize_no_comments", absent),
+            ("tokenize_short_comments", short_comments),
+            ("tokenize_long_comments", long_comments),
+        ] {
+            let expected = tokenize_js(&src).unwrap().len();
+            let iters = 25usize;
+            for _ in 0..5 {
+                assert_eq!(tokenize_js(black_box(&src)).unwrap().len(), expected);
+            }
+            let mut times = Vec::with_capacity(PAIRS);
+            for _ in 0..PAIRS {
+                let t0 = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc += tokenize_js(black_box(&src)).unwrap().len();
+                }
+                black_box(acc);
+                times.push(t0.elapsed().as_micros() as f64 / iters as f64);
+            }
+            let (med, iqr) = stats(times);
+            println!("  js {name:24}: median={med:8.1}us (IQR {iqr:5.1}us, bytes={})", src.len());
+        }
     }
 }

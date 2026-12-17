@@ -155,6 +155,32 @@ fn try_scan_template_run_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> 
 }
 
 #[inline]
+fn try_scan_block_comment_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
+    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
+        // callers pass `has_avx2()` or `false`.
+        return Some(unsafe { asm_x64::scan_block_comment_avx2_asm(bytes) });
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
+    let _ = (bytes, avx2_available);
+    None
+}
+
+#[inline]
+fn try_scan_json_ws_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
+    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
+        // callers pass `has_avx2()` or `false`.
+        return Some(unsafe { asm_x64::scan_json_ws_avx2_asm(bytes) });
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
+    let _ = (bytes, avx2_available);
+    None
+}
+
+#[inline]
 fn try_scan_json_string_with_cap(
     bytes: &[u8],
     start: usize,
@@ -250,6 +276,38 @@ pub fn try_scan_template_run_prefix(bytes: &[u8]) -> Option<usize> {
     try_scan_template_run_prefix_with_cap(bytes, has_avx2())
 }
 
+/// Hardware-accelerated prefix scanner for JS block comments (`/* ... */`)
+/// stopping at `'*'`, `'\n'`, `'\r'`, or `0xE2` (UTF-8 lead byte of U+2028/U+2029).
+///
+/// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
+/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
+/// `&bytes[consumed..]` with its portable scalar fallback and check `*/` and
+/// U+2028/U+2029 across block boundaries. Returns `None` when hardware acceleration
+/// is not selected.
+#[inline]
+pub fn try_scan_block_comment_prefix(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+        return None;
+    }
+    try_scan_block_comment_prefix_with_cap(bytes, has_avx2())
+}
+
+/// Hardware-accelerated prefix scanner for strict JSON whitespace: skips ONLY
+/// `0x20` (`' '`), `0x09` (`'\t'`), `0x0A` (`'\n'`), and `0x0D` (`'\r'`).
+/// Never treats JS VT (`0x0B`) or FF (`0x0C`) as whitespace.
+///
+/// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
+/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
+/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
+/// hardware acceleration is not selected.
+#[inline]
+pub fn try_scan_json_ws_prefix(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+        return None;
+    }
+    try_scan_json_ws_prefix_with_cap(bytes, has_avx2())
+}
+
 /// Hardware-accelerated full scanner for JSON strings: scans `bytes[start..]`
 /// until the first `"`, `\`, or ASCII control byte (`< 0x20`).
 ///
@@ -316,6 +374,20 @@ mod tests {
             .count()
     }
 
+    fn ref_block_comment(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .take_while(|&&b| b != b'*' && b != b'\n' && b != b'\r' && b != 0xe2)
+            .count()
+    }
+
+    fn ref_json_ws(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .take_while(|&&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            .count()
+    }
+
     fn ref_json_string(bytes: &[u8], start: usize) -> usize {
         let mut i = start;
         while let Some(&b) = bytes.get(i) {
@@ -350,6 +422,8 @@ mod tests {
         );
         assert_eq!(try_scan_line_comment_prefix_with_cap(&buf96, false), None);
         assert_eq!(try_scan_template_run_prefix_with_cap(&buf96, false), None);
+        assert_eq!(try_scan_block_comment_prefix_with_cap(&buf96, false), None);
+        assert_eq!(try_scan_json_ws_prefix_with_cap(&ws96, false), None);
         assert_eq!(try_scan_json_string_with_cap(&buf96, 0, false), None);
 
         // Short inputs (< 32 bytes) must always select Portable even on AVX2 hosts.
@@ -364,6 +438,8 @@ mod tests {
             assert_eq!(try_scan_string_run_prefix(&buf96[..len], b'"'), None);
             assert_eq!(try_scan_line_comment_prefix(&buf96[..len]), None);
             assert_eq!(try_scan_template_run_prefix(&buf96[..len]), None);
+            assert_eq!(try_scan_block_comment_prefix(&buf96[..len]), None);
+            assert_eq!(try_scan_json_ws_prefix(&ws96[..len]), None);
             assert_eq!(try_scan_json_string(&buf96[..len], 0), None);
         }
         // JSON with start == len or start > len or remaining < 32 must return None.
@@ -380,6 +456,8 @@ mod tests {
             assert_eq!(try_scan_string_run_prefix(&buf96, b'"'), None);
             assert_eq!(try_scan_line_comment_prefix(&buf96), None);
             assert_eq!(try_scan_template_run_prefix(&buf96), None);
+            assert_eq!(try_scan_block_comment_prefix(&buf96), None);
+            assert_eq!(try_scan_json_ws_prefix(&ws96), None);
             assert_eq!(try_scan_json_string(&buf96, 0), None);
         } else if has_avx2() {
             assert_eq!(active_scanner_backend(), KernelBackend::Avx2);
@@ -389,6 +467,8 @@ mod tests {
             assert_eq!(try_scan_string_run_prefix(&buf96, b'"'), Some(96));
             assert_eq!(try_scan_line_comment_prefix(&buf96), Some(96));
             assert_eq!(try_scan_template_run_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_block_comment_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_json_ws_prefix(&ws96), Some(96));
             assert_eq!(try_scan_json_string(&buf96, 0), Some(96));
             assert_eq!(try_scan_json_string(&buf96, 64), Some(96));
         } else {
@@ -477,6 +557,24 @@ mod tests {
             assert_eq!(t_be, expected_backend, "template backend case={case_idx}");
             assert_eq!(t_res, ref_template(slice), "template result case={case_idx}");
 
+            let (bc_res, bc_be) = match try_scan_block_comment_prefix(slice) {
+                Some(n) => (n + ref_block_comment(&slice[n..]), KernelBackend::Avx2),
+                None => (ref_block_comment(slice), KernelBackend::Portable),
+            };
+            assert_eq!(bc_be, expected_backend, "block_comment backend case={case_idx}");
+            assert_eq!(
+                bc_res,
+                ref_block_comment(slice),
+                "block_comment result case={case_idx}"
+            );
+
+            let (jw_res, jw_be) = match try_scan_json_ws_prefix(slice) {
+                Some(n) => (n + ref_json_ws(&slice[n..]), KernelBackend::Avx2),
+                None => (ref_json_ws(slice), KernelBackend::Portable),
+            };
+            assert_eq!(jw_be, expected_backend, "json_ws backend case={case_idx}");
+            assert_eq!(jw_res, ref_json_ws(slice), "json_ws result case={case_idx}");
+
             let start = if slice.is_empty() {
                 0
             } else {
@@ -538,6 +636,18 @@ mod tests {
                 block_end,
                 "template all-valid len={len}"
             );
+            // SAFETY: `has_avx2()` checked above.
+            assert_eq!(
+                unsafe { asm_x64::scan_block_comment_avx2_asm(&ident) },
+                block_end,
+                "block_comment all-valid len={len}"
+            );
+            // SAFETY: `has_avx2()` checked above.
+            assert_eq!(
+                unsafe { asm_x64::scan_json_ws_avx2_asm(&ws) },
+                block_end,
+                "json_ws all-spaces len={len}"
+            );
 
             // JSON direct kernel includes scalar tail for every start in 0..=len+1.
             for start in [0usize, 1, 15, 16, 31, 32, len.saturating_sub(1), len, len + 1] {
@@ -567,6 +677,13 @@ mod tests {
                     (pn + tn, pnl | tnl),
                     ref_whitespace(&ws),
                     "direct ws pos={pos} b={b:#04x}"
+                );
+                // SAFETY: `has_avx2()` checked above.
+                let jw_p = unsafe { asm_x64::scan_json_ws_avx2_asm(&ws) };
+                assert_eq!(
+                    jw_p + ref_json_ws(&ws[jw_p..]),
+                    ref_json_ws(&ws),
+                    "direct json_ws pos={pos} b={b:#04x}"
                 );
                 ws[pos] = b' ';
 
@@ -600,6 +717,13 @@ mod tests {
                     t_p + ref_template(&buf[t_p..]),
                     ref_template(&buf),
                     "direct template pos={pos} b={b:#04x}"
+                );
+                // SAFETY: `has_avx2()` checked above.
+                let bc_p = unsafe { asm_x64::scan_block_comment_avx2_asm(&buf) };
+                assert_eq!(
+                    bc_p + ref_block_comment(&buf[bc_p..]),
+                    ref_block_comment(&buf),
+                    "direct block_comment pos={pos} b={b:#04x}"
                 );
                 // SAFETY: `has_avx2()` checked above.
                 let j_a = unsafe { asm_x64::scan_json_string_avx2(&buf, 0) };
@@ -719,6 +843,9 @@ mod tests {
                     let (t, tnl) = ref_whitespace(&slice[n..]);
                     assert_eq!((n + t, nl | tnl), (len, false));
                 }
+                if let Some(n) = try_scan_json_ws_prefix(slice) {
+                    assert_eq!(n + ref_json_ws(&slice[n..]), len);
+                }
 
                 // All ident/non-stop bytes (no stop byte -> must scan full length safely).
                 slice.fill(b'a');
@@ -733,6 +860,9 @@ mod tests {
                 }
                 if let Some(n) = try_scan_template_run_prefix(slice) {
                     assert_eq!(n + ref_template(&slice[n..]), len);
+                }
+                if let Some(n) = try_scan_block_comment_prefix(slice) {
+                    assert_eq!(n + ref_block_comment(&slice[n..]), len);
                 }
                 for start in [0usize, 1, 15, 16, 31, len] {
                     if start <= len
