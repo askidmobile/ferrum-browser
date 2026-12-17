@@ -798,7 +798,7 @@ impl JsRuntime {
             let inherited = caller.is_some() && self.envs[parent.0].strict;
             let context = self.eval_context(parent);
             let stmts = crate::parser::parse_eval(code, inherited, context).map_err(|e| {
-                self.throw_str(if e.starts_with("SyntaxError:") {
+                self.throw_str(if e.starts_with("SyntaxError:") || e.starts_with("RangeError:") {
                     e
                 } else {
                     format!("SyntaxError: {e}")

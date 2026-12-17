@@ -48,6 +48,30 @@ impl JsRuntime {
         self.alloc_obj(Some(proto),ObjectKind::Boxed(v))
     }
 
+    pub(super) fn prototype_from_target(
+        &mut self,
+        target: ObjId,
+        fallback: ObjId,
+    ) -> Result<ObjId, JsVal> {
+        match self.get_prop(&JsVal::Object(target), "prototype")? {
+            JsVal::Object(p) => Ok(p),
+            _ => {
+                // GetFunctionRealm checks for a revoked proxy *after* reading
+                // newTarget.prototype. A getter may just have revoked it.
+                let mut id = target;
+                loop {
+                    match self.heap[id.0].kind {
+                        ObjectKind::RevokedProxy { .. } => return Err(self.revoked()),
+                        ObjectKind::Function(JsFunction::Bound { target, .. })
+                        | ObjectKind::Proxy { target, .. } => id = target,
+                        _ => break,
+                    }
+                }
+                Ok(fallback)
+            }
+        }
+    }
+
     pub(super) fn construct_with_target(
         &mut self,
         ctor: ObjId,
@@ -107,6 +131,27 @@ impl JsRuntime {
                 }
                 boxed = Some(func(self, JsVal::Undefined, args)?);
             }
+            if ctor == self.regexp_ctor {
+                return patterns::construct_with_target(self, args, target);
+            }
+            if matches!(
+                name,
+                "Function" | "GeneratorFunction" | "AsyncFunction" | "AsyncGeneratorFunction"
+            ) {
+                let (asynchronous, generator) = match name {
+                    "Function" => (false, false),
+                    "GeneratorFunction" => (false, true),
+                    "AsyncFunction" => (true, false),
+                    _ => (true, true),
+                };
+                return coroutine::generator::dynamic_with_target(
+                    self,
+                    args,
+                    asynchronous,
+                    generator,
+                    Some(target),
+                );
+            }
             if crate::temporal::constructor_name(name) || matches!(name,"DataView"|"ArrayBuffer"|"SharedArrayBuffer"|"Promise"|"Map"|"Set"|"WeakMap"|"WeakSet"|"Iterator"){
                 return self.invoke(ctor,JsVal::Object(target),args,Some(target));
             }
@@ -124,23 +169,7 @@ impl JsRuntime {
                 }
             }
         }
-        let proto = match self.get_prop(&JsVal::Object(target), "prototype")? {
-            JsVal::Object(p) => p,
-            _ => {
-                // GetFunctionRealm checks for a revoked proxy *after* reading
-                // newTarget.prototype. A getter may just have revoked it.
-                let mut id = target;
-                loop {
-                    match self.heap[id.0].kind {
-                        ObjectKind::RevokedProxy {..} => return Err(self.revoked()),
-                        ObjectKind::Function(JsFunction::Bound {target,..}) |
-                        ObjectKind::Proxy {target,..} => id = target,
-                        _ => break,
-                    }
-                }
-                fallback
-            },
-        };
+        let proto = self.prototype_from_target(target, fallback)?;
         if let Some(primitive) = boxed {
             return Ok(JsVal::Object(
                 self.alloc_obj(Some(proto), ObjectKind::Boxed(primitive)),

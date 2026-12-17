@@ -11,6 +11,17 @@ fn runtime() -> JsRuntime {
     )
 }
 
+fn isolated_runtime() -> JsRuntime {
+    let mut http = HttpClient::new();
+    http.embedder_policy = ferrum_net::EmbedderPolicy::RequireCorp;
+    JsRuntime::new_document(
+        parse_html("<body>"),
+        Url::parse("https://example.test/").unwrap(),
+        http,
+        true,
+    )
+}
+
 fn run(rt: &mut JsRuntime, src: &str) -> String {
     let v = rt.eval_script(src).unwrap_or_else(|e| panic!("{e}"));
     rt.val_to_string(&v)
@@ -251,5 +262,259 @@ fn private_field_nonextensible_and_primitive_base_write() {
     "#
         ),
         "ReferenceError:5"
+    );
+}
+
+#[test]
+fn parser_oom_guard_and_large_empty_blocks() {
+    let mut rt = runtime();
+    // 2**21 consecutive empty blocks (regress-610026) must succeed without OOM
+    // in both sloppy and strict mode while preserving completion values and
+    // directive prologues.
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        let s = "{}";
+        for (let i = 0; i < 21; i++) s += s;
+        eval(s);
+        eval("'use strict';" + s);
+        let completion = eval("42;" + "{}".repeat(4096));
+        let nonStrict = eval("{} 'use strict'; (function () { return this; })() === globalThis");
+        let badClass = "";
+        try { Function("class C { {} {} }"); } catch (e) { badClass = e.name; }
+        let tooMany = "";
+        try { eval("a;".repeat(1_000_005)); } catch (e) { tooMany = e.name; }
+        [completion, nonStrict, badClass, tooMany].join("|")
+    "#
+        ),
+        "42|true|SyntaxError|RangeError"
+    );
+}
+
+#[test]
+fn temporal_june_2024_removed_methods() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        let pd = new Temporal.PlainDate(2025, 3, 15);
+        [
+            "toPlainMonthDay" in Temporal.PlainDateTime.prototype,
+            "toPlainYearMonth" in Temporal.PlainDateTime.prototype,
+            "toPlainMonthDay" in Temporal.ZonedDateTime.prototype,
+            "toPlainYearMonth" in Temporal.ZonedDateTime.prototype,
+            pd.toPlainMonthDay().toString(),
+            pd.toPlainYearMonth().toString()
+        ].join("|")
+    "#
+        ),
+        "false|false|false|false|03-15|2025-03"
+    );
+}
+
+#[test]
+fn lexer_parser_conformance_and_annexb_fixes() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        var x = 0, y = 2, g = 4;
+        eval("y: while (x) break\n/y/g.exec('y')");
+        let m1 = RegExp.lastMatch;
+        eval("y: while (x) continue\n/y/g.exec('y')");
+        let m2 = RegExp.lastMatch;
+        let obj = { break: 16 };
+        let div = eval("obj.break\n/y/g");
+
+        // `await/r/g` in non-async arrow defaults vs async arrow / async outer context
+        let f = Function("return (a = await/r/g) => a;");
+        let AsyncFunction = async function () {}.constructor;
+        let errs = [];
+        for (let fn of [
+            () => AsyncFunction("(a = await/r/g) => {}"),
+            () => Function("async(a = await/r/g) => {}"),
+            () => AsyncFunction("(...await) => {}"),
+            () => Function("async(...await) => {}"),
+            () => Function("[{a = 0}.x] = [];"),
+            () => Function("[...{a = 0}.x] = [];"),
+            () => Function("({a: {b = 0}.x} = {});"),
+            () => Function("({...{b = 0}.x} = {});"),
+            () => Function("var a, b; ({ a: ({ b: b }) } = { a: { b: 42 } });"),
+            () => Function("var a; [(a = 5)] = [1];"),
+            () => Function("var a; [(obj.x = 1)] = [1];"),
+            () => Function("var {''};"),
+            () => Function("var {'bad'};"),
+            () => Function("function h({'bad'}) {}"),
+            () => Function("for (var x = 3 in {}; ; ) break;"),
+            () => Function("for (let x = 3 in {}; ; ) break;"),
+            () => Function("for (const x = 3 in {}; ; ) break;"),
+            () => Function("'use strict'; for (var a = 0 in {}) {}"),
+            () => Function("'use strict'; l\\u0065t: 42;"),
+            () => Function("'use strict'\n st\\u0061tic: 42;"),
+            () => Function("'use strict'; for (f() in [1]) {}"),
+            () => Function("'use strict'; for (f() of [1]) {}")
+        ]) {
+            try { fn(); errs.push("ok"); } catch (e) { errs.push(e.name); }
+        }
+        // Valid counterparts
+        Function("l\\u0065t: 42; st\\u0061tic: 42;");
+        Function("'use strict'; [{eval}.x] = []; ({a: {arguments}.x} = {});")();
+        Function("var a, b; [(a) = 5, b] = [1, 2]; ({ a: (a) = 5, b } = { a: 1, b: 2 });")();
+        // `no_in` resets inside class computed keys, class initializers, and dynamic import()
+        Function("for (var C = class { ['a' in {}]() {} static ['b' in {}] = ('c' in {}); }; false; ) {}")();
+        Function("for (let p = import('x' in {}, { with: ('y' in {}) }); false; ) {}");
+
+        // Annex B.3.5 non-strict for-in initializer
+        let effects = 0, stored, iters = 0;
+        for (var k = (++effects, -1) in stored = k, { a: 1, b: 2 }) { iters++; }
+
+        // Annex B CallExpression in for-in / for-of LHS
+        let calls = 0, valOf = 0;
+        function target() { calls++; return { valueOf() { valOf++; return 1; } }; }
+        function async() { calls++; return 1; }
+        let refs = [];
+        for (let runLoop of [
+            () => { for (target() in [1]) {} },
+            () => { for (target() of [1]) {} },
+            () => { for (async() in [1]) {} },
+            () => { for (async() of [1]) {} }
+        ]) {
+            try { runLoop(); refs.push("ok"); } catch (e) { refs.push(e.name); }
+        }
+
+        [
+            m1, m2, div, typeof f,
+            errs.every(e => e === "SyntaxError"),
+            effects, stored, iters,
+            calls, valOf,
+            refs.join(",")
+        ].join("|")
+    "#
+        ),
+        "y|y|2|function|true|1|-1|2|4|0|ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+    );
+}
+
+#[test]
+fn typedarray_integrity_level_and_variable_length_seal() {
+    let mut rt = isolated_runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        let empty = new Int32Array(0);
+        Object.seal(empty);
+        let emptyState = [Object.isExtensible(empty), Object.isSealed(empty), Object.isFrozen(empty)].join(",");
+
+        let ta = new Int32Array(4);
+        let sealErr = "";
+        try { Object.seal(ta); } catch (e) { sealErr = e.name; }
+        let taAfterSeal = [Object.isExtensible(ta), Object.isSealed(ta), Object.isFrozen(ta)].join(",");
+
+        let ta2 = new Int32Array(4);
+        Object.preventExtensions(ta2);
+        let ta2State = [Object.isExtensible(ta2), Object.isSealed(ta2), Object.isFrozen(ta2)].join(",");
+
+        let rab = new ArrayBuffer(16, { maxByteLength: 32 });
+        let gsab = new SharedArrayBuffer(16, { maxByteLength: 32 });
+        let rabZeroErr = "", gsabFixedNonEmptyErr = "", gsabTrackErr = "";
+        try { Object.seal(new Int32Array(rab, 0, 0)); } catch (e) { rabZeroErr = e.name; }
+        try { Object.seal(new Int32Array(gsab, 0, 2)); } catch (e) { gsabFixedNonEmptyErr = e.name; }
+        try { Object.seal(new Int32Array(gsab)); } catch (e) { gsabTrackErr = e.name; }
+        let gsabZero = new Int32Array(gsab, 0, 0);
+        Object.seal(gsabZero);
+
+        [
+            emptyState, sealErr, taAfterSeal, ta2State,
+            rabZeroErr, gsabFixedNonEmptyErr, gsabTrackErr, Object.isSealed(gsabZero)
+        ].join("|")
+    "#
+        ),
+        "false,true,true|TypeError|false,false,false|false,false,false|TypeError|TypeError|TypeError|true"
+    );
+}
+
+#[test]
+fn regexp_compile_reentrancy_and_constructor_step_ordering() {
+    let mut rt = isolated_runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        // RegExp constructor reads [[OriginalSource]] before newTarget.prototype
+        let re = /a/;
+        let newRe = Reflect.construct(RegExp, [re], Object.defineProperty(function () {}.bind(null), "prototype", {
+            get() { re.compile("b"); return RegExp.prototype; }
+        }));
+
+        // RegExpBuiltinExec re-reads pattern and flags after ToLength(lastIndex) recompilation
+        let r1 = new RegExp("a", "y");
+        r1.lastIndex = { valueOf() { r1.compile("b"); return 0; } };
+        let m = r1[Symbol.match]("b");
+        let r2 = new RegExp("a", "");
+        r2.lastIndex = { valueOf() { r2.compile("a", "g"); return 0; } };
+        r2[Symbol.replace]("a", "");
+        let r3 = new RegExp("a", "y");
+        r3.lastIndex = { valueOf() { r3.compile("b", ""); r3.lastIndex = 9001; return 10000; } };
+        r3[Symbol.replace]("a", "");
+
+        // CreateDynamicFunction parses before reading newTarget.prototype
+        let protoCalls = 0;
+        let nt = Object.defineProperty(function () {}.bind(), "prototype", {
+            get() { protoCalls++; return null; }
+        });
+        let dynErrs = [];
+        for (let ctor of [
+            Function,
+            function* () {}.constructor,
+            async function () {}.constructor,
+            async function* () {}.constructor
+        ]) {
+            try { Reflect.construct(ctor, ["@error"], nt); dynErrs.push("ok"); }
+            catch (e) { dynErrs.push(e.name); }
+        }
+
+        // GetFunctionRealm throws TypeError when newTarget proxy is revoked in prototype getter
+        let revokedOk = true;
+        for (let { ctor, args } of [
+            { ctor: Object, args: [] },
+            { ctor: Function, args: [] },
+            { ctor: RegExp, args: [] },
+            { ctor: Promise, args: [function () {}] },
+            { ctor: Map, args: [] },
+            { ctor: Set, args: [] },
+            { ctor: WeakMap, args: [] },
+            { ctor: WeakSet, args: [] },
+            { ctor: ArrayBuffer, args: [] },
+            { ctor: SharedArrayBuffer, args: [] },
+            { ctor: DataView, args: [new ArrayBuffer(0)] },
+            { ctor: function* () {}.constructor, args: [] },
+            { ctor: async function () {}.constructor, args: [] },
+            { ctor: async function* () {}.constructor, args: [] }
+        ]) {
+            let { proxy, revoke } = Proxy.revocable(function () {}, {
+                get(t, pk, r) {
+                    if (pk === "prototype") { revoke(); return undefined; }
+                    return Reflect.get(t, pk, r);
+                }
+            });
+            try {
+                Reflect.construct(ctor, args, proxy);
+                revokedOk = false;
+            } catch (e) {
+                if (e.name !== "TypeError") revokedOk = false;
+            }
+        }
+
+        [
+            newRe.source, m !== null, r2.lastIndex, r3.lastIndex,
+            protoCalls, dynErrs.every(e => e === "SyntaxError"), revokedOk
+        ].join("|")
+    "#
+        ),
+        "a|true|1|9001|0|true|true"
     );
 }

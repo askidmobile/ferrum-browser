@@ -91,6 +91,10 @@ impl JsRuntime {
                     let key = self.eval_expr(index, env, this)?;
                     Ok(Computed(receiver, key))
                 }
+                JsExpr::Call { .. } => {
+                    self.eval_expr(expr, env, this)?;
+                    Err(self.throw_str("ReferenceError: invalid assignment left-hand side"))
+                }
                 _ => Err(self.throw_str("SyntaxError: invalid destructuring target")),
             },
             BindingPattern::Ident(name) if kind.is_none() => {

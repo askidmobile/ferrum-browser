@@ -150,6 +150,15 @@ pub(in crate::vm) fn dynamic(
     asynchronous: bool,
     generator: bool,
 ) -> Result<JsVal, JsVal> {
+    dynamic_with_target(rt, args, asynchronous, generator, None)
+}
+pub(in crate::vm) fn dynamic_with_target(
+    rt: &mut JsRuntime,
+    args: &[JsVal],
+    asynchronous: bool,
+    generator: bool,
+    target: Option<ObjId>,
+) -> Result<JsVal, JsVal> {
     let mut all_trusted = !args.is_empty();
     let mut params = String::new();
     let mut body = String::new();
@@ -184,13 +193,25 @@ pub(in crate::vm) fn dynamic(
     }
     let ast =
         crate::parser::dynamic_function(&source, close, asynchronous, generator).map_err(|e| {
-            rt.throw_str(format!(
-                "SyntaxError: {}",
-                e.trim_start_matches("SyntaxError: ")
-            ))
+            if e.starts_with("RangeError:") {
+                rt.throw_str(e)
+            } else {
+                rt.throw_str(format!(
+                    "SyntaxError: {}",
+                    e.trim_start_matches("SyntaxError: ")
+                ))
+            }
         })?;
+    let fallback = function_proto(rt, &ast);
+    let proto = match target {
+        Some(t) => Some(rt.prototype_from_target(t, fallback)?),
+        None => None,
+    };
     let function = rt.instantiate_user_fn(Arc::new(ast), rt.global_env, None, None);
     if let JsVal::Object(id) = function {
+        if let Some(p) = proto {
+            rt.heap[id.0].proto = Some(p);
+        }
         rt.name_function(id, "anonymous", MethodKind::Method);
     }
     Ok(function)

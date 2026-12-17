@@ -309,9 +309,10 @@ pub(super) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(proto, "finally", finally);
     let ctor = rt.alloc_native_fn("Promise", |rt, target, args| {
         let executor = function(rt, &arg(args, 0))?;
-        let prototype = match rt.get_prop(&target, "prototype")? {
-            JsVal::Object(id) => id,
-            _ => rt.promise_proto,
+        let prototype = if let JsVal::Object(t) = target {
+            rt.prototype_from_target(t, rt.promise_proto)?
+        } else {
+            rt.promise_proto
         };
         let p = rt.create_promise(PromiseState::Pending);
         rt.heap[p.0].proto = Some(prototype);
