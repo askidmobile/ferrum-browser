@@ -3,7 +3,7 @@
 
 use crate::entities::decode_entities;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HtmlToken {
     Doctype(String),
     StartTag {
@@ -18,6 +18,14 @@ pub enum HtmlToken {
 
 pub(crate) fn raw_text_element(name: &str) -> bool {
     matches!(name, "script" | "style" | "xmp" | "noembed" | "noframes" | "iframe")
+}
+
+fn comment_data(raw: &str) -> String {
+    if raw.contains('\0') {
+        raw.replace('\0', "\u{FFFD}")
+    } else {
+        raw.to_owned()
+    }
 }
 
 pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
@@ -80,14 +88,20 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             continue;
         }
 
-        // Comment `<!-- ... -->`
+        // Comment `<!-- ... -->` (WHATWG HTML5 §13.2.5.43–§13.2.5.50)
         if input[i..].starts_with("<!--") {
             i += 4;
-            if let Some(end) = input[i..].find("-->") {
-                tokens.push(HtmlToken::Comment(input[i..i + end].to_owned()));
+            if bytes.get(i) == Some(&b'>') {
+                tokens.push(HtmlToken::Comment(String::new()));
+                i += 1;
+            } else if bytes[i..].starts_with(b"->") {
+                tokens.push(HtmlToken::Comment(String::new()));
+                i += 2;
+            } else if let Some(end) = input[i..].find("-->") {
+                tokens.push(HtmlToken::Comment(comment_data(&input[i..i + end])));
                 i += end + 3;
             } else {
-                tokens.push(HtmlToken::Comment(input[i..].to_owned()));
+                tokens.push(HtmlToken::Comment(comment_data(&input[i..])));
                 break;
             }
             continue;
@@ -106,9 +120,25 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             continue;
         }
 
-        // Doctype / Declaration `<!DOCTYPE ...>` or `<?xml ...?>`
-        if bytes[i..].starts_with(b"<!") || bytes[i..].starts_with(b"<?") {
-            let is_doctype = bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype");
+        // Bogus comment `<?...>` (WHATWG HTML5 §13.2.5.6 -> §13.2.5.42; reconsumes `?`)
+        if bytes[i..].starts_with(b"<?") {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Doctype `<!DOCTYPE ...>` or markup-declaration bogus comment `<!...>`
+        // (WHATWG HTML5 §13.2.5.41 -> §13.2.5.42 / §13.2.5.52)
+        if bytes[i..].starts_with(b"<!") {
+            let is_doctype =
+                bytes.len() - i >= 9 && bytes[i..i + 9].eq_ignore_ascii_case(b"<!doctype");
             i += 2;
             let start = i;
             while i < bytes.len() && bytes[i] != b'>' {
@@ -120,6 +150,8 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
                     .trim()
                     .to_owned();
                 tokens.push(HtmlToken::Doctype(dt));
+            } else {
+                tokens.push(HtmlToken::Comment(comment_data(&input[start..i])));
             }
             if i < bytes.len() {
                 i += 1;
@@ -255,4 +287,114 @@ pub fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     }
 
     tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bogus_comments_emit_comment_tokens_per_html5() {
+        // Lit child-part markers `<?lit$...$>` preserve leading `?`.
+        assert_eq!(
+            tokenize_html("<!--?lit$1$--><?lit$2$><div id=\"a\"></div>"),
+            vec![
+                HtmlToken::Comment("?lit$1$".into()),
+                HtmlToken::Comment("?lit$2$".into()),
+                HtmlToken::StartTag {
+                    name: "div".into(),
+                    attrs: vec![("id".into(), "a".into())],
+                    self_closing: false,
+                },
+                HtmlToken::EndTag("div".into()),
+            ]
+        );
+
+        // XML processing instruction, empty `<?>`, and NUL replacement.
+        assert_eq!(
+            tokenize_html("<?xml version=\"1.0\"?><?>"),
+            vec![
+                HtmlToken::Comment("?xml version=\"1.0\"?".into()),
+                HtmlToken::Comment("?".into()),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<?a\0b><!c\0d><!--e\0f-->"),
+            vec![
+                HtmlToken::Comment("?a\u{FFFD}b".into()),
+                HtmlToken::Comment("c\u{FFFD}d".into()),
+                HtmlToken::Comment("e\u{FFFD}f".into()),
+            ]
+        );
+
+        // Non-DOCTYPE, non-comment `<!...>` declarations emit bogus comments.
+        assert_eq!(
+            tokenize_html("<!foo><!foo bar><!><!->"),
+            vec![
+                HtmlToken::Comment("foo".into()),
+                HtmlToken::Comment("foo bar".into()),
+                HtmlToken::Comment(String::new()),
+                HtmlToken::Comment("-".into()),
+            ]
+        );
+
+        // Unclosed bogus comments at EOF.
+        assert_eq!(
+            tokenize_html("<?abc"),
+            vec![HtmlToken::Comment("?abc".into())]
+        );
+        assert_eq!(tokenize_html("<?"), vec![HtmlToken::Comment("?".into())]);
+        assert_eq!(
+            tokenize_html("<!abc"),
+            vec![HtmlToken::Comment("abc".into())]
+        );
+        assert_eq!(
+            tokenize_html("<!"),
+            vec![HtmlToken::Comment(String::new())]
+        );
+    }
+
+    #[test]
+    fn doctype_comments_cdata_and_raw_text_preserved() {
+        assert_eq!(
+            tokenize_html("<!DOCTYPE html><!-- normal --><!--><!---><p>hi</p>"),
+            vec![
+                HtmlToken::Doctype("html".into()),
+                HtmlToken::Comment(" normal ".into()),
+                HtmlToken::Comment(String::new()),
+                HtmlToken::Comment(String::new()),
+                HtmlToken::StartTag {
+                    name: "p".into(),
+                    attrs: vec![],
+                    self_closing: false,
+                },
+                HtmlToken::Text("hi".into()),
+                HtmlToken::EndTag("p".into()),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<svg><![CDATA[a < b]]></svg>"),
+            vec![
+                HtmlToken::StartTag {
+                    name: "svg".into(),
+                    attrs: vec![],
+                    self_closing: false,
+                },
+                HtmlToken::Text("a < b".into()),
+                HtmlToken::EndTag("svg".into()),
+            ]
+        );
+        assert_eq!(
+            tokenize_html("<script>const m = \"<?lit$1$>\";</script>"),
+            vec![
+                HtmlToken::StartTag {
+                    name: "script".into(),
+                    attrs: vec![],
+                    self_closing: false,
+                },
+                HtmlToken::Text("const m = \"<?lit$1$>\";".into()),
+                HtmlToken::EndTag("script".into()),
+            ]
+        );
+    }
 }

@@ -548,3 +548,49 @@ fn parser_documents_are_inert_and_live_lengths_follow_adoption_during_a_loop() {
         "true|true|0|50|20|20|seed|undefined|20"
     );
 }
+
+#[test]
+fn html5_bogus_comments_work_in_lit_template_tree_walker_inner_html_and_dom_parser() {
+    let mut rt = page();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+            const tpl = document.createElement('template');
+            tpl.innerHTML = '<!--?lit$1$--><?lit$2$><div id="a"><?lit$3$><span>ok</span><!foo bar></div><?>';
+            const direct = Array.from(tpl.content.childNodes, n =>
+                n.nodeType === 8 ? 'C:' + n.data : 'E:' + n.tagName + '#' + n.id
+            );
+
+            // Lit 3.3.3 clones template.content and walks with SHOW_ELEMENT | SHOW_COMMENT (129).
+            const cloned = document.importNode(tpl.content, true);
+            const walker = document.createTreeWalker(
+                cloned,
+                NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT
+            );
+            const walked = [];
+            while (walker.nextNode()) {
+                const n = walker.currentNode;
+                walked.push(n.nodeType === 8 ? 'C:' + n.data : 'E:' + n.tagName);
+            }
+
+            const host = document.createElement('section');
+            host.innerHTML = '<?xml version="1.0"?><?lit$9$><em id="b"></em><!baz>';
+            const hostNodes = Array.from(host.childNodes, n =>
+                n.nodeType === 8 ? 'C:' + n.data : 'E:' + n.tagName
+            );
+
+            const parsed = new DOMParser().parseFromString(
+                '<!doctype html><body><!--?lit$1$--><?lit$2$><div id="a"></div><!tail></body>',
+                'text/html'
+            );
+            const parsedNodes = Array.from(parsed.body.childNodes, n =>
+                n.nodeType === 8 ? 'C:' + n.data : 'E:' + n.tagName
+            );
+
+            [direct.join(','), walked.join(','), hostNodes.join(','), parsedNodes.join(',')].join('|')
+            "#
+        ),
+        "C:?lit$1$,C:?lit$2$,E:DIV#a,C:?|C:?lit$1$,C:?lit$2$,E:DIV,C:?lit$3$,E:SPAN,C:foo bar,C:?|C:?xml version=\"1.0\"?,C:?lit$9$,E:EM,C:baz|C:?lit$1$,C:?lit$2$,E:DIV,C:tail"
+    );
+}
