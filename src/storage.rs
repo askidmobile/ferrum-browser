@@ -36,6 +36,62 @@ pub struct DownloadItem {
     pub saved_rel_path: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReducedMotionPreference {
+    #[default]
+    Auto,
+    Off,
+    Reduce,
+}
+
+impl ReducedMotionPreference {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Off, Self::Reduce];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Reduce => "reduce",
+        }
+    }
+
+    pub fn from_setting(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            "reduce" => Some(Self::Reduce),
+            _ => None,
+        }
+    }
+
+    pub const fn resolve(self, os_reduced_motion: Option<bool>) -> bool {
+        match self {
+            Self::Auto => match os_reduced_motion {
+                Some(v) => v,
+                None => false,
+            },
+            Self::Off => false,
+            Self::Reduce => true,
+        }
+    }
+
+    pub fn is_effective_reduced(self) -> bool {
+        match self {
+            Self::Auto => ferrum_platform::reduced_motion().unwrap_or(false),
+            Self::Off => false,
+            Self::Reduce => true,
+        }
+    }
+
+    pub const fn label(self, s: &'static crate::i18n::Strings) -> &'static str {
+        match self {
+            Self::Auto => s.reduced_motion_auto,
+            Self::Off => s.reduced_motion_off,
+            Self::Reduce => s.reduced_motion_reduce,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserSettings {
     pub dark_mode: bool,
@@ -46,6 +102,7 @@ pub struct BrowserSettings {
     pub js_enabled: bool,
     pub default_zoom: f32,
     pub language: Language,
+    pub reduced_motion: ReducedMotionPreference,
 }
 
 impl Default for BrowserSettings {
@@ -59,7 +116,14 @@ impl Default for BrowserSettings {
             js_enabled: true,
             default_zoom: 1.0,
             language: Language::En,
+            reduced_motion: ReducedMotionPreference::Auto,
         }
+    }
+}
+
+impl BrowserSettings {
+    pub fn effective_reduced_motion(&self) -> bool {
+        self.reduced_motion.is_effective_reduced()
     }
 }
 

@@ -53,4 +53,8 @@ mod tests {
     fn stop_loading_aborts_running_module_and_clears_loading_state_cleanly() {
         super::stop_loading_aborts_running_module_and_clears_loading_state_cleanly()
     }
+    #[test]
+    fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
+        super::reduced_motion_ipc_and_scroll_animations_work_across_renderer()
+    }
 }

@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "ライト",
     bookmark_bar: "ブックマークバー",
     js_in_new_tabs: "新しいタブで JavaScript を有効にする",
+    reduced_motion: "視差効果を減らす",
+    reduced_motion_auto: "自動",
+    reduced_motion_off: "オフ",
+    reduced_motion_reduce: "減らす",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "最小化",

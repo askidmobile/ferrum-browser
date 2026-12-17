@@ -340,7 +340,7 @@ pub fn paint_browser_chrome(
     layout: &mut ChromeLayout,
     state: ChromeRenderState<'_>,
 ) {
-    motion::set_reduced_motion(ferrum_platform::reduced_motion().unwrap_or(false));
+    motion::set_reduced_motion(state.storage.settings.effective_reduced_motion());
     let lang = state.storage.settings.language;
     let s = lang.strings();
     let dark = state.storage.settings.dark_mode;

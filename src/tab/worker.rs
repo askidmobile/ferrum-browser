@@ -24,6 +24,7 @@ struct View {
     w: u32,
     h: u32,
     dark: bool,
+    reduced_motion: bool,
     lang: crate::i18n::Language,
     caret: bool,
     visible: bool,
@@ -35,7 +36,7 @@ struct View {
 enum Input {
     Task(Command),
     Move(Rect, f32, f32, Modifiers),
-    Wheel(Rect, f32, f32, f32, f32),
+    Wheel(Rect, f32, f32, f32, f32, Modifiers),
     Scroll(f32),
     Leave,
 }
@@ -560,8 +561,8 @@ impl State {
                 (Input::Move(..), Input::Move(..)) | (Input::Scroll(..), Input::Scroll(..)) => {
                     self.input.pop_back();
                 }
-                (Input::Wheel(_, x, y, dx, dy), Input::Wheel(_, nx, ny, ndx, ndy))
-                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 =>
+                (Input::Wheel(_, x, y, dx, dy, mods), Input::Wheel(_, nx, ny, ndx, ndy, nmods))
+                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 && *mods == *nmods =>
                 {
                     *x = *nx;
                     *y = *ny;
@@ -877,10 +878,12 @@ impl Client {
         vp: Rect,
         caret: bool,
         dark: bool,
+        reduced_motion: bool,
         lang: crate::i18n::Language,
     ) {
-        let _ = self.paint_dirty(dst, fonts, vp, caret, dark, lang, None);
+        let _ = self.paint_dirty(dst, fonts, vp, caret, dark, reduced_motion, lang, None);
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_dirty(
         &self,
         dst: &mut Painter,
@@ -888,6 +891,7 @@ impl Client {
         vp: Rect,
         caret: bool,
         dark: bool,
+        reduced_motion: bool,
         lang: crate::i18n::Language,
         dirty_rows: Option<(u32, u32)>,
     ) -> (u32, u32) {
@@ -950,6 +954,7 @@ impl Client {
             view.h = vp.height.round().max(1.) as u32;
             view.caret = caret;
             view.dark = dark;
+            view.reduced_motion = reduced_motion;
             view.lang = lang;
         });
         if let Some(span) = self
@@ -991,8 +996,8 @@ impl Client {
             .as_ref()
             .map_or(CursorIcon::Default, |p| p.icon)
     }
-    pub(super) fn wheel(&self, rect: Rect, x: f32, y: f32, dx: f32, dy: f32) {
-        self.send(Input::Wheel(rect, x, y, dx, dy));
+    pub(super) fn wheel(&self, rect: Rect, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) {
+        self.send(Input::Wheel(rect, x, y, dx, dy, mods));
     }
     fn receive(&mut self, tab: &mut Tab) -> TabAction {
         #[cfg(windows)]
@@ -1220,6 +1225,7 @@ struct PaintSig {
     elem_scroll_hash: u64,
     caret: bool,
     dark: bool,
+    reduced_motion: bool,
 }
 
 fn paint_sig(tab: &Tab, view: View) -> PaintSig {
@@ -1244,6 +1250,7 @@ fn paint_sig(tab: &Tab, view: View) -> PaintSig {
         elem_scroll_hash: elem_hash,
         caret: view.caret && tab.interaction.focused.is_some(),
         dark: view.dark,
+        reduced_motion: view.reduced_motion,
     }
 }
 
@@ -1303,6 +1310,7 @@ impl Renderer {
         user_activated: bool,
     ) -> Self {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
+        tab.set_reduced_motion(initial.reduced_motion);
         tab.set_gpu_video_overlay_enabled(initial.gpu_video);
         Self {
             pipe,
@@ -1402,6 +1410,9 @@ impl Renderer {
             tab.set_page_activity(view.visible, view.focused);
             tab.set_gpu_video_overlay_enabled(view.gpu_video);
             self.store.settings.dark_mode = view.dark;
+            if tab.reduced_motion != view.reduced_motion {
+                tab.set_reduced_motion(view.reduced_motion);
+            }
             if self.store.settings.language != view.lang {
                 self.store.settings.language = view.lang;
                 tab.set_language(view.lang);
@@ -1444,7 +1455,9 @@ impl Renderer {
                     let (icon, hit) = tab.handle_mouse_move_with_hit(rect, x, y, m, &mut self.fonts);
                     pointer = Some(Cursor { x, y, icon, hit });
                 }
-                Input::Wheel(rect, x, y, dx, dy) => tab.scroll_at(rect, x, y, dx, dy),
+                Input::Wheel(rect, x, y, dx, dy, mods) => {
+                    tab.scroll_at_with_modifiers(rect, x, y, dx, dy, mods);
+                }
                 Input::Scroll(pos) => tab.set_scroll_position(pos),
                 Input::Leave => tab.leave_fullscreen(),
             }
@@ -1455,14 +1468,15 @@ impl Renderer {
         if has_scroll_input {
             self.last_scroll_input = Some(std::time::Instant::now());
         }
-        // While a wheel/scroll gesture is active, skip the heavy page JS tick so
-        // scroll frames are produced immediately; non-transient input commands
-        // (clicks, keys, navigation) still run the full tick.
+        // While a wheel/scroll gesture is active, run the lightweight scroll tick
+        // (CSS/WAAPI animations, budgeted rAF, IntersectionObserver/ResizeObserver,
+        // and playing media) while deferring heavy setTimeout/idle hydration work;
+        // non-transient input commands (clicks, keys, navigation) still run the full tick.
         let scroll_gesture = !has_task_input
             && (has_scroll_input
                 || self
                     .last_scroll_input
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(300)));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js
@@ -1790,6 +1804,7 @@ impl Tab {
             w: width.round().max(1.) as u32,
             h: height.round().max(1.) as u32,
             dark: shell.dark_mode,
+            reduced_motion: shell.reduced_motion,
             lang: shell.language,
             visible,
             focused: visible,
@@ -1916,6 +1931,7 @@ impl Tab {
                 vp,
                 caret,
                 self.dark_mode,
+                self.reduced_motion,
                 self.language,
                 dirty_rows,
             )
@@ -2053,10 +2069,18 @@ impl Tab {
         if let Some(c) = &self.worker {
             c.send(Input::Scroll(y));
         }
+        let old_y = self.scroll_y;
         self.scroll_y = y.clamp(0., self.max_scroll_y());
-        self.pointer.defer_retest(Duration::from_millis(120));
-        self.video_only_nodes.clear();
-        self.needs_repaint = true;
+        let moved = (self.scroll_y - old_y).abs() > 0.1;
+        if moved || self.worker.is_some() {
+            self.pointer.defer_retest(Duration::from_millis(120));
+            self.video_only_nodes.clear();
+            self.needs_repaint = true;
+        }
+        if moved && let Some(js) = &mut self.js {
+            js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
+            view::notify(js, None);
+        }
     }
     pub(crate) fn fullscreen_element(&self) -> Option<NodeId> {
         if let Some(c) = &self.worker {
@@ -2088,6 +2112,12 @@ impl Tab {
             c.configure(|v| v.dark = dark);
         }
         self.dark_mode = dark;
+    }
+    pub(crate) fn change_reduced_motion(&mut self, reduced: bool) {
+        if let Some(c) = &self.worker {
+            c.configure(|v| v.reduced_motion = reduced);
+        }
+        self.set_reduced_motion(reduced);
     }
     pub(crate) fn change_language(&mut self, lang: crate::i18n::Language) {
         if let Some(c) = &self.worker {
@@ -2345,12 +2375,13 @@ mod frame_present_tests {
             video_gaps: vec![(7, (1 << 40) | 10, (1 << 40) | 13)],
             view: View {
                 w: 640, h: 480, visible: true, focused: true,
-                dark: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
+                dark: false, reduced_motion: true, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
             },
         };
         let decoded = Work::decode(&work.encode().unwrap()).unwrap();
         assert_eq!(decoded.version, work.version);
         assert_eq!(decoded.video_gaps, work.video_gaps);
+        assert_eq!(decoded.view.reduced_motion, work.view.reduced_motion);
     }
 
     #[test]

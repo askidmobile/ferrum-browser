@@ -145,6 +145,7 @@ fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {
             .to_owned(),
             false,
         ),
+        (t.reduced_motion, s.reduced_motion.label(t).to_owned(), false),
     ] {
         result.push_str(&value(label, &display, ltr));
     }

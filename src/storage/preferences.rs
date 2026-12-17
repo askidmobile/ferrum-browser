@@ -1,6 +1,6 @@
 //! Only the window changes preferences. Old profiles keep their exact
 //! search template and can return to it after trying a built-in provider.
-use super::{BrowserSettings, sanitize_tsv};
+use super::{BrowserSettings, ReducedMotionPreference, sanitize_tsv};
 use crate::i18n::Language;
 use ferrum_net::Url;
 
@@ -72,6 +72,11 @@ impl BrowserSettings {
                         has_language = true;
                     }
                 }
+                "reduced_motion" => {
+                    if let Some(pref) = ReducedMotionPreference::from_setting(value) {
+                        settings.reduced_motion = pref;
+                    }
+                }
                 _ => {}
             }
         }
@@ -83,7 +88,7 @@ impl BrowserSettings {
 
     pub(super) fn serialize(&self) -> String {
         let mut rows = format!(
-            "dark_mode\t{}\nhome_url\t{}\nsearch_template\t{}\njs_enabled\t{}\ndefault_zoom\t{}\nshow_bookmark_bar\t{}\nlanguage\t{}\n",
+            "dark_mode\t{}\nhome_url\t{}\nsearch_template\t{}\njs_enabled\t{}\ndefault_zoom\t{}\nshow_bookmark_bar\t{}\nlanguage\t{}\nreduced_motion\t{}\n",
             self.dark_mode,
             sanitize_tsv(&self.home_url),
             sanitize_tsv(&self.search_template),
@@ -91,6 +96,7 @@ impl BrowserSettings {
             self.default_zoom,
             self.show_bookmark_bar,
             self.language.code(),
+            self.reduced_motion.as_str(),
         );
         if let Some(other) = &self.custom_search_template {
             rows.push_str(&format!(
@@ -178,12 +184,25 @@ mod tests {
         s.show_bookmark_bar = false;
         s.default_zoom = 1.25;
         s.language = Language::RoMd;
+        s.reduced_motion = ReducedMotionPreference::Reduce;
         let saved = parse(&s.serialize());
         assert!(!saved.dark_mode);
         assert!(!saved.show_bookmark_bar);
         assert!((saved.default_zoom - 1.25).abs() < f32::EPSILON);
         assert!(saved.js_enabled);
         assert_eq!(saved.language, Language::RoMd);
+        assert_eq!(saved.reduced_motion, ReducedMotionPreference::Reduce);
+
+        // Invalid reduced_motion values fall back to default Auto, and resolution works cleanly.
+        let invalid = parse("reduced_motion\tgarbage\n");
+        assert_eq!(invalid.reduced_motion, ReducedMotionPreference::Auto);
+        assert!(!ReducedMotionPreference::Auto.resolve(None));
+        assert!(!ReducedMotionPreference::Auto.resolve(Some(false)));
+        assert!(ReducedMotionPreference::Auto.resolve(Some(true)));
+        assert!(!ReducedMotionPreference::Off.resolve(Some(true)));
+        assert!(!ReducedMotionPreference::Off.resolve(Some(false)));
+        assert!(ReducedMotionPreference::Reduce.resolve(Some(false)));
+        assert!(ReducedMotionPreference::Reduce.resolve(None));
     }
 
     #[test]

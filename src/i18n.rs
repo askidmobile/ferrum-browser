@@ -516,6 +516,10 @@ define_strings! {
     theme_light,
     bookmark_bar,
     js_in_new_tabs,
+    reduced_motion,
+    reduced_motion_auto,
+    reduced_motion_off,
+    reduced_motion_reduce,
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize,

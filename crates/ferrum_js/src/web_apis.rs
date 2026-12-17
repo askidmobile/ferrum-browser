@@ -4801,7 +4801,10 @@ pub struct DomEventInit {
     pub offset_y: f32,
     pub button: i32,
     pub buttons: i32,
+    pub delta_x: f32,
     pub delta_y: f32,
+    pub delta_z: f32,
+    pub delta_mode: u32,
     pub key: String,
     pub code: String,
     pub key_code: u32,
@@ -4873,7 +4876,20 @@ pub fn dispatch_dom_event(
         }
         rt.set_prop_raw(ev_obj, "altitudeAngle", JsVal::Number(std::f64::consts::FRAC_PI_2));
     }
-    rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
+    if kind == "wheel" {
+        rt.set_prop_raw(ev_obj, "deltaX", JsVal::Number(init.delta_x as f64));
+        rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
+        rt.set_prop_raw(ev_obj, "deltaZ", JsVal::Number(init.delta_z as f64));
+        rt.set_prop_raw(ev_obj, "deltaMode", JsVal::Number(init.delta_mode as f64));
+        let wd_x = (-init.delta_x as f64 * 120.0 / 64.0).round();
+        let wd_y = (-init.delta_y as f64 * 120.0 / 64.0).round();
+        let wd = if wd_y != 0.0 { wd_y } else { wd_x };
+        rt.set_prop_raw(ev_obj, "wheelDeltaX", JsVal::Number(wd_x));
+        rt.set_prop_raw(ev_obj, "wheelDeltaY", JsVal::Number(wd_y));
+        rt.set_prop_raw(ev_obj, "wheelDelta", JsVal::Number(wd));
+    } else if init.delta_y != 0.0 {
+        rt.set_prop_raw(ev_obj, "deltaY", JsVal::Number(init.delta_y as f64));
+    }
     rt.set_prop_raw(ev_obj, "key", JsVal::str(&init.key));
     rt.set_prop_raw(ev_obj, "repeat", JsVal::Bool(init.repeat));
     rt.set_prop_raw(ev_obj, "isComposing", JsVal::Bool(false));

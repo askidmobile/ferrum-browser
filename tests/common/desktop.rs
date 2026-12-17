@@ -793,3 +793,145 @@ fn stop_loading_aborts_running_module_and_clears_loading_state_cleanly() {
     done.store(true, Ordering::Release);
     server.join().unwrap();
 }
+
+fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
+    use ferrum_browser::storage::ReducedMotionPreference;
+
+    let html = r#"<!doctype html><meta charset="utf-8"><title>init</title><style>
+        body { margin: 0; height: 2600px; }
+        #probe { width: 40px; height: 40px; }
+        @media (prefers-reduced-motion: reduce) { #probe { width: 120px; } }
+        #anim {
+            width: 40px; height: 40px; background: #e11d48;
+            animation: slide 1s linear infinite;
+        }
+        @keyframes slide {
+            from { transform: translateX(0px); }
+            to { transform: translateX(200px); }
+        }
+        #sentinel { position: absolute; top: 900px; left: 10px; width: 100px; height: 100px; }
+    </style><div id="probe"></div><div id="anim"></div><div id="sentinel"></div><script>
+        var changes = [];
+        var mq = matchMedia('(prefers-reduced-motion: reduce)');
+        var rafCount = 0;
+        var ioHits = 0;
+        var wheelCount = 0;
+        var modWheel = 0;
+        function updateTitle() {
+            document.title = 'rm=' + mq.matches
+                + '|w=' + document.getElementById('probe').offsetWidth
+                + '|ch=' + changes.join(',')
+                + '|raf=' + rafCount
+                + '|io=' + ioHits
+                + '|wh=' + wheelCount
+                + '|mw=' + modWheel
+                + '|sy=' + Math.round(window.scrollY);
+        }
+        mq.addEventListener('change', function(e) {
+            changes.push(String(e.matches));
+            updateTitle();
+        });
+        var io = new IntersectionObserver(function(entries) {
+            for (var i = 0; i < entries.length; i++) {
+                if (entries[i].isIntersecting) ioHits++;
+            }
+            updateTitle();
+        });
+        io.observe(document.getElementById('sentinel'));
+        window.addEventListener('wheel', function(e) {
+            if (e instanceof WheelEvent && (e.deltaX !== 0 || e.deltaY !== 0)) wheelCount++;
+            if (e instanceof WheelEvent && e.shiftKey && e.altKey && !e.ctrlKey) modWheel++;
+            updateTitle();
+        }, { passive: true });
+        function step() {
+            rafCount++;
+            updateTitle();
+            requestAnimationFrame(step);
+        }
+        requestAnimationFrame(step);
+        updateTitle();
+    </script>"#;
+
+    let mut d = Desktop::open(&data(html));
+    d.until(|a| a.cur_tab().title.starts_with("rm="));
+
+    // Switch browser reduced_motion setting to Reduce -> propagates via View IPC,
+    // fires matchMedia 'change', and restyles #probe from 40px to 120px.
+    d.app.set_reduced_motion(ReducedMotionPreference::Reduce);
+    d.until(|a| {
+        a.cur_tab().title.contains("rm=true|w=120|ch=true")
+            || a.cur_tab().title.starts_with("rm=true|w=120|")
+    });
+    assert!(
+        d.app.cur_tab().title.contains("rm=true|w=120|"),
+        "expected reduced_motion=true and width=120, got {}",
+        d.app.cur_tab().title
+    );
+
+    // Switch to Off -> fires change:false and restyles #probe back to 40px.
+    d.app.set_reduced_motion(ReducedMotionPreference::Off);
+    d.until(|a| a.cur_tab().title.contains("rm=false|w=40|") && a.cur_tab().title.contains("false"));
+
+    // Drive a continuous burst of wheel events (every 20ms for 220ms) so scroll_gesture
+    // stays continuously active; rAF must keep advancing and IntersectionObserver + wheel
+    // must trigger during the scroll gesture (NOT frozen for 300ms!).
+    let parse_field = |title: &str, key: &str| -> i64 {
+        title
+            .split('|')
+            .find_map(|p| p.strip_prefix(key))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(-1)
+    };
+    let raf_before = parse_field(&d.app.cur_tab().title, "raf=");
+    let vp = d.app.chrome_layout.webpage_viewport;
+    let cx = vp.x + 120.0;
+    let cy = vp.y + 120.0;
+    for _ in 0..14 {
+        d.event(WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: -1.5,
+            x: cx,
+            y: cy,
+            modifiers: Modifiers::default(),
+        });
+        for _ in 0..4 {
+            d.pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let title_during_scroll = d.app.cur_tab().title.clone();
+    let raf_during = parse_field(&title_during_scroll, "raf=");
+    let io_during = parse_field(&title_during_scroll, "io=");
+    let wh_during = parse_field(&title_during_scroll, "wh=");
+    let sy_during = parse_field(&title_during_scroll, "sy=");
+    assert!(
+        raf_during >= raf_before + 3,
+        "rAF froze during active wheel scroll gesture: before={raf_before}, during={raf_during}, title={title_during_scroll}"
+    );
+    assert!(
+        wh_during >= 1,
+        "WheelEvent did not fire across renderer: title={title_during_scroll}"
+    );
+    assert!(
+        sy_during > 200,
+        "Page did not scroll during wheel gesture: title={title_during_scroll}"
+    );
+    assert!(
+        io_during >= 1,
+        "IntersectionObserver did not fire during wheel scroll: title={title_during_scroll}"
+    );
+
+    // Verify Shift+Alt modifiers survive the worker/AppContainer Wheel IPC boundary.
+    d.event(WindowEvent::MouseWheel {
+        delta_x: 0.0,
+        delta_y: -1.0,
+        x: cx,
+        y: cy,
+        modifiers: Modifiers {
+            ctrl: false,
+            shift: true,
+            alt: true,
+        },
+    });
+    d.until(|a| parse_field(&a.cur_tab().title, "mw=") >= 1);
+}

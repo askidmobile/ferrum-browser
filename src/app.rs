@@ -76,6 +76,8 @@ pub struct BrowserApp {
     caret_epoch: Instant,
     last_caret_on: bool,
     last_focused_node: Option<ferrum_html::NodeId>,
+    last_effective_reduced_motion: bool,
+    last_reduced_motion_check: Option<Instant>,
 }
 
 impl BrowserApp {
@@ -118,6 +120,7 @@ impl BrowserApp {
         let ui_wake: Arc<OnceLock<WindowWaker>> = Arc::default();
         let vp_w = (width as f32 - crate::ui::scrollbar_gutter(&first_url)).max(200.0);
         let vp_h = (height as f32 - crate::ui::top_height(storage.settings.show_bookmark_bar)).max(200.0);
+        let effective_reduced_motion = storage.settings.effective_reduced_motion();
         let first_tab = if threaded {
             Tab::desktop(
                 1,
@@ -202,6 +205,8 @@ impl BrowserApp {
             caret_epoch: Instant::now(),
             last_caret_on: true,
             last_focused_node: None,
+            last_effective_reduced_motion: effective_reduced_motion,
+            last_reduced_motion_check: Some(Instant::now()),
         }
     }
 
@@ -496,6 +501,43 @@ impl BrowserApp {
         window.set_title(&self.window_title());
     }
 
+    pub fn set_reduced_motion(&mut self, pref: crate::storage::ReducedMotionPreference) {
+        self.storage.settings.reduced_motion = pref;
+        self.settings_saved = self.storage.save_settings();
+        let effective = self.storage.settings.effective_reduced_motion();
+        self.last_effective_reduced_motion = effective;
+        self.last_reduced_motion_check = Some(Instant::now());
+        for tab in &mut self.tabs {
+            tab.change_reduced_motion(effective);
+            if tab.url.scheme == "about" && tab.url.opaque.as_deref() == Some("settings") {
+                tab.reload(&mut self.storage);
+            }
+        }
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn sync_os_reduced_motion(&mut self) {
+        if self.storage.settings.reduced_motion != crate::storage::ReducedMotionPreference::Auto {
+            return;
+        }
+        if self
+            .last_reduced_motion_check
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_reduced_motion_check = Some(Instant::now());
+        let effective = self.storage.settings.effective_reduced_motion();
+        if effective != self.last_effective_reduced_motion {
+            self.last_effective_reduced_motion = effective;
+            for tab in &mut self.tabs {
+                tab.change_reduced_motion(effective);
+            }
+            self.needs_redraw = true;
+        }
+    }
+
     fn sync_active_viewport(&mut self) {
         if self.is_fullscreen() {
             return;
@@ -714,6 +756,7 @@ impl BrowserApp {
         self.reap_renderers();
         self.finish_cleanup(false);
         self.storage.merge_tab_updates();
+        self.sync_os_reduced_motion();
         self.sync_fullscreen(window);
         let gpu_capable = window.supports_gpu_video_overlay();
         if self.gpu_video_overlay != gpu_capable {
@@ -1096,7 +1139,7 @@ impl BrowserApp {
                     } else {
                         (delta_x * 48., -delta_y * 64.)
                     };
-                    self.cur_tab_mut().scroll_at(vp, x, y, dx, dy);
+                    self.cur_tab_mut().scroll_at_with_modifiers(vp, x, y, dx, dy, modifiers);
                 }
                 if !self.cur_tab().is_remote() || self.cur_tab().needs_repaint {
                     self.needs_redraw = true;

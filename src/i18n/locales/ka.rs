@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "ღია",
     bookmark_bar: "სანიშნეების პანელი",
     js_in_new_tabs: "JavaScript ახალ ჩანართებში",
+    reduced_motion: "მოძრაობის შემცირება",
+    reduced_motion_auto: "ავტო",
+    reduced_motion_off: "გამორთული",
+    reduced_motion_reduce: "შემცირება",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "ჩაკეცვა",

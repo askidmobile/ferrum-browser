@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Ανοιχτό",
     bookmark_bar: "Γραμμή σελιδοδεικτών",
     js_in_new_tabs: "JavaScript σε νέες καρτέλες",
+    reduced_motion: "Μείωση κίνησης",
+    reduced_motion_auto: "Αυτόματα",
+    reduced_motion_off: "Ανενεργό",
+    reduced_motion_reduce: "Μείωση",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Ελαχιστοποίηση",

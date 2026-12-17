@@ -968,6 +968,10 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
                     JsVal::str(rt.checked_text(&v)?.to_string())
                 } else if interface == "ErrorEvent" && matches!(k, "lineno" | "colno") {
                     JsVal::Number(JsVal::Number(rt.number_checked(&v)?).to_u32() as f64)
+                } else if interface == "WheelEvent" && matches!(k, "deltaX" | "deltaY" | "deltaZ") {
+                    JsVal::Number(rt.number_checked(&v)?)
+                } else if interface == "WheelEvent" && k == "deltaMode" {
+                    JsVal::Number(JsVal::Number(rt.number_checked(&v)?).to_u32() as f64)
                 } else {
                     v
                 };
@@ -1506,6 +1510,16 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if name == "MouseEvent" {
             rt.set_native_method(proto, "initMouseEvent", init_mouse_event);
         }
+        if name == "WheelEvent" {
+            for (key, n) in [
+                ("DOM_DELTA_PIXEL", 0.),
+                ("DOM_DELTA_LINE", 1.),
+                ("DOM_DELTA_PAGE", 2.),
+            ] {
+                rt.set_prop_raw(proto, key, JsVal::Number(n));
+                rt.set_prop_raw(ctor, key, JsVal::Number(n));
+            }
+        }
     }
     normalize_event_members(rt);
     if !rt.workers.dedicated() {
@@ -1928,6 +1942,91 @@ mod onerror_tests {
         assert_eq!(
             eval_str(&mut rt, "window.__count + ':' + window.__isSyntax"),
             "1:true"
+        );
+    }
+
+    #[test]
+    fn wheel_event_constructor_constants_and_dispatch_properties() {
+        let mut rt = runtime("<!doctype html><html><body><div id='box'></div></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const e = new WheelEvent('wheel', {
+                    deltaX: '12.5',
+                    deltaY: 64,
+                    deltaZ: 1,
+                    deltaMode: 1,
+                    clientX: 40,
+                    clientY: 50,
+                    bubbles: true,
+                    cancelable: true,
+                });
+                [
+                    e instanceof WheelEvent,
+                    e instanceof MouseEvent,
+                    WheelEvent.DOM_DELTA_PIXEL,
+                    WheelEvent.DOM_DELTA_LINE,
+                    WheelEvent.DOM_DELTA_PAGE,
+                    e.DOM_DELTA_PIXEL,
+                    e.deltaX,
+                    e.deltaY,
+                    e.deltaZ,
+                    e.deltaMode,
+                    e.clientX,
+                    e.clientY,
+                    e.bubbles,
+                    e.cancelable,
+                ].join('|');
+                "#,
+            ),
+            "true|true|0|1|2|0|12.5|64|1|1|40|50|true|true"
+        );
+
+        rt.eval_script(
+            r#"
+            window.__seen = null;
+            document.getElementById('box').addEventListener('wheel', ev => {
+                window.__seen = [
+                    ev instanceof WheelEvent,
+                    ev.type,
+                    ev.deltaX,
+                    ev.deltaY,
+                    ev.deltaZ,
+                    ev.deltaMode,
+                    ev.wheelDeltaY,
+                    ev.clientX,
+                    ev.clientY,
+                    ev.bubbles,
+                    ev.cancelable,
+                ].join('|');
+                ev.preventDefault();
+            });
+            "#,
+        )
+        .unwrap();
+
+        let box_id = rt.doc.get_element_by_id("box").unwrap();
+        let prevented = dispatch_dom_event(
+            &mut rt,
+            Some(box_id),
+            DomEventInit {
+                event_type: "wheel".into(),
+                client_x: 15.0,
+                client_y: 25.0,
+                delta_x: -16.0,
+                delta_y: 64.0,
+                delta_z: 0.0,
+                delta_mode: 0,
+                bubbles: true,
+                cancelable: true,
+                ..Default::default()
+            },
+        );
+        assert!(prevented);
+        assert_eq!(
+            eval_str(&mut rt, "window.__seen"),
+            "true|wheel|-16|64|0|0|-120|15|25|true|true"
         );
     }
 }

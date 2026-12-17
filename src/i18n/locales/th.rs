@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "สว่าง",
     bookmark_bar: "แถบบุ๊กมาร์ก",
     js_in_new_tabs: "เปิดใช้ JavaScript ในแท็บใหม่",
+    reduced_motion: "ลดการเคลื่อนไหว",
+    reduced_motion_auto: "อัตโนมัติ",
+    reduced_motion_off: "ปิด",
+    reduced_motion_reduce: "ลด",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "ย่อเล็กสุด",
