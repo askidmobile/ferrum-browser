@@ -58,10 +58,13 @@ pub struct BrowserApp {
     menu_keys: Vec<Key>,
     settings_saved: bool,
     pub devtools_tab: DevToolsTab,
+    pub devtools_console: crate::ui::console::DevToolsConsoleStore,
 
     pub mouse_pos: (f32, f32),
     pub dragging_scrollbar: Option<f32>,
+    pub dragging_console_scrollbar: Option<f32>,
     pub dragging_omnibox: bool,
+    pub dragging_repl: bool,
     pub should_quit: bool,
     pub needs_redraw: bool,
     gpu_video_overlay: bool,
@@ -182,9 +185,12 @@ impl BrowserApp {
             menu_keys: Vec::new(),
             settings_saved: true,
             devtools_tab: DevToolsTab::Elements,
+            devtools_console: crate::ui::console::DevToolsConsoleStore::default(),
             mouse_pos: (0.0, 0.0),
             dragging_scrollbar: None,
+            dragging_console_scrollbar: None,
             dragging_omnibox: false,
+            dragging_repl: false,
             should_quit: false,
             needs_redraw: true,
             gpu_video_overlay: false,
@@ -432,7 +438,9 @@ impl BrowserApp {
             self.needs_redraw = true;
             return;
         }
-        if let Some(handle) = self.tabs.remove(index).stop_renderer() {
+        let mut removed = self.tabs.remove(index);
+        self.devtools_console.remove(removed.id);
+        if let Some(handle) = removed.stop_renderer() {
             self.retiring.push(handle);
         }
         self.reap_renderers();
@@ -512,14 +520,134 @@ impl BrowserApp {
         let vp = self.chrome_layout.webpage_viewport;
         let dark = self.storage.settings.dark_mode;
         self.tabs[self.active_tab].set_viewport(vp.width, vp.height, dark);
+        self.sync_console_view();
     }
 
     fn toggle_devtools(&mut self) {
         self.show_devtools = !self.show_devtools;
-        if !self.show_devtools && self.focus == ActiveFocus::ConsoleRepl {
+        if !self.show_devtools
+            && matches!(
+                self.focus,
+                ActiveFocus::ConsoleRepl | ActiveFocus::ConsoleOutput
+            )
+        {
             self.focus = ActiveFocus::Page;
         }
         self.sync_active_viewport();
+        self.needs_redraw = true;
+    }
+
+    fn sync_console_view(&mut self) {
+        if !self.show_devtools || self.devtools_tab != DevToolsTab::Console {
+            return;
+        }
+        let tab = &self.tabs[self.active_tab];
+        let tab_id = tab.id;
+        let nav_gen = tab.nav_generation;
+        let info = tab.inspector(DevToolsTab::Console);
+        let viewport = self.chrome_layout.devtools_console_rect;
+        let view = self.devtools_console.get_or_default_mut(tab_id);
+        view.sync(nav_gen, &info.console, viewport, &mut self.fonts);
+        let track = self.chrome_layout.devtools_console_scrollbar_track;
+        self.chrome_layout.devtools_console_scrollbar_thumb = view
+            .scrollbar_thumb(track, viewport.height)
+            .unwrap_or_default();
+        let btns = crate::ui::console::toolbar_buttons(
+            self.chrome_layout.devtools_console_toolbar,
+            self.storage.settings.language,
+            &mut self.fonts,
+        );
+        self.chrome_layout.devtools_console_copy_btn = btns.copy_btn;
+        self.chrome_layout.devtools_console_copy_all_btn = btns.copy_all_btn;
+        self.chrome_layout.devtools_console_clear_btn = btns.clear_btn;
+    }
+
+    fn active_console_view(&self) -> Option<&crate::ui::console::ConsoleViewState> {
+        self.devtools_console.get(self.cur_tab().id)
+    }
+
+    fn copy_console_selection(&mut self) -> bool {
+        self.sync_console_view();
+        if let Some(text) = self
+            .devtools_console
+            .get(self.cur_tab().id)
+            .and_then(|v| v.selected_text())
+        {
+            Clipboard::set_text(&text);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn copy_console_all(&mut self) -> bool {
+        self.sync_console_view();
+        if let Some(text) = self
+            .devtools_console
+            .get(self.cur_tab().id)
+            .and_then(|v| v.all_text())
+        {
+            Clipboard::set_text(&text);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_console_view(&mut self) {
+        self.sync_console_view();
+        let tab = &self.tabs[self.active_tab];
+        let tab_id = tab.id;
+        let info = tab.inspector(DevToolsTab::Console);
+        let view = self.devtools_console.get_or_default_mut(tab_id);
+        view.clear(&info.console);
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn open_console_context_menu(&mut self, x: f32, y: f32) {
+        self.show_site_info = false;
+        self.sync_console_view();
+        let (has_sel, has_entries) = self
+            .active_console_view()
+            .map_or((false, false), |v| (v.has_selection(), v.has_entries()));
+        let s = self.storage.settings.language.strings();
+        let mut items: Vec<(String, ContextMenuAction)> = Vec::new();
+        if has_sel {
+            items.push((
+                s.devtools_console_copy.to_owned(),
+                ContextMenuAction::ConsoleCopySelection,
+            ));
+        }
+        if has_entries {
+            items.push((
+                s.devtools_console_select_all.to_owned(),
+                ContextMenuAction::ConsoleSelectAll,
+            ));
+            items.push((
+                s.devtools_console_copy_all.to_owned(),
+                ContextMenuAction::ConsoleCopyAll,
+            ));
+            items.push((
+                s.devtools_console_clear.to_owned(),
+                ContextMenuAction::ConsoleClear,
+            ));
+        }
+        if items.is_empty() {
+            return;
+        }
+        self.context_menu = Some(ContextMenu {
+            x,
+            y,
+            items,
+            page: None,
+            selected: None,
+            hints: Vec::new(),
+            scroll: 0,
+        });
+        self.chrome_layout.context_menu_rows.clear();
+        self.chrome_layout.context_menu_indices.clear();
+        self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -625,6 +753,8 @@ impl BrowserApp {
         if self.chrome_layout.webpage_viewport.contains(x,y)
             && !self.is_point_in_floating_ui(x,y)
             && self.dragging_scrollbar.is_none()
+            && self.dragging_console_scrollbar.is_none()
+            && self.active_console_view().is_none_or(|v| v.drag_mode.is_none())
             && let Some(cursor)=self.cur_tab().page_cursor(x,y) {
             window.set_cursor(cursor);
         }
@@ -649,7 +779,10 @@ impl BrowserApp {
             self.top_chrome_dirty = true;
             self.needs_redraw = true;
         }
-        let has_caret = self.focus != ActiveFocus::Page || cur_focused.is_some();
+        let has_caret = matches!(
+            self.focus,
+            ActiveFocus::Omnibox | ActiveFocus::FindBar | ActiveFocus::ConsoleRepl
+        ) || cur_focused.is_some();
         if has_caret {
             let caret_on = self.caret_is_visible();
             if caret_on != self.last_caret_on {
@@ -690,7 +823,13 @@ impl BrowserApp {
                     self.menu_keys.clear();
                     self.exit_fullscreen(window);
                     self.dragging_scrollbar = None;
+                    self.dragging_console_scrollbar = None;
                     self.dragging_omnibox = false;
+                    self.dragging_repl = false;
+                    let tab_id = self.cur_tab().id;
+                    if let Some(view) = self.devtools_console.get_mut(tab_id) {
+                        view.mouse_up();
+                    }
                 }
                 self.needs_redraw = true;
             }
@@ -719,6 +858,22 @@ impl BrowserApp {
                     return;
                 }
 
+                if let Some(grab_offset) = self.dragging_console_scrollbar {
+                    self.sync_console_view();
+                    let track = self.chrome_layout.devtools_console_scrollbar_track;
+                    let thumb_h = self.chrome_layout.devtools_console_scrollbar_thumb.height.max(24.0);
+                    let avail = (track.height - thumb_h).max(1.0);
+                    let frac = ((y - track.y - grab_offset) / avail).clamp(0.0, 1.0);
+                    let vp_h = self.chrome_layout.devtools_console_rect.height;
+                    let tab_id = self.cur_tab().id;
+                    self.devtools_console
+                        .get_or_default_mut(tab_id)
+                        .set_scroll_fraction(frac, vp_h);
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                    return;
+                }
+
                 if self.dragging_omnibox {
                     let ob = self.chrome_layout.omnibox_rect;
                     self.omnibox.set_cursor_from_x(
@@ -730,6 +885,40 @@ impl BrowserApp {
                     );
                     self.needs_redraw = true;
                     return;
+                }
+
+                if self.dragging_repl {
+                    let rr = self.chrome_layout.devtools_repl_rect;
+                    self.repl_input.set_cursor_from_x(
+                        x - (rr.x + 20.0),
+                        &mut self.fonts,
+                        crate::assets::FONT_UI,
+                        12.5,
+                        true,
+                    );
+                    self.needs_redraw = true;
+                    return;
+                }
+
+                if self.show_devtools
+                    && self.devtools_tab == DevToolsTab::Console
+                    && self
+                        .active_console_view()
+                        .is_some_and(|v| v.drag_mode.is_some())
+                {
+                    self.sync_console_view();
+                    let vp = self.chrome_layout.devtools_console_rect;
+                    let tab_id = self.cur_tab().id;
+                    if self
+                        .devtools_console
+                        .get_or_default_mut(tab_id)
+                        .mouse_drag(vp, x, y, &mut self.fonts)
+                    {
+                        window.set_cursor(CursorIcon::Text);
+                        self.top_chrome_dirty = true;
+                        self.needs_redraw = true;
+                        return;
+                    }
                 }
 
                 let cursor = self.compute_hover_cursor(x, y, modifiers);
@@ -782,7 +971,17 @@ impl BrowserApp {
             } => {
                 self.mouse_pos = (x, y);
                 self.dragging_scrollbar = None;
+                self.dragging_console_scrollbar = None;
                 self.dragging_omnibox = false;
+                self.dragging_repl = false;
+                let tab_id = self.cur_tab().id;
+                if let Some(view) = self.devtools_console.get_mut(tab_id)
+                    && view.drag_mode.is_some()
+                {
+                    view.mouse_up();
+                    self.top_chrome_dirty = true;
+                    self.needs_redraw = true;
+                }
                 if self.native_button == Some(button) {
                     self.native_button = None;
                     return;
@@ -841,6 +1040,25 @@ impl BrowserApp {
                 if self.is_point_in_floating_ui(x,y) {
                     return;
                 }
+                if self.show_devtools && self.chrome_layout.devtools_rect.contains(x, y) {
+                    if self.devtools_tab == DevToolsTab::Console
+                        && !modifiers.ctrl
+                        && delta_y != 0.0
+                    {
+                        self.sync_console_view();
+                        let vp_h = self.chrome_layout.devtools_console_rect.height;
+                        let tab_id = self.cur_tab().id;
+                        if self
+                            .devtools_console
+                            .get_or_default_mut(tab_id)
+                            .scroll_by(-delta_y * 48.0, vp_h)
+                        {
+                            self.top_chrome_dirty = true;
+                            self.needs_redraw = true;
+                        }
+                    }
+                    return;
+                }
                 if modifiers.ctrl {
                     let cur_z = self.cur_tab().zoom;
                     self.cur_tab_mut().set_zoom(cur_z + delta_y * 0.1);
@@ -890,6 +1108,7 @@ impl BrowserApp {
                         self.repl_input.insert_str(&ch.to_string());
                         self.needs_redraw = true;
                     }
+                    ActiveFocus::ConsoleOutput => {}
                     ActiveFocus::Page => {
                         if self.cur_tab_mut().handle_char_input(ch) {
                             self.needs_redraw = true;
@@ -957,11 +1176,44 @@ impl BrowserApp {
         {
             return CursorIcon::Text;
         }
-        if self.show_devtools
-            && self.devtools_tab == DevToolsTab::Console
-            && cl.devtools_repl_rect.contains(x, y)
-        {
-            return CursorIcon::Text;
+        if self.show_devtools && cl.devtools_rect.contains(x, y) {
+            if cl.devtools_tab_btns.iter().any(|r| r.contains(x, y)) {
+                return CursorIcon::Pointer;
+            }
+            if self.devtools_tab == DevToolsTab::Console {
+                if cl.devtools_repl_rect.contains(x, y) {
+                    return CursorIcon::Text;
+                }
+                if cl.devtools_console_copy_btn.contains(x, y) {
+                    return if self
+                        .active_console_view()
+                        .is_some_and(|v| v.has_selection())
+                    {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
+                }
+                if cl.devtools_console_copy_all_btn.contains(x, y)
+                    || cl.devtools_console_clear_btn.contains(x, y)
+                {
+                    return if self
+                        .active_console_view()
+                        .is_some_and(|v| v.has_entries())
+                    {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    };
+                }
+                if cl.devtools_console_scrollbar_track.contains(x, y) {
+                    return CursorIcon::Default;
+                }
+                if cl.devtools_console_rect.contains(x, y) {
+                    return CursorIcon::Text;
+                }
+            }
+            return CursorIcon::Default;
         }
         if y < cl.webpage_viewport.y || self.is_point_in_floating_ui(x, y) {
             if cl.new_tab_btn.contains(x, y)
@@ -1032,6 +1284,14 @@ impl BrowserApp {
         if button == MouseButton::Right
             && (!self.chrome_layout.webpage_viewport.contains(x, y) || self.is_point_in_floating_ui(x, y))
         {
+            if self.show_devtools
+                && self.devtools_tab == DevToolsTab::Console
+                && self.chrome_layout.devtools_console_rect.contains(x, y)
+            {
+                self.focus = ActiveFocus::ConsoleOutput;
+                self.open_console_context_menu(x, y);
+                return;
+            }
             self.open_context_menu(x, y, None);
             return;
         }
@@ -1267,20 +1527,89 @@ impl BrowserApp {
             {
                 if self.chrome_layout.devtools_tab_btns[i].contains(x, y) {
                     self.devtools_tab = kind;
-                    if kind!=DevToolsTab::Console && self.focus==ActiveFocus::ConsoleRepl {self.focus=ActiveFocus::Page;}
+                    if kind != DevToolsTab::Console
+                        && matches!(
+                            self.focus,
+                            ActiveFocus::ConsoleRepl | ActiveFocus::ConsoleOutput
+                        )
+                    {
+                        self.focus = ActiveFocus::Page;
+                    }
                     if kind == DevToolsTab::Console {
                         self.focus = ActiveFocus::ConsoleRepl;
+                        self.sync_console_view();
                     }
                     self.needs_redraw = true;
                     return;
                 }
             }
-            if self.devtools_tab == DevToolsTab::Console
-                && self.chrome_layout.devtools_repl_rect.contains(x, y)
-            {
-                self.focus = ActiveFocus::ConsoleRepl;
-                self.needs_redraw = true;
-                return;
+            if self.devtools_tab == DevToolsTab::Console {
+                self.sync_console_view();
+                if self.chrome_layout.devtools_console_copy_btn.contains(x, y) {
+                    self.copy_console_selection();
+                    self.needs_redraw = true;
+                    return;
+                }
+                if self
+                    .chrome_layout
+                    .devtools_console_copy_all_btn
+                    .contains(x, y)
+                {
+                    self.copy_console_all();
+                    self.needs_redraw = true;
+                    return;
+                }
+                if self.chrome_layout.devtools_console_clear_btn.contains(x, y) {
+                    self.clear_console_view();
+                    return;
+                }
+                if self
+                    .chrome_layout
+                    .devtools_console_scrollbar_track
+                    .contains(x, y)
+                {
+                    self.focus = ActiveFocus::ConsoleOutput;
+                    let thumb = self.chrome_layout.devtools_console_scrollbar_thumb;
+                    let track = self.chrome_layout.devtools_console_scrollbar_track;
+                    if thumb.height > 0.0 && thumb.contains(x, y) {
+                        self.dragging_console_scrollbar = Some(y - thumb.y);
+                    } else if thumb.height > 0.0 {
+                        let avail = (track.height - thumb.height).max(1.0);
+                        let frac = ((y - track.y - thumb.height * 0.5) / avail).clamp(0.0, 1.0);
+                        let vp_h = self.chrome_layout.devtools_console_rect.height;
+                        let tab_id = self.cur_tab().id;
+                        self.devtools_console
+                            .get_or_default_mut(tab_id)
+                            .set_scroll_fraction(frac, vp_h);
+                        self.dragging_console_scrollbar = Some(thumb.height * 0.5);
+                    }
+                    self.needs_redraw = true;
+                    return;
+                }
+                if self.chrome_layout.devtools_console_rect.contains(x, y) {
+                    self.focus = ActiveFocus::ConsoleOutput;
+                    let vp = self.chrome_layout.devtools_console_rect;
+                    let tab_id = self.cur_tab().id;
+                    self.devtools_console
+                        .get_or_default_mut(tab_id)
+                        .mouse_down(vp, x, y, mods.shift, &mut self.fonts);
+                    self.needs_redraw = true;
+                    return;
+                }
+                if self.chrome_layout.devtools_repl_rect.contains(x, y) {
+                    self.focus = ActiveFocus::ConsoleRepl;
+                    let rr = self.chrome_layout.devtools_repl_rect;
+                    self.repl_input.set_cursor_from_x(
+                        x - (rr.x + 20.0),
+                        &mut self.fonts,
+                        crate::assets::FONT_UI,
+                        12.5,
+                        mods.shift,
+                    );
+                    self.dragging_repl = true;
+                    self.needs_redraw = true;
+                    return;
+                }
             }
             return;
         }
@@ -1363,6 +1692,22 @@ impl BrowserApp {
             }
             ContextMenuAction::CopySelection => {
                 self.cur_tab_mut().copy_selected_text();
+            }
+            ContextMenuAction::ConsoleCopySelection => {
+                self.copy_console_selection();
+            }
+            ContextMenuAction::ConsoleCopyAll => {
+                self.copy_console_all();
+            }
+            ContextMenuAction::ConsoleSelectAll => {
+                self.sync_console_view();
+                let tab_id = self.cur_tab().id;
+                self.devtools_console
+                    .get_or_default_mut(tab_id)
+                    .select_all();
+            }
+            ContextMenuAction::ConsoleClear => {
+                self.clear_console_view();
             }
             ContextMenuAction::ViewSource => {
                 let cur = self.cur_tab().url.to_string();
@@ -1646,6 +1991,10 @@ impl BrowserApp {
                     let cmd = self.repl_input.text.trim().to_owned();
                     if !cmd.is_empty() {
                         self.repl_input.set_text("");
+                        let tab_id = self.cur_tab().id;
+                        self.devtools_console
+                            .get_or_default_mut(tab_id)
+                            .pinned_to_bottom = true;
                         self.cur_tab_mut().eval_console_repl(&cmd);
                         self.needs_redraw = true;
                     }
@@ -1654,12 +2003,113 @@ impl BrowserApp {
                     self.focus = ActiveFocus::Page;
                     self.needs_redraw = true;
                 }
+                Key::Char('c')
+                    if mods.ctrl
+                        && !mods.alt
+                        && self.repl_input.selection_range().is_none()
+                        && self
+                            .active_console_view()
+                            .is_some_and(|v| v.has_selection()) =>
+                {
+                    self.copy_console_selection();
+                }
                 _ => {
                     if self.repl_input.handle_key(key, mods) {
                         self.needs_redraw = true;
                     }
                 }
             },
+            ActiveFocus::ConsoleOutput => {
+                if mods.ctrl && !mods.alt {
+                    match key {
+                        Key::Char('c') => {
+                            self.copy_console_selection();
+                        }
+                        Key::Char('a') => {
+                            self.sync_console_view();
+                            let tab_id = self.cur_tab().id;
+                            if self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .select_all()
+                            {
+                                self.needs_redraw = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if !mods.alt {
+                    let vp_h = self.chrome_layout.devtools_console_rect.height;
+                    let tab_id = self.cur_tab().id;
+                    match key {
+                        Key::Escape => {
+                            if !self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .clear_selection()
+                            {
+                                self.focus = ActiveFocus::Page;
+                            }
+                            self.needs_redraw = true;
+                        }
+                        Key::Up => {
+                            self.sync_console_view();
+                            if self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_by(-34.0, vp_h)
+                            {
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Key::Down => {
+                            self.sync_console_view();
+                            if self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_by(34.0, vp_h)
+                            {
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Key::PageUp => {
+                            self.sync_console_view();
+                            if self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_by(-(vp_h * 0.85).max(34.0), vp_h)
+                            {
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Key::PageDown => {
+                            self.sync_console_view();
+                            if self
+                                .devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_by((vp_h * 0.85).max(34.0), vp_h)
+                            {
+                                self.needs_redraw = true;
+                            }
+                        }
+                        Key::Home => {
+                            self.sync_console_view();
+                            self.devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_to_top(vp_h);
+                            self.needs_redraw = true;
+                        }
+                        Key::End => {
+                            self.sync_console_view();
+                            self.devtools_console
+                                .get_or_default_mut(tab_id)
+                                .scroll_to_bottom(vp_h);
+                            self.needs_redraw = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             ActiveFocus::Page => {
                 if key == Key::Escape && self.cur_tab().is_loading() {
                     self.cur_tab_mut().stop_loading();
@@ -1736,6 +2186,7 @@ impl BrowserApp {
             self.context_menu.as_ref(),
             &mut self.fonts,
         ).for_page(&self.tabs[self.active_tab]);
+        self.sync_console_view();
 
         window.set_caption_drag_region(
             self.chrome_layout.caption_drag_x0,
@@ -1825,6 +2276,7 @@ impl BrowserApp {
                     panel: self.panel.as_ref(),
                     context_menu: self.context_menu.as_ref(),
                     devtools_tab: self.devtools_tab,
+                    console_view: self.devtools_console.get(self.tabs[self.active_tab].id),
                     mouse_pos: self.mouse_pos,
                     anim_phase,
                     caret_visible: caret_on,

@@ -7,6 +7,7 @@
 //! - Docked DevTools Inspector (`F12`: Live DOM Elements + Computed CSS, Interactive JS Console REPL, Network Monitor)
 
 pub(crate) mod address;
+pub mod console;
 mod menu;
 mod motion;
 mod network;
@@ -19,7 +20,6 @@ use crate::assets::FONT_UI;
 use crate::storage::BrowserStorage;
 use crate::tab::Tab;
 use ferrum_html::NodeId;
-use ferrum_js::LogLevel;
 use ferrum_layout::Rect;
 use ferrum_platform::{Clipboard, Key, Modifiers};
 use ferrum_render::{FontSystem, Painter};
@@ -70,6 +70,7 @@ pub enum ActiveFocus {
     Omnibox,
     FindBar,
     ConsoleRepl,
+    ConsoleOutput,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +392,10 @@ pub enum ContextMenuAction {
     OpenLinkNewTab(String),
     CopyLink(String),
     CopySelection,
+    ConsoleCopySelection,
+    ConsoleCopyAll,
+    ConsoleSelectAll,
+    ConsoleClear,
     ViewSource,
     InspectElement(Option<NodeId>),
 }
@@ -449,6 +454,13 @@ pub struct ChromeLayout {
     pub scrollbar_thumb: Rect,
     pub devtools_rect: Rect,
     pub devtools_tab_btns: [Rect; 3],
+    pub devtools_console_toolbar: Rect,
+    pub devtools_console_copy_btn: Rect,
+    pub devtools_console_copy_all_btn: Rect,
+    pub devtools_console_clear_btn: Rect,
+    pub devtools_console_rect: Rect,
+    pub devtools_console_scrollbar_track: Rect,
+    pub devtools_console_scrollbar_thumb: Rect,
     pub devtools_repl_rect: Rect,
     pub webpage_viewport: Rect,
 }
@@ -642,6 +654,26 @@ impl ChromeLayout {
                 width: dt_w - 16.0,
                 height: 28.0,
             };
+            cl.devtools_console_toolbar = Rect {
+                x: dx + 8.0,
+                y: content_y + 38.0,
+                width: (dt_w - 16.0).max(16.0),
+                height: console::TOOLBAR_H,
+            };
+            let console_y = cl.devtools_console_toolbar.bottom() + console::TOOLBAR_GAP;
+            let console_h = (cl.devtools_repl_rect.y - 8.0 - console_y).max(0.0);
+            cl.devtools_console_rect = Rect {
+                x: dx + 8.0,
+                y: console_y,
+                width: (dt_w - 16.0).max(16.0),
+                height: console_h,
+            };
+            cl.devtools_console_scrollbar_track = Rect {
+                x: cl.devtools_console_rect.right() - console::SCROLLBAR_W,
+                y: console_y + 1.0,
+                width: console::SCROLLBAR_W - 1.0,
+                height: (console_h - 2.0).max(0.0),
+            };
         }
 
         let page_area_w = (win_w - dt_w - SCROLLBAR_W).max(80.0);
@@ -708,6 +740,7 @@ pub struct ChromeRenderState<'a> {
     pub(crate) panel: Option<&'a site_info::Panel>,
     pub context_menu: Option<&'a ContextMenu>,
     pub devtools_tab: DevToolsTab,
+    pub console_view: Option<&'a console::ConsoleViewState>,
     pub mouse_pos: (f32, f32),
     pub anim_phase: f32,
     pub caret_visible: bool,
@@ -924,6 +957,7 @@ mod tests {
                 panel: None,
                 context_menu: None,
                 devtools_tab: DevToolsTab::Elements,
+                console_view: None,
                 mouse_pos: (0.0, 0.0),
                 anim_phase: 0.0,
                 caret_visible: false,
