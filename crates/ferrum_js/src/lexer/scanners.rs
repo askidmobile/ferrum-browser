@@ -240,7 +240,7 @@ mod tests {
     }
 
     fn expected_backend_for_len(len: usize) -> KernelBackend {
-        js_kernels::select_scanner_backend(len, js_kernels::has_avx2())
+        js_kernels::select_scanner_backend(len, js_kernels::has_simd_scanners())
     }
 
     fn check_all_five(
@@ -250,6 +250,7 @@ mod tests {
         offset: usize,
     ) {
         let mode = build_mode();
+        let hw_backend = active_backend();
         let expected_backend = expected_backend_for_len(slice.len());
 
         // 1. Whitespace scanner
@@ -258,7 +259,7 @@ mod tests {
         let (ws_direct, ws_backend) = match js_kernels::try_scan_whitespace_prefix(slice) {
             Some((n, nl)) => {
                 let (t, tnl) = scan_whitespace_scalar(&slice[n..]);
-                ((n + t, nl | tnl), KernelBackend::Avx2)
+                ((n + t, nl | tnl), hw_backend)
             }
             None => (scan_whitespace_scalar(slice), KernelBackend::Portable),
         };
@@ -282,7 +283,7 @@ mod tests {
         let id_ref = scan_ascii_ident_scalar(slice);
         let id_disp = scan_ascii_ident(slice);
         let (id_direct, id_backend) = match js_kernels::try_scan_ascii_ident_prefix(slice) {
-            Some(n) => (n + scan_ascii_ident_scalar(&slice[n..]), KernelBackend::Avx2),
+            Some(n) => (n + scan_ascii_ident_scalar(&slice[n..]), hw_backend),
             None => (scan_ascii_ident_scalar(slice), KernelBackend::Portable),
         };
         assert_eq!(
@@ -308,7 +309,7 @@ mod tests {
             let (s_direct, s_backend) = match js_kernels::try_scan_string_run_prefix(slice, quote) {
                 Some(n) => (
                     n + scan_string_run_scalar(&slice[n..], quote),
-                    KernelBackend::Avx2,
+                    hw_backend,
                 ),
                 None => (scan_string_run_scalar(slice, quote), KernelBackend::Portable),
             };
@@ -335,7 +336,7 @@ mod tests {
         let (c_direct, c_backend) = match js_kernels::try_scan_line_comment_prefix(slice) {
             Some(n) => (
                 n + scan_line_comment_scalar(&slice[n..]),
-                KernelBackend::Avx2,
+                hw_backend,
             ),
             None => (scan_line_comment_scalar(slice), KernelBackend::Portable),
         };
@@ -361,7 +362,7 @@ mod tests {
         let (t_direct, t_backend) = match js_kernels::try_scan_template_run_prefix(slice) {
             Some(n) => (
                 n + scan_template_run_scalar(&slice[n..]),
-                KernelBackend::Avx2,
+                hw_backend,
             ),
             None => (scan_template_run_scalar(slice), KernelBackend::Portable),
         };
@@ -391,7 +392,7 @@ mod tests {
         let (bc_direct, bc_backend) = match js_kernels::try_scan_block_comment_prefix(slice) {
             Some(n) => (
                 n + scan_block_comment_scalar(&slice[n..]),
-                KernelBackend::Avx2,
+                hw_backend,
             ),
             None => (scan_block_comment_scalar(slice), KernelBackend::Portable),
         };
@@ -435,6 +436,7 @@ mod tests {
         if cfg!(feature = "portable-kernels") {
             assert!(js_kernels::is_portable_mode());
             assert!(!js_kernels::has_avx2());
+            assert!(!js_kernels::has_neon());
             assert_eq!(active_backend(), KernelBackend::Portable);
             assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96), None);
             assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96), None);
@@ -442,22 +444,28 @@ mod tests {
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), None);
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), None);
             assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96), None);
-        } else if js_kernels::has_avx2() {
+        } else if js_kernels::has_simd_scanners() {
             assert!(!js_kernels::is_portable_mode());
-            assert_eq!(active_backend(), KernelBackend::Avx2);
+            let expected_hw = if js_kernels::has_avx2() {
+                KernelBackend::Avx2
+            } else {
+                KernelBackend::Neon
+            };
+            let min_len = js_kernels::scanner_simd_min_len();
+            assert_eq!(active_backend(), expected_hw);
             assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96), Some((96, false)));
             assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96), Some(96));
             assert_eq!(js_kernels::try_scan_string_run_prefix(&id96, b'"'), Some(96));
             assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), Some(96));
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), Some(96));
             assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96), Some(96));
-            // Short inputs (< 32) fall back to portable even with AVX2.
-            assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96[..31]), None);
-            assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96[..31]), None);
-            assert_eq!(js_kernels::try_scan_string_run_prefix(&id96[..31], b'"'), None);
-            assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96[..31]), None);
-            assert_eq!(js_kernels::try_scan_template_run_prefix(&id96[..31]), None);
-            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96[..31]), None);
+            // Short inputs (< min_len) fall back to portable even with hardware SIMD.
+            assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96[..min_len - 1]), None);
+            assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96[..min_len - 1]), None);
+            assert_eq!(js_kernels::try_scan_string_run_prefix(&id96[..min_len - 1], b'"'), None);
+            assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96[..min_len - 1]), None);
+            assert_eq!(js_kernels::try_scan_template_run_prefix(&id96[..min_len - 1]), None);
+            assert_eq!(js_kernels::try_scan_block_comment_prefix(&id96[..min_len - 1]), None);
         } else {
             assert_eq!(active_backend(), KernelBackend::Portable);
             assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96), None);

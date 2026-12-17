@@ -10,8 +10,18 @@
 #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
 mod asm_x64;
 
-/// Minimum remaining byte count required to engage 32-byte SIMD byte scanners.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    not(feature = "portable-js-kernels")
+))]
+mod neon_aarch64;
+
+/// Minimum remaining byte count required to engage 32-byte x86-64 AVX2 byte scanners.
 pub const SCANNER_SIMD_MIN_LEN: usize = 32;
+
+/// Minimum remaining byte count required to engage 16-byte AArch64 NEON byte scanners.
+pub const SCANNER_NEON_MIN_LEN: usize = 16;
 
 /// Execution backend selected for JS byte/JSON scanner kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,12 +32,76 @@ pub enum KernelBackend {
     Portable,
     /// Hand-written x86-64 AVX2 scanner kernel.
     Avx2,
+    /// Baseline AArch64 NEON (ARMv8.0-A AdvSIMD) 16-byte scanner kernel.
+    Neon,
 }
 
 /// Returns `true` when `ferrum_platform` was compiled with `portable-js-kernels`.
 #[inline]
 pub const fn is_portable_mode() -> bool {
     cfg!(feature = "portable-js-kernels")
+}
+
+/// Returns the minimum input byte length required for the compiled target's
+/// hardware SIMD byte scanners (`16` on little-endian AArch64 default builds,
+/// `32` on x86-64 default builds).
+#[inline]
+pub const fn scanner_simd_min_len() -> usize {
+    if cfg!(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    )) {
+        SCANNER_NEON_MIN_LEN
+    } else {
+        SCANNER_SIMD_MIN_LEN
+    }
+}
+
+/// Models the little-endian AArch64 NEON 4-bit-per-lane narrowing reduction
+/// `vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(mask), 4)), 0)`
+/// where each byte in `lanes` is either `0x00` or `0xFF`.
+///
+/// Lane `k` (`0..16`) maps to nibble `k` (bits `4*k .. 4*k + 4`) of the
+/// returned `u64`: `0xF` if `lanes[k] == 0xFF`, `0x0` if `lanes[k] == 0x00`.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn pack_lanes_to_nibble_mask_model(lanes: [u8; 16]) -> u64 {
+    let mut out = 0u64;
+    let mut pair = 0usize;
+    while pair < 8 {
+        let lo = lanes[pair * 2] as u16;
+        let hi = lanes[pair * 2 + 1] as u16;
+        let u16_lane = lo | (hi << 8);
+        let narrowed_byte = (u16_lane >> 4) as u8;
+        out |= (narrowed_byte as u64) << (pair * 8);
+        pair += 1;
+    }
+    out
+}
+
+/// Decodes the lowest matching lane index (`0..16`) from a 4-bit-per-lane NEON
+/// nibble mask produced by `vshrn_n_u16(..., 4)`, or `None` when no lane matched.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn first_lane_from_neon_nibble_mask(nibble_mask: u64) -> Option<usize> {
+    if nibble_mask == 0 {
+        None
+    } else {
+        Some((nibble_mask.trailing_zeros() >> 2) as usize)
+    }
+}
+
+/// Returns a 64-bit mask covering nibbles strictly before `lane` (`0..lane`),
+/// used by `scan_ws_neon` to detect `\n`/`\r` strictly before the first stop byte.
+#[allow(dead_code)]
+#[inline]
+pub(crate) const fn nibble_mask_before_lane(lane: usize) -> u64 {
+    if lane >= 16 {
+        u64::MAX
+    } else {
+        (1u64 << ((lane as u32) << 2)) - 1
+    }
 }
 
 /// Cached AVX2 support probe: 0 = uninitialized, 1 = no AVX2, 2 = AVX2 available.
@@ -57,57 +131,115 @@ pub fn has_avx2() -> bool {
     }
 }
 
-/// Pure dispatch selector given an input byte length and a CPU AVX2 capability
-/// flag. Exposed so tests can deterministically exercise both positive and
-/// negative capability branches without ever forging hardware feature flags.
+/// Returns `true` when baseline AArch64 NEON JS kernels are enabled at compile
+/// time (`target_arch = "aarch64"`, `target_endian = "little"`, and
+/// `not(feature = "portable-js-kernels")`). Baseline AdvSIMD (NEON) is
+/// mandatory across Windows ARM64, Linux ARM64, and macOS Apple Silicon.
 #[inline]
-pub const fn select_scanner_backend(len: usize, avx2_available: bool) -> KernelBackend {
+pub const fn has_neon() -> bool {
+    cfg!(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))
+}
+
+/// Returns `true` when any hardware SIMD JS scanner backend (AVX2 or baseline
+/// NEON) is compiled in and available on the current host.
+#[inline]
+pub fn has_simd_scanners() -> bool {
+    has_avx2() || has_neon()
+}
+
+/// Pure dispatch selector given an input byte length and a hardware SIMD
+/// capability flag. Exposed so tests can deterministically exercise both
+/// positive and negative capability branches without forging hardware flags.
+#[inline]
+pub const fn select_scanner_backend(len: usize, simd_available: bool) -> KernelBackend {
     if cfg!(all(
         target_arch = "x86_64",
         not(feature = "portable-js-kernels")
-    )) && avx2_available
+    )) && simd_available
         && len >= SCANNER_SIMD_MIN_LEN
     {
         KernelBackend::Avx2
+    } else if cfg!(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    )) && simd_available
+        && len >= SCANNER_NEON_MIN_LEN
+    {
+        KernelBackend::Neon
     } else {
         KernelBackend::Portable
     }
 }
 
 /// Returns the scanner backend currently selected for inputs of at least
-/// [`SCANNER_SIMD_MIN_LEN`] bytes on this target, feature set, and host CPU.
+/// [`scanner_simd_min_len()`] bytes on this target, feature set, and host CPU.
 #[inline]
 pub fn active_scanner_backend() -> KernelBackend {
-    select_scanner_backend(SCANNER_SIMD_MIN_LEN, has_avx2())
+    select_scanner_backend(scanner_simd_min_len(), has_simd_scanners())
 }
 
 #[inline]
 fn try_scan_whitespace_prefix_with_cap(
     bytes: &[u8],
-    avx2_available: bool,
+    simd_available: bool,
 ) -> Option<(usize, bool)> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
         // SAFETY: `select_scanner_backend` returned `Avx2`, which guarantees
-        // `avx2_available` is true and `bytes.len() >= SCANNER_SIMD_MIN_LEN`.
-        // Callers of this private helper pass `has_avx2()` or `false`.
+        // `simd_available` is true and `bytes.len() >= SCANNER_SIMD_MIN_LEN`.
+        // Callers of this private helper pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_whitespace_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_ws_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
 #[inline]
-fn try_scan_ascii_ident_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+fn try_scan_ascii_ident_prefix_with_cap(bytes: &[u8], simd_available: bool) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_ascii_ident_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_ident_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
@@ -115,68 +247,143 @@ fn try_scan_ascii_ident_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> O
 fn try_scan_string_run_prefix_with_cap(
     bytes: &[u8],
     quote: u8,
-    avx2_available: bool,
+    simd_available: bool,
 ) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_string_run_avx2_asm(bytes, quote) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, quote, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_string_neon(bytes, quote));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, quote, simd_available);
     None
 }
 
 #[inline]
-fn try_scan_line_comment_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+fn try_scan_line_comment_prefix_with_cap(bytes: &[u8], simd_available: bool) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_line_comment_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_line_comment_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
 #[inline]
-fn try_scan_template_run_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+fn try_scan_template_run_prefix_with_cap(bytes: &[u8], simd_available: bool) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_template_run_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_template_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
 #[inline]
-fn try_scan_block_comment_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+fn try_scan_block_comment_prefix_with_cap(bytes: &[u8], simd_available: bool) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_block_comment_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_block_comment_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
 #[inline]
-fn try_scan_json_ws_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Option<usize> {
+fn try_scan_json_ws_prefix_with_cap(bytes: &[u8], simd_available: bool) -> Option<usize> {
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(bytes.len(), avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and length >= 32;
-        // callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and length >= 32;
+        // callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_json_ws_avx2_asm(bytes) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(bytes.len(), simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_json_ws_neon(bytes));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, simd_available);
     None
 }
 
@@ -184,17 +391,32 @@ fn try_scan_json_ws_prefix_with_cap(bytes: &[u8], avx2_available: bool) -> Optio
 fn try_scan_json_string_with_cap(
     bytes: &[u8],
     start: usize,
-    avx2_available: bool,
+    simd_available: bool,
 ) -> Option<usize> {
     let remaining = bytes.len().saturating_sub(start);
     #[cfg(all(target_arch = "x86_64", not(feature = "portable-js-kernels")))]
-    if select_scanner_backend(remaining, avx2_available) == KernelBackend::Avx2 {
-        // SAFETY: `select_scanner_backend` verified `avx2_available` and
-        // `remaining >= 32` (so `start < bytes.len()`); callers pass `has_avx2()` or `false`.
+    if select_scanner_backend(remaining, simd_available) == KernelBackend::Avx2 {
+        // SAFETY: `select_scanner_backend` verified `simd_available` and
+        // `remaining >= 32` (so `start < bytes.len()`); callers pass `has_simd_scanners()` or `false`.
         return Some(unsafe { asm_x64::scan_json_string_avx2(bytes, start) });
     }
-    #[cfg(not(all(target_arch = "x86_64", not(feature = "portable-js-kernels"))))]
-    let _ = (bytes, remaining, avx2_available);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    if select_scanner_backend(remaining, simd_available) == KernelBackend::Neon {
+        return Some(neon_aarch64::scan_json_string_neon(bytes, start));
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", not(feature = "portable-js-kernels")),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(feature = "portable-js-kernels")
+        )
+    )))]
+    let _ = (bytes, remaining, simd_available);
     None
 }
 
@@ -204,92 +426,92 @@ fn try_scan_json_string_with_cap(
 ///
 /// **Prefix contract:** Returns `Some((consumed, saw_nl))` when the hardware kernel
 /// executed (`consumed <= bytes.len()`). The hardware kernel only inspects whole
-/// 32-byte blocks (`bytes[..bytes.len() & !31]`); the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback and combine `saw_nl | tail_nl`.
-/// Returns `None` when hardware acceleration is disabled, unsupported, or
-/// `bytes.len() < SCANNER_SIMD_MIN_LEN`.
+/// SIMD blocks (`32B` on x86-64 AVX2, `16B` on AArch64 NEON); the caller **must**
+/// finish `&bytes[consumed..]` with its portable scalar fallback and combine
+/// `saw_nl | tail_nl`. Returns `None` when hardware acceleration is disabled,
+/// unsupported, or `bytes.len() < scanner_simd_min_len()`.
 #[inline]
 pub fn try_scan_whitespace_prefix(bytes: &[u8]) -> Option<(usize, bool)> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_whitespace_prefix_with_cap(bytes, has_avx2())
+    try_scan_whitespace_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for ASCII identifier continuation bytes
 /// (`[A-Za-z0-9_$]`).
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
-/// hardware acceleration is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback. Returns `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_ascii_ident_prefix(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_ascii_ident_prefix_with_cap(bytes, has_avx2())
+    try_scan_ascii_ident_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for JS string-literal runs stopping at
 /// `quote`, `'\\'`, `'\n'`, or `'\r'`.
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
-/// hardware acceleration is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback. Returns `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_string_run_prefix(bytes: &[u8], quote: u8) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_string_run_prefix_with_cap(bytes, quote, has_avx2())
+    try_scan_string_run_prefix_with_cap(bytes, quote, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for single-line JS comments stopping at
 /// `\n`, `\r`, or `0xE2` (UTF-8 lead byte of U+2028/U+2029).
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
-/// hardware acceleration is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback. Returns `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_line_comment_prefix(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_line_comment_prefix_with_cap(bytes, has_avx2())
+    try_scan_line_comment_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for JS template literal text stopping at
 /// `` ` ``, `'\\'`, `'$'`, or `'\r'`.
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
-/// hardware acceleration is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback. Returns `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_template_run_prefix(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_template_run_prefix_with_cap(bytes, has_avx2())
+    try_scan_template_run_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for JS block comments (`/* ... */`)
 /// stopping at `'*'`, `'\n'`, `'\r'`, or `0xE2` (UTF-8 lead byte of U+2028/U+2029).
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback and check `*/` and
-/// U+2028/U+2029 across block boundaries. Returns `None` when hardware acceleration
-/// is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback and check `*/` and U+2028/U+2029 across block boundaries. Returns
+/// `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_block_comment_prefix(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_block_comment_prefix_with_cap(bytes, has_avx2())
+    try_scan_block_comment_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated prefix scanner for strict JSON whitespace: skips ONLY
@@ -297,32 +519,32 @@ pub fn try_scan_block_comment_prefix(bytes: &[u8]) -> Option<usize> {
 /// Never treats JS VT (`0x0B`) or FF (`0x0C`) as whitespace.
 ///
 /// **Prefix contract:** Returns `Some(consumed)` (`consumed <= bytes.len()`) when
-/// the hardware kernel executed on whole 32-byte blocks; the caller **must** finish
-/// `&bytes[consumed..]` with its portable scalar fallback. Returns `None` when
-/// hardware acceleration is not selected.
+/// the hardware kernel executed on whole SIMD blocks (`32B` AVX2 / `16B` NEON);
+/// the caller **must** finish `&bytes[consumed..]` with its portable scalar
+/// fallback. Returns `None` when hardware acceleration is not selected.
 #[inline]
 pub fn try_scan_json_ws_prefix(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < SCANNER_SIMD_MIN_LEN {
+    if bytes.len() < scanner_simd_min_len() {
         return None;
     }
-    try_scan_json_ws_prefix_with_cap(bytes, has_avx2())
+    try_scan_json_ws_prefix_with_cap(bytes, has_simd_scanners())
 }
 
 /// Hardware-accelerated full scanner for JSON strings: scans `bytes[start..]`
 /// until the first `"`, `\`, or ASCII control byte (`< 0x20`).
 ///
 /// **Full-result contract:** Unlike the prefix-only lexer scanners, when this
-/// function returns `Some(abs_index)` it has already scanned both the 32-byte
-/// vector blocks and the remaining scalar tail, returning the final absolute
-/// byte offset in `start..=bytes.len()`. Returns `None` when hardware
-/// acceleration is disabled, unsupported, `start > bytes.len()`, or
-/// `bytes.len() - start < SCANNER_SIMD_MIN_LEN`.
+/// function returns `Some(abs_index)` it has already scanned both the SIMD
+/// vector blocks (`32B` AVX2 / `16B` NEON) and the remaining scalar tail,
+/// returning the final absolute byte offset in `start..=bytes.len()`. Returns
+/// `None` when hardware acceleration is disabled, unsupported, `start > bytes.len()`,
+/// or `bytes.len() - start < scanner_simd_min_len()`.
 #[inline]
 pub fn try_scan_json_string(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.len().saturating_sub(start) < SCANNER_SIMD_MIN_LEN {
+    if bytes.len().saturating_sub(start) < scanner_simd_min_len() {
         return None;
     }
-    try_scan_json_string_with_cap(bytes, start, has_avx2())
+    try_scan_json_string_with_cap(bytes, start, has_simd_scanners())
 }
 
 #[cfg(test)]
@@ -400,18 +622,94 @@ mod tests {
     }
 
     #[test]
+    fn neon_nibble_mask_lane_mapping_is_exact_for_all_65536_patterns_and_before_masks() {
+        // Exhaustively verify ALL 2^16 = 65,536 possible 16-lane boolean masks
+        // (`0x00` / `0xFF` per lane) against the little-endian `vshrn_n_u16(..., 4)`
+        // nibble-packing model (§4.7 lane-to-bit-position proof, executed on host).
+        assert_eq!(pack_lanes_to_nibble_mask_model([0x00; 16]), 0u64);
+        assert_eq!(first_lane_from_neon_nibble_mask(0u64), None);
+        assert_eq!(pack_lanes_to_nibble_mask_model([0xFF; 16]), u64::MAX);
+        assert_eq!(first_lane_from_neon_nibble_mask(u64::MAX), Some(0));
+
+        // Explicit single-lane check for every lane 0..16: exact bit position 4*k..4*k+4.
+        for k in 0..16usize {
+            let mut lanes = [0u8; 16];
+            lanes[k] = 0xFF;
+            let mask = pack_lanes_to_nibble_mask_model(lanes);
+            assert_eq!(
+                mask,
+                0xFu64 << (k * 4),
+                "single lane k={k} must map to exact nibble {k}"
+            );
+            assert_eq!(
+                first_lane_from_neon_nibble_mask(mask),
+                Some(k),
+                "single lane k={k} must decode to exact index {k}"
+            );
+        }
+
+        // Exhaustive check across all 65,536 16-lane combinations.
+        for bits16 in 0u32..65_536 {
+            let mut lanes = [0u8; 16];
+            let mut expected = None;
+            for k in 0..16usize {
+                if (bits16 & (1u32 << k)) != 0 {
+                    lanes[k] = 0xFF;
+                    if expected.is_none() {
+                        expected = Some(k);
+                    }
+                }
+            }
+            let nibble_mask = pack_lanes_to_nibble_mask_model(lanes);
+            assert_eq!(
+                first_lane_from_neon_nibble_mask(nibble_mask),
+                expected,
+                "lane-mask decode mismatch for pattern {bits16:#06x} (nibble_mask={nibble_mask:#018x})"
+            );
+        }
+
+        // Exhaustive `nibble_mask_before_lane` proof for `scan_ws_neon`:
+        // newline at `nl_lane` must be counted iff `nl_lane < stop_lane`.
+        for stop_lane in 0..=16usize {
+            let before = nibble_mask_before_lane(stop_lane);
+            for nl_lane in 0..16usize {
+                let mut nl_lanes = [0u8; 16];
+                nl_lanes[nl_lane] = 0xFF;
+                let nl_mask = pack_lanes_to_nibble_mask_model(nl_lanes);
+                let detected = (nl_mask & before) != 0;
+                assert_eq!(
+                    detected,
+                    nl_lane < stop_lane,
+                    "before-lane mask mismatch stop_lane={stop_lane} nl_lane={nl_lane}"
+                );
+            }
+            // Multiple newlines strictly after stop_lane must never leak.
+            let mut after_lanes = [0u8; 16];
+            for lane in after_lanes.iter_mut().skip(stop_lane) {
+                *lane = 0xFF;
+            }
+            assert_eq!(
+                pack_lanes_to_nibble_mask_model(after_lanes) & before,
+                0,
+                "newlines at/after stop_lane={stop_lane} must not leak"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_selection_covers_portable_short_and_negative_avx2_branches() {
         assert_eq!(is_portable_mode(), cfg!(feature = "portable-js-kernels"));
 
         let buf96 = [b'a'; 96];
         let ws96 = [b' '; 96];
+        let min_len = scanner_simd_min_len();
 
-        // Negative capability branch (without forging AVX2=true): must ALWAYS choose Portable.
+        // Negative capability branch (without forging hardware SIMD): must ALWAYS choose Portable.
         for len in [0usize, 1, 15, 16, 31, 32, 33, 63, 64, 96] {
             assert_eq!(
                 select_scanner_backend(len, false),
                 KernelBackend::Portable,
-                "avx2_available=false must always select Portable (len={len})"
+                "simd_available=false must always select Portable (len={len})"
             );
         }
         assert_eq!(try_scan_whitespace_prefix_with_cap(&ws96, false), None);
@@ -426,12 +724,12 @@ mod tests {
         assert_eq!(try_scan_json_ws_prefix_with_cap(&ws96, false), None);
         assert_eq!(try_scan_json_string_with_cap(&buf96, 0, false), None);
 
-        // Short inputs (< 32 bytes) must always select Portable even on AVX2 hosts.
-        for len in 0..SCANNER_SIMD_MIN_LEN {
+        // Short inputs (< scanner_simd_min_len()) must always select Portable even on SIMD hosts.
+        for len in 0..min_len {
             assert_eq!(
-                select_scanner_backend(len, has_avx2()),
+                select_scanner_backend(len, has_simd_scanners()),
                 KernelBackend::Portable,
-                "len={len} < 32 must select Portable"
+                "len={len} < {min_len} must select Portable"
             );
             assert_eq!(try_scan_whitespace_prefix(&ws96[..len]), None);
             assert_eq!(try_scan_ascii_ident_prefix(&buf96[..len]), None);
@@ -442,13 +740,15 @@ mod tests {
             assert_eq!(try_scan_json_ws_prefix(&ws96[..len]), None);
             assert_eq!(try_scan_json_string(&buf96[..len], 0), None);
         }
-        // JSON with start == len or start > len or remaining < 32 must return None.
+        // JSON with start == len or start > len or remaining < min_len must return None.
         assert_eq!(try_scan_json_string(&buf96, 96), None);
         assert_eq!(try_scan_json_string(&buf96, 97), None);
-        assert_eq!(try_scan_json_string(&buf96, 65), None);
+        assert_eq!(try_scan_json_string(&buf96, 96 - (min_len - 1)), None);
 
         if cfg!(feature = "portable-js-kernels") {
             assert!(!has_avx2());
+            assert!(!has_neon());
+            assert!(!has_simd_scanners());
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);
             assert_eq!(select_scanner_backend(96, true), KernelBackend::Portable);
             assert_eq!(try_scan_whitespace_prefix(&ws96), None);
@@ -471,6 +771,18 @@ mod tests {
             assert_eq!(try_scan_json_ws_prefix(&ws96), Some(96));
             assert_eq!(try_scan_json_string(&buf96, 0), Some(96));
             assert_eq!(try_scan_json_string(&buf96, 64), Some(96));
+        } else if has_neon() {
+            assert_eq!(active_scanner_backend(), KernelBackend::Neon);
+            assert_eq!(select_scanner_backend(16, true), KernelBackend::Neon);
+            assert_eq!(try_scan_whitespace_prefix(&ws96), Some((96, false)));
+            assert_eq!(try_scan_ascii_ident_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_string_run_prefix(&buf96, b'"'), Some(96));
+            assert_eq!(try_scan_line_comment_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_template_run_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_block_comment_prefix(&buf96), Some(96));
+            assert_eq!(try_scan_json_ws_prefix(&ws96), Some(96));
+            assert_eq!(try_scan_json_string(&buf96, 0), Some(96));
+            assert_eq!(try_scan_json_string(&buf96, 80), Some(96));
         } else {
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);
         }
@@ -489,6 +801,7 @@ mod tests {
             seed
         };
 
+        let hw_backend = active_scanner_backend();
         let mut backing = vec![0u8; 32 + 128 + 32];
         for case_idx in 0..512usize {
             let offset = (next_u64() as usize) % 32;
@@ -511,12 +824,12 @@ mod tests {
                 };
             }
             let slice = &backing[offset..offset + len];
-            let expected_backend = select_scanner_backend(slice.len(), has_avx2());
+            let expected_backend = select_scanner_backend(slice.len(), has_simd_scanners());
 
             let (ws_res, ws_be) = match try_scan_whitespace_prefix(slice) {
                 Some((n, nl)) => {
                     let (t, tnl) = ref_whitespace(&slice[n..]);
-                    ((n + t, nl | tnl), KernelBackend::Avx2)
+                    ((n + t, nl | tnl), hw_backend)
                 }
                 None => (ref_whitespace(slice), KernelBackend::Portable),
             };
@@ -524,7 +837,7 @@ mod tests {
             assert_eq!(ws_res, ref_whitespace(slice), "ws result case={case_idx}");
 
             let (id_res, id_be) = match try_scan_ascii_ident_prefix(slice) {
-                Some(n) => (n + ref_ident(&slice[n..]), KernelBackend::Avx2),
+                Some(n) => (n + ref_ident(&slice[n..]), hw_backend),
                 None => (ref_ident(slice), KernelBackend::Portable),
             };
             assert_eq!(id_be, expected_backend, "ident backend case={case_idx}");
@@ -532,7 +845,7 @@ mod tests {
 
             for quote in [b'\'', b'"'] {
                 let (s_res, s_be) = match try_scan_string_run_prefix(slice, quote) {
-                    Some(n) => (n + ref_string(&slice[n..], quote), KernelBackend::Avx2),
+                    Some(n) => (n + ref_string(&slice[n..], quote), hw_backend),
                     None => (ref_string(slice, quote), KernelBackend::Portable),
                 };
                 assert_eq!(s_be, expected_backend, "string backend case={case_idx}");
@@ -544,21 +857,21 @@ mod tests {
             }
 
             let (c_res, c_be) = match try_scan_line_comment_prefix(slice) {
-                Some(n) => (n + ref_line_comment(&slice[n..]), KernelBackend::Avx2),
+                Some(n) => (n + ref_line_comment(&slice[n..]), hw_backend),
                 None => (ref_line_comment(slice), KernelBackend::Portable),
             };
             assert_eq!(c_be, expected_backend, "comment backend case={case_idx}");
             assert_eq!(c_res, ref_line_comment(slice), "comment result case={case_idx}");
 
             let (t_res, t_be) = match try_scan_template_run_prefix(slice) {
-                Some(n) => (n + ref_template(&slice[n..]), KernelBackend::Avx2),
+                Some(n) => (n + ref_template(&slice[n..]), hw_backend),
                 None => (ref_template(slice), KernelBackend::Portable),
             };
             assert_eq!(t_be, expected_backend, "template backend case={case_idx}");
             assert_eq!(t_res, ref_template(slice), "template result case={case_idx}");
 
             let (bc_res, bc_be) = match try_scan_block_comment_prefix(slice) {
-                Some(n) => (n + ref_block_comment(&slice[n..]), KernelBackend::Avx2),
+                Some(n) => (n + ref_block_comment(&slice[n..]), hw_backend),
                 None => (ref_block_comment(slice), KernelBackend::Portable),
             };
             assert_eq!(bc_be, expected_backend, "block_comment backend case={case_idx}");
@@ -569,7 +882,7 @@ mod tests {
             );
 
             let (jw_res, jw_be) = match try_scan_json_ws_prefix(slice) {
-                Some(n) => (n + ref_json_ws(&slice[n..]), KernelBackend::Avx2),
+                Some(n) => (n + ref_json_ws(&slice[n..]), hw_backend),
                 None => (ref_json_ws(slice), KernelBackend::Portable),
             };
             assert_eq!(jw_be, expected_backend, "json_ws backend case={case_idx}");
@@ -581,9 +894,9 @@ mod tests {
                 (next_u64() as usize) % (slice.len() + 2)
             };
             let j_expected_be =
-                select_scanner_backend(slice.len().saturating_sub(start), has_avx2());
+                select_scanner_backend(slice.len().saturating_sub(start), has_simd_scanners());
             let (j_res, j_be) = match try_scan_json_string(slice, start) {
-                Some(pos) => (pos, KernelBackend::Avx2),
+                Some(pos) => (pos, hw_backend),
                 None => (ref_json_string(slice, start), KernelBackend::Portable),
             };
             assert_eq!(j_be, j_expected_be, "json backend case={case_idx}");
@@ -733,6 +1046,189 @@ mod tests {
                     "direct json pos={pos} b={b:#04x}"
                 );
                 buf[pos] = b'a';
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        not(feature = "portable-js-kernels")
+    ))]
+    #[test]
+    fn direct_neon_kernels_verify_prefix_and_full_contracts() {
+        assert!(has_neon());
+        assert_eq!(active_scanner_backend(), KernelBackend::Neon);
+
+        // 1. Direct NEON invocation across lengths 0..=96 (including < 16!) and offsets 0..=31.
+        let mut backing = vec![0u8; 32 + 96 + 32];
+        for len in 0..=96usize {
+            let block_end = len & !15;
+            for offset in [0usize, 1, 7, 15, 16, 31] {
+                backing.fill(b'X');
+                let ws = &mut backing[offset..offset + len];
+                ws.fill(b' ');
+                assert_eq!(
+                    neon_aarch64::scan_ws_neon(ws),
+                    (block_end, false),
+                    "neon ws all-spaces len={len} offset={offset}"
+                );
+                assert_eq!(
+                    neon_aarch64::scan_json_ws_neon(ws),
+                    block_end,
+                    "neon json_ws all-spaces len={len} offset={offset}"
+                );
+
+                let ident = &mut backing[offset..offset + len];
+                ident.fill(b'a');
+                assert_eq!(
+                    neon_aarch64::scan_ident_neon(ident),
+                    block_end,
+                    "neon ident all-valid len={len} offset={offset}"
+                );
+                assert_eq!(
+                    neon_aarch64::scan_string_neon(ident, b'"'),
+                    block_end,
+                    "neon string all-valid len={len} offset={offset}"
+                );
+                assert_eq!(
+                    neon_aarch64::scan_line_comment_neon(ident),
+                    block_end,
+                    "neon line_comment all-valid len={len} offset={offset}"
+                );
+                assert_eq!(
+                    neon_aarch64::scan_template_neon(ident),
+                    block_end,
+                    "neon template all-valid len={len} offset={offset}"
+                );
+                assert_eq!(
+                    neon_aarch64::scan_block_comment_neon(ident),
+                    block_end,
+                    "neon block_comment all-valid len={len} offset={offset}"
+                );
+
+                // JSON direct NEON kernel includes scalar tail for every start in 0..=len+1.
+                for start in [
+                    0usize,
+                    1,
+                    15,
+                    16,
+                    31,
+                    32,
+                    len.saturating_sub(1),
+                    len,
+                    len + 1,
+                ] {
+                    if start > len + 1 {
+                        continue;
+                    }
+                    assert_eq!(
+                        neon_aarch64::scan_json_string_neon(ident, start),
+                        ref_json_string(ident, start),
+                        "neon json direct len={len} offset={offset} start={start}"
+                    );
+                }
+            }
+        }
+
+        // 2. All 256 byte values at every position 0..=64 in a 96-byte buffer (incl. boundaries 15/16/31/32/63/64).
+        for pos in 0..=64usize {
+            let mut ws = [b' '; 96];
+            let mut buf = [b'a'; 96];
+            for b in 0u8..=255 {
+                ws[pos] = b;
+                let (pn, pnl) = neon_aarch64::scan_ws_neon(&ws);
+                let (tn, tnl) = ref_whitespace(&ws[pn..]);
+                assert_eq!(
+                    (pn + tn, pnl | tnl),
+                    ref_whitespace(&ws),
+                    "direct neon ws pos={pos} b={b:#04x}"
+                );
+                let jw_p = neon_aarch64::scan_json_ws_neon(&ws);
+                assert_eq!(
+                    jw_p + ref_json_ws(&ws[jw_p..]),
+                    ref_json_ws(&ws),
+                    "direct neon json_ws pos={pos} b={b:#04x}"
+                );
+                ws[pos] = b' ';
+
+                buf[pos] = b;
+                let id_p = neon_aarch64::scan_ident_neon(&buf);
+                assert_eq!(
+                    id_p + ref_ident(&buf[id_p..]),
+                    ref_ident(&buf),
+                    "direct neon ident pos={pos} b={b:#04x}"
+                );
+                for quote in [b'\'', b'"'] {
+                    let s_p = neon_aarch64::scan_string_neon(&buf, quote);
+                    assert_eq!(
+                        s_p + ref_string(&buf[s_p..], quote),
+                        ref_string(&buf, quote),
+                        "direct neon string quote={quote:#04x} pos={pos} b={b:#04x}"
+                    );
+                }
+                let c_p = neon_aarch64::scan_line_comment_neon(&buf);
+                assert_eq!(
+                    c_p + ref_line_comment(&buf[c_p..]),
+                    ref_line_comment(&buf),
+                    "direct neon line_comment pos={pos} b={b:#04x}"
+                );
+                let t_p = neon_aarch64::scan_template_neon(&buf);
+                assert_eq!(
+                    t_p + ref_template(&buf[t_p..]),
+                    ref_template(&buf),
+                    "direct neon template pos={pos} b={b:#04x}"
+                );
+                let bc_p = neon_aarch64::scan_block_comment_neon(&buf);
+                assert_eq!(
+                    bc_p + ref_block_comment(&buf[bc_p..]),
+                    ref_block_comment(&buf),
+                    "direct neon block_comment pos={pos} b={b:#04x}"
+                );
+                for start in [0usize, 1, 7, 15, 16, 31] {
+                    if start > 0 {
+                        // Plant hostile stop bytes strictly before `start` — must be ignored.
+                        for slot in buf.iter_mut().take(start) {
+                            *slot = b'"';
+                        }
+                    }
+                    assert_eq!(
+                        neon_aarch64::scan_json_string_neon(&buf, start),
+                        ref_json_string(&buf, start),
+                        "direct neon json start={start} pos={pos} b={b:#04x}"
+                    );
+                    for slot in buf.iter_mut().take(start) {
+                        *slot = b'a';
+                    }
+                }
+                buf[pos] = b'a';
+            }
+
+            // 3. `scan_ws_neon` newline-before-stop vs newline-after-stop isolation.
+            for nl_byte in [b'\n', b'\r'] {
+                let mut before_stop = [b' '; 96];
+                before_stop[pos] = b'X';
+                if pos > 0 {
+                    before_stop[pos - 1] = nl_byte;
+                }
+                let (pn, pnl) = neon_aarch64::scan_ws_neon(&before_stop);
+                let (tn, tnl) = ref_whitespace(&before_stop[pn..]);
+                assert_eq!(
+                    (pn + tn, pnl | tnl),
+                    ref_whitespace(&before_stop),
+                    "neon ws nl-before-stop pos={pos} nl={nl_byte:#04x}"
+                );
+
+                let mut after_stop = [b' '; 96];
+                after_stop[pos] = b'X';
+                after_stop[pos + 1] = nl_byte;
+                let (pn2, pnl2) = neon_aarch64::scan_ws_neon(&after_stop);
+                let (tn2, tnl2) = ref_whitespace(&after_stop[pn2..]);
+                assert_eq!(
+                    (pn2 + tn2, pnl2 | tnl2),
+                    ref_whitespace(&after_stop),
+                    "neon ws nl-after-stop pos={pos} nl={nl_byte:#04x}"
+                );
             }
         }
     }
