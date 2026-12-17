@@ -3458,6 +3458,7 @@ fn layout_inline_atoms(
         vertical: Placement,
         atom: InlineAtom,
         space_before: bool,
+        rtl_level: bool,
     }
 
     let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
@@ -3495,6 +3496,7 @@ fn layout_inline_atoms(
         ascent: f32,
         height: f32,
         area: (f32, f32, f32),
+        bidi_reordered: bool,
     }
     let mut area = band(start_y, 1.);
     let mut lines = Vec::new();
@@ -3516,7 +3518,12 @@ fn layout_inline_atoms(
                        metrics: &mut line_box::Metrics| {
         let (ascent, height) = metrics.finish();
         lines.push(Line {
-            items: std::mem::take(cur), width: *pen_x, ascent, height, area: *area,
+            items: std::mem::take(cur),
+            width: *pen_x,
+            ascent,
+            height,
+            area: *area,
+            bidi_reordered: false,
         });
         *area = band(area.0 + height, 1.);
         *pen_x = 0.0;
@@ -3527,7 +3534,14 @@ fn layout_inline_atoms(
     for atom in atoms {
         match atom {
             InlineAtom::Anchor(anchor) => {
-                anchors.push((anchor, lines.len(), pen_x + pending_space, !cur_line.is_empty()));
+                anchors.push((
+                    anchor,
+                    lines.len(),
+                    cur_line.len(),
+                    pen_x + pending_space,
+                    pending_space,
+                    !cur_line.is_empty(),
+                ));
             }
             InlineAtom::LineBreak => {
                 finish_line(
@@ -3592,6 +3606,7 @@ fn layout_inline_atoms(
                     vertical,
                     atom,
                     space_before: had_space,
+                    rtl_level: false,
                 });
             }
             InlineAtom::AtomicBox(b) => {
@@ -3624,6 +3639,7 @@ fn layout_inline_atoms(
                     vertical,
                     atom: InlineAtom::AtomicBox(b),
                     space_before: had_space,
+                    rtl_level: false,
                 });
             }
         }
@@ -3631,7 +3647,14 @@ fn layout_inline_atoms(
 
     if !cur_line.is_empty() {
         let (ascent, height) = metrics.finish();
-        lines.push(Line { items: cur_line, width: pen_x, ascent, height, area });
+        lines.push(Line {
+            items: cur_line,
+            width: pen_x,
+            ascent,
+            height,
+            area,
+            bidi_reordered: false,
+        });
     }
 
     let limit = parent.style.line_clamp.unwrap_or(usize::MAX);
@@ -3686,104 +3709,12 @@ fn layout_inline_atoms(
         }
         (locations, height)
     });
-    let mut starts = HashMap::new();
     let align_offset = |avail_w: f32, line_w: f32| match align {
             TextAlign::Center => ((avail_w - line_w) * 0.5).max(0.0),
             TextAlign::Right => (avail_w - line_w).max(0.0),
             _ => 0.0,
     };
-    for (anchor, index, pen, follows_content) in anchors {
-        let (y, x, width) = lines.get(index).map_or(area, |line| line.area);
-        let line_width = lines.get(index).map_or(0., |line| line.width);
-        let height = lines.get(index).map_or(parent.style.line_height, |line| line.height);
-        let line_left = x + align_offset(width, line_width) - parent.dims.content.x;
-        let x = line_left + pen;
-        let y = y - parent.dims.content.y;
-        match anchor {
-            InlineAnchor::Empty(id) => {
-                let mut item = LayoutNode::new(Some(id), ctx.styles[&id].clone());
-                item.dims.content = Rect {
-                    x: x + parent.dims.content.x,
-                    y: y + parent.dims.content.y,
-                    width: 0.,
-                    height: lines.get(index).map_or(0., |line| line.height),
-                };
-                parent.children.push(item);
-            }
-            InlineAnchor::Positioned(id) => {
-                let pos = if needs_inline_position(&ctx.styles[&id]) {
-                    StaticPosition { x, y }
-                } else {
-                    // A hypothetical block starts below preceding inline
-                    // content, but does not itself force a break in the line.
-                    StaticPosition { x: 0., y: if follows_content { y + height } else { y } }
-                };
-                ctx.static_positions.insert(id, pos);
-            }
-            InlineAnchor::Start(id) => {
-                if fragmented.is_some() { starts.insert(id, index); }
-                // Hold the start fragment's remaining width until the end
-                // marker tells us whether this inline crosses a line break.
-                ctx.inline_containers.insert(id, Rect { x, y, width: (line_width - pen).max(0.), height });
-            }
-            InlineAnchor::End(id) => {
-                let rtl = ctx.styles[&id].direction_rtl;
-                if let Some((places, _)) = &fragmented
-                    && let Some(first) = starts.remove(&id)
-                    && first < places.len()
-                {
-                    let trailing_break = !follows_content && index > first;
-                    let last = (index - usize::from(trailing_break)).min(places.len() - 1);
-                    if places[first].column != places[last].column
-                        && places[last].column - places[first].column < 1000
-                        && ctx.fragment_count < 32768
-                    {
-                        let start = ctx.inline_containers[&id];
-                        let end = &lines[last];
-                        let pen = if trailing_break { end.width } else { pen.min(end.width) };
-                        let end_left = start_x - parent.dims.content.x + align_offset(end.area.2, end.width);
-                        let (left, right) = if rtl {
-                            (end_left, start.right() - places[first].x)
-                        } else {
-                            (start.x - places[first].x, end_left + pen)
-                        };
-                        let mut pieces = Vec::new();
-                        let mut i = first;
-                        while i <= last {
-                            let begin = i;
-                            while i < last && places[i + 1].column == places[begin].column {
-                                i += 1;
-                            }
-                            pieces.push(Rect {
-                                x: left + places[begin].x,
-                                y: lines[begin].area.0 - parent.dims.content.y,
-                                width: (right - left).max(0.),
-                                height: lines[i].area.0 + lines[i].height - lines[begin].area.0,
-                            });
-                            i += 1;
-                        }
-                        ctx.inline_containers.insert(id, pieces[0]);
-                        ctx.fragment_count += pieces.len();
-                        ctx.inline_pieces.insert(id, pieces);
-                        continue;
-                    }
-                }
-                if let Some(rect) = ctx.inline_containers.get_mut(&id) {
-                    // A pending space at the end of the line collapses away.
-                    // For a fragmented RTL inline the logical start is the
-                    // right edge of its first fragment and the logical end
-                    // is the left edge of the last one.
-                    if rtl && y > rect.y {
-                        rect.width = (rect.right() - line_left).max(0.);
-                        rect.x = line_left;
-                    } else {
-                        rect.width = (line_left + pen.min(line_width) - rect.x).max(0.);
-                    }
-                    rect.height = (y + height - rect.y).max(0.);
-                }
-            }
-        }
-    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LineDir {
         L,
@@ -3851,137 +3782,338 @@ fn layout_inline_atoms(
         }
     };
 
-    let mut line_y = start_y;
+    // Apply UAX #9 L2 visual reordering across inline items on each line BEFORE
+    // resolving inline anchors (`ctx.inline_containers`, `ctx.static_positions`)
+    // so positioned descendants align with the visual placement of their owners.
     let para_rtl = parent.style.direction_rtl;
-    for Line { items: mut items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
-        line_y = y;
-        let align_offset = align_offset(avail_w, line_w);
-        parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
-
-        // Apply UAX #9 L2 visual reordering across inline items on the line
-        // when the block is RTL or any word on the line contains RTL characters.
-        let needs_line_bidi = items_in_line.len() > 1
-            && (para_rtl
-                || items_in_line
-                    .iter()
-                    .any(|p| matches!(&p.atom, InlineAtom::Word { text, .. } if text.chars().any(ferrum_render::text::is_rtl_char))));
-        if needs_line_bidi {
-            #[derive(Clone, Copy)]
-            enum Slot {
-                Item(usize),
-                Gap(f32),
+    for line in &mut lines {
+        let items_in_line = &mut line.items;
+        let has_rtl_word = items_in_line.iter().any(|p| {
+            matches!(&p.atom, InlineAtom::Word { text, .. } if text.chars().any(ferrum_render::text::is_rtl_char))
+        });
+        if items_in_line.is_empty() || (!para_rtl && !has_rtl_word) {
+            continue;
+        }
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Item(usize),
+            Gap(f32),
+        }
+        let mut slots = Vec::with_capacity(items_in_line.len() * 2);
+        let mut dirs = Vec::with_capacity(items_in_line.len() * 2);
+        let mut prev_end = 0.0f32;
+        for (idx, placed) in items_in_line.iter().enumerate() {
+            let gap = (placed.x_rel - prev_end).max(0.0);
+            if gap > 0.01 {
+                slots.push(Slot::Gap(gap));
+                dirs.push(LineDir::Neutral);
             }
-            let mut slots = Vec::with_capacity(items_in_line.len() * 2);
-            let mut dirs = Vec::with_capacity(items_in_line.len() * 2);
-            let mut prev_end = 0.0f32;
-            for (idx, placed) in items_in_line.iter().enumerate() {
-                let gap = (placed.x_rel - prev_end).max(0.0);
-                if gap > 0.01 {
-                    slots.push(Slot::Gap(gap));
-                    dirs.push(LineDir::Neutral);
-                }
-                slots.push(Slot::Item(idx));
-                dirs.push(classify_atom(&placed.atom));
-                prev_end = placed.x_rel + atom_width(&placed.atom);
+            slots.push(Slot::Item(idx));
+            dirs.push(classify_atom(&placed.atom));
+            prev_end = placed.x_rel + atom_width(&placed.atom);
+        }
+        let para_dir = if para_rtl { LineDir::R } else { LineDir::L };
+        // W7: numbers preceded by strong L (or start of LTR line) resolve to L.
+        let mut last_strong = para_dir;
+        for d in &mut dirs {
+            match *d {
+                LineDir::L | LineDir::R => last_strong = *d,
+                LineDir::Num if last_strong == LineDir::L => *d = LineDir::L,
+                _ => {}
             }
-            let para_dir = if para_rtl { LineDir::R } else { LineDir::L };
-            // W7: numbers preceded by strong L (or start of LTR line) resolve to L.
-            let mut last_strong = para_dir;
-            for d in &mut dirs {
-                match *d {
-                    LineDir::L | LineDir::R => last_strong = *d,
-                    LineDir::Num if last_strong == LineDir::L => *d = LineDir::L,
-                    _ => {}
-                }
+        }
+        let strong_for_n1 = |d: LineDir| -> Option<LineDir> {
+            match d {
+                LineDir::L => Some(LineDir::L),
+                LineDir::R | LineDir::Num => Some(LineDir::R),
+                LineDir::Neutral => None,
             }
-            let strong_for_n1 = |d: LineDir| -> Option<LineDir> {
-                match d {
-                    LineDir::L => Some(LineDir::L),
-                    LineDir::R | LineDir::Num => Some(LineDir::R),
-                    LineDir::Neutral => None,
-                }
-            };
-            let n = dirs.len();
-            let mut i = 0;
-            while i < n {
-                if dirs[i] == LineDir::Neutral {
-                    let s = i;
-                    while i < n && dirs[i] == LineDir::Neutral {
-                        i += 1;
-                    }
-                    let prev = if s > 0 {
-                        strong_for_n1(dirs[s - 1]).unwrap_or(para_dir)
-                    } else {
-                        para_dir
-                    };
-                    let next = if i < n {
-                        strong_for_n1(dirs[i]).unwrap_or(para_dir)
-                    } else {
-                        para_dir
-                    };
-                    let resolved = if prev == next { prev } else { para_dir };
-                    for d in &mut dirs[s..i] {
-                        *d = resolved;
-                    }
-                } else {
+        };
+        let n = dirs.len();
+        let mut i = 0;
+        while i < n {
+            if dirs[i] == LineDir::Neutral {
+                let s = i;
+                while i < n && dirs[i] == LineDir::Neutral {
                     i += 1;
                 }
+                let prev = if s > 0 {
+                    strong_for_n1(dirs[s - 1]).unwrap_or(para_dir)
+                } else {
+                    para_dir
+                };
+                let next = if i < n {
+                    strong_for_n1(dirs[i]).unwrap_or(para_dir)
+                } else {
+                    para_dir
+                };
+                let resolved = if prev == next { prev } else { para_dir };
+                for d in &mut dirs[s..i] {
+                    *d = resolved;
+                }
+            } else {
+                i += 1;
             }
-            let mut levels: Vec<u8> = dirs
-                .into_iter()
-                .map(|d| {
-                    if para_rtl {
-                        match d {
-                            LineDir::L | LineDir::Num => 2,
-                            _ => 1,
-                        }
-                    } else {
-                        match d {
-                            LineDir::R => 1,
-                            LineDir::Num => 2,
-                            _ => 0,
-                        }
+        }
+        let mut levels: Vec<u8> = dirs
+            .into_iter()
+            .map(|d| {
+                if para_rtl {
+                    match d {
+                        LineDir::L | LineDir::Num => 2,
+                        _ => 1,
                     }
-                })
-                .collect();
-            let max_level = levels.iter().copied().max().unwrap_or(0);
-            if max_level > 0 {
-                let min_odd = levels.iter().copied().filter(|&l| l % 2 == 1).min().unwrap_or(1);
-                let mut lvl = max_level;
-                while lvl >= min_odd {
-                    let mut j = 0;
-                    while j < n {
-                        if levels[j] >= lvl {
-                            let s = j;
-                            while j < n && levels[j] >= lvl {
-                                j += 1;
-                            }
-                            slots[s..j].reverse();
-                            levels[s..j].reverse();
-                        } else {
+                } else {
+                    match d {
+                        LineDir::R => 1,
+                        LineDir::Num => 2,
+                        _ => 0,
+                    }
+                }
+            })
+            .collect();
+        let max_level = levels.iter().copied().max().unwrap_or(0);
+        if max_level > 0 {
+            let min_odd = levels.iter().copied().filter(|&l| l % 2 == 1).min().unwrap_or(1);
+            let mut lvl = max_level;
+            while lvl >= min_odd {
+                let mut j = 0;
+                while j < n {
+                    if levels[j] >= lvl {
+                        let s = j;
+                        while j < n && levels[j] >= lvl {
                             j += 1;
                         }
+                        slots[s..j].reverse();
+                        levels[s..j].reverse();
+                    } else {
+                        j += 1;
                     }
-                    if lvl == 0 {
-                        break;
-                    }
-                    lvl -= 1;
                 }
-                // Assign visual X offsets while keeping `items_in_line` (and thus
-                // `parent.text_runs` / `parent.children`) in logical DOM order for
-                // find-in-page, selection extraction, and CSS painting order.
-                let mut cursor = 0.0f32;
-                for slot in slots {
-                    match slot {
-                        Slot::Gap(g) => cursor += g,
-                        Slot::Item(idx) => {
-                            items_in_line[idx].x_rel = cursor;
-                            cursor += atom_width(&items_in_line[idx].atom);
-                        }
+                if lvl == 0 {
+                    break;
+                }
+                lvl -= 1;
+            }
+            // Assign visual X offsets while keeping `items_in_line` (and thus
+            // `parent.text_runs` / `parent.children`) in logical DOM order for
+            // find-in-page, selection extraction, and CSS painting order.
+            let mut cursor = 0.0f32;
+            for (slot, level) in slots.into_iter().zip(levels.into_iter()) {
+                match slot {
+                    Slot::Gap(g) => cursor += g,
+                    Slot::Item(idx) => {
+                        items_in_line[idx].x_rel = cursor;
+                        items_in_line[idx].rtl_level = level % 2 == 1;
+                        cursor += atom_width(&items_in_line[idx].atom);
                     }
+                }
+            }
+            line.bidi_reordered = true;
+        }
+    }
+
+    let visual_anchor_x = |line: &Line, item_idx: usize, logical_pen: f32, lead_gap: f32| -> f32 {
+        if !line.bidi_reordered {
+            return logical_pen;
+        }
+        let clamped = item_idx.min(line.items.len());
+        if clamped > 0 {
+            let prev = &line.items[clamped - 1];
+            if prev.rtl_level {
+                (prev.x_rel - lead_gap).max(0.0)
+            } else {
+                (prev.x_rel + atom_width(&prev.atom) + lead_gap).min(line.width)
+            }
+        } else if let Some(first) = line.items.first() {
+            if first.rtl_level {
+                first.x_rel + atom_width(&first.atom)
+            } else {
+                first.x_rel
+            }
+        } else if para_rtl {
+            line.width
+        } else {
+            0.0
+        }
+    };
+    let visual_span_bounds = |line: &Line, from: usize, to: usize| -> Option<(f32, f32)> {
+        let lo = from.min(line.items.len());
+        let hi = to.min(line.items.len());
+        if lo >= hi {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for item in &line.items[lo..hi] {
+            let left = item.x_rel;
+            let right = left + atom_width(&item.atom);
+            min_x = min_x.min(left);
+            max_x = max_x.max(right);
+        }
+        Some((min_x, max_x))
+    };
+
+    let mut starts: HashMap<NodeId, (usize, usize)> = HashMap::new();
+    for (anchor, index, item_idx, pen, lead_gap, follows_content) in anchors {
+        let (y, x, width) = lines.get(index).map_or(area, |line| line.area);
+        let line_width = lines.get(index).map_or(0., |line| line.width);
+        let height = lines.get(index).map_or(parent.style.line_height, |line| line.height);
+        let line_left = x + align_offset(width, line_width) - parent.dims.content.x;
+        let vis_pen = lines
+            .get(index)
+            .map_or(pen, |line| visual_anchor_x(line, item_idx, pen, lead_gap));
+        let x = line_left + vis_pen;
+        let y = y - parent.dims.content.y;
+        match anchor {
+            InlineAnchor::Empty(id) => {
+                let mut item = LayoutNode::new(Some(id), ctx.styles[&id].clone());
+                item.dims.content = Rect {
+                    x: x + parent.dims.content.x,
+                    y: y + parent.dims.content.y,
+                    width: 0.,
+                    height: lines.get(index).map_or(0., |line| line.height),
+                };
+                parent.children.push(item);
+            }
+            InlineAnchor::Positioned(id) => {
+                let pos = if needs_inline_position(&ctx.styles[&id]) {
+                    StaticPosition { x, y }
+                } else {
+                    // A hypothetical block starts below preceding inline
+                    // content, but does not itself force a break in the line.
+                    StaticPosition { x: 0., y: if follows_content { y + height } else { y } }
+                };
+                ctx.static_positions.insert(id, pos);
+            }
+            InlineAnchor::Start(id) => {
+                starts.insert(id, (index, item_idx));
+                let rect = if let Some(line) = lines.get(index)
+                    && line.bidi_reordered
+                {
+                    if let Some((min_x, max_x)) =
+                        visual_span_bounds(line, item_idx, line.items.len())
+                    {
+                        Rect {
+                            x: line_left + min_x,
+                            y,
+                            width: (max_x - min_x).max(0.),
+                            height,
+                        }
+                    } else {
+                        Rect { x, y, width: 0., height }
+                    }
+                } else {
+                    // Hold the start fragment's remaining width until the end
+                    // marker tells us whether this inline crosses a line break.
+                    Rect { x, y, width: (line_width - pen).max(0.), height }
+                };
+                ctx.inline_containers.insert(id, rect);
+            }
+            InlineAnchor::End(id) => {
+                let rtl = ctx.styles[&id].direction_rtl;
+                let start_info = starts.remove(&id);
+                if let Some((places, _)) = &fragmented
+                    && let Some((first, _)) = start_info
+                    && first < places.len()
+                {
+                    let trailing_break = !follows_content && index > first;
+                    let last = (index - usize::from(trailing_break)).min(places.len() - 1);
+                    if places[first].column != places[last].column
+                        && places[last].column - places[first].column < 1000
+                        && ctx.fragment_count < 32768
+                    {
+                        let start = ctx.inline_containers[&id];
+                        let end = &lines[last];
+                        let end_left = start_x - parent.dims.content.x + align_offset(end.area.2, end.width);
+                        let (left, right) = if rtl {
+                            let end_min = if !trailing_break && end.bidi_reordered {
+                                visual_span_bounds(end, 0, item_idx).map_or(0., |(min_x, _)| min_x)
+                            } else {
+                                0.
+                            };
+                            (end_left + end_min, start.right() - places[first].x)
+                        } else {
+                            let end_pen = if trailing_break {
+                                end.width
+                            } else if end.bidi_reordered {
+                                visual_span_bounds(end, 0, item_idx)
+                                    .map_or(vis_pen.min(end.width), |(_, max_x)| max_x)
+                            } else {
+                                pen.min(end.width)
+                            };
+                            (start.x - places[first].x, end_left + end_pen)
+                        };
+                        let mut pieces = Vec::new();
+                        let mut i = first;
+                        while i <= last {
+                            let begin = i;
+                            while i < last && places[i + 1].column == places[begin].column {
+                                i += 1;
+                            }
+                            pieces.push(Rect {
+                                x: left + places[begin].x,
+                                y: lines[begin].area.0 - parent.dims.content.y,
+                                width: (right - left).max(0.),
+                                height: lines[i].area.0 + lines[i].height - lines[begin].area.0,
+                            });
+                            i += 1;
+                        }
+                        ctx.inline_containers.insert(id, pieces[0]);
+                        ctx.fragment_count += pieces.len();
+                        ctx.inline_pieces.insert(id, pieces);
+                        continue;
+                    }
+                }
+                if let Some(rect) = ctx.inline_containers.get_mut(&id) {
+                    if let Some((start_line, start_item)) = start_info
+                        && start_line == index
+                        && let Some(line) = lines.get(index)
+                        && line.bidi_reordered
+                    {
+                        if let Some((min_x, max_x)) =
+                            visual_span_bounds(line, start_item, item_idx)
+                        {
+                            rect.x = line_left + min_x;
+                            rect.width = (max_x - min_x).max(0.);
+                        } else {
+                            rect.x = x;
+                            rect.width = 0.;
+                        }
+                    } else if rtl && y > rect.y {
+                        // A pending space at the end of the line collapses away.
+                        // For a fragmented RTL inline the logical start is the
+                        // right edge of its first fragment and the logical end
+                        // is the left edge of the last one.
+                        let end_x = if let Some(line) = lines.get(index)
+                            && line.bidi_reordered
+                            && let Some((min_x, _)) = visual_span_bounds(line, 0, item_idx)
+                        {
+                            line_left + min_x
+                        } else {
+                            line_left
+                        };
+                        rect.width = (rect.right() - end_x).max(0.);
+                        rect.x = end_x;
+                    } else if let Some(line) = lines.get(index)
+                        && line.bidi_reordered
+                        && let Some((_, max_x)) = visual_span_bounds(line, 0, item_idx)
+                    {
+                        rect.width = (line_left + max_x - rect.x).max(0.);
+                    } else {
+                        rect.width = (line_left + pen.min(line_width) - rect.x).max(0.);
+                    }
+                    rect.height = (y + height - rect.y).max(0.);
                 }
             }
         }
+    }
+
+    let mut line_y = start_y;
+    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), .. } in lines {
+        line_y = y;
+        let align_offset = align_offset(avail_w, line_w);
+        parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
 
         for placed in items_in_line {
             let abs_x = start_x + align_offset + placed.x_rel;
@@ -4835,6 +4967,56 @@ mod overlay_and_scroll_tests {
             "expected RTL prefix 'مر' right of suffix 'حبا': head={:?} tail={:?}",
             head[0].rect,
             tail[0].rect
+        );
+    }
+
+    #[test]
+    fn rtl_inline_positioned_span_anchors_absolute_child_to_visual_text_position() {
+        let (doc, tree) = layout_for(
+            "<p id='p' dir='rtl'>\
+               <span style='position:relative'>مرحبا\
+                 <i id='left_abs' style='position:absolute;left:0;top:0;width:10px;height:10px'></i>\
+                 <i id='right_abs' style='position:absolute;right:0;top:0;width:10px;height:10px'></i>\
+                 <i id='auto_abs' style='position:absolute;width:10px;height:10px'></i>\
+               </span> بالعالم\
+             </p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let first = runs.iter().find(|r| r.text == "مرحبا").unwrap();
+        let second = runs.iter().find(|r| r.text == "بالعالم").unwrap();
+        assert!(
+            first.rect.x > second.rect.right(),
+            "first RTL word must sit visually right of second word: first={:?} second={:?}",
+            first.rect,
+            second.rect
+        );
+
+        let left_abs = tree.node_bounds[&doc.get_element_by_id("left_abs").unwrap()];
+        let right_abs = tree.node_bounds[&doc.get_element_by_id("right_abs").unwrap()];
+        let auto_abs = tree.node_bounds[&doc.get_element_by_id("auto_abs").unwrap()];
+        assert!(
+            (left_abs.x - first.rect.x).abs() < 1.5,
+            "left:0 absolute child must align with visual start of 'مرحبا': abs={left_abs:?} text={:?}",
+            first.rect
+        );
+        assert!(
+            (right_abs.right() - first.rect.right()).abs() < 1.5,
+            "right:0 absolute child must align with visual right of 'مرحبا': abs={right_abs:?} text={:?}",
+            first.rect
+        );
+        assert!(
+            (auto_abs.x - first.rect.x).abs() < 1.5,
+            "auto-positioned absolute child after 'مرحبا' must sit at its visual trailing edge: abs={auto_abs:?} text={:?}",
+            first.rect
         );
     }
 }

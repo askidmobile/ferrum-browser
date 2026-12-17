@@ -465,3 +465,141 @@ fn rtl_text_input_maps_right_edge_click_to_logical_start_and_left_edge_to_end() 
         "left edge click on RTL <input> must place caret at logical end 5"
     );
 }
+
+#[test]
+fn live_language_switch_propagates_to_existing_and_nested_workers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ctype, body) = match path {
+                "/nested.js" => (
+                    "application/javascript; charset=utf-8",
+                    r#"
+                    self.onmessage = () => {
+                        self.postMessage([
+                            navigator.language,
+                            navigator.languages.join(','),
+                            new Intl.DateTimeFormat().resolvedOptions().locale,
+                            'i'.toLocaleUpperCase()
+                        ].join('|'));
+                    };
+                    self.postMessage('nested-ready');
+                    "#,
+                ),
+                "/worker.js" => (
+                    "application/javascript; charset=utf-8",
+                    r#"
+                    const child = new Worker('/nested.js');
+                    let pending = false;
+                    child.onmessage = (e) => {
+                        if (e.data === 'nested-ready') {
+                            self.postMessage('ready');
+                            return;
+                        }
+                        if (pending) {
+                            pending = false;
+                            const parentReport = [
+                                navigator.language,
+                                navigator.languages.join(','),
+                                new Intl.DateTimeFormat().resolvedOptions().locale,
+                                'i'.toLocaleUpperCase()
+                            ].join('|');
+                            self.postMessage(parentReport + '||' + e.data);
+                        }
+                    };
+                    self.onmessage = () => {
+                        pending = true;
+                        child.postMessage('query');
+                    };
+                    "#,
+                ),
+                "/" => (
+                    "text/html; charset=utf-8",
+                    r#"<!doctype html><title>workers</title><script>
+                    window.state = 'boot';
+                    window.report = '';
+                    window.w = new Worker('/worker.js');
+                    window.w.onmessage = (e) => {
+                        if (e.data === 'ready') { window.state = 'ready'; }
+                        else { window.report = e.data; window.state = 'done'; }
+                    };
+                    </script>"#,
+                ),
+                _ => ("text/plain", ""),
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut h = Harness::open(&format!("{origin}/"));
+
+    // Wait until both the dedicated worker and its nested child worker are running (still in English).
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(6), "workers did not start");
+        h.app.tick(&mut h.window);
+        if h.eval("window.state") == "ready" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Switch live from English to Turkish AFTER both workers are already running.
+    h.app.set_language(Language::Tr, &mut h.window);
+    h.eval("window.state = 'querying'; window.w.postMessage('check');");
+
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(6), "worker reply timed out");
+        h.app.tick(&mut h.window);
+        if h.eval("window.state") == "done" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let report = h.eval("window.report");
+    let parts: Vec<&str> = report.split("||").collect();
+    assert_eq!(parts.len(), 2, "unexpected worker report: {report}");
+    for (label, entry) in [("parent worker", parts[0]), ("nested worker", parts[1])] {
+        let fields: Vec<&str> = entry.split('|').collect();
+        assert_eq!(fields[0], "tr-TR", "{label} navigator.language: {entry}");
+        assert_eq!(
+            fields[1], "tr-TR,tr,en-US,en",
+            "{label} navigator.languages: {entry}"
+        );
+        assert!(
+            fields[2].starts_with("tr"),
+            "{label} Intl default locale must update to Turkish: {entry}"
+        );
+        assert_eq!(
+            fields[3], "İ",
+            "{label} toLocaleUpperCase() must use Turkish dotted İ: {entry}"
+        );
+    }
+
+    h.app.shutdown();
+    let _ = server.join();
+}

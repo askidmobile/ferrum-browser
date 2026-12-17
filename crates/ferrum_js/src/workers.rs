@@ -60,6 +60,7 @@ impl Task {
 struct Queue {
     tasks: VecDeque<Task>,
     bytes: usize,
+    pending_languages: Option<Vec<String>>,
     closed: bool,
 }
 #[derive(Default)]
@@ -81,6 +82,18 @@ impl Mailbox {
         self.wake.notify_one();
         true
     }
+    fn set_languages(&self, languages: Vec<String>) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return;
+        }
+        q.pending_languages = Some(languages);
+        self.wake.notify_one();
+    }
+    fn take_languages(&self) -> Option<Vec<String>> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pending_languages.take()
+    }
     fn receive(&self) -> Option<Task> {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let t = q.tasks.pop_front()?;
@@ -89,7 +102,7 @@ impl Mailbox {
     }
     fn ready(&self) -> bool {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.closed || !q.tasks.is_empty()
+        q.closed || !q.tasks.is_empty() || q.pending_languages.is_some()
     }
     fn finished(&self) -> bool {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -100,7 +113,7 @@ impl Mailbox {
         drop(
             self.wake
                 .wait_timeout_while(q, Duration::from_millis(ms), |q| {
-                    !q.closed && q.tasks.is_empty()
+                    !q.closed && q.tasks.is_empty() && q.pending_languages.is_none()
                 }),
         );
     }
@@ -110,6 +123,7 @@ impl Mailbox {
         if discard {
             q.tasks.clear();
             q.bytes = 0;
+            q.pending_languages = None;
         }
         self.wake.notify_one();
     }
@@ -172,6 +186,11 @@ impl State {
     }
     pub(crate) fn closing(&self) -> bool {
         crate::interrupt::requested() || self.scope.as_ref().is_some_and(|s| s.closing)
+    }
+    pub(crate) fn set_languages(&self, languages: &[String]) {
+        for pipe in self.children.values().flatten() {
+            pipe.input.set_languages(languages.to_vec());
+        }
     }
 }
 fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
@@ -305,6 +324,9 @@ fn run(init: loader::Init, scope: Scope) {
         state,
     );
     rt.set_languages(loaded.languages);
+    if let Some(langs) = input.take_languages() {
+        rt.set_languages(langs);
+    }
     rt.csp = loaded.policy;
     rt.connect_channels(&loaded.bus, &loaded.partition);
     // The worker gets the creator's storage key, including the top-level site.
@@ -314,7 +336,7 @@ fn run(init: loader::Init, scope: Scope) {
     rt.document_base_url = loaded.url;
     install_scope(&mut rt, loaded.name);
     let status = if module {
-        run_module(&mut rt, &source, credentials).map_err(|e| rt.format_console_val(&e, 0))
+        run_module(&mut rt, &input, &source, credentials).map_err(|e| rt.format_console_val(&e, 0))
     } else {
         rt.eval_script(&source).map(|_| ())
     };
@@ -324,8 +346,14 @@ fn run(init: loader::Init, scope: Scope) {
         return;
     }
     while !rt.workers.closing() {
+        if let Some(langs) = input.take_languages() {
+            rt.set_languages(langs);
+        }
         for _ in 0..32 {
             let Some(task) = input.receive() else { break };
+            if let Some(langs) = input.take_languages() {
+                rt.set_languages(langs);
+            }
             let global = rt.global_obj;
             deliver(&mut rt, global, task);
             if rt.workers.closing() {
@@ -333,6 +361,9 @@ fn run(init: loader::Init, scope: Scope) {
             }
         }
         if !rt.workers.closing() {
+            if let Some(langs) = input.take_languages() {
+                rt.set_languages(langs);
+            }
             rt.tick_timers_and_raf();
         }
         for entry in rt.console.drain(..).take(128) {
@@ -344,9 +375,17 @@ fn run(init: loader::Init, scope: Scope) {
         }
     }
 }
-fn run_module(rt: &mut JsRuntime, text: &str, credentials: Credentials) -> Result<(), JsVal> {
+fn run_module(
+    rt: &mut JsRuntime,
+    input: &Mailbox,
+    text: &str,
+    credentials: Credentials,
+) -> Result<(), JsVal> {
     let root = rt.worker_module(text, credentials)?;
     while !rt.workers.closing() {
+        if let Some(langs) = input.take_languages() {
+            rt.set_languages(langs);
+        }
         rt.begin_task();
         if rt.poll_worker_module(root)? {
             rt.drain_microtasks();

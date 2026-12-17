@@ -708,6 +708,7 @@ impl JsRuntime {
         if self.languages != cleaned {
             self.languages = cleaned;
             self.navigator_languages_obj = None;
+            self.workers.set_languages(&self.languages);
         }
     }
 
