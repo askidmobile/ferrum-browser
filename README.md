@@ -49,7 +49,7 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 
 ## What you can use it for
 
-- **As a browser** — a lightweight, self-contained Windows x64 browser with tabs, omnibox, bookmarks, history, downloads, find-in-page, zoom, built-in DevTools (Elements, Console REPL, Network) and a modern dark/light UI.
+- **As a browser** — a lightweight, self-contained Windows x64 browser with tabs, omnibox, bookmarks, history, downloads, find-in-page, zoom, 36-language UI with automatic OS language detection, built-in DevTools (Elements, Console REPL, Network) and a modern dark/light UI.
 - **As an HTML/CSS extraction toolkit** — for price monitors, Telegram bots, crawlers and document processors: parse an HTML page with `ferrum_html`, query elements with `ferrum_css`, and get structured data without a browser runtime or crates.io dependencies.
 - **As a web engine for Rust apps** — embed a full page renderer, a JS runtime or a WebAssembly VM in your own desktop tool, dashboard, documentation viewer or testing harness.
 - **For browser engineering and education** — a readable end-to-end implementation of the pieces browsers are made of: network protocols, parsers, layout, graphics, garbage collection, media and GPU-style pipelines.
@@ -94,6 +94,7 @@ The browser shell and 11 library crates live in this repository. On Windows, Fer
 - Multi-tab UI with tab overflow and recently closed tab restore (`Ctrl+Shift+T`).
 - Omnibox with URL/search autofill, security/TLS/cache/cookie popover, bookmarks bar, history, downloads manager (`about:downloads`), find-in-page, zoom 50–300%, dark and light themes.
 - Open **DevTools** with `F12` or `Ctrl+Shift+I`. Inspect DOM nodes and computed CSS in Elements, run JavaScript in Console and compare request status, cache use, sizes and durations in Network.
+- **Multilingual UI (36 languages)**: automatic OS language detection on first launch (falling back to English when unsupported), live language switching from Preferences (`Ctrl+,` -> Language) persisted in `browser_data/settings.tsv`, full RTL layout & Arabic contextual shaping, Thai/CJK/Georgian/Cyrillic/Greek/Latin system font fallback chains, and live updates to HTTP `Accept-Language`, `navigator.language(s)` and `Intl` defaults.
 - Built-in pages: `about:home`, `about:demo`, `about:webgl`, `about:wasm`, `about:bookmarks`, `about:history`, `about:downloads`, `about:cache`, `about:settings`, and `view-source:`.
 
 ## Architecture
