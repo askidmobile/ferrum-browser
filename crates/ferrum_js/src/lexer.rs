@@ -219,14 +219,28 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
         // Block comments `/* ... */`
         if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                had_nl |= line_at(i);
-                i += 1;
+            loop {
+                i += scanners::scan_block_comment(&bytes[i..]);
+                if i + 1 >= bytes.len() {
+                    return Err("SyntaxError: unterminated block comment".into());
+                }
+                let cur = bytes[i];
+                if cur == b'*' {
+                    if bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                } else if cur == b'\n' || cur == b'\r' {
+                    had_nl = true;
+                    i += 1;
+                } else if matches!(bytes.get(i..i + 3), Some([0xe2, 0x80, 0xa8 | 0xa9])) {
+                    had_nl = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
             }
-            if i + 1 >= bytes.len() {
-                return Err("SyntaxError: unterminated block comment".into());
-            }
-            i += 2;
             continue;
         }
 
