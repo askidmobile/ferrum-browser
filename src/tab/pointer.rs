@@ -181,9 +181,15 @@ impl Tab {
 
     pub(super) fn leave_pointer(&mut self) {
         self.leave_child(None);
+        self.set_active_node(None);
         if let Some(last) = self.pointer.last.take() {
             // Never expose the pointer's location in browser controls to a document.
             self.update_path(None, &last.init(self, None));
+        }
+        if let Some(js) = &mut self.js
+            && !js.has_any_pointer_capture(1)
+        {
+            js.set_pointer_active(1, false, self.mouse_buttons_mask != 0);
         }
         self.pointer.retest = false;
         self.pointer.retest_after = None;
@@ -202,26 +208,45 @@ impl Tab {
         child: Option<NodeId>,
         moving: bool,
     ) {
-        self.leave_child(child);
+        let mut event = loc.init(self, hit);
+        let captured = if let Some(js) = &mut self.js {
+            js.set_pointer_active(1, true, self.mouse_buttons_mask != 0);
+            js.process_pending_pointer_capture(1, &event)
+        } else {
+            None
+        };
+        let eff_child = if captured.is_some() { None } else { child };
+        self.leave_child(eff_child);
         let previous = self.pointer.last.replace(loc);
         self.pointer.retest = false;
         self.pointer.retest_after = None;
         let Some(js) = self.js.as_ref() else { return };
-        let target = hit.map(|h| h.node).or_else(|| js.doc.document_element());
-        let mut event = loc.init(self, hit);
+        if let Some(cap) = captured
+            && let Some((left, top, _, _)) = js.client_box(cap)
+        {
+            event.offset_x = event.client_x - left;
+            event.offset_y = event.client_y - top;
+        }
+        let target = captured
+            .or_else(|| hit.map(|h| h.node))
+            .or_else(|| js.doc.document_element());
         self.update_path(target, &event);
-        if child.is_some() {
+        if eff_child.is_some() {
             if self.hover_style_dirty && !self.needs_style_and_layout {
                 self.apply_hover_styles();
             }
             return;
         }
-        let next_link = hit.and_then(|h| h.link_href.as_ref()).map(|href| {
-            self.resolve_base_url
-                .join(href)
-                .map(|url| url.to_string())
-                .unwrap_or_else(|_| href.clone())
-        });
+        let next_link = if captured.is_some() {
+            None
+        } else {
+            hit.and_then(|h| h.link_href.as_ref()).map(|href| {
+                self.resolve_base_url
+                    .join(href)
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|_| href.clone())
+            })
+        };
         if next_link != self.hovered_link {
             self.hovered_link = next_link;
             self.needs_repaint = true;

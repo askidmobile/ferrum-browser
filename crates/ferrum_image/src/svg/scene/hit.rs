@@ -1,0 +1,528 @@
+//! Exact reverse-paint-order vector hit-testing for inline `<svg>` scenes.
+use super::*;
+use ferrum_css::Display;
+use ferrum_html::NodeId;
+
+fn is_display_none(e: &Element) -> bool {
+    e.css
+        .box_style
+        .as_ref()
+        .is_some_and(|st| st.display == Display::None)
+        || e.attr("display")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+}
+
+fn pointer_test_modes(e: &Element, state: &SvgStyle) -> (bool, bool) {
+    let has_fill = e.name != "line" && (state.fill.is_some() || state.fill_link.is_some());
+    let has_stroke =
+        state.stroke_width > 0.0 && (state.stroke.is_some() || state.stroke_link.is_some());
+    match state.pointer_events {
+        PointerEvents::None => (false, false),
+        PointerEvents::VisiblePainted => (state.visible && has_fill, state.visible && has_stroke),
+        PointerEvents::VisibleFill => (state.visible && e.name != "line", false),
+        PointerEvents::VisibleStroke => (false, state.visible && state.stroke_width > 0.0),
+        PointerEvents::Visible => (
+            state.visible && e.name != "line",
+            state.visible && state.stroke_width > 0.0,
+        ),
+        PointerEvents::Painted => (has_fill, has_stroke),
+        PointerEvents::Fill => (e.name != "line", false),
+        PointerEvents::Stroke => (false, state.stroke_width > 0.0),
+        PointerEvents::All => (e.name != "line", state.stroke_width > 0.0),
+    }
+}
+
+fn point_in_rounded_rect(x: f32, y: f32, x0: f32, y0: f32, w: f32, h: f32, rx: f32, ry: f32) -> bool {
+    if x < x0 || x > x0 + w || y < y0 || y > y0 + h {
+        return false;
+    }
+    if rx <= 0.0 || ry <= 0.0 {
+        return true;
+    }
+    let (cx, cy) = if x < x0 + rx && y < y0 + ry {
+        (x0 + rx, y0 + ry)
+    } else if x > x0 + w - rx && y < y0 + ry {
+        (x0 + w - rx, y0 + ry)
+    } else if x > x0 + w - rx && y > y0 + h - ry {
+        (x0 + w - rx, y0 + h - ry)
+    } else if x < x0 + rx && y > y0 + h - ry {
+        (x0 + rx, y0 + h - ry)
+    } else {
+        return true;
+    };
+    let dx = (x - cx) / rx;
+    let dy = (y - cy) / ry;
+    dx * dx + dy * dy <= 1.0
+}
+
+fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-12 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let dx = px - (ax + t * abx);
+    let dy = py - (ay + t * aby);
+    dx * dx + dy * dy
+}
+
+fn point_in_paths(px: f32, py: f32, paths: &Paths, even_odd: bool) -> bool {
+    let mut winding = 0i32;
+    let mut crossings = 0u32;
+    for (pts, _) in paths {
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        let mut prev = pts[n - 1];
+        for &cur in pts {
+            let (x0, y0) = prev;
+            let (x1, y1) = cur;
+            if even_odd {
+                if (y0 > py) != (y1 > py) {
+                    let ix = x0 + (py - y0) * (x1 - x0) / (y1 - y0);
+                    if px < ix {
+                        crossings += 1;
+                    }
+                }
+            } else if y0 <= py {
+                if y1 > py && (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) > 0.0 {
+                    winding += 1;
+                }
+            } else if y1 <= py && (x1 - x0) * (py - y0) - (px - x0) * (y1 - y0) < 0.0 {
+                winding -= 1;
+            }
+            prev = cur;
+        }
+    }
+    if even_odd {
+        crossings % 2 == 1
+    } else {
+        winding != 0
+    }
+}
+
+fn point_near_paths(px: f32, py: f32, paths: &Paths, half_stroke: f32) -> bool {
+    if half_stroke <= 0.0 {
+        return false;
+    }
+    let limit_sq = half_stroke * half_stroke;
+    for (pts, closed) in paths {
+        if pts.len() < 2 {
+            continue;
+        }
+        for w in pts.windows(2) {
+            if dist_sq_to_segment(px, py, w[0].0, w[0].1, w[1].0, w[1].1) <= limit_sq {
+                return true;
+            }
+        }
+        if *closed {
+            let first = pts[0];
+            let last = pts[pts.len() - 1];
+            if dist_sq_to_segment(px, py, last.0, last.1, first.0, first.1) <= limit_sq {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn hit_shape_local(
+    e: &Element,
+    state: &SvgStyle,
+    ux: f32,
+    uy: f32,
+    test_fill: bool,
+    test_stroke: bool,
+    clip_mode: bool,
+) -> bool {
+    let (width, height) = state.viewport;
+    let x = |name| e.length(name, width, 0.0);
+    let y = |name| e.length(name, height, 0.0);
+    let half_stroke = (state.stroke_width * 0.5).max(0.0);
+    let even_odd = if clip_mode {
+        e.attr("clip-rule") == Some("evenodd") || state.fill_rule_evenodd
+    } else {
+        state.fill_rule_evenodd
+    };
+
+    match e.name.as_str() {
+        "circle" => {
+            let cx = x("cx");
+            let cy = y("cy");
+            let r = e.length(
+                "r",
+                width.hypot(height) * std::f32::consts::FRAC_1_SQRT_2,
+                0.0,
+            );
+            if r <= 0.0 {
+                return false;
+            }
+            let d = (ux - cx).hypot(uy - cy);
+            if test_fill && d <= r {
+                return true;
+            }
+            if test_stroke && (d - r).abs() <= half_stroke {
+                return true;
+            }
+            false
+        }
+        "ellipse" => {
+            let cx = x("cx");
+            let cy = y("cy");
+            let rx = x("rx");
+            let ry = y("ry");
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            if test_fill {
+                let nx = (ux - cx) / rx;
+                let ny = (uy - cy) / ry;
+                if nx * nx + ny * ny <= 1.0 {
+                    return true;
+                }
+            }
+            if test_stroke {
+                let paths = geometry::shape(e, state);
+                return point_near_paths(ux, uy, &paths, half_stroke);
+            }
+            false
+        }
+        "rect" => {
+            let (x0, y0, w, h) = (x("x"), y("y"), x("width"), y("height"));
+            if w <= 0.0 || h <= 0.0 {
+                return false;
+            }
+            let rx = e.length("rx", width, y("ry")).clamp(0.0, w * 0.5);
+            let ry = e.length("ry", height, x("rx")).clamp(0.0, h * 0.5);
+            if test_fill && point_in_rounded_rect(ux, uy, x0, y0, w, h, rx, ry) {
+                return true;
+            }
+            if test_stroke {
+                let paths = geometry::shape(e, state);
+                return point_near_paths(ux, uy, &paths, half_stroke);
+            }
+            false
+        }
+        "line" => {
+            if !test_stroke {
+                return false;
+            }
+            let d_sq = dist_sq_to_segment(ux, uy, x("x1"), y("y1"), x("x2"), y("y2"));
+            d_sq <= half_stroke * half_stroke
+        }
+        "polygon" | "polyline" | "path" => {
+            let paths = geometry::shape(e, state);
+            if paths.is_empty() {
+                return false;
+            }
+            let [bx, by, bw, bh] = geometry::bounds(&paths);
+            if !bx.is_finite() || !by.is_finite() {
+                return false;
+            }
+            let pad = if test_stroke { half_stroke } else { 0.0 };
+            if ux < bx - pad || ux > bx + bw + pad || uy < by - pad || uy > by + bh + pad {
+                return false;
+            }
+            if test_fill && point_in_paths(ux, uy, &paths, even_odd) {
+                return true;
+            }
+            if test_stroke && point_near_paths(ux, uy, &paths, half_stroke) {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+impl Scene {
+    pub(super) fn hit_test(
+        &self,
+        content_w: f32,
+        content_h: f32,
+        local_x: f32,
+        local_y: f32,
+    ) -> Option<NodeId> {
+        let root = self.nodes.first()?;
+        let vb = geometry::view_box(root);
+        let initial = vb.unwrap_or([0.0, 0.0, content_w.max(1.0), content_h.max(1.0)]);
+        let w = root.length("width", initial[2], initial[2]).max(1.0);
+        let h = root.length("height", initial[3], initial[3]).max(1.0);
+        let rect = vb.unwrap_or([0.0, 0.0, w, h]);
+        let mut style = SvgStyle::default();
+        style.transform = geometry::viewport(root, rect, content_w.max(1.0), content_h.max(1.0));
+        style.viewport = (rect[2], rect[3]);
+        self.hit_node(0, &style, local_x, local_y, &mut Budget::new(), Mode::Normal)
+    }
+
+    fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
+        for child in self.children(clip_id) {
+            if b.commands == 0 {
+                break;
+            }
+            let ce = &self.nodes[child];
+            if is_display_none(ce) {
+                continue;
+            }
+            let st = apply_style_attrs(base, &ce.attrs, &ce.css);
+            if matches!(
+                ce.name.as_str(),
+                "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path"
+            ) {
+                if let Some(inv) = st.transform.inverse() {
+                    let (ux, uy) = inv.apply(px, py);
+                    if hit_shape_local(ce, &st, ux, uy, true, false, true) {
+                        return true;
+                    }
+                }
+            } else if ce.name == "use" {
+                let target = ce
+                    .href()
+                    .and_then(|h| self.ids.get(h).map(|&idx| (self, idx)))
+                    .or_else(|| self.external.get(&child).map(|(s, idx)| (s.as_ref(), *idx)));
+                if let Some((scene, next)) = target {
+                    let (w, h) = st.viewport;
+                    let mut ubase = st.clone();
+                    ubase.transform = ubase
+                        .transform
+                        .translated(ce.length("x", w, 0.0), ce.length("y", h, 0.0));
+                    let te = &scene.nodes[next];
+                    let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
+                    if let Some(inv) = tst.transform.inverse() {
+                        let (ux, uy) = inv.apply(px, py);
+                        if hit_shape_local(te, &tst, ux, uy, true, false, true) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn hit_node(
+        &self,
+        id: usize,
+        parent: &SvgStyle,
+        px: f32,
+        py: f32,
+        b: &mut Budget,
+        mode: Mode,
+    ) -> Option<NodeId> {
+        let e = &self.nodes[id];
+        if b.commands == 0 {
+            return None;
+        }
+        b.commands -= 1;
+        let key = (std::ptr::from_ref(self), id);
+        if is_display_none(e) || b.active.len() >= 48 || b.active.contains(&key) {
+            return None;
+        }
+        let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        if state.transform.m.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        let (w, h) = state.viewport;
+        if e.name == "svg" && id != 0 {
+            state.transform = state
+                .transform
+                .translated(e.length("x", w, 0.0), e.length("y", h, 0.0));
+            let (nw, nh) = (e.length("width", w, w), e.length("height", h, h));
+            if nw <= 0.0 || nh <= 0.0 {
+                return None;
+            }
+            if let Some(inv) = state.transform.inverse() {
+                let (lx, ly) = inv.apply(px, py);
+                if lx < 0.0 || lx > nw || ly < 0.0 || ly > nh {
+                    return None;
+                }
+            }
+            let vb = geometry::view_box(e).unwrap_or([0.0, 0.0, nw, nh]);
+            state.transform = state.transform.then(geometry::viewport(e, vb, nw, nh));
+            state.viewport = (vb[2], vb[3]);
+        }
+
+        if let Some(clip_id) = self.fragment(e, "clip-path", "clippath") {
+            let mut base = SvgStyle {
+                transform: state.transform,
+                viewport: state.viewport,
+                ..Default::default()
+            };
+            if self.nodes[clip_id].attr("clipPathUnits") == Some("objectBoundingBox") {
+                let bounds = geometry::bounds(&geometry::shape(e, &state));
+                if bounds.iter().all(|v| v.is_finite()) {
+                    let [bx, by, bw, bh] = bounds;
+                    base.transform = base.transform.then(Affine2D {
+                        m: [bw, 0.0, 0.0, bh, bx, by],
+                    });
+                    base.viewport = (1.0, 1.0);
+                }
+            }
+            if !self.hit_clip_path(clip_id, &base, px, py, b) {
+                return None;
+            }
+        }
+
+        b.active.push(key);
+        let result = match e.name.as_str() {
+            "#text" | "defs" | "title" | "desc" | "metadata" | "pattern" | "filter" | "style"
+            | "script" | "lineargradient" | "radialgradient" | "mask" | "clippath" => None,
+            "symbol" if mode != Mode::Reference => None,
+            "use" => {
+                let target = if let Some(&local) = e.href().and_then(|h| self.ids.get(h)) {
+                    Some((self, local))
+                } else {
+                    self.external.get(&id).map(|(other, idx)| (other.as_ref(), *idx))
+                };
+                if let Some((scene, next)) = target {
+                    let target_el = &scene.nodes[next];
+                    let (w, h) = state.viewport;
+                    let mut base = state.clone();
+                    base.transform = base
+                        .transform
+                        .translated(e.length("x", w, 0.0), e.length("y", h, 0.0));
+                    let mut valid = true;
+                    if (target_el.name == "symbol" || (target_el.name == "svg" && next == 0))
+                        && let Some(vb) = geometry::view_box(target_el)
+                    {
+                        let (width, height) = (e.length("width", w, w), e.length("height", h, h));
+                        if width <= 0.0 || height <= 0.0 {
+                            valid = false;
+                        } else {
+                            base.transform = base
+                                .transform
+                                .then(geometry::viewport(target_el, vb, width, height));
+                            base.viewport = (vb[2], vb[3]);
+                        }
+                    }
+                    if valid && scene.hit_node(next, &base, px, py, b, Mode::Reference).is_some() {
+                        e.dom_id
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "text" => self.hit_test_text(id, &state, px, py, b),
+            "image" | "foreignobject" => {
+                let can_hit = state.pointer_events != PointerEvents::None
+                    && (state.visible
+                        || !matches!(
+                            state.pointer_events,
+                            PointerEvents::VisiblePainted
+                                | PointerEvents::VisibleFill
+                                | PointerEvents::VisibleStroke
+                                | PointerEvents::Visible
+                        ));
+                if can_hit
+                    && let Some(inv) = state.transform.inverse()
+                {
+                    let (ux, uy) = inv.apply(px, py);
+                    let (x0, y0) = (e.length("x", w, 0.0), e.length("y", h, 0.0));
+                    let (iw, ih) = (e.length("width", w, 0.0), e.length("height", h, 0.0));
+                    if iw > 0.0 && ih > 0.0 && ux >= x0 && ux <= x0 + iw && uy >= y0 && uy <= y0 + ih {
+                        e.dom_id
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            "path" | "line" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => {
+                let (test_fill, test_stroke) = pointer_test_modes(e, &state);
+                if (test_fill || test_stroke)
+                    && let Some(inv) = state.transform.inverse()
+                {
+                    let (ux, uy) = inv.apply(px, py);
+                    if hit_shape_local(e, &state, ux, uy, test_fill, test_stroke, false) {
+                        e.dom_id
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let children: Vec<usize> = self.children(id).collect();
+                let mut found = None;
+                for child in children.into_iter().rev() {
+                    if b.commands == 0 {
+                        break;
+                    }
+                    if let Some(hit) = self.hit_node(child, &state, px, py, b, mode) {
+                        found = Some(hit);
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        b.active.pop();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::svg::InlineSvg;
+    use ferrum_html::parse_html;
+    use std::collections::HashMap;
+
+    #[test]
+    fn hit_tests_letterboxed_viewbox_transparent_fill_stroke_and_clip_path() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                    <clipPath id="clip"><rect x="0" y="0" width="50" height="100"/></clipPath>
+                </defs>
+                <circle id="hit-ring" cx="50" cy="50" r="20" fill="transparent"/>
+                <circle id="hollow" cx="50" cy="50" r="10" fill="none" stroke="#000" stroke-width="4"/>
+                <rect id="clipped" x="0" y="0" width="100" height="20" fill="#123456" clip-path="url(#clip)"/>
+                <ellipse id="ell" cx="80" cy="80" rx="15" ry="8" fill="#654321"/>
+                <line id="ln" x1="10" y1="80" x2="40" y2="80" stroke="#000" stroke-width="6"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        // 400x200 box with viewBox 100x100 xMidYMid meet: scale=2, x_offset=100, y_offset=0.
+        // SVG (50, 50) -> CSS (200, 100). Inside hollow circle (fill="none"), so falls through to transparent #hit-ring!
+        assert_eq!(
+            svg.hit_test(root, 400.0, 200.0, 200.0, 100.0),
+            doc.get_element_by_id("hit-ring")
+        );
+        // SVG (60, 50) -> CSS (220, 100). Right on #hollow's stroke ring (r=10, stroke-width=4 -> 8..12)!
+        assert_eq!(
+            svg.hit_test(root, 400.0, 200.0, 220.0, 100.0),
+            doc.get_element_by_id("hollow")
+        );
+        // SVG (25, 10) -> CSS (150, 20). Inside #clip (x<=50) -> hits #clipped.
+        assert_eq!(
+            svg.hit_test(root, 400.0, 200.0, 150.0, 20.0),
+            doc.get_element_by_id("clipped")
+        );
+        // SVG (75, 10) -> CSS (250, 20). Outside #clip (x>50) -> misses #clipped!
+        assert_eq!(svg.hit_test(root, 400.0, 200.0, 250.0, 20.0), None);
+        // SVG (80, 80) -> CSS (260, 160). Hits #ell.
+        assert_eq!(
+            svg.hit_test(root, 400.0, 200.0, 260.0, 160.0),
+            doc.get_element_by_id("ell")
+        );
+        // SVG (25, 80) -> CSS (150, 160). Hits #ln stroke.
+        assert_eq!(
+            svg.hit_test(root, 400.0, 200.0, 150.0, 160.0),
+            doc.get_element_by_id("ln")
+        );
+    }
+}

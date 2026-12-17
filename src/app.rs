@@ -910,7 +910,9 @@ impl BrowserApp {
                 }
                 let vp = self.chrome_layout.webpage_viewport;
                 if vp.contains(self.mouse_pos.0, self.mouse_pos.1)
-                    && (!vp.contains(x, y) || self.is_point_in_floating_ui(x, y) || self.over_exit(x, y)) {
+                    && (!vp.contains(x, y) || self.is_point_in_floating_ui(x, y) || self.over_exit(x, y))
+                    && !self.tabs[self.active_tab].is_capturing_pointer()
+                {
                     self.tabs[self.active_tab].handle_mouse_move(
                         vp, -1., -1., Modifiers::default(), &mut self.fonts,
                     );
@@ -1056,8 +1058,14 @@ impl BrowserApp {
                 }
 
                 let vp = self.chrome_layout.webpage_viewport;
-                if vp.contains(x, y) && !self.is_point_in_floating_ui(x, y) {
-                    let menu = self.release_page_menu(button, x, y);
+                let inside_vp = vp.contains(x, y) && !self.is_point_in_floating_ui(x, y);
+                if inside_vp || self.tabs[self.active_tab].is_capturing_pointer() {
+                    let menu = if inside_vp {
+                        self.release_page_menu(button, x, y)
+                    } else {
+                        self.pending_page_menu = None;
+                        None
+                    };
                     let action = self.tabs[self.active_tab].release_mouse(
                         vp,
                         button,
@@ -1229,6 +1237,10 @@ impl BrowserApp {
             } else {
                 CursorIcon::Default
             };
+        }
+        if self.tabs[self.active_tab].is_capturing_pointer() {
+            let vp = cl.webpage_viewport;
+            return self.tabs[self.active_tab].handle_mouse_move(vp, x, y, mods, &mut self.fonts);
         }
         if cl.omnibox_rect.contains(x, y)
             && !cl.star_btn.contains(x, y)

@@ -1011,6 +1011,43 @@ impl LayoutTree {
         })
     }
 
+    /// Exact viewport CSS-pixel border box of `node_id` (no padding expansion,
+    /// works even under CSS `filter` and transforms) for control popups and dragging.
+    pub fn node_border_box_in_viewport(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<Rect> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let it = placed.item(index);
+        let mut border = self.static_nodes[index].border_box;
+        border.x -= it.x_scroll;
+        border.y -= it.y_scroll;
+        Some(mapped(border, it.world))
+    }
+
+    /// Exact local content box (scrolled in layout plane), node style, and world
+    /// transform of `node_id` for inverse-mapping pointer coordinates onto controls.
+    pub(crate) fn node_control_placement(
+        &self,
+        node_id: NodeId,
+        scroll_x: f32,
+        scroll_y: f32,
+        elem_scroll_y: Option<&dyn ElementScroll>,
+    ) -> Option<(Rect, Affine, bool)> {
+        let &index = self.dom_to_index.get(&node_id)?;
+        let placed = self.placements(scroll_x, scroll_y, elem_scroll_y);
+        let it = placed.item(index);
+        let ln = placed.node(index);
+        let mut content = ln.dims.content;
+        content.x -= it.x_scroll;
+        content.y -= it.y_scroll;
+        Some((content, it.world, ln.style.direction_rtl))
+    }
+
     /// Returns the viewport CSS-pixel padding-box rect of an overflow-clipped
     /// scroll container at `(scroll_x, scroll_y, elem_scroll_y)`. This is the
     /// region whose pixels change when that container's own scroll offset moves.

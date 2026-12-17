@@ -473,6 +473,7 @@ struct Status {
     top_layer: Option<usize>,
     link: Option<String>,
     selected: bool,
+    pointer_captured: bool,
     matches: usize,
     active_match: Option<usize>,
 }
@@ -501,6 +502,7 @@ impl Status {
             top_layer: tab.fullscreen_element().map(|n| n.0),
             link: tab.hovered_link.clone(),
             selected: !tab.selected_text.is_empty(),
+            pointer_captured: tab.is_capturing_pointer(),
             matches: tab.search_matches.len(),
             active_match: tab.active_match,
         }
@@ -744,6 +746,7 @@ pub(super) struct Client {
     committed_url: Option<Url>,
     pub(super) has_csp: bool,
     pub(super) selected: bool,
+    pub(super) pointer_captured: bool,
     busy: bool,
     suppress_fullscreen: u64,
     suppress_console: u64,
@@ -1025,6 +1028,7 @@ impl Client {
                 self.pointer = None;
                 self.inspector = Inspector::default();
                 self.has_csp = false;
+                self.pointer_captured = false;
                 self.back = false;
                 self.forward = false;
                 self.back_same_doc = false;
@@ -1108,6 +1112,7 @@ impl Client {
             self.busy = status.busy;
             self.has_csp = status.has_csp;
             self.selected = status.selected;
+            self.pointer_captured = status.pointer_captured;
             self.matches = status.matches;
             (self.back, self.forward) = (status.back, status.forward);
             (self.back_same_doc, self.forward_same_doc) =
@@ -1854,6 +1859,7 @@ impl Tab {
             committed_url: None,
             has_csp: false,
             selected: false,
+            pointer_captured: false,
             busy: started,
             ack: 0,
             last_tick: Instant::now(),
@@ -2180,6 +2186,7 @@ impl Tab {
         self.loaded_from_cache = false;
         self.hovered_link = None;
         c.has_csp = false;
+        c.pointer_captured = false;
         self.url = req.url.clone();
         self.title = self.language.strings().tab_loading_generic.to_owned();
         self.pending_requests = 1;

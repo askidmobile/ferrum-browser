@@ -525,7 +525,9 @@ fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVa
         .layout
         .as_ref()
         .map(|tree| {
-            tree.elements_from_point(
+            tree.elements_from_point_in_doc(
+                &rt.doc,
+                &rt.view.styles,
                 x.to_number() as f32,
                 y.to_number() as f32,
                 rt.scroll_pos,

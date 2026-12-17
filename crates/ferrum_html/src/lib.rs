@@ -3,6 +3,7 @@
 mod component;
 pub use component::{Reaction, ShadowRoot, valid_custom_element_name};
 mod control;
+pub use control::RangeSpec;
 pub mod dom;
 pub mod mutation;
 pub mod entities;

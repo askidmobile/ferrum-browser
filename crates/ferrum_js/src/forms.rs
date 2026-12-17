@@ -113,6 +113,7 @@ pub fn value(doc: &Document, id: NodeId) -> String {
                 .join(" ")
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
+        "range" => e.range_value_string(),
         _ => e.input_value.clone(),
     }
 }

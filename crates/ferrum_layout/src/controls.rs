@@ -325,3 +325,769 @@ pub fn text_control_offset(
     }
     None
 }
+
+fn range_is_vertical(el: &ElementData, w: f32, h: f32) -> bool {
+    el.get_attr("orient")
+        .is_some_and(|v| v.eq_ignore_ascii_case("vertical"))
+        || (h > w * 1.5 && w > 0.0)
+}
+
+fn range_thumb_diameter(minor: f32, major: f32, z: f32) -> f32 {
+    minor
+        .min(18.0 * z)
+        .clamp(12.0 * z, 18.0 * z)
+        .min(major.max(4.0 * z))
+}
+
+/// Paints `<input type="range">` with track, filled progress segment, and circular thumb.
+pub(crate) fn paint_range(
+    painter: &mut Painter,
+    params: &PaintWebpageParams<'_>,
+    id: NodeId,
+    node: &LayoutNode,
+    el: &ElementData,
+    rect: Rect,
+    opacity: f32,
+) {
+    let z = params.zoom.max(0.1);
+    if rect.width <= 0.5 || rect.height <= 0.5 {
+        return;
+    }
+    let eff_opacity = if el.disabled { opacity * 0.45 } else { opacity };
+    let a = (255.0 * eff_opacity).round().clamp(0.0, 255.0) as u8;
+    let dark = node.style.dark_color_scheme;
+    let accent = node
+        .style
+        .accent_color
+        .map(|c| c.with_opacity(eff_opacity).to_rgba_array())
+        .unwrap_or_else(|| {
+            if dark {
+                [96, 165, 250, a]
+            } else {
+                [37, 99, 235, a]
+            }
+        });
+    let track_bg = if dark {
+        [71, 85, 105, a]
+    } else {
+        [203, 213, 225, a]
+    };
+
+    let spec = el.range_spec();
+    let frac = spec.fraction(el.range_value());
+    let vertical = range_is_vertical(el, rect.width, rect.height);
+    let rtl = node.style.direction_rtl;
+    let minor = if vertical { rect.width } else { rect.height };
+    let major = if vertical { rect.height } else { rect.width };
+    let thumb_d = range_thumb_diameter(minor, major, z);
+    let thumb_r = thumb_d * 0.5;
+    let track_t = (minor * 0.3).clamp(4.0 * z, 8.0 * z).min(minor.max(2.0 * z));
+    let track_r = [track_t * 0.5; 4];
+    let travel = (major - thumb_d).max(0.0);
+
+    let (thumb_cx, thumb_cy) = if vertical {
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.bottom() - thumb_r - frac * travel;
+        if !node.style.appearance_none || node.style.background_color.a == 0 {
+            painter.fill_rounded_rect(
+                cx - track_t * 0.5,
+                rect.y,
+                track_t,
+                rect.height,
+                track_r,
+                track_bg,
+            );
+        }
+        let filled_h = (rect.bottom() - cy).clamp(0.0, rect.height);
+        if filled_h > 0.5 {
+            painter.fill_rounded_rect(
+                cx - track_t * 0.5,
+                cy,
+                track_t,
+                filled_h,
+                track_r,
+                accent,
+            );
+        }
+        (cx, cy)
+    } else {
+        let vfrac = if rtl { 1.0 - frac } else { frac };
+        let cx = rect.x + thumb_r + vfrac * travel;
+        let cy = rect.y + rect.height * 0.5;
+        if !node.style.appearance_none || node.style.background_color.a == 0 {
+            painter.fill_rounded_rect(
+                rect.x,
+                cy - track_t * 0.5,
+                rect.width,
+                track_t,
+                track_r,
+                track_bg,
+            );
+        }
+        if rtl {
+            let filled_w = (rect.right() - cx).clamp(0.0, rect.width);
+            if filled_w > 0.5 {
+                painter.fill_rounded_rect(
+                    cx,
+                    cy - track_t * 0.5,
+                    filled_w,
+                    track_t,
+                    track_r,
+                    accent,
+                );
+            }
+        } else {
+            let filled_w = (cx - rect.x).clamp(0.0, rect.width);
+            if filled_w > 0.5 {
+                painter.fill_rounded_rect(
+                    rect.x,
+                    cy - track_t * 0.5,
+                    filled_w,
+                    track_t,
+                    track_r,
+                    accent,
+                );
+            }
+        }
+        (cx, cy)
+    };
+
+    if params.focused_node == Some(id) && !el.disabled {
+        let halo_r = thumb_r + 3.0 * z;
+        let halo_col = [accent[0], accent[1], accent[2], (a as u16 * 75 / 255) as u8];
+        painter.fill_rounded_rect(
+            thumb_cx - halo_r,
+            thumb_cy - halo_r,
+            halo_r * 2.0,
+            halo_r * 2.0,
+            [halo_r; 4],
+            halo_col,
+        );
+    }
+
+    let thumb_x = thumb_cx - thumb_r;
+    let thumb_y = thumb_cy - thumb_r;
+    painter.fill_rounded_rect(thumb_x, thumb_y, thumb_d, thumb_d, [thumb_r; 4], accent);
+    let ring = if dark {
+        [241, 245, 249, a]
+    } else {
+        [255, 255, 255, a]
+    };
+    painter.stroke_rounded_border(
+        thumb_x,
+        thumb_y,
+        thumb_d,
+        thumb_d,
+        [thumb_r; 4],
+        [1.5 * z; 4],
+        [ring; 4],
+    );
+}
+
+/// Maps a screen coordinate `(screen_x, screen_y)` onto a normalized `[0.0, 1.0]`
+/// slider fraction using the exact track/thumb geometry painted by `paint_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn range_fraction_at_point(
+    tree: &LayoutTree,
+    id: NodeId,
+    el: &ElementData,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll: Option<&dyn crate::ElementScroll>,
+) -> Option<f32> {
+    let scale = zoom.max(0.1);
+    let (content, world, rtl) =
+        tree.node_control_placement(id, scroll_x / scale, scroll_y / scale, elem_scroll)?;
+    let vx = (screen_x - viewport_rect.x) / scale;
+    let vy = (screen_y - viewport_rect.y) / scale;
+    let (lx, ly) = if world == ferrum_css::matrix::Affine::IDENTITY {
+        (vx, vy)
+    } else {
+        world.inverse()?.point(vx, vy)
+    };
+    let vertical = range_is_vertical(el, content.width, content.height);
+    let minor = if vertical { content.width } else { content.height };
+    let major = if vertical { content.height } else { content.width };
+    let thumb_d = range_thumb_diameter(minor, major, 1.0);
+    let thumb_r = thumb_d * 0.5;
+    let travel = (major - thumb_d).max(1e-3);
+    let frac = if vertical {
+        ((content.bottom() - thumb_r - ly) / travel).clamp(0.0, 1.0)
+    } else {
+        let raw = ((lx - (content.x + thumb_r)) / travel).clamp(0.0, 1.0);
+        if rtl { 1.0 - raw } else { raw }
+    };
+    Some(frac)
+}
+
+/// One row in an open `<select>` dropdown popup (`option_node == None` for `<optgroup>` headers).
+#[derive(Debug, Clone)]
+pub struct SelectPopupEntry {
+    pub option_node: Option<NodeId>,
+    pub label: String,
+    pub disabled: bool,
+    pub selected: bool,
+    pub indented: bool,
+}
+
+/// Interactive overlay popup menu for a `<select>` element.
+#[derive(Debug, Clone)]
+pub struct SelectPopup {
+    pub select_node: NodeId,
+    pub items: Vec<SelectPopupEntry>,
+    pub highlighted: Option<usize>,
+    pub scroll_offset: usize,
+    pub dark_mode: bool,
+    pub font_size: f32,
+    pub font_family: String,
+    pub accent_color: Option<[u8; 4]>,
+}
+
+/// Resolved screen-pixel geometry for an open `<select>` popup menu.
+#[derive(Debug, Clone, Copy)]
+pub struct SelectPopupGeometry {
+    pub popup_rect: Rect,
+    pub row_height: f32,
+    pub pad_y: f32,
+    pub visible_count: usize,
+    pub scroll_offset: usize,
+}
+
+fn option_label(doc: &ferrum_html::Document, opt_id: NodeId, el: &ElementData) -> String {
+    if let Some(lbl) = el.get_attr("label").map(str::trim).filter(|s| !s.is_empty()) {
+        return lbl.to_owned();
+    }
+    doc.text_content(opt_id)
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn option_is_disabled(doc: &ferrum_html::Document, opt_id: NodeId) -> bool {
+    if doc.as_element(opt_id).is_some_and(|e| e.disabled) {
+        return true;
+    }
+    for anc in doc.ancestors(opt_id) {
+        if let Some(e) = doc.as_element(anc) {
+            if e.tag_name == "optgroup" && e.disabled {
+                return true;
+            }
+            if e.tag_name == "select" {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Returns the label of the currently selected `<option>` for a closed `<select>`.
+pub(crate) fn select_display_label(doc: &ferrum_html::Document, select_id: NodeId, el: &ElementData) -> String {
+    let mut selected_label: Option<String> = None;
+    let mut first_enabled_label: Option<String> = None;
+    for desc in doc.descendants(select_id) {
+        if let Some(opt_el) = doc.as_element(desc)
+            && opt_el.tag_name == "option"
+        {
+            let label = option_label(doc, desc, opt_el);
+            if first_enabled_label.is_none() && !option_is_disabled(doc, desc) {
+                first_enabled_label = Some(label.clone());
+            }
+            if opt_el.selected {
+                selected_label = Some(label);
+            }
+        }
+    }
+    if let Some(lbl) = selected_label {
+        return lbl;
+    }
+    if !el.dirty_value
+        && let Some(lbl) = first_enabled_label
+    {
+        return lbl;
+    }
+    if !el.input_value.is_empty() {
+        return el.input_value.clone();
+    }
+    String::new()
+}
+
+impl SelectPopup {
+    /// Builds a dropdown popup from the live DOM subtree of `select_node`.
+    pub fn from_dom(
+        doc: &ferrum_html::Document,
+        select_node: NodeId,
+        style: Option<&ferrum_css::ComputedStyle>,
+        dark_mode: bool,
+    ) -> Option<Self> {
+        let sel_el = doc.as_element(select_node)?;
+        if sel_el.tag_name != "select" || sel_el.disabled {
+            return None;
+        }
+        if sel_el.get_attr("multiple").is_some()
+            || sel_el
+                .get_attr("size")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|n| n > 1)
+        {
+            return None;
+        }
+
+        // Determine currently selected option matching HTML / `forms::selected`.
+        let mut selected_opt: Option<NodeId> = None;
+        let mut first_enabled: Option<NodeId> = None;
+        for desc in doc.descendants(select_node) {
+            if let Some(opt_el) = doc.as_element(desc)
+                && opt_el.tag_name == "option"
+            {
+                if first_enabled.is_none() && !option_is_disabled(doc, desc) {
+                    first_enabled = Some(desc);
+                }
+                if opt_el.selected {
+                    selected_opt = Some(desc);
+                }
+            }
+        }
+        if selected_opt.is_none() && !sel_el.dirty_value {
+            selected_opt = first_enabled;
+        }
+
+        let mut items = Vec::new();
+        for child_id in doc.element_children(select_node) {
+            let Some(child_el) = doc.as_element(child_id) else {
+                continue;
+            };
+            match child_el.tag_name.as_str() {
+                "option" => {
+                    let label = option_label(doc, child_id, child_el);
+                    items.push(SelectPopupEntry {
+                        option_node: Some(child_id),
+                        label,
+                        disabled: child_el.disabled,
+                        selected: selected_opt == Some(child_id),
+                        indented: false,
+                    });
+                }
+                "optgroup" => {
+                    let group_disabled = child_el.disabled;
+                    let group_label = child_el
+                        .get_attr("label")
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    items.push(SelectPopupEntry {
+                        option_node: None,
+                        label: group_label,
+                        disabled: true,
+                        selected: false,
+                        indented: false,
+                    });
+                    for opt_id in doc.element_children(child_id) {
+                        if let Some(opt_el) = doc.as_element(opt_id)
+                            && opt_el.tag_name == "option"
+                        {
+                            let label = option_label(doc, opt_id, opt_el);
+                            items.push(SelectPopupEntry {
+                                option_node: Some(opt_id),
+                                label,
+                                disabled: group_disabled || opt_el.disabled,
+                                selected: selected_opt == Some(opt_id),
+                                indented: true,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if items.is_empty() {
+            return None;
+        }
+
+        let highlighted = items
+            .iter()
+            .position(|it| it.selected && it.option_node.is_some() && !it.disabled)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|it| it.option_node.is_some() && !it.disabled)
+            });
+
+        let (font_size, font_family, accent_color, is_dark) = if let Some(st) = style {
+            (
+                st.font_size.clamp(11.0, 28.0),
+                st.font_family.clone(),
+                st.accent_color.map(|c| c.to_rgba_array()),
+                st.dark_color_scheme || dark_mode,
+            )
+        } else {
+            (14.0, String::from("Segoe UI, Arial, sans-serif"), None, dark_mode)
+        };
+
+        let mut popup = Self {
+            select_node,
+            items,
+            highlighted,
+            scroll_offset: 0,
+            dark_mode: is_dark,
+            font_size,
+            font_family,
+            accent_color,
+        };
+        popup.ensure_highlighted_visible(10);
+        Some(popup)
+    }
+
+    pub fn highlighted_option(&self) -> Option<NodeId> {
+        let idx = self.highlighted?;
+        let item = self.items.get(idx)?;
+        if item.disabled {
+            None
+        } else {
+            item.option_node
+        }
+    }
+
+    pub fn move_highlight(&mut self, delta: isize, max_visible: usize) -> bool {
+        let enabled: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| (it.option_node.is_some() && !it.disabled).then_some(i))
+            .collect();
+        if enabled.is_empty() {
+            return false;
+        }
+        let next = match self.highlighted.and_then(|cur| enabled.iter().position(|&i| i == cur)) {
+            Some(pos) => {
+                let target = (pos as isize + delta).clamp(0, enabled.len() as isize - 1) as usize;
+                enabled[target]
+            }
+            None => {
+                if delta < 0 {
+                    *enabled.last().unwrap()
+                } else {
+                    enabled[0]
+                }
+            }
+        };
+        if self.highlighted != Some(next) {
+            self.highlighted = Some(next);
+            self.ensure_highlighted_visible(max_visible);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn highlight_edge(&mut self, end: bool, max_visible: usize) -> bool {
+        let next = if end {
+            self.items
+                .iter()
+                .rposition(|it| it.option_node.is_some() && !it.disabled)
+        } else {
+            self.items
+                .iter()
+                .position(|it| it.option_node.is_some() && !it.disabled)
+        };
+        if next.is_some() && self.highlighted != next {
+            self.highlighted = next;
+            self.ensure_highlighted_visible(max_visible);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ensure_highlighted_visible(&mut self, max_visible: usize) {
+        let vis = max_visible.max(1);
+        let max_off = self.items.len().saturating_sub(vis);
+        self.scroll_offset = self.scroll_offset.min(max_off);
+        if let Some(hi) = self.highlighted {
+            if hi < self.scroll_offset {
+                self.scroll_offset = hi;
+            } else if hi >= self.scroll_offset + vis {
+                self.scroll_offset = hi + 1 - vis;
+            }
+            self.scroll_offset = self.scroll_offset.min(max_off);
+        }
+    }
+
+    pub fn scroll_by_rows(&mut self, delta: isize, max_visible: usize) -> bool {
+        let vis = max_visible.max(1);
+        let max_off = self.items.len().saturating_sub(vis);
+        let next = (self.scroll_offset as isize + delta).clamp(0, max_off as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Computes the screen-pixel geometry of an open `<select>` dropdown popup.
+#[allow(clippy::too_many_arguments)]
+pub fn select_popup_geometry(
+    tree: &LayoutTree,
+    fonts: &mut FontSystem,
+    popup: &SelectPopup,
+    viewport_rect: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll: Option<&dyn crate::ElementScroll>,
+) -> Option<SelectPopupGeometry> {
+    let scale = zoom.max(0.1);
+    let anchor_css = tree.node_border_box_in_viewport(
+        popup.select_node,
+        scroll_x / scale,
+        scroll_y / scale,
+        elem_scroll,
+    )?;
+    let anchor = Rect {
+        x: viewport_rect.x + anchor_css.x * scale,
+        y: viewport_rect.y + anchor_css.y * scale,
+        width: anchor_css.width * scale,
+        height: anchor_css.height * scale,
+    };
+    let fs = popup.font_size * scale;
+    let row_height = (fs * 1.75).clamp(24.0 * scale, 42.0 * scale);
+    let pad_y = 4.0 * scale;
+    let avail_below = (viewport_rect.bottom() - anchor.bottom() - 6.0 * scale).max(0.0);
+    let avail_above = (anchor.y - viewport_rect.y - 6.0 * scale).max(0.0);
+    let max_avail_h = avail_below.max(avail_above).max(row_height + pad_y * 2.0);
+    let max_fit_rows = ((max_avail_h - pad_y * 2.0) / row_height).floor().max(1.0) as usize;
+    let visible_count = popup.items.len().min(10).min(max_fit_rows).max(1);
+
+    let mut max_text_w = 0.0f32;
+    for item in &popup.items {
+        let indent = if item.indented { 12.0 * scale } else { 0.0 };
+        let weight = if item.option_node.is_none() { 700 } else { 400 };
+        let tw = fonts.measure_text(&item.label, &popup.font_family, fs, weight, false, 0.0);
+        max_text_w = max_text_w.max(tw + indent);
+    }
+    let min_w = anchor.width.max(120.0 * scale);
+    let max_w = (viewport_rect.width - 8.0 * scale).max(min_w.min(viewport_rect.width));
+    let popup_w = (max_text_w + 38.0 * scale).max(min_w).min(max_w);
+    let popup_h = visible_count as f32 * row_height + pad_y * 2.0;
+
+    let place_above = avail_below < popup_h && avail_above > avail_below;
+    let y = if place_above {
+        (anchor.y - 2.0 * scale - popup_h).max(viewport_rect.y + 4.0)
+    } else {
+        let raw = anchor.bottom() + 2.0 * scale;
+        if raw + popup_h > viewport_rect.bottom() - 4.0 {
+            (viewport_rect.bottom() - 4.0 - popup_h).max(viewport_rect.y + 4.0)
+        } else {
+            raw
+        }
+    };
+    let x = anchor
+        .x
+        .min(viewport_rect.right() - popup_w - 4.0)
+        .max(viewport_rect.x + 4.0);
+    let max_off = popup.items.len().saturating_sub(visible_count);
+    let scroll_offset = popup.scroll_offset.min(max_off);
+
+    Some(SelectPopupGeometry {
+        popup_rect: Rect {
+            x,
+            y,
+            width: popup_w,
+            height: popup_h,
+        },
+        row_height,
+        pad_y,
+        visible_count,
+        scroll_offset,
+    })
+}
+
+/// Returns the item index inside `popup.items` under `(screen_x, screen_y)`, if inside the popup.
+pub fn select_popup_hit_item(
+    geom: &SelectPopupGeometry,
+    popup: &SelectPopup,
+    screen_x: f32,
+    screen_y: f32,
+) -> Option<usize> {
+    if !geom.popup_rect.contains(screen_x, screen_y) {
+        return None;
+    }
+    let rel_y = screen_y - geom.popup_rect.y - geom.pad_y;
+    if rel_y < 0.0 {
+        return None;
+    }
+    let row = (rel_y / geom.row_height).floor() as usize;
+    if row >= geom.visible_count {
+        return None;
+    }
+    let idx = geom.scroll_offset + row;
+    (idx < popup.items.len()).then_some(idx)
+}
+
+/// Paints the open `<select>` dropdown popup menu on top of the webpage.
+pub fn paint_select_popup(
+    painter: &mut Painter,
+    fonts: &mut FontSystem,
+    popup: &SelectPopup,
+    geom: &SelectPopupGeometry,
+    viewport_rect: Rect,
+    zoom: f32,
+) {
+    let z = zoom.max(0.1);
+    let r = geom.popup_rect;
+    let corner = [6.0 * z; 4];
+
+    painter.push_clip(
+        viewport_rect.x,
+        viewport_rect.y,
+        viewport_rect.width,
+        viewport_rect.height,
+    );
+
+    // Subtle elevation shadow
+    painter.fill_rounded_rect(
+        r.x + 2.0 * z,
+        r.y + 4.0 * z,
+        r.width,
+        r.height,
+        corner,
+        [0, 0, 0, if popup.dark_mode { 95 } else { 42 }],
+    );
+
+    let bg = if popup.dark_mode {
+        [30, 33, 42, 255]
+    } else {
+        [255, 255, 255, 255]
+    };
+    let border = if popup.dark_mode {
+        [71, 85, 105, 255]
+    } else {
+        [203, 213, 225, 255]
+    };
+    let fg = if popup.dark_mode {
+        [241, 245, 249, 255]
+    } else {
+        [24, 24, 27, 255]
+    };
+    let muted = if popup.dark_mode {
+        [148, 163, 184, 255]
+    } else {
+        [100, 116, 139, 255]
+    };
+    let accent = popup.accent_color.unwrap_or(if popup.dark_mode {
+        [59, 130, 246, 255]
+    } else {
+        [37, 99, 235, 255]
+    });
+    let selected_tint = if popup.dark_mode {
+        [51, 65, 85, 255]
+    } else {
+        [239, 246, 255, 255]
+    };
+
+    painter.fill_rounded_rect(r.x, r.y, r.width, r.height, corner, bg);
+    painter.stroke_rounded_border(r.x, r.y, r.width, r.height, corner, [1.0 * z; 4], [border; 4]);
+
+    let fs = popup.font_size * z;
+    let (asc, desc) = fonts.font_vertical_metrics(&popup.font_family, fs, 400, false);
+    let glyph_h = (asc - desc).max(fs);
+    let scrollable = popup.items.len() > geom.visible_count;
+    let right_pad = if scrollable { 10.0 * z } else { 4.0 * z };
+
+    painter.push_clip(r.x + 1.0, r.y + 1.0, (r.width - 2.0).max(0.0), (r.height - 2.0).max(0.0));
+    for row in 0..geom.visible_count {
+        let idx = geom.scroll_offset + row;
+        let Some(item) = popup.items.get(idx) else {
+            break;
+        };
+        let row_y = r.y + geom.pad_y + row as f32 * geom.row_height;
+        let is_highlighted = popup.highlighted == Some(idx) && !item.disabled && item.option_node.is_some();
+
+        if is_highlighted {
+            painter.fill_rounded_rect(
+                r.x + 4.0 * z,
+                row_y + 1.0 * z,
+                (r.width - 4.0 * z - right_pad).max(0.0),
+                (geom.row_height - 2.0 * z).max(1.0),
+                [4.0 * z; 4],
+                accent,
+            );
+        } else if item.selected && item.option_node.is_some() {
+            painter.fill_rounded_rect(
+                r.x + 4.0 * z,
+                row_y + 1.0 * z,
+                (r.width - 4.0 * z - right_pad).max(0.0),
+                (geom.row_height - 2.0 * z).max(1.0),
+                [4.0 * z; 4],
+                selected_tint,
+            );
+        }
+
+        let is_group = item.option_node.is_none();
+        let weight = if is_group { 700 } else { 400 };
+        let text_col = if is_highlighted {
+            [255, 255, 255, 255]
+        } else if item.disabled || is_group {
+            muted
+        } else {
+            fg
+        };
+        let check_w = 18.0 * z;
+        let indent = if item.indented { 12.0 * z } else { 0.0 };
+        let text_x = if is_group {
+            r.x + 10.0 * z
+        } else {
+            r.x + 6.0 * z + check_w + indent
+        };
+        if item.selected && item.option_node.is_some() {
+            let icon_sz = 12.0 * z;
+            painter.stroke_svg_icon(
+                "M 5 12 L 10 17 L 19 7",
+                r.x + 8.0 * z,
+                row_y + (geom.row_height - icon_sz) * 0.5,
+                icon_sz,
+                24.0,
+                1.8 * z,
+                if is_highlighted { [255, 255, 255, 255] } else { accent },
+            );
+        }
+        let baseline = row_y + (geom.row_height - glyph_h) * 0.5 + asc;
+        painter.draw_text(
+            fonts,
+            text_x,
+            baseline,
+            &item.label,
+            &popup.font_family,
+            fs,
+            weight,
+            false,
+            0.0,
+            text_col,
+        );
+    }
+
+    if scrollable {
+        let track_h = (r.height - geom.pad_y * 2.0).max(8.0);
+        let ratio = geom.visible_count as f32 / popup.items.len() as f32;
+        let thumb_h = (track_h * ratio).clamp(18.0 * z, track_h);
+        let max_off = popup.items.len().saturating_sub(geom.visible_count).max(1) as f32;
+        let thumb_y = r.y + geom.pad_y + (geom.scroll_offset as f32 / max_off) * (track_h - thumb_h);
+        painter.fill_rounded_rect(
+            r.right() - 6.0 * z,
+            thumb_y,
+            4.0 * z,
+            thumb_h,
+            [2.0 * z; 4],
+            [148, 163, 184, 170],
+        );
+    }
+
+    painter.pop_clip();
+    painter.pop_clip();
+}

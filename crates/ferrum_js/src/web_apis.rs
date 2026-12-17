@@ -1762,6 +1762,34 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         Ok(JsVal::Undefined)
     });
+    rt.set_native_method(dp, "stepUp", |rt, this, args| {
+        let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && let Some(el) = rt.doc.as_element_mut(nid)
+            && el.is_range_control()
+        {
+            let spec = el.range_spec();
+            let cur = el.range_value();
+            let next = spec.format(cur + n * spec.step_delta());
+            el.assign_value(next);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "stepDown", |rt, this, args| {
+        let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
+        if let Some(nid) = unwrap_dom_node(rt, &this)
+            && let Some(el) = rt.doc.as_element_mut(nid)
+            && el.is_range_control()
+        {
+            let spec = el.range_spec();
+            let cur = el.range_value();
+            let next = spec.format(cur - n * spec.step_delta());
+            el.assign_value(next);
+            rt.dom_mutated = true;
+        }
+        Ok(JsVal::Undefined)
+    });
     rt.set_native_method(dp, "select", |rt, this, _| {
         if let Some(nid) = unwrap_dom_node(rt, &this)
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
@@ -2463,9 +2491,55 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.heap[dp.0].accessor("checked", chk_getter, true, true);
     rt.heap[dp.0].accessor("checked", chk_setter, false, true);
     crate::view::install_elements(rt, dp);
-    rt.set_native_method(dp, "setPointerCapture", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(dp, "releasePointerCapture", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(dp, "hasPointerCapture", |_, _, _| Ok(JsVal::Bool(false)));
+    rt.set_native_method(dp, "setPointerCapture", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let Some(pid) = args.first().map(|v| v.to_i32()) else {
+            return Err(rt.throw_str(
+                "TypeError: Failed to execute 'setPointerCapture' on 'Element': 1 argument required",
+            ));
+        };
+        let Some(&buttons_active) = rt.events.pointer_capture.active_pointers.get(&pid) else {
+            return Err(throw_dom_exception(rt, 8, "NotFoundError"));
+        };
+        if !is_connected_to_main_doc(&rt.doc, nid) {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        if !buttons_active {
+            return Ok(JsVal::Undefined);
+        }
+        rt.events.pointer_capture.pending.insert(pid, nid);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "releasePointerCapture", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Undefined);
+        };
+        let Some(pid) = args.first().map(|v| v.to_i32()) else {
+            return Err(rt.throw_str(
+                "TypeError: Failed to execute 'releasePointerCapture' on 'Element': 1 argument required",
+            ));
+        };
+        if !rt.events.pointer_capture.active_pointers.contains_key(&pid) {
+            return Err(throw_dom_exception(rt, 8, "NotFoundError"));
+        }
+        if rt.events.pointer_capture.pending.get(&pid) == Some(&nid) {
+            rt.events.pointer_capture.pending.remove(&pid);
+        }
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(dp, "hasPointerCapture", |rt, this, args| {
+        let Some(nid) = unwrap_dom_node(rt, &this) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let Some(pid) = args.first().map(|v| v.to_i32()) else {
+            return Ok(JsVal::Bool(false));
+        };
+        let has = rt.events.pointer_capture.pending.get(&pid) == Some(&nid)
+            && is_connected_to_main_doc(&rt.doc, nid);
+        Ok(JsVal::Bool(has))
+    });
     // Standard DOM `Node` type constants on prototype & standard DOM interface constructors
     let node_consts = [
         ("ELEMENT_NODE", 1.0),
@@ -4189,6 +4263,17 @@ pub fn get_dom_node_prop(
         "form" if rt.doc.as_element(nid).is_some_and(|e| matches!(e.tag_name.as_str(), "input" | "select" | "button" | "textarea" | "fieldset")) =>
             Some(Ok(crate::forms::owner(&rt.doc, nid).map(|id| wrap_dom_node(rt, id)).unwrap_or(JsVal::Null))),
         "value" => Some(Ok(JsVal::str(crate::forms::value(&rt.doc, nid)))),
+        "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            let el = rt.doc.as_element(nid).unwrap();
+            let n = if el.is_range_control() {
+                el.range_value()
+            } else if el.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("number")) {
+                el.input_value.trim().parse::<f64>().unwrap_or(f64::NAN)
+            } else {
+                f64::NAN
+            };
+            Some(Ok(JsVal::Number(n)))
+        }
         "checked" => Some(Ok(JsVal::Bool(
             rt.doc.as_element(nid).map(|e| e.checked).unwrap_or(false),
         ))),
@@ -4553,12 +4638,34 @@ pub fn set_dom_node_prop(
             } else if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "option") {
                 rt.doc.set_attribute(nid, "value", &s);
             } else if let Some(el) = rt.doc.as_element_mut(nid) {
-                if el.input_value.is_empty() != s.is_empty() && el.get_attr("placeholder").is_some() {
-                    rt.view.invalidate();
+                if el.is_range_control() {
+                    let spec = el.range_spec();
+                    let parsed = s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                    let sanitized = spec.format(parsed.unwrap_or_else(|| spec.default_value()));
+                    el.assign_value(sanitized);
+                } else {
+                    if el.input_value.is_empty() != s.is_empty() && el.get_attr("placeholder").is_some() {
+                        rt.view.invalidate();
+                    }
+                    el.assign_value(s);
                 }
-                el.assign_value(s);
             }
             rt.dom_mutated = true;
+            Ok(true)
+        }
+        "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
+            let n = val.to_number();
+            if let Some(el) = rt.doc.as_element_mut(nid) {
+                if el.is_range_control() {
+                    let spec = el.range_spec();
+                    let next = spec.format(if n.is_finite() { n } else { spec.default_value() });
+                    el.assign_value(next);
+                } else if el.get_attr("type").is_some_and(|t| t.eq_ignore_ascii_case("number")) {
+                    let next = if n.is_finite() { format!("{n}") } else { String::new() };
+                    el.assign_value(next);
+                }
+                rt.dom_mutated = true;
+            }
             Ok(true)
         }
         "checked" => {
@@ -4761,6 +4868,7 @@ pub struct DomEventInit {
     pub related_target: Option<NodeId>,
     pub movement: (f32, f32),
     pub synthetic: bool,
+    pub pointer_id: Option<i32>,
 }
 
 /// Dispatches a DOM event at `target` (or `window` if `target == None`), bubbling up
@@ -4778,8 +4886,18 @@ pub fn dispatch_dom_event(
     let kind = init.event_type.as_str();
     let boundary = matches!(kind, "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave");
     rt.set_prop_raw(ev_obj, "composed", JsVal::Bool(!boundary));
-    if kind.starts_with("mouse") || kind.starts_with("pointer")
-        || matches!(kind, "click" | "auxclick" | "contextmenu" | "dblclick" | "wheel")
+    if kind.starts_with("mouse")
+        || kind.starts_with("pointer")
+        || matches!(
+            kind,
+            "click"
+                | "auxclick"
+                | "contextmenu"
+                | "dblclick"
+                | "wheel"
+                | "gotpointercapture"
+                | "lostpointercapture"
+        )
     {
         let related = init.related_target.map(|n| wrap_dom_node(rt, n)).unwrap_or(JsVal::Null);
         rt.set_prop_raw(ev_obj, "relatedTarget", related);
@@ -4805,8 +4923,14 @@ pub fn dispatch_dom_event(
         _ => 0.,
     };
     rt.set_prop_raw(ev_obj, "detail", JsVal::Number(detail));
-    if kind.starts_with("pointer") || matches!(kind, "click" | "auxclick" | "contextmenu") {
-        rt.set_prop_raw(ev_obj, "pointerId", JsVal::Number(if init.synthetic { -1. } else { 1. }));
+    if kind.starts_with("pointer")
+        || matches!(
+            kind,
+            "click" | "auxclick" | "contextmenu" | "gotpointercapture" | "lostpointercapture"
+        )
+    {
+        let pid = init.pointer_id.unwrap_or(if init.synthetic { -1 } else { 1 });
+        rt.set_prop_raw(ev_obj, "pointerId", JsVal::Number(pid as f64));
         rt.set_prop_raw(ev_obj, "pointerType", JsVal::str(if init.synthetic { "" } else { "mouse" }));
         rt.set_prop_raw(ev_obj, "isPrimary", JsVal::Bool(!init.synthetic));
         rt.set_prop_raw(ev_obj, "width", JsVal::Number(1.));

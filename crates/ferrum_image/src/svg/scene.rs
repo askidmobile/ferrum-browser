@@ -7,6 +7,7 @@ mod css;
 mod effects;
 mod foreign;
 mod geometry;
+mod hit;
 mod image;
 pub(super) mod inline;
 mod paint;
@@ -18,6 +19,7 @@ type Attrs = Vec<(String, String)>;
 type Paths = Vec<(Vec<(f32, f32)>, bool)>;
 
 struct Element {
+    dom_id: Option<ferrum_html::NodeId>,
     name: String,
     attrs: Attrs,
     text: String,
@@ -123,6 +125,7 @@ impl Scene {
                     let index = nodes.len();
                     let cost = before.len();
                     nodes.push(Element {
+                        dom_id: None,
                         name: String::from("#text"),
                         attrs: Vec::new(),
                         text: content,
@@ -158,6 +161,7 @@ impl Scene {
                         }
                         let index = nodes.len();
                         nodes.push(Element {
+                            dom_id: None,
                             name: String::from("#text"),
                             attrs: Vec::new(),
                             text: cdata.to_owned(),
@@ -229,6 +233,7 @@ impl Scene {
             }
             let is_style_elem = name == "style";
             nodes.push(Element {
+                dom_id: None,
                 name,
                 attrs,
                 text: String::new(),

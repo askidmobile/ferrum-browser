@@ -1179,6 +1179,15 @@ fn paint_replaced_element(
                     );
                 }
                 "hidden" => {}
+                "range" => crate::controls::paint_range(
+                    painter,
+                    params,
+                    dom_id,
+                    ln,
+                    el,
+                    Rect { x: cx, y: cy, width: cw, height: ch },
+                    opacity,
+                ),
                 _ => crate::controls::paint(painter, fonts, params, dom_id, ln,
                     Rect { x: cx, y: cy, width: cw, height: ch }, opacity),
             }
@@ -1189,41 +1198,7 @@ fn paint_replaced_element(
             painter.push_clip(cx, cy, cw, ch);
             let fs = ln.style.font_size * z;
             let (asc, _) = fonts.font_vertical_metrics(&ln.style.font_family, fs, 400, false);
-            let mut txt = String::new();
-            let mut first_opt = String::new();
-            for child_id in params.doc.element_children(dom_id) {
-                if let Some(opt_el) = params.doc.as_element(child_id)
-                    && opt_el.tag_name == "option"
-                {
-                    let label = params.doc.text_content(child_id).trim().to_owned();
-                    if first_opt.is_empty() && !label.is_empty() {
-                        first_opt = label.clone();
-                    }
-                    let opt_val = opt_el.get_attr("value").unwrap_or(&label);
-                    if (!el.input_value.is_empty() && opt_val == el.input_value)
-                        || (el.input_value.is_empty() && opt_el.get_attr("selected").is_some())
-                    {
-                        txt = label;
-                        break;
-                    }
-                }
-            }
-            if txt.is_empty() {
-                txt = if !first_opt.is_empty() {
-                    first_opt
-                } else if !el.input_value.is_empty() {
-                    el.input_value.clone()
-                } else {
-                    params
-                        .doc
-                        .text_content(dom_id)
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned()
-                };
-            }
+            let txt = crate::controls::select_display_label(params.doc, dom_id, el);
             painter.draw_text(
                 fonts,
                 cx + 2.0,
@@ -1304,6 +1279,35 @@ pub fn hit_test_webpage_scrolled(
     zoom: f32,
     elem_scroll_y: Option<&dyn ElementScroll>,
 ) -> Option<HitResult> {
+    hit_test_webpage_styled(
+        doc,
+        layout,
+        None,
+        None,
+        viewport_rect,
+        screen_x,
+        screen_y,
+        scroll_x,
+        scroll_y,
+        zoom,
+        elem_scroll_y,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_webpage_styled(
+    doc: &Document,
+    layout: &LayoutTree,
+    styles: Option<&HashMap<NodeId, ComputedStyle>>,
+    sprites: Option<&ferrum_image::svg::SvgSprites>,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll_y: Option<&dyn ElementScroll>,
+) -> Option<HitResult> {
     if !viewport_rect.contains(screen_x, screen_y) {
         return None;
     }
@@ -1311,14 +1315,17 @@ pub fn hit_test_webpage_scrolled(
     let placed = layout.placements(scroll_x/scale,scroll_y/scale,elem_scroll_y);
     let x = (screen_x-viewport_rect.x)/scale;
     let y = (screen_y-viewport_rect.y)/scale;
-    let (index, nid, bb) = front_hit(layout, &placed, x, y)?;
+    let empty_styles = HashMap::new();
+    let style_map = styles.unwrap_or(&empty_styles);
+    let mut svg = InlineSvg::new(doc, style_map).with_sprites(sprites);
+    let (index, nid, bb) = front_hit_with_svg(layout, &placed, x, y, Some((doc, &mut svg)))?;
     let world = placed.item(index).world;
     let (x, y) = if world == Affine::IDENTITY {
         (x, y)
     } else {
         world.inverse()?.point(x, y)
     };
-    let mut hit = enrich_hit(doc, nid, x - bb.x, y - bb.y);
+    let mut hit = enrich_hit(doc, styles, nid, x - bb.x, y - bb.y);
     if let Some(el) = doc.as_element(nid)
         && matches!(el.tag_name.as_str(), "audio" | "video")
         && el.get_attr("controls").is_some()
@@ -1338,8 +1345,18 @@ pub fn hit_test_webpage_scrolled(
 }
 
 fn front_hit(layout: &LayoutTree, placed: &PlacedView<'_>, x: f32, y: f32) -> Option<(usize, NodeId, Rect)> {
+    front_hit_with_svg(layout, placed, x, y, None)
+}
+
+fn front_hit_with_svg(
+    layout: &LayoutTree,
+    placed: &PlacedView<'_>,
+    x: f32,
+    y: f32,
+    svg: Option<(&Document, &mut InlineSvg<'_>)>,
+) -> Option<(usize, NodeId, Rect)> {
     let mut result = None;
-    visit_hits(layout, placed, x, y, |i, id, r| {
+    visit_hits(layout, placed, x, y, svg, |i, id, r| {
         result = Some((i, id, r));
         true
     });
@@ -1351,6 +1368,7 @@ fn visit_hits(
     placed: &PlacedView<'_>,
     screen_x: f32,
     screen_y: f32,
+    mut svg: Option<(&Document, &mut InlineSvg<'_>)>,
     mut visit: impl FnMut(usize, NodeId, Rect) -> bool,
 ) {
     fn rounded(r: Rect, radii: [f32; 4], x: f32, y: f32) -> bool {
@@ -1362,9 +1380,19 @@ fn visit_hits(
     }
     'step: for step in layout.plan.iter().rev() {
         let ln = placed.node(step.index);
+        let sn = &layout.static_nodes[step.index];
+        let is_svg_replaced = ((sn.has_deferred_replaced && step.phase == Phase::Replaced)
+            || (!sn.has_deferred_replaced && step.phase == Phase::Box))
+            && ln.dom_node.is_some_and(|id| {
+                svg.as_ref()
+                    .is_some_and(|(doc, _)| doc.as_element(id).is_some_and(|e| e.tag_name == "svg"))
+            });
         match step.phase {
             Phase::Box | Phase::Replaced => {
-                if ln.style.visibility_hidden || ln.style.pointer_events_none || ln.dom_node.is_none() {
+                if ln.style.visibility_hidden
+                    || (ln.style.pointer_events_none && !is_svg_replaced)
+                    || ln.dom_node.is_none()
+                {
                     continue;
                 }
             }
@@ -1478,8 +1506,30 @@ fn visit_hits(
                 }
             }
             Phase::Box | Phase::Replaced if inside(bb, ln.style.border_radius) => {
-                if let Some(id) = ln.dom_node && visit(step.index, id, bb) {
-                    return;
+                if let Some(id) = ln.dom_node {
+                    if is_svg_replaced
+                        && let Some((_, inline_svg)) = svg.as_mut()
+                    {
+                        let content = ln.dims.content;
+                        let border = ln.dims.border_box();
+                        let local_x = (x - bb.x) + (border.x - content.x);
+                        let local_y = (y - bb.y) + (border.y - content.y);
+                        if local_x >= 0.0
+                            && local_x <= content.width
+                            && local_y >= 0.0
+                            && local_y <= content.height
+                            && let Some(child_id) =
+                                inline_svg.hit_test(id, content.width, content.height, local_x, local_y)
+                            && visit(step.index, child_id, bb)
+                        {
+                            return;
+                        }
+                        if !ln.style.pointer_events_none && visit(step.index, id, bb) {
+                            return;
+                        }
+                    } else if visit(step.index, id, bb) {
+                        return;
+                    }
                 }
             }
             _ => {}
@@ -1497,12 +1547,52 @@ impl LayoutTree {
         }
         let placed=self.placements(scroll.0,scroll.1,Some(offsets));
         let mut seen=std::collections::HashSet::new();
-        visit_hits(self,&placed,x,y,|_,id,_|{
+        visit_hits(self,&placed,x,y,None,|_,id,_|{
             if seen.insert(id){ids.push(id);}
             first
         });
         if (ids.is_empty() || !first) && let Some(root)=self.root.dom_node
             && seen.insert(root) {ids.push(root);}
+        ids
+    }
+
+    /// CSSOM View `elementFromPoint`/`elementsFromPoint` with SVG child hit-testing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn elements_from_point_in_doc(
+        &self,
+        doc: &Document,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        x: f32,
+        y: f32,
+        scroll: (f32, f32),
+        offsets: &dyn ElementScroll,
+        first: bool,
+    ) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.
+            || y < 0.
+            || x >= self.viewport_width
+            || y >= self.viewport_height
+        {
+            return ids;
+        }
+        let placed = self.placements(scroll.0, scroll.1, Some(offsets));
+        let mut seen = std::collections::HashSet::new();
+        let mut svg = InlineSvg::new(doc, styles);
+        visit_hits(self, &placed, x, y, Some((doc, &mut svg)), |_, id, _| {
+            if seen.insert(id) {
+                ids.push(id);
+            }
+            first
+        });
+        if (ids.is_empty() || !first)
+            && let Some(root) = self.root.dom_node
+            && seen.insert(root)
+        {
+            ids.push(root);
+        }
         ids
     }
 }
@@ -1592,11 +1682,19 @@ impl LayoutTree {
     }
 }
 
-fn enrich_hit(doc: &Document, hit_node: NodeId, offset_x: f32, offset_y: f32) -> HitResult {
+fn enrich_hit(
+    doc: &Document,
+    styles: Option<&HashMap<NodeId, ComputedStyle>>,
+    hit_node: NodeId,
+    offset_x: f32,
+    offset_y: f32,
+) -> HitResult {
     let mut link_href = None;
     let mut link_node = None;
     let mut form_input = None;
-    let mut cursor_pointer = false;
+    let mut cursor_pointer = styles
+        .and_then(|map| map.get(&hit_node))
+        .is_some_and(|st| st.cursor_pointer);
 
     let mut chain = vec![hit_node];
     chain.extend(doc.ancestors(hit_node));
@@ -1604,7 +1702,7 @@ fn enrich_hit(doc: &Document, hit_node: NodeId, offset_x: f32, offset_y: f32) ->
     for &nid in &chain {
         if let Some(el) = doc.as_element(nid) {
             if el.tag_name == "a" && link_href.is_none() {
-                if let Some(h) = el.get_attr("href") {
+                if let Some(h) = el.get_attr("href").or_else(|| el.get_attr("xlink:href")) {
                     link_href = Some(h.to_owned());
                     link_node = Some(nid);
                     cursor_pointer = true;
@@ -1618,7 +1716,9 @@ fn enrich_hit(doc: &Document, hit_node: NodeId, offset_x: f32, offset_y: f32) ->
             {
                 form_input = Some(nid);
                 let itype = el.get_attr("type").unwrap_or("text");
-                if matches!(itype, "submit" | "button" | "reset" | "checkbox" | "radio") {
+                if el.tag_name == "select"
+                    || matches!(itype, "submit" | "button" | "reset" | "checkbox" | "radio" | "range")
+                {
                     cursor_pointer = true;
                 }
             } else if el.tag_name == "label" && form_input.is_none() {

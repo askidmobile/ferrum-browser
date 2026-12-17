@@ -183,6 +183,7 @@ wire_fields!(Status {
     top_layer,
     link,
     selected,
+    pointer_captured,
     matches,
     active_match
 });

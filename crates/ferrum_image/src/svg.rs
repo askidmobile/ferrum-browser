@@ -47,6 +47,37 @@ impl Affine2D {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum PointerEvents {
+    #[default]
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+    None,
+}
+
+impl PointerEvents {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "auto" | "visiblepainted" => Some(Self::VisiblePainted),
+            "visiblefill" => Some(Self::VisibleFill),
+            "visiblestroke" => Some(Self::VisibleStroke),
+            "visible" => Some(Self::Visible),
+            "painted" => Some(Self::Painted),
+            "fill" => Some(Self::Fill),
+            "stroke" => Some(Self::Stroke),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SvgStyle {
     fill: Option<[u8; 4]>,
@@ -60,6 +91,9 @@ struct SvgStyle {
     stroke: Option<[u8; 4]>,
     stroke_width: f32,
     opacity: f32,
+    visible: bool,
+    pointer_events: PointerEvents,
+    css_pe_none: bool,
     transform: Affine2D,
     font_size: f32,
     text_anchor: u8,
@@ -80,6 +114,9 @@ impl Default for SvgStyle {
             stroke: None,
             stroke_width: 1.0,
             opacity: 1.0,
+            visible: true,
+            pointer_events: PointerEvents::VisiblePainted,
+            css_pe_none: false,
             transform: Affine2D::default(),
             font_size: 16.0,
             text_anchor: 0,
@@ -244,6 +281,7 @@ fn apply_style_attrs(
     }
     let mut transform = None;
     let mut hidden = css.hidden;
+    let mut explicit_pe = None;
     for (k, v) in attrs {
         let value = v.trim();
         if value.eq_ignore_ascii_case("inherit") {
@@ -304,8 +342,24 @@ fn apply_style_attrs(
             "dominant-baseline" | "alignment-baseline" => {
                 st.dominant_baseline = baseline(value, st.dominant_baseline);
             }
-            "display" if value.eq_ignore_ascii_case("none") => hidden = true,
-            "visibility" if value.eq_ignore_ascii_case("hidden") => hidden = true,
+            "display" if value.eq_ignore_ascii_case("none") => {
+                hidden = true;
+                st.visible = false;
+            }
+            "visibility" => {
+                if value.eq_ignore_ascii_case("hidden") || value.eq_ignore_ascii_case("collapse") {
+                    hidden = true;
+                    st.visible = false;
+                } else if value.eq_ignore_ascii_case("visible") {
+                    st.visible = true;
+                }
+            }
+            "pointer-events" => {
+                if let Some(pe) = PointerEvents::parse(value) {
+                    explicit_pe = Some(pe);
+                    st.pointer_events = pe;
+                }
+            }
             "transform" => transform = Some(parse_svg_transform(value)),
             _ => {}
         }
@@ -316,6 +370,20 @@ fn apply_style_attrs(
     if let Some(style) = &css.box_style {
         // CSS opacity on an inline root is applied by the layout painter.
         st.opacity = if css.inline_root { 1. } else { style.opacity };
+        if style.display == ferrum_css::Display::None || style.visibility_hidden {
+            st.visible = false;
+        } else if !hidden {
+            st.visible = true;
+        }
+        let cur_css_pe_none = style.pointer_events_none;
+        if let Some(pe) = explicit_pe {
+            st.pointer_events = pe;
+        } else if cur_css_pe_none {
+            st.pointer_events = PointerEvents::None;
+        } else if parent.css_pe_none && !cur_css_pe_none {
+            st.pointer_events = PointerEvents::VisiblePainted;
+        }
+        st.css_pe_none = cur_css_pe_none;
         // Presentation attributes participate in the cascade with zero
         // specificity. Author rules and inline style win over those attributes.
         if let Some(v) = &style.vector {
@@ -337,7 +405,8 @@ fn apply_style_attrs(
         }
     }
     if hidden {
-        st.opacity = 0.
+        st.opacity = 0.;
+        st.visible = false;
     }
     st
 }

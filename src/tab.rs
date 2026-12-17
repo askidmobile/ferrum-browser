@@ -34,7 +34,8 @@ use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_image::{decode_image, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, hit_test_webpage_scrolled, ScrollAxes,
+    build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_fraction_at_point,
+    select_popup_geometry, select_popup_hit_item, ScrollAxes, SelectPopup,
     paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
     SearchMatch,
 };
@@ -120,6 +121,13 @@ pub(crate) struct ContextReply {
     pub allowed: bool,
     pub node: Option<usize>,
     pub link: Option<String>,
+}
+
+#[derive(Clone)]
+struct ActiveRangeDrag {
+    node: NodeId,
+    initial_value: String,
+    changed: bool,
 }
 
 #[derive(Clone)]
@@ -241,6 +249,9 @@ pub struct Tab {
     preferences_request: u64,
     pub(crate) preferences_pending: bool,
     pointer: pointer::Pointer,
+    active_range: Option<ActiveRangeDrag>,
+    pub select_popup: Option<SelectPopup>,
+    popup_click_consumed: bool,
     suppress_char: bool,
     edited_field: Option<NodeId>,
     pub inspected_node: Option<NodeId>,
@@ -378,6 +389,9 @@ impl Tab {
             preferences_request: 0,
             preferences_pending: false,
             pointer: pointer::Pointer::default(),
+            active_range: None,
+            select_popup: None,
+            popup_click_consumed: false,
             suppress_char: false,
             edited_field: None,
             inspected_node: None,
@@ -675,12 +689,26 @@ impl Tab {
             self.child(id).cancel_pointer_drag();
         }
         self.selecting_text = false;
+        self.active_range = None;
+        self.popup_click_consumed = false;
         self.mouse_buttons_mask = 0;
         self.pointer.suppress_mouse = false;
         if let Some(js) = &mut self.js {
-            js.view.sources.interaction.active = None;
+            let init = DomEventInit {
+                event_type: String::from("pointercancel"),
+                bubbles: true,
+                cancelable: false,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            let captured = js.process_pending_pointer_capture(1, &init);
+            if let Some(cap) = captured {
+                dispatch_dom_event(js, Some(cap), init.clone());
+                js.implicit_release_pointer_capture(1, &init);
+            }
+            js.set_pointer_active(1, false, false);
         }
-        self.interaction.active = None;
+        self.set_active_node(None);
     }
 
     pub fn clear_selection(&mut self) {
@@ -815,6 +843,7 @@ impl Tab {
         self.frames.reset();
         self.raw_html.clear();
         self.cancel_pointer_drag();
+        self.select_popup = None;
         self.context_reply = None;
         self.preferences_pending = false;
         self.favicon = None;
@@ -2276,6 +2305,15 @@ impl Tab {
                     view::notify(js, Some(id));
                 }
             }
+            js.release_disconnected_pointer_captures();
+            if let Some(sel) = self.select_popup.as_ref().map(|p| p.select_node)
+                && (js.doc.as_element(sel).is_none()
+                    || js.doc.composed_root(sel) != js.doc.root())
+            {
+                self.select_popup = None;
+                bump_epoch = true;
+                self.needs_repaint = true;
+            }
             js_scroll = js.pending_scroll.take();
             js_nav = js.pending_navigation.take();
             form_request = js.pending_form.take();
@@ -2442,6 +2480,15 @@ impl Tab {
                     self.needs_repaint = true;
                     view::notify(js, Some(id));
                 }
+            }
+            js.release_disconnected_pointer_captures();
+            if let Some(sel) = self.select_popup.as_ref().map(|p| p.select_node)
+                && (js.doc.as_element(sel).is_none()
+                    || js.doc.composed_root(sel) != js.doc.root())
+            {
+                self.select_popup = None;
+                bump_epoch = true;
+                self.needs_repaint = true;
             }
             js_scroll = js.pending_scroll.take();
         }
@@ -3699,6 +3746,32 @@ impl Tab {
         if dx == 0. && dy == 0. {
             return false;
         }
+        if let (Some(popup), Some(layout), Some(js)) =
+            (&mut self.select_popup, &self.layout, &mut self.js)
+        {
+            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+            if let Some(geom) = select_popup_geometry(
+                layout,
+                &mut js.fonts,
+                popup,
+                vp_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            ) && geom.popup_rect.contains(screen_x, screen_y)
+            {
+                let step = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+                if step != 0 && popup.scroll_by_rows(step, geom.visible_count) {
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                return true;
+            }
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+        }
         if let Some((id, vp, x, y)) = self.frame_at(vp_rect, screen_x, screen_y) {
             let (prevented, moved, child_repaint) = self.in_frame(id, |child| {
                 let old = (child.scroll_x, child.scroll_y);
@@ -4094,7 +4167,8 @@ impl Tab {
                 && self.frames.surfaces.is_empty()
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
-                && self.inspected_node.is_none();
+                && self.inspected_node.is_none()
+                && self.select_popup.is_none();
             let slot = if scroll_blit_eligible {
                 self.retained_scroll_bufs.iter().position(|e| {
                     e.buf_ptr == buf_ptr
@@ -4478,6 +4552,20 @@ impl Tab {
                 },
                 effective_dirty,
             );
+            if let Some(popup) = &self.select_popup
+                && let Some(geom) = select_popup_geometry(
+                    layout,
+                    &mut js.fonts,
+                    popup,
+                    vp_rect,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    Some(&offsets),
+                )
+            {
+                paint_select_popup(painter, &mut js.fonts, popup, &geom, vp_rect, self.zoom);
+            }
             js.record_paint();
 
             // Record clean retained scroll state for this buffer slot after full paint.
@@ -4488,6 +4576,7 @@ impl Tab {
                 && self.search_matches.is_empty()
                 && self.sel_rects.is_empty()
                 && self.inspected_node.is_none()
+                && self.select_popup.is_none()
                 && let Some(fs_rects) = layout.fixed_and_sticky_viewport_rects(
                     self.scroll_x / scale,
                     self.scroll_y / scale,
@@ -4573,15 +4662,184 @@ impl Tab {
 
     // --- Webpage Mouse & Keyboard Interaction ---
 
+    pub fn is_capturing_pointer(&self) -> bool {
+        if let Some(w) = &self.worker {
+            return w.pointer_captured;
+        }
+        self.active_range.is_some()
+            || self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1))
+    }
+
+    pub(super) fn set_active_node(&mut self, next: Option<NodeId>) -> bool {
+        if self.interaction.active == next {
+            return false;
+        }
+        self.interaction.active = next;
+        if let Some(js) = &mut self.js {
+            js.view.sources.interaction.active = next;
+            js.view.invalidate();
+        }
+        self.layout_deferrable = false;
+        self.needs_style_and_layout = true;
+        self.bump_paint_epoch();
+        self.needs_repaint = true;
+        true
+    }
+
+    pub(super) fn open_select_popup(&mut self, select_id: NodeId) -> bool {
+        let Some(js) = &self.js else {
+            return false;
+        };
+        if let Some(popup) =
+            SelectPopup::from_dom(&js.doc, select_id, self.styles.get(&select_id), self.dark_mode)
+        {
+            self.select_popup = Some(popup);
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn commit_select_option(&mut self, select_id: NodeId, opt_id: NodeId) {
+        let Some(js) = &mut self.js else {
+            return;
+        };
+        if ferrum_js::forms::disabled(&js.doc, select_id)
+            || ferrum_js::forms::disabled(&js.doc, opt_id)
+        {
+            return;
+        }
+        let prev = ferrum_js::forms::selected(&js.doc, select_id);
+        if !prev.contains(&opt_id) {
+            ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
+            ferrum_js::forms::changed(js, select_id);
+            js.view.invalidate();
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+        }
+        if js.focus_changed {
+            js.focus_changed = false;
+            if self.interaction.focused != js.focused_node {
+                self.interaction.focused = js.focused_node;
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+            }
+        }
+        self.bump_paint_epoch();
+        self.needs_repaint = true;
+    }
+
+    fn update_range_at(&mut self, node: NodeId, vp_rect: Rect, sx: f32, sy: f32) -> bool {
+        let (Some(layout), Some(js)) = (&self.layout, &mut self.js) else {
+            return false;
+        };
+        let Some(el) = js.doc.as_element(node).filter(|e| e.is_range_control() && !e.disabled) else {
+            return false;
+        };
+        if ferrum_js::forms::disabled(&js.doc, node) {
+            return false;
+        }
+        let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+        let Some(frac) = range_fraction_at_point(
+            layout,
+            node,
+            el,
+            vp_rect,
+            sx,
+            sy,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            Some(&offsets),
+        ) else {
+            return false;
+        };
+        let spec = el.range_spec();
+        let old_val = el.range_value_string();
+        let new_val = spec.format(spec.value_from_fraction(frac));
+        if new_val == old_val {
+            return false;
+        }
+        if let Some(el_mut) = js.doc.as_element_mut(node) {
+            el_mut.assign_value(new_val);
+        }
+        js.dom_mutated = true;
+        dispatch_dom_event(
+            js,
+            Some(node),
+            DomEventInit {
+                event_type: String::from("input"),
+                bubbles: true,
+                cancelable: false,
+                ..Default::default()
+            },
+        );
+        if js.focus_changed {
+            js.focus_changed = false;
+            if self.interaction.focused != js.focused_node {
+                self.interaction.focused = js.focused_node;
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+            }
+        }
+        if js.dom_mutated {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+        }
+        self.bump_paint_epoch();
+        self.needs_repaint = true;
+        true
+    }
+
+    fn lowest_common_inclusive_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
+        if a == b {
+            return doc.as_element(a).map(|_| a);
+        }
+        let mut chain_a = Vec::new();
+        let mut cur = Some(a);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            chain_a.push(id);
+            hops += 1;
+            if hops > doc.nodes.len() {
+                break;
+            }
+            cur = doc
+                .assigned_slot(id)
+                .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+                .or_else(|| doc.shadow(id).map(|s| s.host));
+        }
+        let mut cur = Some(b);
+        hops = 0;
+        while let Some(id) = cur {
+            if chain_a.contains(&id) && doc.as_element(id).is_some() {
+                return Some(id);
+            }
+            hops += 1;
+            if hops > doc.nodes.len() {
+                break;
+            }
+            cur = doc
+                .assigned_slot(id)
+                .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+                .or_else(|| doc.shadow(id).map(|s| s.host));
+        }
+        None
+    }
+
     pub fn hit_test(&self, vp_rect: Rect, screen_x: f32, screen_y: f32) -> Option<HitResult> {
         if !vp_rect.contains(screen_x,screen_y) {return None;}
         if let Some(w)=&self.worker {return w.hit(screen_x,screen_y);}
         let (Some(js), Some(layout)) = (&self.js, &self.layout) else {
             return None;
         };
-        hit_test_webpage_scrolled(
+        hit_test_webpage_styled(
             &js.doc,
             layout,
+            Some(&self.styles),
+            Some(&self.svg_sprites),
             vp_rect,
             screen_x,
             screen_y,
@@ -4614,14 +4872,69 @@ impl Tab {
         mods: Modifiers,
         fonts: &mut FontSystem,
     ) -> (CursorIcon, Option<HitResult>) {
+        if let (Some(popup), Some(layout), Some(js)) =
+            (&mut self.select_popup, &self.layout, &mut self.js)
+        {
+            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+            if let Some(geom) = select_popup_geometry(
+                layout,
+                &mut js.fonts,
+                popup,
+                vp_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            ) && geom.popup_rect.contains(sx, sy)
+            {
+                if let Some(idx) = select_popup_hit_item(&geom, popup, sx, sy)
+                    && let Some(item) = popup.items.get(idx)
+                    && item.option_node.is_some()
+                    && !item.disabled
+                    && popup.highlighted != Some(idx)
+                {
+                    popup.highlighted = Some(idx);
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                return (CursorIcon::Pointer, None);
+            }
+        }
+        let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
+        let range_drag_node = (self.mouse_buttons_mask & 1 != 0)
+            .then(|| self.active_range.as_ref().map(|r| r.node))
+            .flatten();
         if !vp_rect.contains(sx, sy) {
+            if let Some(node) = range_drag_node {
+                if self.update_range_at(node, vp_rect, sx, sy)
+                    && let Some(drag) = &mut self.active_range
+                {
+                    drag.changed = true;
+                }
+            }
+            if has_capture {
+                let loc = pointer::Location { vp: vp_rect, x: sx, y: sy, mods };
+                self.point(loc, None, None, true);
+                return (CursorIcon::Default, None);
+            }
+            if range_drag_node.is_some() {
+                return (CursorIcon::Pointer, None);
+            }
             self.leave_pointer();
             return (CursorIcon::Default, None);
         }
         let loc = pointer::Location { vp: vp_rect, x: sx, y: sy, mods };
         let hit = self.hit_test(vp_rect, sx, sy);
-        let frame = self.frame_at(vp_rect, sx, sy);
+        let frame = if has_capture { None } else { self.frame_at(vp_rect, sx, sy) };
         self.point(loc, hit.as_ref(), frame.map(|f| f.0), true);
+        if let Some(node) = range_drag_node {
+            if self.update_range_at(node, vp_rect, sx, sy)
+                && let Some(drag) = &mut self.active_range
+            {
+                drag.changed = true;
+            }
+            return (CursorIcon::Pointer, hit);
+        }
         if let Some((id, vp, x, y)) = frame {
             let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
             self.hovered_link = self.child(id).hovered_link.clone();
@@ -4670,7 +4983,10 @@ impl Tab {
                 let it = el.get_attr("type").unwrap_or("text");
                 if el.tag_name == "textarea"
                     || (el.tag_name == "input"
-                        && !matches!(it, "submit" | "button" | "reset" | "checkbox" | "radio"))
+                        && !matches!(
+                            it,
+                            "submit" | "button" | "reset" | "checkbox" | "radio" | "range"
+                        ))
                 {
                     cursor = CursorIcon::Text;
                 }
@@ -4691,6 +5007,57 @@ impl Tab {
         if let Some(w) = &self.worker {
             w.post(Command::MouseDown(vp_rect,button,sx,sy,mods));
             return;
+        }
+        if self.select_popup.is_some() {
+            if button == MouseButton::Left {
+                let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
+                let mut inside_popup = false;
+                if let (Some(popup), Some(layout), Some(js)) =
+                    (&self.select_popup, &self.layout, &mut self.js)
+                {
+                    let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+                    if let Some(geom) = select_popup_geometry(
+                        layout,
+                        &mut js.fonts,
+                        popup,
+                        vp_rect,
+                        self.scroll_x,
+                        self.scroll_y,
+                        self.zoom,
+                        Some(&offsets),
+                    ) && geom.popup_rect.contains(sx, sy)
+                    {
+                        inside_popup = true;
+                        let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                            .and_then(|idx| popup.items.get(idx))
+                            .filter(|it| !it.disabled)
+                            .and_then(|it| it.option_node);
+                        popup_hit = Some((popup.select_node, opt));
+                    }
+                }
+                if inside_popup {
+                    self.popup_click_consumed = true;
+                    if let Some((select_id, Some(opt_id))) = popup_hit {
+                        self.select_popup = None;
+                        self.commit_select_option(select_id, opt_id);
+                    }
+                    return;
+                }
+                let prev_select = self.select_popup.take().map(|p| p.select_node);
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+                if let Some(prev_id) = prev_select
+                    && let Some(hit) = self.hit_test(vp_rect, sx, sy)
+                    && (hit.node == prev_id || hit.form_input == Some(prev_id))
+                {
+                    self.popup_click_consumed = true;
+                    return;
+                }
+            } else {
+                self.select_popup = None;
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+            }
         }
         if let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy) {
             self.frames.focus = Some(id);
@@ -4738,8 +5105,11 @@ impl Tab {
                 self.sel_anchor_page = Some(page_pt);
             }
 
-            self.interaction.active = hit.as_ref().map(|h| h.node);
+            self.set_active_node(hit.as_ref().map(|h| h.node));
         }
+
+        let mut start_range_node: Option<(NodeId, String)> = None;
+        let mut open_select_node: Option<NodeId> = None;
 
         if let Some(js) = &mut self.js {
             let client_x = (sx - vp_rect.x) / self.zoom;
@@ -4749,27 +5119,43 @@ impl Tab {
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
             };
-            js.view.sources.interaction.active = self.interaction.active;
-            let target = hit.as_ref().map(|h| h.node).or_else(|| {
-                if button == MouseButton::Right { js.doc.document_element() } else { None }
-            });
+            js.set_pointer_active(1, true, self.mouse_buttons_mask != 0);
+            let base_init = DomEventInit {
+                client_x,
+                client_y,
+                offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
+                offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
+                button: btn_num,
+                buttons: self.mouse_buttons_mask,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            let captured = js.process_pending_pointer_capture(1, &base_init);
+            let target = captured
+                .or_else(|| hit.as_ref().map(|h| h.node))
+                .or_else(|| {
+                    if button == MouseButton::Right { js.doc.document_element() } else { None }
+                });
+            let (ox, oy) = if let Some(cap) = captured
+                && let Some((left, top, _, _)) = js.client_box(cap)
+            {
+                (client_x - left, client_y - top)
+            } else {
+                (base_init.offset_x, base_init.offset_y)
+            };
             let pointer_cancelled = dispatch_dom_event(
                 js,
                 target,
                 DomEventInit {
                     event_type: if start {"pointerdown"} else {"pointermove"}.into(),
-                    client_x,
-                    client_y,
-                    offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
-                    offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
-                    button: btn_num,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
+                    offset_x: ox,
+                    offset_y: oy,
                     bubbles: true,
                     cancelable: true,
-                    ..Default::default()
+                    ..base_init.clone()
                 },
             );
             if start { self.pointer.suppress_mouse = pointer_cancelled; }
@@ -4778,18 +5164,11 @@ impl Tab {
                 target,
                 DomEventInit {
                     event_type: String::from("mousedown"),
-                    client_x,
-                    client_y,
-                    offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
-                    offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
-                    button: btn_num,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
+                    offset_x: ox,
+                    offset_y: oy,
                     bubbles: true,
                     cancelable: true,
-                    ..Default::default()
+                    ..base_init
                 },
             );
             if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
@@ -4810,6 +5189,19 @@ impl Tab {
                 }
                 input::move_focus(js, next, &mut self.edited_field);
             }
+            if !pointer_cancelled
+                && !mouse_cancelled
+                && button == MouseButton::Left
+                && let Some(ref h) = hit
+                && let Some(el) = js.doc.as_element(h.node)
+                && !ferrum_js::forms::disabled(&js.doc, h.node)
+            {
+                if el.is_range_control() {
+                    start_range_node = Some((h.node, el.range_value_string()));
+                } else if el.tag_name == "select" {
+                    open_select_node = Some(h.node);
+                }
+            }
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
@@ -4824,6 +5216,17 @@ impl Tab {
             }
             self.bump_paint_epoch();
             self.needs_repaint = true;
+        }
+
+        if let Some((range_id, initial_value)) = start_range_node {
+            let changed = self.update_range_at(range_id, vp_rect, sx, sy);
+            self.active_range = Some(ActiveRangeDrag {
+                node: range_id,
+                initial_value,
+                changed,
+            });
+        } else if let Some(select_id) = open_select_node {
+            self.open_select_popup(select_id);
         }
     }
 
@@ -4857,6 +5260,17 @@ impl Tab {
             w.post(Command::MouseUp(vp_rect,button,sx,sy,mods,menu));
             return TabAction::None;
         }
+        if std::mem::take(&mut self.popup_click_consumed) {
+            let bit = match button {
+                MouseButton::Left => 1,
+                MouseButton::Right => 2,
+                MouseButton::Middle => 4,
+            };
+            self.mouse_buttons_mask &= !bit;
+            self.set_active_node(None);
+            self.selecting_text = false;
+            return TabAction::None;
+        }
         if let Some(id) = self.frames.pressed.take() {
             self.needs_repaint = true;
             if let Some((hit, vp, x, y)) = self.frame_at(vp_rect, sx, sy) && hit == id {
@@ -4884,10 +5298,11 @@ impl Tab {
             MouseButton::Right => 2,
             MouseButton::Middle => 4,
         };
+        let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
         let hit = self.hit_test(vp_rect, sx, sy);
         if vp_rect.contains(sx,sy) {
             self.point(pointer::Location {vp: vp_rect, x: sx, y: sy, mods}, hit.as_ref(), None, false);
-        } else {
+        } else if !has_capture {
             self.leave_pointer();
         }
         let pressed = self.mouse_buttons_mask & bit != 0;
@@ -4896,13 +5311,21 @@ impl Tab {
         let suppress_mouse = self.pointer.suppress_mouse;
         if release { self.pointer.suppress_mouse = false; }
         let active = self.interaction.active;
+        let mut finished_range = None;
         if button == MouseButton::Left {
-            self.interaction.active = None;
+            self.set_active_node(None);
             self.selecting_text = false;
+            finished_range = self.active_range.take();
+        }
+        if let Some(mut drag) = finished_range {
+            if self.update_range_at(drag.node, vp_rect, sx, sy) {
+                drag.changed = true;
+            }
+            finished_range = Some(drag);
         }
 
-        let mut default_prevented = !pressed || (button == MouseButton::Left
-            && active != hit.as_ref().map(|h| h.node));
+        let mut default_prevented = !pressed;
+        let mut resolved_click_target: Option<NodeId> = None;
         let right_click = pressed && button == MouseButton::Right && vp_rect.contains(sx, sy);
         let mut allow_menu = right_click;
 
@@ -4914,12 +5337,34 @@ impl Tab {
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
             };
-            js.view.sources.interaction.active = self.interaction.active;
-            let target = hit.as_ref().map(|h| h.node).or_else(|| {
-                if right_click { js.doc.document_element() } else { None }
-            });
-            let ox = hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x);
-            let oy = hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y);
+            let base_ox = hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x);
+            let base_oy = hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y);
+            let base_init = DomEventInit {
+                client_x,
+                client_y,
+                offset_x: base_ox,
+                offset_y: base_oy,
+                button: btn_num,
+                buttons: self.mouse_buttons_mask,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            let captured = js.process_pending_pointer_capture(1, &base_init);
+            let target = captured
+                .or_else(|| hit.as_ref().map(|h| h.node))
+                .or_else(|| {
+                    if right_click { js.doc.document_element() } else { None }
+                });
+            let (ox, oy) = if let Some(cap) = captured
+                && let Some((left, top, _, _)) = js.client_box(cap)
+            {
+                (client_x - left, client_y - top)
+            } else {
+                (base_ox, base_oy)
+            };
 
             let _ = dispatch_dom_event(
                 js,
@@ -4927,17 +5372,10 @@ impl Tab {
                 DomEventInit {
                     event_type: if release {"pointerup"} else {"pointermove"}.into(),
                     cancelable: true,
-                    client_x,
-                    client_y,
                     offset_x: ox,
                     offset_y: oy,
-                    button: btn_num,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
                     bubbles: true,
-                    ..Default::default()
+                    ..base_init.clone()
                 },
             );
             let _ = !suppress_mouse && dispatch_dom_event(
@@ -4946,19 +5384,36 @@ impl Tab {
                 DomEventInit {
                     event_type: String::from("mouseup"),
                     cancelable: true,
-                    client_x,
-                    client_y,
                     offset_x: ox,
                     offset_y: oy,
-                    button: btn_num,
-                    buttons: self.mouse_buttons_mask,
-                    ctrl_key: mods.ctrl,
-                    shift_key: mods.shift,
-                    alt_key: mods.alt,
                     bubbles: true,
-                    ..Default::default()
+                    ..base_init.clone()
                 },
             );
+            if release {
+                js.implicit_release_pointer_capture(1, &base_init);
+                js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
+            }
+
+            if let Some(drag) = finished_range {
+                let final_changed = drag.changed
+                    || js
+                        .doc
+                        .as_element(drag.node)
+                        .is_some_and(|e| e.range_value_string() != drag.initial_value);
+                if final_changed {
+                    dispatch_dom_event(
+                        js,
+                        Some(drag.node),
+                        DomEventInit {
+                            event_type: String::from("change"),
+                            bubbles: true,
+                            cancelable: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
 
             // On Windows the context menu follows mouseup. It is cancelled
             // independently of the mouse compatibility events. A right
@@ -4981,26 +5436,42 @@ impl Tab {
                 }) && js.pending_navigation.is_none() && js.pending_form.is_none();
             }
 
-            if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty()
-                && let Some(id) = target
-            {
-                default_prevented = ferrum_js::forms::click(
-                    js,
-                    id,
-                    DomEventInit {
-                        client_x,
-                        client_y,
-                        offset_x: ox,
-                        offset_y: oy,
-                        button: 0,
-                        buttons: self.mouse_buttons_mask,
-                        ctrl_key: mods.ctrl,
-                        shift_key: mods.shift,
-                        alt_key: mods.alt,
-                        bubbles: true,
-                        ..Default::default()
-                    },
-                );
+            if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty() {
+                let up_node = captured.or_else(|| hit.as_ref().map(|h| h.node));
+                resolved_click_target = match (active, up_node) {
+                    (Some(down), Some(up)) => {
+                        Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
+                    }
+                    _ => None,
+                };
+                if let Some(id) = resolved_click_target {
+                    let (cx, cy) = if Some(id) != hit.as_ref().map(|h| h.node)
+                        && let Some((left, top, _, _)) = js.client_box(id)
+                    {
+                        (client_x - left, client_y - top)
+                    } else {
+                        (ox, oy)
+                    };
+                    default_prevented = ferrum_js::forms::click(
+                        js,
+                        id,
+                        DomEventInit {
+                            client_x,
+                            client_y,
+                            offset_x: cx,
+                            offset_y: cy,
+                            button: 0,
+                            buttons: self.mouse_buttons_mask,
+                            ctrl_key: mods.ctrl,
+                            shift_key: mods.shift,
+                            alt_key: mods.alt,
+                            bubbles: true,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    default_prevented = true;
+                }
             }
 
             if !default_prevented && button == MouseButton::Left
@@ -5025,6 +5496,9 @@ impl Tab {
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
+        if !vp_rect.contains(sx, sy) && release && has_capture {
+            self.leave_pointer();
+        }
 
         if let Some(serial) = menu && button == MouseButton::Right {
             self.context_reply = Some(ContextReply {
@@ -5044,8 +5518,18 @@ impl Tab {
         let Some(h) = hit else {
             return TabAction::None;
         };
+        let click_inside_link = button != MouseButton::Left
+            || resolved_click_target.is_some_and(|cid| {
+                h.link_node.is_some_and(|lid| {
+                    cid == lid
+                        || self
+                            .doc()
+                            .is_some_and(|doc| doc.ancestors(cid).contains(&lid))
+                })
+            });
 
         if (button == MouseButton::Middle || (button == MouseButton::Left && mods.ctrl))
+            && click_inside_link
             && let Some(href) = &h.link_href
             && let Ok(target_url) = self.resolve_base_url.join(href)
             && self.url.allows_navigation_to(&target_url)
@@ -5055,10 +5539,11 @@ impl Tab {
         }
 
         if button == MouseButton::Left {
-            if self.request_preferences(h.node) {
+            if self.request_preferences(resolved_click_target.unwrap_or(h.node)) {
                 return TabAction::None;
             }
-            if let Some(href) = &h.link_href
+            if click_inside_link
+                && let Some(href) = &h.link_href
                 && let Ok(target_url) = self.resolve_base_url.join(href)
                 && self.url.allows_navigation_to(&target_url)
             {

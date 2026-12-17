@@ -352,6 +352,58 @@ impl Tab {
             );
             return true;
         }
+        if self.select_popup.is_some() {
+            match key {
+                Key::Escape => {
+                    self.select_popup = None;
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                    return true;
+                }
+                Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
+                    let delta = match key {
+                        Key::Down => 1,
+                        Key::Up => -1,
+                        Key::PageDown => 5,
+                        _ => -5,
+                    };
+                    if let Some(popup) = &mut self.select_popup
+                        && popup.move_highlight(delta, 10)
+                    {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                    return true;
+                }
+                Key::Home | Key::End => {
+                    if let Some(popup) = &mut self.select_popup
+                        && popup.highlight_edge(key == Key::End, 10)
+                    {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                    return true;
+                }
+                Key::Enter | Key::Space => {
+                    if let Some(popup) = self.select_popup.take() {
+                        if let Some(opt_id) = popup.highlighted_option() {
+                            self.commit_select_option(popup.select_node, opt_id);
+                        } else {
+                            self.bump_paint_epoch();
+                            self.needs_repaint = true;
+                        }
+                    }
+                    self.suppress_char = key == Key::Space;
+                    return true;
+                }
+                Key::Tab => {
+                    self.select_popup = None;
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                _ => {}
+            }
+        }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
             self.needs_repaint=true;
@@ -373,7 +425,8 @@ impl Tab {
         }
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
-            && let Some(el) = js.doc.as_element_mut(id).filter(|e| !e.disabled)
+            && !ferrum_js::forms::disabled(&js.doc, id)
+            && let Some(el) = js.doc.as_element_mut(id)
         {
             if key == Key::Escape {
                 move_focus(js, None, &mut self.edited_field);
@@ -478,6 +531,52 @@ impl Tab {
                         _ => {}
                     }
                 }
+            } else if el.is_range_control()
+                && !mods.ctrl
+                && !mods.alt
+                && matches!(
+                    key,
+                    Key::Left
+                        | Key::Right
+                        | Key::Up
+                        | Key::Down
+                        | Key::Home
+                        | Key::End
+                        | Key::PageUp
+                        | Key::PageDown
+                )
+            {
+                let spec = el.range_spec();
+                let cur = el.range_value();
+                let old_str = el.range_value_string();
+                let rtl = self.styles.get(&id).is_some_and(|s| s.direction_rtl);
+                let next_val = match key {
+                    Key::Home => spec.min,
+                    Key::End => spec.max,
+                    Key::Left => cur + if rtl { spec.step_delta() } else { -spec.step_delta() },
+                    Key::Right => cur + if rtl { -spec.step_delta() } else { spec.step_delta() },
+                    Key::Down => cur - spec.step_delta(),
+                    Key::Up => cur + spec.step_delta(),
+                    Key::PageDown => cur - spec.page_delta(),
+                    Key::PageUp => cur + spec.page_delta(),
+                    _ => cur,
+                };
+                let new_str = spec.format(next_val);
+                if new_str != old_str {
+                    el.assign_value(new_str);
+                    ferrum_js::forms::changed(js, id);
+                    self.sync_input();
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                return true;
+            } else if el.tag_name == "select"
+                && !mods.ctrl
+                && (matches!(key, Key::Space | Key::Enter) || (mods.alt && key == Key::Down))
+            {
+                self.open_select_popup(id);
+                self.suppress_char = key == Key::Space;
+                return true;
             } else if el.tag_name == "select"
                 && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
             {
@@ -502,6 +601,8 @@ impl Tab {
                     ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
                     ferrum_js::forms::changed(js, id);
                     self.sync_input();
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
                 }
                 return true;
             } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {

@@ -22,6 +22,13 @@ pub struct Listener {
 }
 
 #[derive(Default)]
+pub(crate) struct PointerCapture {
+    pub(crate) active_pointers: HashMap<i32, bool>,
+    pub(crate) capture: HashMap<i32, NodeId>,
+    pub(crate) pending: HashMap<i32, NodeId>,
+}
+
+#[derive(Default)]
 pub(crate) struct State {
     order: u64,
     other: HashMap<ObjId, HashMap<String, Vec<Listener>>>,
@@ -37,6 +44,7 @@ pub(crate) struct State {
     pub(crate) storage: HashMap<ObjId, web_storage::Details>,
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
+    pub(crate) pointer_capture: PointerCapture,
 }
 #[derive(Default)]
 struct Signal {
@@ -1098,7 +1106,8 @@ pub(crate) fn create(rt: &mut JsRuntime, ty: &str, trusted: bool) -> ObjId {
         "dblclick" | "mousedown" | "mouseup" | "mousemove" | "mouseenter" | "mouseleave"
         | "mouseover" | "mouseout" => "MouseEvent",
         "pointerdown" | "pointermove" | "pointerup" | "pointerover" | "pointerout"
-        | "pointerenter" | "pointerleave" | "pointercancel" => "PointerEvent",
+        | "pointerenter" | "pointerleave" | "pointercancel"
+        | "gotpointercapture" | "lostpointercapture" => "PointerEvent",
         "keydown" | "keyup" | "keypress" => "KeyboardEvent",
         "input" | "beforeinput" => "InputEvent",
         "submit" => "SubmitEvent",
@@ -1740,6 +1749,168 @@ impl JsRuntime {
 
     pub fn client_box(&self, node: NodeId) -> Option<(f32, f32, f32, f32)> {
         crate::view::rect(self, node)
+    }
+
+    pub fn set_pointer_active(&mut self, pointer_id: i32, present: bool, buttons_active: bool) {
+        if present {
+            self.events
+                .pointer_capture
+                .active_pointers
+                .insert(pointer_id, buttons_active);
+        } else {
+            self.events
+                .pointer_capture
+                .active_pointers
+                .remove(&pointer_id);
+        }
+    }
+
+    pub fn pointer_capture_target(&self, pointer_id: i32) -> Option<NodeId> {
+        self.events
+            .pointer_capture
+            .capture
+            .get(&pointer_id)
+            .copied()
+            .filter(|&n| crate::web_apis::is_connected_to_main_doc(&self.doc, n))
+    }
+
+    pub fn has_any_pointer_capture(&self, pointer_id: i32) -> bool {
+        let connected = |id: NodeId| crate::web_apis::is_connected_to_main_doc(&self.doc, id);
+        self.events
+            .pointer_capture
+            .capture
+            .get(&pointer_id)
+            .copied()
+            .is_some_and(connected)
+            || self
+                .events
+                .pointer_capture
+                .pending
+                .get(&pointer_id)
+                .copied()
+                .is_some_and(connected)
+    }
+
+    /// Runs W3C Pointer Events §10.1 "Process Pending Pointer Capture", firing
+    /// `lostpointercapture` / `gotpointercapture` as needed and returning the
+    /// active capture target override (if any).
+    pub fn process_pending_pointer_capture(
+        &mut self,
+        pointer_id: i32,
+        base_init: &crate::DomEventInit,
+    ) -> Option<NodeId> {
+        for _ in 0..8 {
+            let active = self.events.pointer_capture.capture.get(&pointer_id).copied();
+            let mut pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
+            if let Some(p) = pend
+                && !crate::web_apis::is_connected_to_main_doc(&self.doc, p)
+            {
+                self.events.pointer_capture.pending.remove(&pointer_id);
+                pend = None;
+            }
+            let active_connected = active
+                .is_some_and(|a| crate::web_apis::is_connected_to_main_doc(&self.doc, a));
+            if active == pend && (active.is_none() || active_connected) {
+                break;
+            }
+            if let Some(old) = active {
+                self.events.pointer_capture.capture.remove(&pointer_id);
+                if !active_connected
+                    && self.events.pointer_capture.pending.get(&pointer_id) == Some(&old)
+                {
+                    self.events.pointer_capture.pending.remove(&pointer_id);
+                }
+                let lost_target = if active_connected {
+                    Some(old)
+                } else {
+                    Some(self.doc.root())
+                };
+                let (ox, oy) = if active_connected
+                    && let Some((left, top, _, _)) = self.client_box(old)
+                {
+                    (base_init.client_x - left, base_init.client_y - top)
+                } else {
+                    (base_init.offset_x, base_init.offset_y)
+                };
+                crate::dispatch_dom_event(
+                    self,
+                    lost_target,
+                    crate::DomEventInit {
+                        event_type: String::from("lostpointercapture"),
+                        bubbles: true,
+                        cancelable: false,
+                        button: 0,
+                        offset_x: ox,
+                        offset_y: oy,
+                        pointer_id: Some(pointer_id),
+                        ..base_init.clone()
+                    },
+                );
+            }
+            let next_pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
+            if let Some(new_node) = next_pend {
+                if crate::web_apis::is_connected_to_main_doc(&self.doc, new_node) {
+                    self.events.pointer_capture.capture.insert(pointer_id, new_node);
+                    let (ox, oy) = if let Some((left, top, _, _)) = self.client_box(new_node) {
+                        (base_init.client_x - left, base_init.client_y - top)
+                    } else {
+                        (base_init.offset_x, base_init.offset_y)
+                    };
+                    crate::dispatch_dom_event(
+                        self,
+                        Some(new_node),
+                        crate::DomEventInit {
+                            event_type: String::from("gotpointercapture"),
+                            bubbles: true,
+                            cancelable: false,
+                            button: 0,
+                            offset_x: ox,
+                            offset_y: oy,
+                            pointer_id: Some(pointer_id),
+                            ..base_init.clone()
+                        },
+                    );
+                } else {
+                    self.events.pointer_capture.pending.remove(&pointer_id);
+                }
+            }
+        }
+        self.pointer_capture_target(pointer_id)
+    }
+
+    /// Implicitly releases pointer capture for `pointer_id` after `pointerup` or `pointercancel`.
+    pub fn implicit_release_pointer_capture(
+        &mut self,
+        pointer_id: i32,
+        base_init: &crate::DomEventInit,
+    ) {
+        self.events.pointer_capture.pending.remove(&pointer_id);
+        let _ = self.process_pending_pointer_capture(pointer_id, base_init);
+    }
+
+    /// Releases any pointer capture whose capturing element has been removed from the document.
+    pub fn release_disconnected_pointer_captures(&mut self) {
+        let disconnected: Vec<i32> = self
+            .events
+            .pointer_capture
+            .capture
+            .iter()
+            .filter_map(|(&pid, &node)| {
+                (!crate::web_apis::is_connected_to_main_doc(&self.doc, node)).then_some(pid)
+            })
+            .collect();
+        for pid in disconnected {
+            let init = crate::DomEventInit {
+                pointer_id: Some(pid),
+                ..Default::default()
+            };
+            let _ = self.process_pending_pointer_capture(pid, &init);
+        }
+        let doc = &self.doc;
+        self.events
+            .pointer_capture
+            .pending
+            .retain(|_, &mut node| crate::web_apis::is_connected_to_main_doc(doc, node));
     }
 }
 

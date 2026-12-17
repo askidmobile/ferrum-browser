@@ -679,6 +679,11 @@ impl Elements {
             .into_iter()
             .flat_map(|id| doc.ancestors(id))
             .collect();
+        let active_chain: HashSet<_> = interaction
+            .active
+            .into_iter()
+            .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
+            .collect();
         let mut count = 0;
         let mut bytes = 0usize;
         let mut visit = vec![root];
@@ -722,7 +727,7 @@ impl Elements {
                     empty,
                     doc.fullscreen.contains(&node),
                     interaction.focused == Some(node),
-                    interaction.active == Some(node),
+                    active_chain.contains(&node),
                     interaction.hovered.contains(&node),
                     within.contains(&node),
                     el.tag_name == "a"

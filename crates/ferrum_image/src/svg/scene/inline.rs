@@ -94,14 +94,7 @@ impl<'a> InlineSvg<'a> {
         self.image_for_viewport(root, w, h, current_color, (w as f32, h as f32))
     }
 
-    pub fn image_for_viewport(
-        &mut self,
-        root: NodeId,
-        w: u32,
-        h: u32,
-        current_color: [u8; 4],
-        viewport: (f32, f32),
-    ) -> Option<RgbaImage> {
+    fn build_scene(&mut self, root: NodeId, viewport: (f32, f32)) -> Option<Scene> {
         let mut builder = Builder {
             scene: Scene {
                 nodes: Vec::new(),
@@ -186,7 +179,37 @@ impl<'a> InlineSvg<'a> {
                 builder.add(self.doc, self.styles, node, false)?;
             }
         }
-        Some(rasterize(&builder.scene, Some(w), Some(h), current_color))
+        Some(builder.scene)
+    }
+
+    pub fn image_for_viewport(
+        &mut self,
+        root: NodeId,
+        w: u32,
+        h: u32,
+        current_color: [u8; 4],
+        viewport: (f32, f32),
+    ) -> Option<RgbaImage> {
+        let scene = self.build_scene(root, viewport)?;
+        Some(rasterize(&scene, Some(w), Some(h), current_color))
+    }
+
+    /// Hit-tests child SVG elements inside inline `<svg>` `root` at content-box
+    /// coordinates `(local_x, local_y)` in reverse paint order, respecting `viewBox`,
+    /// `preserveAspectRatio`, `transform`, `clip-path`, and `pointer-events`.
+    pub fn hit_test(
+        &mut self,
+        root: NodeId,
+        content_w: f32,
+        content_h: f32,
+        local_x: f32,
+        local_y: f32,
+    ) -> Option<NodeId> {
+        if content_w <= 0.0 || content_h <= 0.0 || !local_x.is_finite() || !local_y.is_finite() {
+            return None;
+        }
+        let scene = self.build_scene(root, (content_w, content_h))?;
+        scene.hit_test(content_w, content_h, local_x, local_y)
     }
 }
 
@@ -227,6 +250,7 @@ impl Builder {
                     }
                     self.source = self.source.checked_sub(content.len())?;
                     self.scene.nodes.push(Element {
+                        dom_id: None,
                         name: String::from("#text"),
                         attrs: Vec::new(),
                         text: content.clone(),
@@ -268,6 +292,7 @@ impl Builder {
                 })
                 .unwrap_or_default();
             self.scene.nodes.push(Element {
+                dom_id: Some(id),
                 name: el.tag_name.to_ascii_lowercase(),
                 attrs,
                 text: String::new(),
