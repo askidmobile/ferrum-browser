@@ -633,7 +633,16 @@ fn escape_json_ascii(out: &mut String, b: u8) {
     out.push_str(esc);
 }
 
+#[inline]
 fn quote(out: &mut String, s: &str) {
+    if s.is_empty() {
+        out.push_str("\"\"");
+        return;
+    }
+    quote_nonempty(out, s);
+}
+
+fn quote_nonempty(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     out.reserve(bytes.len() + 2);
     out.push('"');

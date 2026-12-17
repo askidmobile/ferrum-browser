@@ -99,14 +99,49 @@ pub(crate) fn scan_template_run_scalar(bytes: &[u8]) -> usize {
     i
 }
 
+const BLOCK_COMMENT_STOP: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'*' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[0xe2usize] = 1;
+    t
+};
+
 /// Portable reference: length of block comment bytes before `*`, `\n`, `\r`, or `0xE2`
 /// (UTF-8 lead byte of U+2028/U+2029).
+///
+/// Uses endian-independent 8-byte SWAR (`u64::from_le_bytes`) for `>= 8`-byte runs
+/// and a 256-byte LUT for the `< 8`-byte tail.
 #[inline]
 pub(crate) fn scan_block_comment_scalar(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const C_STAR: u64 = LO * b'*' as u64;
+    const C_LF: u64 = LO * b'\n' as u64;
+    const C_CR: u64 = LO * b'\r' as u64;
+    const C_E2: u64 = LO * 0xe2u64;
+
     let mut i = 0;
+    let (chunks, _) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let x0 = w ^ C_STAR;
+        let x1 = w ^ C_LF;
+        let x2 = w ^ C_CR;
+        let x3 = w ^ C_E2;
+        let m = ((x0.wrapping_sub(LO) & !x0)
+            | (x1.wrapping_sub(LO) & !x1)
+            | (x2.wrapping_sub(LO) & !x2)
+            | (x3.wrapping_sub(LO) & !x3))
+            & HI;
+        if m != 0 {
+            return i + (m.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'*' || b == b'\n' || b == b'\r' || b == 0xe2 {
+        if BLOCK_COMMENT_STOP[bytes[i] as usize] != 0 {
             break;
         }
         i += 1;
@@ -347,7 +382,11 @@ mod tests {
         );
 
         // 6. Block comment scanner (A1)
-        let bc_ref = scan_block_comment_scalar(slice);
+        let bc_ref = slice
+            .iter()
+            .position(|&b| matches!(b, b'*' | b'\n' | b'\r' | 0xe2))
+            .unwrap_or(slice.len());
+        let bc_scalar = scan_block_comment_scalar(slice);
         let bc_disp = scan_block_comment(slice);
         let (bc_direct, bc_backend) = match js_kernels::try_scan_block_comment_prefix(slice) {
             Some(n) => (
@@ -359,6 +398,11 @@ mod tests {
         assert_eq!(
             bc_backend, expected_backend,
             "block_comment backend mismatch ({ctx_label}) seed={seed:?} mode={mode} offset={offset} len={}",
+            slice.len()
+        );
+        assert_eq!(
+            bc_scalar, bc_ref,
+            "block_comment portable SWAR mismatch ({ctx_label}) seed={seed:?} mode={mode} offset={offset} len={} input={slice:02x?}",
             slice.len()
         );
         assert_eq!(
