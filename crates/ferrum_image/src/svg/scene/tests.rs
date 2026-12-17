@@ -527,6 +527,45 @@ fn standalone_svg_style_hardening_nth_overflow_many_siblings_and_amplification()
         start_scan.elapsed()
     );
     assert_eq!(scanned.get_pixel(2, 2), [0x00, 0xAA, 0xFF, 255]);
+
+    // 6. Repeated compound class requirements on huge class attributes stay linear (O(1) set lookup).
+    let mut big_class = String::with_capacity(260 * 1024);
+    big_class.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>"##);
+    for _ in 0..16_000 {
+        big_class.push_str(".z");
+    }
+    big_class.push_str(r##"{fill:#22CC44}</style><rect width="4" height="4" class=""##);
+    for _ in 0..100_000 {
+        big_class.push_str("a ");
+    }
+    big_class.push_str(r##"z"/></svg>"##);
+    let start_cls = std::time::Instant::now();
+    let cls_img = decode_svg(big_class.as_bytes()).expect("huge class list must decode linearly");
+    assert!(
+        start_cls.elapsed().as_secs() < 5,
+        "16k .z x 100k class tokens took too long: {:?}",
+        start_cls.elapsed()
+    );
+    assert_eq!(cls_img.get_pixel(2, 2), [0x22, 0xCC, 0x44, 255]);
+
+    // 7. Distinct compound class requirements and attr token scans charge the shared work budget.
+    let mut distinct_cls = String::with_capacity(280 * 1024);
+    distinct_cls.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>rect"##);
+    for i in 0..2_000 {
+        distinct_cls.push_str(&format!("[data-k~=\"v{i}\"]"));
+    }
+    distinct_cls.push_str(r##"{fill:#FF0000}</style><rect width="4" height="4" data-k=""##);
+    for _ in 0..20_000 {
+        distinct_cls.push_str("a ");
+    }
+    distinct_cls.push_str(r##"v0"/></svg>"##);
+    let start_attr = std::time::Instant::now();
+    assert!(decode_svg(distinct_cls.as_bytes()).is_ok());
+    assert!(
+        start_attr.elapsed().as_secs() < 5,
+        "2k attr ~= checks x 20k tokens took too long: {:?}",
+        start_attr.elapsed()
+    );
 }
 
 #[test]

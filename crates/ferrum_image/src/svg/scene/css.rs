@@ -300,7 +300,43 @@ struct MatchTree<'a> {
     parents: &'a [Option<usize>],
     prev_sib: &'a [Option<usize>],
     has_char_data: &'a [bool],
+    class_sets: Vec<Option<HashSet<&'a str>>>,
     siblings: Option<&'a SiblingIndex>,
+}
+
+fn dedup_compound(comp: &mut CompoundSelector) {
+    if comp.classes.len() > 1 {
+        let mut seen: HashSet<String> = HashSet::with_capacity(comp.classes.len());
+        comp.classes.retain(|cls| seen.insert(cls.clone()));
+    }
+    if comp.attrs.len() > 1 {
+        let mut seen: HashSet<(String, std::mem::Discriminant<AttrOp>, String, bool)> =
+            HashSet::with_capacity(comp.attrs.len());
+        comp.attrs.retain(|attr| {
+            seen.insert((
+                attr.name.clone(),
+                std::mem::discriminant(&attr.op),
+                attr.value.clone(),
+                attr.case_insensitive,
+            ))
+        });
+    }
+    for pseudo in &mut comp.pseudos {
+        match pseudo {
+            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                for sel in list {
+                    dedup_selector(sel);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dedup_selector(sel: &mut ComplexSelector) {
+    for part in &mut sel.parts {
+        dedup_compound(part);
+    }
 }
 
 /// Parses `<style>` blocks, matches selectors against the parsed SVG tree, and applies
@@ -343,13 +379,16 @@ pub(super) fn apply_stylesheets_and_inline(
             {
                 continue;
             }
-            let selectors: Vec<ComplexSelector> = rule
+            let mut selectors: Vec<ComplexSelector> = rule
                 .selectors
                 .into_iter()
                 .filter(|s| s.pseudo_element.is_none() && !s.parts.is_empty())
                 .collect();
             if selectors.is_empty() {
                 continue;
+            }
+            for sel in &mut selectors {
+                dedup_selector(sel);
             }
             // Deduplicate repeated declarations within the same rule so repeated properties
             // cannot multiply work across matching elements. Within a single rule every
@@ -425,6 +464,20 @@ pub(super) fn apply_stylesheets_and_inline(
         }
     }
 
+    // Precompute deduplicated class-token sets once per element in O(total class bytes) so
+    // bucket lookup and compound `.a.b` matching are O(1) per class requirement.
+    let class_sets: Vec<Option<HashSet<&str>>> = nodes
+        .iter()
+        .map(|el| {
+            if el.name == "#text" || el.name == "style" {
+                return None;
+            }
+            let raw = get_attr(&el.attrs, "class")?;
+            let set: HashSet<&str> = raw.split_ascii_whitespace().collect();
+            (!set.is_empty()).then_some(set)
+        })
+        .collect();
+
     // Match against the raw XML tree first so CSS mutations never affect attribute selectors.
     // Rule strings are borrowed during matching and checked against MAX_CASCADED_BYTES before
     // cloning, preventing memory amplification from large values matching thousands of nodes.
@@ -433,13 +486,13 @@ pub(super) fn apply_stylesheets_and_inline(
         parents,
         prev_sib,
         has_char_data,
+        class_sets,
         siblings: siblings.as_ref(),
     };
     let mut work = MAX_MATCH_WORK;
     let mut cascaded_bytes = 0usize;
     let mut projected_attrs = *attr_count;
     let mut updates: Vec<(usize, Vec<(String, String)>)> = Vec::new();
-    let mut seen_classes: HashSet<&str> = HashSet::new();
 
     for id in 0..tree.nodes.len() {
         let el = &tree.nodes[id];
@@ -456,16 +509,14 @@ pub(super) fn apply_stylesheets_and_inline(
                 apply_bucket(&tree, &rules, id, list, &mut work, &mut winners);
             }
             if work > 0
-                && let Some(class_attr) = get_attr(&el.attrs, "class")
+                && let Some(classes) = tree.class_sets[id].as_ref()
             {
-                seen_classes.clear();
-                for cls in class_attr.split_ascii_whitespace() {
+                for &cls in classes {
                     if work == 0 {
                         break;
                     }
-                    if seen_classes.insert(cls)
-                        && let Some(list) = by_class.get(cls)
-                    {
+                    work -= 1;
+                    if let Some(list) = by_class.get(cls) {
                         apply_bucket(&tree, &rules, id, list, &mut work, &mut winners);
                     }
                 }
@@ -742,21 +793,29 @@ fn matches_compound(
         return false;
     }
     if !comp.classes.is_empty() {
-        let Some(class_attr) = get_attr(&el.attrs, "class") else {
+        let Some(classes) = tree.class_sets[id].as_ref() else {
             return false;
         };
         for want_cls in &comp.classes {
-            if !class_attr.split_ascii_whitespace().any(|c| c == want_cls) {
+            if *work == 0 {
+                return false;
+            }
+            *work -= 1;
+            if !classes.contains(want_cls.as_str()) {
                 return false;
             }
         }
     }
     for attr in &comp.attrs {
-        if !matches_attr(&el.attrs, attr) {
+        if !matches_attr(&el.attrs, attr, work) {
             return false;
         }
     }
     for pseudo in &comp.pseudos {
+        if *work == 0 {
+            return false;
+        }
+        *work -= 1;
         if !matches_pseudo(tree, id, pseudo, depth, work) {
             return false;
         }
@@ -764,7 +823,32 @@ fn matches_compound(
     true
 }
 
-fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher) -> bool {
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return false;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn charge_work(work: &mut usize, cost: usize) -> bool {
+    let cost = cost.max(1);
+    if *work < cost {
+        *work = 0;
+        return false;
+    }
+    *work -= cost;
+    true
+}
+
+fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher, work: &mut usize) -> bool {
+    if !charge_work(work, 1 + attrs.len() / 32) {
+        return false;
+    }
     let Some(actual) = get_attr(attrs, &matcher.name) else {
         return false;
     };
@@ -777,24 +861,49 @@ fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher) -> bool {
     };
     match matcher.op {
         AttrOp::Exists => true,
-        AttrOp::Equals => eq(actual, &matcher.value),
+        AttrOp::Equals => {
+            if !charge_work(work, matcher.value.len() / 64) {
+                return false;
+            }
+            eq(actual, &matcher.value)
+        }
         AttrOp::Includes => {
-            !matcher.value.is_empty()
-                && actual.split_ascii_whitespace().any(|tok| eq(tok, &matcher.value))
+            if matcher.value.is_empty() {
+                return false;
+            }
+            for tok in actual.split_ascii_whitespace() {
+                if *work == 0 {
+                    return false;
+                }
+                *work -= 1;
+                if eq(tok, &matcher.value) {
+                    return true;
+                }
+            }
+            false
         }
         AttrOp::DashMatch => {
+            if !charge_work(work, matcher.value.len() / 64) {
+                return false;
+            }
             eq(actual, &matcher.value)
                 || (actual.len() > matcher.value.len()
                     && actual.as_bytes()[matcher.value.len()] == b'-'
                     && eq(&actual[..matcher.value.len()], &matcher.value))
         }
         AttrOp::Prefix => {
+            if !charge_work(work, matcher.value.len() / 64) {
+                return false;
+            }
             !matcher.value.is_empty()
                 && actual.len() >= matcher.value.len()
                 && actual.is_char_boundary(matcher.value.len())
                 && eq(&actual[..matcher.value.len()], &matcher.value)
         }
         AttrOp::Suffix => {
+            if !charge_work(work, matcher.value.len() / 64) {
+                return false;
+            }
             !matcher.value.is_empty()
                 && actual.len() >= matcher.value.len()
                 && actual.is_char_boundary(actual.len() - matcher.value.len())
@@ -802,11 +911,13 @@ fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher) -> bool {
         }
         AttrOp::Substring => {
             if matcher.value.is_empty() {
-                false
-            } else if matcher.case_insensitive {
-                actual
-                    .to_ascii_lowercase()
-                    .contains(&matcher.value.to_ascii_lowercase())
+                return false;
+            }
+            if !charge_work(work, actual.len() / 16) {
+                return false;
+            }
+            if matcher.case_insensitive {
+                contains_ignore_ascii_case(actual, &matcher.value)
             } else {
                 actual.contains(&matcher.value)
             }
