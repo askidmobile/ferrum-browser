@@ -171,6 +171,8 @@ wire_fields!(Status {
     generation,
     back,
     forward,
+    back_same_doc,
+    forward_same_doc,
     loading,
     busy,
     height,

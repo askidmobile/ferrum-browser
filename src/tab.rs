@@ -196,6 +196,7 @@ pub struct Tab {
     active_downloads: usize,
     queue: VecDeque<(HttpRequest, NetResourceKind)>,
     pub nav_generation: u64,
+    fetch_generation: u64,
     allow_fullscreen: bool,
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
@@ -332,6 +333,7 @@ impl Tab {
             active_downloads: 0,
             queue: VecDeque::new(),
             nav_generation: 0,
+            fetch_generation: 0,
             allow_fullscreen: true,
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
@@ -584,7 +586,14 @@ impl Tab {
 
     pub fn go_back(&mut self, storage: &mut BrowserStorage) {
         if let Some(w) = &mut self.worker {
-            w.navigate(Command::Back);
+            if !w.back {
+                return;
+            }
+            if w.back_same_doc {
+                w.post(Command::Back);
+            } else {
+                w.navigate(Command::Back);
+            }
             return;
         }
         self.step_history(-1, storage);
@@ -592,7 +601,14 @@ impl Tab {
 
     pub fn go_forward(&mut self, storage: &mut BrowserStorage) {
         if let Some(w) = &mut self.worker {
-            w.navigate(Command::Forward);
+            if !w.forward {
+                return;
+            }
+            if w.forward_same_doc {
+                w.post(Command::Forward);
+            } else {
+                w.navigate(Command::Forward);
+            }
             return;
         }
         self.step_history(1, storage);
@@ -615,12 +631,12 @@ impl Tab {
 
     pub fn stop_loading(&mut self) {
         if let Some(w) = &mut self.worker {
-            w.navigate(Command::Stop);
-            self.pending_requests=0;
-            self.needs_repaint=true;
+            w.stop();
+            self.pending_requests = 0;
+            self.needs_repaint = true;
             return;
         }
-        self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
@@ -630,8 +646,19 @@ impl Tab {
         self.defer_scripts.clear();
         self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        self.stop_image_loading();
+        let was_complete = self.window_load_fired;
+        self.document_interactive = true;
+        self.dom_load_events_fired = true;
+        self.window_load_fired = true;
+        self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
             js.pending_scripts.clear();
+            js.stop_modules();
+            js.frames.waiting = 0;
+            if !was_complete {
+                js.set_ready_state("complete");
+            }
         }
         self.needs_repaint = true;
     }
@@ -768,6 +795,7 @@ impl Tab {
         storage.flush_local_storage();
 
         self.nav_generation = self.nav_generation.wrapping_add(1);
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
@@ -981,7 +1009,7 @@ impl Tab {
         while self.active_downloads < 12 {
             let Some((req, kind)) = self.queue.pop_front() else { break; };
             self.active_downloads += 1;
-            let generation = self.nav_generation;
+            let generation = self.fetch_generation;
             let tx = self.tx.clone();
             let client = self.http.clone();
             let req_method = req.method.clone();
@@ -1724,7 +1752,10 @@ impl Tab {
         }
         // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
         while let Ok(msg) = self.rx.try_recv() {
-            if msg.generation != self.nav_generation {
+            if ferrum_js::Interrupt::requested() {
+                break;
+            }
+            if msg.generation != self.fetch_generation {
                 continue;
             }
             self.pending_requests = self.pending_requests.saturating_sub(1);
@@ -2057,6 +2088,9 @@ impl Tab {
                 }
                 _ => {}
             }
+            if ferrum_js::Interrupt::requested() {
+                break;
+            }
             if let Some(limit_ms) = net_budget_ms
                 && tick_start.elapsed().as_millis() >= limit_ms
             {
@@ -2065,12 +2099,21 @@ impl Tab {
             }
         }
 
+        if ferrum_js::Interrupt::requested() {
+            return action;
+        }
         self.nearby_images();
         if let Some(js) = &mut self.js { js.flush_image_events(); }
         self.tick_frames(storage);
+        if ferrum_js::Interrupt::requested() {
+            return action;
+        }
         if self.js_enabled && !self.deferred_tick_work {
             self.spawn_pending_dynamic_scripts();
             self.flush_ordered_scripts_budgeted(script_deadline);
+            if ferrum_js::Interrupt::requested() {
+                return action;
+            }
             self.spawn_pending_dynamic_scripts();
         }
 
@@ -2234,6 +2277,9 @@ impl Tab {
                 js.pending_reload = false;
                 js_reload = true;
             }
+        }
+        if ferrum_js::Interrupt::requested() {
+            return action;
         }
         self.spawn_pending_dynamic_scripts();
         if bump_epoch {
@@ -3323,11 +3369,17 @@ impl Tab {
     }
 
     fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+        if ferrum_js::Interrupt::requested() {
+            return;
+        }
         match ready {
             ReadyScript::PreParsed(parsed) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
@@ -3342,6 +3394,9 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
@@ -3379,6 +3434,9 @@ impl Tab {
         };
         let mut ran_any = false;
         while let Some(front) = self.ordered_scripts.front() {
+            if ferrum_js::Interrupt::requested() {
+                return;
+            }
             let ready = match front {
                 PendingScript::WaitForStyles(through) => !self.blocking_styles.iter()
                     .any(|&(order, id)| order <= *through && Self::blocks_scripts(js, id)),
@@ -3418,6 +3476,9 @@ impl Tab {
             }
         }
 
+        if ferrum_js::Interrupt::requested() {
+            return;
+        }
         if self.ordered_scripts.is_empty() {
             if !self.document_interactive {
                 self.document_interactive = true;
@@ -3425,6 +3486,9 @@ impl Tab {
                 ran_any = true;
             }
             while let Some(&(seq, nid)) = self.defer_scripts.front() {
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
                 if self.blocking_styles.iter().any(|&(_, id)| Self::blocks_scripts(js, id)) {
                     break;
                 }
@@ -3434,6 +3498,9 @@ impl Tab {
                         break;
                     }
                     if !js.execute_deferred_module(nid) { break; }
+                    if ferrum_js::Interrupt::requested() {
+                        return;
+                    }
                     self.defer_scripts.pop_front();
                     ran_any = true;
                     continue;
@@ -3453,6 +3520,9 @@ impl Tab {
         }
 
         while let Some(&(seq, _)) = self.dynamic_ordered_scripts.front() {
+            if ferrum_js::Interrupt::requested() {
+                return;
+            }
             if !self.scripts_ready.contains_key(&seq) {
                 break;
             }
@@ -3464,6 +3534,10 @@ impl Tab {
             let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
             Self::run_external_script(js, nid, ready);
             ran_any = true;
+        }
+
+        if ferrum_js::Interrupt::requested() {
+            return;
         }
 
         if self.ordered_scripts.is_empty()

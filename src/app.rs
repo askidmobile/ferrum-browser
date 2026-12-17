@@ -1387,19 +1387,23 @@ impl BrowserApp {
         // 5. Toolbar buttons & Omnibox
         let cl = &self.chrome_layout;
         if cl.back_btn.contains(x, y) {
-            self.tabs[self.active_tab].go_back(&mut self.storage);
-            self.focus = ActiveFocus::Page;
-            self.sync_omnibox_from_active_tab();
-            window.set_title(&self.window_title());
-            self.needs_redraw = true;
+            if self.tabs[self.active_tab].can_go_back() {
+                self.tabs[self.active_tab].go_back(&mut self.storage);
+                self.focus = ActiveFocus::Page;
+                self.sync_omnibox_from_active_tab();
+                window.set_title(&self.window_title());
+                self.needs_redraw = true;
+            }
             return;
         }
         if cl.fwd_btn.contains(x, y) {
-            self.tabs[self.active_tab].go_forward(&mut self.storage);
-            self.focus = ActiveFocus::Page;
-            self.sync_omnibox_from_active_tab();
-            window.set_title(&self.window_title());
-            self.needs_redraw = true;
+            if self.tabs[self.active_tab].can_go_forward() {
+                self.tabs[self.active_tab].go_forward(&mut self.storage);
+                self.focus = ActiveFocus::Page;
+                self.sync_omnibox_from_active_tab();
+                window.set_title(&self.window_title());
+                self.needs_redraw = true;
+            }
             return;
         }
         if cl.reload_btn.contains(x, y) {
@@ -1692,14 +1696,18 @@ impl BrowserApp {
         match act {
             ContextMenuAction::Browser(command) => self.run_browser_command(command, window),
             ContextMenuAction::Back => {
-                self.tabs[self.active_tab].go_back(&mut self.storage);
-                self.sync_omnibox_from_active_tab();
-                window.set_title(&self.window_title());
+                if self.tabs[self.active_tab].can_go_back() {
+                    self.tabs[self.active_tab].go_back(&mut self.storage);
+                    self.sync_omnibox_from_active_tab();
+                    window.set_title(&self.window_title());
+                }
             }
             ContextMenuAction::Forward => {
-                self.tabs[self.active_tab].go_forward(&mut self.storage);
-                self.sync_omnibox_from_active_tab();
-                window.set_title(&self.window_title());
+                if self.tabs[self.active_tab].can_go_forward() {
+                    self.tabs[self.active_tab].go_forward(&mut self.storage);
+                    self.sync_omnibox_from_active_tab();
+                    window.set_title(&self.window_title());
+                }
             }
             ContextMenuAction::Reload => {
                 self.tabs[self.active_tab].reload(&mut self.storage);
@@ -1916,17 +1924,21 @@ impl BrowserApp {
         if mods.alt && !mods.ctrl {
             match key {
                 Key::Left => {
-                    self.tabs[self.active_tab].go_back(&mut self.storage);
-                    self.sync_omnibox_from_active_tab();
-                    window.set_title(&self.window_title());
-                    self.needs_redraw = true;
+                    if self.tabs[self.active_tab].can_go_back() {
+                        self.tabs[self.active_tab].go_back(&mut self.storage);
+                        self.sync_omnibox_from_active_tab();
+                        window.set_title(&self.window_title());
+                        self.needs_redraw = true;
+                    }
                     return;
                 }
                 Key::Right => {
-                    self.tabs[self.active_tab].go_forward(&mut self.storage);
-                    self.sync_omnibox_from_active_tab();
-                    window.set_title(&self.window_title());
-                    self.needs_redraw = true;
+                    if self.tabs[self.active_tab].can_go_forward() {
+                        self.tabs[self.active_tab].go_forward(&mut self.storage);
+                        self.sync_omnibox_from_active_tab();
+                        window.set_title(&self.window_title());
+                        self.needs_redraw = true;
+                    }
                     return;
                 }
                 _ => {}
@@ -2137,7 +2149,7 @@ impl BrowserApp {
                 }
             }
             ActiveFocus::Page => {
-                if key == Key::Escape && self.cur_tab().is_loading() {
+                if key == Key::Escape && !repeat && self.cur_tab().is_loading() {
                     self.cur_tab_mut().stop_loading();
                     self.needs_redraw = true;
                 } else if self.tabs[self.active_tab].handle_key_down(

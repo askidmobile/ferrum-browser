@@ -162,6 +162,9 @@ impl JsRuntime {
         }
     }
     pub(super) fn report_job_exception(&mut self, e: JsVal) {
+        if crate::interrupt::requested() {
+            return;
+        }
         if ferrum_media::trace_start().is_some() {
             ferrum_media::trace(format_args!("event=js_job_error js_ms={:.3}", self.now_ms()));
         }

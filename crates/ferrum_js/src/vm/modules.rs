@@ -20,7 +20,7 @@ mod webassembly;
 
 const MAX_MODULES: usize = 512;
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RUNNING: usize = 6;
+const MAX_RUNNING: usize = 10;
 
 #[derive(Clone)]
 struct Options {
@@ -208,6 +208,7 @@ pub(super) struct ModuleMap {
     #[cfg(feature = "conformance")]
     fixtures: Option<Rc<HashMap<String, Vec<u8>>>>,
     entries: Vec<Entry>,
+    free_slots: Vec<usize>,
     aliases: HashMap<EnvId, HashMap<String, Binding>>,
     namespaces: HashMap<ObjId, HashMap<String, Binding>>,
     import_map: ImportMap,
@@ -228,6 +229,7 @@ impl Default for ModuleMap {
             #[cfg(feature = "conformance")]
             fixtures: None,
             entries: Vec::new(),
+            free_slots: Vec::new(),
             aliases: HashMap::new(),
             namespaces: HashMap::new(),
             import_map: ImportMap::default(),
@@ -322,16 +324,24 @@ impl ModuleMap {
             }
             return Ok(*id);
         }
-        if self.entries.len() >= MAX_MODULES {
+        let live_entries = self.entries.len().saturating_sub(self.free_slots.len());
+        if live_entries >= MAX_MODULES {
             return Err("Module count limit exceeded".into());
         }
-        let id = self.entries.len();
-        self.entries.push(Entry {
+        let entry = Entry {
             base: url,
             options,
             record: None,
             error: None,
-        });
+        };
+        let id = if let Some(slot) = self.free_slots.pop() {
+            self.entries[slot] = entry;
+            slot
+        } else {
+            let id = self.entries.len();
+            self.entries.push(entry);
+            id
+        };
         if !inline {
             self.by_url.insert(key, id);
             self.queue.push_back(id);
@@ -735,6 +745,12 @@ impl JsRuntime {
         if matches!(&result, Ok(None)) {
             return false;
         }
+        if crate::interrupt::requested() {
+            // Retain interrupted dynamic import jobs in `modules.jobs` so a
+            // following `stop_modules()` rejects their promises (or a resumed
+            // uncancelled turn settles them) instead of stranding them pending.
+            return !matches!(target, Target::Promise(_, _));
+        }
         match target {
             Target::Promise(p, _) => match result {
                 Ok(Some(ns)) => self.settle_promise(p, JsVal::Object(ns), false),
@@ -844,6 +860,48 @@ impl JsRuntime {
     pub fn modules_pending(&self) -> bool {
         self.modules.busy()
     }
+    /// Cancels all pending/in-flight ES module fetches and deferred evaluations
+    /// (e.g. when the user stops page loading). Already-evaluated modules remain valid.
+    pub fn stop_modules(&mut self) {
+        self.modules.owner = Arc::new(());
+        let (tx, rx) = mpsc::channel();
+        self.modules.tx = tx;
+        self.modules.rx = rx;
+        self.modules.active = 0;
+        self.modules.queue.clear();
+        self.modules.deferred.clear();
+        // Reject outstanding dynamic `import()` promises so surviving page
+        // `.catch()` / `.finally()` handlers and awaiting callers can recover.
+        let jobs = std::mem::take(&mut self.modules.jobs);
+        for (target, _) in jobs {
+            if let Target::Promise(p, _) = target {
+                let reason = self.throw_str("AbortError: Module loading stopped");
+                self.settle_promise(p, reason, true);
+            }
+        }
+        // Reset dependency lists on parsed-but-unlinked records so a later
+        // dynamic import cleanly re-expands and re-fetches cancelled children.
+        for entry in &mut self.modules.entries {
+            if let Some(r) = &mut entry.record
+                && !r.linked
+                && r.evaluation.is_none()
+            {
+                r.dependencies.clear();
+            }
+        }
+        let entries = &self.modules.entries;
+        self.modules
+            .by_url
+            .retain(|_, id| entries[*id].record.is_some() || entries[*id].error.is_some());
+        // Reclaim canceled unfinished slots so retrying stopped imports does
+        // not double-charge against `MAX_MODULES`, while preserving live IDs.
+        self.modules.free_slots.clear();
+        for (id, entry) in self.modules.entries.iter().enumerate() {
+            if entry.record.is_none() && entry.error.is_none() {
+                self.modules.free_slots.push(id);
+            }
+        }
+    }
     fn pump_modules(&mut self) {
         while self.modules.active < MAX_RUNNING {
             let Some(id) = self.modules.queue.pop_front() else {
@@ -919,6 +977,9 @@ impl JsRuntime {
         self.pump_modules();
         // Imports made by an evaluating module are scheduled for a later turn.
         for _ in 0..self.modules.jobs.len() {
+            if crate::interrupt::requested() {
+                break;
+            }
             let Some((target, id)) = self.modules.jobs.pop_front() else {
                 break;
             };
@@ -926,6 +987,9 @@ impl JsRuntime {
                 changed = true;
             } else {
                 self.modules.jobs.push_back((target, id));
+                if crate::interrupt::requested() {
+                    break;
+                }
             }
         }
         changed
@@ -1293,6 +1357,481 @@ mod import_map_tests {
         assert_eq!(
             resolve_str(&rt, lib_sub, "dep").unwrap(),
             "https://example.com/lib-sub.js"
+        );
+    }
+
+    #[test]
+    fn stop_modules_clears_pending_queue_and_deferred_state() {
+        let mut rt = runtime("https://example.com/app.html");
+        let body = rt.doc.body().unwrap();
+        let s1 = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        let s2 = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s1);
+        rt.doc.append_child(body, s2);
+
+        // Queue one inline deferred module (already parsed) and one remote pending module.
+        assert!(rt.queue_module(s1, None, "globalThis.__ran = 1;", true));
+        let remote = Url::parse("https://example.com/pending.js").unwrap();
+        let pending_id = rt
+            .modules
+            .allocate(remote.clone(), Options::default(), false)
+            .unwrap();
+        rt.modules.deferred.insert(s2, pending_id);
+        rt.modules.jobs.push_back((Target::Script(s2), pending_id));
+        assert!(rt.modules_pending());
+
+        rt.stop_modules();
+        assert!(!rt.modules_pending(), "stop_modules must clear busy flag");
+        assert!(rt.modules.deferred.is_empty());
+        assert!(rt.modules.queue.is_empty());
+        assert!(rt.modules.jobs.is_empty());
+        assert_eq!(rt.modules.active, 0);
+        // Unresolved remote URL entry is removed from `by_url` so a later import can retry.
+        assert!(!rt
+            .modules
+            .by_url
+            .contains_key(&(remote.to_string(), ModuleType::JavaScript)));
+    }
+
+    #[test]
+    fn browser_interrupt_during_module_eval_does_not_log_spurious_module_error() {
+        let mut rt = runtime("https://example.com/app.html");
+        let body = rt.doc.body().unwrap();
+        let s_int = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        let s_err = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s_int);
+        rt.doc.append_child(body, s_err);
+
+        // 1. A module executing under an already-cancelled Interrupt ticket aborts quietly
+        //    without logging a bogus "Module error: AbortError: Script interrupted".
+        assert!(rt.queue_module(
+            s_int,
+            None,
+            "let x = 0; for (let i = 0; i < 50000; i++) x += i; globalThis.__afterInt = x;",
+            true
+        ));
+        let interrupt = crate::Interrupt::default();
+        let stale_version = interrupt.version();
+        interrupt.cancel();
+        let finished = interrupt.run(stale_version, || rt.execute_deferred_module(s_int));
+        assert!(finished);
+        assert!(
+            rt.console.is_empty(),
+            "browser-initiated interrupt must not push console errors: {:?}",
+            rt.console
+        );
+        let after_int = rt.eval_script("typeof globalThis.__afterInt").unwrap();
+        assert_eq!(rt.val_to_string(&after_int), "undefined");
+
+        // 2. A genuine JS error in a module (when NOT interrupted) still logs "Module error: ...".
+        assert!(rt.queue_module(s_err, None, "throw new TypeError('real-module-boom');", true));
+        assert!(rt.execute_deferred_module(s_err));
+        assert!(
+            rt.console
+                .iter()
+                .any(|e| e.level == LogLevel::Error && e.text.contains("real-module-boom")),
+            "genuine module errors must still be logged: {:?}",
+            rt.console
+        );
+    }
+
+    #[test]
+    fn stop_modules_clears_unlinked_dependencies_so_reimport_refetches_and_resolves() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let b_started = Arc::new(AtomicBool::new(false));
+        let b_release = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let b_started_srv = Arc::clone(&b_started);
+        let b_release_srv = Arc::clone(&b_release);
+        let done_srv = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !done_srv.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let b_started = Arc::clone(&b_started_srv);
+                let b_release = Arc::clone(&b_release_srv);
+                let done = Arc::clone(&done_srv);
+                workers.push(std::thread::spawn(move || {
+                    conn.set_nonblocking(false).unwrap();
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                    let body = match path {
+                        "/a.js" => "import { val } from './b.js'; export const out = val + 1;",
+                        "/b.js" => {
+                            b_started.store(true, Ordering::Release);
+                            let wait = Instant::now();
+                            while !b_release.load(Ordering::Acquire)
+                                && !done.load(Ordering::Acquire)
+                                && wait.elapsed() < Duration::from_secs(4)
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            "export const val = 41;"
+                        }
+                        _ => "",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut rt = runtime(&format!("{base}/index.html"));
+        let a_url = format!("{base}/a.js");
+        let b_url = format!("{base}/b.js");
+        rt.eval_script(&format!(
+            "globalThis.__firstFinally = false; \
+             import('{a_url}')\
+               .then(m => {{ globalThis.__first = m.out; }})\
+               .catch(e => {{ globalThis.__firstErr = String(e); }})\
+               .finally(() => {{ globalThis.__firstFinally = true; }});"
+        ))
+        .unwrap();
+
+        // Wait until `/a.js` has parsed & expanded its dependency `/b.js` and `/b.js` is in-flight.
+        let start = Instant::now();
+        while !b_started.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "/b.js was never requested"
+            );
+            rt.tick_timers_and_raf();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let a_id = *rt
+            .modules
+            .by_url
+            .get(&(a_url.clone(), ModuleType::JavaScript))
+            .expect("/a.js must be parsed in module map");
+        assert!(rt.modules.entries[a_id].record.is_some());
+        assert_eq!(
+            rt.modules.entries[a_id]
+                .record
+                .as_ref()
+                .unwrap()
+                .dependencies
+                .len(),
+            1
+        );
+
+        // Stop cancels `/b.js` and must clear unlinked `dependencies` on `/a.js`.
+        rt.stop_modules();
+        assert!(!rt.modules_pending());
+        assert!(
+            rt.modules.entries[a_id]
+                .record
+                .as_ref()
+                .unwrap()
+                .dependencies
+                .is_empty(),
+            "stop_modules must clear dependencies of parsed-but-unlinked records"
+        );
+        assert!(
+            !rt.modules
+                .by_url
+                .contains_key(&(b_url.clone(), ModuleType::JavaScript))
+        );
+
+        // Release `/b.js` and dynamically re-import `/a.js`; it must re-fetch `/b.js` and resolve!
+        b_release.store(true, Ordering::Release);
+        rt.eval_script(&format!(
+            "import('{a_url}').then(m => {{ globalThis.__reimported = m.out; }});"
+        ))
+        .unwrap();
+        let wait = Instant::now();
+        loop {
+            rt.tick_timers_and_raf();
+            let v = rt.eval_script("String(globalThis.__reimported)").unwrap();
+            if rt.val_to_string(&v) == "42" && !rt.modules_pending() {
+                break;
+            }
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "re-importing /a.js hung after stop_modules (pending={})",
+                rt.modules_pending()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = rt.eval_script("typeof globalThis.__first").unwrap();
+        assert_eq!(rt.val_to_string(&first), "undefined");
+        let first_err = rt
+            .eval_script("`${globalThis.__firstErr}|${globalThis.__firstFinally}`")
+            .unwrap();
+        let first_err_str = rt.val_to_string(&first_err);
+        assert!(
+            first_err_str.contains("AbortError") && first_err_str.ends_with("|true"),
+            "canceled dynamic import must settle its promise via catch/finally, got: {first_err_str}"
+        );
+
+        done.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stop_modules_reclaims_canceled_slots_from_allocation_budget() {
+        let mut rt = runtime("https://example.com/app.html");
+        // Retain one parsed inline module so its ID must remain stable across stops.
+        let kept_id = rt
+            .modules
+            .allocate(
+                Url::parse("https://example.com/kept.js").unwrap(),
+                Options::default(),
+                true,
+            )
+            .unwrap();
+        rt.parse_module(kept_id, "export const ok = 1;").unwrap();
+
+        // Allocate 400 unfinished modules (leaving room within MAX_MODULES = 512), then stop twice.
+        for i in 0..400 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules.allocate(url, Options::default(), false).unwrap();
+        }
+        rt.stop_modules();
+        rt.stop_modules();
+        assert_eq!(rt.modules.free_slots.len(), 400);
+        assert!(rt.modules.entries[kept_id].record.is_some());
+
+        // Retrying 400 allocations reuses reclaimed slots without hitting MAX_MODULES.
+        for i in 0..400 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules
+                .allocate(url, Options::default(), false)
+                .expect("retrying canceled modules must reuse reclaimed slots");
+        }
+        assert_eq!(rt.modules.free_slots.len(), 0);
+        assert_eq!(rt.modules.entries.len(), 401);
+
+        // Filling the remaining 111 slots reaches MAX_MODULES = 512, and the 513th fails.
+        for i in 400..511 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules.allocate(url, Options::default(), false).unwrap();
+        }
+        let overflow = Url::parse("https://example.com/overflow.js").unwrap();
+        assert!(
+            rt.modules.allocate(overflow, Options::default(), false).is_err(),
+            "MAX_MODULES cap must still be enforced for live entries"
+        );
+    }
+
+    #[test]
+    fn interrupted_dynamic_import_during_eval_is_retained_and_rejected_by_stop_modules() {
+        thread_local! {
+            static DYN_INT: std::cell::RefCell<Option<crate::Interrupt>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn trigger_cancel(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+            DYN_INT.with(|slot| {
+                if let Some(int) = slot.borrow().as_ref() {
+                    int.cancel();
+                }
+            });
+            Ok(JsVal::Undefined)
+        }
+
+        let mut rt = runtime("https://example.com/app.html");
+        let interrupt = crate::Interrupt::default();
+        DYN_INT.with(|slot| *slot.borrow_mut() = Some(interrupt.clone()));
+        rt.set_global_fn("__triggerCancel", trigger_cancel);
+
+        // Pre-populate `/slow-dyn.js` as already fetched & parsed so `import()` immediately
+        // evaluates it on the next `tick_modules()` turn.
+        let url = Url::parse("https://example.com/slow-dyn.js").unwrap();
+        let id = rt
+            .modules
+            .allocate(url, Options::default(), false)
+            .unwrap();
+        rt.modules.queue.clear();
+        rt.parse_module(
+            id,
+            "__triggerCancel(); let s = 0; for (let i = 0; i < 50000; i++) s += i; export const x = s;",
+        )
+        .unwrap();
+
+        rt.eval_script(
+            "globalThis.__dynFin = false; \
+             import('https://example.com/slow-dyn.js')\
+               .then(m => { globalThis.__dynOk = m.x; })\
+               .catch(e => { globalThis.__dynErr = String(e); })\
+               .finally(() => { globalThis.__dynFin = true; });",
+        )
+        .unwrap();
+        assert_eq!(rt.modules.jobs.len(), 1);
+
+        // Interrupt fires mid-evaluation inside `tick_modules()`.
+        let ver = interrupt.version();
+        interrupt.run(ver, || {
+            let _ = rt.tick_timers_and_raf();
+        });
+        DYN_INT.with(|slot| *slot.borrow_mut() = None);
+
+        assert!(
+            rt.console.is_empty(),
+            "interrupted dynamic import must not log console errors: {:?}",
+            rt.console
+        );
+        assert_eq!(
+            rt.modules.jobs.len(),
+            1,
+            "interrupted dynamic import job must be retained until stop_modules() rejects it"
+        );
+
+        // Following `Command::Stop` runs `stop_modules()`, which must reject the retained promise.
+        rt.stop_modules();
+        assert!(!rt.modules_pending());
+        assert!(rt.modules.jobs.is_empty());
+
+        // Drain microtasks on the next uncancelled turn and verify `.catch()`/`.finally()` ran.
+        let fresh_ver = interrupt.version();
+        interrupt.run(fresh_ver, || {
+            rt.tick_timers_and_raf();
+        });
+        let outcome = rt
+            .eval_script("`${typeof globalThis.__dynOk}|${globalThis.__dynErr}|${globalThis.__dynFin}`")
+            .unwrap();
+        let outcome_str = rt.val_to_string(&outcome);
+        assert!(
+            outcome_str.starts_with("undefined|")
+                && outcome_str.contains("AbortError")
+                && outcome_str.ends_with("|true"),
+            "interrupted dynamic import must reject via catch/finally after stop_modules, got: {outcome_str}"
+        );
+    }
+
+    #[test]
+    fn interrupted_tick_timers_and_raf_preserves_queued_timers_raf_and_microtasks() {
+        let mut rt = runtime("https://example.com/app.html");
+        rt.eval_script(
+            r#"
+            globalThis.__timer = 0;
+            globalThis.__raf = 0;
+            globalThis.__queuedMicro = 0;
+            setTimeout(() => { globalThis.__timer++; }, 0);
+            requestAnimationFrame(() => { globalThis.__raf++; });
+            "#,
+        )
+        .unwrap();
+
+        thread_local! {
+            static ACTIVE_INT: std::cell::RefCell<Option<crate::Interrupt>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn trigger_cancel(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+            ACTIVE_INT.with(|slot| {
+                if let Some(int) = slot.borrow().as_ref() {
+                    int.cancel();
+                }
+            });
+            Ok(JsVal::Undefined)
+        }
+        let interrupt = crate::Interrupt::default();
+        ACTIVE_INT.with(|slot| *slot.borrow_mut() = Some(interrupt.clone()));
+        rt.set_global_fn("__triggerCancel", trigger_cancel);
+
+        let body = rt.doc.body().unwrap();
+        let s_mod = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s_mod);
+        // Queue a non-deferred inline module (evaluated inside `tick_modules()`),
+        // which cancels the interrupt mid-turn and then spins.
+        assert!(rt.queue_module(
+            s_mod,
+            None,
+            "__triggerCancel(); let s = 0; for (let i = 0; i < 50000; i++) s += i; globalThis.__modDone = s;",
+            false
+        ));
+        let micro_cb = rt
+            .eval_script("(() => { globalThis.__queuedMicro++; })")
+            .unwrap();
+        let JsVal::Object(micro_fn) = micro_cb else {
+            panic!("expected function");
+        };
+        // Enqueue a pending microtask directly so it is ready at the start of the turn.
+        rt.microtasks.push_back(Job::Callback(micro_fn));
+
+        // 1. Mid-turn abort inside `tick_modules()` must not execute or consume
+        //    subsequent queued microtasks, timers, or rAF callbacks, nor log errors.
+        let ver = interrupt.version();
+        interrupt.run(ver, || {
+            let _ = rt.tick_timers_and_raf();
+        });
+        assert!(
+            rt.console.is_empty(),
+            "interrupted tick_timers_and_raf must not log console errors: {:?}",
+            rt.console
+        );
+        assert!(
+            !rt.timers.is_empty(),
+            "queued timer must not be consumed on interrupted turn"
+        );
+        assert!(
+            !rt.raf_queue.is_empty(),
+            "queued rAF must not be consumed on interrupted turn"
+        );
+        assert!(
+            !rt.microtasks.is_empty(),
+            "queued microtask must not be consumed on interrupted turn"
+        );
+
+        // 2. A pre-cancelled turn must also bail immediately without consuming them.
+        let stale_ver = interrupt.version().wrapping_sub(1);
+        interrupt.run(stale_ver, || {
+            assert!(!rt.tick_timers_and_raf());
+        });
+        assert!(!rt.timers.is_empty());
+        assert!(!rt.raf_queue.is_empty());
+        assert!(!rt.microtasks.is_empty());
+
+        // 3. On the next uncancelled turn, all queued callbacks run cleanly.
+        let fresh_ver = interrupt.version();
+        interrupt.run(fresh_ver, || {
+            rt.tick_timers_and_raf();
+        });
+        let summary = rt
+            .eval_script("`${globalThis.__timer}:${globalThis.__raf}:${globalThis.__queuedMicro}:${typeof globalThis.__modDone}`")
+            .unwrap();
+        assert_eq!(rt.val_to_string(&summary), "1:1:1:undefined");
+        assert!(
+            rt.console.is_empty(),
+            "unexpected console entries: {:?}",
+            rt.console
         );
     }
 }

@@ -45,4 +45,12 @@ mod tests {
     fn hidden_tabs_suspend_animation_frames_and_restore_focus_in_order() {
         super::hidden_tabs_suspend_animation_frames_and_restore_focus_in_order()
     }
+    #[test]
+    fn gui_controls_and_same_document_actions_do_not_interrupt_running_modules() {
+        super::gui_controls_and_same_document_actions_do_not_interrupt_running_modules()
+    }
+    #[test]
+    fn stop_loading_aborts_running_module_and_clears_loading_state_cleanly() {
+        super::stop_loading_aborts_running_module_and_clears_loading_state_cleanly()
+    }
 }

@@ -120,6 +120,20 @@ impl Ledger {
     pub fn status(&mut self, status: &mut Status) {
         status.back = self.cursor > 0;
         status.forward = self.cursor + 1 < self.entries.len();
+        let cur = self.entries.get(self.cursor);
+        status.back_same_doc = self.committed
+            && self.cursor > 0
+            && cur
+                .zip(self.entries.get(self.cursor - 1))
+                .is_some_and(|(c, prev)| {
+                    prev.group == c.group && permissions::same_page(&prev.url, &c.url)
+                });
+        status.forward_same_doc = self.committed
+            && cur
+                .zip(self.entries.get(self.cursor.saturating_add(1)))
+                .is_some_and(|(c, next)| {
+                    next.group == c.group && permissions::same_page(&next.url, &c.url)
+                });
         if self.committed
             && status.url == *self.address()
             && status.height.is_some()

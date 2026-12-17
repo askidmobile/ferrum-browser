@@ -447,3 +447,301 @@ fn stop_loading_and_denied_iframe_navigation_clear_dynamic_ordered_scripts() {
     hang_release.store(true, Ordering::Release);
     server.join().unwrap();
 }
+
+#[test]
+fn stop_loading_clears_pending_es_modules_and_preserves_nav_generation() {
+    let hang_started = Arc::new(AtomicBool::new(false));
+    let hang_release = Arc::new(AtomicBool::new(false));
+    let hang_started_srv = hang_started.clone();
+    let hang_release_srv = hang_release.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = done.clone();
+    let server = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut workers = Vec::new();
+        while !done_srv.load(Ordering::Acquire) {
+            let Ok((mut conn, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let hang_started = hang_started_srv.clone();
+            let hang_release = hang_release_srv.clone();
+            workers.push(thread::spawn(move || {
+                conn.set_nonblocking(false).unwrap();
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                let resp = match path {
+                    "/" => common::response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n",
+                        r#"<!doctype html><head><title>mod-stop</title>
+                        <script>window.__dcl = 0; window.__load = 0; window.__rs = [];
+                        document.addEventListener('readystatechange', () => window.__rs.push(document.readyState));
+                        document.addEventListener('DOMContentLoaded', () => window.__dcl++);
+                        window.addEventListener('load', () => window.__load++);</script>
+                        <script type="module" src="/slow-mod.js"></script>
+                        </head><body>ok</body>"#,
+                    ),
+                    "/slow-mod.js" => {
+                        hang_started.store(true, Ordering::Release);
+                        let start = Instant::now();
+                        while !hang_release.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_secs(4)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        common::response(
+                            "200 OK",
+                            "Content-Type: text/javascript\r\n",
+                            "window.__modRan = true;",
+                        )
+                    }
+                    _ => common::response("204 No Content", "", ""),
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    let start = Instant::now();
+    while !hang_started.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5), "slow-mod.js never requested");
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(page.app.cur_tab().is_loading());
+    let gen_before_stop = page.app.cur_tab().nav_generation;
+
+    page.app.cur_tab_mut().stop_loading();
+    assert!(!page.app.cur_tab().is_loading(), "stop_loading must clear pending ES modules");
+    assert_eq!(
+        page.app.cur_tab().nav_generation,
+        gen_before_stop,
+        "stop_loading must not bump nav_generation or invalidate current document"
+    );
+
+    hang_release.store(true, Ordering::Release);
+    for _ in 0..20 {
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!page.app.cur_tab().is_loading());
+    assert_eq!(page.eval("typeof window.__modRan"), "undefined");
+    assert_eq!(page.eval("window.__dcl + ':' + window.__load"), "0:0");
+    assert_eq!(page.eval("document.readyState"), "complete");
+    let rs_count_after_first_stop = page.eval("String(window.__rs.length)");
+    assert_eq!(page.eval("window.__rs[window.__rs.length - 1]"), "complete");
+    // A second Stop on an already-complete document must not re-fire readystatechange.
+    page.app.cur_tab_mut().stop_loading();
+    assert_eq!(page.eval("String(window.__rs.length)"), rs_count_after_first_stop);
+
+    done.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[test]
+fn stop_loading_clears_uncommitted_cross_origin_iframe_and_preserves_same_origin_sibling() {
+    let cross_started = Arc::new(AtomicBool::new(false));
+    let cross_release = Arc::new(AtomicBool::new(false));
+    let cross_started_srv = Arc::clone(&cross_started);
+    let cross_release_srv = Arc::clone(&cross_release);
+
+    let (cross_base, cross_server) = common::server(1, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        assert_eq!(path, "/slow-xorigin");
+        cross_started_srv.store(true, Ordering::Release);
+        let start = Instant::now();
+        while !cross_release_srv.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_secs(4)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        common::response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "<!doctype html><body>cross-secret</body>",
+        )
+    });
+
+    let parent_html = r#"<!doctype html><html><body>
+        <iframe id="stay" src="/stay"></iframe>
+        <iframe id="nav" src="/initial"></iframe>
+    </body></html>"#;
+    // 1 parent + 1 favicon + 1 /stay + 1 /initial = 4 requests
+    let (base, server) = common::server(4, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                parent_html,
+            ),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/stay" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>stay-ok</body>",
+            ),
+            "/initial" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body>initial-ok</body>",
+            ),
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("document.readyState", "complete", Duration::from_secs(5));
+    assert_eq!(
+        page.eval("document.getElementById('stay').contentDocument.body.textContent"),
+        "stay-ok"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('nav').contentDocument.body.textContent"),
+        "initial-ok"
+    );
+    assert_eq!(page.app.cur_tab().embedded_tabs().count(), 2);
+
+    // Start navigating `#nav` to a slow cross-origin URL, then stop loading before commit.
+    page.eval(&format!(
+        "document.getElementById('nav').src = '{cross_base}/slow-xorigin';"
+    ));
+    let wait = Instant::now();
+    while !cross_started.load(Ordering::Acquire) {
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "cross-origin iframe request never started"
+        );
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    page.app.cur_tab_mut().stop_loading();
+    assert!(!page.app.cur_tab().is_loading());
+    assert_eq!(page.eval("String(document.getElementById('nav').contentDocument)"), "null");
+    assert_eq!(
+        page.eval("document.getElementById('stay').contentDocument.body.textContent"),
+        "stay-ok"
+    );
+    assert_eq!(page.app.cur_tab().embedded_tabs().count(), 1);
+
+    cross_release.store(true, Ordering::Release);
+    for _ in 0..15 {
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!page.app.cur_tab().is_loading());
+    assert_eq!(page.eval("String(document.getElementById('nav').contentDocument)"), "null");
+    assert_eq!(page.app.cur_tab().embedded_tabs().count(), 1);
+
+    server.join().unwrap();
+    cross_server.join().unwrap();
+}
+
+#[test]
+fn interrupted_external_script_does_not_fire_onload() {
+    thread_local! {
+        static ACTIVE_INT: std::cell::RefCell<Option<ferrum_js::Interrupt>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    fn trigger_cancel(
+        _: &mut ferrum_js::JsRuntime,
+        _: ferrum_js::JsVal,
+        _: &[ferrum_js::JsVal],
+    ) -> Result<ferrum_js::JsVal, ferrum_js::JsVal> {
+        ACTIVE_INT.with(|slot| {
+            if let Some(int) = slot.borrow().as_ref() {
+                int.cancel();
+            }
+        });
+        Ok(ferrum_js::JsVal::Undefined)
+    }
+
+    let script_release = Arc::new(AtomicBool::new(false));
+    let script_release_srv = Arc::clone(&script_release);
+    // 1 html + 1 favicon + 1 /slow.js = 3 requests
+    let (base, server) = common::server(3, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r#"<!doctype html><head>
+                <script>window.__started = false; window.__onload = 0; window.__afterLoop = false;</script>
+                <script src="/slow.js" onload="window.__onload++"></script>
+                </head><body>ok</body>"#,
+            ),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/slow.js" => {
+                let start = Instant::now();
+                while !script_release_srv.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(4)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__started = true; __triggerCancel(); let x = 0; for (let i = 0; i < 50000; i++) x += i; window.__afterLoop = true;",
+                )
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    let wait_html = Instant::now();
+    while page.app.cur_tab().js.is_none() {
+        assert!(wait_html.elapsed() < Duration::from_secs(5), "HTML never installed");
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let interrupt = ferrum_js::Interrupt::default();
+    ACTIVE_INT.with(|slot| *slot.borrow_mut() = Some(interrupt.clone()));
+    page.app
+        .cur_tab_mut()
+        .js
+        .as_mut()
+        .unwrap()
+        .set_global_fn("__triggerCancel", trigger_cancel);
+    script_release.store(true, Ordering::Release);
+
+    let ver = interrupt.version();
+    let wait_abort = Instant::now();
+    while interrupt.version() == ver {
+        assert!(
+            wait_abort.elapsed() < Duration::from_secs(5),
+            "/slow.js never ran and triggered interrupt"
+        );
+        interrupt.run(ver, || {
+            page.app.tick(&mut page.window);
+        });
+        thread::sleep(Duration::from_millis(2));
+    }
+    ACTIVE_INT.with(|slot| *slot.borrow_mut() = None);
+
+    assert_eq!(page.eval("String(window.__started)"), "true");
+    assert_eq!(page.eval("String(window.__afterLoop)"), "false");
+    assert_eq!(page.eval("String(window.__onload)"), "0");
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    assert!(
+        js.console.is_empty(),
+        "interrupted external script must not log console errors: {:?}",
+        js.console
+    );
+
+    server.join().unwrap();
+}

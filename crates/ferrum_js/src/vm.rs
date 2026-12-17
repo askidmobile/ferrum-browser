@@ -1918,12 +1918,14 @@ impl JsRuntime {
     pub fn eval_pre_parsed(&mut self, script: PreParsedScript) -> Result<JsVal, String> {
         self.eval_parsed(&script.stmts, SCRIPT_STEP_BUDGET).map_err(|thrown| {
             let msg = self.format_console_val(&thrown, 0);
-            let text = format!("Uncaught {msg}");
-            self.console.push(ConsoleEntry {
-                level: LogLevel::Error,
-                text: text.clone(),
-            });
-            self.report_window_error(&text, Some(thrown));
+            if !crate::interrupt::requested() {
+                let text = format!("Uncaught {msg}");
+                self.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: text.clone(),
+                });
+                self.report_window_error(&text, Some(thrown));
+            }
             msg
         })
     }
@@ -1995,6 +1997,9 @@ impl JsRuntime {
     }
 
     fn tick_timers_and_raf_inner(&mut self) -> bool {
+        if crate::interrupt::requested() {
+            return false;
+        }
         self.begin_task();
         self.view.begin_tick();
         let now = self.now_ms();
@@ -2005,30 +2010,47 @@ impl JsRuntime {
         if self.checkpoint_pending {
             self.drain_microtasks();
         }
-        if !self.checkpoint_pending {
+        if !self.checkpoint_pending && !crate::interrupt::requested() {
             ran_any |= self.dispatch_ready_tasks(now, frame_deadline);
         }
         if ran_any {
-            if !self.checkpoint_pending {
+            if !self.checkpoint_pending && !crate::interrupt::requested() {
                 self.drain_microtasks();
             }
-            self.maybe_collect_garbage();
+            if !crate::interrupt::requested() {
+                self.maybe_collect_garbage();
+            }
         }
         ran_any
     }
 
     fn dispatch_ready_tasks(&mut self, now: f64, frame_deadline: f64) -> bool {
+        if crate::interrupt::requested() {
+            return false;
+        }
         let mut ran_any = !self.microtasks.is_empty() || self.doc.mutations.busy();
         macro_rules! dispatch {
             ($source:expr) => {{
+                if crate::interrupt::requested() {
+                    return ran_any;
+                }
                 ran_any |= $source;
-                if self.checkpoint_pending {
+                if self.checkpoint_pending || crate::interrupt::requested() {
                     return true;
                 }
             }};
         }
         dispatch!(crate::web_apis::drain_completed_frame_loads(self));
-        if self.doc.pending_reactions(){crate::components::flush(self); ran_any=true;}
+        if self.doc.pending_reactions() {
+            if crate::interrupt::requested() {
+                return ran_any;
+            }
+            crate::components::flush(self);
+            ran_any = true;
+            if self.checkpoint_pending || crate::interrupt::requested() {
+                return true;
+            }
+        }
         dispatch!(crate::fullscreen::tick(self));
         dispatch!(crate::media_query::tick(self));
         dispatch!(crate::events::tick(self, now));
@@ -2036,7 +2058,7 @@ impl JsRuntime {
         dispatch!(self.tick_modules());
 
         self.drain_microtasks();
-        if self.checkpoint_pending {
+        if self.checkpoint_pending || crate::interrupt::requested() {
             return true;
         }
         dispatch!(crate::file_reader::tick(self));
@@ -2057,7 +2079,9 @@ impl JsRuntime {
         dispatch!(crate::performance::tick(self));
         dispatch!(self.run_cleanups());
         dispatch!(self.run_idle(now));
-        ran_any |= timers::pump_ready_tasks(self, now, frame_deadline);
+        if !crate::interrupt::requested() {
+            ran_any |= timers::pump_ready_tasks(self, now, frame_deadline);
+        }
         ran_any
     }
 

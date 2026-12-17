@@ -284,7 +284,7 @@ fn install_registry(rt: &mut JsRuntime) {
 }
 
 fn report(rt: &mut JsRuntime, node: NodeId, error: JsVal) {
-    if rt.console.len() >= 1024 {
+    if crate::interrupt::requested() || rt.console.len() >= 1024 {
         return;
     }
     let name = rt.doc.custom_name(node).unwrap_or_default().to_owned();
