@@ -389,6 +389,20 @@ impl FontSystem {
         italic: bool,
         ch: Option<char>,
     ) -> Option<(u16, u16, bool)> {
+        self.resolve_slot_for(family, weight, italic, ch, ch)
+    }
+
+    /// Resolves a font slot using `range_ch` for CSS `@font-face` `unicode-range`
+    /// matching and `glyph_ch` for glyph coverage checks (so Arabic contextual
+    /// Presentation Forms-B substitutions still honor `unicode-range: U+0600-06FF`).
+    fn resolve_slot_for(
+        &mut self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        range_ch: Option<char>,
+        glyph_ch: Option<char>,
+    ) -> Option<(u16, u16, bool)> {
         let bold = weight >= 600;
         // Walk the CSS `font-family` fallback stack in priority order
         let mut fallback_generic: Option<GenericFamily> = None;
@@ -405,14 +419,17 @@ impl FontSystem {
                     .iter()
                     .rev()
                     .filter(|face| {
-                        ch.is_none_or(|ch| {
-                            (face.ranges.is_empty()
+                        let range_ok = range_ch.is_none_or(|rch| {
+                            face.ranges.is_empty()
                                 || face
                                     .ranges
                                     .iter()
-                                    .any(|&(a, b)| (a..=b).contains(&(ch as u32))))
-                                && self.store.fonts[face.slot as usize].glyph_index(ch) != 0
-                        })
+                                    .any(|&(a, b)| (a..=b).contains(&(rch as u32)))
+                        });
+                        let glyph_ok = glyph_ch.is_none_or(|gch| {
+                            self.store.fonts[face.slot as usize].glyph_index(gch) != 0
+                        });
+                        range_ok && glyph_ok
                     })
                     .min_by_key(|face| WebFace::score(weight, italic, face.weights, face.italic));
                 if let Some(face) = selected {
@@ -426,7 +443,7 @@ impl FontSystem {
                 continue;
             }
             if let Some(sys_face) = Self::map_known_system_face(&clean) {
-                let slot = match ch {
+                let slot = match glyph_ch {
                     Some(c) => self.named_slot_with_glyph(sys_face, bold, italic, c),
                     None => self.load_named_slot(sys_face, bold, italic),
                 };
@@ -458,12 +475,12 @@ impl FontSystem {
         };
         if let Some(&cached) = self.slot_map.get(&key) {
             if let Some(slot) = cached
-                && ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
+                && glyph_ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
             {
                 return Some((slot, 0, false));
             }
-            // If generic italic/bold missed `ch`, retry upright/regular generic before script fallback.
-            if let Some(c) = ch
+            // If generic italic/bold missed `glyph_ch`, retry upright/regular generic before script fallback.
+            if let Some(c) = glyph_ch
                 && (italic || bold)
             {
                 let candidates: &[&'static str] = match generic {
@@ -496,11 +513,11 @@ impl FontSystem {
         }
         self.slot_map.insert(key, loaded_slot);
         if let Some(slot) = loaded_slot
-            && ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
+            && glyph_ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
         {
             return Some((slot, 0, false));
         }
-        if let Some(c) = ch
+        if let Some(c) = glyph_ch
             && (italic || bold)
         {
             for &face in candidates {

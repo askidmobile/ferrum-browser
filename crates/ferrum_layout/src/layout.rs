@@ -3204,6 +3204,19 @@ fn is_no_break_after(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn is_nonbreaking_glue(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' // NO-BREAK SPACE
+            | '\u{2011}' // NON-BREAKING HYPHEN
+            | '\u{202F}' // NARROW NO-BREAK SPACE
+            | '\u{2060}' // WORD JOINER
+            | '\u{200D}' // ZERO WIDTH JOINER
+            | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE
+    )
+}
+
 /// Splits a whitespace-delimited token into line-breakable units for CJK
 /// (per-ideograph/kana with kinsoku punctuation rules) and Thai (per Unicode
 /// extended grapheme cluster, keeping leading vowels attached to their base).
@@ -3227,7 +3240,9 @@ pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
         let Some(n) = next_slice.chars().next() else {
             continue;
         };
-        let break_here = !is_no_break_after(p)
+        let break_here = !prev_slice.chars().any(is_nonbreaking_glue)
+            && !next_slice.chars().any(is_nonbreaking_glue)
+            && !is_no_break_after(p)
             && !is_thai_leading_vowel(p)
             && !is_no_break_before(n)
             && (is_cjk_breakable(p)
@@ -5071,5 +5086,32 @@ mod overlay_and_scroll_tests {
                 run.text
             );
         }
+    }
+
+    #[test]
+    fn cjk_and_thai_preserve_nonbreaking_spaces_and_word_joiners() {
+        assert_eq!(split_breakable_units("中\u{00A0}文"), vec!["中\u{00A0}文"]);
+        assert_eq!(split_breakable_units("中\u{2060}文"), vec!["中\u{2060}文"]);
+        assert_eq!(split_breakable_units("ก\u{00A0}ข"), vec!["ก\u{00A0}ข"]);
+        assert_eq!(
+            split_breakable_units("测中\u{00A0}文试"),
+            vec!["测", "中\u{00A0}文", "试"]
+        );
+
+        let (doc, tree) = layout_for(
+            "<p id='nbsp' style='width:24px'>中&nbsp;文</p>",
+            "body{margin:0;width:100px;font-size:16px} p{margin:0}",
+            100.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("nbsp").unwrap()).unwrap();
+        assert_eq!(runs.len(), 1, "中&nbsp;文 must stay one non-breakable run: {runs:?}");
+        assert_eq!(runs[0].text, "中\u{00A0}文");
     }
 }

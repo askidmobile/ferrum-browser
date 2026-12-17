@@ -233,17 +233,20 @@ pub(crate) fn paint(
         let width = line.width();
         let x = rect.x + align(node, params.zoom, width) - metrics.scroll_x;
         if focused && !range.is_empty() && range.start <= line.end && range.end > line.start {
-            let start = line.x(&el.input_value, range.start);
-            let end = line.x(&el.input_value, range.end);
-            let lo = start.min(end);
-            let hi = start.max(end);
-            painter.fill_rect(
-                x + lo,
-                y + pad,
-                (hi - lo).max(2.),
-                metrics.height,
-                [81, 151, 255, 115],
-            );
+            let s = range.start.clamp(line.start, line.end);
+            let e = range.end.clamp(line.start, line.end);
+            let c0 = el.input_value[line.start..s].chars().count();
+            let c1 = el.input_value[line.start..e].chars().count();
+            for (lo, hi) in fonts.styled_selection_spans(&line.text, c0..c1, &node.style, params.zoom)
+            {
+                painter.fill_rect(
+                    x + lo,
+                    y + pad,
+                    (hi - lo).max(2.),
+                    metrics.height,
+                    [81, 151, 255, 115],
+                );
+            }
         }
         if !line.text.is_empty() {
             painter.draw_styled_text(

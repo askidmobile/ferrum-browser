@@ -1309,18 +1309,19 @@ fn draw_text_input(
     if focused
         && let Some((s, e)) = input.selection_range()
     {
-        let sx0 = rect.x + positions.get(s).copied().unwrap_or(0.0) - scroll_x;
-        let sx1 = rect.x + positions.get(e).copied().unwrap_or(0.0) - scroll_x;
-        let lo = sx0.min(sx1);
-        let hi = sx0.max(sx1);
-        painter.fill_rounded_rect(
-            lo,
-            rect.y + 3.0,
-            (hi - lo).max(2.0),
-            rect.height - 6.0,
-            [3.0; 4],
-            pal.selection_bg,
-        );
+        for (x0, x1) in fonts.selection_spans(&input.text, s..e, FONT_UI, font_size, 400, false, 0.0)
+        {
+            let lo = rect.x + x0 - scroll_x;
+            let hi = rect.x + x1 - scroll_x;
+            painter.fill_rounded_rect(
+                lo,
+                rect.y + 3.0,
+                (hi - lo).max(2.0),
+                rect.height - 6.0,
+                [3.0; 4],
+                pal.selection_bg,
+            );
+        }
     }
 
     if input.text.is_empty() && !focused {

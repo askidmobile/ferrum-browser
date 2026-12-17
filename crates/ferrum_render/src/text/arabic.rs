@@ -37,6 +37,8 @@ pub(crate) fn needs_bidi_or_shaping(text: &str, rtl: Option<bool>) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VisualChar {
     pub ch: char,
+    /// Original unshaped Unicode scalar used for CSS `unicode-range` matching.
+    pub source_ch: char,
     pub logical_start: usize,
     pub count: usize,
     pub rtl: bool,
@@ -177,6 +179,7 @@ pub(crate) fn shape_arabic_logical(chars: &[char], line_start: usize) -> Vec<Vis
         let Some(forms) = arabic_forms(ch) else {
             out.push(VisualChar {
                 ch,
+                source_ch: ch,
                 logical_start: line_start + i,
                 count: 1,
                 rtl: false,
@@ -213,6 +216,7 @@ pub(crate) fn shape_arabic_logical(chars: &[char], line_start: usize) -> Vec<Vis
                 let lig = char::from_u32(lig_cp as u32).unwrap_or(ch);
                 out.push(VisualChar {
                     ch: lig,
+                    source_ch: ch,
                     logical_start: line_start + i,
                     count: q - i + 1,
                     rtl: false,
@@ -222,6 +226,7 @@ pub(crate) fn shape_arabic_logical(chars: &[char], line_start: usize) -> Vec<Vis
                 for (m_off, &mark) in chars[i + 1..q].iter().enumerate() {
                     out.push(VisualChar {
                         ch: mark,
+                        source_ch: mark,
                         logical_start: line_start + i + 1 + m_off,
                         count: 0,
                         rtl: false,
@@ -260,6 +265,7 @@ pub(crate) fn shape_arabic_logical(chars: &[char], line_start: usize) -> Vec<Vis
         let shaped = char::from_u32(shaped_cp as u32).unwrap_or(ch);
         out.push(VisualChar {
             ch: shaped,
+            source_ch: ch,
             logical_start: line_start + i,
             count: 1,
             rtl: false,
@@ -628,6 +634,7 @@ pub(crate) fn shape_and_reorder(text: &str, explicit_rtl: Option<bool>) -> Vec<V
             shape_and_reorder_line(&chars[line_start..i], line_start, explicit_rtl, &mut out);
             out.push(VisualChar {
                 ch: '\n',
+                source_ch: '\n',
                 logical_start: i,
                 count: 1,
                 rtl: false,

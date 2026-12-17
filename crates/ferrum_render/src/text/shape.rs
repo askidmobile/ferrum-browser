@@ -51,7 +51,7 @@ struct Word {
 pub(super) struct Cache {
     families: FxMap<String, u16>,
     pub(super) primary_slots: FxMap<(u16, u16, bool), Option<(u16, u16, bool)>>,
-    glyphs: FxMap<(u16, u16, bool, char), Shape>,
+    glyphs: FxMap<(u16, u16, bool, char, char), Shape>,
     words: FxMap<StyleKey, FxMap<Box<str>, Word>>,
     positions: usize,
     word_count: usize,
@@ -114,9 +114,9 @@ impl Shape {
     }
 }
 impl FontSystem {
-    fn choose_char(&mut self, ch: char, run: Run<'_>) -> Shape {
+    fn choose_char_for(&mut self, ch: char, source_ch: char, run: Run<'_>) -> Shape {
         if let Some((slot, weight, italic)) =
-            self.resolve_slot(run.family, run.weight, run.italic, Some(ch))
+            self.resolve_slot_for(run.family, run.weight, run.italic, Some(source_ch), Some(ch))
         {
             let gid = self.store.fonts[slot as usize].glyph_index(ch);
             if gid != 0 || ch == ' ' {
@@ -140,6 +140,27 @@ impl FontSystem {
                 id: gid as u32,
             };
         }
+        if source_ch != ch
+            && let Some((slot, weight, italic)) = self.resolve_slot_for(
+                run.family,
+                run.weight,
+                run.italic,
+                Some(source_ch),
+                Some(source_ch),
+            )
+        {
+            let gid = self.store.fonts[slot as usize].glyph_index(source_ch);
+            if gid != 0 {
+                return Shape {
+                    face: Face {
+                        slot,
+                        weight,
+                        italic,
+                    },
+                    id: gid as u32,
+                };
+            }
+        }
         Shape {
             face: Face {
                 slot: u16::MAX,
@@ -150,14 +171,23 @@ impl FontSystem {
         }
     }
     fn shape_for(&mut self, ch: char, family: u16, run: Run<'_>) -> Shape {
+        self.shape_for_source(ch, ch, family, run)
+    }
+    fn shape_for_source(
+        &mut self,
+        ch: char,
+        source_ch: char,
+        family: u16,
+        run: Run<'_>,
+    ) -> Shape {
         if family == u16::MAX {
-            return self.choose_char(ch, run);
+            return self.choose_char_for(ch, source_ch, run);
         }
-        let k = (family, run.weight, run.italic, ch);
+        let k = (family, run.weight, run.italic, ch, source_ch);
         if let Some(&g) = self.shaping.glyphs.get(&k) {
             return g;
         }
-        let shape = self.choose_char(ch, run);
+        let shape = self.choose_char_for(ch, source_ch, run);
         if self.shaping.glyphs.len() >= 32768 {
             self.shaping.glyphs.clear();
         }
@@ -472,7 +502,12 @@ impl FontSystem {
             let vc = visual[idx];
             let ch = vc.ch;
             let control = matches!(ch, '\t' | '\r' | '\n');
-            let g = self.shape_for(if control { ' ' } else { ch }, key.family, run);
+            let g = self.shape_for_source(
+                if control { ' ' } else { ch },
+                if control { ' ' } else { vc.source_ch },
+                key.family,
+                run,
+            );
             let script = opentype::script(ch);
             if script != 1 {
                 written_script = script;
@@ -746,6 +781,96 @@ impl FontSystem {
         stops.push(if seen[n - 1] { trail[n - 1] } else { prev });
         stops
     }
+
+    /// Returns merged visual `(left_x, right_x)` highlight spans covering the
+    /// logical character index range `range` in `text` (handles LTR, RTL, and
+    /// mixed bidi runs such as `abc אבג`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        family: &str,
+        size_px: f32,
+        weight: u16,
+        italic: bool,
+        letter_spacing: f32,
+    ) -> Vec<(f32, f32)> {
+        self.run_selection_spans(
+            text,
+            range,
+            Run {
+                family,
+                size: size_px,
+                weight,
+                italic,
+                spacing: letter_spacing,
+                features: Default::default(),
+                rtl: None,
+            },
+        )
+    }
+
+    /// Styled variant of [`Self::selection_spans`] for HTML text controls.
+    pub fn styled_selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        style: &ferrum_css::ComputedStyle,
+        zoom: f32,
+    ) -> Vec<(f32, f32)> {
+        self.run_selection_spans(
+            text,
+            range,
+            Run {
+                family: &style.font_family,
+                size: style.font_size * zoom,
+                weight: style.font_weight,
+                italic: style.italic,
+                spacing: style.letter_spacing * zoom,
+                features: style.font_features,
+                rtl: Some(style.direction_rtl),
+            },
+        )
+    }
+
+    fn run_selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        run: Run<'_>,
+    ) -> Vec<(f32, f32)> {
+        if range.start >= range.end || text.is_empty() {
+            return Vec::new();
+        }
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        self.place(text, run, |_, p| {
+            if p.count == 0 {
+                return;
+            }
+            let p_end = p.logical_start + p.count;
+            let lo = p.logical_start.max(range.start);
+            let hi = p_end.min(range.end);
+            if lo >= hi {
+                return;
+            }
+            let f0 = (lo - p.logical_start) as f32 / p.count as f32;
+            let f1 = (hi - p.logical_start) as f32 / p.count as f32;
+            let (x0, x1) = if p.rtl {
+                (p.pen + p.advance * (1.0 - f1), p.pen + p.advance * (1.0 - f0))
+            } else {
+                (p.pen + p.advance * f0, p.pen + p.advance * f1)
+            };
+            if let Some(last) = spans.last_mut()
+                && x0 <= last.1 + 0.5
+            {
+                last.1 = last.1.max(x1);
+            } else {
+                spans.push((x0, x1));
+            }
+        });
+        spans
+    }
 }
 
 #[cfg(test)]
@@ -941,6 +1066,54 @@ mod tests {
         let mix_pos = fonts.char_x_positions(mix, "Segoe UI", 16.0, 400, false, 0.0);
         assert_eq!(mix_pos.len(), mix.chars().count() + 1);
         assert!(mix_pos[0] > mix_pos[4] && mix_pos[6] < mix_pos[7] && mix_pos[7] < mix_pos[10], "got {mix_pos:?}");
+
+        // Mixed LTR + RTL ("abc אבג") Ctrl+A selection must cover the full visual width,
+        // and partial mixed selection splits into distinct visual spans without covering unselected glyphs.
+        let mixed_ltr = "abc אבג";
+        let mixed_w = fonts.measure_text(mixed_ltr, "Segoe UI", 16.0, 400, false, 0.0);
+        let full_spans =
+            fonts.selection_spans(mixed_ltr, 0..mixed_ltr.chars().count(), "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(full_spans.len(), 1, "select-all on mixed bidi should merge to 1 full span: {full_spans:?}");
+        assert!(full_spans[0].0.abs() < 1e-3 && (full_spans[0].1 - mixed_w).abs() < 1e-2, "got {full_spans:?} vs {mixed_w}");
+        let partial = fonts.selection_spans(mixed_ltr, 2..5, "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(partial.len(), 2, "selecting 'c א' in 'abc אבג' must produce 2 visual spans: {partial:?}");
+        assert!(partial[0].1 < partial[1].0, "unselected 'בג' must remain unhighlighted between spans: {partial:?}");
+
+        // Arabic @font-face restricted to unicode-range: U+0600-06FF must still be selected
+        // after contextual shaping converts U+0628 ('ب') to Presentation Form U+FE8F.
+        let face_bytes = ferrum_platform::SystemFonts::load_font_ttf("Tahoma", false, false).unwrap();
+        let slot = fonts
+            .add_font(crate::TrueTypeFont::from_bytes(face_bytes).unwrap())
+            .unwrap();
+        fonts.expose_face(
+            "ArabicWebTest",
+            crate::text::WebFace {
+                slot,
+                weights: (1, 1000),
+                italic: false,
+                ranges: vec![(0x0600, 0x06FF)],
+            },
+        );
+        let mut ar_places = Vec::new();
+        fonts.place(
+            "بلا",
+            Run {
+                family: "ArabicWebTest, Arial",
+                size: 16.0,
+                weight: 400,
+                italic: false,
+                spacing: 0.0,
+                features: FontFeatures::default(),
+                rtl: Some(true),
+            },
+            |_, p| ar_places.push(p),
+        );
+        assert_eq!(ar_places.len(), 2);
+        assert!(
+            ar_places.iter().all(|p| p.key.font_slot == slot),
+            "Arabic @font-face with unicode-range U+0600-06FF must be chosen for shaped glyphs (expected slot {slot}, got {:?})",
+            ar_places.iter().map(|p| p.key.font_slot).collect::<Vec<_>>()
+        );
 
         // Verify Lam-Alef produces a single placement with count == 2 and visual RTL order.
         let mut placements = Vec::new();
