@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Sáng",
     bookmark_bar: "Thanh dấu trang",
     js_in_new_tabs: "JavaScript trong thẻ mới",
+    reduced_motion: "Giảm chuyển động",
+    reduced_motion_auto: "Tự động",
+    reduced_motion_off: "Tắt",
+    reduced_motion_reduce: "Giảm",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Thu nhỏ",

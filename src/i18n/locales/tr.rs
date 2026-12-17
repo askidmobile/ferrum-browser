@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Açık",
     bookmark_bar: "Yer imleri çubuğu",
     js_in_new_tabs: "Yeni sekmelerde JavaScript",
+    reduced_motion: "Hareketi azalt",
+    reduced_motion_auto: "Otomatik",
+    reduced_motion_off: "Kapalı",
+    reduced_motion_reduce: "Azalt",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Küçült",

@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Ашық",
     bookmark_bar: "Бетбелгілер тақтасы",
     js_in_new_tabs: "Жаңа қойындылардағы JavaScript",
+    reduced_motion: "Қозғалысты азайту",
+    reduced_motion_auto: "Авто",
+    reduced_motion_off: "Өшірулі",
+    reduced_motion_reduce: "Азайту",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Қайыру",

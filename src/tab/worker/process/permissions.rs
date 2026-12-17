@@ -263,7 +263,7 @@ fn context_reply_needs_one_current_active_press_and_release() {
     let work = |input: VecDeque<Input>, focused| Work {
         input, version: 1, serial: 3,
         video_gaps: Vec::new(),
-        view: View { w: 800, h: 500, dark: false, lang: crate::i18n::Language::En, caret: false, visible: true, focused, panel: None, gpu_video: false },
+        view: View { w: 800, h: 500, dark: false, reduced_motion: false, lang: crate::i18n::Language::En, caret: false, visible: true, focused, panel: None, gpu_video: false },
     };
     let accepts = |gate: &mut Permissions, serial, ack| {
         let out = Output {

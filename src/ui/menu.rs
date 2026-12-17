@@ -2,7 +2,7 @@
 use super::*;
 use crate::assets::FONT_UI;
 use crate::i18n::Language;
-use crate::storage::{ENGINES, engine_display_name};
+use crate::storage::{ENGINES, ReducedMotionPreference, engine_display_name};
 use ferrum_net::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub enum MenuPage {
     Preferences,
     Provider,
     Language,
+    ReducedMotion,
     Zoom,
 }
 
@@ -26,6 +27,7 @@ pub enum BrowserCommand {
     JavaScript,
     Provider(usize),
     Language(Language),
+    ReducedMotion(ReducedMotionPreference),
     Zoom(i8),
     DefaultZoom,
 }
@@ -109,6 +111,12 @@ impl ContextMenu {
                 );
                 // Placed at index 5 so indices 0..=4 keep existing keyboard positions.
                 add(s.menu_language, lang.native_name(), false, Act::Show(Page::Language));
+                add(
+                    s.reduced_motion,
+                    settings.reduced_motion.label(s),
+                    false,
+                    Act::Show(Page::ReducedMotion),
+                );
                 add(s.menu_zoom, &pct, false, Act::Show(Page::Zoom));
                 add(s.site_data, "", false, Act::Library("about:cache"));
                 add(s.menu_settings_page, "", false, Act::Library("about:settings"));
@@ -146,6 +154,23 @@ impl ContextMenu {
                         if active { s.menu_selected } else { "" },
                         active,
                         Act::Language(candidate),
+                    );
+                }
+            }
+            Page::ReducedMotion => {
+                add(
+                    s.settings,
+                    settings.reduced_motion.label(s),
+                    false,
+                    Act::Show(Page::Preferences),
+                );
+                for candidate in ReducedMotionPreference::ALL {
+                    let active = candidate == settings.reduced_motion;
+                    add(
+                        candidate.label(s),
+                        if active { s.menu_selected } else { "" },
+                        active,
+                        Act::ReducedMotion(candidate),
                     );
                 }
             }

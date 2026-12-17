@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Yorugʻ",
     bookmark_bar: "Xatchoʻplar paneli",
     js_in_new_tabs: "Yangi varaqlarda JavaScript",
+    reduced_motion: "Harakatni kamaytirish",
+    reduced_motion_auto: "Avto",
+    reduced_motion_off: "O‘chiq",
+    reduced_motion_reduce: "Kamaytirish",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Yigʻish",

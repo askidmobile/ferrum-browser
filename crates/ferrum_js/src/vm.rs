@@ -299,6 +299,9 @@ pub struct JsRuntime {
     pub focus_changed: bool,
     pub dark_mode: bool,
     pub reduced_motion: bool,
+    /// When `true`, the embedder (`Tab` / `View` IPC) owns `reduced_motion` and
+    /// `media_query::tick` must not overwrite it via direct OS polling.
+    pub(crate) reduced_motion_managed: bool,
     /// Ordered BCP-47 language preference tags backing `navigator.language`,
     /// `navigator.languages`, and ECMA-402 `Intl` defaults.
     pub languages: Vec<String>,
@@ -468,7 +471,9 @@ fn pat_visit(pat: &BindingPattern, out: &mut Vec<JsString>) {
 
 impl JsRuntime {
     pub fn new(doc: Document, base_url: Url, http_client: HttpClient) -> Self {
-        Self::new_realm(doc, base_url, http_client, Default::default())
+        let mut rt = Self::new_realm(doc, base_url, http_client, Default::default());
+        rt.reduced_motion = ferrum_platform::reduced_motion().unwrap_or(false);
+        rt
     }
 
     /// The embedder grants this flag only to documents in an isolated
@@ -617,7 +622,8 @@ impl JsRuntime {
             focused_node: None,
             focus_changed: false,
             dark_mode: false,
-            reduced_motion: ferrum_platform::reduced_motion().unwrap_or(false),
+            reduced_motion: false,
+            reduced_motion_managed: false,
             languages: vec![String::from("en-US"), String::from("en")],
             navigator_languages_obj: None,
             csp: None,
@@ -1996,6 +2002,60 @@ impl JsRuntime {
         self.with_canvas_batch(Self::tick_timers_and_raf_inner)
     }
 
+    /// Lightweight frame tick for active scroll gestures: keeps CSS/WAAPI
+    /// animations, budgeted `requestAnimationFrame` callbacks, `IntersectionObserver`/
+    /// `ResizeObserver` notifications, media queries, and playing media running
+    /// without executing heavy `setTimeout` hydration or idle work.
+    pub fn tick_scroll_frame(&mut self) -> bool {
+        self.with_canvas_batch(Self::tick_scroll_frame_inner)
+    }
+
+    fn tick_scroll_frame_inner(&mut self) -> bool {
+        if crate::interrupt::requested() {
+            return false;
+        }
+        self.begin_task();
+        self.view.begin_tick();
+        let now = self.now_ms();
+        let mut ran_any = self.checkpoint_pending
+            || !self.microtasks.is_empty()
+            || self.doc.mutations.busy();
+        if self.checkpoint_pending {
+            self.drain_microtasks();
+        }
+        if !self.checkpoint_pending && !crate::interrupt::requested() {
+            macro_rules! dispatch {
+                ($source:expr) => {{
+                    if crate::interrupt::requested() {
+                        return ran_any;
+                    }
+                    ran_any |= $source;
+                    if self.checkpoint_pending || crate::interrupt::requested() {
+                        return true;
+                    }
+                }};
+            }
+            dispatch!(crate::media_query::tick(self));
+            if self.has_playing_media() {
+                dispatch!(crate::media::tick(self));
+            }
+            if self.page_visible {
+                dispatch!(crate::animations::tick(self, self.now_ms()));
+                dispatch!(self.run_frame_with_budget(now, Some(6.0)));
+            }
+            dispatch!(crate::observers::tick(self));
+        }
+        if ran_any {
+            if !self.checkpoint_pending && !crate::interrupt::requested() {
+                self.drain_microtasks();
+            }
+            if !crate::interrupt::requested() {
+                self.maybe_collect_garbage();
+            }
+        }
+        ran_any
+    }
+
     fn tick_timers_and_raf_inner(&mut self) -> bool {
         if crate::interrupt::requested() {
             return false;
@@ -2093,9 +2153,30 @@ impl JsRuntime {
         self.requests.busy() || self.modules.busy() || self.streams.consuming()
     }
 
+    /// Sets the initial host-controlled `prefers-reduced-motion` preference
+    /// before document scripts execute and disables direct OS polling.
+    pub fn initialize_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        self.reduced_motion_managed = true;
+    }
+
+    /// Updates the host-controlled `prefers-reduced-motion` preference (from
+    /// browser settings / `View` IPC) and disables direct OS polling. Returns
+    /// `true` if the effective preference changed.
+    pub fn set_reduced_motion(&mut self, reduced: bool) -> bool {
+        self.reduced_motion_managed = true;
+        if self.reduced_motion == reduced {
+            return false;
+        }
+        self.reduced_motion = reduced;
+        self.view.invalidate();
+        self.dom_mutated = true;
+        true
+    }
+
     pub fn has_active_animations(&self) -> bool {
         !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
-            || self.timeline.busy() || self.view.observers.pending() || self.events.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
+            || self.timeline.busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
     }
 
     fn flush_mutations(&mut self) {

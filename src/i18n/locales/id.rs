@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Terang",
     bookmark_bar: "Bilah markah",
     js_in_new_tabs: "JavaScript di tab baru",
+    reduced_motion: "Kurangi gerakan",
+    reduced_motion_auto: "Otomatis",
+    reduced_motion_off: "Nonaktif",
+    reduced_motion_reduce: "Kurangi",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Minimalkan",

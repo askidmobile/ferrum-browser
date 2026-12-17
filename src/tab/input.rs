@@ -536,7 +536,7 @@ impl Tab {
             width: self.viewport_w,
             height: self.viewport_h,
         };
-        self.scroll_at(vp, self.viewport_w / 2., self.viewport_h / 2., 0., delta);
+        self.scroll_at_without_wheel(vp, self.viewport_w / 2., self.viewport_h / 2., 0., delta);
         true
     }
 }

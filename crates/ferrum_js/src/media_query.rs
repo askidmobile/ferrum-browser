@@ -32,6 +32,17 @@ impl Queries {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.changes.retain(|q| marked.get(q.id.0) == Some(&true));
     }
+    pub fn pending(&self, rt: &JsRuntime) -> bool {
+        if self.changes.is_empty() {
+            return false;
+        }
+        let vp = viewport(rt);
+        let key = (vp.width, vp.height, vp.dark_mode, vp.reduced_motion);
+        self.viewport.map_or_else(
+            || self.changes.iter().any(|q| matches_media_query(&q.text, vp) != q.last),
+            |prev| prev != key,
+        )
+    }
 }
 fn viewport(rt: &JsRuntime) -> MediaViewport {
     MediaViewport {
@@ -42,10 +53,11 @@ fn viewport(rt: &JsRuntime) -> MediaViewport {
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt
-        .queries
-        .last_preferences_check
-        .is_none_or(|t| t.elapsed().as_secs() >= 1)
+    if !rt.reduced_motion_managed
+        && rt
+            .queries
+            .last_preferences_check
+            .is_none_or(|t| t.elapsed().as_secs() >= 1)
     {
         rt.queries.last_preferences_check = Some(std::time::Instant::now());
         if let Some(reduce) = ferrum_platform::reduced_motion()
@@ -183,6 +195,56 @@ mod preference_tests {
         assert_eq!(
             rt.val_to_string(&v),
             "false|false|true|true|true|true|false|58"
+        );
+    }
+
+    #[test]
+    fn managed_reduced_motion_is_not_overwritten_by_os_poll() {
+        let mut rt = JsRuntime::new(
+            parse_html(
+                "<style>@media (prefers-reduced-motion: reduce){ div {width:72px} }</style><div id=box></div>",
+            ),
+            Url::parse("https://site.test/").unwrap(),
+            HttpClient::new(),
+        );
+        // Explicitly manage reduced_motion to `true` and clear the poll timestamp so
+        // an unmanaged VM would poll ferrum_platform::reduced_motion() immediately.
+        rt.initialize_reduced_motion(true);
+        rt.queries.last_preferences_check = None;
+        tick(&mut rt);
+        assert!(rt.reduced_motion);
+
+        rt.eval_script(
+            r#"
+            window.__log = [];
+            const mq = matchMedia('(prefers-reduced-motion: reduce)');
+            window.__log.push(mq.matches);
+            mq.addEventListener('change', ev => window.__log.push('change:' + ev.matches));
+            "#,
+        )
+        .unwrap();
+
+        // Force another OS-poll window to be elapsed; managed value must NOT change.
+        rt.queries.last_preferences_check = None;
+        assert!(!tick(&mut rt));
+        assert!(rt.reduced_motion);
+
+        // Host switches preference to false -> triggers change event and restyle.
+        assert!(rt.set_reduced_motion(false));
+        assert!(rt.queries.pending(&rt));
+        assert!(tick(&mut rt));
+        assert!(!rt.reduced_motion);
+
+        // Host switches back to true -> triggers change event and restyle.
+        assert!(rt.set_reduced_motion(true));
+        assert!(tick(&mut rt));
+        assert!(rt.reduced_motion);
+        let out = rt
+            .eval_script("window.__log.concat(document.getElementById('box').offsetWidth).join('|')")
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&out),
+            "true|change:false|change:true|72"
         );
     }
 }

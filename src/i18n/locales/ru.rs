@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Светлая",
     bookmark_bar: "Панель закладок",
     js_in_new_tabs: "JavaScript в новых вкладках",
+    reduced_motion: "Уменьшение движения",
+    reduced_motion_auto: "Авто",
+    reduced_motion_off: "Выкл",
+    reduced_motion_reduce: "Уменьшить",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Свернуть",
