@@ -11,7 +11,6 @@ pub(crate) struct Inspector {
     pub node: Option<String>,
     pub computed: Vec<String>,
     pub console: Vec<ConsoleEntry>,
-    pub console_total: u64,
     pub network: Vec<NetLogEntry>,
 }
 
@@ -64,18 +63,11 @@ impl Inspector {
             _ => {}
         }
     }
-    fn collect_console(
-        tab: &Tab,
-        prefix: &str,
-        depth: usize,
-        out: &mut Vec<ConsoleEntry>,
-        total: &mut u64,
-    ) {
+    fn collect_console(tab: &Tab, prefix: &str, depth: usize, out: &mut Vec<ConsoleEntry>) {
         if depth > 4 || out.len() >= 320 {
             return;
         }
         if let Some(js) = &tab.js {
-            *total = total.saturating_add(js.console.len() as u64);
             let room = 320 - out.len();
             let start = js.console.len().saturating_sub(room);
             for entry in &js.console[start..] {
@@ -103,7 +95,7 @@ impl Inspector {
                     child.url.host.chars().take(64).collect::<String>()
                 )
             };
-            Self::collect_console(child, &label, depth + 1, out, total);
+            Self::collect_console(child, &label, depth + 1, out);
         }
     }
 
@@ -139,7 +131,7 @@ impl Inspector {
         let mut info = Self::default();
         match panel {
             DevToolsTab::Console => {
-                Self::collect_console(tab, "", 0, &mut info.console, &mut info.console_total);
+                Self::collect_console(tab, "", 0, &mut info.console);
             }
             DevToolsTab::Network => {
                 Self::collect_network(tab, 0, &mut info.network);
@@ -193,6 +185,18 @@ impl Inspector {
         info
     }
 }
+fn clear_console_tree(tab: &mut Tab, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    if let Some(js) = &mut tab.js {
+        js.console.clear();
+    }
+    for child in tab.frames.child_tabs_mut() {
+        clear_console_tree(child, depth + 1);
+    }
+}
+
 impl Tab {
     pub(crate) fn inspector(&self, panel: DevToolsTab) -> Cow<'_, Inspector> {
         if let Some(worker) = &self.worker {
@@ -200,5 +204,14 @@ impl Tab {
         } else {
             Cow::Owned(Inspector::collect(self, panel))
         }
+    }
+
+    pub(crate) fn clear_console(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.clear_console();
+            return;
+        }
+        clear_console_tree(self, 0);
+        self.needs_repaint = true;
     }
 }

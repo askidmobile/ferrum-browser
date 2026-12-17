@@ -564,18 +564,11 @@ impl BrowserApp {
         let viewport = self.chrome_layout.devtools_console_rect;
         let view = self.devtools_console.get_or_default_mut(tab_id);
         let stale_non_console = info.console.is_empty()
-            && info.console_total == 0
             && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
         if stale_non_console {
             view.sync_viewport_only(viewport, &mut self.fonts);
         } else {
-            view.sync(
-                nav_gen,
-                &info.console,
-                info.console_total,
-                viewport,
-                &mut self.fonts,
-            );
+            view.sync(nav_gen, &info.console, viewport, &mut self.fonts);
         }
         let track = self.chrome_layout.devtools_console_scrollbar_track;
         self.chrome_layout.devtools_console_scrollbar_thumb = view
@@ -624,17 +617,9 @@ impl BrowserApp {
     }
 
     fn clear_console_view(&mut self) {
-        self.sync_console_view();
-        let tab = &self.tabs[self.active_tab];
-        let tab_id = tab.id;
-        let info = tab.inspector(DevToolsTab::Console);
-        let stale_non_console = info.console.is_empty()
-            && info.console_total == 0
-            && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
-        if !stale_non_console {
-            let view = self.devtools_console.get_or_default_mut(tab_id);
-            view.clear(&info.console, info.console_total);
-        }
+        let tab_id = self.tabs[self.active_tab].id;
+        self.tabs[self.active_tab].clear_console();
+        self.devtools_console.get_or_default_mut(tab_id).clear();
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }

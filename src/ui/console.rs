@@ -115,12 +115,6 @@ pub enum ConsoleDragMode {
     Entry { origin_entry: usize },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WatermarkEntry {
-    level: LogLevel,
-    text: String,
-}
-
 /// Computed hit-test rectangles for the Console action toolbar buttons.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ConsoleToolbarRects {
@@ -130,8 +124,8 @@ pub struct ConsoleToolbarRects {
     pub icon_only: bool,
 }
 
-/// Per-tab DevTools Console view state (scroll, auto-scroll, selection, clear
-/// watermark, multi-click tracking, and wrapped row layout cache).
+/// Per-tab DevTools Console view state (scroll, auto-scroll, selection,
+/// multi-click tracking, and wrapped row layout cache).
 #[derive(Debug, Clone)]
 pub struct ConsoleViewState {
     pub scroll_y: f32,
@@ -140,8 +134,6 @@ pub struct ConsoleViewState {
     pub drag_mode: Option<ConsoleDragMode>,
     caret_anchor: Option<ConsolePos>,
     last_nav_generation: u64,
-    cleared_at_total: Option<u64>,
-    cleared_tail: Option<WatermarkEntry>,
     visible_entries: Vec<ConsoleEntry>,
     layout: ConsoleLayout,
     last_click_at: Option<Instant>,
@@ -159,8 +151,6 @@ impl Default for ConsoleViewState {
             drag_mode: None,
             caret_anchor: None,
             last_nav_generation: 0,
-            cleared_at_total: None,
-            cleared_tail: None,
             visible_entries: Vec::new(),
             layout: ConsoleLayout::default(),
             last_click_at: None,
@@ -707,53 +697,6 @@ pub fn all_text(entries: &[ConsoleEntry]) -> Option<String> {
     Some(out)
 }
 
-fn watermark_matches(w: &WatermarkEntry, e: &ConsoleEntry) -> bool {
-    w.level == e.level && w.text == e.text
-}
-
-fn resolve_visible_start(
-    cleared_at_total: &mut Option<u64>,
-    cleared_tail: &mut Option<WatermarkEntry>,
-    raw_entries: &[ConsoleEntry],
-    console_total: u64,
-) -> usize {
-    let Some(cut) = *cleared_at_total else {
-        return 0;
-    };
-    let total = console_total.max(raw_entries.len() as u64);
-    // Transient empty snapshot (e.g. DevTools panel switch before worker reply):
-    // keep the clear boundary intact so cleared entries never flash back.
-    if raw_entries.is_empty() && total == 0 {
-        return 0;
-    }
-    if total > cut {
-        let new_count = (total - cut).min(raw_entries.len() as u64) as usize;
-        if new_count >= raw_entries.len() {
-            *cleared_at_total = None;
-            *cleared_tail = None;
-            return 0;
-        }
-        return raw_entries.len() - new_count;
-    }
-    if total == cut {
-        // Detect page-initiated `console.clear()` followed by the same number
-        // of different entries.
-        if let (Some(tail), Some(last)) = (cleared_tail.as_ref(), raw_entries.last())
-            && !watermark_matches(tail, last)
-        {
-            *cleared_at_total = None;
-            *cleared_tail = None;
-            return 0;
-        }
-        return raw_entries.len();
-    }
-    // `total < cut` (and non-zero): the page cleared its console and logged
-    // fresh entries, so drop the stale clear boundary.
-    *cleared_at_total = None;
-    *cleared_tail = None;
-    0
-}
-
 fn entries_equal(a: &[ConsoleEntry], b: &[ConsoleEntry]) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -839,14 +782,11 @@ impl ConsoleViewState {
         &mut self,
         nav_generation: u64,
         raw_entries: &[ConsoleEntry],
-        console_total: u64,
         viewport: Rect,
         fonts: &mut FontSystem,
     ) {
         if nav_generation != self.last_nav_generation {
             self.last_nav_generation = nav_generation;
-            self.cleared_at_total = None;
-            self.cleared_tail = None;
             self.visible_entries.clear();
             self.layout = ConsoleLayout::default();
             self.selection = None;
@@ -857,13 +797,7 @@ impl ConsoleViewState {
             self.pinned_to_bottom = true;
         }
 
-        let visible_start = resolve_visible_start(
-            &mut self.cleared_at_total,
-            &mut self.cleared_tail,
-            raw_entries,
-            console_total,
-        );
-        let visible = &raw_entries[visible_start..];
+        let visible = raw_entries;
         let (_, _, _, text_max_w) = content_metrics(viewport);
 
         let width_changed = (self.layout.text_max_w - text_max_w).abs() >= 0.5;
@@ -945,13 +879,8 @@ impl ConsoleViewState {
         self.selection = Some(ConsoleSelection { anchor, focus });
     }
 
-    /// Clears the visible console entries without mutating the page JS heap.
-    pub fn clear(&mut self, raw_entries: &[ConsoleEntry], console_total: u64) {
-        self.cleared_at_total = Some(console_total.max(raw_entries.len() as u64));
-        self.cleared_tail = raw_entries.last().map(|e| WatermarkEntry {
-            level: e.level,
-            text: e.text.clone(),
-        });
+    /// Resets the local console view state immediately when the console is cleared.
+    pub fn clear(&mut self) {
         self.visible_entries.clear();
         self.layout = ConsoleLayout {
             rows: Vec::new(),
@@ -1597,13 +1526,7 @@ pub fn paint(
         Some(v) => v,
         None => {
             fallback_view = ConsoleViewState::default();
-            fallback_view.sync(
-                0,
-                fallback_entries,
-                fallback_entries.len() as u64,
-                viewport,
-                fonts,
-            );
+            fallback_view.sync(0, fallback_entries, viewport, fonts);
             &fallback_view
         }
     };
@@ -2168,7 +2091,7 @@ mod tests {
             height: 200.0,
         };
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, entries.len() as u64, viewport, &mut fonts);
+        view.sync(1, &entries, viewport, &mut fonts);
 
         let (_, _, text_x, _) = content_metrics(viewport);
         let click_x = text_x
@@ -2234,13 +2157,13 @@ mod tests {
             height: 120.0,
         };
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, entries.len() as u64, wide, &mut fonts);
+        view.sync(1, &entries, wide, &mut fonts);
         assert!(view.pinned_to_bottom);
         let wide_total = view.layout().total_height;
         assert!((view.scroll_y - view.max_scroll(wide.height)).abs() < 0.5);
 
         // Narrowing increases wrapped total height and stays pinned to bottom.
-        view.sync(1, &entries, entries.len() as u64, narrow, &mut fonts);
+        view.sync(1, &entries, narrow, &mut fonts);
         assert!(view.layout().total_height > wide_total);
         assert!((view.scroll_y - view.max_scroll(narrow.height)).abs() < 0.5);
 
@@ -2251,65 +2174,158 @@ mod tests {
 
         // New log arrives while scrolled up: scroll position stays put!
         entries.push(entry(LogLevel::Error, "Brand new error"));
-        view.sync(1, &entries, entries.len() as u64, narrow, &mut fonts);
+        view.sync(1, &entries, narrow, &mut fonts);
         assert!(!view.pinned_to_bottom);
         assert!((view.scroll_y - saved_scroll).abs() < 0.5);
 
         // Widening back clamps scroll_y within the new smaller max_scroll.
-        view.sync(1, &entries, entries.len() as u64, wide, &mut fonts);
+        view.sync(1, &entries, wide, &mut fonts);
         assert!(view.scroll_y <= view.max_scroll(wide.height) + 0.01);
 
         // Scrolling back to bottom re-pins auto-scroll.
         view.scroll_to_bottom(wide.height);
         assert!(view.pinned_to_bottom);
         entries.push(entry(LogLevel::Info, "Auto-scrolled entry"));
-        view.sync(1, &entries, entries.len() as u64, wide, &mut fonts);
+        view.sync(1, &entries, wide, &mut fonts);
         assert!((view.scroll_y - view.max_scroll(wide.height)).abs() < 0.5);
     }
 
     #[test]
-    fn clear_watermark_hides_old_entries_reveals_new_and_handles_rotation() {
-        let mut fonts = FontSystem::new();
-        let vp = Rect {
+    fn clear_console_clears_parent_iframe_320_identical_and_post_console_clear_logs() {
+        use crate::app::BrowserApp;
+        use crate::ui::DevToolsTab;
+        use ferrum_platform::{PlatformWindow, WindowConfig};
+
+        let mut app = BrowserApp::new_isolated(1000, 500, Some("about:blank"));
+        let mut win = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 500,
+            ..Default::default()
+        });
+        app.show_devtools = true;
+        app.devtools_tab = DevToolsTab::Console;
+        app.render_and_present(&mut win);
+        let tab_id = app.cur_tab().id;
+
+        // 1. Load a document with a child iframe that logs alongside the parent.
+        let html = "<!doctype html><html><body>\
+            <script>console.log('parent old');</script>\
+            <iframe srcdoc=\"<script>console.log('iframe old');</script>\"></iframe>\
+            </body></html>";
+        let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+        let data_url =
+            ferrum_net::Url::parse(&format!("data:text/html;charset=utf-8,{encoded}")).unwrap();
+        let active = app.active_tab;
+        app.tabs[active].navigate(data_url, true, &mut app.storage);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.tick(&mut win);
+            if app.needs_redraw {
+                app.render_and_present(&mut win);
+            }
+            let ready = app.devtools_console.get(tab_id).is_some_and(|v| {
+                let entries = v.visible_entries();
+                entries.iter().any(|e| e.text == "parent old")
+                    && entries.iter().any(|e| e.text.contains("iframe old"))
+            });
+            if ready || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.render_and_present(&mut win);
+        {
+            let entries = app.devtools_console.get(tab_id).unwrap().visible_entries();
+            assert!(
+                entries.iter().any(|e| e.text == "parent old"),
+                "expected parent old in {entries:?}"
+            );
+            assert!(
+                entries.iter().any(|e| e.text.contains("iframe old")),
+                "expected iframe old in {entries:?}"
+            );
+        }
+
+        // Clear console via real Tab::clear_console (parent + child iframes), then log parent new.
+        app.cur_tab_mut().clear_console();
+        app.devtools_console.get_or_default_mut(tab_id).clear();
+        app.render_and_present(&mut win);
+        assert!(app.devtools_console.get(tab_id).unwrap().visible_entries().is_empty());
+
+        app.cur_tab_mut()
+            .js
+            .as_mut()
+            .unwrap()
+            .console
+            .push(entry(LogLevel::Log, "parent new"));
+        app.render_and_present(&mut win);
+        {
+            let entries = app.devtools_console.get(tab_id).unwrap().visible_entries();
+            assert_eq!(entries.len(), 1, "only new parent entry should appear: {entries:?}");
+            assert_eq!(entries[0].text, "parent new");
+        }
+
+        // 2. 320 identical messages -> Clear -> 1 new identical message immediately appears.
+        {
+            let js = app.cur_tab_mut().js.as_mut().unwrap();
+            js.console.clear();
+            for _ in 0..320 {
+                js.console.push(entry(LogLevel::Log, "ping"));
+            }
+        }
+        app.render_and_present(&mut win);
+        assert_eq!(app.devtools_console.get(tab_id).unwrap().visible_entries().len(), 320);
+
+        app.cur_tab_mut().clear_console();
+        app.devtools_console.get_or_default_mut(tab_id).clear();
+        app.render_and_present(&mut win);
+        assert!(app.devtools_console.get(tab_id).unwrap().visible_entries().is_empty());
+
+        app.cur_tab_mut()
+            .js
+            .as_mut()
+            .unwrap()
+            .console
+            .push(entry(LogLevel::Log, "ping"));
+        app.render_and_present(&mut win);
+        {
+            let entries = app.devtools_console.get(tab_id).unwrap().visible_entries();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].text, "ping");
+        }
+
+        // 3. Clear -> page calls console.clear() and emits 3 new logs -> all 3 appear.
+        app.cur_tab_mut().clear_console();
+        app.devtools_console.get_or_default_mut(tab_id).clear();
+        {
+            let js = app.cur_tab_mut().js.as_mut().unwrap();
+            let _ = js.eval_script("console.clear(); console.log('one'); console.log('two'); console.log('three');");
+        }
+        app.render_and_present(&mut win);
+        let texts: Vec<&str> = app
+            .devtools_console
+            .get(tab_id)
+            .unwrap()
+            .visible_entries()
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["one", "two", "three"]);
+
+        // 4. sync_viewport_only preserves cached entries during resize while waiting for a worker snapshot.
+        let narrow = Rect {
             x: 0.0,
             y: 0.0,
-            width: 300.0,
-            height: 200.0,
+            width: 140.0,
+            height: 160.0,
         };
-        let mut view = ConsoleViewState::default();
-        let mut raw = vec![
-            entry(LogLevel::Log, "A"),
-            entry(LogLevel::Warn, "B"),
-            entry(LogLevel::Error, "C"),
-        ];
-        view.sync(1, &raw, 3, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 3);
-
-        // Clear hides existing entries.
-        view.clear(&raw, 3);
-        view.sync(1, &raw, 3, vp, &mut fonts);
-        assert!(view.visible_entries().is_empty());
-
-        // Appending a new entry reveals only the new entry.
-        raw.push(entry(LogLevel::Info, "D"));
-        view.sync(1, &raw, 4, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 1);
-        assert_eq!(view.visible_entries()[0].text, "D");
-
-        // Sliding window drops "A" and "B" from the front and appends "E" (total advances to 5).
-        raw.remove(0);
-        raw.remove(0);
-        raw.push(entry(LogLevel::Log, "E"));
-        view.sync(1, &raw, 5, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 2);
-        assert_eq!(view.visible_entries()[0].text, "D");
-        assert_eq!(view.visible_entries()[1].text, "E");
-
-        // Navigation resets the clear boundary and shows fresh page logs.
-        let next_page = vec![entry(LogLevel::Log, "Fresh page")];
-        view.sync(2, &next_page, 1, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 1);
-        assert_eq!(view.visible_entries()[0].text, "Fresh page");
+        app.devtools_console
+            .get_or_default_mut(tab_id)
+            .sync_viewport_only(narrow, &mut app.fonts);
+        assert_eq!(
+            app.devtools_console.get(tab_id).unwrap().visible_entries().len(),
+            3
+        );
     }
 
     #[test]
@@ -2341,7 +2357,7 @@ mod tests {
         };
 
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, entries.len() as u64, viewport, &mut fonts);
+        view.sync(1, &entries, viewport, &mut fonts);
         view.select_all();
 
         for dark in [true, false] {
@@ -2595,7 +2611,7 @@ mod tests {
         );
         assert_eq!(app.repl_input.selected_text().as_deref(), Some("2+2"));
 
-        // Clicking Clear toolbar button clears visible entries without touching JS heap.
+        // Clicking Clear toolbar button clears console entries and selection.
         app.render_and_present(&mut win);
         let clear_btn = app.chrome_layout.devtools_console_clear_btn;
         app.handle_event(
@@ -2618,6 +2634,7 @@ mod tests {
         );
         assert!(!app.devtools_console.get(tab_id).unwrap().has_entries());
         assert!(app.devtools_console.get(tab_id).unwrap().selected_text().is_none());
+        assert!(app.cur_tab().js.as_ref().unwrap().console.is_empty());
     }
 
     #[test]
@@ -2639,7 +2656,7 @@ mod tests {
             width: 320.0,
             height: 16.0,
         };
-        view.sync(1, &entries, entries.len() as u64, short_vp, &mut fonts);
+        view.sync(1, &entries, short_vp, &mut fonts);
         for track_h in [0.0f32, 1.0, 3.9, 4.0, 10.0, 23.5, 24.0, 80.0] {
             let track = Rect {
                 x: short_vp.right() - SCROLLBAR_W,
@@ -2680,56 +2697,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_watermark_survives_transient_empty_and_handles_shorter_relog() {
-        let mut fonts = FontSystem::new();
-        let vp = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 300.0,
-            height: 160.0,
-        };
-        let mut view = ConsoleViewState::default();
-
-        // 1. Transient empty snapshot (e.g. DevTools panel switch in worker mode) preserves clear boundary.
-        let initial = vec![entry(LogLevel::Log, "A"), entry(LogLevel::Warn, "B")];
-        view.sync(1, &initial, 2, vp, &mut fonts);
-        view.clear(&initial, 2);
-        view.sync(1, &[], 0, vp, &mut fonts);
-        assert!(view.visible_entries().is_empty());
-        view.sync(1, &initial, 2, vp, &mut fonts);
-        assert!(
-            view.visible_entries().is_empty(),
-            "cleared entries must not reappear after a transient empty snapshot"
-        );
-
-        // 2. Identical entries cleared -> page calls console.clear(); console.log("ok") (shorter slice).
-        let dup = vec![entry(LogLevel::Log, "ok"), entry(LogLevel::Log, "ok")];
-        view.sync(2, &dup, 2, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 2);
-        view.clear(&dup, 2);
-        view.sync(2, &dup, 2, vp, &mut fonts);
-        assert!(view.visible_entries().is_empty());
-        let relogged = vec![entry(LogLevel::Log, "ok")];
-        view.sync(2, &relogged, 1, vp, &mut fonts);
-        assert_eq!(
-            view.visible_entries().len(),
-            1,
-            "shorter post-clear log must not remain hidden behind stale clear boundary"
-        );
-        assert_eq!(view.visible_entries()[0].text, "ok");
-
-        // 3. sync_viewport_only re-wraps cached entries without discarding them.
-        let narrow = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 140.0,
-            height: 160.0,
-        };
-        view.sync_viewport_only(narrow, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 1);
-    }
-
-    #[test]
     fn shift_click_extends_selection_from_previous_single_click() {
         let mut fonts = FontSystem::new();
         let entries = vec![
@@ -2743,7 +2710,7 @@ mod tests {
             height: 200.0,
         };
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, entries.len() as u64, vp, &mut fonts);
+        view.sync(1, &entries, vp, &mut fonts);
 
         let (_, _, text_x, _) = content_metrics(vp);
         let inner = inner_viewport(vp);
@@ -2802,7 +2769,7 @@ mod tests {
             .map(|i| entry(LogLevel::Log, &format!("short {i}")))
             .collect();
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, 6, vp, &mut fonts);
+        view.sync(1, &entries, vp, &mut fonts);
         assert!(view.pinned_to_bottom);
         let max_before = view.max_scroll(vp.height);
         assert!((view.scroll_y - max_before).abs() < 0.5);
@@ -2813,7 +2780,7 @@ mod tests {
             LogLevel::Error,
             "StackError: line1\n    at frame2\n    at frame3\n    at frame4\n    at frame5",
         ));
-        view.sync(1, &entries, 7, vp, &mut fonts);
+        view.sync(1, &entries, vp, &mut fonts);
         let max_after = view.max_scroll(vp.height);
         assert!(max_after > max_before + 30.0);
         assert!(view.pinned_to_bottom);
@@ -2841,42 +2808,6 @@ mod tests {
                 byte_offset: entries[1].text.len(),
             })
         );
-    }
-
-    #[test]
-    fn clear_boundary_tracks_identical_messages_past_320_cap() {
-        let mut fonts = FontSystem::new();
-        let vp = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 320.0,
-            height: 200.0,
-        };
-        let full_window: Vec<ConsoleEntry> = (0..320)
-            .map(|_| entry(LogLevel::Log, "ping"))
-            .collect();
-        let mut view = ConsoleViewState::default();
-        view.sync(1, &full_window, 320, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 320);
-
-        // Clear all 320 identical entries.
-        view.clear(&full_window, 320);
-        view.sync(1, &full_window, 320, vp, &mut fonts);
-        assert!(view.visible_entries().is_empty());
-
-        // One more identical "ping" arrives: snapshot is still 320 identical entries,
-        // but console_total advanced to 321, so the 1 new entry must appear!
-        view.sync(1, &full_window, 321, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 1);
-        assert_eq!(view.visible_entries()[0].text, "ping");
-
-        // 50 more identical "ping" entries arrive (total = 371 -> 51 visible).
-        view.sync(1, &full_window, 371, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 51);
-
-        // 400 more entries arrive (total = 771 -> full 320 window visible).
-        view.sync(1, &full_window, 771, vp, &mut fonts);
-        assert_eq!(view.visible_entries().len(), 320);
     }
 
     #[test]
@@ -2924,7 +2855,7 @@ mod tests {
             height: 120.0,
         };
         let mut view = ConsoleViewState::default();
-        view.sync(1, &entries, entries.len() as u64, vp, &mut fonts);
+        view.sync(1, &entries, vp, &mut fonts);
         view.scroll_to_top(vp.height);
         assert_eq!(view.scroll_y, 0.0);
 
