@@ -1194,19 +1194,54 @@ mod tests {
 
     #[test]
     fn catalogs_pass_completeness_and_placeholder_validation() {
-        for lang in [Language::En, Language::Ru] {
-            assert_catalog_valid(lang, lang.strings());
+        let en = Language::En.strings();
+        let mut catalog_ptrs = HashSet::new();
+
+        for &lang in &Language::ALL {
+            let s = lang.strings();
+            assert_catalog_valid(lang, s);
+            assert!(
+                catalog_ptrs.insert(std::ptr::from_ref(s) as usize),
+                "language {:?} ({}) shares its catalog pointer with another language",
+                lang,
+                lang.code()
+            );
+            if lang != Language::En {
+                assert!(
+                    !std::ptr::eq(s, en),
+                    "language {:?} ({}) still points to English fallback",
+                    lang,
+                    lang.code()
+                );
+                assert!(
+                    s.settings != en.settings
+                        || s.new_tab != en.new_tab
+                        || s.error_page_heading != en.error_page_heading,
+                    "language {:?} ({}) appears untranslated (matches English UI labels)",
+                    lang,
+                    lang.code()
+                );
+            }
         }
+        assert_eq!(catalog_ptrs.len(), Language::ALL.len());
         assert_ne!(Language::En.strings().settings, Language::Ru.strings().settings);
         assert_ne!(Language::En.strings().new_tab, Language::Ru.strings().new_tab);
         assert_ne!(
             Language::En.strings().error_page_heading,
             Language::Ru.strings().error_page_heading
         );
-        // Ensure every Language::ALL variant dispatches without panic.
-        for &lang in &Language::ALL {
-            assert_catalog_valid(lang, lang.strings());
-        }
+        assert_ne!(
+            Language::ZhCn.strings().settings,
+            Language::ZhTw.strings().settings
+        );
+        assert_ne!(
+            Language::ZhCn.strings().new_tab,
+            Language::ZhTw.strings().new_tab
+        );
+        assert!(!std::ptr::eq(
+            Language::RoMd.strings(),
+            Language::Ro.strings()
+        ));
     }
 
     #[test]
