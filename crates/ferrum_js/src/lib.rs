@@ -1408,6 +1408,8 @@ mod tests {
         if ferrum_platform::js_kernels::is_portable_mode() {
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);
             assert!(!ferrum_platform::js_kernels::has_avx2());
+            assert!(!ferrum_platform::js_kernels::has_neon());
+            assert!(!ferrum_platform::js_kernels::has_simd_scanners());
             assert!(!ferrum_platform::js_vm::has_native_x64_vm());
             assert!(!uses_native_vm());
             assert_eq!(active_numeric_vm_backend(), NumericVmBackend::Portable);
@@ -1430,9 +1432,12 @@ mod tests {
             assert!(!uses_native_vm());
             assert_eq!(active_numeric_vm_backend(), NumericVmBackend::Portable);
             assert!(!ferrum_platform::js_kernels::has_avx2());
+            assert!(!ferrum_platform::js_kernels::has_neon());
         } else {
             let expected_scanner = if ferrum_platform::js_kernels::has_avx2() {
                 KernelBackend::Avx2
+            } else if ferrum_platform::js_kernels::has_neon() {
+                KernelBackend::Neon
             } else {
                 KernelBackend::Portable
             };

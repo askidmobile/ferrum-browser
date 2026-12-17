@@ -910,12 +910,14 @@ mod tests {
 
     fn check_json_scan(bytes: &[u8], start: usize, label: &str, seed: Option<u64>) {
         let mode = build_mode();
+        let hw_backend = js_kernels::active_scanner_backend();
         let remaining = bytes.len().saturating_sub(start);
-        let expected_backend = js_kernels::select_scanner_backend(remaining, js_kernels::has_avx2());
+        let expected_backend =
+            js_kernels::select_scanner_backend(remaining, js_kernels::has_simd_scanners());
         let expected = scan_json_string_scalar(bytes, start);
         let dispatched = scan_json_string(bytes, start);
         let (direct, actual_backend) = match js_kernels::try_scan_json_string(bytes, start) {
-            Some(pos) => (pos, KernelBackend::Avx2),
+            Some(pos) => (pos, hw_backend),
             None => (scan_json_string_scalar(bytes, start), KernelBackend::Portable),
         };
         assert_eq!(
@@ -952,15 +954,21 @@ mod tests {
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), None);
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 17), None);
             assert_eq!(js_kernels::try_scan_json_ws_prefix(&[b' '; 96]), None);
-        } else if js_kernels::has_avx2() {
-            assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Avx2);
+        } else if js_kernels::has_simd_scanners() {
+            let expected_hw = if js_kernels::has_avx2() {
+                KernelBackend::Avx2
+            } else {
+                KernelBackend::Neon
+            };
+            let min_len = js_kernels::scanner_simd_min_len();
+            assert_eq!(js_kernels::active_scanner_backend(), expected_hw);
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), Some(96));
-            assert_eq!(js_kernels::try_scan_json_string(&buf96, 64), Some(96));
-            assert_eq!(js_kernels::try_scan_json_string(&buf96, 65), None);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 96 - min_len), Some(96));
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 96 - (min_len - 1)), None);
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 96), None);
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 97), None);
             assert_eq!(js_kernels::try_scan_json_ws_prefix(&[b' '; 96]), Some(96));
-            assert_eq!(js_kernels::try_scan_json_ws_prefix(&[b' '; 31]), None);
+            assert_eq!(js_kernels::try_scan_json_ws_prefix(&[b' '; 96][..min_len - 1]), None);
         } else {
             assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Portable);
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), None);
@@ -1259,13 +1267,15 @@ mod tests {
 
     fn check_json_ws_scan(bytes: &[u8], start: usize, label: &str, seed: Option<u64>) {
         let mode = build_mode();
+        let hw_backend = js_kernels::active_scanner_backend();
         let expected = scan_json_ws_old_ref(bytes, start);
         let scalar = scan_json_ws_scalar(bytes, start);
         let dispatched = scan_json_ws(bytes, start);
         let slice = bytes.get(start..).unwrap_or(&[]);
-        let expected_direct_be = js_kernels::select_scanner_backend(slice.len(), js_kernels::has_avx2());
+        let expected_direct_be =
+            js_kernels::select_scanner_backend(slice.len(), js_kernels::has_simd_scanners());
         let (direct, actual_be) = match js_kernels::try_scan_json_ws_prefix(slice) {
-            Some(n) => (scan_json_ws_scalar(bytes, start + n), KernelBackend::Avx2),
+            Some(n) => (scan_json_ws_scalar(bytes, start + n), hw_backend),
             None => (scan_json_ws_scalar(bytes, start), KernelBackend::Portable),
         };
         assert_eq!(
