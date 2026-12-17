@@ -302,3 +302,163 @@ fn codepoint_and_codeunit_regexp_paths_disagree_only_as_required() {
         "2|true|true|1|0,1|1,2|true|true|true|true|true|true|false|true|true|true|true||🦀||true|true"
     );
 }
+
+#[test]
+fn a8_a9_a10_regexp_boundaries_backrefs_flags_and_legacy_statics() {
+    let mut rt = runtime();
+    assert_eq!(
+        run(
+            &mut rt,
+            r#"
+        const out = [];
+        // 1. A8 start filter across 15/16, 31/32, 63/64 block boundaries + legacy statics
+        for (const n of [0, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96]) {
+            const pad = '.'.repeat(n);
+            const s = pad + 'needle_42';
+            const r1 = /needle/;
+            const ok = r1.test(s);
+            if (!ok || RegExp.lastMatch !== 'needle' || RegExp.leftContext !== pad || RegExp.rightContext !== '_42') {
+                throw new Error('A8 byte fail at ' + n);
+            }
+            const r2 = /NEEDLE/i;
+            const m2 = r2.exec(s);
+            if (!m2 || m2.index !== n || m2[0] !== 'needle') throw new Error('A8 fold fail at ' + n);
+            const r3 = /[0-9]+/;
+            const m3 = r3.exec(s);
+            if (!m3 || m3.index !== n + 7 || m3[0] !== '42') throw new Error('A8 range fail at ' + n);
+            const r4 = /needle/y;
+            r4.lastIndex = n;
+            if (!r4.test(s) || r4.lastIndex !== n + 6) throw new Error('A8 sticky fail at ' + n);
+            // Non-ASCII boundary >= 128 on Input::Mapped
+            const ms = pad + 'ſ' + 'needle';
+            if (!/s/iu.test(ms) || RegExp.lastMatch !== 'ſ') throw new Error('A8 mapped fold fail at ' + n);
+        }
+        out.push('A8_OK');
+
+        // 2. A9 greedy Op::Scan: classes, dot/dotAll, backtracking, /iu folding, /v sets, lookbehind
+        const scanChecks = [
+            /^(\w+)_(\d+)$/.exec('alpha_0123456789abcdef_9876543210').slice(1).join(':'),
+            /^([^"]+)"$/.exec('0123456789abcdef0123456789abcdef"')[1].length,
+            /^.*!$/.test('0123456789abcdef\n0123456789abcdef!'),
+            /^.*!$/s.test('0123456789abcdef\n0123456789abcdef!'),
+            /^([a-z]+)([a-z]{3})z$/.exec('abcdefghijklmnopqrstuvwxyzabcdefz').slice(1).join(':'),
+            /^ſ+$/iu.test('sssSSSsssSSSsssSSS'),
+            /^K+$/iu.test('kkkKKKkkkKKKkkkKKK'),
+            /^[[a-z]--[aeiou]]+$/v.test('bcdfghjklmnpqrstvwxyz'),
+            /(?<=[a-z]+)!/.test('0123456789abcdefghijklmnop!'),
+            '   \t\n\r   abc'.match(/\s+/)[0].length,
+            'deadBEEF0123456789cafeBABE!'.match(/[0-9a-fA-F]+/)[0].length,
+        ];
+        out.push(scanChecks.join(','));
+
+        // 3. A10 backreferences: \1, \k<name>, duplicate names, lookbehind, direction switches,
+        // empty/undefined captures, /i /u /v /y, scoped modifiers, Mapped, long prefix failing at end
+        const p200 = 'abcdefghij'.repeat(20);
+        const p200Mixed = p200.replace(/[acegi]/g, c => c.toUpperCase());
+        const p200FailEnd = p200.slice(0, -1) + 'z';
+        const backrefChecks = [
+            /^([a-z]+)-\1$/.test(p200 + '-' + p200),
+            /^([a-z]+)-\1$/.test(p200 + '-' + p200FailEnd),
+            /^([a-z]+)-\1$/i.test(p200 + '-' + p200Mixed),
+            /^([a-z]+)-\1$/i.test(p200 + '-' + p200FailEnd),
+            /^(?<id>\w+)-\k<id>$/.exec('foo_123-foo_123').groups.id,
+            /^(?:(?<a>one)|(?<a>two))-\k<a>$/.test('two-two'),
+            /^(a)?\1b$/.test('b'),
+            /^(a*)\1$/.test(''),
+            /(?<=\1-(\w+)!)/.test(p200 + '-' + p200 + '!'),
+            /(?<=\1-(\w+)!)/i.test(p200 + '-' + p200Mixed + '!'),
+            /(?<=\1-(\w+)!)/.test(p200 + '-' + p200FailEnd + '!'),
+            /(?<=(?=(\w+))\1)x/.test('ax'),
+            /^([a-z]+)-(?i:\1)$/.test('abc-ABC'),
+            /^(?i:([a-z]+))-(?-i:\1)$/.test('ABC-abc'),
+            /^([а-яё]+)-\1$/i.test('ёжик-ЁЖИК'),
+            /^(.+)-\1$/u.test('🦀🔥-🦀🔥'),
+            /^(\w+)-\1$/iu.test('ſK-SK'),
+            /^(\w+)-\1$/iv.test('ſK-sk'),
+        ];
+        out.push(backrefChecks.join(','));
+
+        // 4. Legacy RegExp.$1 / lastMatch / contexts preserved across test() & exec()
+        const capRe = /([a-z]+)-\1/g;
+        const ok1 = capRe.test('..abc-abc..def-def..');
+        const snap1 = [ok1, capRe.lastIndex, RegExp.lastMatch, RegExp.$1, RegExp.leftContext, RegExp.rightContext].join('/');
+        const ex2 = capRe.exec('..abc-abc..def-def..');
+        const snap2 = [ex2[0], ex2[1], capRe.lastIndex, RegExp.lastMatch, RegExp.$1, RegExp.rightContext].join('/');
+        const noCap = /needle/g;
+        const ok3 = noCap.test('0123456789abcdefneedle!');
+        const snap3 = [ok3, noCap.lastIndex, RegExp.lastMatch, RegExp.$1, RegExp.leftContext, RegExp.rightContext].join('/');
+        out.push(snap1, snap2, snap3);
+
+        out.join('|')
+    "#
+        ),
+        "A8_OK|alpha_0123456789abcdef:9876543210,32,false,true,abcdefghijklmnopqrstuvwxyzabc:def,true,true,true,true,9,26|true,false,true,false,foo_123,true,true,true,true,true,false,true,true,false,true,true,true,true|true/9/abc-abc/abc/../..def-def..|def-def/def/18/def-def/def/..|true/22/needle//0123456789abcdef/!"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_js_regexp_a8_a9_a10() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut rt = runtime();
+    let setup = r#"
+        const pad4k = 'a'.repeat(4096);
+        const sByteLate = pad4k + 'needle';
+        const sByteMiss = pad4k + 'aaaa';
+        const sScanWord = 'w'.repeat(4096) + '!';
+        const sScanHex = 'F'.repeat(4096) + '!';
+        const half2k = 'abcdefghij'.repeat(205);
+        const half2kMixed = half2k.replace(/[acegi]/g, c => c.toUpperCase());
+        const sBackrefEq = half2k + '-' + half2k;
+        const sBackrefI = half2k + '-' + half2kMixed;
+
+        const reByte = /needle/;
+        const reWord = /^\w+!$/;
+        const reHex = /^[0-9a-fA-F]+!$/;
+        const reBackEq = /^([a-z]+)-\1$/;
+        const reBackI = /^([a-z]+)-\1$/i;
+
+        function benchCompile() {
+            let n = 0;
+            for (let i = 0; i < 200; i++) {
+                n += new RegExp('^[a-z0-9._%+-]+@\\w+\\.\\w+$', 'i').source.length;
+            }
+            return n;
+        }
+        function benchA8Late() { let c = 0; for (let i = 0; i < 500; i++) if (reByte.test(sByteLate)) c++; return c; }
+        function benchA8Miss() { let c = 0; for (let i = 0; i < 500; i++) if (reByte.test(sByteMiss)) c++; return c; }
+        function benchA9Word() { let c = 0; for (let i = 0; i < 500; i++) if (reWord.test(sScanWord)) c++; return c; }
+        function benchA9Hex()  { let c = 0; for (let i = 0; i < 500; i++) if (reHex.test(sScanHex)) c++; return c; }
+        function benchA10Eq()  { let c = 0; for (let i = 0; i < 500; i++) if (reBackEq.test(sBackrefEq)) c++; return c; }
+        function benchA10I()   { let c = 0; for (let i = 0; i < 500; i++) if (reBackI.test(sBackrefI)) c++; return c; }
+        [benchCompile(), benchA8Late(), benchA8Miss(), benchA9Word(), benchA9Hex(), benchA10Eq(), benchA10I()].join(',')
+    "#;
+    assert_eq!(run(&mut rt, setup), "5000,500,0,500,500,500,500");
+
+    for (label, call, expected) in [
+        ("JS compile (200x)", "benchCompile()", "5000"),
+        ("JS A8 Byte late 4KB (500x)", "benchA8Late()", "500"),
+        ("JS A8 Byte miss 4KB (500x)", "benchA8Miss()", "0"),
+        ("JS A9 Word scan 4KB (500x)", "benchA9Word()", "500"),
+        ("JS A9 Hex mask 4KB (500x)", "benchA9Hex()", "500"),
+        ("JS A10 BackRef eq 2KBx2 (500x)", "benchA10Eq()", "500"),
+        ("JS A10 BackRef /i 2KBx2 (500x)", "benchA10I()", "500"),
+    ] {
+        // Warmup
+        assert_eq!(run(&mut rt, call), expected);
+        let mut samples = Vec::with_capacity(9);
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            let got = black_box(run(&mut rt, call));
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(got, expected);
+            samples.push(us);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let med = samples[samples.len() / 2];
+        let iqr = samples[(3 * samples.len()) / 4] - samples[samples.len() / 4];
+        println!("{label:<34} median={med:9.1}us (IQR {iqr:6.1}us)");
+    }
+}

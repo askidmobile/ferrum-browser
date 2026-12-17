@@ -1320,22 +1320,109 @@ mod tests {
             (r"[a-z]+?", "y"),
             (r"a*", "g"),
             (r"\uD800|[ka-z]", "iu"),
+            // A8/A9/A10 shapes: single-byte, case-fold byte, two-byte, range,
+            // folded range, space, word, general mask, non-ASCII class, backrefs.
+            (r"needle", "gd"),
+            (r"needle", "gid"),
+            (r"foo|bar", "gd"),
+            (r"[0-9]+", "gd"),
+            (r"[a-z]+", "gi"),
+            (r"\s+", "g"),
+            (r"\w+", "g"),
+            (r"[0-9a-fA-F]+", "g"),
+            (r"[^z]+", "g"),
+            (r"[а-я]+", "g"),
+            (r"([a-z]+)-\1", "gi"),
+            (r"(?<w>\w+)-\k<w>", "g"),
+            (r"!(?<=\1-([a-z]+)!)", "g"),
         ] {
             let re = CompiledRegex::compile(pat, flags).unwrap();
             let mut reference = re.clone();
             reference.start_filter = None;
-            for input in ["", "a", "..AB..cd5", "zz\nabc712", "🦀Kaſ", "a11ba22c", "a\nab"] {
+
+            let base_inputs = [
+                "",
+                "a",
+                "..AB..cd5",
+                "zz\nabc712",
+                "🦀Kaſ",
+                "a11ba22c",
+                "a\nab",
+                "abc-ABC!foo-foo!",
+            ];
+            for input in base_inputs {
                 let text = JsString::from(input);
                 for start in 0..=text.utf16_len() + 1 {
                     let expected = reference.matches(&text, start, true, false);
                     let got = re.matches(&text, start, true, false);
                     assert_eq!(got.len(), expected.len(), "/{pat}/{flags} {input:?} {start}");
-                    assert_eq!(re.test_match(&text, start).map(|m| m.end), expected.first().map(|m| m.end));
+                    let tm_got = re.test_match(&text, start);
+                    let tm_exp = reference.test_match(&text, start);
+                    assert_eq!(
+                        tm_got.as_ref().map(|m| (m.start, m.end, m.captures.clone())),
+                        tm_exp.as_ref().map(|m| (m.start, m.end, m.captures.clone())),
+                        "test_match /{pat}/{flags} {input:?} {start}"
+                    );
+                    assert_eq!(
+                        tm_got.as_ref().map(|m| m.end),
+                        expected.first().map(|m| m.end),
+                        "test_match vs matches /{pat}/{flags} {input:?} {start}"
+                    );
                     for (a, b) in got.iter().zip(&expected) {
                         assert_eq!((a.start, a.end), (b.start, b.end));
                         assert_eq!(a.indices, b.indices);
                         assert_eq!(a.captures, b.captures);
                     }
+                }
+            }
+
+            // Block-boundary sweep across 15/16, 31/32, 63/64 and lengths 0..=96+
+            // (early match, late match, no match, and Mapped non-ASCII boundaries).
+            for prefix_len in [0usize, 1, 14, 15, 16, 17, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96] {
+                let late_ascii = format!("{}needle_42 foo-foo! bar", ".".repeat(prefix_len));
+                let miss_ascii = ".".repeat(prefix_len);
+                let early_ascii = format!("needle{}", ".".repeat(prefix_len));
+                let mapped_boundary = format!("{}🦀Kſneedle", ".".repeat(prefix_len));
+                for candidate in [&late_ascii, &miss_ascii, &early_ascii, &mapped_boundary] {
+                    let text = JsString::from(candidate.as_str());
+                    for start in [0usize, 1, 15, 16, 31] {
+                        if start <= text.utf16_len() {
+                            let expected = reference.matches(&text, start, true, false);
+                            let got = re.matches(&text, start, true, false);
+                            assert_eq!(
+                                got.len(),
+                                expected.len(),
+                                "boundary /{pat}/{flags} pref={prefix_len} start={start}"
+                            );
+                            let tm_got = re.test_match(&text, start);
+                            let tm_exp = reference.test_match(&text, start);
+                            assert_eq!(
+                                tm_got.as_ref().map(|m| (m.start, m.end, m.captures.clone())),
+                                tm_exp.as_ref().map(|m| (m.start, m.end, m.captures.clone())),
+                                "boundary test_match /{pat}/{flags} pref={prefix_len} start={start}"
+                            );
+                            for (a, b) in got.iter().zip(&expected) {
+                                assert_eq!((a.start, a.end), (b.start, b.end));
+                                assert_eq!(a.indices, b.indices);
+                                assert_eq!(a.captures, b.captures);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Lone surrogate UTF-16 input (Input::Mapped via raw_units).
+            let mut units = vec![b'.' as u16; 32];
+            units.extend_from_slice(&[0xD800, b'k' as u16, 0xDFFF, b'a' as u16, b'b' as u16]);
+            let wide = JsString::from_units(&units);
+            for start in [0usize, 15, 16, 31, 32, 33] {
+                let expected = reference.matches(&wide, start, true, false);
+                let got = re.matches(&wide, start, true, false);
+                assert_eq!(got.len(), expected.len(), "wide /{pat}/{flags} start={start}");
+                for (a, b) in got.iter().zip(&expected) {
+                    assert_eq!((a.start, a.end), (b.start, b.end));
+                    assert_eq!(a.indices, b.indices);
+                    assert_eq!(a.captures, b.captures);
                 }
             }
         }
