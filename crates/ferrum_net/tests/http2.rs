@@ -647,3 +647,77 @@ fn streaming_headers_allow_another_request_on_the_same_connection_before_data() 
     assert_eq!(*data.lock().unwrap(), (1, b"abcdef".to_vec()));
     server.join().unwrap();
 }
+
+#[test]
+fn header_values_enforce_rfc9113_security_and_allow_fetch_bytes_over_http2() {
+    // Reject NUL, CR, LF, leading/trailing SP/HTAB, and control bytes in header names.
+    let bad_fields: &[(&[u8], &[u8])] = &[
+        (b"x-nul", b"a\x00b"),
+        (b"x-cr", b"a\rb"),
+        (b"x-lf", b"a\nb"),
+        (b"x-sp-lead", b" ok"),
+        (b"x-sp-tail", b"ok "),
+        (b"x-tab-lead", b"\tok"),
+        (b"x-tab-tail", b"ok\t"),
+        (b"x-bad\x01", b"ok"),
+    ];
+    for &(name, val) in bad_fields {
+        let mut block = vec![0x88, 0x00, name.len() as u8];
+        block.extend_from_slice(name);
+        block.push(val.len() as u8);
+        block.extend_from_slice(val);
+        let (base, peer) = server(move |mut c| {
+            let (id, _) = next_headers(&mut c);
+            write_frame(&mut c, 1, 5, id, &block);
+        });
+        assert!(
+            client().fetch_url(&Url::parse(&base).unwrap()).is_err(),
+            "HTTP/2 response must reject ({name:?}, {val:?})"
+        );
+        peer.join().unwrap();
+    }
+
+    // Accept C0 controls (except NUL/CR/LF), 0x7F DEL, and obs-text 0x80..=0xFF on request & response.
+    let sample_bytes: &[u8] = &[0x01, 0x08, 0x0b, 0x0c, 0x0e, 0x1f, 0x7f, 0x80, 0xff];
+    let (base, peer) = server(move |mut c| {
+        let (id, req_block) = next_headers(&mut c);
+        for &b in sample_bytes {
+            let needle = [b'x', b, b'x'];
+            assert!(
+                req_block.windows(3).any(|w| w == needle),
+                "HPACK request missing byte 0x{b:02x}"
+            );
+        }
+        let mut resp_block = vec![0x88];
+        for (i, &b) in sample_bytes.iter().enumerate() {
+            let name = format!("x-v{i}");
+            resp_block.push(0x00);
+            resp_block.push(name.len() as u8);
+            resp_block.extend_from_slice(name.as_bytes());
+            resp_block.push(3);
+            resp_block.extend_from_slice(&[b'x', b, b'x']);
+        }
+        // Also verify leading/trailing 0x0B/0x0C is NOT rejected as HTTP OWS.
+        resp_block.push(0x00);
+        resp_block.push(4);
+        resp_block.extend_from_slice(b"heya");
+        resp_block.push(2);
+        resp_block.extend_from_slice(b"\x0b\x0c");
+        write_frame(&mut c, 1, 5, id, &resp_block);
+    });
+    let mut req = HttpRequest::get(Url::parse(&base).unwrap());
+    for (i, &b) in sample_bytes.iter().enumerate() {
+        req.headers
+            .push((format!("x-in-{i}"), format!("x{}x", char::from(b))));
+    }
+    let resp = client().send(req).unwrap();
+    assert_eq!(resp.status, 200);
+    for (i, &b) in sample_bytes.iter().enumerate() {
+        assert_eq!(
+            resp.header(&format!("x-v{i}")),
+            Some(format!("x{}x", char::from(b)).as_str())
+        );
+    }
+    assert_eq!(resp.header("heya"), Some("\x0b\x0c"));
+    peer.join().unwrap();
+}

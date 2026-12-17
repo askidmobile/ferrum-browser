@@ -513,7 +513,7 @@ impl HttpClient {
             }
         }
         if !is_valid_header_name(&req.method)
-            || !is_valid_header_value(&req.url.host_header())
+            || req.url.host_header().bytes().any(|b| b <= 32 || b == 127)
             || req
                 .url
                 .request_target()

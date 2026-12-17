@@ -254,3 +254,143 @@ fn unsafe_method_does_not_use_a_stale_get_socket_or_replay() {
     assert!(client.send(req).is_err());
     peer.join().unwrap();
 }
+
+#[test]
+fn header_values_block_nul_crlf_and_roundtrip_all_fetch_bytes_over_http1() {
+    // 1. Request-side security: NUL/CR/LF in values, invalid names, and control bytes in host/target are blocked.
+    let client = HttpClient::new();
+    for (name, value) in [
+        ("X-Null", "a\0b"),
+        ("X-CR", "a\rb"),
+        ("X-LF", "a\nb"),
+        ("X-CRLF", "ok\r\nX-Injected: pwned"),
+        ("Bad\0Name", "ok"),
+        ("Bad\rName", "ok"),
+        ("Bad\nName", "ok"),
+        ("Bad\x01Name", "ok"),
+        ("Bad Name", "ok"),
+    ] {
+        let mut req = HttpRequest::get(Url::parse("http://127.0.0.1:9/").unwrap());
+        req.headers.push((name.into(), value.into()));
+        assert!(
+            client.send(req).is_err(),
+            "request must reject ({name:?}, {value:?})"
+        );
+    }
+    for bad_host in ["127.0.0.1\x01", "127.0.0.1\x7f", "127.0.0.1\r\nX: 1", "127.0.0.1 "] {
+        let mut url = Url::parse("http://127.0.0.1:9/").unwrap();
+        url.host = bad_host.into();
+        assert!(
+            client.send(HttpRequest::get(url)).is_err(),
+            "request must reject host {bad_host:?}"
+        );
+    }
+    for bad_path in ["/\x01", "/\x0b", "/\x7f", "/a b", "/a\r\nb"] {
+        let mut url = Url::parse("http://127.0.0.1:9/").unwrap();
+        url.path = bad_path.into();
+        assert!(
+            client.send(HttpRequest::get(url)).is_err(),
+            "request must reject target {bad_path:?}"
+        );
+    }
+
+    // 2. Response-side security: embedded NUL, bare CR, double CR, invalid field names, and CTL/DEL in status reason-phrase are blocked.
+    let bad_responses: &[&[u8]] = &[
+        b"HTTP/1.1 200 OK\r\nX-Test: a\x00b\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Test: a\rb\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Test: ok\r\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Bad\x01: ok\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nX-Bad Name: ok\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 O\x01K\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 O\x7fK\r\nContent-Length: 0\r\n\r\n",
+    ];
+    for raw_resp in bad_responses {
+        let (listener, base, client) = local();
+        let bytes = raw_resp.to_vec();
+        let peer = thread::spawn(move || {
+            let mut socket = accept(&listener);
+            let _ = request(&mut socket);
+            let _ = socket.get_mut().write_all(&bytes);
+        });
+        assert!(
+            client.fetch_url(&base).is_err(),
+            "HTTP/1 response must reject {:?}",
+            String::from_utf8_lossy(raw_resp)
+        );
+        peer.join().unwrap();
+    }
+
+    // 3. WHATWG Fetch §2.2.2: all 253 valid byte values (0x01..=0xFF excluding 0x0A, 0x0D)
+    //    round-trip losslessly over HTTP/1.1 in both request and response headers (>256 fields total),
+    //    and response OWS trimming strips only 0x09/0x20, preserving 0x0B/0x0C.
+    let valid_bytes: Vec<u8> = (1u8..=0xff).filter(|&b| b != b'\n' && b != b'\r').collect();
+    assert_eq!(valid_bytes.len(), 253);
+
+    let (listener, base, client) = local();
+    let expected_bytes = valid_bytes.clone();
+    let peer = thread::spawn(move || {
+        // Request 1: echo all 253 val<i> request headers back as x-echo-val<i>.
+        let mut reader = accept(&listener);
+        let mut raw_head = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            let n = reader.read_until(b'\n', &mut line).unwrap();
+            assert!(n > 0);
+            raw_head.extend_from_slice(&line);
+            if line == b"\r\n" {
+                break;
+            }
+        }
+        let mut echoed = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n".to_vec();
+        for (i, &b) in expected_bytes.iter().enumerate() {
+            let needle = [format!("val{i}: x").as_bytes(), &[b], b"x\r\n"].concat();
+            assert!(
+                raw_head.windows(needle.len()).any(|w| w == needle),
+                "server missing exact wire bytes for val{i} (0x{b:02x})"
+            );
+            echoed.extend_from_slice(format!("x-echo-val{i}: x").as_bytes());
+            echoed.push(b);
+            echoed.extend_from_slice(b"x\r\n");
+        }
+        echoed.extend_from_slice(b"\r\n");
+        reader.get_mut().write_all(&echoed).unwrap();
+
+        // Request 2: WPT headers-some-are-empty.asis style OWS vs 0x0B/0x0C preservation.
+        let mut reader2 = accept(&listener);
+        let _ = request(&mut reader2);
+        reader2
+            .get_mut()
+            .write_all(
+                b"HTTP/1.0 200 MEH\r\nHEYA:\t \r\nHEYA: \x0b\x0c\r\nHEYA: 1\t\r\nHEYA:\r\nHEYA:\t\r\nHEYA: \t2\r\n\r\n",
+            )
+            .unwrap();
+    });
+
+    let mut req = HttpRequest::get(base.join("/all-valid").unwrap());
+    for (i, &b) in valid_bytes.iter().enumerate() {
+        req.headers
+            .push((format!("val{i}"), format!("x{}x", char::from(b))));
+    }
+    let resp = client.send(req).unwrap();
+    assert_eq!(resp.status, 200);
+    for (i, &b) in valid_bytes.iter().enumerate() {
+        let name = format!("x-echo-val{i}");
+        let expected = format!("x{}x", char::from(b));
+        assert_eq!(
+            resp.header(&name),
+            Some(expected.as_str()),
+            "mismatch on response header {name} (byte 0x{b:02x})"
+        );
+    }
+
+    let resp2 = client.fetch_url(&base.join("/heya").unwrap()).unwrap();
+    let heya: Vec<&str> = resp2
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("heya"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(heya, vec!["", "\x0b\x0c", "1", "", "", "2"]);
+    peer.join().unwrap();
+}

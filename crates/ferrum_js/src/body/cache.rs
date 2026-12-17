@@ -4,6 +4,7 @@
 use super::*;
 use ferrum_net::{
     ReferrerPolicy, forbidden_request_header, is_valid_header_name, is_valid_header_value,
+    is_valid_reason_phrase,
 };
 use ferrum_platform::wire_fields;
 
@@ -197,7 +198,7 @@ impl Reply {
     }
     pub(crate) fn valid(&self) -> bool {
         if !valid(&self.headers, false)
-            || !is_valid_header_value(&self.reason)
+            || !is_valid_reason_phrase(&self.reason)
             || self.kind().is_none()
             || self.status == 206
             || vary(&self.headers).any(|k| k == "*")

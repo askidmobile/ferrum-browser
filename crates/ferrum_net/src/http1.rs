@@ -1,11 +1,11 @@
 //! HTTP/1.x response framing (RFC 9112). A body can be read progressively,
 //! without waiting for a whole chunk or for the server to close the socket.
-use crate::{HttpVersion, is_valid_header_name, is_valid_header_value};
+use crate::{HttpVersion, is_valid_header_name, is_valid_header_value, is_valid_reason_phrase};
 use std::io::{self, BufRead, Read};
 mod pool;
 pub use pool::Http1Pool;
 
-pub(crate) const MAX_FIELDS: usize = 256;
+pub(crate) const MAX_FIELDS: usize = 1024;
 pub(crate) const MAX_HEADER_BYTES: usize = 128 * 1024;
 const MAX_LINE: usize = 16 * 1024;
 const MAX_INFORMATIONAL: usize = 16;
@@ -99,6 +99,9 @@ pub(crate) fn read_head(reader: &mut impl BufRead, upgrade: bool) -> io::Result<
             return Err(invalid("Invalid HTTP status code"));
         }
         let reason = parts.next().unwrap_or_default().to_owned();
+        if !is_valid_reason_phrase(&reason) {
+            return Err(invalid("Invalid HTTP status reason phrase"));
+        }
         let fields = read_fields(reader)?;
         if status == 101 && (!upgrade || version != HttpVersion::Http11) {
             return Err(invalid("Unsolicited HTTP protocol switch"));

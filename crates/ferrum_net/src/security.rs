@@ -172,10 +172,125 @@ pub fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-/// Validates an HTTP header value (strictly rejects `\r`, `\n`, `\0` — blocks HTTP Response/Request Splitting).
+/// Validates an HTTP header value per WHATWG Fetch §2.2.2 / RFC 9113 §8.2.1:
+/// strictly rejects `0x00` (NUL), `0x0A` (LF), and `0x0D` (CR) to block HTTP
+/// request/response splitting and header smuggling, while allowing other bytes
+/// (`0x01..=0x08`, `0x09`, `0x0B`, `0x0C`, `0x0E..=0x1F`, `0x20..=0x7E`, `0x7F`,
+/// and `obs-text` `0x80..=0xFF`).
 pub fn is_valid_header_value(val: &str) -> bool {
-    val.bytes().all(|b| b == b'\t' || b >= 32 && b != 127)
+    !val.bytes().any(|b| matches!(b, 0x00 | b'\r' | b'\n'))
+}
+
+/// Validates an HTTP status reason-phrase per RFC 9110 §15.1 / WHATWG Fetch §5.4:
+/// permits only `HTAB` (`0x09`), `SP` (`0x20`), `VCHAR` (`0x21..=0x7E`), and
+/// `obs-text` (`0x80..=0xFF`), strictly rejecting all other C0 controls and `0x7F` (DEL).
+pub fn is_valid_reason_phrase(val: &str) -> bool {
+    val.bytes().all(|b| b == b'\t' || (b >= 32 && b != 127))
 }
 
 mod attachment;
 pub use attachment::{extract_attachment_filename, sanitize_filename};
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_header_name, is_valid_header_value, is_valid_reason_phrase};
+
+    #[test]
+    fn header_name_validation_enforces_rfc9110_tokens() {
+        for valid in [
+            "X-Test",
+            "Content-Type",
+            "!#$%&'*+-.^_`|~",
+            "val0",
+            "HEYA",
+        ] {
+            assert!(is_valid_header_name(valid), "expected valid name: {valid:?}");
+        }
+        for invalid in [
+            "",
+            "Bad Name",
+            "Bad:Name",
+            "Bad\tName",
+            "Bad\rName",
+            "Bad\nName",
+            "Bad\r\nX-Injected",
+            "Bad\0Name",
+            "Bad\x01Name",
+            "Bad\x0bName",
+            "Bad\x0cName",
+            "Bad\x7fName",
+            "Bad\u{80}Name",
+        ] {
+            assert!(
+                !is_valid_header_name(invalid),
+                "expected invalid name: {invalid:?}"
+            );
+        }
+        for b in 0u8..=0x1f {
+            let s = format!("x{}y", char::from(b));
+            assert!(!is_valid_header_name(&s), "control byte 0x{b:02x} in name");
+        }
+        assert!(!is_valid_header_name("x\x7fy"));
+    }
+
+    #[test]
+    fn header_value_validation_blocks_nul_cr_lf_and_allows_fetch_bytes() {
+        for bad in [
+            "\0",
+            "\r",
+            "\n",
+            "safe\r\nX-Injected: pwned",
+            "safe\nX-Injected: pwned",
+            "safe\rX-Injected: pwned",
+            "safe\0tail",
+            "\0leading",
+            "trailing\0",
+            "\rleading",
+            "trailing\r",
+            "\nleading",
+            "trailing\n",
+        ] {
+            assert!(
+                !is_valid_header_value(bad),
+                "SECURITY: must reject {bad:?}"
+            );
+        }
+
+        for b in 0u8..=0xff {
+            let ch = char::from(b);
+            let expected = !matches!(b, 0x00 | 0x0a | 0x0d);
+            for sample in [
+                ch.to_string(),
+                format!("x{ch}"),
+                format!("{ch}x"),
+                format!("x{ch}x"),
+            ] {
+                assert_eq!(
+                    is_valid_header_value(&sample),
+                    expected,
+                    "byte 0x{b:02x} in {sample:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reason_phrase_validation_enforces_rfc9110() {
+        for b in 0u8..=0xff {
+            let ch = char::from(b);
+            let expected = b == b'\t' || (b >= 32 && b != 127);
+            for sample in [ch.to_string(), format!("OK{ch}x")] {
+                assert_eq!(
+                    is_valid_reason_phrase(&sample),
+                    expected,
+                    "reason-phrase byte 0x{b:02x} in {sample:?}"
+                );
+            }
+        }
+        assert!(is_valid_reason_phrase(""));
+        assert!(is_valid_reason_phrase("OK\twith space \u{80}\u{ff}"));
+        for bad in ["\0", "\x01", "\x0b", "\x0c", "\x1f", "\x7f", "OK\r\nEvil"] {
+            assert!(!is_valid_reason_phrase(bad), "must reject reason {bad:?}");
+        }
+    }
+}
