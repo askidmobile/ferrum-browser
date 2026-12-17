@@ -746,7 +746,10 @@ impl JsRuntime {
             return false;
         }
         if crate::interrupt::requested() {
-            return true;
+            // Retain interrupted dynamic import jobs in `modules.jobs` so a
+            // following `stop_modules()` rejects their promises (or a resumed
+            // uncancelled turn settles them) instead of stranding them pending.
+            return !matches!(target, Target::Promise(_, _));
         }
         match target {
             Target::Promise(p, _) => match result {
@@ -984,6 +987,9 @@ impl JsRuntime {
                 changed = true;
             } else {
                 self.modules.jobs.push_back((target, id));
+                if crate::interrupt::requested() {
+                    break;
+                }
             }
         }
         changed
@@ -1639,6 +1645,90 @@ mod import_map_tests {
         assert!(
             rt.modules.allocate(overflow, Options::default(), false).is_err(),
             "MAX_MODULES cap must still be enforced for live entries"
+        );
+    }
+
+    #[test]
+    fn interrupted_dynamic_import_during_eval_is_retained_and_rejected_by_stop_modules() {
+        thread_local! {
+            static DYN_INT: std::cell::RefCell<Option<crate::Interrupt>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn trigger_cancel(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+            DYN_INT.with(|slot| {
+                if let Some(int) = slot.borrow().as_ref() {
+                    int.cancel();
+                }
+            });
+            Ok(JsVal::Undefined)
+        }
+
+        let mut rt = runtime("https://example.com/app.html");
+        let interrupt = crate::Interrupt::default();
+        DYN_INT.with(|slot| *slot.borrow_mut() = Some(interrupt.clone()));
+        rt.set_global_fn("__triggerCancel", trigger_cancel);
+
+        // Pre-populate `/slow-dyn.js` as already fetched & parsed so `import()` immediately
+        // evaluates it on the next `tick_modules()` turn.
+        let url = Url::parse("https://example.com/slow-dyn.js").unwrap();
+        let id = rt
+            .modules
+            .allocate(url, Options::default(), false)
+            .unwrap();
+        rt.modules.queue.clear();
+        rt.parse_module(
+            id,
+            "__triggerCancel(); let s = 0; for (let i = 0; i < 50000; i++) s += i; export const x = s;",
+        )
+        .unwrap();
+
+        rt.eval_script(
+            "globalThis.__dynFin = false; \
+             import('https://example.com/slow-dyn.js')\
+               .then(m => { globalThis.__dynOk = m.x; })\
+               .catch(e => { globalThis.__dynErr = String(e); })\
+               .finally(() => { globalThis.__dynFin = true; });",
+        )
+        .unwrap();
+        assert_eq!(rt.modules.jobs.len(), 1);
+
+        // Interrupt fires mid-evaluation inside `tick_modules()`.
+        let ver = interrupt.version();
+        interrupt.run(ver, || {
+            let _ = rt.tick_timers_and_raf();
+        });
+        DYN_INT.with(|slot| *slot.borrow_mut() = None);
+
+        assert!(
+            rt.console.is_empty(),
+            "interrupted dynamic import must not log console errors: {:?}",
+            rt.console
+        );
+        assert_eq!(
+            rt.modules.jobs.len(),
+            1,
+            "interrupted dynamic import job must be retained until stop_modules() rejects it"
+        );
+
+        // Following `Command::Stop` runs `stop_modules()`, which must reject the retained promise.
+        rt.stop_modules();
+        assert!(!rt.modules_pending());
+        assert!(rt.modules.jobs.is_empty());
+
+        // Drain microtasks on the next uncancelled turn and verify `.catch()`/`.finally()` ran.
+        let fresh_ver = interrupt.version();
+        interrupt.run(fresh_ver, || {
+            rt.tick_timers_and_raf();
+        });
+        let outcome = rt
+            .eval_script("`${typeof globalThis.__dynOk}|${globalThis.__dynErr}|${globalThis.__dynFin}`")
+            .unwrap();
+        let outcome_str = rt.val_to_string(&outcome);
+        assert!(
+            outcome_str.starts_with("undefined|")
+                && outcome_str.contains("AbortError")
+                && outcome_str.ends_with("|true"),
+            "interrupted dynamic import must reject via catch/finally after stop_modules, got: {outcome_str}"
         );
     }
 
