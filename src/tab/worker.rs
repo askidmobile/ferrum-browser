@@ -36,7 +36,7 @@ struct View {
 enum Input {
     Task(Command),
     Move(Rect, f32, f32, Modifiers),
-    Wheel(Rect, f32, f32, f32, f32),
+    Wheel(Rect, f32, f32, f32, f32, Modifiers),
     Scroll(f32),
     Leave,
 }
@@ -561,8 +561,8 @@ impl State {
                 (Input::Move(..), Input::Move(..)) | (Input::Scroll(..), Input::Scroll(..)) => {
                     self.input.pop_back();
                 }
-                (Input::Wheel(_, x, y, dx, dy), Input::Wheel(_, nx, ny, ndx, ndy))
-                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 =>
+                (Input::Wheel(_, x, y, dx, dy, mods), Input::Wheel(_, nx, ny, ndx, ndy, nmods))
+                    if (*x - *nx).abs() <= 8.0 && (*y - *ny).abs() <= 8.0 && *mods == *nmods =>
                 {
                     *x = *nx;
                     *y = *ny;
@@ -996,8 +996,8 @@ impl Client {
             .as_ref()
             .map_or(CursorIcon::Default, |p| p.icon)
     }
-    pub(super) fn wheel(&self, rect: Rect, x: f32, y: f32, dx: f32, dy: f32) {
-        self.send(Input::Wheel(rect, x, y, dx, dy));
+    pub(super) fn wheel(&self, rect: Rect, x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers) {
+        self.send(Input::Wheel(rect, x, y, dx, dy, mods));
     }
     fn receive(&mut self, tab: &mut Tab) -> TabAction {
         #[cfg(windows)]
@@ -1455,7 +1455,9 @@ impl Renderer {
                     let (icon, hit) = tab.handle_mouse_move_with_hit(rect, x, y, m, &mut self.fonts);
                     pointer = Some(Cursor { x, y, icon, hit });
                 }
-                Input::Wheel(rect, x, y, dx, dy) => tab.scroll_at(rect, x, y, dx, dy),
+                Input::Wheel(rect, x, y, dx, dy, mods) => {
+                    tab.scroll_at_with_modifiers(rect, x, y, dx, dy, mods);
+                }
                 Input::Scroll(pos) => tab.set_scroll_position(pos),
                 Input::Leave => tab.leave_fullscreen(),
             }

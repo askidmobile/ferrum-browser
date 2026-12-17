@@ -3656,8 +3656,22 @@ impl Tab {
         dx: f32,
         dy: f32,
     ) {
-        if let Some(w)=&self.worker {return w.wheel(vp_rect,screen_x,screen_y,dx,dy);}
-        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, true);
+        self.scroll_at_with_modifiers(vp_rect, screen_x, screen_y, dx, dy, Modifiers::default());
+    }
+
+    pub fn scroll_at_with_modifiers(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        dx: f32,
+        dy: f32,
+        mods: Modifiers,
+    ) {
+        if let Some(w) = &self.worker {
+            return w.wheel(vp_rect, screen_x, screen_y, dx, dy, mods);
+        }
+        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, mods, true);
     }
 
     pub(super) fn scroll_at_without_wheel(
@@ -3668,9 +3682,10 @@ impl Tab {
         dx: f32,
         dy: f32,
     ) {
-        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, false);
+        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, Modifiers::default(), false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scroll_at_inner(
         &mut self,
         vp_rect: Rect,
@@ -3678,37 +3693,41 @@ impl Tab {
         screen_y: f32,
         dx: f32,
         dy: f32,
+        mods: Modifiers,
         dispatch_wheel: bool,
     ) -> bool {
         if dx == 0. && dy == 0. {
             return false;
         }
         if let Some((id, vp, x, y)) = self.frame_at(vp_rect, screen_x, screen_y) {
-            let child = self.child(id);
-            let old = (child.scroll_x, child.scroll_y);
-            let old_scrollers = child.elem_scroll_y.clone();
-            let old_x = child.elem_scroll_x.clone();
-            let prevented = child.scroll_at_inner(vp, x, y, dx, dy, dispatch_wheel);
+            let (prevented, moved, child_repaint) = self.in_frame(id, |child| {
+                let old = (child.scroll_x, child.scroll_y);
+                let old_scrollers = child.elem_scroll_y.clone();
+                let old_x = child.elem_scroll_x.clone();
+                let prevented = child.scroll_at_inner(vp, x, y, dx, dy, mods, dispatch_wheel);
+                let moved = old != (child.scroll_x, child.scroll_y)
+                    || old_scrollers != child.elem_scroll_y
+                    || old_x != child.elem_scroll_x;
+                (prevented, moved, child.needs_repaint)
+            });
             if prevented {
-                if child.needs_repaint {
+                if child_repaint {
                     self.needs_repaint = true;
                 }
                 return true;
             }
-            if old != (child.scroll_x, child.scroll_y)
-                || old_scrollers != child.elem_scroll_y
-                || old_x != child.elem_scroll_x
-            {
+            if moved {
                 self.needs_repaint = true;
                 return false;
             }
             // Iframe did not cancel the wheel event and hit its scroll boundary:
             // chain native scroll to the parent without firing a duplicate wheel event.
-            return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, false);
+            return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
         }
-        self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, dispatch_wheel)
+        self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, dispatch_wheel)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scroll_at_local(
         &mut self,
         vp_rect: Rect,
@@ -3716,6 +3735,7 @@ impl Tab {
         screen_y: f32,
         dx: f32,
         dy: f32,
+        mods: Modifiers,
         dispatch_wheel: bool,
     ) -> bool {
         if dispatch_wheel {
@@ -3739,6 +3759,9 @@ impl Tab {
                         offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
                         offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
                         buttons: self.mouse_buttons_mask,
+                        ctrl_key: mods.ctrl,
+                        shift_key: mods.shift,
+                        alt_key: mods.alt,
                         delta_x: dx / zoom,
                         delta_y: dy / zoom,
                         delta_z: 0.0,

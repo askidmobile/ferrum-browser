@@ -1139,7 +1139,7 @@ impl BrowserApp {
                     } else {
                         (delta_x * 48., -delta_y * 64.)
                     };
-                    self.cur_tab_mut().scroll_at(vp, x, y, dx, dy);
+                    self.cur_tab_mut().scroll_at_with_modifiers(vp, x, y, dx, dy, modifiers);
                 }
                 if !self.cur_tab().is_remote() || self.cur_tab().needs_repaint {
                     self.needs_redraw = true;

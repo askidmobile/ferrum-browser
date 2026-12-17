@@ -290,7 +290,7 @@ fn wheel_event_fires_on_scroll_at_and_prevent_default_cancels_native_scroll() {
             e.preventDefault();
         });
         window.addEventListener('wheel', e => {
-            window.__log.push('win:' + e.target.id + ':' + e.deltaY + ':' + e.defaultPrevented);
+            window.__log.push('win:' + e.target.id + ':' + e.deltaX + ':' + e.deltaY + ':' + e.shiftKey + ':' + e.altKey + ':' + e.ctrlKey + ':' + e.defaultPrevented);
             if (window.__blockWindow) e.preventDefault();
         }, { passive: false });
     </script>"#;
@@ -308,7 +308,7 @@ fn wheel_event_fires_on_scroll_at_and_prevent_default_cancels_native_scroll() {
     assert_eq!(h.app.cur_tab().scroll_y, 0.0, "preventDefault on #blocker must cancel native scroll");
     assert_eq!(
         h.eval("window.__log.join('|')"),
-        "blocker:true:12:64:0:0:80:60:true:true|win:blocker:64:true"
+        "blocker:true:12:64:0:0:80:60:true:true|win:blocker:12:64:false:false:false:true"
     );
 
     // 2. Wheel over #free -> bubbles to window without preventDefault -> native scroll occurs!
@@ -319,7 +319,29 @@ fn wheel_event_fires_on_scroll_at_and_prevent_default_cancels_native_scroll() {
         "non-canceled wheel must perform native scroll, got {}",
         h.app.cur_tab().scroll_y
     );
-    assert_eq!(h.eval("window.__log.join('|')"), "win:free:96:false");
+    assert_eq!(h.eval("window.__log.join('|')"), "win:free:0:96:false:false:false:false");
+
+    // 2b. WindowEvent::MouseWheel with Shift+Alt preserves shiftKey/altKey on WheelEvent!
+    h.eval("window.__log = []");
+    let chrome_vp = h.app.chrome_layout.webpage_viewport;
+    h.app.handle_event(
+        WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: -1.0,
+            x: chrome_vp.x + 80.0,
+            y: chrome_vp.y + 260.0,
+            modifiers: Modifiers {
+                ctrl: false,
+                shift: true,
+                alt: true,
+            },
+        },
+        &mut h.window,
+    );
+    assert_eq!(
+        h.eval("window.__log.join('|')"),
+        "win:free:48:0:true:true:false:false"
+    );
 
     // 3. Window { passive: false } listener calling preventDefault cancels native scroll!
     h.eval("window.__log = []; window.__blockWindow = true;");
@@ -477,6 +499,7 @@ fn iframe_wheel_prevent_default_blocks_parent_scroll_and_reduced_motion_propagat
         }
         window.addEventListener('wheel', function(e) {
             wheelHits++;
+            parent.__onIframeWheel(e.deltaY, e.shiftKey, e.altKey);
             e.preventDefault();
             report('wheel');
         }, { passive: false });
@@ -485,6 +508,10 @@ fn iframe_wheel_prevent_default_blocks_parent_scroll_and_reduced_motion_propagat
     </script>"></iframe>
     <script>
         window.__msgs = [];
+        window.__parentCalls = [];
+        window.__onIframeWheel = function(dy, shift, alt) {
+            window.__parentCalls.push(dy + ':' + shift + ':' + alt);
+        };
         window.addEventListener('message', function(e) { window.__msgs.push(e.data); });
     </script>"#;
     let body = html.to_owned();
@@ -507,8 +534,21 @@ fn iframe_wheel_prevent_default_blocks_parent_scroll_and_reduced_motion_propagat
         height: h.app.cur_tab().viewport_h,
     };
 
-    // Wheel inside iframe -> iframe listener calls preventDefault(), so parent must NOT scroll.
-    h.app.cur_tab_mut().scroll_at(vp, 120.0, 100.0, 0.0, 120.0);
+    // Wheel inside iframe with Alt modifier -> iframe listener calls parent.__onIframeWheel
+    // directly (verifying live parent-runtime bridge via in_frame) and calls preventDefault(),
+    // so parent must NOT scroll.
+    h.app.cur_tab_mut().scroll_at_with_modifiers(
+        vp,
+        120.0,
+        100.0,
+        0.0,
+        120.0,
+        Modifiers {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        },
+    );
     for _ in 0..4 {
         h.app.tick(&mut h.window);
         h.app.render_and_present(&mut h.window);
@@ -517,6 +557,11 @@ fn iframe_wheel_prevent_default_blocks_parent_scroll_and_reduced_motion_propagat
         h.app.cur_tab().scroll_y,
         0.0,
         "preventDefault inside iframe must prevent parent scroll chaining"
+    );
+    assert_eq!(
+        h.eval("window.__parentCalls.join('|')"),
+        "120:false:true",
+        "same-origin iframe wheel listener must have live parent runtime bridge and preserve modifiers"
     );
     let msgs = h.eval("window.__msgs.join('|')");
     assert!(

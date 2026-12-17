@@ -151,7 +151,7 @@ wire_fields!(View {
     panel,
     gpu_video
 });
-wire_enum!(Input{0=>Task(command),1=>Move(view,x,y,mods),2=>Wheel(view,x,y,dx,dy),3=>Scroll(y),4=>Leave});
+wire_enum!(Input{0=>Task(command),1=>Move(view,x,y,mods),2=>Wheel(view,x,y,dx,dy,mods),3=>Scroll(y),4=>Leave});
 wire_fields!(Work {
     view,
     input,

@@ -816,6 +816,7 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
         var rafCount = 0;
         var ioHits = 0;
         var wheelCount = 0;
+        var modWheel = 0;
         function updateTitle() {
             document.title = 'rm=' + mq.matches
                 + '|w=' + document.getElementById('probe').offsetWidth
@@ -823,6 +824,7 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
                 + '|raf=' + rafCount
                 + '|io=' + ioHits
                 + '|wh=' + wheelCount
+                + '|mw=' + modWheel
                 + '|sy=' + Math.round(window.scrollY);
         }
         mq.addEventListener('change', function(e) {
@@ -837,7 +839,8 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
         });
         io.observe(document.getElementById('sentinel'));
         window.addEventListener('wheel', function(e) {
-            if (e instanceof WheelEvent && e.deltaY !== 0) wheelCount++;
+            if (e instanceof WheelEvent && (e.deltaX !== 0 || e.deltaY !== 0)) wheelCount++;
+            if (e instanceof WheelEvent && e.shiftKey && e.altKey && !e.ctrlKey) modWheel++;
             updateTitle();
         }, { passive: true });
         function step() {
@@ -917,4 +920,18 @@ fn reduced_motion_ipc_and_scroll_animations_work_across_renderer() {
         io_during >= 1,
         "IntersectionObserver did not fire during wheel scroll: title={title_during_scroll}"
     );
+
+    // Verify Shift+Alt modifiers survive the worker/AppContainer Wheel IPC boundary.
+    d.event(WindowEvent::MouseWheel {
+        delta_x: 0.0,
+        delta_y: -1.0,
+        x: cx,
+        y: cy,
+        modifiers: Modifiers {
+            ctrl: false,
+            shift: true,
+            alt: true,
+        },
+    });
+    d.until(|a| parse_field(&a.cur_tab().title, "mw=") >= 1);
 }
