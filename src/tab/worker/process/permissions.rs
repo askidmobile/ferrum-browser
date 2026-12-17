@@ -44,22 +44,7 @@ fn content_target(from: &Url, to: &Url) -> bool {
 }
 impl Permissions {
     pub fn retain_document(&self, req: &HttpRequest, push: bool) -> bool {
-        if req.url.scheme == "javascript" {
-            return true;
-        }
-        let Some(old) = &self.address else {
-            return false;
-        };
-        if req.bypass_cache
-            || req.method != "GET"
-            || (old.fragment.is_none() && req.url.fragment.is_none())
-            || (!push && old == &req.url)
-        {
-            return false;
-        }
-        let mut candidate = old.clone();
-        candidate.fragment = req.url.fragment.clone();
-        candidate == req.url
+        retains_document(self.address.as_ref(), req, push)
     }
 
     fn clear_gestures(&mut self) {

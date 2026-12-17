@@ -20,7 +20,7 @@ mod webassembly;
 
 const MAX_MODULES: usize = 512;
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_RUNNING: usize = 6;
+const MAX_RUNNING: usize = 10;
 
 #[derive(Clone)]
 struct Options {
@@ -735,6 +735,9 @@ impl JsRuntime {
         if matches!(&result, Ok(None)) {
             return false;
         }
+        if crate::interrupt::requested() {
+            return true;
+        }
         match target {
             Target::Promise(p, _) => match result {
                 Ok(Some(ns)) => self.settle_promise(p, JsVal::Object(ns), false),
@@ -844,6 +847,22 @@ impl JsRuntime {
     pub fn modules_pending(&self) -> bool {
         self.modules.busy()
     }
+    /// Cancels all pending/in-flight ES module fetches and deferred evaluations
+    /// (e.g. when the user stops page loading). Already-evaluated modules remain valid.
+    pub fn stop_modules(&mut self) {
+        self.modules.owner = Arc::new(());
+        let (tx, rx) = mpsc::channel();
+        self.modules.tx = tx;
+        self.modules.rx = rx;
+        self.modules.active = 0;
+        self.modules.queue.clear();
+        self.modules.jobs.clear();
+        self.modules.deferred.clear();
+        let entries = &self.modules.entries;
+        self.modules
+            .by_url
+            .retain(|_, id| entries[*id].record.is_some() || entries[*id].error.is_some());
+    }
     fn pump_modules(&mut self) {
         while self.modules.active < MAX_RUNNING {
             let Some(id) = self.modules.queue.pop_front() else {
@@ -919,6 +938,9 @@ impl JsRuntime {
         self.pump_modules();
         // Imports made by an evaluating module are scheduled for a later turn.
         for _ in 0..self.modules.jobs.len() {
+            if crate::interrupt::requested() {
+                break;
+            }
             let Some((target, id)) = self.modules.jobs.pop_front() else {
                 break;
             };
@@ -1293,6 +1315,97 @@ mod import_map_tests {
         assert_eq!(
             resolve_str(&rt, lib_sub, "dep").unwrap(),
             "https://example.com/lib-sub.js"
+        );
+    }
+
+    #[test]
+    fn stop_modules_clears_pending_queue_and_deferred_state() {
+        let mut rt = runtime("https://example.com/app.html");
+        let body = rt.doc.body().unwrap();
+        let s1 = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        let s2 = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s1);
+        rt.doc.append_child(body, s2);
+
+        // Queue one inline deferred module (already parsed) and one remote pending module.
+        assert!(rt.queue_module(s1, None, "globalThis.__ran = 1;", true));
+        let remote = Url::parse("https://example.com/pending.js").unwrap();
+        let pending_id = rt
+            .modules
+            .allocate(remote.clone(), Options::default(), false)
+            .unwrap();
+        rt.modules.deferred.insert(s2, pending_id);
+        rt.modules.jobs.push_back((Target::Script(s2), pending_id));
+        assert!(rt.modules_pending());
+
+        rt.stop_modules();
+        assert!(!rt.modules_pending(), "stop_modules must clear busy flag");
+        assert!(rt.modules.deferred.is_empty());
+        assert!(rt.modules.queue.is_empty());
+        assert!(rt.modules.jobs.is_empty());
+        assert_eq!(rt.modules.active, 0);
+        // Unresolved remote URL entry is removed from `by_url` so a later import can retry.
+        assert!(!rt
+            .modules
+            .by_url
+            .contains_key(&(remote.to_string(), ModuleType::JavaScript)));
+    }
+
+    #[test]
+    fn browser_interrupt_during_module_eval_does_not_log_spurious_module_error() {
+        let mut rt = runtime("https://example.com/app.html");
+        let body = rt.doc.body().unwrap();
+        let s_int = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        let s_err = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s_int);
+        rt.doc.append_child(body, s_err);
+
+        // 1. A module executing under an already-cancelled Interrupt ticket aborts quietly
+        //    without logging a bogus "Module error: AbortError: Script interrupted".
+        assert!(rt.queue_module(
+            s_int,
+            None,
+            "let x = 0; for (let i = 0; i < 50000; i++) x += i; globalThis.__afterInt = x;",
+            true
+        ));
+        let interrupt = crate::Interrupt::default();
+        let stale_version = interrupt.version();
+        interrupt.cancel();
+        let finished = interrupt.run(stale_version, || rt.execute_deferred_module(s_int));
+        assert!(finished);
+        assert!(
+            rt.console.is_empty(),
+            "browser-initiated interrupt must not push console errors: {:?}",
+            rt.console
+        );
+        let after_int = rt.eval_script("typeof globalThis.__afterInt").unwrap();
+        assert_eq!(rt.val_to_string(&after_int), "undefined");
+
+        // 2. A genuine JS error in a module (when NOT interrupted) still logs "Module error: ...".
+        assert!(rt.queue_module(s_err, None, "throw new TypeError('real-module-boom');", true));
+        assert!(rt.execute_deferred_module(s_err));
+        assert!(
+            rt.console
+                .iter()
+                .any(|e| e.level == LogLevel::Error && e.text.contains("real-module-boom")),
+            "genuine module errors must still be logged: {:?}",
+            rt.console
         );
     }
 }

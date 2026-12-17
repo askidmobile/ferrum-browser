@@ -522,3 +522,274 @@ fn hidden_tabs_suspend_animation_frames_and_restore_focus_in_order() {
             .ends_with("false/true/true/true/true,focus,frame")
     });
 }
+
+fn spawn_module_test_server(
+    m2_delay_ms: u64,
+) -> (
+    String,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let release_m1 = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let m1_gate = Arc::clone(&release_m1);
+    let stop = Arc::clone(&done);
+    let handle = std::thread::spawn(move || {
+        let mut clients = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            let Ok((mut conn, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let m1_gate_req = Arc::clone(&m1_gate);
+            let stop_req = Arc::clone(&stop);
+            clients.push(std::thread::spawn(move || {
+                conn.set_nonblocking(false).unwrap();
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                let (status, ct, body) = match path {
+                    "/" => (
+                        "200 OK",
+                        "text/html; charset=utf-8",
+                        r#"<!doctype html><html><head><title>mod-initial</title>
+                        <script>history.pushState({ step: 1 }, '', '/pushed');</script>
+                        <script type="module" src="/m1.js"></script>
+                        <script type="module" src="/m2.js"></script>
+                        </head><body style="margin:0;background:#1d6f42"><div id="status">init</div></body></html>"#,
+                    ),
+                    "/m1.js" => {
+                        let waited = Instant::now();
+                        while !m1_gate_req.load(Ordering::Acquire)
+                            && !stop_req.load(Ordering::Acquire)
+                            && waited.elapsed() < Duration::from_secs(5)
+                        {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        (
+                            "200 OK",
+                            "text/javascript",
+                            r#"
+                            localStorage.mod_running = 'yes';
+                            while (localStorage.gate !== 'go') {}
+                            localStorage.mod1_done = 'yes';
+                            document.getElementById('status').textContent = 'm1-ok';
+                            document.title = 'm1-done';
+                            "#,
+                        )
+                    }
+                    "/m2.js" => {
+                        if m2_delay_ms > 0 {
+                            let waited = Instant::now();
+                            while waited.elapsed() < Duration::from_millis(m2_delay_ms)
+                                && !stop_req.load(Ordering::Acquire)
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        (
+                            "200 OK",
+                            "text/javascript",
+                            "localStorage.mod2_done = 'yes'; document.title = 'm2-done';",
+                        )
+                    }
+                    _ => ("204 No Content", "text/plain", ""),
+                };
+                let resp = common::response(
+                    status,
+                    &format!("Content-Type: {ct}\r\nCache-Control: no-store\r\n"),
+                    body,
+                );
+                let _ = conn.write_all(resp.as_bytes());
+            }));
+        }
+        for c in clients {
+            let _ = c.join();
+        }
+    });
+    (base, release_m1, done, handle)
+}
+
+fn gui_controls_and_same_document_actions_do_not_interrupt_running_modules() {
+    use std::sync::atomic::Ordering;
+    let (base, release_m1, done, server) = spawn_module_test_server(0);
+    let mut d = Desktop::open("about:home");
+    d.until(|a| !a.cur_tab().is_loading() && a.cur_tab().nav_generation > 0);
+    d.navigate(&format!("{base}/"));
+    // Wait until the document commits its initial status (including pushState '/pushed')
+    // before letting `/m1.js` download and enter its synchronous loop.
+    d.until(|a| {
+        a.cur_tab().title == "mod-initial"
+            && a.cur_tab().url.path == "/pushed"
+            && a.cur_tab().can_go_back()
+    });
+    let nav_gen = d.app.cur_tab().nav_generation;
+    release_m1.store(true, Ordering::Release);
+    d.until(|a| {
+        a.storage
+            .origin_storage
+            .snapshot(&base)
+            .contains_key("mod_running")
+    });
+
+    // 1. Toggle DevTools, switch to Console, resize window, move mouse.
+    d.key(Key::F12, false);
+    d.pump();
+    let console_tab = d.app.chrome_layout.devtools_tab_btns[1];
+    d.event(WindowEvent::MouseDown {
+        button: MouseButton::Left,
+        x: console_tab.x + 8.,
+        y: console_tab.y + 8.,
+        modifiers: Modifiers::default(),
+    });
+    d.event(WindowEvent::MouseUp {
+        button: MouseButton::Left,
+        x: console_tab.x + 8.,
+        y: console_tab.y + 8.,
+        modifiers: Modifiers::default(),
+    });
+    d.event(WindowEvent::Resized {
+        width: 900,
+        height: 640,
+        dpi_scale: 1.0,
+    });
+    d.event(WindowEvent::MouseMove {
+        x: 200.,
+        y: 220.,
+        modifiers: Modifiers::default(),
+    });
+
+    // 2. Click disabled Forward button and press Alt+Right (no forward history exists).
+    assert!(!d.app.cur_tab().can_go_forward());
+    let fwd = d.app.chrome_layout.fwd_btn;
+    d.event(WindowEvent::MouseDown {
+        button: MouseButton::Left,
+        x: fwd.x + fwd.width * 0.5,
+        y: fwd.y + fwd.height * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    d.event(WindowEvent::MouseUp {
+        button: MouseButton::Left,
+        x: fwd.x + fwd.width * 0.5,
+        y: fwd.y + fwd.height * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    d.event(WindowEvent::KeyDown {
+        key: Key::Right,
+        code: "ArrowRight".into(),
+        key_code: 39,
+        modifiers: Modifiers {
+            alt: true,
+            ..Default::default()
+        },
+        repeat: false,
+    });
+
+    // 3. Focus Omnibox, dismiss with Escape, and send held Escape repeat: must NOT stop load!
+    d.key(Key::Char('l'), true);
+    d.key(Key::Escape, false);
+    d.event(WindowEvent::KeyDown {
+        key: Key::Escape,
+        code: "Escape".into(),
+        key_code: 27,
+        modifiers: Modifiers::default(),
+        repeat: true,
+    });
+
+    // 4. Same-document `javascript:` URL, `#fragment` jump, and same-document Back
+    //    while module is evaluating must NOT interrupt it!
+    let js_url = ferrum_net::Url::parse("javascript:void(0)").unwrap();
+    let storage = &mut d.app.storage;
+    d.app.tabs[d.app.active_tab].navigate(js_url, true, storage);
+    d.navigate(&format!("{base}/pushed#section"));
+    let back = d.app.chrome_layout.back_btn;
+    d.event(WindowEvent::MouseDown {
+        button: MouseButton::Left,
+        x: back.x + back.width * 0.5,
+        y: back.y + back.height * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    d.event(WindowEvent::MouseUp {
+        button: MouseButton::Left,
+        x: back.x + back.width * 0.5,
+        y: back.y + back.height * 0.5,
+        modifiers: Modifiers::default(),
+    });
+    for _ in 0..5 {
+        d.pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Release gate: both modules must complete without AbortError: Script interrupted.
+    // Queued `#section` + same-document `Back` lands on `/pushed` with Forward enabled.
+    d.app
+        .storage
+        .origin_storage
+        .replace(&base, [("gate".into(), "go".into())].into());
+    d.until(|a| {
+        a.cur_tab().title == "m2-done"
+            && !a.cur_tab().is_loading()
+            && a.cur_tab().url.path == "/pushed"
+            && a.cur_tab().can_go_forward()
+    });
+    assert_eq!(d.app.cur_tab().nav_generation, nav_gen);
+    let snap = d.app.storage.origin_storage.snapshot(&base);
+    assert_eq!(snap.get("mod1_done").map(String::as_str), Some("yes"));
+    assert_eq!(snap.get("mod2_done").map(String::as_str), Some("yes"));
+
+    done.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+fn stop_loading_aborts_running_module_and_clears_loading_state_cleanly() {
+    use std::sync::atomic::Ordering;
+    let (base, release_m1, done, server) = spawn_module_test_server(3500);
+    let mut d = Desktop::open("about:home");
+    d.until(|a| !a.cur_tab().is_loading() && a.cur_tab().nav_generation > 0);
+    d.navigate(&format!("{base}/"));
+    d.until(|a| a.cur_tab().title == "mod-initial" && a.cur_tab().url.path == "/pushed");
+    let nav_gen = d.app.cur_tab().nav_generation;
+    release_m1.store(true, Ordering::Release);
+    d.until(|a| {
+        a.storage
+            .origin_storage
+            .snapshot(&base)
+            .contains_key("mod_running")
+    });
+    assert!(d.app.cur_tab().is_loading());
+
+    // Genuine user Stop (Escape on focused Page) must interrupt the runaway module
+    // promptly and settle `is_loading()` to false without bumping `nav_generation`.
+    let started = Instant::now();
+    d.key(Key::Escape, false);
+    d.until(|a| !a.cur_tab().is_loading());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "Stop did not interrupt running module promptly"
+    );
+    // Keep pumping briefly to verify `is_loading()` never bounces back to `true`.
+    for _ in 0..15 {
+        d.pump();
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(!d.app.cur_tab().is_loading(), "loading state stuck after Stop");
+    }
+    assert_eq!(d.app.cur_tab().nav_generation, nav_gen);
+    assert_eq!(d.app.cur_tab().title, "mod-initial");
+    let snap = d.app.storage.origin_storage.snapshot(&base);
+    assert!(!snap.contains_key("mod1_done"));
+    assert!(!snap.contains_key("mod2_done"));
+
+    done.store(true, Ordering::Release);
+    server.join().unwrap();
+}

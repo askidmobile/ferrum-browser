@@ -316,6 +316,9 @@ fn cancel(rt: &mut JsRuntime, ev: ObjId) {
 }
 
 fn report(rt: &mut JsRuntime, error: JsVal) {
+    if crate::interrupt::requested() {
+        return;
+    }
     let msg = rt.format_console_val(&error, 0);
     rt.console.push(ConsoleEntry {
         level: LogLevel::Error,

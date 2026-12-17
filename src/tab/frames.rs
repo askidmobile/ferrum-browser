@@ -126,6 +126,12 @@ impl Host {
     pub(super) fn child_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
         self.children.values_mut().map(|c| c.tab.as_mut())
     }
+    pub(super) fn stop_loading(&mut self) {
+        for child in self.children.values_mut() {
+            child.tab.stop_loading();
+            child.loaded = Some(child.tab.nav_generation);
+        }
+    }
 }
 pub(super) struct Context {
     pub policy: EmbedPolicy,

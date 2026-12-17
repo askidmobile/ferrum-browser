@@ -65,14 +65,18 @@ impl JsRuntime {
         } else {
             JsVal::Undefined
         };
-        if let Err(err) = self.call_function(cb, this, args) {
+        if let Err(err) = self.call_function(cb, this, args)
+            && !crate::interrupt::requested()
+        {
             let msg = self.format_console_val(&err, 0);
             self.console.push(ConsoleEntry {
                 level: LogLevel::Error,
                 text: format!("{label} Error: {msg}"),
             });
         }
-        self.drain_microtasks();
+        if !crate::interrupt::requested() {
+            self.drain_microtasks();
+        }
     }
     // Leave time for rendering and input on a visible frame. Keep the
     // throughput-oriented drain for background workers and page startup

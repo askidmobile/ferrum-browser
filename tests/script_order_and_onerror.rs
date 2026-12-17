@@ -447,3 +447,98 @@ fn stop_loading_and_denied_iframe_navigation_clear_dynamic_ordered_scripts() {
     hang_release.store(true, Ordering::Release);
     server.join().unwrap();
 }
+
+#[test]
+fn stop_loading_clears_pending_es_modules_and_preserves_nav_generation() {
+    let hang_started = Arc::new(AtomicBool::new(false));
+    let hang_release = Arc::new(AtomicBool::new(false));
+    let hang_started_srv = hang_started.clone();
+    let hang_release_srv = hang_release.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = done.clone();
+    let server = thread::spawn(move || {
+        use std::io::{Read, Write};
+        let mut workers = Vec::new();
+        while !done_srv.load(Ordering::Acquire) {
+            let Ok((mut conn, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let hang_started = hang_started_srv.clone();
+            let hang_release = hang_release_srv.clone();
+            workers.push(thread::spawn(move || {
+                conn.set_nonblocking(false).unwrap();
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                let resp = match path {
+                    "/" => common::response(
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n",
+                        r#"<!doctype html><head><title>mod-stop</title>
+                        <script>window.__dcl = 0; window.__load = 0;
+                        document.addEventListener('DOMContentLoaded', () => window.__dcl++);
+                        window.addEventListener('load', () => window.__load++);</script>
+                        <script type="module" src="/slow-mod.js"></script>
+                        </head><body>ok</body>"#,
+                    ),
+                    "/slow-mod.js" => {
+                        hang_started.store(true, Ordering::Release);
+                        let start = Instant::now();
+                        while !hang_release.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_secs(4)
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        common::response(
+                            "200 OK",
+                            "Content-Type: text/javascript\r\n",
+                            "window.__modRan = true;",
+                        )
+                    }
+                    _ => common::response("204 No Content", "", ""),
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            }));
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    let start = Instant::now();
+    while !hang_started.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5), "slow-mod.js never requested");
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(page.app.cur_tab().is_loading());
+    let gen_before_stop = page.app.cur_tab().nav_generation;
+
+    page.app.cur_tab_mut().stop_loading();
+    assert!(!page.app.cur_tab().is_loading(), "stop_loading must clear pending ES modules");
+    assert_eq!(
+        page.app.cur_tab().nav_generation,
+        gen_before_stop,
+        "stop_loading must not bump nav_generation or invalidate current document"
+    );
+
+    hang_release.store(true, Ordering::Release);
+    for _ in 0..20 {
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!page.app.cur_tab().is_loading());
+    assert_eq!(page.eval("typeof window.__modRan"), "undefined");
+    assert_eq!(page.eval("window.__dcl + ':' + window.__load"), "0:0");
+
+    done.store(true, Ordering::Release);
+    server.join().unwrap();
+}

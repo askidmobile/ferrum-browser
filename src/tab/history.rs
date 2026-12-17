@@ -181,6 +181,32 @@ impl Tab {
         self.needs_repaint = true;
         true
     }
+    pub(super) fn back_is_same_document(&self) -> bool {
+        self.js.is_some()
+            && self.history_idx > 0
+            && self
+                .entries
+                .get(self.history_idx)
+                .zip(self.entries.get(self.history_idx - 1))
+                .is_some_and(|(cur, prev)| cur.document == prev.document)
+            && self
+                .history
+                .get(self.history_idx - 1)
+                .is_some_and(|prev| self.url.same_origin(prev))
+    }
+    pub(super) fn forward_is_same_document(&self) -> bool {
+        let next_idx = self.history_idx.saturating_add(1);
+        self.js.is_some()
+            && self
+                .entries
+                .get(self.history_idx)
+                .zip(self.entries.get(next_idx))
+                .is_some_and(|(cur, next)| cur.document == next.document)
+            && self
+                .history
+                .get(next_idx)
+                .is_some_and(|next| self.url.same_origin(next))
+    }
     pub(super) fn step_history(&mut self, delta: i32, storage: &mut BrowserStorage) -> bool {
         self.apply_history_changes();
         if delta == 0 {

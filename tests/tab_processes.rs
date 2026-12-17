@@ -38,6 +38,8 @@ fn main() {
     run!(a_newer_navigation_wins_over_queued_frames_and_slow_scripts);
     run!(closing_the_console_returns_keyboard_focus_to_the_page);
     run!(hidden_tabs_suspend_animation_frames_and_restore_focus_in_order);
+    run!(gui_controls_and_same_document_actions_do_not_interrupt_running_modules);
+    run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
 }
 
 #[cfg(windows)]

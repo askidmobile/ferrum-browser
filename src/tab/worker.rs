@@ -461,6 +461,8 @@ struct Status {
     generation: u64,
     back: bool,
     forward: bool,
+    back_same_doc: bool,
+    forward_same_doc: bool,
     loading: bool,
     busy: bool,
     height: Option<f32>,
@@ -487,6 +489,8 @@ impl Status {
             generation: tab.nav_generation,
             back: tab.can_go_back(),
             forward: tab.can_go_forward(),
+            back_same_doc: tab.back_is_same_document(),
+            forward_same_doc: tab.forward_is_same_document(),
             loading: tab.is_loading(),
             busy: tab.has_active_work(),
             height: tab.page_height(),
@@ -734,6 +738,9 @@ pub(super) struct Client {
     pub(super) matches: usize,
     pub(super) back: bool,
     pub(super) forward: bool,
+    pub(super) back_same_doc: bool,
+    pub(super) forward_same_doc: bool,
+    committed_url: Option<Url>,
     pub(super) has_csp: bool,
     pub(super) selected: bool,
     busy: bool,
@@ -775,6 +782,9 @@ impl Client {
             old_out
         };
         drop(old_output);
+        self.committed_url = None;
+        self.back_same_doc = false;
+        self.forward_same_doc = false;
         self.top_layer = None;
         self.pointer = None;
         self.video = None;
@@ -793,6 +803,31 @@ impl Client {
         state.serial = state.serial.wrapping_add(1);
         self.suppress_console = state.serial;
         self.pipe.wake.notify_one();
+    }
+    pub(super) fn stop(&mut self) {
+        let old_output = {
+            let mut state = self.pipe.lock();
+            self.pipe.interrupt.cancel();
+            let had_clear_console = state
+                .input
+                .iter()
+                .any(|item| matches!(item, Input::Task(Command::ClearConsole)));
+            state.input.clear();
+            state.video_gaps.clear();
+            if had_clear_console {
+                state.input.push_back(Input::Task(Command::ClearConsole));
+            }
+            state.input.push_back(Input::Task(Command::Stop));
+            state.serial = state.serial.wrapping_add(1);
+            if had_clear_console {
+                self.suppress_console = state.serial;
+            }
+            let old_out = std::mem::take(&mut state.output);
+            self.pipe.wake.notify_one();
+            old_out
+        };
+        drop(old_output);
+        self.busy = true;
     }
     fn leave(&mut self) {
         let mut state = self.pipe.lock();
@@ -987,6 +1022,9 @@ impl Client {
                 self.has_csp = false;
                 self.back = false;
                 self.forward = false;
+                self.back_same_doc = false;
+                self.forward_same_doc = false;
+                self.committed_url = None;
                 self.matches = 0;
                 self.height = None;
                 self.selected = false;
@@ -1067,6 +1105,9 @@ impl Client {
             self.selected = status.selected;
             self.matches = status.matches;
             (self.back, self.forward) = (status.back, status.forward);
+            (self.back_same_doc, self.forward_same_doc) =
+                (status.back_same_doc, status.forward_same_doc);
+            self.committed_url = Some(tab.url.clone());
             if self.ack >= self.suppress_fullscreen {
                 self.top_layer = status.top_layer.map(NodeId);
             }
@@ -1793,6 +1834,9 @@ impl Tab {
             matches: 0,
             back: false,
             forward: false,
+            back_same_doc: false,
+            forward_same_doc: false,
+            committed_url: None,
             has_csp: false,
             selected: false,
             busy: started,
@@ -2090,24 +2134,26 @@ impl Tab {
             return;
         }
         let c = self.worker.as_mut().unwrap();
-        if req.url.scheme != "javascript" {
-            // Never show a previous origin's frame or TLS badge under the
-            // pending address. The new status and its pixels commit together.
-            c.frame = None;
-            c.video = None;
-            c.video_dirty = false;
-            c.pending_dirty_rows = None;
-            self.favicon = None;
-            self.tls_info = None;
-            self.http_version = None;
-            self.loaded_from_cache = false;
-            self.hovered_link = None;
-            c.has_csp = false;
-            self.url = req.url.clone();
-            self.title = self.language.strings().tab_loading_generic.to_owned();
-            self.pending_requests = 1;
-            self.needs_repaint = true;
+        if retains_document(c.committed_url.as_ref(), &req, push) {
+            c.post(Command::Navigate(Box::new(req), push));
+            return;
         }
+        // Never show a previous origin's frame or TLS badge under the
+        // pending address. The new status and its pixels commit together.
+        c.frame = None;
+        c.video = None;
+        c.video_dirty = false;
+        c.pending_dirty_rows = None;
+        self.favicon = None;
+        self.tls_info = None;
+        self.http_version = None;
+        self.loaded_from_cache = false;
+        self.hovered_link = None;
+        c.has_csp = false;
+        self.url = req.url.clone();
+        self.title = self.language.strings().tab_loading_generic.to_owned();
+        self.pending_requests = 1;
+        self.needs_repaint = true;
         c.navigate(Command::Navigate(Box::new(req), push));
     }
     pub(crate) fn stop_renderer(&mut self) -> Option<JoinHandle<()>> {
@@ -2115,6 +2161,28 @@ impl Tab {
         c.pipe.stop();
         c.thread.take()
     }
+}
+
+/// Shared predicate deciding whether a browser-initiated `Command::Navigate`
+/// stays inside the currently committed document (`javascript:` or `#fragment` jump)
+/// rather than replacing the renderer process.
+pub(super) fn retains_document(old: Option<&Url>, req: &HttpRequest, push: bool) -> bool {
+    if req.url.scheme == "javascript" {
+        return true;
+    }
+    let Some(old) = old else {
+        return false;
+    };
+    if req.bypass_cache
+        || req.method != "GET"
+        || (old.fragment.is_none() && req.url.fragment.is_none())
+        || (!push && old == &req.url)
+    {
+        return false;
+    }
+    let mut candidate = old.clone();
+    candidate.fragment = req.url.fragment.clone();
+    candidate == req.url
 }
 
 #[cfg(test)]

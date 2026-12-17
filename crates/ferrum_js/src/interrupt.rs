@@ -27,6 +27,11 @@ impl Interrupt {
     pub fn version(&self) -> u64 {
         self.0.load(Ordering::Acquire)
     }
+    /// Returns `true` when the active thread's interrupt ticket has been cancelled.
+    #[inline]
+    pub fn requested() -> bool {
+        requested()
+    }
     pub fn run<R>(&self, version: u64, task: impl FnOnce() -> R) -> R {
         struct Previous(Option<(Interrupt, u64)>);
         impl Drop for Previous {

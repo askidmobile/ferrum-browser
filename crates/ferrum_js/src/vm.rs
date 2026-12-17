@@ -1918,12 +1918,14 @@ impl JsRuntime {
     pub fn eval_pre_parsed(&mut self, script: PreParsedScript) -> Result<JsVal, String> {
         self.eval_parsed(&script.stmts, SCRIPT_STEP_BUDGET).map_err(|thrown| {
             let msg = self.format_console_val(&thrown, 0);
-            let text = format!("Uncaught {msg}");
-            self.console.push(ConsoleEntry {
-                level: LogLevel::Error,
-                text: text.clone(),
-            });
-            self.report_window_error(&text, Some(thrown));
+            if !crate::interrupt::requested() {
+                let text = format!("Uncaught {msg}");
+                self.console.push(ConsoleEntry {
+                    level: LogLevel::Error,
+                    text: text.clone(),
+                });
+                self.report_window_error(&text, Some(thrown));
+            }
             msg
         })
     }
