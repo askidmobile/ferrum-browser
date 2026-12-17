@@ -199,6 +199,7 @@ wire_fields!(Inspector {
     node,
     computed,
     console,
+    console_total,
     network
 });
 wire_fields!(crate::storage::DownloadItem {
@@ -362,6 +363,7 @@ impl Update {
         if let Some(panel) = &self.inspector
             && (panel.rows.len() > 320
                 || panel.console.len() > 320
+                || panel.console_total < panel.console.len() as u64
                 || panel.network.len() > 28
                 || panel
                     .rows

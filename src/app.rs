@@ -308,7 +308,7 @@ impl BrowserApp {
     /// video still wake the window immediately through its native message queue.
     pub fn next_event_wait(&self) -> Duration {
         let now = Instant::now();
-        let cap = if crate::ui::has_active_ui_animation() {
+        let cap = if crate::ui::has_active_ui_animation() || self.has_console_edge_autoscroll() {
             Duration::from_nanos(1_000_000_000 / 60)
         } else {
             Duration::from_millis(100)
@@ -545,6 +545,14 @@ impl BrowserApp {
         self.devtools_console.cancel_all_drags()
     }
 
+    fn has_console_edge_autoscroll(&self) -> bool {
+        self.show_devtools
+            && self.devtools_tab == DevToolsTab::Console
+            && self.active_console_view().is_some_and(|v| {
+                v.needs_edge_autoscroll(self.chrome_layout.devtools_console_rect, self.mouse_pos.1)
+            })
+    }
+
     fn sync_console_view(&mut self) {
         if !self.show_devtools || self.devtools_tab != DevToolsTab::Console {
             return;
@@ -556,11 +564,18 @@ impl BrowserApp {
         let viewport = self.chrome_layout.devtools_console_rect;
         let view = self.devtools_console.get_or_default_mut(tab_id);
         let stale_non_console = info.console.is_empty()
+            && info.console_total == 0
             && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
         if stale_non_console {
             view.sync_viewport_only(viewport, &mut self.fonts);
         } else {
-            view.sync(nav_gen, &info.console, viewport, &mut self.fonts);
+            view.sync(
+                nav_gen,
+                &info.console,
+                info.console_total,
+                viewport,
+                &mut self.fonts,
+            );
         }
         let track = self.chrome_layout.devtools_console_scrollbar_track;
         self.chrome_layout.devtools_console_scrollbar_thumb = view
@@ -614,10 +629,11 @@ impl BrowserApp {
         let tab_id = tab.id;
         let info = tab.inspector(DevToolsTab::Console);
         let stale_non_console = info.console.is_empty()
+            && info.console_total == 0
             && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
         if !stale_non_console {
             let view = self.devtools_console.get_or_default_mut(tab_id);
-            view.clear(&info.console);
+            view.clear(&info.console, info.console_total);
         }
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
@@ -767,7 +783,20 @@ impl BrowserApp {
         for (u,active) in new_tabs {
             self.open_new_tab(u, active);
         }
-        let (x,y)=self.mouse_pos;
+        let (x, y) = self.mouse_pos;
+        if self.has_console_edge_autoscroll() {
+            self.sync_console_view();
+            let vp = self.chrome_layout.devtools_console_rect;
+            let tab_id = self.cur_tab().id;
+            if self
+                .devtools_console
+                .get_or_default_mut(tab_id)
+                .tick_edge_autoscroll(vp, x, y, Instant::now(), &mut self.fonts)
+            {
+                self.top_chrome_dirty = true;
+                self.needs_redraw = true;
+            }
+        }
         if self.chrome_layout.webpage_viewport.contains(x,y)
             && !self.is_point_in_floating_ui(x,y)
             && self.dragging_scrollbar.is_none()

@@ -11,6 +11,7 @@ pub(crate) struct Inspector {
     pub node: Option<String>,
     pub computed: Vec<String>,
     pub console: Vec<ConsoleEntry>,
+    pub console_total: u64,
     pub network: Vec<NetLogEntry>,
 }
 
@@ -63,11 +64,18 @@ impl Inspector {
             _ => {}
         }
     }
-    fn collect_console(tab: &Tab, prefix: &str, depth: usize, out: &mut Vec<ConsoleEntry>) {
+    fn collect_console(
+        tab: &Tab,
+        prefix: &str,
+        depth: usize,
+        out: &mut Vec<ConsoleEntry>,
+        total: &mut u64,
+    ) {
         if depth > 4 || out.len() >= 320 {
             return;
         }
         if let Some(js) = &tab.js {
+            *total = total.saturating_add(js.console.len() as u64);
             let room = 320 - out.len();
             let start = js.console.len().saturating_sub(room);
             for entry in &js.console[start..] {
@@ -95,7 +103,7 @@ impl Inspector {
                     child.url.host.chars().take(64).collect::<String>()
                 )
             };
-            Self::collect_console(child, &label, depth + 1, out);
+            Self::collect_console(child, &label, depth + 1, out, total);
         }
     }
 
@@ -131,7 +139,7 @@ impl Inspector {
         let mut info = Self::default();
         match panel {
             DevToolsTab::Console => {
-                Self::collect_console(tab, "", 0, &mut info.console);
+                Self::collect_console(tab, "", 0, &mut info.console, &mut info.console_total);
             }
             DevToolsTab::Network => {
                 Self::collect_network(tab, 0, &mut info.network);
