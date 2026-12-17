@@ -9,6 +9,7 @@ cross-origin requests. Coverage excludes TLS and worker variants.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import http.client
 from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -44,6 +45,8 @@ SUITES = {
     "service-workers/cache-storage": ("cache", 11),
 }
 MAX_FILE = 8 << 20
+# WPT fetch/api/headers/header-values.any.js sends 253 custom headers plus defaults.
+http.client._MAXHEADERS = 512
 
 
 def fixtures(root, download, suite):
@@ -277,27 +280,45 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.server.xhr:
             return self.xhr_method()
-        # The no-query form of WPT xhr/resources/content.py. Echo bytes
-        # actually sent by Ferrum and observed request headers verbatim.
-        if self.headers.get("Host") not in self.server.hosts or self.path != "/xhr/resources/content.py":
-            self.send_error(404)
-            return
-        self.connection.settimeout(5)
-        length = self.headers.get("Content-Length", "")
-        mime = self.headers.get("Content-Type", "NO")
-        if not re.fullmatch("[0-9]{1,8}", length) or int(length) > MAX_FILE:
-            self.send_error(413)
-            return
-        if not re.fullmatch("[ -~]{1,256}", mime):
+        if self.headers.get("Host") not in self.server.hosts or len(self.path) > 4096:
             self.send_error(400)
             return
-        payload = self.rfile.read(int(length))
-        self.reply(payload, "text/plain", {
-            "X-Request-Method": self.command,
-            "X-Request-Query": "NO",
-            "X-Request-Content-Length": length,
-            "X-Request-Content-Type": mime,
-        })
+        path, _, query = self.path.partition("?")
+        self.connection.settimeout(5)
+        try:
+            if self.server.fetch and path == "/fetch/api/resources/inspect-headers.py":
+                length = self.headers.get("Content-Length", "0")
+                if not re.fullmatch("[0-9]{1,8}", length) or int(length) > MAX_FILE:
+                    self.send_error(413)
+                    return
+                if int(length):
+                    self.rfile.read(int(length))
+                options = dict(parse_qsl(query, keep_blank_values=True))
+                return self.fetch_api("inspect-headers.py", options)
+            # The no-query form of WPT xhr/resources/content.py. Echo bytes
+            # actually sent by Ferrum and observed request headers verbatim.
+            if self.path != "/xhr/resources/content.py":
+                self.send_error(404)
+                return
+            length = self.headers.get("Content-Length", "")
+            mime = self.headers.get("Content-Type", "NO")
+            if not re.fullmatch("[0-9]{1,8}", length) or int(length) > MAX_FILE:
+                self.send_error(413)
+                return
+            if not re.fullmatch("[ -~]{1,256}", mime):
+                self.send_error(400)
+                return
+            payload = self.rfile.read(int(length))
+            self.reply(payload, "text/plain", {
+                "X-Request-Method": self.command,
+                "X-Request-Query": "NO",
+                "X-Request-Content-Length": length,
+                "X-Request-Content-Type": mime,
+            })
+        except (ConnectionError, TimeoutError):
+            pass  # Page aborted a fetch.
+        except (ValueError, UnicodeError):
+            self.send_error(400)
 
 
 def main():

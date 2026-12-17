@@ -280,7 +280,7 @@ fn response(rt: &mut JsRuntime, body: &JsVal, init: Option<&JsVal>, json: bool) 
     if !(200..=599).contains(&status) {
         return Err(rt.throw_str("RangeError: Invalid response status"));
     }
-    if !ferrum_net::is_valid_header_value(&reason) || reason.chars().any(|c| c as u32 > 255) {
+    if !ferrum_net::is_valid_reason_phrase(&reason) || reason.chars().any(|c| c as u32 > 255) {
         return Err(rt.throw_str("TypeError: Invalid status text"));
     }
     let stream = if json || !body.is_nullish() {

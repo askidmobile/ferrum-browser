@@ -230,6 +230,28 @@ fn response_clone_one_use_read_lock_and_exceptions() {
 }
 
 #[test]
+fn response_status_text_enforces_rfc9110_reason_phrase() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+        var bad = ["\x00", "\x01", "\x08", "\n", "\x0b", "\x0c", "\r", "\x1f", "\x7f", "OK\r\nX: 1", "\u0100"];
+        var rejected = bad.every(s => {
+            try { new Response("", { statusText: s }); return false; }
+            catch (e) { return e instanceof TypeError; }
+        });
+        var good = ["", "\t", " ", "OK", "a\tb", "\x80", "\xff"];
+        var accepted = good.every(s => new Response("", { statusText: s }).statusText === s);
+        var hdr = new Response("", { headers: { "x-ctrl": "x\x01\x0b\x0c\x7fx" } }).headers.get("x-ctrl");
+        [rejected, accepted, hdr === "x\x01\x0b\x0c\x7fx"].join("|")
+    "#
+        ),
+        "true|true|true"
+    );
+}
+
+#[test]
 fn validation_state_is_live_and_prevents_invalid_submit() {
     let mut rt = runtime();
     assert_eq!(

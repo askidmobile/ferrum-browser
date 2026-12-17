@@ -500,7 +500,9 @@ impl HttpClient {
                 other => return Err(format!("Unsupported network scheme: {other}")),
             }
 
-            if !is_valid_header_value(&req.url.host) || !is_valid_header_value(&req.url.request_target()) {
+            if req.url.host.bytes().any(|b| b <= 32 || b == 127)
+                || req.url.request_target().bytes().any(|b| b <= 32 || b == 127)
+            {
                 return Err("Invalid HTTP request target".into());
             }
             // COEP credentialless applies to no-CORS resources on every

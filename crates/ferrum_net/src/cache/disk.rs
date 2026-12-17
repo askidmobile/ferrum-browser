@@ -2,7 +2,7 @@
 //! top-level site and request fields. Request cookies and URLs are not
 //! serialized. A checksum detects corruption and mismatched files.
 use super::{CacheEntry, HeaderList, Key, MAX_BODY, MAX_META, Size};
-use crate::{Sha2, is_valid_header_name, is_valid_header_value};
+use crate::{Sha2, is_valid_header_name, is_valid_header_value, is_valid_reason_phrase};
 use std::{
     collections::HashMap,
     fs,
@@ -385,7 +385,7 @@ fn decode(key: &Key, mut bytes: Vec<u8>, validation_only: bool) -> Option<CacheE
     };
     let must_revalidate = take::<1>(&mut input)?[0] != 0;
     let reason = string(&mut input)?;
-    if !is_valid_header_value(&reason) {
+    if !is_valid_reason_phrase(&reason) {
         return None;
     }
     let n = u32::from_be_bytes(take(&mut input)?);

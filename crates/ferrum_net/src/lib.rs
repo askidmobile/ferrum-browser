@@ -52,7 +52,7 @@ pub use cache::{CacheStats, HttpCache};
 pub use cookie::{CookieJar, SameSite, SameSiteContext};
 pub use http::{CacheMode, HttpClient, HttpRequest, HttpResponse, RedirectMode};
 pub use security::{
-    extract_attachment_filename, is_valid_header_name, is_valid_header_value, sanitize_filename,
-    CspPolicy, HstsStore,
+    extract_attachment_filename, is_valid_header_name, is_valid_header_value,
+    is_valid_reason_phrase, sanitize_filename, CspPolicy, HstsStore,
 };
 pub use url::{is_public_suffix, registrable_domain_for_host, Url};
