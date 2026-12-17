@@ -11,6 +11,7 @@ pub mod files;
 pub mod headless;
 pub mod ipc;
 pub mod js_kernels;
+pub mod js_vm;
 pub mod media;
 pub mod pixels;
 pub mod quic_crypto;
