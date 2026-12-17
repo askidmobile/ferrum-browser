@@ -31,32 +31,47 @@ fn utf16_len_u8_slice(bytes: &[u8]) -> u8 {
     sum
 }
 
-#[inline(always)]
-fn utf16_len_short(bytes: &[u8]) -> usize {
-    utf16_len_u8_slice(bytes) as usize
-}
-
 #[inline(never)]
-fn utf16_len_long(bytes: &[u8]) -> usize {
+fn utf16_len_direct(bytes: &[u8]) -> usize {
     let mut total = 0usize;
     let mut chunks = bytes.chunks_exact(64);
     for chunk in &mut chunks {
-        if chunk.is_ascii() {
-            total += 64;
-        } else {
-            total += utf16_len_u8_slice(chunk) as usize;
-        }
+        total += utf16_len_u8_slice(chunk) as usize;
     }
     total + utf16_len_u8_slice(chunks.remainder()) as usize
 }
 
+#[inline(never)]
+fn utf16_len_long(bytes: &[u8]) -> usize {
+    // One-way 64-byte ASCII prefix skip: pure ASCII and late-non-ASCII strings
+    // run at full SIMD `is_ascii()` bandwidth (zero XMM spills), while dense
+    // non-ASCII strings exit on the first non-ASCII block into branchless SIMD
+    // counting without re-checking `is_ascii()` on subsequent blocks.
+    let mut rest = bytes;
+    while let Some((chunk, next)) = rest.split_first_chunk::<64>() {
+        if !chunk.is_ascii() {
+            return (bytes.len() - rest.len()) + utf16_len_direct(rest);
+        }
+        rest = next;
+    }
+    if rest.is_ascii() {
+        bytes.len()
+    } else {
+        (bytes.len() - rest.len()) + utf16_len_direct(rest)
+    }
+}
+
 /// Count UTF-16 code units in a valid UTF-8 `&str` without decoding scalar
-/// values or performing a second pass on short non-ASCII strings.
+/// values, keeping zero-regression short-ASCII speed and full SIMD throughput
+/// on both ASCII and non-ASCII strings.
 #[inline]
 pub(crate) fn utf16_len_str(s: &str) -> usize {
     let bytes = s.as_bytes();
-    if bytes.len() < 16 {
-        return utf16_len_short(bytes);
+    if bytes.len() < 64 {
+        if bytes.is_ascii() {
+            return bytes.len();
+        }
+        return utf16_len_direct(bytes);
     }
     utf16_len_long(bytes)
 }
@@ -208,7 +223,14 @@ impl JsString {
 
     pub(crate) fn utf16_len(&self) -> usize {
         match self.0 {
-            Storage::Short(len, ref buf) => utf16_len_short(&buf[..usize::from(len).min(INLINE)]),
+            Storage::Short(len, ref buf) => {
+                let bytes = &buf[..usize::from(len).min(INLINE)];
+                if bytes.is_ascii() {
+                    bytes.len()
+                } else {
+                    utf16_len_direct(bytes)
+                }
+            }
             Storage::Long(n, _) => n as usize,
             Storage::Wide(ref s) => s.1.len(),
         }
@@ -438,13 +460,7 @@ mod tests {
 
     #[inline(never)]
     fn utf16_len_direct_no_ascii(s: &str) -> usize {
-        let bytes = s.as_bytes();
-        let mut total = 0usize;
-        let mut chunks = bytes.chunks_exact(64);
-        for chunk in &mut chunks {
-            total += utf16_len_u8_slice(chunk) as usize;
-        }
-        total + utf16_len_u8_slice(chunks.remainder()) as usize
+        utf16_len_direct(s.as_bytes())
     }
 
     #[inline(never)]
@@ -874,22 +890,22 @@ mod tests {
         let cases: &[(&str, &str, f64)] = &[
             (
                 "encodeInto_full_mixed",
-                "let s = 0; for (let i = 0; i < 200; i++) s += __enc.encodeInto(__mixed, __bufFull).read; s;",
+                "(() => { let s = 0; for (let i = 0; i < 200; i++) s += __enc.encodeInto(__mixed, __bufFull).read; return s; })()",
                 200.0 * (25.0 * 1200.0),
             ),
             (
                 "encodeInto_trunc_mixed",
-                "let s = 0; for (let i = 0; i < 400; i++) s += __enc.encodeInto(__mixed, __bufPart).read; s;",
+                "(() => { let s = 0; for (let i = 0; i < 400; i++) s += __enc.encodeInto(__mixed, __bufPart).read; return s; })()",
                 0.0, // verified dynamically below
             ),
             (
                 "dom_text_length_mixed",
-                "let s = 0; for (let i = 0; i < 2000; i++) s += __textNode.length; s;",
+                "(() => { let s = 0; for (let i = 0; i < 2000; i++) s += __textNode.length; return s; })()",
                 2000.0 * (25.0 * 1200.0),
             ),
             (
                 "string_replace_mixed",
-                "let s = 0; for (let i = 0; i < 20; i++) s += __mixed.replaceAll('€', '$').length; s;",
+                "(() => { let s = 0; for (let i = 0; i < 20; i++) s += __mixed.replaceAll('€', '$').length; return s; })()",
                 20.0 * (25.0 * 1200.0),
             ),
         ];
@@ -925,6 +941,54 @@ mod tests {
                 "JS {:<24} median={:>8.1}us  iqr={:>6.1}us  result={}",
                 name, med, iqr, expected
             );
+        }
+    }
+
+    #[test]
+    fn js_visible_utf16_bench_scripts_execute_repeatedly_with_exact_counts() {
+        let doc = ferrum_html::parse_html("<!DOCTYPE html><html><body><p id='t'></p></body></html>");
+        let url = ferrum_net::Url::parse("https://ferrum.local/").unwrap();
+        let mut rt = crate::JsRuntime::new(doc, url, ferrum_net::HttpClient::new());
+        rt.eval_script(
+            r#"
+            globalThis.__enc = new TextEncoder();
+            globalThis.__bufFull = new Uint8Array(512);
+            globalThis.__bufPart = new Uint8Array(64);
+            globalThis.__mixed = ("hello world café €100 😀 ").repeat(10);
+            const t = document.createTextNode(globalThis.__mixed);
+            document.getElementById("t").appendChild(t);
+            globalThis.__textNode = t;
+            "#,
+        )
+        .expect("setup failed");
+        for (script, expected) in [
+            (
+                "(() => { let s = 0; for (let i = 0; i < 2; i++) s += __enc.encodeInto(__mixed, __bufFull).read; return s; })()",
+                500.0,
+            ),
+            (
+                "(() => { let s = 0; for (let i = 0; i < 2; i++) s += __enc.encodeInto(__mixed, __bufPart).read; return s; })()",
+                108.0,
+            ),
+            (
+                "(() => { let s = 0; for (let i = 0; i < 2; i++) s += __textNode.length; return s; })()",
+                500.0,
+            ),
+            (
+                "(() => { let s = 0; for (let i = 0; i < 2; i++) s += __mixed.replaceAll('€', '$').length; return s; })()",
+                500.0,
+            ),
+        ] {
+            let parsed = crate::parser::parse_script(script).expect("parse failed");
+            for _ in 0..3 {
+                let v = rt
+                    .eval_parsed(&parsed, crate::vm::TASK_STEP_BUDGET)
+                    .expect("repeated eval failed");
+                match v {
+                    crate::value::JsVal::Number(n) => assert_eq!(n, expected),
+                    other => panic!("expected {expected}, got {other:?}"),
+                }
+            }
         }
     }
 }
