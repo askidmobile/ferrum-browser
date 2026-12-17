@@ -367,9 +367,14 @@ fn lexer_parser_conformance_and_annexb_fixes() {
         Function("for (var C = class { ['a' in {}]() {} static ['b' in {}] = ('c' in {}); }; false; ) {}")();
         Function("for (let p = import('x' in {}, { with: ('y' in {}) }); false; ) {}");
 
-        // Annex B.3.5 non-strict for-in initializer
+        // Annex B.3.5 non-strict for-in initializer (including chained labels and name inference)
         let effects = 0, stored, iters = 0;
         for (var k = (++effects, -1) in stored = k, { a: 1, b: 2 }) { iters++; }
+        let labeledOk = false;
+        Function("outer: inner: for (var j = 0 in { a: 1, b: 2 }) { if (j === 'a') continue outer; }")();
+        labeledOk = true;
+        for (var fnInit = () => {} in {}) {}
+        let fnInitName = fnInit.name;
 
         // Annex B CallExpression in for-in / for-of LHS
         let calls = 0, valOf = 0;
@@ -388,13 +393,13 @@ fn lexer_parser_conformance_and_annexb_fixes() {
         [
             m1, m2, div, typeof f,
             errs.every(e => e === "SyntaxError"),
-            effects, stored, iters,
+            effects, stored, iters, labeledOk, fnInitName,
             calls, valOf,
             refs.join(",")
         ].join("|")
     "#
         ),
-        "y|y|2|function|true|1|-1|2|4|0|ReferenceError,ReferenceError,ReferenceError,ReferenceError"
+        "y|y|2|function|true|1|-1|2|true|fnInit|4|0|ReferenceError,ReferenceError,ReferenceError,ReferenceError"
     );
 }
 

@@ -495,11 +495,6 @@ impl Parser {
                 | JsStmt::ForInOf { .. },
                 _,
             ) => stmt,
-            (JsStmt::Block(list), Some(ref lbl))
-                if matches!(list.last(), Some(JsStmt::ForInOf { label: Some(l), .. }) if l == lbl) =>
-            {
-                stmt
-            }
             (_, Some(lbl)) => JsStmt::Labeled(lbl, Box::new(stmt)),
             (_, None) => stmt,
         })
@@ -950,7 +945,7 @@ impl Parser {
                 if !self.strict
                     && !is_await
                     && vk == VarKind::Var
-                    && matches!(pat, BindingPattern::Ident(_))
+                    && let BindingPattern::Ident(ref name) = pat
                     && self.eat(&JsTok::Eq)
                 {
                     if let Ok(init) = self.with_in(false, Self::parse_assign_expr) {
@@ -963,22 +958,25 @@ impl Parser {
                             let iterable = self.with_in(true, Self::parse_expr)?;
                             self.expect(&JsTok::RParen)?;
                             let body = Box::new(self.with_in(true, |p| p.single_statement(false))?);
-                            return Ok(JsStmt::Block(vec![
-                                JsStmt::VarDecl {
-                                    kind: VarKind::Var,
-                                    decls: vec![(pat.clone(), Some(init))],
-                                },
-                                JsStmt::ForInOf {
-                                    label,
-                                    is_of: false,
-                                    is_await: false,
-                                    var_kind: Some(VarKind::Var),
-                                    pattern: Box::new(pat),
-                                    iterable,
-                                    body,
-                                    ic: LoopIc::new(),
-                                },
-                            ]));
+                            // Keep the lowered statement directly as `ForInOf` so
+                            // enclosing chained labels preserve iteration-target
+                            // semantics (`outer: inner: for (var k = 0 in o) continue outer;`).
+                            let init_assign = JsExpr::Assign {
+                                op: JsAssignOp::Assign,
+                                infer_name: true,
+                                target: Box::new(JsExpr::Ident(name.clone())),
+                                value: Box::new(init),
+                            };
+                            return Ok(JsStmt::ForInOf {
+                                label,
+                                is_of: false,
+                                is_await: false,
+                                var_kind: Some(VarKind::Var),
+                                pattern: Box::new(pat),
+                                iterable: JsExpr::Sequence(vec![init_assign, iterable]),
+                                body,
+                                ic: LoopIc::new(),
+                            });
                         }
                     }
                 }
