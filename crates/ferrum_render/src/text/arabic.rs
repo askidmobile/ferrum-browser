@@ -539,6 +539,13 @@ pub(crate) fn resolve_levels(input_classes: &[BidiClass], explicit_rtl: Option<b
         .collect()
 }
 
+/// Resolves UAX #9 embedding levels for each Unicode scalar in `text`
+/// (`0` = LTR base, `1` = RTL, `2` = LTR/numbers embedded in RTL).
+pub fn resolve_bidi_levels(text: &str, explicit_rtl: Option<bool>) -> Vec<u8> {
+    let classes: Vec<BidiClass> = text.chars().map(bidi_class).collect();
+    resolve_levels(&classes, explicit_rtl)
+}
+
 /// Applies UAX #9 L2 visual reordering in-place on any slice paired with levels.
 pub(crate) fn reorder_by_levels<T>(items: &mut [T], levels: &mut [u8]) {
     let n = items.len().min(levels.len());

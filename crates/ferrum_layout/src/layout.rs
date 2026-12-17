@@ -3803,15 +3803,125 @@ fn layout_inline_atoms(
     // Apply UAX #9 L2 visual reordering across inline items on each line BEFORE
     // resolving inline anchors (`ctx.inline_containers`, `ctx.static_positions`)
     // so positioned descendants align with the visual placement of their owners.
+    let split_mixed_bidi_word = |text: &str, base_rtl: bool| -> Option<Vec<String>> {
+        if !text.chars().any(ferrum_render::text::is_rtl_char) {
+            return None;
+        }
+        let levels = ferrum_render::text::resolve_bidi_levels(text, Some(base_rtl));
+        if levels.len() <= 1 || !levels.windows(2).any(|w| w[0] != w[1]) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut prev_lvl = levels[0];
+        for ((byte_idx, _), &lvl) in text.char_indices().zip(levels.iter()).skip(1) {
+            if lvl != prev_lvl {
+                parts.push(text[start..byte_idx].to_owned());
+                start = byte_idx;
+                prev_lvl = lvl;
+            }
+        }
+        if start < text.len() {
+            parts.push(text[start..].to_owned());
+        }
+        Some(parts)
+    };
     let para_rtl = parent.style.direction_rtl;
-    for line in &mut lines {
-        let items_in_line = &mut line.items;
-        let has_rtl_word = items_in_line.iter().any(|p| {
+    for (li, line) in lines.iter_mut().enumerate() {
+        let has_rtl_word = line.items.iter().any(|p| {
             matches!(&p.atom, InlineAtom::Word { text, .. } if text.chars().any(ferrum_render::text::is_rtl_char))
         });
-        if items_in_line.is_empty() || (!para_rtl && !has_rtl_word) {
+        if line.items.is_empty() || (!para_rtl && !has_rtl_word) {
             continue;
         }
+        // Split any mixed-direction word (e.g. `abcאבג`) at UAX #9 level boundaries
+        // so its trailing RTL segment participates in line-level reordering with
+        // adjacent RTL words, remapping any inline anchors on this line.
+        if has_rtl_word
+            && line.items.iter().any(|p| {
+                matches!(&p.atom, InlineAtom::Word { text, .. } if split_mixed_bidi_word(text, para_rtl).is_some())
+            })
+        {
+            let mut cursor_x = 0.0f32;
+            let mut prev_old_end = 0.0f32;
+            let mut new_items = Vec::with_capacity(line.items.len() + 2);
+            let mut boundary_map = Vec::with_capacity(line.items.len() + 1);
+            for placed in std::mem::take(&mut line.items) {
+                boundary_map.push(new_items.len());
+                let gap = (placed.x_rel - prev_old_end).max(0.0);
+                cursor_x += gap;
+                let old_w = atom_width(&placed.atom);
+                prev_old_end = placed.x_rel + old_w;
+                if let InlineAtom::Word {
+                    text_node,
+                    style_node,
+                    style,
+                    text,
+                    ascent,
+                    line_h,
+                    leading_space,
+                    inline_bg,
+                    ..
+                } = placed.atom
+                {
+                    if let Some(parts) = split_mixed_bidi_word(&text, para_rtl) {
+                        for (pi, part) in parts.into_iter().enumerate() {
+                            let pw = ctx.fonts.measure_style(&part, &style);
+                            new_items.push(PlacedItem {
+                                x_rel: cursor_x,
+                                vertical: placed.vertical,
+                                atom: InlineAtom::Word {
+                                    text_node,
+                                    style_node,
+                                    style: style.clone(),
+                                    text: part,
+                                    width: pw,
+                                    ascent,
+                                    line_h,
+                                    leading_space: if pi == 0 { leading_space } else { 0.0 },
+                                    inline_bg,
+                                },
+                                space_before: if pi == 0 { placed.space_before } else { false },
+                                rtl_level: false,
+                            });
+                            cursor_x += pw;
+                        }
+                        continue;
+                    }
+                    new_items.push(PlacedItem {
+                        x_rel: cursor_x,
+                        vertical: placed.vertical,
+                        atom: InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style,
+                            text,
+                            width: old_w,
+                            ascent,
+                            line_h,
+                            leading_space,
+                            inline_bg,
+                        },
+                        space_before: placed.space_before,
+                        rtl_level: false,
+                    });
+                    cursor_x += old_w;
+                } else {
+                    new_items.push(PlacedItem { x_rel: cursor_x, ..placed });
+                    cursor_x += old_w;
+                }
+            }
+            boundary_map.push(new_items.len());
+            line.items = new_items;
+            line.width = cursor_x;
+            for (_, a_line, a_item, _, _, _) in &mut anchors {
+                if *a_line == li {
+                    let idx = (*a_item).min(boundary_map.len() - 1);
+                    *a_item = boundary_map[idx];
+                }
+            }
+        }
+        let items_in_line = &mut line.items;
         #[derive(Clone, Copy)]
         enum Slot {
             Item(usize),
@@ -5113,5 +5223,97 @@ mod overlay_and_scroll_tests {
         let runs = runs_for(&tree.root, doc.get_element_by_id("nbsp").unwrap()).unwrap();
         assert_eq!(runs.len(), 1, "中&nbsp;文 must stay one non-breakable run: {runs:?}");
         assert_eq!(runs[0].text, "中\u{00A0}文");
+    }
+
+    #[test]
+    fn rtl_multiline_drag_selection_follows_rtl_line_direction() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم<br>أهلا وسهلا</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("ar").unwrap()).unwrap();
+        assert_eq!(runs.len(), 4);
+        let l1_right = runs[0].rect.right();
+        let l1_y = runs[0].rect.y + runs[0].rect.height * 0.5;
+        let l2_left = runs[3].rect.x;
+        let l2_y = runs[3].rect.y + runs[3].rect.height * 0.5;
+
+        // Dragging from right edge of line 1 to left edge of line 2 selects the entire RTL paragraph.
+        let (copied, rects) = tree.extract_selected_text((l1_right, l1_y), (l2_left, l2_y));
+        assert_eq!(copied, "مرحبا بالعالم\nأهلا وسهلا");
+        assert_eq!(rects.len(), 4);
+
+        // Reverse drag (left edge of line 2 up to right edge of line 1) selects the same full text.
+        let (rev, rev_rects) = tree.extract_selected_text((l2_left, l2_y), (l1_right, l1_y));
+        assert_eq!(rev, "مرحبا بالعالم\nأهلا وسهلا");
+        assert_eq!(rev_rects.len(), 4);
+
+        // Partial multi-line RTL drag from the second word on line 1 to the first word on line 2.
+        let l1_w2_mid = runs[1].rect.x + runs[1].rect.width * 0.5;
+        let l2_w1_mid = runs[2].rect.x + runs[2].rect.width * 0.5;
+        let (part, _) = tree.extract_selected_text((l1_w2_mid, l1_y), (l2_w1_mid, l2_y));
+        assert_eq!(part, "بالعالم\nأهلا");
+
+        // Tight cross-line RTL drag (near bottom of line 1 to near top of line 2) must not collapse
+        // into a single-line box or invert start/end endpoints.
+        let (tight, _) = tree.extract_selected_text(
+            (l1_right, runs[0].rect.bottom() - 2.0),
+            (l2_left, runs[3].rect.y + 2.0),
+        );
+        assert_eq!(tight, "مرحبا بالعالم\nأهلا وسهلا");
+    }
+
+    #[test]
+    fn mixed_direction_word_splits_at_bidi_boundaries_before_line_reordering() {
+        let (doc, tree) = layout_for(
+            "<p id='p' dir='ltr'><span style='position:relative'>abcאבג\
+               <i id='pop' style='position:absolute;left:0;width:8px;height:8px'></i>\
+             </span> דהו</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let abc = runs.iter().find(|r| r.text == "abc").unwrap();
+        let heb1 = runs.iter().find(|r| r.text == "אבג").unwrap();
+        let heb2 = runs.iter().find(|r| r.text == "דהו").unwrap();
+        // Visual order left-to-right must be `abc`, then `דהו` (והד), then `אבג` (גבא).
+        assert!(
+            abc.rect.x < heb2.rect.x && heb2.rect.x < heb1.rect.x,
+            "expected visual order abc < דהו < אבג, got xs: abc={} heb2={} heb1={}",
+            abc.rect.x,
+            heb2.rect.x,
+            heb1.rect.x
+        );
+        assert!(!abc.style.direction_rtl);
+        assert!(heb1.style.direction_rtl && heb2.style.direction_rtl);
+
+        // Anchors for the positioned inline span must stay aligned after splitting `abcאבג`.
+        let pop = tree.node_bounds[&doc.get_element_by_id("pop").unwrap()];
+        assert!(
+            (pop.x - abc.rect.x).abs() <= 1.0,
+            "positioned child left:0 should align with span visual start: pop={pop:?} abc={:?}",
+            abc.rect
+        );
+
+        // Logical order & unspaced boundary between `abc` and `אבג` stay intact for find & copy.
+        assert_eq!(tree.find_text_matches("abcאבג דהו").len(), 1);
+        let b = tree.node_bounds[&doc.get_element_by_id("p").unwrap()];
+        let (copied, _) = tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
+        assert_eq!(copied, "abcאבג דהו");
     }
 }

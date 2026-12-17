@@ -4,7 +4,7 @@
 pub(crate) mod arabic;
 pub(crate) mod shape;
 
-pub use arabic::is_rtl_char;
+pub use arabic::{is_rtl_char, resolve_bidi_levels};
 
 /// Unicode UAX #29 extended grapheme cluster byte boundaries (including 0 and `text.len()`).
 pub fn grapheme_boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
