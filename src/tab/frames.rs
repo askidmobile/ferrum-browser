@@ -123,6 +123,9 @@ impl Host {
     pub(super) fn child_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.children.values().map(|c| c.tab.as_ref())
     }
+    pub(super) fn child_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.children.values_mut().map(|c| c.tab.as_mut())
+    }
 }
 pub(super) struct Context {
     pub policy: EmbedPolicy,

@@ -738,6 +738,7 @@ pub(super) struct Client {
     pub(super) selected: bool,
     busy: bool,
     suppress_fullscreen: u64,
+    suppress_console: u64,
     ack: u64,
     last_tick: Instant,
     opened: VecDeque<(Url, bool)>,
@@ -779,7 +780,19 @@ impl Client {
         self.video = None;
         self.video_dirty = false;
         self.pending_dirty_rows = None;
+        self.suppress_console = 0;
         self.busy = true;
+    }
+    pub(super) fn clear_console(&mut self) {
+        self.inspector.console.clear();
+        let mut state = self.pipe.lock();
+        if state.closed {
+            return;
+        }
+        state.enqueue(Input::Task(Command::ClearConsole));
+        state.serial = state.serial.wrapping_add(1);
+        self.suppress_console = state.serial;
+        self.pipe.wake.notify_one();
     }
     fn leave(&mut self) {
         let mut state = self.pipe.lock();
@@ -1069,7 +1082,10 @@ impl Client {
         if out.context.is_some() {
             tab.context_reply = out.context;
         }
-        if let Some(inspector) = out.inspector {
+        if let Some(mut inspector) = out.inspector {
+            if self.ack < self.suppress_console {
+                inspector.console.clear();
+            }
             self.inspector = inspector;
             tab.needs_repaint = true;
         }
@@ -1372,11 +1388,17 @@ impl Renderer {
                 }
             }
             match command {
-                Input::Task(task) => match task.run(tab, &mut self.store, &mut self.fonts) {
-                    TabAction::OpenNewTab(url) => opened.push_back((url, true)),
-                    TabAction::TitleOrUrlChanged => report = true,
-                    _ => {}
-                },
+                Input::Task(task) => {
+                    let cleared_console = matches!(task, Command::ClearConsole);
+                    match task.run(tab, &mut self.store, &mut self.fonts) {
+                        TabAction::OpenNewTab(url) => opened.push_back((url, true)),
+                        TabAction::TitleOrUrlChanged => report = true,
+                        _ => {}
+                    }
+                    if cleared_console {
+                        report = true;
+                    }
+                }
                 Input::Move(rect, x, y, m) => {
                     let (icon, hit) = tab.handle_mouse_move_with_hit(rect, x, y, m, &mut self.fonts);
                     pointer = Some(Cursor { x, y, icon, hit });
@@ -1777,6 +1799,7 @@ impl Tab {
             ack: 0,
             last_tick: Instant::now(),
             suppress_fullscreen: 0,
+            suppress_console: 0,
             opened: VecDeque::new(),
         }));
         if started {

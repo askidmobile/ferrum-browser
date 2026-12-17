@@ -20,85 +20,6 @@ fn item_center_y(rect: Rect, font_size: f32) -> f32 {
     rect.y + rect.height * 0.5 + font_size * 0.36
 }
 
-fn console_lines<'a>(fonts: &mut FontSystem, text: &'a str, max_width: f32) -> Vec<&'a str> {
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let line = line.trim_end_matches('\r');
-        let stops = fonts.char_x_positions(line, FONT_MONO, 12., 400, false, 0.);
-        let monotonic = stops.windows(2).all(|w| w[1] >= w[0]);
-        let mut char_byte_to_idx = Vec::with_capacity(line.len() + 1);
-        let mut ci = 0usize;
-        for (offset, ch) in line.char_indices() {
-            while char_byte_to_idx.len() <= offset {
-                char_byte_to_idx.push(ci);
-            }
-            ci += 1;
-            let _ = ch;
-        }
-        while char_byte_to_idx.len() <= line.len() {
-            char_byte_to_idx.push(ci);
-        }
-        let mut start = 0;
-        let mut origin = 0.;
-        let mut word = None;
-        let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(line).collect();
-        for pair in bounds.windows(2) {
-            let offset = pair[0];
-            let next_off = pair[1];
-            let start_ci = char_byte_to_idx[offset];
-            let end_ci = char_byte_to_idx[next_off];
-            let (seg_w, cur_end) = if monotonic {
-                let Some(&end) = stops.get(end_ci) else { break };
-                (end - origin, end)
-            } else {
-                let w = fonts.measure_text(&line[start..next_off], FONT_MONO, 12., 400, false, 0.);
-                (w, w)
-            };
-            if seg_w > max_width && offset > start {
-                let (next, x) = word
-                    .take()
-                    .filter(|&(at, pen)| {
-                        if at <= start {
-                            return false;
-                        }
-                        if monotonic {
-                            cur_end - pen <= max_width
-                        } else {
-                            fonts.measure_text(&line[at..next_off], FONT_MONO, 12., 400, false, 0.)
-                                <= max_width
-                        }
-                    })
-                    .unwrap_or((offset, if monotonic { stops[start_ci] } else { 0. }));
-                lines.push(&line[start..next]);
-                start = next;
-                origin = x;
-            }
-            if line[offset..next_off].chars().all(char::is_whitespace) {
-                word = Some((next_off, cur_end));
-            }
-        }
-        lines.push(&line[start..]);
-    }
-    lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn multiline_console_messages_and_long_unbroken_names_remain_readable() {
-        let mut fonts = FontSystem::new();
-        let text = "Ошибка: тест с пробелами\nverylongidentifier😀suffix";
-        let lines = console_lines(&mut fonts, text, 94.);
-        assert_eq!(lines.concat(), text.replace('\n', ""));
-        assert!(lines.len() >= 4);
-        for line in lines {
-            assert!(fonts.measure_text(line, FONT_MONO, 12., 400, false, 0.) <= 95., "{line}");
-        }
-    }
-}
-
 /// Активная вкладка: трапеция с более широким низом, скошенным левым краем
 /// и скруглёнными верхними углами. Нижняя кромка сливается с панелью навигации.
 fn fill_active_tab(painter: &mut Painter, tr: Rect, color: [u8; 4]) {
@@ -388,6 +309,17 @@ fn hovered_control(
             (920u64, s.tooltip_find_prev, layout.find_prev_btn),
             (921, s.tooltip_find_next, layout.find_next_btn),
             (922, s.tooltip_find_close, layout.find_close_btn),
+        ] {
+            if let Some(hit) = check(id, label, r) {
+                return Some(hit);
+            }
+        }
+    }
+    if state.show_devtools && state.devtools_tab == DevToolsTab::Console {
+        for (id, label, r) in [
+            (925u64, s.devtools_console_copy, layout.devtools_console_copy_btn),
+            (926, s.devtools_console_copy_all, layout.devtools_console_copy_all_btn),
+            (927, s.devtools_console_clear, layout.devtools_console_clear_btn),
         ] {
             if let Some(hit) = check(id, label, r) {
                 return Some(hit);
@@ -1373,12 +1305,13 @@ fn draw_text_input(
 fn paint_devtools_panel(
     painter: &mut Painter,
     fonts: &mut FontSystem,
-    layout: &ChromeLayout,
+    layout: &mut ChromeLayout,
     tab: &Tab,
     state: &ChromeRenderState<'_>,
     pal: &UiPalette,
 ) {
     let lang = state.storage.settings.language;
+    let dark = state.storage.settings.dark_mode;
     let s = lang.strings();
     let dr = layout.devtools_rect;
     painter.fill_rect(dr.x, dr.y, dr.width, dr.height, pal.panel_bg);
@@ -1417,11 +1350,11 @@ fn paint_devtools_panel(
 
     let body_y = dr.y + 38.0;
     let body_h = (dr.height - 44.0).max(40.0);
-    painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
 
     let info = tab.inspector(state.devtools_tab);
     match state.devtools_tab {
         DevToolsTab::Elements => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
             let mut y = body_y + 14.0;
             for (depth, element, text) in &info.rows {
                 if y > body_y + body_h - 110.0 {
@@ -1476,43 +1409,29 @@ fn paint_devtools_panel(
                     );
                 }
             }
+            painter.pop_clip();
         }
         DevToolsTab::Console => {
-            let log_area_bottom = layout.devtools_repl_rect.y - 8.0;
-            let mut y = body_y + 14.0;
-            if !info.console.is_empty() {
-                let max_rows = ((log_area_bottom - body_y) / 17.0).floor().max(1.0) as usize;
-                let mut rows = Vec::with_capacity(max_rows);
-                for entry in info.console.iter().rev() {
-                    let col = match entry.level {
-                        LogLevel::Error => pal.danger,
-                        LogLevel::Warn => pal.warning,
-                        LogLevel::Info => pal.link,
-                        LogLevel::Log => pal.text,
-                    };
-                    let lines = console_lines(fonts, &entry.text, (dr.width - 22.).max(1.));
-                    rows.extend(lines.into_iter().rev().take(max_rows - rows.len()).map(|s| (s, col)));
-                    if rows.len() == max_rows {
-                        break;
-                    }
-                }
-                for (line, col) in rows.into_iter().rev() {
-                    painter.draw_text(
-                        fonts,
-                        dr.x + 10.0,
-                        y,
-                        line,
-                        FONT_MONO,
-                        12.0,
-                        400,
-                        false,
-                        0.0,
-                        col,
-                    );
-                    y += 17.0;
-                }
-            }
-            painter.pop_clip();
+            let mut toolbar_btns = console::ConsoleToolbarRects::default();
+            console::paint(
+                painter,
+                fonts,
+                layout.devtools_console_toolbar,
+                layout.devtools_console_rect,
+                layout.devtools_console_scrollbar_track,
+                &mut toolbar_btns,
+                &mut layout.devtools_console_scrollbar_thumb,
+                state.console_view,
+                &info.console,
+                state.mouse_pos,
+                dark,
+                pal,
+                lang,
+                state.focus == ActiveFocus::ConsoleOutput,
+            );
+            layout.devtools_console_copy_btn = toolbar_btns.copy_btn;
+            layout.devtools_console_copy_all_btn = toolbar_btns.copy_all_btn;
+            layout.devtools_console_clear_btn = toolbar_btns.clear_btn;
 
             let rr = layout.devtools_repl_rect;
             let repl_focused = state.focus == ActiveFocus::ConsoleRepl;
@@ -1562,13 +1481,12 @@ fn paint_devtools_panel(
                 s.devtools_repl_placeholder,
                 pal,
             );
-            return;
         }
         DevToolsTab::Network => {
+            painter.push_clip(dr.x + 8.0, body_y, dr.width - 16.0, body_h);
             let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
             network::paint(painter, fonts, body, &info.network, state.mouse_pos, pal, lang);
+            painter.pop_clip();
         }
     }
-
-    painter.pop_clip();
 }

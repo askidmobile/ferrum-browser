@@ -617,6 +617,11 @@ define_strings! {
     /// Template `{tag}`: computed CSS section header in Elements inspector.
     devtools_computed_css,
     devtools_repl_placeholder,
+    devtools_console_copy,
+    devtools_console_copy_all,
+    devtools_console_select_all,
+    devtools_console_clear,
+    devtools_console_empty,
     net_col_status,
     net_col_resource,
     net_col_size,

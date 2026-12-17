@@ -185,6 +185,18 @@ impl Inspector {
         info
     }
 }
+fn clear_console_tree(tab: &mut Tab, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    if let Some(js) = &mut tab.js {
+        js.console.clear();
+    }
+    for child in tab.frames.child_tabs_mut() {
+        clear_console_tree(child, depth + 1);
+    }
+}
+
 impl Tab {
     pub(crate) fn inspector(&self, panel: DevToolsTab) -> Cow<'_, Inspector> {
         if let Some(worker) = &self.worker {
@@ -192,5 +204,14 @@ impl Tab {
         } else {
             Cow::Owned(Inspector::collect(self, panel))
         }
+    }
+
+    pub(crate) fn clear_console(&mut self) {
+        if let Some(worker) = &mut self.worker {
+            worker.clear_console();
+            return;
+        }
+        clear_console_tree(self, 0);
+        self.needs_repaint = true;
     }
 }
