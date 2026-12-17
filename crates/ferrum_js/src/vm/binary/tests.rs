@@ -1034,15 +1034,18 @@ fn measure_ab_ba(
         run_old();
         run_new();
     }
-    // Calibrate iterations per sample so each sample takes ~1-3 ms (avoiding timer floor).
+    // Calibrate iterations per sample using BOTH old and new so huge O(N)->O(1)
+    // speedups (e.g. unrepresentable search misses at n=1M) never pick an iteration
+    // count that takes minutes on the old reference path.
     let mut iters = 1usize;
     loop {
         let t0 = Instant::now();
         for _ in 0..iters {
+            run_old();
             run_new();
         }
         let dt = t0.elapsed();
-        if dt >= Duration::from_millis(2) || iters >= 1_000_000 {
+        if dt >= Duration::from_millis(3) || iters >= 262_144 {
             break;
         }
         iters *= 2;
