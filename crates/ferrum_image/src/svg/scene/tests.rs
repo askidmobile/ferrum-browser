@@ -439,3 +439,57 @@ fn standalone_svg_style_selector_list_max_specificity_opacity_and_gradient_stop(
     assert_eq!(img.get_pixel(15, 5), [0x00, 0xFF, 0x00, 128]);
     assert_eq!(img.get_pixel(25, 5), [0xFF, 0x00, 0xAA, 255]);
 }
+
+#[test]
+fn standalone_svg_style_hardening_nth_overflow_many_siblings_and_amplification() {
+    // 1. Extreme :nth-child / :nth-of-type offsets must not overflow i32 or panic.
+    let img = icon(
+        r##"<svg viewBox="0 0 20 10" width="20" height="10">
+            <style>
+                rect:nth-child(-n-2147483646) { fill: #FF0000; }
+                rect:nth-child(-1n-2147483648) { fill: #00FF00; }
+                rect:nth-of-type(1n+2147483647) { fill: #0000FF; }
+                rect:nth-of-type(1) { fill: #123456; }
+                rect:nth-of-type(2) { fill: #654321; }
+            </style>
+            <rect x="0" y="0" width="10" height="10"/>
+            <rect x="10" y="0" width="10" height="10"/>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x12, 0x34, 0x56, 255]);
+    assert_eq!(img.get_pixel(15, 5), [0x65, 0x43, 0x21, 255]);
+
+    // 2. 32,000 sibling <rect/> elements with :nth-child(odd) stay linear (O(N)), not quadratic.
+    let mut many = String::with_capacity(32_000 * 10 + 128);
+    many.push_str(
+        r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>rect:nth-child(odd){fill:#00FF00}</style>"##,
+    );
+    for _ in 0..32_000 {
+        many.push_str("<rect/>");
+    }
+    many.push_str("</svg>");
+    let start = std::time::Instant::now();
+    assert!(decode_svg(many.as_bytes()).is_ok());
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "32,000 sibling :nth-child(odd) took too long: {:?}",
+        start.elapsed()
+    );
+
+    // 3. Large stylesheet value matching many elements is bounded by MAX_CASCADED_BYTES.
+    let mut amp = String::with_capacity(96 * 1024);
+    amp.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>rect{font-family:""##);
+    for _ in 0..(64 * 1024) {
+        amp.push('a');
+    }
+    amp.push_str(r##"";fill:#112233}</style>"##);
+    for _ in 0..2_000 {
+        amp.push_str("<rect/>");
+    }
+    amp.push_str("</svg>");
+    let err = decode_svg(amp.as_bytes()).expect_err("style amplification must hit byte budget");
+    assert!(
+        err.contains("SVG style byte limit exceeded"),
+        "unexpected amplification error: {err}"
+    );
+}

@@ -11,12 +11,14 @@ use ferrum_css::{
     parser::matches_media_query,
     selector::{AttrMatcher, AttrOp, Combinator, ComplexSelector, CompoundSelector, PseudoClass},
 };
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_STYLE_BYTES: usize = 1 << 20;
 const MAX_STYLE_RULES: usize = 16_384;
 const MAX_MATCH_WORK: usize = 2_000_000;
 const MAX_SVG_ATTRS: usize = 262_144;
+const MAX_CASCADED_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct StyleBlock {
     pub(super) media: Option<String>,
@@ -158,6 +160,85 @@ struct IndexedRule {
     declarations: Vec<OrderedDecl>,
 }
 
+/// Precomputed 1-based sibling indices (O(N) build, O(1) lookup) to avoid quadratic
+/// sibling scans when matching `:nth-child`, `:nth-of-type`, and related selectors.
+struct SiblingIndex {
+    child_from_start: Vec<i32>,
+    child_from_end: Vec<i32>,
+    type_from_start: Vec<i32>,
+    type_from_end: Vec<i32>,
+}
+
+impl SiblingIndex {
+    fn build(nodes: &[Element], parents: &[Option<usize>]) -> Self {
+        let n = nodes.len();
+        let mut child_from_start = vec![0i32; n];
+        let mut child_from_end = vec![0i32; n];
+        let mut type_from_start = vec![0i32; n];
+        let mut type_from_end = vec![0i32; n];
+        let mut parent_elem_totals = vec![0i32; n];
+        let mut parent_type_totals: HashMap<(usize, &str), i32> = HashMap::new();
+
+        for id in 0..n {
+            if nodes[id].name == "#text" {
+                continue;
+            }
+            if let Some(p) = parents[id] {
+                parent_elem_totals[p] += 1;
+                child_from_start[id] = parent_elem_totals[p];
+                let entry = parent_type_totals
+                    .entry((p, nodes[id].name.as_str()))
+                    .or_insert(0);
+                *entry += 1;
+                type_from_start[id] = *entry;
+            }
+        }
+
+        for id in 0..n {
+            if nodes[id].name == "#text" {
+                continue;
+            }
+            if let Some(p) = parents[id] {
+                child_from_end[id] = parent_elem_totals[p] - child_from_start[id] + 1;
+                let total_type = parent_type_totals[&(p, nodes[id].name.as_str())];
+                type_from_end[id] = total_type - type_from_start[id] + 1;
+            }
+        }
+
+        Self {
+            child_from_start,
+            child_from_end,
+            type_from_start,
+            type_from_end,
+        }
+    }
+}
+
+fn selector_needs_sibling_index(sel: &ComplexSelector) -> bool {
+    sel.parts
+        .iter()
+        .any(|p| p.pseudos.iter().any(pseudo_needs_sibling_index))
+}
+
+fn pseudo_needs_sibling_index(pseudo: &PseudoClass) -> bool {
+    match pseudo {
+        PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType
+        | PseudoClass::NthChild(_, _)
+        | PseudoClass::NthLastChild(_, _)
+        | PseudoClass::NthOfType(_, _)
+        | PseudoClass::NthLastOfType(_, _) => true,
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+            list.iter().any(selector_needs_sibling_index)
+        }
+        _ => false,
+    }
+}
+
 /// Resolves inline `style="..."` declarations onto `attrs` in cascade order
 /// (respecting `!important` and overriding conflicting XML presentation attributes).
 pub(super) fn apply_inline_only(attrs: &mut Attrs) {
@@ -167,7 +248,7 @@ pub(super) fn apply_inline_only(attrs: &mut Attrs) {
     else {
         return;
     };
-    let mut winners: HashMap<String, (CascadeKey, String)> = HashMap::new();
+    let mut winners: HashMap<Cow<'_, str>, (CascadeKey, Cow<'_, str>)> = HashMap::new();
     for (idx, decl) in ferrum_css::parse_declarations(&inline).into_iter().enumerate() {
         if is_protected_attr(&decl.property) {
             continue;
@@ -178,10 +259,20 @@ pub(super) fn apply_inline_only(attrs: &mut Attrs) {
             specificity: Specificity::default(),
             order: idx,
         };
-        insert_winner(&mut winners, decl.property, key, decl.value);
+        insert_winner(
+            &mut winners,
+            Cow::Owned(decl.property),
+            key,
+            Cow::Owned(decl.value),
+        );
     }
     if !winners.is_empty() {
-        commit_winners(attrs, winners);
+        let mut entries: Vec<(String, String)> = winners
+            .into_iter()
+            .map(|(prop, (_, val))| (prop.into_owned(), val.into_owned()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        commit_entries(attrs, entries);
     }
 }
 
@@ -195,18 +286,7 @@ pub(super) fn apply_stylesheets_and_inline(
     attr_count: &mut usize,
 ) -> Result<(), String> {
     if blocks.is_empty() {
-        for node in nodes.iter_mut() {
-            if node.name == "#text" || node.name == "style" {
-                continue;
-            }
-            let before = node.attrs.len();
-            apply_inline_only(&mut node.attrs);
-            *attr_count = attr_count.saturating_sub(before) + node.attrs.len();
-            if *attr_count > MAX_SVG_ATTRS {
-                return Err("too many SVG attributes".into());
-            }
-        }
-        return Ok(());
+        return apply_inline_all(nodes, attr_count);
     }
 
     let viewport = root_viewport(&nodes[0]);
@@ -266,19 +346,13 @@ pub(super) fn apply_stylesheets_and_inline(
     }
 
     if rules.is_empty() {
-        for node in nodes.iter_mut() {
-            if node.name == "#text" || node.name == "style" {
-                continue;
-            }
-            let before = node.attrs.len();
-            apply_inline_only(&mut node.attrs);
-            *attr_count = attr_count.saturating_sub(before) + node.attrs.len();
-            if *attr_count > MAX_SVG_ATTRS {
-                return Err("too many SVG attributes".into());
-            }
-        }
-        return Ok(());
+        return apply_inline_all(nodes, attr_count);
     }
+
+    let siblings = rules
+        .iter()
+        .any(|r| r.selectors.iter().any(selector_needs_sibling_index))
+        .then(|| SiblingIndex::build(nodes, parents));
 
     // Bucket selectors by their rightmost compound key so large SVGs don't scan every rule.
     let mut by_id: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
@@ -302,9 +376,14 @@ pub(super) fn apply_stylesheets_and_inline(
     }
 
     // Match against the raw XML tree first so CSS mutations never affect attribute selectors.
+    // Rule strings are borrowed during matching and checked against MAX_CASCADED_BYTES before
+    // cloning, preventing memory amplification from large values matching thousands of nodes.
     let mut work = MAX_MATCH_WORK;
-    let mut updates: Vec<(usize, HashMap<String, (CascadeKey, String)>)> = Vec::new();
+    let mut cascaded_bytes = 0usize;
+    let mut projected_attrs = *attr_count;
+    let mut updates: Vec<(usize, Vec<(String, String)>)> = Vec::new();
     let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut seen_classes: HashSet<&str> = HashSet::new();
 
     for id in 0..nodes.len() {
         let el = &nodes[id];
@@ -318,8 +397,11 @@ pub(super) fn apply_stylesheets_and_inline(
             candidates.extend_from_slice(list);
         }
         if let Some(class_attr) = get_attr(&el.attrs, "class") {
+            seen_classes.clear();
             for cls in class_attr.split_ascii_whitespace() {
-                if let Some(list) = by_class.get(cls) {
+                if seen_classes.insert(cls)
+                    && let Some(list) = by_class.get(cls)
+                {
                     candidates.extend_from_slice(list);
                 }
             }
@@ -329,7 +411,7 @@ pub(super) fn apply_stylesheets_and_inline(
         }
         candidates.extend_from_slice(&universal);
 
-        let mut winners: HashMap<String, (CascadeKey, String)> = HashMap::new();
+        let mut winners: HashMap<Cow<'_, str>, (CascadeKey, Cow<'_, str>)> = HashMap::new();
 
         for &(rule_idx, sel_idx) in &candidates {
             if work == 0 {
@@ -337,7 +419,15 @@ pub(super) fn apply_stylesheets_and_inline(
             }
             let rule = &rules[rule_idx];
             let sel = &rule.selectors[sel_idx];
-            if matches_complex(nodes, parents, prev_sib, id, sel, &mut work) {
+            if matches_complex(
+                nodes,
+                parents,
+                prev_sib,
+                siblings.as_ref(),
+                id,
+                sel,
+                &mut work,
+            ) {
                 for decl in &rule.declarations {
                     let key = CascadeKey {
                         important: decl.important,
@@ -345,7 +435,12 @@ pub(super) fn apply_stylesheets_and_inline(
                         specificity: sel.specificity,
                         order: decl.order,
                     };
-                    insert_winner(&mut winners, decl.property.clone(), key, decl.value.clone());
+                    insert_winner(
+                        &mut winners,
+                        Cow::Borrowed(decl.property.as_str()),
+                        key,
+                        Cow::Borrowed(decl.value.as_str()),
+                    );
                 }
             }
         }
@@ -361,19 +456,48 @@ pub(super) fn apply_stylesheets_and_inline(
                     specificity: Specificity::default(),
                     order: idx,
                 };
-                insert_winner(&mut winners, decl.property, key, decl.value);
+                insert_winner(
+                    &mut winners,
+                    Cow::Owned(decl.property),
+                    key,
+                    Cow::Owned(decl.value),
+                );
             }
         }
 
         if !winners.is_empty() {
-            updates.push((id, winners));
+            let replaced = el
+                .attrs
+                .iter()
+                .filter(|(k, _)| winners.contains_key(k.to_ascii_lowercase().as_str()))
+                .count();
+            projected_attrs = projected_attrs.saturating_sub(replaced) + winners.len();
+            if projected_attrs > MAX_SVG_ATTRS {
+                return Err("too many SVG attributes".into());
+            }
+
+            let bytes_needed: usize = winners
+                .iter()
+                .map(|(prop, (_, val))| prop.len().saturating_add(val.len()))
+                .sum();
+            cascaded_bytes = cascaded_bytes.saturating_add(bytes_needed);
+            if cascaded_bytes > MAX_CASCADED_BYTES {
+                return Err("SVG style byte limit exceeded".into());
+            }
+
+            let mut entries: Vec<(String, String)> = Vec::with_capacity(winners.len());
+            for (prop, (_, val)) in winners {
+                entries.push((prop.into_owned(), val.into_owned()));
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            updates.push((id, entries));
         }
     }
 
-    for (id, winners) in updates {
+    for (id, entries) in updates {
         let attrs = &mut nodes[id].attrs;
         let before = attrs.len();
-        commit_winners(attrs, winners);
+        commit_entries(attrs, entries);
         *attr_count = attr_count.saturating_sub(before) + attrs.len();
         if *attr_count > MAX_SVG_ATTRS {
             return Err("too many SVG attributes".into());
@@ -383,11 +507,26 @@ pub(super) fn apply_stylesheets_and_inline(
     Ok(())
 }
 
-fn insert_winner(
-    winners: &mut HashMap<String, (CascadeKey, String)>,
-    property: String,
+fn apply_inline_all(nodes: &mut [Element], attr_count: &mut usize) -> Result<(), String> {
+    for node in nodes.iter_mut() {
+        if node.name == "#text" || node.name == "style" {
+            continue;
+        }
+        let before = node.attrs.len();
+        apply_inline_only(&mut node.attrs);
+        *attr_count = attr_count.saturating_sub(before) + node.attrs.len();
+        if *attr_count > MAX_SVG_ATTRS {
+            return Err("too many SVG attributes".into());
+        }
+    }
+    Ok(())
+}
+
+fn insert_winner<'a>(
+    winners: &mut HashMap<Cow<'a, str>, (CascadeKey, Cow<'a, str>)>,
+    property: Cow<'a, str>,
     key: CascadeKey,
-    value: String,
+    value: Cow<'a, str>,
 ) {
     match winners.get_mut(&property) {
         Some((existing_key, existing_val)) => {
@@ -402,16 +541,8 @@ fn insert_winner(
     }
 }
 
-fn commit_winners(attrs: &mut Attrs, winners: HashMap<String, (CascadeKey, String)>) {
-    attrs.retain(|(k, _)| {
-        let lower = k.to_ascii_lowercase();
-        !winners.contains_key(&lower)
-    });
-    let mut entries: Vec<(String, String)> = winners
-        .into_iter()
-        .map(|(prop, (_, val))| (prop, val))
-        .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+fn commit_entries(attrs: &mut Attrs, entries: Vec<(String, String)>) {
+    attrs.retain(|(k, _)| !entries.iter().any(|(prop, _)| k.eq_ignore_ascii_case(prop)));
     attrs.extend(entries);
 }
 
@@ -432,6 +563,7 @@ fn matches_complex(
     nodes: &[Element],
     parents: &[Option<usize>],
     prev_sib: &[Option<usize>],
+    siblings: Option<&SiblingIndex>,
     id: usize,
     sel: &ComplexSelector,
     work: &mut usize,
@@ -443,6 +575,7 @@ fn matches_complex(
         nodes,
         parents,
         prev_sib,
+        siblings,
         id,
         &sel.parts,
         &sel.combinators,
@@ -457,6 +590,7 @@ fn matches_from(
     nodes: &[Element],
     parents: &[Option<usize>],
     prev_sib: &[Option<usize>],
+    siblings: Option<&SiblingIndex>,
     id: usize,
     parts: &[CompoundSelector],
     combinators: &[Combinator],
@@ -467,7 +601,16 @@ fn matches_from(
     if depth > 128 || *work == 0 {
         return false;
     }
-    if !matches_compound(nodes, parents, prev_sib, id, &parts[idx], depth, work) {
+    if !matches_compound(
+        nodes,
+        parents,
+        prev_sib,
+        siblings,
+        id,
+        &parts[idx],
+        depth,
+        work,
+    ) {
         return false;
     }
     if idx == 0 {
@@ -475,7 +618,18 @@ fn matches_from(
     }
     match combinators[idx - 1] {
         Combinator::Child => parents[id].is_some_and(|p| {
-            matches_from(nodes, parents, prev_sib, p, parts, combinators, idx - 1, depth + 1, work)
+            matches_from(
+                nodes,
+                parents,
+                prev_sib,
+                siblings,
+                p,
+                parts,
+                combinators,
+                idx - 1,
+                depth + 1,
+                work,
+            )
         }),
         Combinator::Descendant => {
             let mut anc = parents[id];
@@ -483,7 +637,18 @@ fn matches_from(
                 if *work == 0 {
                     return false;
                 }
-                if matches_from(nodes, parents, prev_sib, p, parts, combinators, idx - 1, depth + 1, work) {
+                if matches_from(
+                    nodes,
+                    parents,
+                    prev_sib,
+                    siblings,
+                    p,
+                    parts,
+                    combinators,
+                    idx - 1,
+                    depth + 1,
+                    work,
+                ) {
                     return true;
                 }
                 anc = parents[p];
@@ -491,7 +656,18 @@ fn matches_from(
             false
         }
         Combinator::NextSibling => prev_sib[id].is_some_and(|s| {
-            matches_from(nodes, parents, prev_sib, s, parts, combinators, idx - 1, depth + 1, work)
+            matches_from(
+                nodes,
+                parents,
+                prev_sib,
+                siblings,
+                s,
+                parts,
+                combinators,
+                idx - 1,
+                depth + 1,
+                work,
+            )
         }),
         Combinator::SubsequentSibling => {
             let mut sib = prev_sib[id];
@@ -499,7 +675,18 @@ fn matches_from(
                 if *work == 0 {
                     return false;
                 }
-                if matches_from(nodes, parents, prev_sib, s, parts, combinators, idx - 1, depth + 1, work) {
+                if matches_from(
+                    nodes,
+                    parents,
+                    prev_sib,
+                    siblings,
+                    s,
+                    parts,
+                    combinators,
+                    idx - 1,
+                    depth + 1,
+                    work,
+                ) {
                     return true;
                 }
                 sib = prev_sib[s];
@@ -509,10 +696,12 @@ fn matches_from(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn matches_compound(
     nodes: &[Element],
     parents: &[Option<usize>],
     prev_sib: &[Option<usize>],
+    siblings: Option<&SiblingIndex>,
     id: usize,
     comp: &CompoundSelector,
     depth: usize,
@@ -552,7 +741,16 @@ fn matches_compound(
         }
     }
     for pseudo in &comp.pseudos {
-        if !matches_pseudo(nodes, parents, prev_sib, id, pseudo, depth, work) {
+        if !matches_pseudo(
+            nodes,
+            parents,
+            prev_sib,
+            siblings,
+            id,
+            pseudo,
+            depth,
+            work,
+        ) {
             return false;
         }
     }
@@ -609,65 +807,24 @@ fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher) -> bool {
     }
 }
 
-fn next_elem_sibling(nodes: &[Element], parents: &[Option<usize>], id: usize) -> Option<usize> {
-    let parent = parents[id]?;
-    let end = nodes[parent].end;
-    let mut next = nodes[id].end;
-    while next < end {
-        if nodes[next].name != "#text" {
-            return Some(next);
-        }
-        next = nodes[next].end;
-    }
-    None
-}
-
 fn nth_matches(a: i32, b: i32, index_1based: i32) -> bool {
+    let a = i64::from(a);
+    let b = i64::from(b);
+    let pos = i64::from(index_1based);
     if a == 0 {
-        index_1based == b
+        pos == b
     } else {
-        let diff = index_1based - b;
+        let diff = pos - b;
         diff % a == 0 && diff / a >= 0
     }
 }
 
-fn sibling_index(
-    nodes: &[Element],
-    parents: &[Option<usize>],
-    id: usize,
-    same_type: bool,
-    from_end: bool,
-) -> Option<i32> {
-    let parent = parents[id]?;
-    let target_name = nodes[id].name.as_str();
-    let end = nodes[parent].end;
-    let mut cur = parent + 1;
-    let mut before = 0i32;
-    let mut after = 0i32;
-    let mut seen_self = false;
-    while cur < end {
-        let node = &nodes[cur];
-        if node.name != "#text" && (!same_type || node.name == target_name) {
-            if cur == id {
-                seen_self = true;
-            } else if seen_self {
-                after += 1;
-            } else {
-                before += 1;
-            }
-        }
-        cur = node.end;
-    }
-    if !seen_self {
-        return None;
-    }
-    Some(if from_end { after + 1 } else { before + 1 })
-}
-
+#[allow(clippy::too_many_arguments)]
 fn matches_pseudo(
     nodes: &[Element],
     parents: &[Option<usize>],
     prev_sib: &[Option<usize>],
+    siblings: Option<&SiblingIndex>,
     id: usize,
     pseudo: &PseudoClass,
     depth: usize,
@@ -678,37 +835,40 @@ fn matches_pseudo(
     }
     match pseudo {
         PseudoClass::Root => id == 0,
-        PseudoClass::FirstChild => parents[id].is_some() && prev_sib[id].is_none(),
-        PseudoClass::LastChild => {
-            parents[id].is_some() && next_elem_sibling(nodes, parents, id).is_none()
-        }
+        PseudoClass::FirstChild => siblings.is_some_and(|s| s.child_from_start[id] == 1),
+        PseudoClass::LastChild => siblings.is_some_and(|s| s.child_from_end[id] == 1),
         PseudoClass::OnlyChild => {
-            parents[id].is_some()
-                && prev_sib[id].is_none()
-                && next_elem_sibling(nodes, parents, id).is_none()
+            siblings.is_some_and(|s| s.child_from_start[id] == 1 && s.child_from_end[id] == 1)
         }
-        PseudoClass::FirstOfType => sibling_index(nodes, parents, id, true, false) == Some(1),
-        PseudoClass::LastOfType => sibling_index(nodes, parents, id, true, true) == Some(1),
+        PseudoClass::FirstOfType => siblings.is_some_and(|s| s.type_from_start[id] == 1),
+        PseudoClass::LastOfType => siblings.is_some_and(|s| s.type_from_end[id] == 1),
         PseudoClass::OnlyOfType => {
-            sibling_index(nodes, parents, id, true, false) == Some(1)
-                && sibling_index(nodes, parents, id, true, true) == Some(1)
+            siblings.is_some_and(|s| s.type_from_start[id] == 1 && s.type_from_end[id] == 1)
         }
-        PseudoClass::NthChild(a, b) => {
-            sibling_index(nodes, parents, id, false, false).is_some_and(|n| nth_matches(*a, *b, n))
-        }
-        PseudoClass::NthLastChild(a, b) => {
-            sibling_index(nodes, parents, id, false, true).is_some_and(|n| nth_matches(*a, *b, n))
-        }
-        PseudoClass::NthOfType(a, b) => {
-            sibling_index(nodes, parents, id, true, false).is_some_and(|n| nth_matches(*a, *b, n))
-        }
-        PseudoClass::NthLastOfType(a, b) => {
-            sibling_index(nodes, parents, id, true, true).is_some_and(|n| nth_matches(*a, *b, n))
-        }
+        PseudoClass::NthChild(a, b) => siblings.is_some_and(|s| {
+            let idx = s.child_from_start[id];
+            idx > 0 && nth_matches(*a, *b, idx)
+        }),
+        PseudoClass::NthLastChild(a, b) => siblings.is_some_and(|s| {
+            let idx = s.child_from_end[id];
+            idx > 0 && nth_matches(*a, *b, idx)
+        }),
+        PseudoClass::NthOfType(a, b) => siblings.is_some_and(|s| {
+            let idx = s.type_from_start[id];
+            idx > 0 && nth_matches(*a, *b, idx)
+        }),
+        PseudoClass::NthLastOfType(a, b) => siblings.is_some_and(|s| {
+            let idx = s.type_from_end[id];
+            idx > 0 && nth_matches(*a, *b, idx)
+        }),
         PseudoClass::Empty => {
             let mut cur = id + 1;
             let end = nodes[id].end;
             while cur < end {
+                if *work == 0 {
+                    return false;
+                }
+                *work -= 1;
                 if nodes[cur].name != "#text" || !nodes[cur].text.is_empty() {
                     return false;
                 }
@@ -718,10 +878,10 @@ fn matches_pseudo(
         }
         PseudoClass::Not(list) => !list
             .iter()
-            .any(|s| matches_complex(nodes, parents, prev_sib, id, s, work)),
+            .any(|s| matches_complex(nodes, parents, prev_sib, siblings, id, s, work)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => list
             .iter()
-            .any(|s| matches_complex(nodes, parents, prev_sib, id, s, work)),
+            .any(|s| matches_complex(nodes, parents, prev_sib, siblings, id, s, work)),
         _ => false,
     }
 }
