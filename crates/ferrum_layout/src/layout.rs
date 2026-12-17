@@ -3515,6 +3515,7 @@ fn layout_inline_atoms(
         height: f32,
         area: (f32, f32, f32),
         bidi_reordered: bool,
+        hard_break_after: bool,
     }
     let mut area = band(start_y, 1.);
     let mut lines = Vec::new();
@@ -3533,7 +3534,8 @@ fn layout_inline_atoms(
                        cur: &mut Vec<PlacedItem>,
                        pen_x: &mut f32,
                        pending_sp: &mut f32,
-                       metrics: &mut line_box::Metrics| {
+                       metrics: &mut line_box::Metrics,
+                       hard_break_after: bool| {
         let (ascent, height) = metrics.finish();
         lines.push(Line {
             items: std::mem::take(cur),
@@ -3542,6 +3544,7 @@ fn layout_inline_atoms(
             height,
             area: *area,
             bidi_reordered: false,
+            hard_break_after,
         });
         *area = band(area.0 + height, 1.);
         *pen_x = 0.0;
@@ -3569,6 +3572,7 @@ fn layout_inline_atoms(
                     &mut pen_x,
                     &mut pending_space,
                     &mut metrics,
+                    true,
                 );
                 had_break = true;
             }
@@ -3603,6 +3607,7 @@ fn layout_inline_atoms(
                         &mut pen_x,
                         &mut pending_space,
                         &mut metrics,
+                        false,
                     );
                 } else {
                     pen_x += sp;
@@ -3640,6 +3645,7 @@ fn layout_inline_atoms(
                         &mut pen_x,
                         &mut pending_space,
                         &mut metrics,
+                        false,
                     );
                 } else {
                     pen_x += sp;
@@ -3672,6 +3678,7 @@ fn layout_inline_atoms(
             height,
             area,
             bidi_reordered: false,
+            hard_break_after: false,
         });
     }
 
@@ -3800,73 +3807,155 @@ fn layout_inline_atoms(
         }
     };
 
-    // Apply UAX #9 L2 visual reordering across inline items on each line BEFORE
-    // resolving inline anchors (`ctx.inline_containers`, `ctx.static_positions`)
-    // so positioned descendants align with the visual placement of their owners.
-    let split_mixed_bidi_word = |text: &str, base_rtl: bool| -> Option<Vec<String>> {
-        if !text.chars().any(ferrum_render::text::is_rtl_char) {
-            return None;
-        }
-        let levels = ferrum_render::text::resolve_bidi_levels(text, Some(base_rtl));
-        if levels.len() <= 1 || !levels.windows(2).any(|w| w[0] != w[1]) {
-            return None;
-        }
-        let mut parts = Vec::new();
-        let mut start = 0usize;
-        let mut prev_lvl = levels[0];
-        for ((byte_idx, _), &lvl) in text.char_indices().zip(levels.iter()).skip(1) {
-            if lvl != prev_lvl {
-                parts.push(text[start..byte_idx].to_owned());
-                start = byte_idx;
-                prev_lvl = lvl;
-            }
-        }
-        if start < text.len() {
-            parts.push(text[start..].to_owned());
-        }
-        Some(parts)
-    };
+    // Resolve UAX #9 embedding levels across each bidi paragraph (spanning
+    // soft-wrapped lines, separated only by explicit `<br>` hard breaks), then
+    // apply UAX #9 L2 visual reordering per line BEFORE resolving inline anchors
+    // (`ctx.inline_containers`, `ctx.static_positions`) so positioned descendants
+    // align with the visual placement of their owners.
     let para_rtl = parent.style.direction_rtl;
-    for (li, line) in lines.iter_mut().enumerate() {
-        let has_rtl_word = line.items.iter().any(|p| {
-            matches!(&p.atom, InlineAtom::Word { text, .. } if text.chars().any(ferrum_render::text::is_rtl_char))
+    let para_level: u8 = if para_rtl { 1 } else { 0 };
+    let mut p_start = 0usize;
+    while p_start < lines.len() {
+        let mut p_end = p_start + 1;
+        while p_end < lines.len() && !lines[p_end - 1].hard_break_after {
+            p_end += 1;
+        }
+        let para_has_rtl = lines[p_start..p_end].iter().any(|line| {
+            line.items.iter().any(|p| match &p.atom {
+                InlineAtom::Word { text, .. } => text
+                    .chars()
+                    .any(|ch| ferrum_render::text::is_rtl_char(ch) || matches!(ch, '\u{0660}'..='\u{0669}')),
+                InlineAtom::AtomicBox(_) => classify_atom(&p.atom) == LineDir::R,
+                _ => false,
+            })
         });
-        if line.items.is_empty() || (!para_rtl && !has_rtl_word) {
+        if !para_rtl && !para_has_rtl {
+            p_start = p_end;
             continue;
         }
-        // Split any mixed-direction word (e.g. `abcאבג`) at UAX #9 level boundaries
-        // so its trailing RTL segment participates in line-level reordering with
-        // adjacent RTL words, remapping any inline anchors on this line.
-        if has_rtl_word
-            && line.items.iter().any(|p| {
-                matches!(&p.atom, InlineAtom::Word { text, .. } if split_mixed_bidi_word(text, para_rtl).is_some())
-            })
-        {
-            let mut cursor_x = 0.0f32;
-            let mut prev_old_end = 0.0f32;
-            let mut new_items = Vec::with_capacity(line.items.len() + 2);
-            let mut boundary_map = Vec::with_capacity(line.items.len() + 1);
-            for placed in std::mem::take(&mut line.items) {
-                boundary_map.push(new_items.len());
-                let gap = (placed.x_rel - prev_old_end).max(0.0);
-                cursor_x += gap;
-                let old_w = atom_width(&placed.atom);
-                prev_old_end = placed.x_rel + old_w;
-                if let InlineAtom::Word {
-                    text_node,
-                    style_node,
-                    style,
-                    text,
-                    ascent,
-                    line_h,
-                    leading_space,
-                    inline_bg,
-                    ..
-                } = placed.atom
-                {
-                    if let Some(parts) = split_mixed_bidi_word(&text, para_rtl) {
-                        for (pi, part) in parts.into_iter().enumerate() {
-                            let pw = ctx.fonts.measure_style(&part, &style);
+
+        // Build one logical character stream for the entire bidi paragraph so
+        // W1-W7 / N1-N2 / I1-I2 preserve directional context across soft wraps.
+        struct ItemSpan {
+            gap_before: Option<(f32, usize)>,
+            char_start: usize,
+            char_end: usize,
+        }
+        let mut para_text = String::new();
+        let mut char_pos = 0usize;
+        let mut line_spans: Vec<Vec<ItemSpan>> = Vec::with_capacity(p_end - p_start);
+        for li in p_start..p_end {
+            let line = &lines[li];
+            if li > p_start && line.items.first().is_some_and(|it| it.space_before) {
+                para_text.push(' ');
+                char_pos += 1;
+            }
+            let mut spans = Vec::with_capacity(line.items.len());
+            let mut prev_end = 0.0f32;
+            for (idx, placed) in line.items.iter().enumerate() {
+                let gap = (placed.x_rel - prev_end).max(0.0);
+                let gap_before = if idx > 0 && gap > 0.01 {
+                    let g_idx = char_pos;
+                    para_text.push(' ');
+                    char_pos += 1;
+                    Some((gap, g_idx))
+                } else {
+                    None
+                };
+                let char_start = char_pos;
+                match &placed.atom {
+                    InlineAtom::Word { text, .. } => {
+                        para_text.push_str(text);
+                        char_pos += text.chars().count();
+                    }
+                    _ => {
+                        let rep = match classify_atom(&placed.atom) {
+                            LineDir::L => 'A',
+                            LineDir::R => '\u{05D0}',
+                            LineDir::Num => '0',
+                            LineDir::Neutral => '\u{FFFC}',
+                        };
+                        para_text.push(rep);
+                        char_pos += 1;
+                    }
+                }
+                spans.push(ItemSpan {
+                    gap_before,
+                    char_start,
+                    char_end: char_pos,
+                });
+                prev_end = placed.x_rel + atom_width(&placed.atom);
+            }
+            line_spans.push(spans);
+        }
+
+        let para_levels = ferrum_render::text::resolve_bidi_levels(&para_text, Some(para_rtl));
+
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Item(usize),
+            Gap(f32),
+        }
+        for (offset, spans) in line_spans.into_iter().enumerate() {
+            let li = p_start + offset;
+            let line = &mut lines[li];
+            if line.items.is_empty() {
+                continue;
+            }
+            let needs_split = line.items.iter().zip(spans.iter()).any(|(p, sp)| {
+                matches!(&p.atom, InlineAtom::Word { .. })
+                    && sp.char_end.saturating_sub(sp.char_start) > 1
+                    && para_levels[sp.char_start..sp.char_end]
+                        .windows(2)
+                        .any(|w| w[0] != w[1])
+            });
+
+            let mut resolved_items: Vec<(Option<(f32, usize)>, u8)> =
+                Vec::with_capacity(line.items.len() + 2);
+            if needs_split {
+                let mut cursor_x = 0.0f32;
+                let mut prev_old_end = 0.0f32;
+                let mut new_items = Vec::with_capacity(line.items.len() + 2);
+                let mut boundary_map = Vec::with_capacity(line.items.len() + 1);
+                for (placed, sp) in std::mem::take(&mut line.items).into_iter().zip(spans) {
+                    boundary_map.push(new_items.len());
+                    let gap = (placed.x_rel - prev_old_end).max(0.0);
+                    cursor_x += gap;
+                    let old_w = atom_width(&placed.atom);
+                    prev_old_end = placed.x_rel + old_w;
+                    let item_lvls = &para_levels[sp.char_start..sp.char_end];
+                    let has_mixed_lvls =
+                        item_lvls.len() > 1 && item_lvls.windows(2).any(|w| w[0] != w[1]);
+                    if has_mixed_lvls
+                        && let InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style,
+                            text,
+                            ascent,
+                            line_h,
+                            leading_space,
+                            inline_bg,
+                            ..
+                        } = placed.atom
+                    {
+                        let mut parts: Vec<(&str, u8)> = Vec::new();
+                        let mut start_b = 0usize;
+                        let mut prev_lvl = item_lvls[0];
+                        for ((byte_idx, _), &lvl) in
+                            text.char_indices().zip(item_lvls.iter()).skip(1)
+                        {
+                            if lvl != prev_lvl {
+                                parts.push((&text[start_b..byte_idx], prev_lvl));
+                                start_b = byte_idx;
+                                prev_lvl = lvl;
+                            }
+                        }
+                        if start_b < text.len() {
+                            parts.push((&text[start_b..], prev_lvl));
+                        }
+                        for (pi, (part, lvl)) in parts.into_iter().enumerate() {
+                            let pw = ctx.fonts.measure_style(part, &style);
                             new_items.push(PlacedItem {
                                 x_rel: cursor_x,
                                 vertical: placed.vertical,
@@ -3874,7 +3963,7 @@ fn layout_inline_atoms(
                                     text_node,
                                     style_node,
                                     style: style.clone(),
-                                    text: part,
+                                    text: part.to_owned(),
                                     width: pw,
                                     ascent,
                                     line_h,
@@ -3884,161 +3973,93 @@ fn layout_inline_atoms(
                                 space_before: if pi == 0 { placed.space_before } else { false },
                                 rtl_level: false,
                             });
+                            resolved_items.push((if pi == 0 { sp.gap_before } else { None }, lvl));
                             cursor_x += pw;
                         }
-                        continue;
+                    } else {
+                        let lvl = item_lvls.first().copied().unwrap_or(para_level);
+                        new_items.push(PlacedItem { x_rel: cursor_x, ..placed });
+                        resolved_items.push((sp.gap_before, lvl));
+                        cursor_x += old_w;
                     }
-                    new_items.push(PlacedItem {
-                        x_rel: cursor_x,
-                        vertical: placed.vertical,
-                        atom: InlineAtom::Word {
-                            text_node,
-                            style_node,
-                            style,
-                            text,
-                            width: old_w,
-                            ascent,
-                            line_h,
-                            leading_space,
-                            inline_bg,
-                        },
-                        space_before: placed.space_before,
-                        rtl_level: false,
-                    });
-                    cursor_x += old_w;
-                } else {
-                    new_items.push(PlacedItem { x_rel: cursor_x, ..placed });
-                    cursor_x += old_w;
                 }
-            }
-            boundary_map.push(new_items.len());
-            line.items = new_items;
-            line.width = cursor_x;
-            for (_, a_line, a_item, _, _, _) in &mut anchors {
-                if *a_line == li {
-                    let idx = (*a_item).min(boundary_map.len() - 1);
-                    *a_item = boundary_map[idx];
-                }
-            }
-        }
-        let items_in_line = &mut line.items;
-        #[derive(Clone, Copy)]
-        enum Slot {
-            Item(usize),
-            Gap(f32),
-        }
-        let mut slots = Vec::with_capacity(items_in_line.len() * 2);
-        let mut dirs = Vec::with_capacity(items_in_line.len() * 2);
-        let mut prev_end = 0.0f32;
-        for (idx, placed) in items_in_line.iter().enumerate() {
-            let gap = (placed.x_rel - prev_end).max(0.0);
-            if gap > 0.01 {
-                slots.push(Slot::Gap(gap));
-                dirs.push(LineDir::Neutral);
-            }
-            slots.push(Slot::Item(idx));
-            dirs.push(classify_atom(&placed.atom));
-            prev_end = placed.x_rel + atom_width(&placed.atom);
-        }
-        let para_dir = if para_rtl { LineDir::R } else { LineDir::L };
-        // W7: numbers preceded by strong L (or start of LTR line) resolve to L.
-        let mut last_strong = para_dir;
-        for d in &mut dirs {
-            match *d {
-                LineDir::L | LineDir::R => last_strong = *d,
-                LineDir::Num if last_strong == LineDir::L => *d = LineDir::L,
-                _ => {}
-            }
-        }
-        let strong_for_n1 = |d: LineDir| -> Option<LineDir> {
-            match d {
-                LineDir::L => Some(LineDir::L),
-                LineDir::R | LineDir::Num => Some(LineDir::R),
-                LineDir::Neutral => None,
-            }
-        };
-        let n = dirs.len();
-        let mut i = 0;
-        while i < n {
-            if dirs[i] == LineDir::Neutral {
-                let s = i;
-                while i < n && dirs[i] == LineDir::Neutral {
-                    i += 1;
-                }
-                let prev = if s > 0 {
-                    strong_for_n1(dirs[s - 1]).unwrap_or(para_dir)
-                } else {
-                    para_dir
-                };
-                let next = if i < n {
-                    strong_for_n1(dirs[i]).unwrap_or(para_dir)
-                } else {
-                    para_dir
-                };
-                let resolved = if prev == next { prev } else { para_dir };
-                for d in &mut dirs[s..i] {
-                    *d = resolved;
+                boundary_map.push(new_items.len());
+                line.items = new_items;
+                line.width = cursor_x;
+                for (_, a_line, a_item, _, _, _) in &mut anchors {
+                    if *a_line == li {
+                        let idx = (*a_item).min(boundary_map.len() - 1);
+                        *a_item = boundary_map[idx];
+                    }
                 }
             } else {
-                i += 1;
-            }
-        }
-        let mut levels: Vec<u8> = dirs
-            .into_iter()
-            .map(|d| {
-                if para_rtl {
-                    match d {
-                        LineDir::L | LineDir::Num => 2,
-                        _ => 1,
-                    }
-                } else {
-                    match d {
-                        LineDir::R => 1,
-                        LineDir::Num => 2,
-                        _ => 0,
-                    }
+                for sp in spans {
+                    let lvl = para_levels
+                        .get(sp.char_start)
+                        .copied()
+                        .unwrap_or(para_level);
+                    resolved_items.push((sp.gap_before, lvl));
                 }
-            })
-            .collect();
-        let max_level = levels.iter().copied().max().unwrap_or(0);
-        if max_level > 0 {
-            let min_odd = levels.iter().copied().filter(|&l| l % 2 == 1).min().unwrap_or(1);
-            let mut lvl = max_level;
-            while lvl >= min_odd {
-                let mut j = 0;
-                while j < n {
-                    if levels[j] >= lvl {
-                        let s = j;
-                        while j < n && levels[j] >= lvl {
+            }
+
+            let mut slots = Vec::with_capacity(resolved_items.len() * 2);
+            let mut slot_levels = Vec::with_capacity(resolved_items.len() * 2);
+            for (idx, (gap_before, lvl)) in resolved_items.into_iter().enumerate() {
+                if let Some((g_w, g_char_idx)) = gap_before {
+                    slots.push(Slot::Gap(g_w));
+                    slot_levels.push(para_levels[g_char_idx]);
+                }
+                slots.push(Slot::Item(idx));
+                slot_levels.push(lvl);
+            }
+
+            let n = slots.len();
+            let max_level = slot_levels.iter().copied().max().unwrap_or(0);
+            if max_level > 0 {
+                let min_odd = slot_levels
+                    .iter()
+                    .copied()
+                    .filter(|&l| l % 2 == 1)
+                    .min()
+                    .unwrap_or(1);
+                let mut lvl = max_level;
+                while lvl >= min_odd {
+                    let mut j = 0;
+                    while j < n {
+                        if slot_levels[j] >= lvl {
+                            let s = j;
+                            while j < n && slot_levels[j] >= lvl {
+                                j += 1;
+                            }
+                            slots[s..j].reverse();
+                            slot_levels[s..j].reverse();
+                        } else {
                             j += 1;
                         }
-                        slots[s..j].reverse();
-                        levels[s..j].reverse();
-                    } else {
-                        j += 1;
+                    }
+                    if lvl == 0 {
+                        break;
+                    }
+                    lvl -= 1;
+                }
+                // Assign visual X offsets while keeping `line.items` (and thus
+                // `parent.text_runs` / `parent.children`) in logical DOM order for
+                // find-in-page, selection extraction, and CSS painting order.
+                let mut cursor = 0.0f32;
+                for (slot, level) in slots.into_iter().zip(slot_levels.into_iter()) {
+                    match slot {
+                        Slot::Gap(g) => cursor += g,
+                        Slot::Item(idx) => {
+                            line.items[idx].x_rel = cursor;
+                            line.items[idx].rtl_level = level % 2 == 1;
+                            cursor += atom_width(&line.items[idx].atom);
+                        }
                     }
                 }
-                if lvl == 0 {
-                    break;
-                }
-                lvl -= 1;
+                line.bidi_reordered = true;
             }
-            // Assign visual X offsets while keeping `items_in_line` (and thus
-            // `parent.text_runs` / `parent.children`) in logical DOM order for
-            // find-in-page, selection extraction, and CSS painting order.
-            let mut cursor = 0.0f32;
-            for (slot, level) in slots.into_iter().zip(levels.into_iter()) {
-                match slot {
-                    Slot::Gap(g) => cursor += g,
-                    Slot::Item(idx) => {
-                        items_in_line[idx].x_rel = cursor;
-                        items_in_line[idx].rtl_level = level % 2 == 1;
-                        cursor += atom_width(&items_in_line[idx].atom);
-                    }
-                }
-            }
-            line.bidi_reordered = true;
         }
+        p_start = p_end;
     }
 
     let visual_anchor_x = |line: &Line, item_idx: usize, logical_pen: f32, lead_gap: f32| -> f32 {
@@ -4238,7 +4259,7 @@ fn layout_inline_atoms(
     }
 
     let mut line_y = start_y;
-    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered } in lines {
+    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered, .. } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
         parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
@@ -5009,11 +5030,16 @@ mod overlay_and_scroll_tests {
 
     #[test]
     fn rtl_inline_classifies_arabic_indic_digits_as_num_and_arabic_punctuation_as_neutral() {
-        // In RTL context, neutral Arabic question mark `؟` between LTR `HTTP` and Arabic-Indic
-        // digits `١٢٣` should stay adjacent to the LTR/Num sequence rather than breaking it as
-        // a strong R run, and standalone Arabic-Indic digits should group with adjacent LTR/Num.
+        // UAX #9 verification in RTL paragraphs:
+        // 1. Arabic question mark `؟` is Neutral (ON): between two LTR runs (`HTTP 123` and `FTP`)
+        //    it takes L (level 2) rather than splitting the LTR sequence like a strong R character.
+        // 2. Arabic-Indic digits `١٢٣` are AN (level 2, LTR digit order `!direction_rtl`): unlike
+        //    European digits `EN`, W7 does not rewrite `AN` to `L`, and N1 treats `AN` as `R`, so
+        //    the space between `HTTP` (L) and `١٢٣` (AN) takes the RTL paragraph level (1),
+        //    producing visual order `مرحبا < ؟ < ١٢٣ < HTTP`.
         let (doc, tree) = layout_for(
-            "<p id='p' dir='rtl'>HTTP ١٢٣ ؟ مرحبا</p>",
+            "<p id='en_q' dir='rtl'>HTTP 123 ؟ FTP</p>\
+             <p id='an_ar' dir='rtl'>HTTP ١٢٣ ؟ مرحبا</p>",
             "body{margin:0;width:500px;font-size:16px} p{margin:0;width:500px}",
             500.0,
             200.0,
@@ -5024,22 +5050,41 @@ mod overlay_and_scroll_tests {
             }
             node.children.iter().find_map(|c| runs_for(c, id))
         }
-        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
-        let http = runs.iter().find(|r| r.text == "HTTP").unwrap();
-        let digits = runs.iter().find(|r| r.text == "١٢٣").unwrap();
-        let qmark = runs.iter().find(|r| r.text == "؟").unwrap();
-        let arabic = runs.iter().find(|r| r.text == "مرحبا").unwrap();
-        // In an RTL base line: logical order is [HTTP (L), ١٢٣ (Num), ؟ (Neutral), مرحبا (R)].
-        // `HTTP` + `١٢٣` form a single LTR/Num run (HTTP left of ١٢٣), `؟` resolves between
-        // LTR/Num and R using the base RTL direction, and `مرحبا` sits on the far left (end of RTL).
+
+        let en_runs = runs_for(&tree.root, doc.get_element_by_id("en_q").unwrap()).unwrap();
+        let e_http = en_runs.iter().find(|r| r.text == "HTTP").unwrap();
+        let e_num = en_runs.iter().find(|r| r.text == "123").unwrap();
+        let e_qmark = en_runs.iter().find(|r| r.text == "؟").unwrap();
+        let e_ftp = en_runs.iter().find(|r| r.text == "FTP").unwrap();
         assert!(
-            http.rect.x < digits.rect.x && arabic.rect.x < http.rect.x && arabic.rect.x < qmark.rect.x,
-            "expected HTTP left of ١٢٣ and مرحبا on RTL trailing side, got xs: http={} digits={} qmark={} arabic={}",
-            http.rect.x,
-            digits.rect.x,
-            qmark.rect.x,
-            arabic.rect.x
+            e_http.rect.x < e_num.rect.x
+                && e_num.rect.x < e_qmark.rect.x
+                && e_qmark.rect.x < e_ftp.rect.x,
+            "neutral `؟` and W7 `EN` digits must stay in LTR order inside `HTTP 123 ؟ FTP`, got xs: http={} num={} qmark={} ftp={}",
+            e_http.rect.x,
+            e_num.rect.x,
+            e_qmark.rect.x,
+            e_ftp.rect.x
         );
+        assert!(!e_qmark.style.direction_rtl);
+
+        let an_runs = runs_for(&tree.root, doc.get_element_by_id("an_ar").unwrap()).unwrap();
+        let http = an_runs.iter().find(|r| r.text == "HTTP").unwrap();
+        let digits = an_runs.iter().find(|r| r.text == "١٢٣").unwrap();
+        let qmark = an_runs.iter().find(|r| r.text == "؟").unwrap();
+        let arabic = an_runs.iter().find(|r| r.text == "مرحبا").unwrap();
+        assert!(
+            arabic.rect.x < qmark.rect.x
+                && qmark.rect.x < digits.rect.x
+                && digits.rect.x < http.rect.x,
+            "UAX #9 AN digits `١٢٣` must sit between `؟` and `HTTP` in RTL paragraph, got xs: arabic={} qmark={} digits={} http={}",
+            arabic.rect.x,
+            qmark.rect.x,
+            digits.rect.x,
+            http.rect.x
+        );
+        assert!(!digits.style.direction_rtl, "AN digits must keep level-2 LTR digit order");
+        assert!(arabic.style.direction_rtl && qmark.style.direction_rtl);
     }
 
     #[test]
@@ -5315,5 +5360,64 @@ mod overlay_and_scroll_tests {
         let b = tree.node_bounds[&doc.get_element_by_id("p").unwrap()];
         let (copied, _) = tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
         assert_eq!(copied, "abcאבג דהו");
+    }
+
+    #[test]
+    fn wrapped_rtl_phrase_preserves_paragraph_bidi_context_across_soft_breaks_but_resets_on_br() {
+        let (doc, tree) = layout_for(
+            "<p id='soft' dir='ltr'>אבגדהוזחט 123 דהו</p>\
+             <p id='hard' dir='ltr'>אבגדהוזחט<br>123 דהו</p>\
+             <p id='nums' dir='ltr'>אבגדהוזחט 123 456</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:96px}",
+            400.0,
+            300.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        // Soft wrap after `אבגדהוזחט`: `123` stays in the preceding RTL context (level 2),
+        // so line 2 visually places `דהו` to the LEFT of `123`.
+        let soft = runs_for(&tree.root, doc.get_element_by_id("soft").unwrap()).unwrap();
+        let w1 = soft.iter().find(|r| r.text == "אבגדהוזחט").unwrap();
+        let num = soft.iter().find(|r| r.text == "123").unwrap();
+        let w2 = soft.iter().find(|r| r.text == "דהו").unwrap();
+        assert!(num.rect.y > w1.rect.y + 4.0, "expected `123` to wrap onto line 2: {soft:?}");
+        assert!(
+            (num.rect.y - w2.rect.y).abs() < 2.0,
+            "expected `123` and `דהו` on the same wrapped line: {soft:?}"
+        );
+        assert!(
+            w2.rect.x < num.rect.x,
+            "soft-wrapped `123` must inherit line 1 RTL context (דהו left of 123), got w2={} num={}",
+            w2.rect.x,
+            num.rect.x
+        );
+        assert!(w2.style.direction_rtl && !num.style.direction_rtl);
+
+        // Explicit `<br>` starts a new UAX #9 bidi paragraph, so `123` resolves to LTR (level 0)
+        // and sits to the LEFT of `דהו`.
+        let hard = runs_for(&tree.root, doc.get_element_by_id("hard").unwrap()).unwrap();
+        let h_num = hard.iter().find(|r| r.text == "123").unwrap();
+        let h_w2 = hard.iter().find(|r| r.text == "דהו").unwrap();
+        assert!(
+            h_num.rect.x < h_w2.rect.x,
+            "after <br>, `123` must reset to LTR paragraph dir (123 left of דהו), got num={} w2={}",
+            h_num.rect.x,
+            h_w2.rect.x
+        );
+
+        // Soft-wrapped line with no RTL characters of its own (`123 456`) still inherits RTL
+        // paragraph context so `456` sits to the left of `123`.
+        let nums = runs_for(&tree.root, doc.get_element_by_id("nums").unwrap()).unwrap();
+        let n1 = nums.iter().find(|r| r.text == "123").unwrap();
+        let n2 = nums.iter().find(|r| r.text == "456").unwrap();
+        assert!(
+            (n1.rect.y - n2.rect.y).abs() < 2.0 && n2.rect.x < n1.rect.x,
+            "wrapped numeric pair after RTL word must order `456` left of `123`: {nums:?}"
+        );
     }
 }
