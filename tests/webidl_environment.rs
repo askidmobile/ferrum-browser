@@ -662,3 +662,383 @@ fn media_brand_checks_and_v8_error_messages() {
          toString() radix argument must be between 2 and 36"
     );
 }
+
+#[test]
+fn webidl_performance_tojson_and_brands() {
+    let mut rt = runtime();
+    rt.record_paint();
+    let resp = ferrum_net::HttpResponse {
+        final_url: Url::parse("https://event.test/app.js").unwrap(),
+        version: Some(ferrum_net::HttpVersion::Http11),
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![("content-type".into(), "application/javascript".into())],
+        body: b"console.log(1);".to_vec(),
+        encoded_body_size: 15,
+        duration_ms: 12,
+        timing: ferrum_net::NetworkTiming::default(),
+        from_cache: false,
+        origin_tainted: false,
+        tls_info: None,
+        csp: None,
+        nosniff: false,
+    };
+    rt.record_resource("https://event.test/app.js", &resp, "script");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            function checkDesc(proto) {
+                var d = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+                if (!d || typeof d.value !== 'function') return false;
+                var nonCtor = false;
+                try { new d.value(); } catch (e) { nonCtor = e instanceof TypeError; }
+                return d.writable === true && d.enumerable === true && d.configurable === true
+                    && d.value.name === 'toJSON' && d.value.length === 0 && nonCtor;
+            }
+            function rejects(fn, recv) {
+                try { fn.call(recv); return false; }
+                catch (e) { return e instanceof TypeError && /Illegal invocation/.test(e.message); }
+            }
+            function illegalCtor(C) {
+                try { new C(); return false; }
+                catch (e) { return e instanceof TypeError; }
+            }
+
+            var mark = performance.mark('m1', { startTime: 5, detail: { secret: 42 } });
+            mark.expando = 99;
+            var measure = performance.measure('ms1', { start: 5, duration: 7, detail: { tag: 'x' } });
+            var nav = performance.getEntriesByType('navigation')[0];
+            var res = performance.getEntriesByType('resource')[0];
+            var paint = performance.getEntriesByType('paint')[0];
+
+            var perfJson = performance.toJSON();
+            var perfStr = JSON.parse(JSON.stringify(performance));
+            var timingJson = performance.timing.toJSON();
+            var timingStr = JSON.parse(JSON.stringify(performance.timing));
+            var navObjJson = performance.navigation.toJSON();
+            var markJson = mark.toJSON();
+            var measureJson = measure.toJSON();
+            var resJson = res.toJSON();
+            var navJson = nav.toJSON();
+            var paintJson = paint.toJSON();
+
+            var descsOk = [
+                Performance.prototype,
+                PerformanceTiming.prototype,
+                PerformanceNavigation.prototype,
+                PerformanceEntry.prototype,
+                PerformanceResourceTiming.prototype,
+                PerformanceNavigationTiming.prototype,
+                PerformancePaintTiming.prototype
+            ].every(checkDesc);
+
+            var brandsOk = [
+                rejects(Performance.prototype.toJSON, {}),
+                rejects(Performance.prototype.toJSON, null),
+                rejects(Performance.prototype.toJSON, performance.timing),
+                rejects(PerformanceTiming.prototype.toJSON, {}),
+                rejects(PerformanceTiming.prototype.toJSON, performance),
+                rejects(PerformanceTiming.prototype.toJSON, Object.create(PerformanceTiming.prototype)),
+                rejects(PerformanceNavigation.prototype.toJSON, {}),
+                rejects(PerformanceNavigation.prototype.toJSON, performance),
+                rejects(PerformanceEntry.prototype.toJSON, {}),
+                rejects(PerformanceEntry.prototype.toJSON, Object.create(PerformanceEntry.prototype)),
+                rejects(PerformanceResourceTiming.prototype.toJSON, mark),
+                rejects(PerformanceResourceTiming.prototype.toJSON, paint),
+                rejects(PerformanceNavigationTiming.prototype.toJSON, res),
+                rejects(PerformanceNavigationTiming.prototype.toJSON, mark),
+                rejects(PerformancePaintTiming.prototype.toJSON, mark),
+                rejects(PerformancePaintTiming.prototype.toJSON, res)
+            ].every(Boolean);
+
+            var ctorsOk = [
+                Performance, PerformanceTiming, PerformanceNavigation,
+                PerformanceEntry, PerformanceResourceTiming,
+                PerformanceNavigationTiming, PerformancePaintTiming
+            ].every(illegalCtor);
+
+            [
+                performance instanceof Performance,
+                performance instanceof EventTarget,
+                Object.prototype.toString.call(performance),
+                performance.timing instanceof PerformanceTiming,
+                Object.prototype.toString.call(performance.timing),
+                performance.navigation instanceof PerformanceNavigation,
+                Object.prototype.toString.call(performance.navigation),
+                [
+                    PerformanceNavigation.TYPE_NAVIGATE,
+                    PerformanceNavigation.TYPE_RELOAD,
+                    PerformanceNavigation.TYPE_BACK_FORWARD,
+                    PerformanceNavigation.TYPE_RESERVED
+                ].join(','),
+                Object.getPrototypeOf(perfJson) === Object.prototype,
+                Object.keys(perfJson).join(','),
+                perfStr.timeOrigin === performance.timeOrigin,
+                typeof perfStr.timing.navigationStart === 'number',
+                perfStr.navigation.type === 0 && perfStr.navigation.redirectCount === 0,
+                Object.keys(timingJson).length,
+                Object.keys(timingStr).length,
+                JSON.stringify(performance.navigation),
+                Object.prototype.hasOwnProperty.call(PerformanceMark.prototype, 'toJSON'),
+                Object.prototype.hasOwnProperty.call(PerformanceMeasure.prototype, 'toJSON'),
+                Object.keys(markJson).join(','),
+                JSON.stringify(mark),
+                Object.keys(measureJson).join(','),
+                JSON.stringify(measure),
+                Object.keys(PerformanceEntry.prototype.toJSON.call(nav)).join(','),
+                Object.keys(PerformanceResourceTiming.prototype.toJSON.call(nav)).length,
+                Object.keys(resJson).length,
+                resJson.initiatorType,
+                resJson.workerStart,
+                JSON.parse(JSON.stringify(res)).responseStatus,
+                Object.keys(navJson).length,
+                navJson.type,
+                JSON.parse(JSON.stringify(nav)).initiatorType,
+                Object.keys(paintJson).join(','),
+                JSON.parse(JSON.stringify(paint)).name,
+                descsOk,
+                brandsOk,
+                ctorsOk
+            ].join('|')
+        "#
+        ),
+        "true|true|[object Performance]|true|[object PerformanceTiming]|true|[object PerformanceNavigation]|\
+         0,1,2,255|true|timeOrigin,timing,navigation|true|true|true|21|21|\
+         {\"type\":0,\"redirectCount\":0}|false|false|\
+         name,entryType,startTime,duration|{\"name\":\"m1\",\"entryType\":\"mark\",\"startTime\":5,\"duration\":0}|\
+         name,entryType,startTime,duration|{\"name\":\"ms1\",\"entryType\":\"measure\",\"startTime\":5,\"duration\":7}|\
+         name,entryType,startTime,duration|23|23|script|0|200|33|navigate|navigation|\
+         name,entryType,startTime,duration|first-paint|true|true|true"
+    );
+}
+
+#[test]
+fn webidl_geometry_tojson_domquad_and_brands() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            function checkDesc(proto) {
+                var d = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+                if (!d || typeof d.value !== 'function') return false;
+                var nonCtor = false;
+                try { new d.value(); } catch (e) { nonCtor = e instanceof TypeError; }
+                return d.writable === true && d.enumerable === true && d.configurable === true
+                    && d.value.name === 'toJSON' && d.value.length === 0 && nonCtor;
+            }
+            function rejects(fn, recv) {
+                try { fn.call(recv); return false; }
+                catch (e) { return e instanceof TypeError && /Illegal invocation/.test(e.message); }
+            }
+
+            var rect = new DOMRect(10, 20, -4, 30);
+            var roRect = new DOMRectReadOnly(1, 2, 3, 4);
+            var hostRect = document.getElementById('host').getBoundingClientRect();
+            var pt = new DOMPoint(1, 2, 3, 4);
+            var roPt = new DOMPointReadOnly(5, 6);
+            var mat = new DOMMatrix([1, 0, 0, 1, 10, 20]);
+            var roMat = new DOMMatrixReadOnly();
+            var quad = new DOMQuad({ x: 1, y: 2 }, { x: 11, y: 2 }, { x: 11, y: 7 }, { x: 1, y: 7 });
+            var fromRectQuad = DOMQuad.fromRect({ x: 5, y: 10, width: 20, height: 30 });
+            var fromQuadCopy = DOMQuad.fromQuad(quad);
+            var bounds = quad.getBounds();
+
+            var descsOk = [
+                DOMRectReadOnly.prototype,
+                DOMPointReadOnly.prototype,
+                DOMMatrixReadOnly.prototype,
+                DOMQuad.prototype
+            ].every(checkDesc);
+
+            var brandsOk = [
+                rejects(DOMRectReadOnly.prototype.toJSON, {}),
+                rejects(DOMRectReadOnly.prototype.toJSON, null),
+                rejects(DOMRectReadOnly.prototype.toJSON, pt),
+                rejects(DOMRectReadOnly.prototype.toJSON, mat),
+                rejects(DOMPointReadOnly.prototype.toJSON, {}),
+                rejects(DOMPointReadOnly.prototype.toJSON, rect),
+                rejects(DOMPointReadOnly.prototype.toJSON, quad),
+                rejects(DOMMatrixReadOnly.prototype.toJSON, {}),
+                rejects(DOMMatrixReadOnly.prototype.toJSON, rect),
+                rejects(DOMMatrixReadOnly.prototype.toJSON, pt),
+                rejects(DOMQuad.prototype.toJSON, {}),
+                rejects(DOMQuad.prototype.toJSON, rect),
+                rejects(DOMQuad.prototype.getBounds, {})
+            ].every(Boolean);
+
+            var matJson = mat.toJSON();
+            var roMatStr = JSON.parse(JSON.stringify(roMat));
+            var hostJson = hostRect.toJSON();
+            var hostStr = JSON.parse(JSON.stringify(hostRect));
+            var quadStr = JSON.stringify(quad);
+
+            quad.p1.x = -5;
+            var mutatedBounds = quad.getBounds();
+            var mutatedQuadStr = JSON.parse(JSON.stringify(quad));
+            var nanBounds = new DOMQuad({ x: NaN, y: 2 }).getBounds();
+            var protoGetterRejects = rejects(Object.getOwnPropertyDescriptor(DOMQuad.prototype, 'p1').get, {});
+            var quadRequiresNew = false;
+            try { DOMQuad(); } catch (e) { quadRequiresNew = e instanceof TypeError; }
+
+            var detachedRect = new DOMRect(2, 3, 4, 5);
+            Object.setPrototypeOf(detachedRect, null);
+            var detachedRectOk = DOMRectReadOnly.prototype.toJSON.call(detachedRect).right === 6;
+
+            [
+                Object.prototype.hasOwnProperty.call(DOMRect.prototype, 'toJSON'),
+                Object.prototype.hasOwnProperty.call(DOMPoint.prototype, 'toJSON'),
+                Object.prototype.hasOwnProperty.call(DOMMatrix.prototype, 'toJSON'),
+                Object.keys(rect.toJSON()).join(','),
+                JSON.stringify(rect),
+                JSON.stringify(roRect),
+                hostRect instanceof DOMRect,
+                hostJson.x === hostRect.x && hostJson.width === hostRect.width && hostStr.right === hostRect.right && hostJson.width > 0,
+                JSON.stringify(pt),
+                JSON.stringify(roPt),
+                Object.keys(matJson).slice(0, 6).join(','),
+                Object.keys(matJson).slice(-2).join(','),
+                Object.keys(matJson).length,
+                matJson.e === 10 && matJson.f === 20 && matJson.m41 === 10 && matJson.m42 === 20 && matJson.is2D === true && matJson.isIdentity === false,
+                roMatStr.is2D === true && roMatStr.isIdentity === true && roMatStr.a === 1 && roMatStr.m44 === 1,
+                quad instanceof DOMQuad,
+                Object.prototype.toString.call(quad),
+                quad.p1 === quad.p1 && quad.p1 instanceof DOMPoint,
+                JSON.stringify(bounds),
+                quadStr,
+                mutatedBounds.left === -5 && mutatedBounds.width === 16 && mutatedQuadStr.p1.x === -5,
+                Number.isNaN(nanBounds.x) && Number.isNaN(nanBounds.width),
+                JSON.stringify(fromRectQuad.p3),
+                fromQuadCopy !== quad && fromQuadCopy.p2.x === 11 && fromQuadCopy.p4.y === 7,
+                protoGetterRejects,
+                quadRequiresNew,
+                detachedRectOk,
+                descsOk,
+                brandsOk
+            ].join('|')
+        "#
+        ),
+        "false|false|false|x,y,width,height,top,right,bottom,left|\
+         {\"x\":10,\"y\":20,\"width\":-4,\"height\":30,\"top\":20,\"right\":10,\"bottom\":50,\"left\":6}|\
+         {\"x\":1,\"y\":2,\"width\":3,\"height\":4,\"top\":2,\"right\":4,\"bottom\":6,\"left\":1}|\
+         true|true|\
+         {\"x\":1,\"y\":2,\"z\":3,\"w\":4}|{\"x\":5,\"y\":6,\"z\":0,\"w\":1}|\
+         a,b,c,d,e,f|is2D,isIdentity|24|true|true|true|[object DOMQuad]|true|\
+         {\"x\":1,\"y\":2,\"width\":10,\"height\":5,\"top\":2,\"right\":11,\"bottom\":7,\"left\":1}|\
+         {\"p1\":{\"x\":1,\"y\":2,\"z\":0,\"w\":1},\"p2\":{\"x\":11,\"y\":2,\"z\":0,\"w\":1},\"p3\":{\"x\":11,\"y\":7,\"z\":0,\"w\":1},\"p4\":{\"x\":1,\"y\":7,\"z\":0,\"w\":1}}|\
+         true|true|\
+         {\"x\":25,\"y\":40,\"z\":0,\"w\":1}|true|true|true|true|true|true"
+    );
+}
+
+#[test]
+fn webidl_url_uadata_trusted_tojson_and_non_standard_omissions() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            function checkDesc(proto) {
+                var d = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+                if (!d || typeof d.value !== 'function') return false;
+                var nonCtor = false;
+                try { new d.value(); } catch (e) { nonCtor = e instanceof TypeError; }
+                return d.writable === true && d.enumerable === true && d.configurable === true
+                    && d.value.name === 'toJSON' && d.value.length === 0 && nonCtor;
+            }
+            function rejects(fn, recv) {
+                try { fn.call(recv); return false; }
+                catch (e) { return e instanceof TypeError && /Illegal invocation/.test(e.message); }
+            }
+
+            var u = new URL('https://example.test/path?q=1#frag');
+            var uad = navigator.userAgentData;
+            var uadJson = uad.toJSON();
+            uadJson.brands.push({ brand: 'Mutated', version: '0' });
+            var uadJson2 = uad.toJSON();
+
+            var pol = trustedTypes.createPolicy('json-test', {
+                createHTML: function(s) { return s; },
+                createScript: function(s) { return s; },
+                createScriptURL: function(s) { return s; }
+            });
+            var th = pol.createHTML('<b>ok</b>');
+            var ts = pol.createScript('1+1');
+            var tu = pol.createScriptURL('https://example.test/s.js');
+
+            var uadCtorThrows = false;
+            try { new NavigatorUAData(); } catch (e) { uadCtorThrows = e instanceof TypeError; }
+
+            var descsOk = [
+                URL.prototype,
+                NavigatorUAData.prototype,
+                TrustedHTML.prototype,
+                TrustedScript.prototype,
+                TrustedScriptURL.prototype
+            ].every(checkDesc);
+
+            var brandsOk = [
+                rejects(URL.prototype.toJSON, {}),
+                rejects(URL.prototype.toJSON, null),
+                rejects(NavigatorUAData.prototype.toJSON, {}),
+                rejects(NavigatorUAData.prototype.toJSON, navigator),
+                rejects(TrustedHTML.prototype.toJSON, {}),
+                rejects(TrustedHTML.prototype.toJSON, ts),
+                rejects(TrustedScript.prototype.toJSON, th),
+                rejects(TrustedScriptURL.prototype.toJSON, th)
+            ].every(Boolean);
+
+            var nonStandardAbsent = [
+                DOMException.prototype.toJSON,
+                Storage.prototype.toJSON,
+                localStorage.toJSON,
+                screen.toJSON,
+                Navigator.prototype.toJSON,
+                navigator.toJSON,
+                Event.prototype.toJSON,
+                URLSearchParams.prototype.toJSON,
+                Headers.prototype.toJSON,
+                AbortSignal.prototype.toJSON,
+                BigInt.prototype.toJSON,
+                Error.prototype.toJSON,
+                RegExp.prototype.toJSON
+            ].every(function(v) { return v === undefined; });
+
+            var jsBuiltinsOk =
+                typeof Date.prototype.toJSON === 'function'
+                && Date.prototype.toJSON.length === 1
+                && Date.prototype.toJSON.name === 'toJSON'
+                && new Date(0).toJSON() === '1970-01-01T00:00:00.000Z'
+                && typeof Temporal.Instant.prototype.toJSON === 'function'
+                && Temporal.Instant.prototype.toJSON.length === 0
+                && typeof Temporal.PlainDate.prototype.toJSON === 'function'
+                && typeof Temporal.Duration.prototype.toJSON === 'function';
+
+            [
+                u.toJSON(),
+                JSON.stringify(u),
+                uad instanceof NavigatorUAData,
+                Object.prototype.toString.call(uad),
+                uadCtorThrows,
+                Object.keys(uadJson2).join(','),
+                uad.brands.length === 3 && uadJson2.brands.length === 3,
+                uadJson2.mobile,
+                uadJson2.platform,
+                JSON.stringify(uad) === JSON.stringify(uadJson2),
+                th.toJSON(),
+                JSON.stringify(th),
+                ts.toJSON(),
+                JSON.stringify(tu),
+                descsOk,
+                brandsOk,
+                nonStandardAbsent,
+                jsBuiltinsOk
+            ].join('|')
+        "#
+        ),
+        "https://example.test/path?q=1#frag|\"https://example.test/path?q=1#frag\"|\
+         true|[object NavigatorUAData]|true|brands,mobile,platform|true|false|Windows|true|\
+         <b>ok</b>|\"<b>ok</b>\"|1+1|\"https://example.test/s.js\"|true|true|true|true"
+    );
+}

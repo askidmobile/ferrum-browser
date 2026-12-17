@@ -337,22 +337,131 @@ fn typed(rt: &mut JsRuntime, this: JsVal, name: &str) -> ResultVal {
     }
     Err(rt.throw_str("TypeError: Expected typed array constructor"))
 }
-fn to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+const QUAD: [&str; 4] = ["p1", "p2", "p3", "p4"];
+
+fn illegal(rt: &mut JsRuntime) -> JsVal {
+    rt.throw_str("TypeError: Illegal invocation")
+}
+fn matrix_to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
     let JsVal::Object(id) = this else {
-        return Ok(JsVal::Undefined);
+        return Err(illegal(rt));
     };
-    let ObjectKind::Geometry(g) = &rt.heap[id.0].kind else {
-        return Ok(JsVal::Undefined);
-    };
-    let keys = match g.value {
-        Value::Matrix(_) => [&MATRIX[..], &ALIAS[..], &["is2D", "isIdentity"]].concat(),
-        Value::Rect(_) => [&RECT[..], &["top", "left", "bottom", "right"]].concat(),
-        Value::Point(_) => POINT.to_vec(),
+    let geom = match &rt.heap[id.0].kind {
+        ObjectKind::Geometry(g) if matches!(g.value, Value::Matrix(_)) => g.clone(),
+        _ => return Err(illegal(rt)),
     };
     let obj = rt.alloc_plain_obj();
-    for k in keys {
-        let v = rt.get_prop(&this, k)?;
-        rt.set_prop_raw(obj, k, v);
+    for k in ALIAS
+        .iter()
+        .chain(MATRIX.iter())
+        .chain(["is2D", "isIdentity"].iter())
+    {
+        if let Some(v) = geom.get(k) {
+            rt.set_prop_raw(obj, k, v);
+        }
+    }
+    Ok(JsVal::Object(obj))
+}
+fn point_to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+    let JsVal::Object(id) = this else {
+        return Err(illegal(rt));
+    };
+    let geom = match &rt.heap[id.0].kind {
+        ObjectKind::Geometry(g) if matches!(g.value, Value::Point(_)) => g.clone(),
+        _ => return Err(illegal(rt)),
+    };
+    let obj = rt.alloc_plain_obj();
+    for k in POINT {
+        if let Some(v) = geom.get(k) {
+            rt.set_prop_raw(obj, k, v);
+        }
+    }
+    Ok(JsVal::Object(obj))
+}
+fn rect_to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+    let JsVal::Object(id) = this else {
+        return Err(illegal(rt));
+    };
+    let geom = match &rt.heap[id.0].kind {
+        ObjectKind::Geometry(g) if matches!(g.value, Value::Rect(_)) => g.clone(),
+        _ => return Err(illegal(rt)),
+    };
+    let obj = rt.alloc_plain_obj();
+    for k in ["x", "y", "width", "height", "top", "right", "bottom", "left"] {
+        if let Some(v) = geom.get(k) {
+            rt.set_prop_raw(obj, k, v);
+        }
+    }
+    Ok(JsVal::Object(obj))
+}
+fn alloc_quad(rt: &mut JsRuntime, points: [[f64; 4]; 4]) -> JsVal {
+    let quad = rt.alloc_obj(prototype(rt, "DOMQuad"), ObjectKind::DomQuad);
+    for (key, coords) in QUAD.into_iter().zip(points) {
+        let pt = alloc(rt, Value::Point(coords), false);
+        let mut slot = crate::value::PropSlot::data(pt);
+        slot.writable = false;
+        slot.configurable = false;
+        rt.heap[quad.0].put(key, slot);
+    }
+    JsVal::Object(quad)
+}
+fn quad_points(rt: &JsRuntime, this: &JsVal) -> Option<[ObjId; 4]> {
+    let JsVal::Object(id) = *this else {
+        return None;
+    };
+    if !matches!(rt.heap[id.0].kind, ObjectKind::DomQuad) {
+        return None;
+    }
+    let mut out = [ObjId::new(0); 4];
+    for (i, key) in QUAD.into_iter().enumerate() {
+        let JsVal::Object(pid) = rt.heap[id.0].props.get(key)?.value else {
+            return None;
+        };
+        out[i] = pid;
+    }
+    Some(out)
+}
+fn nan_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.min(b)
+    }
+}
+fn nan_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
+    }
+}
+fn quad_bounds(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+    let Some(pts) = quad_points(rt, &this) else {
+        return Err(illegal(rt));
+    };
+    let mut coords = [[0.0; 2]; 4];
+    for (i, pid) in pts.into_iter().enumerate() {
+        let ObjectKind::Geometry(g) = &rt.heap[pid.0].kind else {
+            return Err(illegal(rt));
+        };
+        let Value::Point(p) = g.value else {
+            return Err(illegal(rt));
+        };
+        coords[i] = [p[0], p[1]];
+    }
+    let left = coords.iter().map(|c| c[0]).reduce(nan_min).unwrap_or(0.);
+    let top = coords.iter().map(|c| c[1]).reduce(nan_min).unwrap_or(0.);
+    let right = coords.iter().map(|c| c[0]).reduce(nan_max).unwrap_or(0.);
+    let bottom = coords.iter().map(|c| c[1]).reduce(nan_max).unwrap_or(0.);
+    Ok(rect(rt, [left, top, right - left, bottom - top]))
+}
+fn quad_to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+    let Some(pts) = quad_points(rt, &this) else {
+        return Err(illegal(rt));
+    };
+    let obj = rt.alloc_plain_obj();
+    for (key, pid) in QUAD.into_iter().zip(pts) {
+        rt.set_prop_raw(obj, key, JsVal::Object(pid));
     }
     Ok(JsVal::Object(obj))
 }
@@ -365,8 +474,10 @@ fn interface(
     let p = rt.alloc_obj(Some(base), ObjectKind::Ordinary);
     let f = rt.alloc_native_fn(name, ctor);
     rt.set_prop_raw(f, "prototype", JsVal::Object(p));
-    rt.set_prop_raw(p, "constructor", JsVal::Object(f));
+    rt.set_hidden(p, "constructor", JsVal::Object(f));
+    rt.set_hidden(p, "@@toStringTag", JsVal::str(name));
     rt.set_global(name, JsVal::Object(f));
+    rt.dom_interfaces.insert(name, p);
     (f, p)
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
@@ -431,7 +542,23 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         }
         Ok(JsVal::str(m.css_text()))
     });
-    rt.set_native_method(p, "toJSON", to_json);
+    rt.set_native_method(p, "toJSON", matrix_to_json);
+    crate::web_apis::idl::finish(
+        rt,
+        "DOMMatrixReadOnly",
+        None,
+        0,
+        "fromFloat32Array fromFloat64Array",
+        "",
+    );
+    crate::web_apis::idl::finish(
+        rt,
+        "DOMMatrix",
+        Some("DOMMatrixReadOnly"),
+        0,
+        "fromFloat32Array fromFloat64Array",
+        "",
+    );
     let (ro, p) = interface(rt, "DOMPointReadOnly", rt.object_proto, |rt, _, a| {
         Ok(alloc(rt, Value::Point(vector(a, true)), true))
     });
@@ -451,7 +578,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         let pos = dict(rt, Some(&t), true)?;
         Ok(alloc(rt, Value::Point(m.point(pos)), false))
     });
-    rt.set_native_method(p, "toJSON", to_json);
+    rt.set_native_method(p, "toJSON", point_to_json);
+    crate::web_apis::idl::finish(rt, "DOMPointReadOnly", None, 0, "", "");
+    crate::web_apis::idl::finish(rt, "DOMPoint", Some("DOMPointReadOnly"), 0, "", "");
     let (ro, p) = interface(rt, "DOMRectReadOnly", rt.object_proto, |rt, _, a| {
         Ok(alloc(rt, Value::Rect(vector(a, false)), true))
     });
@@ -464,5 +593,57 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         let v = dict(rt, a.first(), false)?;
         Ok(rect(rt, v))
     });
-    rt.set_native_method(p, "toJSON", to_json);
+    rt.set_native_method(p, "toJSON", rect_to_json);
+    crate::web_apis::idl::finish(rt, "DOMRectReadOnly", None, 0, "", "");
+    crate::web_apis::idl::finish(rt, "DOMRect", Some("DOMRectReadOnly"), 0, "", "");
+    let (ctor, p) = interface(rt, "DOMQuad", rt.object_proto, |rt, this, a| {
+        if !matches!(this, JsVal::Object(id) if id != rt.global_obj) {
+            return Err(rt.throw_str("TypeError: DOMQuad requires new"));
+        }
+        let mut pts = [[0., 0., 0., 1.]; 4];
+        for (i, slot) in pts.iter_mut().enumerate() {
+            *slot = dict(rt, a.get(i), true)?;
+        }
+        Ok(alloc_quad(rt, pts))
+    });
+    rt.set_native_method(ctor, "fromRect", |rt, _, a| {
+        let [x, y, w, h] = dict(rt, a.first(), false)?;
+        Ok(alloc_quad(
+            rt,
+            [
+                [x, y, 0., 1.],
+                [x + w, y, 0., 1.],
+                [x + w, y + h, 0., 1.],
+                [x, y + h, 0., 1.],
+            ],
+        ))
+    });
+    rt.set_native_method(ctor, "fromQuad", |rt, _, a| {
+        let mut pts = [[0., 0., 0., 1.]; 4];
+        if let Some(val @ JsVal::Object(_)) = a.first() {
+            for (i, key) in QUAD.into_iter().enumerate() {
+                let prop = rt.get_prop(val, key)?;
+                if !prop.is_nullish() {
+                    pts[i] = dict(rt, Some(&prop), true)?;
+                }
+            }
+        }
+        Ok(alloc_quad(rt, pts))
+    });
+    macro_rules! quad_getter {
+        ($proto:expr, $($idx:literal => $key:literal),+) => {$({
+            let getter = rt.alloc_native_fn(concat!("get ", $key), |rt, this, _| {
+                let Some(pts) = quad_points(rt, &this) else {
+                    return Err(illegal(rt));
+                };
+                Ok(JsVal::Object(pts[$idx]))
+            });
+            rt.heap[getter.0].constructible = false;
+            rt.heap[$proto.0].accessor($key, getter, true, true);
+        })+};
+    }
+    quad_getter!(p, 0 => "p1", 1 => "p2", 2 => "p3", 3 => "p4");
+    rt.set_native_method(p, "getBounds", quad_bounds);
+    rt.set_native_method(p, "toJSON", quad_to_json);
+    crate::web_apis::idl::finish(rt, "DOMQuad", None, 0, "", "");
 }
