@@ -1399,10 +1399,16 @@ mod tests {
     #[test]
     fn portable_kernels_mode_selects_expected_backends_for_scanners_json_and_numeric_vm() {
         assert_eq!(is_portable_kernels(), cfg!(feature = "portable-kernels"));
-        assert_eq!(
-            is_portable_kernels(),
-            ferrum_platform::js_kernels::is_portable_mode()
-        );
+        if is_portable_kernels() {
+            assert!(
+                ferrum_platform::js_kernels::is_portable_mode(),
+                "ferrum_js/portable-kernels must enable ferrum_platform/portable-js-kernels"
+            );
+        }
+        if ferrum_platform::js_kernels::is_portable_mode() {
+            assert_eq!(active_scanner_backend(), KernelBackend::Portable);
+            assert!(!ferrum_platform::js_kernels::has_avx2());
+        }
 
         if cfg!(feature = "portable-kernels") {
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);

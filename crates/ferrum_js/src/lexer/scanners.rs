@@ -363,6 +363,11 @@ mod tests {
             assert_eq!(js_kernels::try_scan_template_run_prefix(&id96[..31]), None);
         } else {
             assert_eq!(active_backend(), KernelBackend::Portable);
+            assert_eq!(js_kernels::try_scan_whitespace_prefix(&ws96), None);
+            assert_eq!(js_kernels::try_scan_ascii_ident_prefix(&id96), None);
+            assert_eq!(js_kernels::try_scan_string_run_prefix(&id96, b'"'), None);
+            assert_eq!(js_kernels::try_scan_line_comment_prefix(&id96), None);
+            assert_eq!(js_kernels::try_scan_template_run_prefix(&id96), None);
         }
     }
 

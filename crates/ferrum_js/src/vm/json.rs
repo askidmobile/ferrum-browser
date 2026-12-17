@@ -860,6 +860,8 @@ mod tests {
             assert_eq!(js_kernels::try_scan_json_string(&buf96, 97), None);
         } else {
             assert_eq!(js_kernels::active_scanner_backend(), KernelBackend::Portable);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 0), None);
+            assert_eq!(js_kernels::try_scan_json_string(&buf96, 17), None);
         }
     }
 
