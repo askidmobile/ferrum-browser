@@ -180,7 +180,7 @@ impl Parser {
         let offset = self.tokens.get(self.pos).map(|t| t.start as usize).unwrap_or(source.len());
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let column = prefix.rsplit('\n').next().unwrap_or("").encode_utf16().count() + 1;
+        let column = crate::value::JsString::utf16_len_str(prefix.rsplit('\n').next().unwrap_or("")) + 1;
         format!("{err} at {line}:{column}")
     }
 

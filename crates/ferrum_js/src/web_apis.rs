@@ -2342,7 +2342,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(nid) = unwrap_dom_node(rt, &this) else {
             return Ok(JsVal::Number(0.0));
         };
-        let n = rt.doc.text_content(nid).encode_utf16().count();
+        let n = JsString::utf16_len_str(&rt.doc.text_content(nid));
         Ok(JsVal::Number(n as f64))
     });
     rt.set_native_method(dp, "getRootNode", |rt, this, args| {
@@ -3908,7 +3908,7 @@ pub fn get_dom_node_prop(
         },
         "length" => match &rt.doc.nodes[nid.0].kind {
             NodeKind::Text(t) | NodeKind::Comment(t) => {
-                Some(Ok(JsVal::Number(t.encode_utf16().count() as f64)))
+                Some(Ok(JsVal::Number(JsString::utf16_len_str(t) as f64)))
             }
             NodeKind::Element(el) if el.tag_name == "form" => {
                 let n = collect_form_controls(&rt.doc, nid).len();
@@ -4093,7 +4093,7 @@ pub fn get_dom_node_prop(
             let range = el.selection_utf16();
             let (a, b) = el.selection_ends();
             Some(Ok(match key {
-                "textLength" => JsVal::Number(el.input_value.encode_utf16().count() as f64),
+                "textLength" => JsVal::Number(JsString::utf16_len_str(&el.input_value) as f64),
                 "selectionStart" => JsVal::Number(range.0 as f64),
                 "selectionEnd" => JsVal::Number(range.1 as f64),
                 _ => JsVal::str(if a > b { "backward" } else if a < b { "forward" } else { "none" }),
