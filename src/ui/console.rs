@@ -153,6 +153,7 @@ pub struct ConsoleViewState {
     pub pinned_to_bottom: bool,
     pub selection: Option<ConsoleSelection>,
     pub drag_mode: Option<ConsoleDragMode>,
+    caret_anchor: Option<ConsolePos>,
     last_nav_generation: u64,
     cleared_watermark: Vec<WatermarkEntry>,
     visible_entries: Vec<ConsoleEntry>,
@@ -169,6 +170,7 @@ impl Default for ConsoleViewState {
             pinned_to_bottom: true,
             selection: None,
             drag_mode: None,
+            caret_anchor: None,
             last_nav_generation: 0,
             cleared_watermark: Vec::new(),
             visible_entries: Vec::new(),
@@ -202,6 +204,19 @@ impl DevToolsConsoleStore {
     pub fn remove(&mut self, tab_id: u32) {
         self.views.remove(&tab_id);
     }
+
+    /// Cancels any active drag selection across all tabs and returns whether
+    /// any tab had an active drag.
+    pub fn cancel_all_drags(&mut self) -> bool {
+        let mut had_drag = false;
+        for view in self.views.values_mut() {
+            if view.drag_mode.is_some() {
+                had_drag = true;
+            }
+            view.mouse_up();
+        }
+        had_drag
+    }
 }
 
 /// Returns the interior rectangle inside the 1px console viewport border.
@@ -218,7 +233,7 @@ pub fn inner_viewport(viewport: Rect) -> Rect {
 /// given console viewport rectangle.
 pub fn content_metrics(viewport: Rect) -> (f32, f32, f32, f32) {
     let row_x = viewport.x + 1.0;
-    let row_w = (viewport.width - SCROLLBAR_W - 2.0).max(16.0);
+    let row_w = (viewport.width - SCROLLBAR_W - 1.0).max(16.0);
     let text_x = row_x + TEXT_LEFT_INSET;
     let text_max_w = (row_w - TEXT_LEFT_INSET - TEXT_RIGHT_INSET).max(16.0);
     (row_x, row_w, text_x, text_max_w)
@@ -507,7 +522,8 @@ pub fn hit_test(
     y: f32,
     fonts: &mut FontSystem,
 ) -> Option<ConsolePos> {
-    if layout.rows.is_empty() || entries.is_empty() {
+    let entry_count = layout.rows.len().min(entries.len());
+    if entry_count == 0 {
         return None;
     }
     let (_, _, text_x, _) = content_metrics(viewport);
@@ -520,20 +536,21 @@ pub fn hit_test(
         });
     }
     if cy >= layout.total_height {
-        let last_idx = entries.len() - 1;
-        let (_, last_text) = classify_entry(&entries[last_idx]);
+        let last_idx = entry_count - 1;
+        let last_entry = entries.get(last_idx)?;
+        let (_, last_text) = classify_entry(last_entry);
         return Some(ConsolePos {
             entry_idx: last_idx,
             byte_offset: last_text.len(),
         });
     }
 
-    let row_idx = layout
-        .rows
+    let row_idx = layout.rows[..entry_count]
         .partition_point(|row| row.y + row.height <= cy)
-        .min(layout.rows.len() - 1);
-    let row = &layout.rows[row_idx];
-    let (_, display_text) = classify_entry(&entries[row_idx]);
+        .min(entry_count - 1);
+    let row = layout.rows.get(row_idx)?;
+    let entry = entries.get(row_idx)?;
+    let (_, display_text) = classify_entry(entry);
     if row.lines.is_empty() {
         return Some(ConsolePos {
             entry_idx: row_idx,
@@ -709,7 +726,7 @@ fn resolve_visible_start(
     watermark: &mut Vec<WatermarkEntry>,
     raw_entries: &[ConsoleEntry],
 ) -> usize {
-    if watermark.is_empty() {
+    if watermark.is_empty() || raw_entries.is_empty() {
         return 0;
     }
     if raw_entries.len() >= watermark.len()
@@ -720,16 +737,20 @@ fn resolve_visible_start(
     {
         return watermark.len();
     }
-    for shift in 1..watermark.len() {
-        let rem = watermark.len() - shift;
-        if rem <= raw_entries.len()
-            && watermark[shift..]
+    // Sliding-window rotation only occurs when the capped console buffer stays
+    // at least as long as the clear watermark; a shorter buffer means the page
+    // cleared or reset its console and must not falsely match a trailing entry.
+    if raw_entries.len() >= watermark.len() {
+        for shift in 1..watermark.len() {
+            let rem = watermark.len() - shift;
+            if watermark[shift..]
                 .iter()
                 .zip(&raw_entries[..rem])
                 .all(|(w, e)| watermark_matches(w, e))
-        {
-            watermark.drain(..shift);
-            return rem;
+            {
+                watermark.drain(..shift);
+                return rem;
+            }
         }
     }
     watermark.clear();
@@ -775,7 +796,7 @@ impl ConsoleViewState {
     }
 
     pub fn scrollbar_thumb(&self, track: Rect, viewport_h: f32) -> Option<Rect> {
-        if track.width <= 0.0 || track.height <= 0.0 {
+        if track.width <= 0.0 || track.height < 4.0 {
             return None;
         }
         let inner_h = (viewport_h - 2.0).max(1.0);
@@ -783,7 +804,8 @@ impl ConsoleViewState {
             return None;
         }
         let ratio = (inner_h / self.layout.total_height).clamp(0.0, 1.0);
-        let thumb_h = (track.height * ratio).clamp(24.0, track.height);
+        let min_h = 24.0f32.min(track.height);
+        let thumb_h = (track.height * ratio).clamp(min_h, track.height);
         let max_s = self.max_scroll(viewport_h).max(1.0);
         let frac = (self.scroll_y / max_s).clamp(0.0, 1.0);
         let thumb_y = track.y + frac * (track.height - thumb_h);
@@ -793,6 +815,25 @@ impl ConsoleViewState {
             width: (track.width - 2.0).max(4.0),
             height: thumb_h,
         })
+    }
+
+    /// Re-wraps and clamps scroll for viewport resize without changing entries
+    /// (used when a remote worker still holds a non-Console inspector snapshot).
+    pub fn sync_viewport_only(&mut self, viewport: Rect, fonts: &mut FontSystem) {
+        let (_, _, _, text_max_w) = content_metrics(viewport);
+        if (self.layout.text_max_w - text_max_w).abs() >= 0.5 {
+            self.layout = layout_entries(fonts, &self.visible_entries, text_max_w);
+        }
+        self.clamp_selection();
+        let max_s = self.max_scroll(viewport.height);
+        if self.pinned_to_bottom {
+            self.scroll_y = max_s;
+        } else {
+            self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+            if max_s <= 0.5 {
+                self.pinned_to_bottom = true;
+            }
+        }
     }
 
     /// Synchronizes cached visible entries, wrapped row layout, scroll clamping,
@@ -811,6 +852,7 @@ impl ConsoleViewState {
             self.layout = ConsoleLayout::default();
             self.selection = None;
             self.drag_mode = None;
+            self.caret_anchor = None;
             self.scroll_y = 0.0;
             self.pinned_to_bottom = true;
         }
@@ -824,8 +866,6 @@ impl ConsoleViewState {
         let is_pure_append = !same_entries
             && visible.len() > self.visible_entries.len()
             && entries_equal(&self.visible_entries, &visible[..self.visible_entries.len()]);
-
-        let entries_grew = visible.len() > self.visible_entries.len();
 
         if same_entries && !width_changed {
             // Only viewport height could have changed: clamp or stay pinned.
@@ -855,6 +895,7 @@ impl ConsoleViewState {
                 // Entries changed structurally (clear, rotation, reset): drop stale selection.
                 self.selection = None;
                 self.drag_mode = None;
+                self.caret_anchor = None;
             }
             self.visible_entries.clear();
             self.visible_entries.extend_from_slice(visible);
@@ -864,8 +905,7 @@ impl ConsoleViewState {
         self.clamp_selection();
 
         let max_s = self.max_scroll(viewport.height);
-        if self.pinned_to_bottom && (entries_grew || width_changed || self.scroll_y >= max_s - 1.0)
-        {
+        if self.pinned_to_bottom {
             self.scroll_y = max_s;
         } else {
             self.scroll_y = self.scroll_y.clamp(0.0, max_s);
@@ -875,22 +915,29 @@ impl ConsoleViewState {
         }
     }
 
-    fn clamp_selection(&mut self) {
-        let Some(mut sel) = self.selection else {
-            return;
-        };
+    fn clamp_pos(&self, mut pos: ConsolePos) -> Option<ConsolePos> {
         if self.visible_entries.is_empty() {
-            self.selection = None;
-            return;
+            return None;
         }
         let max_idx = self.visible_entries.len() - 1;
-        sel.anchor.entry_idx = sel.anchor.entry_idx.min(max_idx);
-        sel.focus.entry_idx = sel.focus.entry_idx.min(max_idx);
-        let (_, a_text) = classify_entry(&self.visible_entries[sel.anchor.entry_idx]);
-        let (_, f_text) = classify_entry(&self.visible_entries[sel.focus.entry_idx]);
-        sel.anchor.byte_offset = clamp_char_boundary(a_text, sel.anchor.byte_offset);
-        sel.focus.byte_offset = clamp_char_boundary(f_text, sel.focus.byte_offset);
-        self.selection = Some(sel);
+        pos.entry_idx = pos.entry_idx.min(max_idx);
+        let entry = self.visible_entries.get(pos.entry_idx)?;
+        let (_, text) = classify_entry(entry);
+        pos.byte_offset = clamp_char_boundary(text, pos.byte_offset);
+        Some(pos)
+    }
+
+    fn clamp_selection(&mut self) {
+        self.caret_anchor = self.caret_anchor.and_then(|p| self.clamp_pos(p));
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let (Some(anchor), Some(focus)) = (self.clamp_pos(sel.anchor), self.clamp_pos(sel.focus))
+        else {
+            self.selection = None;
+            return;
+        };
+        self.selection = Some(ConsoleSelection { anchor, focus });
     }
 
     /// Clears the visible console entries without mutating the page JS heap.
@@ -910,6 +957,7 @@ impl ConsoleViewState {
         };
         self.selection = None;
         self.drag_mode = None;
+        self.caret_anchor = None;
         self.scroll_y = 0.0;
         self.pinned_to_bottom = true;
     }
@@ -918,14 +966,17 @@ impl ConsoleViewState {
     pub fn select_all(&mut self) -> bool {
         let Some(last) = self.visible_entries.last() else {
             self.selection = None;
+            self.caret_anchor = None;
             return false;
         };
         let (_, last_text) = classify_entry(last);
+        let anchor = ConsolePos {
+            entry_idx: 0,
+            byte_offset: 0,
+        };
+        self.caret_anchor = Some(anchor);
         self.selection = Some(ConsoleSelection {
-            anchor: ConsolePos {
-                entry_idx: 0,
-                byte_offset: 0,
-            },
+            anchor,
             focus: ConsolePos {
                 entry_idx: self.visible_entries.len() - 1,
                 byte_offset: last_text.len(),
@@ -936,7 +987,8 @@ impl ConsoleViewState {
 
     pub fn clear_selection(&mut self) -> bool {
         self.drag_mode = None;
-        self.selection.take().is_some()
+        self.caret_anchor = None;
+        self.selection.take().is_some_and(|s| !s.is_empty())
     }
 
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) -> bool {
@@ -1020,7 +1072,10 @@ impl ConsoleViewState {
 
         match self.click_streak {
             2 => {
-                let (_, text) = classify_entry(&self.visible_entries[pos.entry_idx]);
+                let Some(entry) = self.visible_entries.get(pos.entry_idx) else {
+                    return;
+                };
+                let (_, text) = classify_entry(entry);
                 let (ws, we) = word_range_at(text, pos.byte_offset);
                 let start = ConsolePos {
                     entry_idx: pos.entry_idx,
@@ -1030,6 +1085,7 @@ impl ConsoleViewState {
                     entry_idx: pos.entry_idx,
                     byte_offset: we,
                 };
+                self.caret_anchor = Some(start);
                 self.selection = Some(ConsoleSelection {
                     anchor: start,
                     focus: end,
@@ -1039,12 +1095,17 @@ impl ConsoleViewState {
                 });
             }
             3 => {
-                let (_, text) = classify_entry(&self.visible_entries[pos.entry_idx]);
+                let Some(entry) = self.visible_entries.get(pos.entry_idx) else {
+                    return;
+                };
+                let (_, text) = classify_entry(entry);
+                let start = ConsolePos {
+                    entry_idx: pos.entry_idx,
+                    byte_offset: 0,
+                };
+                self.caret_anchor = Some(start);
                 self.selection = Some(ConsoleSelection {
-                    anchor: ConsolePos {
-                        entry_idx: pos.entry_idx,
-                        byte_offset: 0,
-                    },
+                    anchor: start,
                     focus: ConsolePos {
                         entry_idx: pos.entry_idx,
                         byte_offset: text.len(),
@@ -1056,13 +1117,12 @@ impl ConsoleViewState {
             }
             _ => {
                 if shift
-                    && let Some(existing) = self.selection
+                    && let Some(anchor) = self.selection.map(|s| s.anchor).or(self.caret_anchor)
                 {
-                    self.selection = Some(ConsoleSelection {
-                        anchor: existing.anchor,
-                        focus: pos,
-                    });
+                    self.caret_anchor = Some(anchor);
+                    self.selection = Some(ConsoleSelection { anchor, focus: pos });
                 } else {
+                    self.caret_anchor = Some(pos);
                     self.selection = Some(ConsoleSelection {
                         anchor: pos,
                         focus: pos,
@@ -1109,13 +1169,21 @@ impl ConsoleViewState {
 
         match mode {
             ConsoleDragMode::Char => {
-                let anchor = self.selection.map_or(pos, |s| s.anchor);
+                let anchor = self
+                    .selection
+                    .map(|s| s.anchor)
+                    .or(self.caret_anchor)
+                    .unwrap_or(pos);
+                self.caret_anchor = Some(anchor);
                 self.selection = Some(ConsoleSelection { anchor, focus: pos });
             }
             ConsoleDragMode::Word {
                 origin: (orig_s, orig_e),
             } => {
-                let (_, text) = classify_entry(&self.visible_entries[pos.entry_idx]);
+                let Some(entry) = self.visible_entries.get(pos.entry_idx) else {
+                    return false;
+                };
+                let (_, text) = classify_entry(entry);
                 let (ws, we) = word_range_at(text, pos.byte_offset);
                 let cur_s = ConsolePos {
                     entry_idx: pos.entry_idx,
@@ -1130,17 +1198,23 @@ impl ConsoleViewState {
                 } else {
                     (orig_s, cur_e)
                 };
+                self.caret_anchor = Some(anchor);
                 self.selection = Some(ConsoleSelection { anchor, focus });
             }
             ConsoleDragMode::Entry { origin_entry } => {
                 let lo = origin_entry.min(pos.entry_idx);
                 let hi = origin_entry.max(pos.entry_idx);
-                let (_, hi_text) = classify_entry(&self.visible_entries[hi]);
+                let Some(hi_entry) = self.visible_entries.get(hi) else {
+                    return false;
+                };
+                let (_, hi_text) = classify_entry(hi_entry);
+                let anchor = ConsolePos {
+                    entry_idx: lo,
+                    byte_offset: 0,
+                };
+                self.caret_anchor = Some(anchor);
                 self.selection = Some(ConsoleSelection {
-                    anchor: ConsolePos {
-                        entry_idx: lo,
-                        byte_offset: 0,
-                    },
+                    anchor,
                     focus: ConsolePos {
                         entry_idx: hi,
                         byte_offset: hi_text.len(),
@@ -2507,5 +2581,228 @@ mod tests {
         );
         assert!(!app.devtools_console.get(tab_id).unwrap().has_entries());
         assert!(app.devtools_console.get(tab_id).unwrap().selected_text().is_none());
+    }
+
+    #[test]
+    fn short_window_scrollbar_thumb_never_panics() {
+        use crate::app::BrowserApp;
+        use crate::ui::DevToolsTab;
+        use ferrum_platform::{PlatformWindow, WindowConfig};
+
+        let mut fonts = FontSystem::new();
+        let entries = vec![
+            entry(LogLevel::Error, "Error 1"),
+            entry(LogLevel::Warn, "Warn 2"),
+            entry(LogLevel::Log, "Log 3"),
+        ];
+        let mut view = ConsoleViewState::default();
+        let short_vp = Rect {
+            x: 10.0,
+            y: 10.0,
+            width: 320.0,
+            height: 16.0,
+        };
+        view.sync(1, &entries, short_vp, &mut fonts);
+        for track_h in [0.0f32, 1.0, 3.9, 4.0, 10.0, 23.5, 24.0, 80.0] {
+            let track = Rect {
+                x: short_vp.right() - SCROLLBAR_W,
+                y: short_vp.y + 1.0,
+                width: SCROLLBAR_W - 1.0,
+                height: track_h,
+            };
+            let thumb = view.scrollbar_thumb(track, short_vp.height);
+            if track_h < 4.0 {
+                assert!(thumb.is_none());
+            } else {
+                let t = thumb.expect("thumb present for track_h >= 4");
+                assert!(t.height > 0.0 && t.height <= track_h + 0.01);
+                assert!(t.y >= track.y - 0.01 && t.bottom() <= track.bottom() + 0.01);
+            }
+        }
+
+        // Real short BrowserApp window (225px high with bookmarks bar + DevTools Console).
+        let mut app = BrowserApp::new_isolated(900, 225, Some("about:blank"));
+        let mut win = PlatformWindow::new_headless(WindowConfig {
+            width: 900,
+            height: 225,
+            ..Default::default()
+        });
+        app.storage.settings.show_bookmark_bar = true;
+        app.show_devtools = true;
+        app.devtools_tab = DevToolsTab::Console;
+        app.cur_tab_mut()
+            .js
+            .as_mut()
+            .unwrap()
+            .console
+            .extend(entries);
+        app.render_and_present(&mut win);
+        let tb = app.chrome_layout.devtools_console_scrollbar_thumb;
+        let tr = app.chrome_layout.devtools_console_scrollbar_track;
+        assert!(tb.height <= tr.height + 0.01);
+    }
+
+    #[test]
+    fn clear_watermark_survives_transient_empty_and_handles_shorter_relog() {
+        let mut fonts = FontSystem::new();
+        let vp = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 160.0,
+        };
+        let mut view = ConsoleViewState::default();
+
+        // 1. Transient empty snapshot (e.g. DevTools panel switch in worker mode) preserves watermark.
+        let initial = vec![entry(LogLevel::Log, "A"), entry(LogLevel::Warn, "B")];
+        view.sync(1, &initial, vp, &mut fonts);
+        view.clear(&initial);
+        view.sync(1, &[], vp, &mut fonts);
+        assert!(view.visible_entries().is_empty());
+        view.sync(1, &initial, vp, &mut fonts);
+        assert!(
+            view.visible_entries().is_empty(),
+            "cleared entries must not reappear after a transient empty snapshot"
+        );
+
+        // 2. Identical entries cleared -> page calls console.clear(); console.log("ok") (shorter slice).
+        let dup = vec![entry(LogLevel::Log, "ok"), entry(LogLevel::Log, "ok")];
+        view.sync(2, &dup, vp, &mut fonts);
+        assert_eq!(view.visible_entries().len(), 2);
+        view.clear(&dup);
+        view.sync(2, &dup, vp, &mut fonts);
+        assert!(view.visible_entries().is_empty());
+        let relogged = vec![entry(LogLevel::Log, "ok")];
+        view.sync(2, &relogged, vp, &mut fonts);
+        assert_eq!(
+            view.visible_entries().len(),
+            1,
+            "shorter post-clear log must not falsely match trailing watermark suffix"
+        );
+        assert_eq!(view.visible_entries()[0].text, "ok");
+
+        // 3. sync_viewport_only re-wraps cached entries without discarding them.
+        let narrow = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 140.0,
+            height: 160.0,
+        };
+        view.sync_viewport_only(narrow, &mut fonts);
+        assert_eq!(view.visible_entries().len(), 1);
+    }
+
+    #[test]
+    fn shift_click_extends_selection_from_previous_single_click() {
+        let mut fonts = FontSystem::new();
+        let entries = vec![
+            entry(LogLevel::Log, "alpha beta gamma delta"),
+            entry(LogLevel::Log, "second line here"),
+        ];
+        let vp = Rect {
+            x: 20.0,
+            y: 40.0,
+            width: 340.0,
+            height: 200.0,
+        };
+        let mut view = ConsoleViewState::default();
+        view.sync(1, &entries, vp, &mut fonts);
+
+        let (_, _, text_x, _) = content_metrics(vp);
+        let inner = inner_viewport(vp);
+        let row0_y = inner.y + ROW_PAD_TOP + 6.0;
+        let x_beta = text_x
+            + fonts.measure_text("alpha ", FONT_MONO, CONSOLE_FONT_SIZE, 400, false, 0.0);
+        let x_delta = text_x
+            + fonts.measure_text("alpha beta gamma ", FONT_MONO, CONSOLE_FONT_SIZE, 400, false, 0.0);
+        let x_alpha = text_x + 1.0;
+
+        let t0 = Instant::now();
+        // Single-click + release sets caret anchor with no visible selection.
+        view.mouse_down_at(vp, x_beta, row0_y, false, t0, &mut fonts);
+        view.mouse_up();
+        assert!(!view.has_selection());
+
+        // Shift+Click forward extends from saved caret anchor.
+        view.mouse_down_at(
+            vp,
+            x_delta,
+            row0_y,
+            true,
+            t0 + Duration::from_secs(1),
+            &mut fonts,
+        );
+        view.mouse_up();
+        assert_eq!(view.selected_text().as_deref(), Some("beta gamma "));
+
+        // Shift+Click backward extends in reverse from the same anchor.
+        view.mouse_down_at(
+            vp,
+            x_alpha,
+            row0_y,
+            true,
+            t0 + Duration::from_secs(2),
+            &mut fonts,
+        );
+        view.mouse_up();
+        assert_eq!(view.selected_text().as_deref(), Some("alpha "));
+
+        // clear_selection reports true once for a non-empty selection, then false.
+        assert!(view.clear_selection());
+        assert!(!view.clear_selection());
+    }
+
+    #[test]
+    fn pinned_auto_scroll_tracks_taller_replacement_at_fixed_cap() {
+        let mut fonts = FontSystem::new();
+        let vp = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 240.0,
+            height: 110.0,
+        };
+        let mut entries: Vec<ConsoleEntry> = (0..6)
+            .map(|i| entry(LogLevel::Log, &format!("short {i}")))
+            .collect();
+        let mut view = ConsoleViewState::default();
+        view.sync(1, &entries, vp, &mut fonts);
+        assert!(view.pinned_to_bottom);
+        let max_before = view.max_scroll(vp.height);
+        assert!((view.scroll_y - max_before).abs() < 0.5);
+
+        // Rotate at fixed cap: drop a 1-line entry, append a tall multi-line entry.
+        entries.remove(0);
+        entries.push(entry(
+            LogLevel::Error,
+            "StackError: line1\n    at frame2\n    at frame3\n    at frame4\n    at frame5",
+        ));
+        view.sync(1, &entries, vp, &mut fonts);
+        let max_after = view.max_scroll(vp.height);
+        assert!(max_after > max_before + 30.0);
+        assert!(view.pinned_to_bottom);
+        assert!(
+            (view.scroll_y - max_after).abs() < 0.5,
+            "pinned scroll_y ({}) must snap to new max_scroll ({})",
+            view.scroll_y,
+            max_after
+        );
+
+        // Defensive: hit_test with mismatched shorter entries slice never panics.
+        let pos = hit_test(
+            view.layout(),
+            &entries[..2],
+            vp,
+            0.0,
+            20.0,
+            vp.y + 5000.0,
+            &mut fonts,
+        );
+        assert_eq!(
+            pos,
+            Some(ConsolePos {
+                entry_idx: 1,
+                byte_offset: entries[1].text.len(),
+            })
+        );
     }
 }

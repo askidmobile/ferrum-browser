@@ -325,6 +325,7 @@ impl BrowserApp {
 
     fn refresh_after_tab_switch(&mut self) {
         self.focus = ActiveFocus::Page;
+        self.cancel_console_drags();
         self.suggestions.clear();
         self.selected_suggestion = None;
         self.show_site_info = false;
@@ -525,6 +526,7 @@ impl BrowserApp {
 
     fn toggle_devtools(&mut self) {
         self.show_devtools = !self.show_devtools;
+        self.cancel_console_drags();
         if !self.show_devtools
             && matches!(
                 self.focus,
@@ -537,6 +539,12 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    fn cancel_console_drags(&mut self) -> bool {
+        self.dragging_console_scrollbar = None;
+        self.dragging_repl = false;
+        self.devtools_console.cancel_all_drags()
+    }
+
     fn sync_console_view(&mut self) {
         if !self.show_devtools || self.devtools_tab != DevToolsTab::Console {
             return;
@@ -547,7 +555,13 @@ impl BrowserApp {
         let info = tab.inspector(DevToolsTab::Console);
         let viewport = self.chrome_layout.devtools_console_rect;
         let view = self.devtools_console.get_or_default_mut(tab_id);
-        view.sync(nav_gen, &info.console, viewport, &mut self.fonts);
+        let stale_non_console = info.console.is_empty()
+            && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
+        if stale_non_console {
+            view.sync_viewport_only(viewport, &mut self.fonts);
+        } else {
+            view.sync(nav_gen, &info.console, viewport, &mut self.fonts);
+        }
         let track = self.chrome_layout.devtools_console_scrollbar_track;
         self.chrome_layout.devtools_console_scrollbar_thumb = view
             .scrollbar_thumb(track, viewport.height)
@@ -599,8 +613,12 @@ impl BrowserApp {
         let tab = &self.tabs[self.active_tab];
         let tab_id = tab.id;
         let info = tab.inspector(DevToolsTab::Console);
-        let view = self.devtools_console.get_or_default_mut(tab_id);
-        view.clear(&info.console);
+        let stale_non_console = info.console.is_empty()
+            && (!info.rows.is_empty() || !info.network.is_empty() || info.node.is_some());
+        if !stale_non_console {
+            let view = self.devtools_console.get_or_default_mut(tab_id);
+            view.clear(&info.console);
+        }
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
@@ -823,13 +841,8 @@ impl BrowserApp {
                     self.menu_keys.clear();
                     self.exit_fullscreen(window);
                     self.dragging_scrollbar = None;
-                    self.dragging_console_scrollbar = None;
                     self.dragging_omnibox = false;
-                    self.dragging_repl = false;
-                    let tab_id = self.cur_tab().id;
-                    if let Some(view) = self.devtools_console.get_mut(tab_id) {
-                        view.mouse_up();
-                    }
+                    self.cancel_console_drags();
                 }
                 self.needs_redraw = true;
             }
@@ -861,7 +874,11 @@ impl BrowserApp {
                 if let Some(grab_offset) = self.dragging_console_scrollbar {
                     self.sync_console_view();
                     let track = self.chrome_layout.devtools_console_scrollbar_track;
-                    let thumb_h = self.chrome_layout.devtools_console_scrollbar_thumb.height.max(24.0);
+                    let thumb_h = self
+                        .chrome_layout
+                        .devtools_console_scrollbar_thumb
+                        .height
+                        .clamp(0.0, track.height);
                     let avail = (track.height - thumb_h).max(1.0);
                     let frac = ((y - track.y - grab_offset) / avail).clamp(0.0, 1.0);
                     let vp_h = self.chrome_layout.devtools_console_rect.height;
@@ -971,14 +988,8 @@ impl BrowserApp {
             } => {
                 self.mouse_pos = (x, y);
                 self.dragging_scrollbar = None;
-                self.dragging_console_scrollbar = None;
                 self.dragging_omnibox = false;
-                self.dragging_repl = false;
-                let tab_id = self.cur_tab().id;
-                if let Some(view) = self.devtools_console.get_mut(tab_id)
-                    && view.drag_mode.is_some()
-                {
-                    view.mouse_up();
+                if self.cancel_console_drags() {
                     self.top_chrome_dirty = true;
                     self.needs_redraw = true;
                 }
@@ -1526,6 +1537,7 @@ impl BrowserApp {
             .enumerate()
             {
                 if self.chrome_layout.devtools_tab_btns[i].contains(x, y) {
+                    self.cancel_console_drags();
                     self.devtools_tab = kind;
                     if kind != DevToolsTab::Console
                         && matches!(
