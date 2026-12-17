@@ -600,6 +600,25 @@ fn standalone_svg_style_element_class_participates_in_combinators() {
 }
 
 #[test]
+fn standalone_svg_style_utf8_at_rules_and_font_src_never_panic() {
+    let img = icon(
+        r##"<svg viewBox="0 0 10 10" width="10" height="10">
+            <style>
+                @aaaaaé;
+                @import aaaé;
+                @font-face {
+                    font-family: a;
+                    src: é, aaaaaaaaaaaaaaaaaé, image-set(aaaé);
+                }
+                rect { fill: #12AB34; }
+            </style>
+            <rect width="10" height="10"/>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x12, 0xAB, 0x34, 255]);
+}
+
+#[test]
 fn standalone_svg_style_media_viewport_and_empty_char_data() {
     // 1. Both `@media` rules and `<style media="...">` use the requested decode viewport.
     let responsive = br##"<svg viewBox="0 0 10 10" width="10" height="10">

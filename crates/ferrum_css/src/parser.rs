@@ -749,16 +749,17 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
 }
 
 fn extract_import_url(header: &str) -> Option<String> {
-    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("@import") {
+    if !header.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("@import")) {
         return None;
     }
     let rest = header.get(7..)?.trim();
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
         crate::style::extract_css_url(rest)
     } else if rest.starts_with('"') || rest.starts_with('\'') {
         let q = rest.chars().next()?;
-        let end = rest[1..].find(q)?;
-        Some(rest[1..1 + end].to_owned())
+        let tail = rest.get(1..)?;
+        let end = tail.find(q)?;
+        Some(tail[..end].to_owned())
     } else {
         None
     }

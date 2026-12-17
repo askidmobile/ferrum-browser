@@ -4376,7 +4376,7 @@ fn extract_image_set_url(inner: &str) -> Option<String> {
         let (url, rest) = if c.starts_with('"') || c.starts_with('\'') {
             let (u, n) = parse_quoted_css_string(c)?;
             (u, &c[n..])
-        } else if c.len() >= 4 && c[..4].eq_ignore_ascii_case("url(") {
+        } else if c.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
             let (u, n) = parse_url_fn_at(c)?;
             (u, &c[n..])
         } else {
@@ -4426,14 +4426,19 @@ pub(crate) fn extract_css_url(val: &str) -> Option<String> {
             i += 1;
             continue;
         }
+        if b >= 0x80 {
+            i += 1;
+            continue;
+        }
         let prev_ident = i > 0
             && (bytes[i - 1].is_ascii_alphanumeric()
                 || bytes[i - 1] == b'-'
                 || bytes[i - 1] == b'_');
         if !prev_ident {
             let slice = &val[i..];
-            if slice.len() >= 18
-                && slice[..18].eq_ignore_ascii_case("-webkit-image-set(")
+            if slice
+                .get(..18)
+                .is_some_and(|p| p.eq_ignore_ascii_case("-webkit-image-set("))
                 && let Some((inner, end)) = parse_balanced_parens_inner(slice, 17)
             {
                 if let Some(u) = extract_image_set_url(inner) {
@@ -4442,8 +4447,9 @@ pub(crate) fn extract_css_url(val: &str) -> Option<String> {
                 i += end;
                 continue;
             }
-            if slice.len() >= 10
-                && slice[..10].eq_ignore_ascii_case("image-set(")
+            if slice
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("image-set("))
                 && let Some((inner, end)) = parse_balanced_parens_inner(slice, 9)
             {
                 if let Some(u) = extract_image_set_url(inner) {
@@ -4452,10 +4458,10 @@ pub(crate) fn extract_css_url(val: &str) -> Option<String> {
                 i += end;
                 continue;
             }
-            if slice.len() >= 4 && slice[..4].eq_ignore_ascii_case("url(") {
-                if let Some((u, _)) = parse_url_fn_at(slice) {
-                    return Some(u);
-                }
+            if slice.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url("))
+                && let Some((u, _)) = parse_url_fn_at(slice)
+            {
+                return Some(u);
             }
         }
         i += 1;
