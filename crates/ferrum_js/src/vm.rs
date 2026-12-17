@@ -6417,34 +6417,348 @@ impl JsRuntime {
             Ok(JsVal::Number(parse_js_int(&s,radix)))
         });
         self.set_global_fn("btoa", |rt, _, args| {
-            let s = args
-                .first()
-                .map(|v| rt.val_to_string(v))
-                .unwrap_or_default();
-            if s.chars().any(|c| c as u32 > 255) {
-                return Err(rt.throw_str("InvalidCharacterError: btoa requires a binary string"));
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            fn encode_latin1(s: &str) -> Result<String, ()> {
+                let bytes = s.as_bytes();
+                if bytes.is_empty() {
+                    return Ok(String::new());
+                }
+                let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+                let mut i = 0usize;
+                let mut group = [0u8; 3];
+                let mut glen = 0usize;
+                while i < bytes.len() {
+                    if glen == 0 {
+                        let mut done12 = 0usize;
+                        for src in bytes[i..].chunks_exact(12) {
+                            let hi = u64::from_be_bytes([
+                                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+                            ]);
+                            let lo = u32::from_be_bytes([src[8], src[9], src[10], src[11]]);
+                            if ((hi | u64::from(lo)) & 0x8080_8080_8080_8080) != 0 {
+                                break;
+                            }
+                            let w0 = hi;
+                            let w1 = (hi << 32) | u64::from(lo);
+                            out.extend_from_slice(&[
+                                TABLE[((w0 >> 58) & 63) as usize],
+                                TABLE[((w0 >> 52) & 63) as usize],
+                                TABLE[((w0 >> 46) & 63) as usize],
+                                TABLE[((w0 >> 40) & 63) as usize],
+                                TABLE[((w0 >> 34) & 63) as usize],
+                                TABLE[((w0 >> 28) & 63) as usize],
+                                TABLE[((w0 >> 22) & 63) as usize],
+                                TABLE[((w0 >> 16) & 63) as usize],
+                                TABLE[((w1 >> 42) & 63) as usize],
+                                TABLE[((w1 >> 36) & 63) as usize],
+                                TABLE[((w1 >> 30) & 63) as usize],
+                                TABLE[((w1 >> 24) & 63) as usize],
+                                TABLE[((w1 >> 18) & 63) as usize],
+                                TABLE[((w1 >> 12) & 63) as usize],
+                                TABLE[((w1 >> 6) & 63) as usize],
+                                TABLE[(w1 & 63) as usize],
+                            ]);
+                            done12 += 1;
+                        }
+                        i += done12 * 12;
+                        let mut done3 = 0usize;
+                        for src in bytes[i..].chunks_exact(3) {
+                            let (b0, b1, b2) = (src[0], src[1], src[2]);
+                            if (b0 | b1 | b2) & 0x80 != 0 {
+                                break;
+                            }
+                            let n = ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize);
+                            out.extend_from_slice(&[
+                                TABLE[(n >> 18) & 63],
+                                TABLE[(n >> 12) & 63],
+                                TABLE[(n >> 6) & 63],
+                                TABLE[n & 63],
+                            ]);
+                            done3 += 1;
+                        }
+                        i += done3 * 3;
+                        if i == bytes.len() {
+                            break;
+                        }
+                    }
+                    let b = bytes[i];
+                    let latin1 = if b < 0x80 {
+                        i += 1;
+                        b
+                    } else if b == 0xC2 {
+                        let v = bytes[i + 1];
+                        i += 2;
+                        v
+                    } else if b == 0xC3 {
+                        let v = bytes[i + 1] | 0x40;
+                        i += 2;
+                        v
+                    } else {
+                        return Err(());
+                    };
+                    group[glen] = latin1;
+                    glen += 1;
+                    if glen == 3 {
+                        let n = ((group[0] as usize) << 16)
+                            | ((group[1] as usize) << 8)
+                            | (group[2] as usize);
+                        out.extend_from_slice(&[
+                            TABLE[(n >> 18) & 63],
+                            TABLE[(n >> 12) & 63],
+                            TABLE[(n >> 6) & 63],
+                            TABLE[n & 63],
+                        ]);
+                        glen = 0;
+                    }
+                }
+                match glen {
+                    1 => {
+                        let n = (group[0] as usize) << 16;
+                        out.extend_from_slice(&[
+                            TABLE[(n >> 18) & 63],
+                            TABLE[(n >> 12) & 63],
+                            b'=',
+                            b'=',
+                        ]);
+                    }
+                    2 => {
+                        let n = ((group[0] as usize) << 16) | ((group[1] as usize) << 8);
+                        out.extend_from_slice(&[
+                            TABLE[(n >> 18) & 63],
+                            TABLE[(n >> 12) & 63],
+                            TABLE[(n >> 6) & 63],
+                            b'=',
+                        ]);
+                    }
+                    _ => {}
+                }
+                // SAFETY: Every byte written comes from ASCII `TABLE` or `b'='`.
+                Ok(unsafe { String::from_utf8_unchecked(out) })
             }
-            let latin1: Vec<u8> = s.chars().map(|c| c as u8).collect();
-            Ok(JsVal::str(ferrum_net::base64::encode(&latin1)))
+            let owned;
+            let s: &str = match args.first() {
+                Some(JsVal::Str(js)) => {
+                    if js.ascii_len().is_some() {
+                        return Ok(JsVal::Str(JsString::from_ascii_owned(
+                            ferrum_net::base64::encode(js.as_bytes()),
+                        )));
+                    }
+                    js
+                }
+                Some(v) => {
+                    owned = rt.val_to_string(v);
+                    &owned
+                }
+                None => "",
+            };
+            match encode_latin1(s) {
+                Ok(encoded) => Ok(JsVal::Str(JsString::from_ascii_owned(encoded))),
+                Err(()) => Err(rt.throw_str("InvalidCharacterError: btoa requires a binary string")),
+            }
         });
         self.set_global_fn("atob", |rt, _, args| {
-            let s = args
-                .first()
-                .map(|v| rt.val_to_string(v))
-                .unwrap_or_default();
-            let clean = s.replace([' ', '\t', '\n', '\r', '\x0c'], "");
-            let data = if clean.len().is_multiple_of(4) {
-                clean.strip_suffix("==").or_else(|| clean.strip_suffix('=')).unwrap_or(&clean)
-            } else { &clean };
-            if data.len() % 4 == 1 || !data.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/') {
-                return Err(rt.throw_str("InvalidCharacterError: invalid base64"));
+            const INVALID_U32: u32 = 0x8000_0000;
+            const WS: u8 = 0xFE;
+            const INVALID: u8 = 0xFF;
+            struct StdTables {
+                d: [u32; 1024],
+                scalar: [u8; 256],
             }
-            match ferrum_net::base64::decode(data) {
-                Ok(bytes) => {
-                    let out: String = bytes.into_iter().map(|b| b as char).collect();
-                    Ok(JsVal::str(out))
+            const STD: StdTables = {
+                let mut d = [INVALID_U32; 1024];
+                let mut scalar = [INVALID; 256];
+                let mut i = 0usize;
+                while i < 256 {
+                    let b = i as u8;
+                    let val = match b {
+                        b'A'..=b'Z' => Some(b - b'A'),
+                        b'a'..=b'z' => Some(b - b'a' + 26),
+                        b'0'..=b'9' => Some(b - b'0' + 52),
+                        b'+' => Some(62),
+                        b'/' => Some(63),
+                        _ => None,
+                    };
+                    if let Some(s) = val {
+                        let v = s as u32;
+                        scalar[i] = s;
+                        d[i] = v << 2;
+                        d[256 + i] = (v >> 4) | ((v & 0x0F) << 12);
+                        d[512 + i] = ((v >> 2) << 8) | ((v & 0x03) << 22);
+                        d[768 + i] = v << 16;
+                    } else if matches!(b, b' ' | b'\t' | b'\n' | b'\x0C' | b'\r') {
+                        scalar[i] = WS;
+                    }
+                    i += 1;
                 }
-                Err(e) => Err(rt.throw_str(format!("InvalidCharacterError: {e}"))),
+                StdTables { d, scalar }
+            };
+            #[inline]
+            fn push_latin1(out: &mut Vec<u8>, b: u8, all_ascii: &mut bool) {
+                if b < 0x80 {
+                    out.push(b);
+                } else {
+                    *all_ascii = false;
+                    out.push(0xC0 | (b >> 6));
+                    out.push(0x80 | (b & 0x3F));
+                }
+            }
+            fn decode_atob(s: &str) -> Result<(String, bool), ()> {
+                let bytes = s.as_bytes();
+                let cap = (bytes.len() / 4) * 3 + ((bytes.len() % 4) * 3) / 4;
+                let mut out = Vec::with_capacity(cap);
+                let mut all_ascii = true;
+                let mut i = 0usize;
+                let mut acc = 0u32;
+                let mut digits = 0u8;
+                let d = &STD.d;
+                while i < bytes.len() {
+                    if digits == 0 {
+                        loop {
+                            let mut done16 = 0usize;
+                            for src in bytes[i..].chunks_exact(16) {
+                                let n0 = d[src[0] as usize]
+                                    | d[256 + src[1] as usize]
+                                    | d[512 + src[2] as usize]
+                                    | d[768 + src[3] as usize];
+                                let n1 = d[src[4] as usize]
+                                    | d[256 + src[5] as usize]
+                                    | d[512 + src[6] as usize]
+                                    | d[768 + src[7] as usize];
+                                let n2 = d[src[8] as usize]
+                                    | d[256 + src[9] as usize]
+                                    | d[512 + src[10] as usize]
+                                    | d[768 + src[11] as usize];
+                                let n3 = d[src[12] as usize]
+                                    | d[256 + src[13] as usize]
+                                    | d[512 + src[14] as usize]
+                                    | d[768 + src[15] as usize];
+                                if ((n0 | n1 | n2 | n3) & INVALID_U32) != 0 {
+                                    break;
+                                }
+                                let w0 = n0 | (n1 << 24);
+                                let w1 = (n1 >> 8) | (n2 << 16);
+                                let w2 = (n2 >> 16) | (n3 << 8);
+                                let mut chunk = [0u8; 12];
+                                chunk[0..4].copy_from_slice(&w0.to_le_bytes());
+                                chunk[4..8].copy_from_slice(&w1.to_le_bytes());
+                                chunk[8..12].copy_from_slice(&w2.to_le_bytes());
+                                if ((w0 | w1 | w2) & 0x8080_8080) == 0 {
+                                    out.extend_from_slice(&chunk);
+                                } else {
+                                    all_ascii = false;
+                                    for byte in chunk {
+                                        push_latin1(&mut out, byte, &mut all_ascii);
+                                    }
+                                }
+                                done16 += 1;
+                            }
+                            i += done16 * 16;
+                            let mut done4 = 0usize;
+                            for src in bytes[i..].chunks_exact(4) {
+                                let n = d[src[0] as usize]
+                                    | d[256 + src[1] as usize]
+                                    | d[512 + src[2] as usize]
+                                    | d[768 + src[3] as usize];
+                                if (n & INVALID_U32) != 0 {
+                                    break;
+                                }
+                                let b = n.to_le_bytes();
+                                if (n & 0x0080_8080) == 0 {
+                                    out.extend_from_slice(&b[..3]);
+                                } else {
+                                    all_ascii = false;
+                                    push_latin1(&mut out, b[0], &mut all_ascii);
+                                    push_latin1(&mut out, b[1], &mut all_ascii);
+                                    push_latin1(&mut out, b[2], &mut all_ascii);
+                                }
+                                done4 += 1;
+                            }
+                            i += done4 * 4;
+                            let before = i;
+                            while i < bytes.len() && STD.scalar[bytes[i] as usize] == WS {
+                                i += 1;
+                            }
+                            if i == before || i == bytes.len() {
+                                break;
+                            }
+                        }
+                        if i == bytes.len() {
+                            break;
+                        }
+                    }
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'=' {
+                        if digits < 2 {
+                            return Err(());
+                        }
+                        while i < bytes.len() && STD.scalar[bytes[i] as usize] == WS {
+                            i += 1;
+                        }
+                        if digits == 2 {
+                            if bytes.get(i) != Some(&b'=') {
+                                return Err(());
+                            }
+                            i += 1;
+                            while i < bytes.len() && STD.scalar[bytes[i] as usize] == WS {
+                                i += 1;
+                            }
+                        }
+                        if i != bytes.len() {
+                            return Err(());
+                        }
+                        break;
+                    }
+                    let v = STD.scalar[b as usize];
+                    if v < 64 {
+                        acc = (acc << 6) | u32::from(v);
+                        digits += 1;
+                        if digits == 4 {
+                            let b = acc.to_be_bytes();
+                            if (acc & 0x0080_8080) == 0 {
+                                out.extend_from_slice(&b[1..]);
+                            } else {
+                                push_latin1(&mut out, b[1], &mut all_ascii);
+                                push_latin1(&mut out, b[2], &mut all_ascii);
+                                push_latin1(&mut out, b[3], &mut all_ascii);
+                            }
+                            acc = 0;
+                            digits = 0;
+                        }
+                    } else if v == WS {
+                        continue;
+                    } else {
+                        return Err(());
+                    }
+                }
+                match digits {
+                    0 => {}
+                    2 => push_latin1(&mut out, ((acc >> 4) & 0xFF) as u8, &mut all_ascii),
+                    3 => {
+                        let n = acc >> 2;
+                        push_latin1(&mut out, ((n >> 8) & 0xFF) as u8, &mut all_ascii);
+                        push_latin1(&mut out, (n & 0xFF) as u8, &mut all_ascii);
+                    }
+                    _ => return Err(()),
+                }
+                // SAFETY: Every byte pushed is either ASCII (< 0x80) or a valid 2-byte UTF-8
+                // sequence `[0xC2..=0xC3, 0x80..=0xBF]` for U+0080..=U+00FF.
+                Ok((unsafe { String::from_utf8_unchecked(out) }, all_ascii))
+            }
+            let owned;
+            let s: &str = match args.first() {
+                Some(JsVal::Str(js)) => js,
+                Some(v) => {
+                    owned = rt.val_to_string(v);
+                    &owned
+                }
+                None => "",
+            };
+            match decode_atob(s) {
+                Ok((out, true)) => Ok(JsVal::Str(JsString::from_ascii_owned(out))),
+                Ok((out, false)) => Ok(JsVal::str(out)),
+                Err(()) => Err(rt.throw_str("InvalidCharacterError: invalid base64")),
             }
         });
         self.set_global_fn("eval", |rt, _, args| rt.perform_eval(None,args));
