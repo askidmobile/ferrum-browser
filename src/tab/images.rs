@@ -42,6 +42,209 @@ pub(super) struct ImageQueue {
     bytes: usize,
 }
 
+struct ImageAnimTrack {
+    frame_index: usize,
+    frame_count: usize,
+    /// Total number of plays (`0` = infinite, `1` = play once, `N` = play `N` times).
+    loop_count: u32,
+    plays_completed: u32,
+    delays_ms: Vec<u32>,
+    cycle_ms: u64,
+    next_deadline: std::time::Instant,
+    paused_remaining: Option<std::time::Duration>,
+    finished: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ImageAnimations {
+    tracks: HashMap<usize, ImageAnimTrack>,
+}
+
+impl ImageAnimations {
+    pub(super) fn clear(&mut self) {
+        self.tracks.clear();
+    }
+
+    pub(super) fn retain_present(&mut self, images: &HashMap<String, ImageResource>) {
+        if self.tracks.is_empty() {
+            return;
+        }
+        self.tracks
+            .retain(|&id, _| images.values().any(|img| img.is_animated() && img.identity() == id));
+    }
+
+    /// Registers an animated `ImageResource` (no-op for static images) and returns
+    /// its current frame index so URL aliases stay synchronized on the same timeline.
+    pub(super) fn register(
+        &mut self,
+        img: &ImageResource,
+        now: std::time::Instant,
+        visible: bool,
+    ) -> usize {
+        if !img.is_animated() {
+            return 0;
+        }
+        let id = img.identity();
+        if let Some(track) = self.tracks.get(&id) {
+            return track.frame_index;
+        }
+        let frame_count = img.frame_count();
+        let mut delays_ms = Vec::with_capacity(frame_count);
+        let mut cycle_ms = 0u64;
+        for i in 0..frame_count {
+            let d = img.frame_delay_ms(i).unwrap_or(100).max(1);
+            delays_ms.push(d);
+            cycle_ms = cycle_ms.saturating_add(d as u64);
+        }
+        let first_delay = std::time::Duration::from_millis(delays_ms[0] as u64);
+        self.tracks.insert(
+            id,
+            ImageAnimTrack {
+                frame_index: 0,
+                frame_count,
+                loop_count: img.loop_count(),
+                plays_completed: 0,
+                delays_ms,
+                cycle_ms: cycle_ms.max(1),
+                next_deadline: now + first_delay,
+                paused_remaining: (!visible).then_some(first_delay),
+                finished: false,
+            },
+        );
+        0
+    }
+
+    pub(super) fn pause(&mut self, now: std::time::Instant) {
+        for track in self.tracks.values_mut() {
+            if !track.finished && track.paused_remaining.is_none() {
+                track.paused_remaining = Some(track.next_deadline.saturating_duration_since(now));
+            }
+        }
+    }
+
+    pub(super) fn resume(&mut self, now: std::time::Instant) {
+        for track in self.tracks.values_mut() {
+            if !track.finished
+                && let Some(rem) = track.paused_remaining.take()
+            {
+                track.next_deadline = now + rem;
+            }
+        }
+    }
+
+    pub(super) fn has_active(&self) -> bool {
+        self.tracks.values().any(|t| !t.finished)
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.tracks
+            .values()
+            .filter(|t| !t.finished)
+            .map(|t| t.next_deadline)
+            .min()
+    }
+
+    /// Advances all due animated tracks at `now` and updates matching `ImageResource`
+    /// instances in both `images` and `js_images`. Returns `true` if any frame changed.
+    pub(super) fn advance(
+        &mut self,
+        images: &mut HashMap<String, ImageResource>,
+        mut js_images: Option<&mut HashMap<String, ImageResource>>,
+        now: std::time::Instant,
+    ) -> bool {
+        if self.tracks.is_empty() {
+            return false;
+        }
+        if !self
+            .tracks
+            .values()
+            .any(|t| !t.finished && t.paused_remaining.is_none() && now >= t.next_deadline)
+        {
+            return false;
+        }
+
+        let mut updated: Vec<(usize, usize)> = Vec::new();
+        for (&id, track) in &mut self.tracks {
+            if track.finished || track.paused_remaining.is_some() || now < track.next_deadline {
+                continue;
+            }
+            let old_frame = track.frame_index;
+            let overdue_ms = now
+                .saturating_duration_since(track.next_deadline)
+                .as_millis() as u64;
+            if overdue_ms >= track.cycle_ms {
+                let full_cycles = overdue_ms / track.cycle_ms;
+                if track.loop_count == 0 {
+                    track.next_deadline +=
+                        std::time::Duration::from_millis(full_cycles.saturating_mul(track.cycle_ms));
+                } else {
+                    let remaining_plays =
+                        track.loop_count.saturating_sub(track.plays_completed) as u64;
+                    if full_cycles >= remaining_plays {
+                        track.plays_completed = track.loop_count;
+                        track.frame_index = track.frame_count - 1;
+                        track.finished = true;
+                    } else {
+                        track.plays_completed =
+                            track.plays_completed.saturating_add(full_cycles as u32);
+                        track.next_deadline += std::time::Duration::from_millis(
+                            full_cycles.saturating_mul(track.cycle_ms),
+                        );
+                    }
+                }
+            }
+            while !track.finished && now >= track.next_deadline {
+                if track.frame_index + 1 < track.frame_count {
+                    track.frame_index += 1;
+                    if track.frame_index == track.frame_count - 1
+                        && track.loop_count > 0
+                        && track.plays_completed.saturating_add(1) >= track.loop_count
+                    {
+                        track.plays_completed = track.loop_count;
+                        track.finished = true;
+                        break;
+                    }
+                } else {
+                    track.plays_completed = track.plays_completed.saturating_add(1);
+                    if track.loop_count > 0 && track.plays_completed >= track.loop_count {
+                        track.finished = true;
+                        break;
+                    }
+                    track.frame_index = 0;
+                }
+                let d = track.delays_ms[track.frame_index].max(1) as u64;
+                track.next_deadline += std::time::Duration::from_millis(d);
+            }
+            if track.frame_index != old_frame {
+                updated.push((id, track.frame_index));
+            }
+        }
+
+        if updated.is_empty() {
+            return false;
+        }
+
+        let mut any_applied = false;
+        for img in images.values_mut() {
+            if img.is_animated()
+                && let Some(&(_, idx)) = updated.iter().find(|&&(id, _)| id == img.identity())
+            {
+                any_applied |= img.set_frame_index(idx);
+            }
+        }
+        if let Some(js_imgs) = js_images.as_deref_mut() {
+            for img in js_imgs.values_mut() {
+                if img.is_animated()
+                    && let Some(&(_, idx)) = updated.iter().find(|&&(id, _)| id == img.identity())
+                {
+                    img.set_frame_index(idx);
+                }
+            }
+        }
+        any_applied
+    }
+}
+
 impl Tab {
     /// Cancels pending lazy/in-flight image scheduling while preserving
     /// decoded-image byte accounting for images retained in `self.images`.
@@ -140,8 +343,9 @@ impl Tab {
         if self.fetched_img_urls.contains(src) {
             return;
         }
+        let connected = js.doc.composed_root(id) == js.doc.root();
         let resolved = self.resolve_base_url.join_subresource(&selection.source).ok();
-        if resolved.is_none() && js.console.len() < 512 {
+        if resolved.is_none() && connected && js.console.len() < 512 {
             js.console.push(ConsoleEntry {
                 level: LogLevel::Warn,
                 text: format!(
@@ -176,20 +380,9 @@ impl Tab {
         self.fetched_img_urls.insert(raw_src.clone());
         if url.scheme == "data" {
             let decoded = match self.http.send(HttpRequest::get(url.clone())) {
-                Ok(resp) => match decode_image(&resp.body) {
-                    Ok(img) => Some(ImageResource::from(img)),
-                    Err(err) => {
-                        if js.console.len() < 512 {
-                            js.console.push(ConsoleEntry {
-                                level: LogLevel::Warn,
-                                text: format!("Data image decode failed: {err}"),
-                            });
-                        }
-                        None
-                    }
-                },
+                Ok(resp) => decode_image_resource(&resp.body).ok(),
                 Err(err) => {
-                    if js.console.len() < 512 {
+                    if connected && js.console.len() < 512 {
                         js.console.push(ConsoleEntry {
                             level: LogLevel::Warn,
                             text: format!("Data image load failed: {err}"),
@@ -203,20 +396,9 @@ impl Tab {
         }
         if url.scheme == "blob" {
             let decoded = match js.lookup_blob_bytes(&url) {
-                Some(bytes) => match decode_image(&bytes) {
-                    Ok(img) => Some(ImageResource::from(img)),
-                    Err(err) => {
-                        if js.console.len() < 512 {
-                            js.console.push(ConsoleEntry {
-                                level: LogLevel::Warn,
-                                text: format!("Image decode failed ({url}): {err}"),
-                            });
-                        }
-                        None
-                    }
-                },
+                Some(bytes) => decode_image_resource(&bytes).ok(),
                 None => {
-                    if js.console.len() < 512 {
+                    if connected && js.console.len() < 512 {
                         js.console.push(ConsoleEntry {
                             level: LogLevel::Warn,
                             text: format!("Blob image not found: {url}"),
@@ -259,11 +441,23 @@ impl Tab {
     }
 
     pub(super) fn decoded_image(&mut self, raw_src: String, image: Option<ImageResource>) {
-        // Account for the decoded pixels, not the compressed response length.
+        // Account for the decoded pixels across all frames, not the compressed response length.
         // Full-resolution pixels are shared by layout, scripting and painting.
-        let image = image.filter(|img| {
-            self.image_queue.bytes.saturating_add(img.data.len()) <= 384 * 1024 * 1024
-        });
+        let image = image
+            .filter(|img| {
+                self.image_queue.bytes.saturating_add(img.decoded_byte_len()) <= 384 * 1024 * 1024
+            })
+            .map(|mut img| {
+                if img.is_animated() {
+                    let frame_idx = self.image_animations.register(
+                        &img,
+                        std::time::Instant::now(),
+                        self.page_visible,
+                    );
+                    img.set_frame_index(frame_idx);
+                }
+                img
+            });
         let success = image.is_some();
         for alias in self
             .image_queue
@@ -285,10 +479,17 @@ impl Tab {
             }
         }
         if let Some(image) = image {
+            let new_bytes = image.decoded_byte_len();
             if let Some(old) = self.images.insert(raw_src.clone(), image.clone()) {
-                self.image_queue.bytes = self.image_queue.bytes.saturating_sub(old.data.len());
+                self.image_queue.bytes = self
+                    .image_queue
+                    .bytes
+                    .saturating_sub(old.decoded_byte_len());
+                if old.is_animated() && old.identity() != image.identity() {
+                    self.image_animations.retain_present(&self.images);
+                }
             }
-            self.image_queue.bytes += image.data.len();
+            self.image_queue.bytes = self.image_queue.bytes.saturating_add(new_bytes);
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
             self.image_queue.failed.remove(&raw_src);
@@ -302,6 +503,57 @@ impl Tab {
         if let Some(js) = &mut self.js {
             js.finish_image_url(&raw_src, success);
         }
+    }
+
+    /// Returns `true` when `raw_src` (or any pending alias) is referenced exclusively
+    /// by detached `<img>` / `new Image()` probe elements not connected to the document.
+    pub(super) fn is_detached_only_image_probe(&self, raw_src: &str) -> bool {
+        let Some(js) = &self.js else {
+            return false;
+        };
+        let aliases = self.image_queue.aliases.get(raw_src);
+        let matches_key = |key: &str| {
+            key == raw_src || aliases.is_some_and(|list| list.iter().any(|a| a == key))
+        };
+        let mut saw_any = false;
+        for (&nid, sel) in &js.doc.image_sources {
+            if matches_key(sel.key()) {
+                saw_any = true;
+                if js.doc.composed_root(nid) == js.doc.root() {
+                    return false;
+                }
+            }
+        }
+        saw_any
+    }
+
+    pub(super) fn register_image_resource(&mut self, img: &mut ImageResource) {
+        if img.is_animated() {
+            let frame_idx =
+                self.image_animations
+                    .register(img, std::time::Instant::now(), self.page_visible);
+            img.set_frame_index(frame_idx);
+        }
+    }
+
+    pub(super) fn advance_animated_images(&mut self) -> bool {
+        self.advance_animated_images_at(std::time::Instant::now())
+    }
+
+    pub(crate) fn advance_animated_images_at(&mut self, now: std::time::Instant) -> bool {
+        if !self.page_visible {
+            return false;
+        }
+        let js_images = self.js.as_mut().map(|js| &mut js.images);
+        let changed = self
+            .image_animations
+            .advance(&mut self.images, js_images, now);
+        if changed {
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+        }
+        changed
     }
 }
 
@@ -366,5 +618,121 @@ mod stop_loading_tests {
         tab.decoded_image("https://example.test/over.png".into(), Some(over_limit));
         assert!(!tab.images.contains_key("https://example.test/over.png"));
         assert!(tab.image_queue.failed.contains("https://example.test/over.png"));
+    }
+
+    fn solid_rgba(w: u32, h: u32, rgba: [u8; 4]) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for px in img.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+        img
+    }
+
+    #[test]
+    fn tab_animated_image_advances_repaints_schedules_deadline_and_respects_loop_count() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/anim.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body style='margin:0'><img id='a' src='https://example.test/anim.gif' width='32' height='32'></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        // Cancel the synthetic external image fetch so the tab is otherwise idle.
+        tab.stop_loading();
+        // Flush any initial DOM/load microtasks so `has_fast_active_work()` settles to false.
+        tab.tick(&mut storage);
+
+        let frames = vec![
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(16, 16, [255, 0, 0, 255]),
+                delay_ms: 200,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(16, 16, [0, 255, 0, 255]),
+                delay_ms: 150,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(16, 16, [0, 0, 255, 255]),
+                delay_ms: 100,
+            },
+        ];
+        let anim = ImageResource::from_frames(frames, 2).expect("animated resource");
+        let expected_bytes = anim.decoded_byte_len();
+        assert_eq!(expected_bytes, 16 * 16 * 4 * 3);
+
+        tab.decoded_image("https://example.test/anim.gif".into(), Some(anim));
+        assert_eq!(tab.image_queue.bytes, expected_bytes);
+        assert!(tab.has_active_image_animations());
+        assert!(tab.has_active_work());
+        assert!(!tab.has_fast_active_work());
+
+        let d0 = tab
+            .next_image_animation_deadline()
+            .expect("frame 0 deadline");
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(64, 64);
+        let vp = Rect {
+            x: 0.,
+            y: 0.,
+            width: 64.,
+            height: 64.,
+        };
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        // Frame 0 rendered Red (0xFF_FF_00_00 in ARGB u32).
+        assert_eq!(painter.pixels[8 * 64 + 8], 0xFFFF_0000);
+
+        // Before frame 0 deadline: must NOT advance or mark repaint dirty.
+        assert!(!tab.advance_animated_images_at(d0 - std::time::Duration::from_millis(50)));
+        assert!(!tab.needs_repaint);
+
+        // At frame 0 deadline -> advances to Frame 1 (Green), marks repaint dirty!
+        assert!(tab.advance_animated_images_at(d0));
+        assert!(tab.needs_repaint);
+        assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 1);
+        assert_eq!(
+            tab.js.as_ref().unwrap().images["https://example.test/anim.gif"].frame_index(),
+            1
+        );
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        assert_eq!(painter.pixels[8 * 64 + 8], 0xFF00_FF00);
+
+        // Frame 1 -> Frame 2 (Blue) at d0 + 150ms.
+        let d1 = tab.next_image_animation_deadline().unwrap();
+        assert_eq!(d1, d0 + std::time::Duration::from_millis(150));
+        assert!(tab.advance_animated_images_at(d1));
+        assert!(tab.needs_repaint);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        assert_eq!(painter.pixels[8 * 64 + 8], 0xFF00_00FF);
+        // Play 1 finished frame 2, but loop_count == 2 -> still active!
+        assert!(tab.has_active_image_animations());
+
+        // Frame 2 wraps back to Frame 0 (Red) for play 2 at d1 + 100ms.
+        let d2 = tab.next_image_animation_deadline().unwrap();
+        assert_eq!(d2, d1 + std::time::Duration::from_millis(100));
+        assert!(tab.advance_animated_images_at(d2));
+        assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 0);
+
+        // Play 2: Frame 0 -> Frame 1 -> Frame 2 (final play stops on Frame 2!).
+        let d3 = tab.next_image_animation_deadline().unwrap();
+        assert!(tab.advance_animated_images_at(d3));
+        assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 1);
+        let d4 = tab.next_image_animation_deadline().unwrap();
+        assert!(tab.advance_animated_images_at(d4));
+        assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 2);
+
+        // Finite loop_count=2 is now complete: no more active work or deadlines!
+        assert!(!tab.has_active_image_animations());
+        assert!(!tab.has_active_work());
+        assert!(tab.next_image_animation_deadline().is_none());
+        tab.needs_repaint = false;
+        assert!(!tab.advance_animated_images_at(d4 + std::time::Duration::from_secs(10)));
+        assert!(!tab.needs_repaint);
+        assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 2);
     }
 }

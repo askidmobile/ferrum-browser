@@ -301,6 +301,7 @@ impl BrowserApp {
 
     pub fn has_active_animations_or_loading(&self) -> bool {
         self.tabs.iter().any(|t| t.is_loading() || t.worker_active())
+            || self.cur_tab().has_active_image_animations()
             || self
                 .cur_tab()
                 .js

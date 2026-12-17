@@ -31,7 +31,7 @@ use ferrum_css::{
     parse_stylesheet, ComputedStyle, InteractionState, MediaViewport, Stylesheet,
 };
 use ferrum_html::{parse_html, Document, NodeId};
-use ferrum_image::{decode_image, ImageResource, RgbaImage};
+use ferrum_image::{decode_image, decode_image_resource, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
     build_layout_tree, hit_test_webpage_scrolled, ScrollAxes,
@@ -217,6 +217,7 @@ pub struct Tab {
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
     image_queue: images::ImageQueue,
+    image_animations: images::ImageAnimations,
     window_load_fired: bool,
     document_interactive: bool,
     ordered_scripts: VecDeque<PendingScript>,
@@ -355,6 +356,7 @@ impl Tab {
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
             image_queue: Default::default(),
+            image_animations: Default::default(),
             window_load_fired: false,
             document_interactive: false,
             ordered_scripts: VecDeque::new(),
@@ -565,7 +567,7 @@ impl Tab {
         self.js.as_ref().is_some_and(|js| js.has_playing_media())
     }
 
-    pub(super) fn has_active_work(&self) -> bool {
+    pub(super) fn has_fast_active_work(&self) -> bool {
         self.is_loading()
             || self.deferred_tick_work
             || (self.page_visible
@@ -574,7 +576,30 @@ impl Tab {
             || !self.defer_scripts.is_empty()
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|js| js.has_active_animations())
-            || self.frames.child_tabs().any(Tab::has_active_work)
+            || self.frames.child_tabs().any(Tab::has_fast_active_work)
+    }
+
+    pub fn has_active_image_animations(&self) -> bool {
+        if !self.page_visible {
+            return false;
+        }
+        self.image_animations.has_active()
+            || self.frames.child_tabs().any(Tab::has_active_image_animations)
+    }
+
+    pub fn next_image_animation_deadline(&self) -> Option<std::time::Instant> {
+        if !self.page_visible {
+            return None;
+        }
+        let own = self.image_animations.next_deadline();
+        self.frames
+            .child_tabs()
+            .filter_map(Tab::next_image_animation_deadline)
+            .fold(own, |acc, d| Some(acc.map_or(d, |a| a.min(d))))
+    }
+
+    pub(super) fn has_active_work(&self) -> bool {
+        self.has_fast_active_work() || self.has_active_image_animations()
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -839,6 +864,7 @@ impl Tab {
         self.bump_paint_epoch();
         self.styles = Rc::default();
         self.images.clear();
+        self.image_animations.clear();
         self.svg_sprites = Default::default();
         self.svg_cache.clear();
         self.layout = None;
@@ -1075,13 +1101,11 @@ impl Tab {
                         if let Ok(resp) = &result {
                             match &kind {
                                 NetResourceKind::Image { .. } if resp.status < 400 => {
-                                    decoded = std::panic::catch_unwind(|| decode_image(&resp.body))
-                                        .ok()
-                                        .and_then(Result::ok)
-                                        .map(|image| {
-                                            ImageResource::from(image)
-                                                .with_origin_taint(resp.origin_tainted)
-                                        });
+                                    decoded =
+                                        std::panic::catch_unwind(|| decode_image_resource(&resp.body))
+                                            .ok()
+                                            .and_then(Result::ok)
+                                            .map(|image| image.with_origin_taint(resp.origin_tainted));
                                 }
                                 NetResourceKind::Favicon if resp.status < 400 => {
                                     favicon = std::panic::catch_unwind(|| decode_image(&resp.body))
@@ -1206,6 +1230,7 @@ impl Tab {
         self.fetched_img_urls.clear();
         self.svg_sprites = Default::default();
         self.image_queue = Default::default();
+        self.image_animations.retain_present(&self.images);
         self.suppress_char = false;
         self.edited_field = None;
         self.window_load_fired = false;
@@ -1350,9 +1375,10 @@ impl Tab {
                         if allowed {
                             if u.scheme == "data" {
                                 if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                    && let Ok(img) = decode_image(&resp.body)
+                                    && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
-                                    self.images.insert(src.to_owned(), img.into());
+                                    self.register_image_resource(&mut img);
+                                    self.images.insert(src.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
                                 || (u.scheme == "file" && final_url.allows_navigation_to(&u))
@@ -1388,9 +1414,10 @@ impl Tab {
                         if allowed {
                             if u.scheme == "data" {
                                 if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                    && let Ok(img) = decode_image(&resp.body)
+                                    && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
-                                    self.images.insert(href.to_owned(), img.into());
+                                    self.register_image_resource(&mut img);
+                                    self.images.insert(href.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https")
                                 || (u.scheme == "file" && final_url.allows_navigation_to(&u))
@@ -1411,9 +1438,10 @@ impl Tab {
                                         .unwrap_or("")
                                         .to_ascii_lowercase()
                                         .starts_with("image/")
-                                    && let Ok(img) = decode_image(&resp.body)
+                                    && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
-                                    self.images.insert(data.to_owned(), img.into());
+                                    self.register_image_resource(&mut img);
+                                    self.images.insert(data.to_owned(), img);
                                 }
                             } else if matches!(u.scheme.as_str(), "http" | "https") {
                                 image_urls.push((data.to_owned(), u));
@@ -1672,6 +1700,7 @@ impl Tab {
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
         let playing_media = self.has_playing_media();
+        self.advance_animated_images();
 
         // Fast video-frame preemption: when a fresh decoded video frame is already
         // ready AND general JS/hydration ran very recently, present the video frame
@@ -1852,9 +1881,10 @@ impl Tab {
                         });
                         self.install_document(final_url, resp.text(), doc, None, resp.csp, storage);
                     } else if mime.starts_with("image/") {
-                        if let Ok(img) = decode_image(&resp.body) {
+                        if let Ok(mut img) = decode_image_resource(&resp.body) {
                             let u_str = final_url.to_string();
-                            self.images.insert(u_str.clone(), img.into());
+                            self.register_image_resource(&mut img);
+                            self.images.insert(u_str.clone(), img);
                             let u_str = crate::pages::escape_html(&u_str);
                             let html = format!(
                                 "<html><body style=\"margin:0;display:flex;justify-content:center;align-items:center;background:#0f1117;min-height:100vh;\"><img src=\"{u_str}\"></body></html>"
@@ -2048,9 +2078,12 @@ impl Tab {
                     match img_res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);
-                            // 204/205/304 image probes have no body by design.
-                            let bodyless = matches!(resp.status, 204 | 205 | 304);
-                            if (resp.status >= 400 || (msg.decoded.is_none() && !bodyless))
+                            // Match Chromium/Firefox: never emit DevTools Console warnings for
+                            // HTTP 2xx/3xx image decode failures (e.g. non-image tracking pixels)
+                            // or detached `new Image()` probe requests. Full status/MIME/bytes
+                            // stay visible in DevTools Network and DOM `error` still dispatches.
+                            if resp.status >= 400
+                                && !self.is_detached_only_image_probe(&raw_src)
                                 && let Some(js) = &mut self.js
                                 && js.console.len() < 512
                             {
@@ -2346,6 +2379,7 @@ impl Tab {
         }
         self.deferred_tick_work = false;
         let mut action = TabAction::None;
+        self.advance_animated_images();
         let playing_media = self.has_playing_media();
         // A continuous stream of wheel events must still allow network
         // completions, timers and MediaSource appends to make progress.
@@ -3082,22 +3116,29 @@ impl Tab {
         if !pending_inline_imgs.is_empty() {
             let decoded_inline = if pending_inline_imgs.len() >= 2 {
                 pool::TabPool::global().parallel_map(pending_inline_imgs, |(key, bytes, blob_url)| {
-                    let res = decode_image(&bytes);
+                    let res = decode_image_resource(&bytes);
                     (key, blob_url, res)
                 })
             } else {
                 pending_inline_imgs
                     .into_iter()
                     .map(|(key, bytes, blob_url)| {
-                        let res = decode_image(&bytes);
+                        let res = decode_image_resource(&bytes);
                         (key, blob_url, res)
                     })
                     .collect()
             };
             for (bg_raw, blob_url, res) in decoded_inline {
                 match res {
-                    Ok(img) => {
-                        let img = ImageResource::from(img);
+                    Ok(mut img) => {
+                        if img.is_animated() {
+                            let idx = self.image_animations.register(
+                                &img,
+                                std::time::Instant::now(),
+                                self.page_visible,
+                            );
+                            img.set_frame_index(idx);
+                        }
                         js.images.insert(bg_raw.clone(), img.clone());
                         self.images.insert(bg_raw, img);
                         measured = None;
@@ -3168,18 +3209,32 @@ impl Tab {
                         if allowed {
                             if u.scheme == "data" {
                                 if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                    && let Ok(img) = decode_image(&resp.body)
+                                    && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
-                                    let img = ImageResource::from(img);
+                                    if img.is_animated() {
+                                        let idx = self.image_animations.register(
+                                            &img,
+                                            std::time::Instant::now(),
+                                            self.page_visible,
+                                        );
+                                        img.set_frame_index(idx);
+                                    }
                                     measured = None;
                                     js.images.insert(src.to_owned(), img.clone());
                                     self.images.insert(src.to_owned(), img);
                                 }
                             } else if u.scheme == "blob" {
                                 if let Some(bytes) = js.lookup_blob_bytes(&u)
-                                    && let Ok(img) = decode_image(&bytes)
+                                    && let Ok(mut img) = decode_image_resource(&bytes)
                                 {
-                                    let img = ImageResource::from(img);
+                                    if img.is_animated() {
+                                        let idx = self.image_animations.register(
+                                            &img,
+                                            std::time::Instant::now(),
+                                            self.page_visible,
+                                        );
+                                        img.set_frame_index(idx);
+                                    }
                                     measured = None;
                                     js.images.insert(src.to_owned(), img.clone());
                                     self.images.insert(src.to_owned(), img);
@@ -3219,18 +3274,32 @@ impl Tab {
                         if allowed {
                             if u.scheme == "data" {
                                 if let Ok(resp) = self.http.send(HttpRequest::get(u))
-                                    && let Ok(img) = decode_image(&resp.body)
+                                    && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
-                                    let img = ImageResource::from(img);
+                                    if img.is_animated() {
+                                        let idx = self.image_animations.register(
+                                            &img,
+                                            std::time::Instant::now(),
+                                            self.page_visible,
+                                        );
+                                        img.set_frame_index(idx);
+                                    }
                                     measured = None;
                                     js.images.insert(href.to_owned(), img.clone());
                                     self.images.insert(href.to_owned(), img);
                                 }
                             } else if u.scheme == "blob" {
                                 if let Some(bytes) = js.lookup_blob_bytes(&u)
-                                    && let Ok(img) = decode_image(&bytes)
+                                    && let Ok(mut img) = decode_image_resource(&bytes)
                                 {
-                                    let img = ImageResource::from(img);
+                                    if img.is_animated() {
+                                        let idx = self.image_animations.register(
+                                            &img,
+                                            std::time::Instant::now(),
+                                            self.page_visible,
+                                        );
+                                        img.set_frame_index(idx);
+                                    }
                                     measured = None;
                                     js.images.insert(href.to_owned(), img.clone());
                                     self.images.insert(href.to_owned(), img);
@@ -3257,18 +3326,32 @@ impl Tab {
                                     .unwrap_or("")
                                     .to_ascii_lowercase()
                                     .starts_with("image/")
-                                && let Ok(img) = decode_image(&resp.body)
+                                && let Ok(mut img) = decode_image_resource(&resp.body)
                             {
-                                let img = ImageResource::from(img);
+                                if img.is_animated() {
+                                    let idx = self.image_animations.register(
+                                        &img,
+                                        std::time::Instant::now(),
+                                        self.page_visible,
+                                    );
+                                    img.set_frame_index(idx);
+                                }
                                 measured=None;
                                 js.images.insert(data.to_owned(), img.clone());
                                 self.images.insert(data.to_owned(), img);
                             }
                         } else if u.scheme == "blob" {
                             if let Some(bytes) = js.lookup_blob_bytes(&u)
-                                && let Ok(img) = decode_image(&bytes)
+                                && let Ok(mut img) = decode_image_resource(&bytes)
                             {
-                                let img = ImageResource::from(img);
+                                if img.is_animated() {
+                                    let idx = self.image_animations.register(
+                                        &img,
+                                        std::time::Instant::now(),
+                                        self.page_visible,
+                                    );
+                                    img.set_frame_index(idx);
+                                }
                                 measured=None;
                                 js.images.insert(data.to_owned(), img.clone());
                                 self.images.insert(data.to_owned(), img);

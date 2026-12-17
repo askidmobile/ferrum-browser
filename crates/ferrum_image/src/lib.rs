@@ -1,12 +1,15 @@
 //! Scratch-built pure-Rust image decoding & resampling crate for Ferrum Browser.
 //! Supports PNG (decode & encode), JPEG (Baseline & Progressive DCT), GIF (LZW), BMP, ICO, WebP, and SVG.
 
+mod anim;
 pub mod bmp_ico;
 pub mod gif;
 pub mod jpeg;
 pub mod png;
 mod resource;
-pub use resource::ImageResource;
+pub use resource::{
+    AnimationFrame, ImageResource, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES,
+};
 pub mod svg;
 pub mod webp;
 #[cfg(windows)]
@@ -30,6 +33,37 @@ impl RgbaImage {
             height,
             data: vec![0; len],
         }
+    }
+
+    /// Fallibly allocates a zero-initialized `RgbaImage` using `try_reserve_exact`
+    /// so hostile oversized dimensions cannot trigger an OOM abort.
+    pub fn try_new(width: u32, height: u32) -> Result<Self, String> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| format!("Image dimensions {width}x{height} overflow byte size"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| format!("Image allocation failed for {width}x{height} ({len} bytes)"))?;
+        data.resize(len, 0);
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Fallibly clones pixel data using `try_reserve_exact`.
+    pub fn try_clone(&self) -> Result<Self, String> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(self.data.len())
+            .map_err(|_| format!("Image clone allocation failed ({} bytes)", self.data.len()))?;
+        data.extend_from_slice(&self.data);
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            data,
+        })
     }
 
     #[inline]
@@ -85,6 +119,65 @@ impl RgbaImage {
     pub fn encode_png(&self) -> Vec<u8> {
         png::encode_png(self)
     }
+}
+
+/// Automatically detects image format by magic bytes / content and decodes into an
+/// `ImageResource`, preserving all animation frames for GIF, WebP, and APNG while keeping
+/// the zero-overhead static representation for single-frame images.
+pub fn decode_image_resource(bytes: &[u8]) -> Result<ImageResource, String> {
+    if bytes.len() < 4 {
+        return Err(String::from("Image data too short"));
+    }
+    let wic_fallback = |err: String| -> Result<ImageResource, String> {
+        #[cfg(windows)]
+        if let Ok(img) = wic::decode_via_wic(bytes) {
+            return Ok(ImageResource::from(img));
+        }
+        Err(err)
+    };
+    if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return png::decode_png_resource(bytes).or_else(wic_fallback);
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return jpeg::decode_jpeg(bytes)
+            .map(ImageResource::from)
+            .or_else(wic_fallback);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return gif::decode_gif_resource(bytes).or_else(wic_fallback);
+    }
+    if bytes.starts_with(b"BM") {
+        return bmp_ico::decode_bmp(bytes)
+            .map(ImageResource::from)
+            .or_else(wic_fallback);
+    }
+    if bytes.len() >= 6 && bytes[0..2] == [0, 0] && (bytes[2..4] == [1, 0] || bytes[2..4] == [2, 0]) {
+        return bmp_ico::decode_ico(bytes)
+            .map(ImageResource::from)
+            .or_else(wic_fallback);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return webp::decode_webp_resource(bytes).or_else(wic_fallback);
+    }
+
+    if looks_like_svg(bytes) {
+        return svg::decode_svg(bytes).map(ImageResource::from);
+    }
+
+    #[cfg(windows)]
+    {
+        let is_isobmff = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+        let is_tiff = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
+        let is_jxl = bytes.starts_with(&[0xFF, 0x0A])
+            || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0CJXL \r\n\x87\n");
+        if is_isobmff || is_tiff || is_jxl {
+            if let Ok(img) = wic::decode_via_wic(bytes) {
+                return Ok(ImageResource::from(img));
+            }
+        }
+    }
+
+    Err(String::from("Unrecognized or unsupported image format"))
 }
 
 /// Automatically detects image format by magic bytes / content and decodes into `RgbaImage`.
