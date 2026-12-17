@@ -584,23 +584,36 @@ impl Scene {
             && state.stroke_alpha > 0.
             && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0))
         {
-            let sw = (state.stroke_width * state.transform.avg_scale()).max(0.75);
+            let avg_scale = state.transform.avg_scale();
+            let sw = (state.stroke_width * avg_scale).max(0.75);
             let diagonal =
                 (dx + sw + 3.).min(dst.width as f32) * (dy + sw + 3.).min(dst.height as f32);
             if !b.spend(diagonal as usize) {
                 return;
             }
+            let dashed;
+            let stroke_paths: &[(Vec<(f32, f32)>, bool)] = if !state.stroke_dasharray.is_empty() {
+                let scaled: Vec<f32> = state
+                    .stroke_dasharray
+                    .iter()
+                    .map(|&v| (v * avg_scale).max(0.))
+                    .collect();
+                dashed = dash_subpaths(&paths, &scaled, state.stroke_dashoffset * avg_scale);
+                &dashed
+            } else {
+                &paths
+            };
             if let Some(brush) = self.gradient(state.stroke_link.as_deref(), state, bounds, b) {
                 rasterize_stroke(
                     dst,
-                    &paths,
+                    stroke_paths,
                     |x, y| apply_alpha(brush.sample(x, y), state.stroke_alpha),
                     sw,
                     &mut b.samples,
                 );
             } else if let Some(color) = state.stroke {
                 let c = apply_alpha(color, state.stroke_alpha);
-                rasterize_stroke(dst, &paths, |_, _| c, sw, &mut b.samples);
+                rasterize_stroke(dst, stroke_paths, |_, _| c, sw, &mut b.samples);
             }
         }
     }

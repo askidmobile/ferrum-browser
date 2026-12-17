@@ -141,3 +141,97 @@ fn column_lines_stretch_before_resolving_descendant_widths() {
         (0., 110., 120., 110., 55.)
     );
 }
+
+#[test]
+fn width_max_content_exceeds_container_while_fit_content_clamps_and_min_content_shrinks() {
+    let b = boxes(
+        r#"
+        <div id="wrap">
+            <div id="track">
+                <div class="item"></div>
+                <div class="item"></div>
+                <div class="item"></div>
+                <div class="item"></div>
+            </div>
+            <div id="fit">
+                <span class="chip"></span> <span class="chip"></span> <span class="chip"></span>
+            </div>
+            <div id="minc">
+                <span class="chip"></span> <span class="chip"></span> <span class="chip"></span>
+            </div>
+        </div>
+        <div id="narrow">
+            <div id="fit_narrow">
+                <span class="chip"></span> <span class="chip"></span>
+            </div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #wrap { width: 300px; }
+        #track { display: flex; gap: 20px; width: max-content; }
+        .item { width: 280px; height: 20px; flex-shrink: 0; }
+        #fit { width: fit-content; }
+        #minc { width: min-content; }
+        .chip { display: inline-block; width: 140px; height: 20px; }
+        #narrow { width: 80px; }
+        #fit_narrow { width: fit-content; }
+        "#,
+        &["track", "fit", "minc", "fit_narrow"],
+    );
+    // 4 * 280 + 3 * 20 = 1180px unclamped (exceeds 300px container).
+    assert!(
+        (b[0].width - 1180.0).abs() < 0.5,
+        "width: max-content must not clamp to 300px container: {:?}",
+        b[0]
+    );
+    // fit-content inside 300px container with three 140px inline-blocks clamps to 300px.
+    assert!(
+        (b[1].width - 300.0).abs() < 0.5,
+        "width: fit-content must clamp to available 300px: {:?}",
+        b[1]
+    );
+    // min-content shrinks to the widest unbreakable child (140px).
+    assert!(
+        (b[2].width - 140.0).abs() < 0.5,
+        "width: min-content must shrink to 140px: {:?}",
+        b[2]
+    );
+    // fit-content inside 80px container must not shrink below min-content (140px).
+    assert!(
+        (b[3].width - 140.0).abs() < 0.5,
+        "width: fit-content must respect min-content floor 140px: {:?}",
+        b[3]
+    );
+}
+
+#[test]
+fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
+    let b = boxes(
+        r#"
+        <div id="outer">
+            <div id="min_max"><div class="child"></div><div class="child"></div></div>
+            <div id="max_min"><span class="part"></span> <span class="part"></span></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #outer { width: 200px; }
+        #min_max { display: flex; width: 50px; min-width: max-content; }
+        .child { width: 180px; height: 10px; }
+        #max_min { width: 400px; max-width: min-content; }
+        .part { display: inline-block; width: 90px; height: 10px; }
+        "#,
+        &["min_max", "max_min"],
+    );
+    assert!(
+        (b[0].width - 360.0).abs() < 0.5,
+        "min-width: max-content must expand 50px box to 360px: {:?}",
+        b[0]
+    );
+    assert!(
+        (b[1].width - 90.0).abs() < 0.5,
+        "max-width: min-content must cap 400px box to 90px: {:?}",
+        b[1]
+    );
+}

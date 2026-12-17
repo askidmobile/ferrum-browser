@@ -8,6 +8,7 @@ use std::{rc::Rc, sync::Arc};
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Key {
     node: NodeId,
+    pseudo: PseudoTarget,
     name: String,
     index: usize,
     transition: bool,
@@ -22,6 +23,7 @@ struct Track {
 }
 struct Notice {
     node: NodeId,
+    pseudo: PseudoTarget,
     kind: &'static str,
     name: String,
     seconds: f64,
@@ -42,6 +44,7 @@ impl Tracks {
         if self.notices.len() < 8192 {
             self.notices.push_back(Notice {
                 node: key.node,
+                pseudo: key.pseudo,
                 kind: ty,
                 name: key.name.clone(),
                 seconds: time.max(0.) / 1000.,
@@ -87,6 +90,7 @@ impl Tracks {
             .map(|_| std::mem::replace(&mut timing.easing, "linear".into()));
         let effect = Effect {
             target: Some(key.node),
+            pseudo: key.pseudo,
             timing,
             owner: None,
             transition,
@@ -133,12 +137,31 @@ impl Tracks {
 const COMMON: &[&str] = &[
     "opacity",
     "transform",
+    "translate",
+    "rotate",
+    "scale",
     "color",
     "background-color",
-    "border-color",
+    "background-position-x",
+    "background-position-y",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "box-shadow",
+    "filter",
+    "clip-path",
     "visibility",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
     "left",
     "top",
     "bottom",
@@ -152,24 +175,68 @@ const COMMON: &[&str] = &[
     "padding-right",
     "padding-top",
     "padding-bottom",
+    "fill",
+    "stroke",
+    "fill-opacity",
+    "stroke-opacity",
+    "stroke-width",
+    "stroke-dashoffset",
 ];
+
+fn expand_transition_property(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "all" => COMMON,
+        "none" => &[],
+        "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
+        "margin-inline" => &["margin-left", "margin-right"],
+        "margin-block" => &["margin-top", "margin-bottom"],
+        "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
+        "padding-inline" => &["padding-left", "padding-right"],
+        "padding-block" => &["padding-top", "padding-bottom"],
+        "border-color" => &[
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ],
+        "border-radius" => &[
+            "border-top-left-radius",
+            "border-top-right-radius",
+            "border-bottom-right-radius",
+            "border-bottom-left-radius",
+        ],
+        "background-position" => &["background-position-x", "background-position-y"],
+        "background" => &["background-color", "background-position-x", "background-position-y"],
+        "inset" => &["top", "right", "bottom", "left"],
+        _ => return None,
+    })
+}
 
 fn transitions(
     rt: &mut JsRuntime,
     tracks: &mut Tracks,
     prev: &mut HashMap<Key, Track>,
     n: NodeId,
+    pseudo: PseudoTarget,
     s: &ComputedStyle,
     list: Vec<Spec>,
 ) {
-    if list.is_empty() || !rt.view.styles.contains_key(&n) {
+    if list.is_empty()
+        || rt
+            .view
+            .styles
+            .get(&n)
+            .and_then(|base| pseudo.style(base))
+            .is_none()
+    {
         return;
     }
     let mut seen = std::collections::HashSet::new();
     for spec in list.into_iter().rev() {
-        let named = spec.name.as_str();
-        let names = if named == "all" {
-            COMMON
+        let named_low = spec.name.to_ascii_lowercase();
+        let named = named_low.strip_prefix("-webkit-").unwrap_or(&named_low);
+        let names: &[&str] = if let Some(expanded) = expand_transition_property(named) {
+            expanded
         } else {
             std::slice::from_ref(&named)
         };
@@ -182,6 +249,7 @@ fn transitions(
             };
             let key = Key {
                 node: n,
+                pseudo,
                 name: name.into(),
                 index: 0,
                 transition: true,
@@ -195,7 +263,7 @@ fn transitions(
                 }
                 tracks.stop(rt, &key, old);
             }
-            let Some(before) = rt.view.styles.get(&n) else {
+            let Some(before) = rt.view.styles.get(&n).and_then(|base| pseudo.style(base)) else {
                 continue;
             };
             if before.display == Display::None {
@@ -251,13 +319,35 @@ pub(super) fn sync(
     let mut tracks = std::mem::take(&mut rt.animations.css);
     let mut prev = std::mem::take(&mut tracks.tracked);
     let dirty = rt.animations.dirty;
-    let mut nodes: Vec<_> = styles
-        .iter()
-        .filter_map(|(&node, s)| {
-            let m = s.motion.as_ref()?;
-            displayed(&rt.doc, styles, node).then_some((node, s, m))
-        })
-        .collect();
+    let mut nodes = Vec::new();
+    for (&node, s) in styles {
+        let self_m = s.motion.as_deref();
+        let before_m = s
+            .before_block
+            .as_deref()
+            .filter(|b| b.display != Display::None)
+            .and_then(|b| b.motion.as_deref().map(|m| (b, m)));
+        let after_m = s
+            .after_block
+            .as_deref()
+            .filter(|a| a.display != Display::None)
+            .and_then(|a| a.motion.as_deref().map(|m| (a, m)));
+        if self_m.is_none() && before_m.is_none() && after_m.is_none() {
+            continue;
+        }
+        if !displayed(&rt.doc, styles, node) {
+            continue;
+        }
+        if let Some(m) = self_m {
+            nodes.push((node, PseudoTarget::None, s, m));
+        }
+        if let Some((b, m)) = before_m {
+            nodes.push((node, PseudoTarget::Before, b, m));
+        }
+        if let Some((a, m)) = after_m {
+            nodes.push((node, PseudoTarget::After, a, m));
+        }
+    }
     if !nodes.is_empty() {
         let vp = MediaViewport {
             width: rt.viewport_size.0,
@@ -277,8 +367,8 @@ pub(super) fn sync(
                 }
             }
         }
-        nodes.sort_unstable_by_key(|e| e.0.0);
-        for (n, s, motion) in nodes {
+        nodes.sort_unstable_by_key(|e| (e.0.0, e.1));
+        for (n, pseudo, s, motion) in nodes {
             for (index, spec) in motion.animations().into_iter().enumerate() {
                 if spec.name == "none" {
                     continue;
@@ -288,6 +378,7 @@ pub(super) fn sync(
                 };
                 let key = Key {
                     node: n,
+                    pseudo,
                     name: spec.name.clone(),
                     index,
                     transition: false,
@@ -314,7 +405,7 @@ pub(super) fn sync(
                 }
                 tracks.add(rt, key, spec, Some(frames.clone()), None);
             }
-            transitions(rt, &mut tracks, &mut prev, n, s, motion.transitions());
+            transitions(rt, &mut tracks, &mut prev, n, pseudo, s, motion.transitions());
         }
     }
     for (key, entry) in prev {
@@ -327,7 +418,7 @@ pub(super) fn sync(
 pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
     let mut tracks = std::mem::take(&mut rt.animations.css);
     let mut keys: Vec<_> = tracks.tracked.keys().cloned().collect();
-    keys.sort_by_key(|k| (k.node.0, k.transition, k.index, tracks.tracked[k].id.0));
+    keys.sort_by_key(|k| (k.node.0, k.pseudo, k.transition, k.index, tracks.tracked[k].id.0));
     for key in keys {
         let Some(entry) = tracks.tracked.get_mut(&key) else {
             continue;
@@ -403,7 +494,7 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         };
         rt.set_prop_raw(ev, attr, JsVal::str(n.name));
         rt.set_prop_raw(ev, "elapsedTime", JsVal::Number(n.seconds));
-        rt.set_prop_raw(ev, "pseudoElement", JsVal::str(""));
+        rt.set_prop_raw(ev, "pseudoElement", JsVal::str(n.pseudo.event_str()));
         rt.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
         events::dispatch_dom(rt, Some(n.node), ev);
         rt.drain_microtasks();

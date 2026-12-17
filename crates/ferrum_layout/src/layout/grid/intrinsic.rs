@@ -22,7 +22,8 @@ impl Column {
         let (lo, hi) = sizing::bounds(track);
         let floor = definite(lo);
         let width = floor.unwrap_or(0.);
-        let cap = if min_only { floor } else { definite(hi) };
+        let fr = if let GridTrack::Fr(f) = hi { *f } else { 0. };
+        let cap = if min_only && fr == 0. { floor } else { definite(hi) };
         let limit = if let GridTrack::MaxCapFr(n) = track {
             *n
         } else {
@@ -31,7 +32,7 @@ impl Column {
         Self {
             width: width.max(cap.unwrap_or(0.)),
             limit: limit.max(width),
-            fr: if let GridTrack::Fr(f) = hi { *f } else { 0. },
+            fr,
             increase: 0.,
         }
     }

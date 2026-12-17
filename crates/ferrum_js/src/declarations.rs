@@ -9,14 +9,35 @@ use ferrum_html::NodeId;
 const RESOLVED: &[&str] = &[
     "align-items",
     "align-self",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
     "background-color",
     "background-image",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
     "border-bottom-width",
+    "border-left-color",
     "border-left-width",
+    "border-right-color",
     "border-right-width",
+    "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
     "border-top-width",
     "bottom",
+    "box-shadow",
     "box-sizing",
+    "clip-path",
     "color",
     "column-count",
     "column-fill",
@@ -26,8 +47,10 @@ const RESOLVED: &[&str] = &[
     "display",
     "direction",
     "dominant-baseline",
+    "fill",
     "fill-opacity",
     "fill-rule",
+    "filter",
     "flex-basis",
     "container",
     "container-name",
@@ -74,6 +97,9 @@ const RESOLVED: &[&str] = &[
     "position",
     "right",
     "row-gap",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
     "stroke-opacity",
     "stroke-width",
     "text-align",
@@ -83,6 +109,10 @@ const RESOLVED: &[&str] = &[
     "text-transform",
     "top",
     "transform",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
     "visibility",
     "white-space",
     "width",
@@ -238,6 +268,60 @@ fn length(v: &LengthVal) -> String {
         LengthVal::Calc { px: n, percent: p } => format!("calc({p}% + {n}px)"),
     }
 }
+fn bg_pos(pos: ferrum_css::BgPos) -> String {
+    match pos {
+        ferrum_css::BgPos::Ratio(r) => {
+            let pct = (r * 100. * 1000.).round() / 1000.;
+            if pct == 0. { "0%".into() } else { format!("{pct}%") }
+        }
+        ferrum_css::BgPos::Px(x) => px(x),
+        ferrum_css::BgPos::Calc { px: n, ratio } => {
+            let pct = (ratio * 100. * 1000.).round() / 1000.;
+            format!("calc({pct}% + {})", px(n))
+        }
+    }
+}
+fn box_shadows(list: &[ferrum_css::BoxShadow]) -> String {
+    if list.is_empty() {
+        return "none".into();
+    }
+    list.iter()
+        .map(|sh| {
+            let mut s = format!(
+                "{} {} {} {} {}",
+                color(sh.color),
+                px(sh.offset_x),
+                px(sh.offset_y),
+                px(sh.blur),
+                px(sh.spread)
+            );
+            if sh.inset {
+                s.push_str(" inset");
+            }
+            s
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn svg_paint(paint: ferrum_css::style::SvgPaint, current: CssColor, default_black: bool) -> String {
+    match paint {
+        ferrum_css::style::SvgPaint::Color(c) => {
+            if c.a == 0 && c.r == 0 && c.g == 0 && c.b == 0 {
+                "none".into()
+            } else {
+                color(c)
+            }
+        }
+        ferrum_css::style::SvgPaint::CurrentColor => color(current),
+        ferrum_css::style::SvgPaint::Unspecified => {
+            if default_black {
+                color(CssColor::BLACK)
+            } else {
+                "none".into()
+            }
+        }
+    }
+}
 fn keyword<T: std::fmt::Debug>(name: T) -> String {
     let s = format!("{name:?}");
     match s.as_str() {
@@ -310,6 +394,11 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             spacing(v)
         }
     };
+    if let Some(motion_val) =
+        ferrum_css::motion::Declarations::computed_property(s.motion.as_deref(), k)
+    {
+        return motion_val;
+    }
     match k {
         "display" => keyword(s.display),
         "direction" => if s.direction_rtl { "rtl" } else { "ltr" }.into(),
@@ -349,9 +438,21 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             }
         }
         "opacity" => s.opacity.to_string(),
+        "fill" => svg_paint(s.fill, s.color, true),
+        "stroke" => svg_paint(s.stroke, s.color, false),
         "fill-opacity" => s.vector_style().fill_opacity.unwrap_or(1.).to_string(),
         "stroke-opacity" => s.vector_style().stroke_opacity.unwrap_or(1.).to_string(),
         "stroke-width" => s.vector_style().stroke_width.as_ref().map(length).unwrap_or_else(|| "1px".into()),
+        "stroke-dashoffset" => s
+            .vector_style()
+            .stroke_dashoffset
+            .as_ref()
+            .map(length)
+            .unwrap_or_else(|| "0px".into()),
+        "stroke-dasharray" => match s.vector_style().stroke_dasharray.as_deref() {
+            Some(list) if !list.is_empty() => list.iter().map(length).collect::<Vec<_>>().join(", "),
+            _ => "none".into(),
+        },
         "fill-rule" => s.vector_style().fill_rule.unwrap_or("nonzero").into(),
         "text-anchor" => s.vector_style().text_anchor.unwrap_or("start").into(),
         "dominant-baseline" => s.vector_style().dominant_baseline.unwrap_or("auto").into(),
@@ -365,6 +466,28 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             .background_image_url
             .as_ref()
             .map(|src| format!("url(\"{src}\")"))
+            .unwrap_or_else(|| "none".into()),
+        "background-position" => {
+            if !s.background_layers.is_empty() {
+                s.background_layers
+                    .iter()
+                    .map(|l| format!("{} {}", bg_pos(l.pos_x), bg_pos(l.pos_y)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                format!("{} {}", bg_pos(s.background_pos_x), bg_pos(s.background_pos_y))
+            }
+        }
+        "background-position-x" => bg_pos(s.background_pos_x),
+        "background-position-y" => bg_pos(s.background_pos_y),
+        "box-shadow" | "-webkit-box-shadow" | "webkit-box-shadow" => box_shadows(&s.box_shadows),
+        "filter" | "-webkit-filter" | "webkit-filter" => {
+            ferrum_css::effects::css_text(s.filters.as_ref())
+        }
+        "clip-path" | "-webkit-clip-path" | "webkit-clip-path" => s
+            .clip_path
+            .as_ref()
+            .map(|cp| cp.css_text())
             .unwrap_or_else(|| "none".into()),
         "text-align" => keyword(s.text_align),
         "vertical-align" => match &s.vertical_align {
@@ -401,10 +524,26 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 metrics.unwrap().content_height
             })
         }
-        "width" => length(&s.width),
-        "height" => length(&s.height),
-        "min-width" => length(&s.min_width),
-        "max-width" => length(&s.max_width),
+        "width" => s
+            .width_intrinsic
+            .css()
+            .map(str::to_owned)
+            .unwrap_or_else(|| length(&s.width)),
+        "height" => s
+            .height_intrinsic
+            .css()
+            .map(str::to_owned)
+            .unwrap_or_else(|| length(&s.height)),
+        "min-width" => s
+            .min_width_intrinsic
+            .css()
+            .map(str::to_owned)
+            .unwrap_or_else(|| length(&s.min_width)),
+        "max-width" => s
+            .max_width_intrinsic
+            .css()
+            .map(str::to_owned)
+            .unwrap_or_else(|| length(&s.max_width)),
         "min-height" => length(&s.min_height),
         "max-height" => length(&s.max_height),
         "top" => length(&s.top),
@@ -427,7 +566,22 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "border-bottom-color" => color(s.border_bottom_color),
         "border-left-color" => color(s.border_left_color),
         "border-right-color" => color(s.border_right_color),
-        "border-radius" => px(s.border_radius[0]),
+        "border-radius" => {
+            let [a, b, c, d] = s.border_radius;
+            if a == b && b == c && c == d {
+                px(a)
+            } else if a == c && b == d {
+                format!("{} {}", px(a), px(b))
+            } else if b == d {
+                format!("{} {} {}", px(a), px(b), px(c))
+            } else {
+                format!("{} {} {} {}", px(a), px(b), px(c), px(d))
+            }
+        }
+        "border-top-left-radius" => px(s.border_radius[0]),
+        "border-top-right-radius" => px(s.border_radius[1]),
+        "border-bottom-right-radius" => px(s.border_radius[2]),
+        "border-bottom-left-radius" => px(s.border_radius[3]),
         "order" => s.order.to_string(),
         "object-fit" => keyword(s.object_fit),
         "object-position" => format!("{} {}", length(&s.object_position[0]), length(&s.object_position[1])),

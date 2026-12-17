@@ -1,8 +1,15 @@
 //! Timing functions and values shared by declarative CSS animations and
 //! scripted keyframe effects. Lengths keep their percentage component until
 //! the layout engine knows the actual containing box.
-use crate::values::{parse_color, parse_length, split_top_level_commas};
-use crate::{ComputedStyle, CssColor, LengthVal, UnitContext};
+use crate::style::{
+    ClipPath, SvgPaint, box_lengths, expand_box_4, parse_background_pos_pair_opt,
+    parse_background_pos_single, parse_border_radius_list, parse_clip_path,
+    parse_single_border_radius, vector,
+};
+use crate::values::{
+    parse_color, parse_length, parse_single_shadow, split_top_level_commas, split_top_level_spaces,
+};
+use crate::{BgPos, BoxShadow, ComputedStyle, CssColor, LengthVal, UnitContext};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Easing {
@@ -177,7 +184,14 @@ impl Frame {
 pub enum Value {
     Scalar(f32),
     Color(CssColor),
+    Color4([CssColor; 4]),
+    Radii([f32; 4]),
     Length(LengthVal),
+    BgPos(BgPos),
+    BgPosList(Vec<(BgPos, BgPos)>),
+    BoxShadows(Vec<BoxShadow>),
+    Filter(Option<crate::effects::Filters>),
+    ClipPath(Option<ClipPath>),
     Transform(crate::transform::List),
     Hidden(bool),
 }
@@ -211,7 +225,7 @@ pub(crate) fn length(a: LengthVal, b: LengthVal, p: f32) -> LengthVal {
         }
     }
 }
-fn color(a: CssColor, b: CssColor, p: f32) -> CssColor {
+pub(crate) fn mix_color(a: CssColor, b: CssColor, p: f32) -> CssColor {
     // Premultiplied components avoid a dark fringe on transparent endpoints.
     let alpha = mix(a.a as f32, b.a as f32, p);
     if alpha <= 0. {
@@ -220,6 +234,123 @@ fn color(a: CssColor, b: CssColor, p: f32) -> CssColor {
     let c =
         |x: u8, y: u8| (mix(x as f32 * a.a as f32, y as f32 * b.a as f32, p) / alpha).round() as u8;
     CssColor::rgba(c(a.r, b.r), c(a.g, b.g), c(a.b, b.b), alpha.round() as u8)
+}
+fn mix_bg_pos(a: BgPos, b: BgPos, p: f32) -> BgPos {
+    let parts = |pos: BgPos| match pos {
+        BgPos::Px(x) => (x, 0.0),
+        BgPos::Ratio(r) => (0.0, r),
+        BgPos::Calc { px, ratio } => (px, ratio),
+    };
+    let (ax, ar) = parts(a);
+    let (bx, br) = parts(b);
+    let px = mix(ax, bx, p);
+    let ratio = mix(ar, br, p);
+    if ratio.abs() < 1e-6 {
+        BgPos::Px(px)
+    } else if px.abs() < 1e-6 {
+        BgPos::Ratio(ratio)
+    } else {
+        BgPos::Calc { px, ratio }
+    }
+}
+fn mix_box_shadows(a: Vec<BoxShadow>, b: Vec<BoxShadow>, p: f32) -> Vec<BoxShadow> {
+    if a.is_empty() && b.is_empty() {
+        return Vec::new();
+    }
+    let len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(len);
+    let zero_for = |inset: bool| BoxShadow {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        spread: 0.0,
+        color: CssColor::TRANSPARENT,
+        current_color: false,
+        inset,
+    };
+    for i in 0..len {
+        let sa = a.get(i).copied();
+        let sb = b.get(i).copied();
+        let (x, y) = match (sa, sb) {
+            (Some(x), Some(y)) => {
+                if x.inset != y.inset {
+                    return if p < 0.5 { a } else { b };
+                }
+                (x, y)
+            }
+            (Some(x), None) => (x, zero_for(x.inset)),
+            (None, Some(y)) => (zero_for(y.inset), y),
+            (None, None) => unreachable!(),
+        };
+        out.push(BoxShadow {
+            offset_x: mix(x.offset_x, y.offset_x, p),
+            offset_y: mix(x.offset_y, y.offset_y, p),
+            blur: mix(x.blur, y.blur, p).max(0.0),
+            spread: mix(x.spread, y.spread, p),
+            color: mix_color(x.color, y.color, p),
+            current_color: false,
+            inset: x.inset,
+        });
+    }
+    out
+}
+fn mix_clip_path(a: Option<ClipPath>, b: Option<ClipPath>, p: f32) -> Option<ClipPath> {
+    match (a, b) {
+        (
+            Some(ClipPath::Inset {
+                edges: ea,
+                round: ra,
+            }),
+            Some(ClipPath::Inset {
+                edges: eb,
+                round: rb,
+            }),
+        ) => Some(ClipPath::Inset {
+            edges: [
+                length(ea[0].clone(), eb[0].clone(), p),
+                length(ea[1].clone(), eb[1].clone(), p),
+                length(ea[2].clone(), eb[2].clone(), p),
+                length(ea[3].clone(), eb[3].clone(), p),
+            ],
+            round: [
+                mix(ra[0], rb[0], p).max(0.0),
+                mix(ra[1], rb[1], p).max(0.0),
+                mix(ra[2], rb[2], p).max(0.0),
+                mix(ra[3], rb[3], p).max(0.0),
+            ],
+        }),
+        (
+            Some(ClipPath::Circle {
+                radius: ra,
+                cx: cxa,
+                cy: cya,
+            }),
+            Some(ClipPath::Circle {
+                radius: rb,
+                cx: cxb,
+                cy: cyb,
+            }),
+        ) => Some(ClipPath::Circle {
+            radius: length(ra, rb, p),
+            cx: length(cxa, cxb, p),
+            cy: length(cya, cyb, p),
+        }),
+        (Some(ClipPath::Polygon(pa)), Some(ClipPath::Polygon(pb))) if pa.len() == pb.len() => {
+            Some(ClipPath::Polygon(
+                pa.into_iter()
+                    .zip(pb)
+                    .map(|((ax, ay), (bx, by))| (length(ax, bx, p), length(ay, by, p)))
+                    .collect(),
+            ))
+        }
+        (a, b) => {
+            if p < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
+    }
 }
 macro_rules! lengths {
     ($name:expr,$s:expr,$bind:ident,$body:expr,$other:expr,$($borrow:tt)*)=>{{
@@ -239,23 +370,82 @@ macro_rules! lengths {
 }
 impl Value {
     pub fn read(name: &str, s: &ComputedStyle) -> Option<Self> {
+        let name = name.strip_prefix("-webkit-").unwrap_or(name);
         Some(match name {
             "opacity" => Self::Scalar(s.opacity),
             "font-size" => Self::Scalar(s.font_size),
+            "fill-opacity" => Self::Scalar(s.vector_style().fill_opacity.unwrap_or(1.0)),
+            "stroke-opacity" => Self::Scalar(s.vector_style().stroke_opacity.unwrap_or(1.0)),
+            "border-top-left-radius" => Self::Scalar(s.border_radius[0]),
+            "border-top-right-radius" => Self::Scalar(s.border_radius[1]),
+            "border-bottom-right-radius" => Self::Scalar(s.border_radius[2]),
+            "border-bottom-left-radius" => Self::Scalar(s.border_radius[3]),
+            "border-radius" => Self::Radii(s.border_radius),
             "color" => Self::Color(s.color),
             "background-color" | "background" => Self::Color(s.background_color),
-            "border-color" => Self::Color(s.border_top_color),
+            "border-top-color" => Self::Color(s.border_top_color),
+            "border-right-color" => Self::Color(s.border_right_color),
+            "border-bottom-color" => Self::Color(s.border_bottom_color),
+            "border-left-color" => Self::Color(s.border_left_color),
+            "border-color" => Self::Color4([
+                s.border_top_color,
+                s.border_right_color,
+                s.border_bottom_color,
+                s.border_left_color,
+            ]),
+            "fill" => Self::Color(match s.fill {
+                SvgPaint::Color(c) => c,
+                SvgPaint::CurrentColor => s.color,
+                SvgPaint::Unspecified => CssColor::BLACK,
+            }),
+            "stroke" => Self::Color(match s.stroke {
+                SvgPaint::Color(c) => c,
+                SvgPaint::CurrentColor => s.color,
+                SvgPaint::Unspecified => CssColor::TRANSPARENT,
+            }),
+            "stroke-dashoffset" => Self::Length(
+                s.vector_style()
+                    .stroke_dashoffset
+                    .clone()
+                    .unwrap_or(LengthVal::Px(0.0)),
+            ),
+            "stroke-width" => Self::Length(
+                s.vector_style()
+                    .stroke_width
+                    .clone()
+                    .unwrap_or(LengthVal::Px(1.0)),
+            ),
+            "background-position" => {
+                if !s.background_layers.is_empty() {
+                    Self::BgPosList(
+                        s.background_layers
+                            .iter()
+                            .map(|l| (l.pos_x, l.pos_y))
+                            .collect(),
+                    )
+                } else {
+                    Self::BgPosList(vec![(s.background_pos_x, s.background_pos_y)])
+                }
+            }
+            "background-position-x" => Self::BgPos(s.background_pos_x),
+            "background-position-y" => Self::BgPos(s.background_pos_y),
+            "box-shadow" => Self::BoxShadows(s.box_shadows.clone()),
+            "filter" => Self::Filter(s.filters.clone()),
+            "clip-path" => Self::ClipPath(s.clip_path.clone()),
             "visibility" => Self::Hidden(s.visibility_hidden),
-            "transform" | "translate" | "rotate" | "scale" => Self::Transform(s.transforms.get(name).clone()),
+            "transform" | "translate" | "rotate" | "scale" => {
+                Self::Transform(s.transforms.get(name).clone())
+            }
             _ => {
                 lengths!(name, s, slot, Self::Length(slot.clone()), None,&)
             }
         })
     }
     pub fn parse(name: &str, raw: &str, s: &ComputedStyle, ctx: UnitContext) -> Option<Self> {
+        let name = name.strip_prefix("-webkit-").unwrap_or(name);
         let v = raw.trim();
         Some(match name {
-            "opacity" => {
+            "opacity" | "fill-opacity" | "stroke-opacity" => {
                 let n = if let Some(value) = v.strip_suffix('%') {
                     value.parse::<f32>().ok()? / 100.
                 } else {
@@ -267,8 +457,79 @@ impl Value {
                 Self::Scalar(n)
             }
             "font-size" => Self::Scalar(parse_length(v, ctx)?.resolve(s.font_size)?),
-            "color" | "background-color" | "background" | "border-color" => {
-                Self::Color(parse_color(v, s.color)?)
+            "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius" => Self::Scalar(parse_single_border_radius(v, ctx)?),
+            "border-radius" => Self::Radii(parse_border_radius_list(v, ctx)?),
+            "color"
+            | "background-color"
+            | "background"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color" => Self::Color(parse_color(v, s.color)?),
+            "border-color" => {
+                let toks = split_top_level_spaces(v);
+                if toks.is_empty() || toks.len() > 4 {
+                    return None;
+                }
+                let mut cols = Vec::with_capacity(toks.len());
+                for tok in toks {
+                    cols.push(parse_color(tok, s.color)?);
+                }
+                Self::Color4(expand_box_4(&cols)?)
+            }
+            "fill" | "stroke" => {
+                if v.eq_ignore_ascii_case("none") {
+                    Self::Color(CssColor::TRANSPARENT)
+                } else {
+                    Self::Color(parse_color(v, s.color)?)
+                }
+            }
+            "stroke-dashoffset" => Self::Length(vector::parse_svg_length(v, ctx, true)?),
+            "stroke-width" => Self::Length(vector::parse_svg_length(v, ctx, false)?),
+            "background-position" => {
+                let parts = split_top_level_commas(v);
+                if parts.is_empty() {
+                    return None;
+                }
+                let mut pairs = Vec::with_capacity(parts.len());
+                for part in parts {
+                    pairs.push(parse_background_pos_pair_opt(part, ctx)?);
+                }
+                Self::BgPosList(pairs)
+            }
+            "background-position-x" => Self::BgPos(parse_background_pos_single(v, ctx, true)?),
+            "background-position-y" => Self::BgPos(parse_background_pos_single(v, ctx, false)?),
+            "box-shadow" => {
+                if v.eq_ignore_ascii_case("none") {
+                    Self::BoxShadows(Vec::new())
+                } else {
+                    let items = split_top_level_commas(v);
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(parse_single_shadow(item, ctx, s.color)?);
+                    }
+                    Self::BoxShadows(out)
+                }
+            }
+            "filter" => {
+                if v.eq_ignore_ascii_case("none") {
+                    Self::Filter(None)
+                } else {
+                    Self::Filter(Some(crate::effects::parse(v, s.color, ctx)?))
+                }
+            }
+            "clip-path" => {
+                if v.eq_ignore_ascii_case("none") {
+                    Self::ClipPath(None)
+                } else {
+                    Self::ClipPath(Some(parse_clip_path(&v.to_ascii_lowercase(), ctx)?))
+                }
             }
             "visibility" => Self::Hidden(matches!(v, "hidden" | "collapse")),
             "transform" | "translate" | "rotate" | "scale" => {
@@ -286,29 +547,205 @@ impl Value {
         }
         match (self, b) {
             (Self::Scalar(x), Self::Scalar(y)) => Self::Scalar(mix(x, y, p)),
-            (Self::Color(x), Self::Color(y)) => Self::Color(color(x, y, p)),
+            (Self::Color(x), Self::Color(y)) => Self::Color(mix_color(x, y, p)),
+            (Self::Color4(a), Self::Color4(b)) => Self::Color4([
+                mix_color(a[0], b[0], p),
+                mix_color(a[1], b[1], p),
+                mix_color(a[2], b[2], p),
+                mix_color(a[3], b[3], p),
+            ]),
+            (Self::Radii(a), Self::Radii(b)) => Self::Radii([
+                mix(a[0], b[0], p).max(0.0),
+                mix(a[1], b[1], p).max(0.0),
+                mix(a[2], b[2], p).max(0.0),
+                mix(a[3], b[3], p).max(0.0),
+            ]),
             (Self::Length(x), Self::Length(y)) => Self::Length(length(x, y, p)),
+            (Self::BgPos(a), Self::BgPos(b)) => Self::BgPos(mix_bg_pos(a, b, p)),
+            (Self::BgPosList(a), Self::BgPosList(b)) => {
+                if a.is_empty() || b.is_empty() {
+                    if p < 0.5 {
+                        Self::BgPosList(a)
+                    } else {
+                        Self::BgPosList(b)
+                    }
+                } else {
+                    let len = a.len().max(b.len());
+                    let mut out = Vec::with_capacity(len);
+                    for i in 0..len {
+                        let (ax, ay) = a[i % a.len()];
+                        let (bx, by) = b[i % b.len()];
+                        out.push((mix_bg_pos(ax, bx, p), mix_bg_pos(ay, by, p)));
+                    }
+                    Self::BgPosList(out)
+                }
+            }
+            (Self::BoxShadows(a), Self::BoxShadows(b)) => {
+                Self::BoxShadows(mix_box_shadows(a, b, p))
+            }
+            (Self::Filter(a), Self::Filter(b)) => {
+                Self::Filter(crate::effects::interpolate(a.as_ref(), b.as_ref(), p))
+            }
+            (Self::ClipPath(a), Self::ClipPath(b)) => Self::ClipPath(mix_clip_path(a, b, p)),
             (Self::Transform(a), Self::Transform(b)) => Self::Transform(a.interpolate(&b, p)),
             (Self::Hidden(x), Self::Hidden(y)) => Self::Hidden(x && y),
-            (x,y) => if p < 0.5 {x}else{y},
+            (x, y) => {
+                if p < 0.5 {
+                    x
+                } else {
+                    y
+                }
+            }
         }
     }
     pub fn apply(self, name: &str, s: &mut ComputedStyle) {
+        let name = name.strip_prefix("-webkit-").unwrap_or(name);
         match (name, self) {
             ("opacity", Self::Scalar(n)) => s.opacity = n.clamp(0., 1.),
             ("font-size", Self::Scalar(n)) => s.font_size = n.max(0.),
+            ("fill-opacity", Self::Scalar(n)) => s.set_fill_opacity(n),
+            ("stroke-opacity", Self::Scalar(n)) => s.set_stroke_opacity(n),
+            ("border-top-left-radius", Self::Scalar(r)) => s.border_radius[0] = r.max(0.),
+            ("border-top-right-radius", Self::Scalar(r)) => s.border_radius[1] = r.max(0.),
+            ("border-bottom-right-radius", Self::Scalar(r)) => s.border_radius[2] = r.max(0.),
+            ("border-bottom-left-radius", Self::Scalar(r)) => s.border_radius[3] = r.max(0.),
+            ("border-radius", Self::Radii(r)) => {
+                s.border_radius = r.map(|v| v.max(0.));
+            }
             ("color", Self::Color(c)) => s.color = c,
             ("background" | "background-color", Self::Color(c)) => s.background_color = c,
+            ("border-top-color", Self::Color(c)) => {
+                s.border_top_color = c;
+                s.border_current_color[0] = false;
+            }
+            ("border-right-color", Self::Color(c)) => {
+                s.border_right_color = c;
+                s.border_current_color[1] = false;
+            }
+            ("border-bottom-color", Self::Color(c)) => {
+                s.border_bottom_color = c;
+                s.border_current_color[2] = false;
+            }
+            ("border-left-color", Self::Color(c)) => {
+                s.border_left_color = c;
+                s.border_current_color[3] = false;
+            }
             ("border-color", Self::Color(c)) => {
                 s.border_top_color = c;
                 s.border_right_color = c;
                 s.border_bottom_color = c;
                 s.border_left_color = c;
+                s.border_current_color = [false; 4];
             }
+            ("border-color", Self::Color4([t, r, b, l])) => {
+                s.border_top_color = t;
+                s.border_right_color = r;
+                s.border_bottom_color = b;
+                s.border_left_color = l;
+                s.border_current_color = [false; 4];
+            }
+            ("fill", Self::Color(c)) => s.fill = SvgPaint::Color(c),
+            ("stroke", Self::Color(c)) => s.stroke = SvgPaint::Color(c),
+            ("stroke-dashoffset", Self::Length(v)) => s.set_stroke_dashoffset(v),
+            ("stroke-width", Self::Length(v)) => s.set_stroke_width(v),
+            ("background-position", Self::BgPosList(pairs)) => {
+                if let Some(&(x, y)) = pairs.first() {
+                    s.background_pos_x = x;
+                    s.background_pos_y = y;
+                    if !s.background_layers.is_empty() {
+                        for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                            let (px, py) = pairs[i % pairs.len()];
+                            layer.pos_x = px;
+                            layer.pos_y = py;
+                        }
+                    }
+                }
+            }
+            ("background-position-x", Self::BgPos(x)) => {
+                s.background_pos_x = x;
+                for layer in &mut s.background_layers {
+                    layer.pos_x = x;
+                }
+            }
+            ("background-position-y", Self::BgPos(y)) => {
+                s.background_pos_y = y;
+                for layer in &mut s.background_layers {
+                    layer.pos_y = y;
+                }
+            }
+            ("box-shadow", Self::BoxShadows(list)) => s.box_shadows = list,
+            ("filter", Self::Filter(f)) => s.filters = f,
+            ("clip-path", Self::ClipPath(cp)) => match cp {
+                Some(shape) => {
+                    s.has_clip_path = true;
+                    s.clip_inset = shape.as_inset();
+                    s.clip_path = Some(shape);
+                }
+                None => {
+                    s.has_clip_path = false;
+                    s.clip_inset = None;
+                    s.clip_path = None;
+                }
+            },
             ("visibility", Self::Hidden(v)) => s.visibility_hidden = v,
             (_, Self::Transform(list)) => s.transforms.set(name, list),
             (_, Self::Length(v)) => lengths!(name,s,slot,*slot=v,(),&mut),
             _ => {}
+        }
+    }
+}
+fn push_frame_property<'a>(
+    tracks: &mut std::collections::BTreeMap<&'a str, Vec<(f64, Value, &'a str)>>,
+    name: &'a str,
+    raw: &str,
+    offset: f64,
+    easing: &'a str,
+    style: &ComputedStyle,
+    ctx: UnitContext,
+) {
+    let resolved = style.custom_props.substitute(raw);
+    match name {
+        "margin" | "padding" | "inset" => {
+            if let Some(parts) = box_lengths(&resolved, ctx, 4, name == "padding")
+                && let Some([t, r, b, l]) = expand_box_4(&parts)
+            {
+                let keys: [&'static str; 4] = match name {
+                    "margin" => ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+                    "padding" => [
+                        "padding-top",
+                        "padding-right",
+                        "padding-bottom",
+                        "padding-left",
+                    ],
+                    _ => ["top", "right", "bottom", "left"],
+                };
+                for (k, val) in keys.into_iter().zip([t, r, b, l]) {
+                    tracks
+                        .entry(k)
+                        .or_default()
+                        .push((offset, Value::Length(val), easing));
+                }
+            }
+        }
+        "border-color" => {
+            if let Some(Value::Color4([t, r, b, l])) = Value::parse(name, &resolved, style, ctx) {
+                for (k, c) in [
+                    ("border-top-color", t),
+                    ("border-right-color", r),
+                    ("border-bottom-color", b),
+                    ("border-left-color", l),
+                ] {
+                    tracks
+                        .entry(k)
+                        .or_default()
+                        .push((offset, Value::Color(c), easing));
+                }
+            }
+        }
+        _ => {
+            if let Some(v) = Value::parse(name, &resolved, style, ctx) {
+                tracks.entry(name).or_default().push((offset, v, easing));
+            }
         }
     }
 }
@@ -323,19 +760,13 @@ pub fn sample(
 ) -> Vec<(String, Value)> {
     let mut tracks = std::collections::BTreeMap::<&str, Vec<(f64, Value, &str)>>::new();
     for f in frames {
+        let easing = if f.easing == "linear" {
+            default_easing.unwrap_or("linear")
+        } else {
+            &f.easing
+        };
         for (name, raw) in &f.values {
-            let resolved = style.custom_props.substitute(raw);
-            if let Some(v) = Value::parse(name, &resolved, style, ctx) {
-                tracks.entry(name).or_default().push((
-                    f.offset,
-                    v,
-                    if f.easing == "linear" {
-                        default_easing.unwrap_or("linear")
-                    } else {
-                        &f.easing
-                    },
-                ));
-            }
+            push_frame_property(&mut tracks, name, raw, f.offset, easing, style, ctx);
         }
     }
     let mut result = Vec::with_capacity(tracks.len());
@@ -384,6 +815,26 @@ fn time(s: &str) -> Option<f64> {
     };
     seconds.is_finite().then_some(seconds)
 }
+fn format_seconds(ms: f64) -> String {
+    let sec = (ms / 1000.0 * 1_000_000.0).round() / 1_000_000.0;
+    if sec == 0.0 {
+        "0s".into()
+    } else {
+        format!("{sec}s")
+    }
+}
+fn format_iterations(n: f64) -> String {
+    if n.is_infinite() {
+        "infinite".into()
+    } else {
+        let r = (n * 1_000_000.0).round() / 1_000_000.0;
+        if r == 0.0 {
+            "0".into()
+        } else {
+            format!("{r}")
+        }
+    }
+}
 fn shorthand(item: &str, transition: bool) -> Spec {
     let mut timing = Timing {
         easing: "ease".into(),
@@ -391,38 +842,46 @@ fn shorthand(item: &str, transition: bool) -> Spec {
         ..Default::default()
     };
     let mut name = if transition { "all" } else { "none" };
+    let mut name_set = false;
+    let mut fill_set = false;
     let mut paused = false;
     let mut first = true;
     for token in crate::values::split_top_level_spaces(item) {
-        if let Some(n) = time(token) {
+        let low = token.to_ascii_lowercase();
+        if let Some(n) = time(&low) {
             if first {
                 timing.duration = n.max(0.);
                 first = false;
             } else {
                 timing.delay = n;
             }
-        } else if Easing::parse(token).is_some() {
-            timing.easing = token.into();
-        } else if !transition && token == "infinite" {
+        } else if Easing::parse(&low).is_some() {
+            timing.easing = low;
+        } else if !transition && low == "infinite" {
             timing.iterations = f64::INFINITY;
         } else if !transition
-            && let Ok(n) = token.parse::<f64>()
+            && let Ok(n) = low.parse::<f64>()
             && n >= 0.
         {
             timing.iterations = n;
         } else if !transition
             && matches!(
-                token,
+                low.as_str(),
                 "normal" | "reverse" | "alternate" | "alternate-reverse"
             )
         {
-            timing.direction = token.into();
-        } else if !transition && matches!(token, "forwards" | "backwards" | "both") {
-            timing.fill = token.into();
-        } else if !transition && matches!(token, "running" | "paused") {
-            paused = token == "paused";
-        } else if !matches!(token, "allow-discrete" | "initial" | "unset" | "revert") {
+            timing.direction = low;
+        } else if !transition && matches!(low.as_str(), "forwards" | "backwards" | "both") {
+            timing.fill = low;
+            fill_set = true;
+        } else if !transition && low == "none" && name_set && !fill_set {
+            timing.fill = "none".into();
+            fill_set = true;
+        } else if !transition && matches!(low.as_str(), "running" | "paused") {
+            paused = low == "paused";
+        } else if !matches!(low.as_str(), "allow-discrete" | "initial" | "unset" | "revert") {
             name = token;
+            name_set = true;
         }
     }
     Spec {
@@ -434,12 +893,12 @@ fn shorthand(item: &str, transition: bool) -> Spec {
 
 /// Retain only the winning shorthand and following longhands. Lists of
 /// duration, delay and easing repeat to match the list of names.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Declarations {
     animations: List,
     transitions: List,
 }
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 struct List {
     base: Vec<Spec>,
     fields: std::collections::BTreeMap<String, Vec<String>>,
@@ -480,20 +939,33 @@ impl List {
                     "-property" | "-name" => {
                         spec.name = value.trim_matches(['\'', '"']).to_string()
                     }
-                    "-duration" => t.duration = time(value).unwrap_or(0.).max(0.),
-                    "-delay" => t.delay = time(value).unwrap_or(0.),
+                    "-duration" => t.duration = time(&value.to_ascii_lowercase()).unwrap_or(0.).max(0.),
+                    "-delay" => t.delay = time(&value.to_ascii_lowercase()).unwrap_or(0.),
                     "-iteration-count" => {
-                        t.iterations = if value == "infinite" {
+                        t.iterations = if value.eq_ignore_ascii_case("infinite") {
                             f64::INFINITY
                         } else {
                             value.parse::<f64>().unwrap_or(1.).max(0.)
                         }
                     }
-                    "-play-state" => spec.paused = value == "paused",
-                    "-fill-mode" => t.fill = value.clone(),
-                    "-direction" => t.direction = value.clone(),
+                    "-play-state" => spec.paused = value.eq_ignore_ascii_case("paused"),
+                    "-fill-mode" => {
+                        let low = value.to_ascii_lowercase();
+                        if matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
+                            t.fill = low;
+                        }
+                    }
+                    "-direction" => {
+                        let low = value.to_ascii_lowercase();
+                        if matches!(
+                            low.as_str(),
+                            "normal" | "reverse" | "alternate" | "alternate-reverse"
+                        ) {
+                            t.direction = low;
+                        }
+                    }
                     "-timing-function" if Easing::parse(value).is_some() => {
-                        t.easing = value.clone()
+                        t.easing = value.to_ascii_lowercase();
                     }
                     _ => {}
                 }
@@ -501,6 +973,129 @@ impl List {
             out.push(spec);
         }
         out
+    }
+    fn serialize_field(&self, field: &str, transition: bool) -> Option<String> {
+        if let Some(raw_items) = self.fields.get(field)
+            && !raw_items.is_empty()
+        {
+            let formatted: Vec<String> = raw_items
+                .iter()
+                .map(|v| match field {
+                    "-name" => {
+                        let s = v.trim().trim_matches(['\'', '"']);
+                        if s.is_empty() { "none".into() } else { s.to_owned() }
+                    }
+                    "-property" => {
+                        let s = v.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
+                        if s.is_empty() { "all".into() } else { s }
+                    }
+                    "-duration" => {
+                        format_seconds(time(&v.to_ascii_lowercase()).unwrap_or(0.).max(0.))
+                    }
+                    "-delay" => format_seconds(time(&v.to_ascii_lowercase()).unwrap_or(0.)),
+                    "-timing-function" => {
+                        if Easing::parse(v).is_some() {
+                            v.trim().to_ascii_lowercase()
+                        } else {
+                            "ease".into()
+                        }
+                    }
+                    "-iteration-count" => {
+                        if v.eq_ignore_ascii_case("infinite") {
+                            "infinite".into()
+                        } else {
+                            format_iterations(v.parse::<f64>().unwrap_or(1.).max(0.))
+                        }
+                    }
+                    "-direction" => {
+                        let low = v.to_ascii_lowercase();
+                        if matches!(
+                            low.as_str(),
+                            "normal" | "reverse" | "alternate" | "alternate-reverse"
+                        ) {
+                            low
+                        } else {
+                            "normal".into()
+                        }
+                    }
+                    "-fill-mode" => {
+                        let low = v.to_ascii_lowercase();
+                        if matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
+                            low
+                        } else {
+                            "none".into()
+                        }
+                    }
+                    "-play-state" => {
+                        if v.eq_ignore_ascii_case("paused") {
+                            "paused".into()
+                        } else {
+                            "running".into()
+                        }
+                    }
+                    _ => v.clone(),
+                })
+                .collect();
+            return Some(formatted.join(", "));
+        }
+        if !self.base.is_empty() {
+            let formatted: Vec<String> = self
+                .base
+                .iter()
+                .map(|spec| match field {
+                    "-name" => spec.name.clone(),
+                    "-property" => spec.name.to_ascii_lowercase(),
+                    "-duration" => format_seconds(spec.timing.duration),
+                    "-delay" => format_seconds(spec.timing.delay),
+                    "-timing-function" => spec.timing.easing.to_ascii_lowercase(),
+                    "-iteration-count" => format_iterations(spec.timing.iterations),
+                    "-direction" => spec.timing.direction.clone(),
+                    "-fill-mode" => spec.timing.fill.clone(),
+                    "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    _ => String::new(),
+                })
+                .collect();
+            return Some(formatted.join(", "));
+        }
+        let _ = transition;
+        None
+    }
+    fn serialize_shorthand(&self, transition: bool) -> String {
+        let specs = self.items(transition);
+        if specs.is_empty() {
+            return if transition {
+                "all 0s ease 0s".into()
+            } else {
+                "0s ease 0s 1 normal none running none".into()
+            };
+        }
+        specs
+            .iter()
+            .map(|s| {
+                if transition {
+                    format!(
+                        "{} {} {} {}",
+                        s.name.to_ascii_lowercase(),
+                        format_seconds(s.timing.duration),
+                        s.timing.easing.to_ascii_lowercase(),
+                        format_seconds(s.timing.delay)
+                    )
+                } else {
+                    format!(
+                        "{} {} {} {} {} {} {} {}",
+                        format_seconds(s.timing.duration),
+                        s.timing.easing.to_ascii_lowercase(),
+                        format_seconds(s.timing.delay),
+                        format_iterations(s.timing.iterations),
+                        s.timing.direction,
+                        s.timing.fill,
+                        if s.paused { "paused" } else { "running" },
+                        s.name
+                    )
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 impl Declarations {
@@ -512,11 +1107,99 @@ impl Declarations {
             self.transitions.set(field, value, true);
         }
     }
+    pub(crate) fn reset_property(&mut self, key: &str, from: Option<&Declarations>) {
+        let key = key.strip_prefix("-webkit-").unwrap_or(key);
+        let copy = |dst: &mut List, src: Option<&List>, field: &str| {
+            if field.is_empty() {
+                if let Some(s) = src {
+                    *dst = s.clone();
+                } else {
+                    dst.base.clear();
+                    dst.fields.clear();
+                }
+            } else if let Some(s) = src {
+                if let Some(vals) = s.fields.get(field) {
+                    dst.fields.insert(field.into(), vals.clone());
+                } else {
+                    dst.fields.remove(field);
+                }
+            } else {
+                dst.fields.remove(field);
+                if !dst.base.is_empty() {
+                    let default_val = match field {
+                        "-name" => "none",
+                        "-property" => "all",
+                        "-duration" | "-delay" => "0s",
+                        "-timing-function" => "ease",
+                        "-iteration-count" => "1",
+                        "-direction" => "normal",
+                        "-fill-mode" => "none",
+                        "-play-state" => "running",
+                        _ => "",
+                    };
+                    if !default_val.is_empty() {
+                        dst.fields.insert(field.into(), vec![default_val.into()]);
+                    }
+                }
+            }
+        };
+        if let Some(field) = key.strip_prefix("animation") {
+            copy(&mut self.animations, from.map(|d| &d.animations), field);
+        } else if let Some(field) = key.strip_prefix("transition") {
+            copy(&mut self.transitions, from.map(|d| &d.transitions), field);
+        }
+    }
     pub fn animations(&self) -> Vec<Spec> {
         self.animations.items(false)
     }
     pub fn transitions(&self) -> Vec<Spec> {
         self.transitions.items(true)
+    }
+    pub fn computed_property(motion: Option<&Self>, key: &str) -> Option<String> {
+        let key = key
+            .strip_prefix("-webkit-")
+            .or_else(|| key.strip_prefix("webkit-"))
+            .unwrap_or(key);
+        let (is_transition, field, initial) = match key {
+            "animation" => {
+                return Some(
+                    motion
+                        .map(|m| m.animations.serialize_shorthand(false))
+                        .unwrap_or_else(|| "0s ease 0s 1 normal none running none".into()),
+                );
+            }
+            "transition" => {
+                return Some(
+                    motion
+                        .map(|m| m.transitions.serialize_shorthand(true))
+                        .unwrap_or_else(|| "all 0s ease 0s".into()),
+                );
+            }
+            "animation-name" => (false, "-name", "none"),
+            "animation-duration" => (false, "-duration", "0s"),
+            "animation-timing-function" => (false, "-timing-function", "ease"),
+            "animation-delay" => (false, "-delay", "0s"),
+            "animation-iteration-count" => (false, "-iteration-count", "1"),
+            "animation-direction" => (false, "-direction", "normal"),
+            "animation-fill-mode" => (false, "-fill-mode", "none"),
+            "animation-play-state" => (false, "-play-state", "running"),
+            "transition-property" => (true, "-property", "all"),
+            "transition-duration" => (true, "-duration", "0s"),
+            "transition-timing-function" => (true, "-timing-function", "ease"),
+            "transition-delay" => (true, "-delay", "0s"),
+            _ => return None,
+        };
+        let list = motion.map(|m| {
+            if is_transition {
+                &m.transitions
+            } else {
+                &m.animations
+            }
+        });
+        Some(
+            list.and_then(|l| l.serialize_field(field, is_transition))
+                .unwrap_or_else(|| initial.into()),
+        )
     }
 }
 
@@ -540,5 +1223,91 @@ mod tests {
         spec.set("transition", "opacity .25s ease-out, transform 1s 15ms");
         assert_eq!(spec.transitions()[0].timing.duration, 250.);
         assert_eq!(spec.transitions()[1].timing.delay, 15.);
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-name").as_deref(),
+            Some("slide, fade")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "animation-duration").as_deref(),
+            Some("0.2s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "transition-duration").as_deref(),
+            Some("0.25s, 1s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&spec), "transition-delay").as_deref(),
+            Some("0s, 0.015s")
+        );
+        assert_eq!(
+            Declarations::computed_property(None, "animation-name").as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            Declarations::computed_property(None, "transition-property").as_deref(),
+            Some("all")
+        );
+    }
+
+    #[test]
+    fn extended_motion_values_parse_interpolate_and_apply() {
+        let mut st = ComputedStyle::default();
+        let ctx = UnitContext::default();
+
+        // background-position
+        let bg_a = Value::parse("background-position", "0% 50%", &st, ctx).unwrap();
+        let bg_b = Value::parse("background-position", "100% 50%", &st, ctx).unwrap();
+        bg_a.interpolate(bg_b, 0.5).apply("background-position", &mut st);
+        assert_eq!(st.background_pos_x, BgPos::Ratio(0.5));
+        assert_eq!(st.background_pos_y, BgPos::Ratio(0.5));
+
+        // border-bottom-color & border-radius
+        let bc_a = Value::parse("border-bottom-color", "rgb(0, 0, 0)", &st, ctx).unwrap();
+        let bc_b = Value::parse("border-bottom-color", "rgb(200, 100, 50)", &st, ctx).unwrap();
+        bc_a.interpolate(bc_b, 0.5).apply("border-bottom-color", &mut st);
+        assert_eq!(st.border_bottom_color, CssColor::rgb(100, 50, 25));
+
+        let br_a = Value::parse("border-radius", "4px 8px", &st, ctx).unwrap();
+        let br_b = Value::parse("border-radius", "24px 16px", &st, ctx).unwrap();
+        br_a.interpolate(br_b, 0.5).apply("border-radius", &mut st);
+        assert_eq!(st.border_radius, [14.0, 12.0, 14.0, 12.0]);
+
+        // box-shadow (including none -> shadow padding)
+        let sh_a = Value::parse("box-shadow", "none", &st, ctx).unwrap();
+        let sh_b = Value::parse("box-shadow", "0px 10px 20px 4px rgba(0, 100, 200, 1)", &st, ctx).unwrap();
+        sh_a.interpolate(sh_b, 0.5).apply("box-shadow", &mut st);
+        assert_eq!(st.box_shadows.len(), 1);
+        assert_eq!(st.box_shadows[0].offset_y, 5.0);
+        assert_eq!(st.box_shadows[0].blur, 10.0);
+        assert_eq!(st.box_shadows[0].spread, 2.0);
+
+        // filter (hue-rotate angle interpolation & none -> blur+brightness)
+        let f_a = Value::parse("filter", "none", &st, ctx).unwrap();
+        let f_b = Value::parse("filter", "blur(10px) brightness(1.5) hue-rotate(180deg)", &st, ctx).unwrap();
+        f_a.interpolate(f_b, 0.5).apply("filter", &mut st);
+        assert_eq!(
+            crate::effects::css_text(st.filters.as_ref()),
+            "blur(5px) brightness(1.25) hue-rotate(90deg)"
+        );
+
+        // clip-path (inset, circle, polygon)
+        let cp_a = Value::parse("clip-path", "inset(0% 100% 0% 0%)", &st, ctx).unwrap();
+        let cp_b = Value::parse("clip-path", "inset(0% 0% 0% 0%)", &st, ctx).unwrap();
+        cp_a.interpolate(cp_b, 0.5).apply("clip-path", &mut st);
+        assert_eq!(
+            st.clip_path.as_ref().map(ClipPath::css_text).as_deref(),
+            Some("inset(0px 50% 0px 0px)")
+        );
+
+        // SVG stroke-dashoffset, fill, stroke
+        let dash_a = Value::parse("stroke-dashoffset", "200", &st, ctx).unwrap();
+        let dash_b = Value::parse("stroke-dashoffset", "0", &st, ctx).unwrap();
+        dash_a.interpolate(dash_b, 0.25).apply("stroke-dashoffset", &mut st);
+        assert_eq!(st.vector_style().stroke_dashoffset, Some(LengthVal::Px(150.0)));
+
+        let fill_a = Value::parse("fill", "#000000", &st, ctx).unwrap();
+        let fill_b = Value::parse("fill", "#00ff00", &st, ctx).unwrap();
+        fill_a.interpolate(fill_b, 0.5).apply("fill", &mut st);
+        assert_eq!(st.fill, SvgPaint::Color(CssColor::rgb(0, 128, 0)));
     }
 }

@@ -137,6 +137,7 @@ impl Planner<'_> {
             && !single_axis_clip(style)
             && style.border_radius.iter().any(|&r| r > 0.);
         let has_self_clip = style.clip_inset.is_some()
+            || style.clip_path.is_some()
             || (style.clip_rect.is_some()
                 && matches!(style.position, Position::Absolute | Position::Fixed));
         let top_layer_order = node
@@ -861,6 +862,79 @@ impl LayoutTree {
                                     height: (bb.height - t - b).max(0.0),
                                 },
                             );
+                        } else if let Some(cp) = &node.style.clip_path {
+                            match cp {
+                                ferrum_css::ClipPath::Inset { edges: ci, .. } => {
+                                    let t = ci[0].resolve_or(bb.height, 0.0);
+                                    let r = ci[1].resolve_or(bb.width, 0.0);
+                                    let b = ci[2].resolve_or(bb.height, 0.0);
+                                    let l = ci[3].resolve_or(bb.width, 0.0);
+                                    box_clip = intersect(
+                                        box_clip,
+                                        Rect {
+                                            x: (bb.x - x_scroll) + l,
+                                            y: (bb.y - y_scroll) + t,
+                                            width: (bb.width - l - r).max(0.0),
+                                            height: (bb.height - t - b).max(0.0),
+                                        },
+                                    );
+                                }
+                                ferrum_css::ClipPath::Circle { radius, cx, cy } => {
+                                    let cx_px = cx.resolve_or(bb.width, bb.width * 0.5);
+                                    let cy_px = cy.resolve_or(bb.height, bb.height * 0.5);
+                                    let r_px = match radius {
+                                        ferrum_css::LengthVal::Auto => cx_px
+                                            .abs()
+                                            .min((bb.width - cx_px).abs())
+                                            .min(cy_px.abs())
+                                            .min((bb.height - cy_px).abs()),
+                                        ferrum_css::LengthVal::None => cx_px
+                                            .abs()
+                                            .max((bb.width - cx_px).abs())
+                                            .max(cy_px.abs())
+                                            .max((bb.height - cy_px).abs()),
+                                        other => {
+                                            let ref_len = bb.width.hypot(bb.height)
+                                                * std::f32::consts::FRAC_1_SQRT_2;
+                                            other.resolve_or(ref_len, bb.width.min(bb.height) * 0.5)
+                                        }
+                                    }
+                                    .max(0.0);
+                                    box_clip = intersect(
+                                        box_clip,
+                                        Rect {
+                                            x: (bb.x - x_scroll) + cx_px - r_px,
+                                            y: (bb.y - y_scroll) + cy_px - r_px,
+                                            width: 2.0 * r_px,
+                                            height: 2.0 * r_px,
+                                        },
+                                    );
+                                }
+                                ferrum_css::ClipPath::Polygon(pts) if !pts.is_empty() => {
+                                    let mut min_x = f32::INFINITY;
+                                    let mut min_y = f32::INFINITY;
+                                    let mut max_x = f32::NEG_INFINITY;
+                                    let mut max_y = f32::NEG_INFINITY;
+                                    for (px, py) in pts {
+                                        let x = px.resolve_or(bb.width, 0.0);
+                                        let y = py.resolve_or(bb.height, 0.0);
+                                        min_x = min_x.min(x);
+                                        min_y = min_y.min(y);
+                                        max_x = max_x.max(x);
+                                        max_y = max_y.max(y);
+                                    }
+                                    box_clip = intersect(
+                                        box_clip,
+                                        Rect {
+                                            x: (bb.x - x_scroll) + min_x,
+                                            y: (bb.y - y_scroll) + min_y,
+                                            width: (max_x - min_x).max(0.0),
+                                            height: (max_y - min_y).max(0.0),
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
                         Some(box_clip)
                     } else {

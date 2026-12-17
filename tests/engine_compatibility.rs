@@ -1988,3 +1988,274 @@ fn scope_direct_child_query_skips_descendants() {
         "SCRIPT:chunks,NOFRAMES:patch,SCRIPT:marker"
     );
 }
+
+#[test]
+fn pseudo_element_keyframes_transitions_and_waapi_animate_tick_and_expose_pseudo_target() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                @keyframes pulse { from { opacity: 0; } to { opacity: 1; } }
+                #host { position: relative; width: 80px; height: 20px; }
+                #host::before { content: ""; display: block; width: 20px; height: 20px; animation: pulse 400ms linear paused; }
+                #host::after { content: ""; display: block; width: 20px; height: 20px; opacity: 0.2; transition: opacity 400ms linear; }
+                #host.active::after { opacity: 1; }
+            `;
+            document.head.appendChild(style);
+            var wrap = document.createElement('div');
+            var host = document.createElement('div');
+            host.id = 'host';
+            wrap.appendChild(host);
+            document.body.appendChild(wrap);
+
+            var events = [];
+            host.addEventListener('animationstart', e => events.push('astart:' + e.animationName + ':' + e.pseudoElement));
+            host.addEventListener('animationend', e => events.push('aend:' + e.animationName + ':' + e.pseudoElement));
+            host.addEventListener('transitionend', e => events.push('tend:' + e.propertyName + ':' + e.pseudoElement));
+
+            var anims = host.getAnimations();
+            var sub = wrap.getAnimations({ subtree: true });
+            var beforeAnim = anims[0];
+            beforeAnim.currentTime = 200;
+
+            // Trigger ::after transition by adding class
+            var initialAfter = getComputedStyle(host, '::after').opacity;
+            host.className = 'active';
+            var allAnims = host.getAnimations();
+            var afterTrans = allAnims.find(a => a.effect.pseudoElement === '::after');
+            afterTrans.pause();
+            afterTrans.currentTime = 200;
+
+            // Also test WAAPI element.animate with pseudoElement
+            var waapi = host.animate({ backgroundColor: ['rgb(0, 0, 0)', 'rgb(200, 0, 0)'] }, {
+                duration: 400,
+                fill: 'both',
+                pseudoElement: '::before'
+            });
+            waapi.pause();
+            waapi.currentTime = 200;
+
+            var badErr = '';
+            try {
+                host.animate({ opacity: [0, 1] }, { duration: 100, pseudoElement: 'not-a-pseudo' });
+            } catch (e) {
+                badErr = e.name;
+            }
+
+            [
+                anims.length,
+                sub.length,
+                beforeAnim instanceof CSSAnimation,
+                beforeAnim.effect.pseudoElement,
+                getComputedStyle(host, '::before').opacity,
+                initialAfter,
+                afterTrans instanceof CSSTransition,
+                afterTrans.effect.pseudoElement,
+                getComputedStyle(host, '::after').opacity,
+                waapi.effect.pseudoElement,
+                getComputedStyle(host, '::before').backgroundColor,
+                badErr
+            ].join('|')
+            "#
+        ),
+        "1|1|true|::before|0.5|0.2|true|::after|0.6|::before|rgb(100, 0, 0)|SyntaxError"
+    );
+    eval(&mut rt, "beforeAnim.finish(); afterTrans.finish();");
+    rt.tick_timers_and_raf();
+    rt.tick_timers_and_raf();
+    assert_eq!(
+        eval(&mut rt, "events.join(',')"),
+        "astart:pulse:::before,aend:pulse:::before,tend:opacity:::after"
+    );
+}
+
+#[test]
+fn css_motion_interpolates_extended_properties_and_expands_transition_shorthands() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                #card {
+                    width: 100px; height: 100px;
+                    background-position: 0% 50%;
+                    border: 2px solid rgb(0, 0, 0);
+                    border-radius: 4px;
+                    box-shadow: 0px 0px 0px 0px rgba(0, 0, 0, 0);
+                    filter: blur(0px) brightness(1);
+                    clip-path: inset(0% 100% 0% 0%);
+                    margin: 4px 8px;
+                    padding: 2px 6px;
+                    transition:
+                        background-position 400ms linear,
+                        border-color 400ms linear,
+                        border-radius 400ms linear,
+                        box-shadow 400ms linear,
+                        filter 400ms linear,
+                        clip-path 400ms linear,
+                        margin 400ms linear,
+                        padding 400ms linear;
+                }
+                #card.on {
+                    background-position: 100% 50%;
+                    border-bottom-color: rgb(200, 100, 0);
+                    border-radius: 24px;
+                    box-shadow: 0px 10px 20px 4px rgb(0, 100, 200);
+                    filter: blur(10px) brightness(1.5);
+                    clip-path: inset(0% 0% 0% 0%);
+                    margin: 14px 28px;
+                    padding: 12px 26px;
+                }
+                #line {
+                    stroke: rgb(0, 0, 0);
+                    fill: rgb(0, 0, 0);
+                    stroke-dasharray: 200;
+                    stroke-dashoffset: 200;
+                    transition: stroke-dashoffset 400ms linear, fill 400ms linear, stroke 400ms linear;
+                }
+                #line.draw {
+                    stroke: rgb(0, 200, 100);
+                    fill: rgb(100, 50, 200);
+                    stroke-dashoffset: 0;
+                }
+            `;
+            document.head.appendChild(style);
+            var card = document.createElement('div');
+            card.id = 'card';
+            document.body.appendChild(card);
+            var svgWrap = document.createElement('div');
+            svgWrap.innerHTML = '<svg width="40" height="40"><path id="line" d="M0 0 L40 40"/></svg>';
+            document.body.appendChild(svgWrap);
+            var line = document.getElementById('line');
+
+            // Initial cascade
+            void getComputedStyle(card).marginTop;
+            void getComputedStyle(line).strokeDashoffset;
+
+            // Trigger transitions
+            card.className = 'on';
+            line.setAttribute('class', 'draw');
+
+            for (var a of document.getAnimations()) {
+                a.pause();
+                a.currentTime = 200;
+            }
+            var cs = getComputedStyle(card);
+            var ls = getComputedStyle(line);
+            [
+                cs.backgroundPosition,
+                cs.borderBottomColor,
+                cs.borderRadius,
+                cs.filter,
+                cs.clipPath,
+                cs.marginTop,
+                cs.marginLeft,
+                cs.paddingTop,
+                cs.paddingLeft,
+                ls.strokeDashoffset,
+                ls.fill,
+                ls.stroke
+            ].join('|')
+            "#
+        ),
+        "50% 50%|rgb(100, 50, 0)|14px|blur(5px) brightness(1.25)|inset(0px 50% 0px 0px)|9px|18px|7px|16px|100px|rgb(50, 25, 100)|rgb(0, 100, 50)"
+    );
+}
+
+#[test]
+fn get_computed_style_serializes_stylesheet_animation_and_transition_properties() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                @keyframes marquee { from { transform: translate3d(0,0,0); } to { transform: translate3d(-50%,0,0); } }
+                #ticker {
+                    animation: marquee 42s linear 500ms infinite alternate both paused;
+                    transition: opacity 250ms ease-out 50ms, transform 1s linear;
+                }
+                #ticker::before {
+                    content: "";
+                    animation-name: marquee;
+                    animation-duration: 200ms;
+                    transition-duration: 150ms, 300ms;
+                }
+                #plain { display: block; }
+            `;
+            document.head.appendChild(style);
+            var ticker = document.createElement('div');
+            ticker.id = 'ticker';
+            var plain = document.createElement('div');
+            plain.id = 'plain';
+            document.body.append(ticker, plain);
+
+            var t = getComputedStyle(ticker);
+            var b = getComputedStyle(ticker, '::before');
+            var p = getComputedStyle(plain);
+            [
+                t.animationName,
+                t.animationDuration,
+                t.animationTimingFunction,
+                t.animationDelay,
+                t.animationIterationCount,
+                t.animationDirection,
+                t.animationFillMode,
+                t.animationPlayState,
+                t.transitionProperty,
+                t.transitionDuration,
+                t.transitionTimingFunction,
+                t.transitionDelay,
+                b.animationName,
+                b.animationDuration,
+                b.transitionDuration,
+                p.animationName,
+                p.animationDuration,
+                p.transitionProperty,
+                p.transitionDuration
+            ].join('|')
+            "#
+        ),
+        "marquee|42s|linear|0.5s|infinite|alternate|both|paused|opacity, transform|0.25s, 1s|ease-out, linear|0.05s, 0s|marquee|0.2s|0.15s, 0.3s|none|0s|all|0s"
+    );
+}
+
+#[test]
+fn width_max_content_marquee_translate_uses_unclamped_intrinsic_width() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                body { margin: 0; }
+                #vp { width: 400px; overflow: hidden; }
+                #ticker { display: flex; gap: 20px; width: max-content; transform: translate3d(-50%, 0, 0); }
+                #fit { display: flex; flex-wrap: wrap; gap: 20px; width: fit-content; }
+                .seg { width: 300px; height: 24px; flex-shrink: 0; }
+            `;
+            document.head.appendChild(style);
+            var vp = document.createElement('div');
+            vp.id = 'vp';
+            vp.innerHTML =
+                '<div id="ticker">' + '<div class="seg"></div>'.repeat(6) + '</div>' +
+                '<div id="fit">' + '<div class="seg"></div>'.repeat(6) + '</div>';
+            document.body.appendChild(vp);
+            var ticker = document.getElementById('ticker');
+            var fit = document.getElementById('fit');
+            var r = ticker.getBoundingClientRect();
+            var rf = fit.getBoundingClientRect();
+            // 6 * 300 + 5 * 20 = 1900px, translate3d(-50%) => left = -950px!
+            [Math.round(r.width), Math.round(r.left), Math.round(rf.width), getComputedStyle(ticker).transform].join('|')
+            "#
+        ),
+        "1900|-950|400|matrix(1, 0, 0, 1, -950, 0)"
+    );
+}

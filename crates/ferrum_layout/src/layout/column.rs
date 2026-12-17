@@ -64,7 +64,7 @@ fn stretch(item: &ComputedStyle, parent: &ComputedStyle) -> bool {
         && !item.margin_left.is_auto()
         && !item.margin_right.is_auto()
         && item.width.is_auto()
-        && !item.width_fit_content
+        && !item.width_intrinsic.is_intrinsic()
 }
 
 fn initial(
@@ -106,7 +106,7 @@ fn initial(
         item.style.margin_right = LengthVal::zero();
     }
     let mut fit = None;
-    if style.width.is_auto() {
+    if style.width.is_auto() && !style.width_intrinsic.is_intrinsic() {
         if !single || !stretch(&style, &parent.style) {
             fit = Some(
                 measure_intrinsic_width(ctx, id)

@@ -59,6 +59,8 @@ struct SvgStyle {
     stroke_link: Option<std::rc::Rc<str>>,
     stroke: Option<[u8; 4]>,
     stroke_width: f32,
+    stroke_dasharray: Vec<f32>,
+    stroke_dashoffset: f32,
     opacity: f32,
     transform: Affine2D,
     font_size: f32,
@@ -79,6 +81,8 @@ impl Default for SvgStyle {
             stroke_link: None,
             stroke: None,
             stroke_width: 1.0,
+            stroke_dasharray: Vec::new(),
+            stroke_dashoffset: 0.0,
             opacity: 1.0,
             transform: Affine2D::default(),
             font_size: 16.0,
@@ -275,6 +279,38 @@ fn apply_style_attrs(
                     st.stroke_width = w
                 }
             }
+            "stroke-dashoffset" => {
+                let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                if let Some(d) = scene::size(value, basis) {
+                    st.stroke_dashoffset = d;
+                }
+            }
+            "stroke-dasharray" => {
+                if value.eq_ignore_ascii_case("none") {
+                    st.stroke_dasharray.clear();
+                } else {
+                    let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                    let mut list = Vec::new();
+                    let mut ok = true;
+                    for tok in value
+                        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                        .filter(|s| !s.is_empty())
+                    {
+                        if list.len() >= 128 {
+                            break;
+                        }
+                        if let Some(v) = scene::size(tok, basis).filter(|&v| v >= 0.) {
+                            list.push(v);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && !list.is_empty() {
+                        st.stroke_dasharray = list;
+                    }
+                }
+            }
             "opacity" | "fill-opacity" | "stroke-opacity" => {
                 if let Some(op) = scene::size(value, 1.) {
                     let op = op.clamp(0., 1.);
@@ -324,6 +360,17 @@ fn apply_style_attrs(
             if let Some(width) = &v.stroke_width {
                 let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
                 st.stroke_width = width.resolve_or(basis, st.stroke_width).max(0.);
+            }
+            if let Some(offset) = &v.stroke_dashoffset {
+                let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                st.stroke_dashoffset = offset.resolve_or(basis, st.stroke_dashoffset);
+            }
+            if let Some(dash) = &v.stroke_dasharray {
+                let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
+                st.stroke_dasharray = dash
+                    .iter()
+                    .filter_map(|d| d.resolve(basis).filter(|&x| x.is_finite() && x >= 0.))
+                    .collect();
             }
             if let Some(rule) = v.fill_rule {
                 st.fill_rule_evenodd = rule == "evenodd";
@@ -1024,6 +1071,121 @@ fn rasterize_fill(
     }
 }
 
+/// Split polylines into visible dash segments according to SVG `stroke-dasharray`
+/// and `stroke-dashoffset` (in device pixels).
+fn dash_subpaths(
+    subpaths: &[(Vec<(f32, f32)>, bool)],
+    dasharray: &[f32],
+    dashoffset: f32,
+) -> Vec<(Vec<(f32, f32)>, bool)> {
+    let mut pattern = Vec::with_capacity(if dasharray.len() % 2 == 1 {
+        dasharray.len() * 2
+    } else {
+        dasharray.len()
+    });
+    for &v in dasharray {
+        if v.is_finite() && v >= 0.0 {
+            pattern.push(v);
+        }
+    }
+    if pattern.is_empty() {
+        return subpaths.to_vec();
+    }
+    if pattern.len() % 2 == 1 {
+        pattern.extend_from_within(..);
+    }
+    let period: f32 = pattern.iter().sum();
+    if period <= 1e-4 || !period.is_finite() {
+        return subpaths.to_vec();
+    }
+    let start_offset = dashoffset.rem_euclid(period);
+    const MAX_DASH_SEGMENTS: usize = 8192;
+    let mut out = Vec::new();
+
+    for (pts, closed) in subpaths {
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut pat_idx = 0usize;
+        let mut rem_in_pat = pattern[0];
+        let mut advance = start_offset;
+        while advance > 0.0 {
+            if advance < rem_in_pat {
+                rem_in_pat -= advance;
+                break;
+            }
+            advance -= rem_in_pat;
+            pat_idx = (pat_idx + 1) % pattern.len();
+            rem_in_pat = pattern[pat_idx];
+        }
+        let mut drawing = pat_idx % 2 == 0;
+        let mut cur: Vec<(f32, f32)> = Vec::new();
+        let seg_count = if *closed { pts.len() } else { pts.len() - 1 };
+
+        for k in 0..seg_count {
+            let mut a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            let mut seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+            if seg_len <= 1e-5 {
+                continue;
+            }
+            let dir_x = (b.0 - a.0) / seg_len;
+            let dir_y = (b.1 - a.1) / seg_len;
+            if drawing && cur.is_empty() {
+                cur.push(a);
+            }
+            while seg_len > 1e-5 {
+                if out.len() >= MAX_DASH_SEGMENTS {
+                    return out;
+                }
+                if rem_in_pat <= 1e-5 {
+                    if drawing && cur.len() >= 2 {
+                        out.push((std::mem::take(&mut cur), false));
+                    } else {
+                        cur.clear();
+                    }
+                    pat_idx = (pat_idx + 1) % pattern.len();
+                    rem_in_pat = pattern[pat_idx];
+                    drawing = pat_idx % 2 == 0;
+                    if drawing {
+                        cur.push(a);
+                    }
+                    continue;
+                }
+                let step = seg_len.min(rem_in_pat);
+                let next = if (seg_len - step).abs() <= 1e-5 {
+                    b
+                } else {
+                    (a.0 + dir_x * step, a.1 + dir_y * step)
+                };
+                if drawing {
+                    cur.push(next);
+                }
+                a = next;
+                seg_len -= step;
+                rem_in_pat -= step;
+                if rem_in_pat <= 1e-5 {
+                    if drawing && cur.len() >= 2 {
+                        out.push((std::mem::take(&mut cur), false));
+                    } else {
+                        cur.clear();
+                    }
+                    pat_idx = (pat_idx + 1) % pattern.len();
+                    rem_in_pat = pattern[pat_idx];
+                    drawing = pat_idx % 2 == 0;
+                    if drawing && seg_len > 1e-5 {
+                        cur.push(a);
+                    }
+                }
+            }
+        }
+        if drawing && cur.len() >= 2 {
+            out.push((cur, false));
+        }
+    }
+    out
+}
+
 /// Anti-aliased SDF capsule stroke rasterizer for crisp smooth lines & curves.
 fn rasterize_stroke(
     img: &mut RgbaImage,
@@ -1076,5 +1238,32 @@ fn rasterize_stroke(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dash_tests {
+    use super::*;
+
+    #[test]
+    fn stroke_dasharray_and_dashoffset_shift_rendered_dashes() {
+        let svg_a = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <line x1="0" y1="5" x2="40" y2="5" stroke="#ff0000" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="0"/>
+        </svg>"##;
+        let svg_b = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <line x1="0" y1="5" x2="40" y2="5" stroke="#ff0000" stroke-width="4" stroke-dasharray="10 10" stroke-dashoffset="10"/>
+        </svg>"##;
+        let img_a = decode_svg_sized(svg_a, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        let img_b = decode_svg_sized(svg_b, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        let px = |img: &RgbaImage, x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * img.width + x) * 4) as usize;
+            [img.data[idx], img.data[idx + 1], img.data[idx + 2], img.data[idx + 3]]
+        };
+        // At offset 0: [0..10] is red dash, [10..20] is gap.
+        assert!(px(&img_a, 5, 5)[3] > 200 && px(&img_a, 5, 5)[0] > 200);
+        assert_eq!(px(&img_a, 15, 5)[3], 0);
+        // At offset 10: [0..10] is gap, [10..20] is red dash.
+        assert_eq!(px(&img_b, 5, 5)[3], 0);
+        assert!(px(&img_b, 15, 5)[3] > 200 && px(&img_b, 15, 5)[0] > 200);
     }
 }

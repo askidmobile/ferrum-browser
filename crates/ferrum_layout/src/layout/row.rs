@@ -13,7 +13,7 @@ struct Line {
 fn stretch(style: &ComputedStyle, parent: &ComputedStyle) -> bool {
     style.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
         && style.height.is_auto()
-        && !style.height_fit_content
+        && !style.height_intrinsic.is_intrinsic()
         && !style.margin_top.is_auto()
         && !style.margin_bottom.is_auto()
 }
@@ -140,7 +140,13 @@ pub(super) fn arrange(
                     width.max(0.) + pb_m
                 }
             };
-            let specified = cst.width.resolve(cw).map(outer);
+            let avail_c = (cw - pb_m).max(0.);
+            let specified = cst.width.resolve(cw).map(outer).or_else(|| {
+                (cst.width.is_auto() && cst.width_intrinsic.is_intrinsic()).then(|| {
+                    resolve_intrinsic_content_width(ctx, id, &cst, cst.width_intrinsic, avail_c, false)
+                        + pb_m
+                })
+            });
             // Flex base size uses a definite cross size before falling back
             // to max-content. Replaced elements may supply a natural ratio
             // even if the author did not specify an aspect-ratio.
@@ -172,9 +178,30 @@ pub(super) fn arrange(
                 .max_width
                 .resolve(cw)
                 .map(outer)
+                .or_else(|| {
+                    cst.max_width_intrinsic.is_intrinsic().then(|| {
+                        resolve_intrinsic_content_width(
+                            ctx,
+                            id,
+                            &cst,
+                            cst.max_width_intrinsic,
+                            avail_c,
+                            !cst.width.is_auto(),
+                        ) + pb_m
+                    })
+                })
                 .unwrap_or(f32::INFINITY);
             let min = if let Some(w) = cst.min_width.resolve(cw) {
                 outer(w)
+            } else if cst.min_width_intrinsic.is_intrinsic() {
+                resolve_intrinsic_content_width(
+                    ctx,
+                    id,
+                    &cst,
+                    cst.min_width_intrinsic,
+                    avail_c,
+                    !cst.width.is_auto(),
+                ) + pb_m
             } else if cst.overflow_hidden || cst.overflow_y_scrollable {
                 pb_m
             } else {

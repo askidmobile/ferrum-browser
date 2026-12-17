@@ -14,9 +14,56 @@ type V = Result<JsVal, JsVal>;
 const MAX_FRAMES: usize = 4096;
 const MAX_ANIMATIONS: usize = 2048;
 
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PseudoTarget {
+    #[default]
+    None,
+    Before,
+    After,
+}
+impl PseudoTarget {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "" => Some(Self::None),
+            "::before" | ":before" => Some(Self::Before),
+            "::after" | ":after" => Some(Self::After),
+            _ => None,
+        }
+    }
+    pub(crate) fn css(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Before => Some("::before"),
+            Self::After => Some("::after"),
+        }
+    }
+    pub(crate) fn event_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Before => "::before",
+            Self::After => "::after",
+        }
+    }
+    pub(crate) fn style(self, base: &ComputedStyle) -> Option<&ComputedStyle> {
+        match self {
+            Self::None => Some(base),
+            Self::Before => base.before_block.as_deref(),
+            Self::After => base.after_block.as_deref(),
+        }
+    }
+    pub(crate) fn style_mut(self, base: &mut ComputedStyle) -> Option<&mut ComputedStyle> {
+        match self {
+            Self::None => Some(base),
+            Self::Before => base.before_block.as_deref_mut(),
+            Self::After => base.after_block.as_deref_mut(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Effect {
     target: Option<NodeId>,
+    pseudo: PseudoTarget,
     frames: std::sync::Arc<[Frame]>,
     transition: Option<(String, ferrum_css::motion::Value, ferrum_css::motion::Value)>,
     interval_easing: Option<String>,
@@ -313,9 +360,17 @@ fn make_effect(
     options: &JsVal,
 ) -> Result<ObjId, JsVal> {
     let timing = timing(rt, options, Timing::default())?;
+    let pseudo_val = get(rt, options, "pseudoElement")?;
+    let pseudo = if pseudo_val.is_nullish() {
+        PseudoTarget::None
+    } else {
+        let raw = rt.val_to_string(&pseudo_val);
+        PseudoTarget::parse(&raw).ok_or_else(|| throw_dom_exception(rt, 12, "SyntaxError"))?
+    };
     let frames = keyframes(rt, keys)?;
     let e = Effect {
         target,
+        pseudo,
         frames: frames.into(),
         timing,
         ..Default::default()
@@ -324,12 +379,18 @@ fn make_effect(
 }
 fn attach_effect(rt: &mut JsRuntime, e: Effect) -> ObjId {
     let target = e.target;
+    let pseudo = e.pseudo;
     let id = rt.alloc_obj(
         Some(rt.dom_interfaces["KeyframeEffect"]),
         ObjectKind::Effect(Box::new(e)),
     );
     let node = target.map(|n| wrap_dom_node(rt, n)).unwrap_or(JsVal::Null);
     rt.set_prop_raw(id, "target", node);
+    rt.set_prop_raw(
+        id,
+        "pseudoElement",
+        pseudo.css().map(JsVal::str).unwrap_or(JsVal::Null),
+    );
     rt.set_prop_raw(id, "composite", JsVal::str("replace"));
     rt.set_prop_raw(id, "iterationComposite", JsVal::str("replace"));
     id
@@ -511,6 +572,9 @@ fn control(rt: &mut JsRuntime, t: JsVal, action: &str) -> V {
             set(rt, id, a);
         }
         "commit" => {
+            if e.pseudo != PseudoTarget::None {
+                return Err(throw_dom_exception(rt, 7, "NoModificationAllowedError"));
+            }
             if let Some(target) = e.target {
                 let names = e
                     .frames
@@ -654,7 +718,17 @@ impl JsRuntime {
         let simple = |name: &str| {
             matches!(
                 name,
-                "opacity" | "transform" | "translate" | "rotate" | "scale" | "background-color" | "border-color"
+                "opacity"
+                    | "transform"
+                    | "translate"
+                    | "rotate"
+                    | "scale"
+                    | "background-color"
+                    | "border-color"
+                    | "border-top-color"
+                    | "border-right-color"
+                    | "border-bottom-color"
+                    | "border-left-color"
             )
         };
         let time = self.now_ms();
@@ -668,10 +742,16 @@ impl JsRuntime {
             let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
                 continue;
             };
-            let Some(style) = e.target.and_then(|n| styles.get_mut(&n)) else {
+            let Some(host_style) = e.target.and_then(|n| styles.get_mut(&n)) else {
                 // Detached and non-rendered targets have no layout to invalidate.
                 continue;
             };
+            let Some(style) = e.pseudo.style_mut(host_style) else {
+                continue;
+            };
+            if e.pseudo != PseudoTarget::None {
+                layers = false;
+            }
             let ctx = UnitContext {
                 font_size: style.font_size,
                 viewport_w: self.viewport_size.0,

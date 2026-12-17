@@ -9,6 +9,8 @@ pub struct VectorStyle {
     pub fill_opacity: Option<f32>,
     pub stroke_opacity: Option<f32>,
     pub stroke_width: Option<LengthVal>,
+    pub stroke_dashoffset: Option<LengthVal>,
+    pub stroke_dasharray: Option<Vec<LengthVal>>,
     pub fill_rule: Option<&'static str>,
     pub text_anchor: Option<&'static str>,
     pub dominant_baseline: Option<&'static str>,
@@ -20,6 +22,8 @@ impl ComputedStyle {
             fill_opacity: None,
             stroke_opacity: None,
             stroke_width: None,
+            stroke_dashoffset: None,
+            stroke_dasharray: None,
             fill_rule: None,
             text_anchor: None,
             dominant_baseline: None,
@@ -29,6 +33,38 @@ impl ComputedStyle {
 
     fn vector_mut(&mut self) -> &mut VectorStyle {
         Rc::make_mut(self.vector.get_or_insert_with(Default::default))
+    }
+
+    pub fn set_stroke_dashoffset(&mut self, value: LengthVal) {
+        self.vector_mut().stroke_dashoffset = Some(value);
+    }
+
+    pub fn set_stroke_width(&mut self, value: LengthVal) {
+        self.vector_mut().stroke_width = Some(value);
+    }
+
+    pub fn set_fill_opacity(&mut self, value: f32) {
+        self.vector_mut().fill_opacity = Some(value.clamp(0., 1.));
+    }
+
+    pub fn set_stroke_opacity(&mut self, value: f32) {
+        self.vector_mut().stroke_opacity = Some(value.clamp(0., 1.));
+    }
+}
+
+pub(crate) fn parse_svg_length(value: &str, ctx: UnitContext, allow_negative: bool) -> Option<LengthVal> {
+    let len = parse_length(value, ctx).or_else(|| {
+        value
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(LengthVal::Px)
+    })?;
+    match len {
+        LengthVal::Auto | LengthVal::None => None,
+        LengthVal::Px(n) | LengthVal::Percent(n) if !allow_negative && n < 0. => None,
+        other => Some(other),
     }
 }
 
@@ -61,18 +97,39 @@ pub(super) fn apply(st: &mut ComputedStyle, prop: &str, value: &str, ctx: UnitCo
             }
         }
         "stroke-width" => {
-            // Unlike regular CSS lengths, unitless SVG user units are valid.
-            let width = parse_length(value, ctx).or_else(|| {
-                value
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(LengthVal::Px)
-            });
-            match width {
-                None | Some(LengthVal::Auto | LengthVal::None) => {}
-                Some(LengthVal::Px(n) | LengthVal::Percent(n)) if n < 0. => {}
-                width => st.vector_mut().stroke_width = width,
+            if let Some(width) = parse_svg_length(value, ctx, false) {
+                st.vector_mut().stroke_width = Some(width);
+            }
+        }
+        "stroke-dashoffset" => {
+            if let Some(offset) = parse_svg_length(value, ctx, true) {
+                st.vector_mut().stroke_dashoffset = Some(offset);
+            }
+        }
+        "stroke-dasharray" => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                st.vector_mut().stroke_dasharray = Some(Vec::new());
+            } else {
+                let mut list = Vec::new();
+                let mut ok = true;
+                for part in trimmed
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty())
+                {
+                    if list.len() >= 128 {
+                        break;
+                    }
+                    if let Some(len) = parse_svg_length(part, ctx, false) {
+                        list.push(len);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !list.is_empty() {
+                    st.vector_mut().stroke_dasharray = Some(list);
+                }
             }
         }
         "fill-rule" => {
@@ -116,6 +173,12 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, prop: &str) {
         "fill-opacity" => dest.fill_opacity = src.fill_opacity.or(Some(1.)),
         "stroke-opacity" => dest.stroke_opacity = src.stroke_opacity.or(Some(1.)),
         "stroke-width" => dest.stroke_width = src.stroke_width.clone().or(Some(LengthVal::Px(1.))),
+        "stroke-dashoffset" => {
+            dest.stroke_dashoffset = src.stroke_dashoffset.clone().or(Some(LengthVal::Px(0.)))
+        }
+        "stroke-dasharray" => {
+            dest.stroke_dasharray = src.stroke_dasharray.clone().or_else(|| Some(Vec::new()))
+        }
         "fill-rule" => dest.fill_rule = src.fill_rule.or(Some("nonzero")),
         "text-anchor" => dest.text_anchor = src.text_anchor.or(Some("start")),
         "dominant-baseline" => dest.dominant_baseline = src.dominant_baseline.or(Some("auto")),
