@@ -803,8 +803,13 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         // A Range creates a detached fragment with script execution enabled.
         // Connection steps still enforce type, policy and one-time execution.
         for node in rt.doc.descendants(fragment) {
-            if rt.doc.as_element(node).is_some_and(|e| e.tag_name == "script") {
+            if let Some(el) = rt.doc.as_element(node)
+                && el.tag_name == "script"
+            {
                 rt.created_scripts.insert(node);
+                if el.namespace == ferrum_html::Namespace::Html && el.get_attr("async").is_none() {
+                    rt.force_async_scripts.insert(node);
+                }
             }
         }
         Ok(wrap_dom_node(rt, fragment))

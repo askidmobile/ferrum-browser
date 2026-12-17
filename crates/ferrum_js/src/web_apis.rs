@@ -1661,6 +1661,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             let value=args.get(1).ok_or_else(||rt.throw_str("TypeError: expected attribute value"))?;
             let val=crate::trusted::attribute(rt,nid,&name,value)?;
             rt.doc.set_attribute(nid, &name, &val);
+            if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
+                rt.force_async_scripts.remove(&nid);
+            }
             rt.image_attr_changed(nid,&name);
             crate::media::attr_changed(rt, nid, &name);
             rt.dom_mutated = true;
@@ -1699,6 +1702,10 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     // Namespace-aware DOM attribute APIs (used by React 19 for SVG `xlink:href`, `xml:lang`, etc.)
     rt.set_native_method(dp, "setAttributeNS", |rt, this, args| {
         if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let ns_is_null = match args.first() {
+                None | Some(JsVal::Null) | Some(JsVal::Undefined) => true,
+                Some(v) => rt.val_to_string(v).is_empty(),
+            };
             let qname = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
             let local = qname.rsplit_once(':').map(|(_, l)| l).unwrap_or(&qname);
             let value=args.get(2).ok_or_else(||rt.throw_str("TypeError: expected attribute value"))?;
@@ -1707,6 +1714,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.image_attr_changed(nid,&qname);
             if local != qname {
                 rt.doc.set_attribute(nid, local, &val);
+            }
+            if ns_is_null && local == "async" && is_html_script(rt, nid) {
+                rt.force_async_scripts.remove(&nid);
             }
             if local.eq_ignore_ascii_case("src") { prepare_created_script(rt,nid); }
             rt.dom_mutated = true;
@@ -1862,6 +1872,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if should_add {
             if !exists {
                 rt.doc.set_attribute(nid, &name, "");
+                if name.eq_ignore_ascii_case("async") && is_html_script(rt, nid) {
+                    rt.force_async_scripts.remove(&nid);
+                }
                 rt.dom_mutated = true;
             }
             Ok(JsVal::Bool(true))
@@ -1881,6 +1894,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let deep = args.first().map(JsVal::to_bool).unwrap_or(false);
         if rt.doc.shadow(nid).is_some(){return Err(throw_dom_exception(rt,9,"NotSupportedError"));}
         let cloned = rt.doc.clone_node(nid, deep);
+        for node in std::iter::once(cloned).chain(rt.doc.descendant_ids(cloned)) {
+            if is_html_script(rt, node) && rt.doc.get_attribute(node, "async").is_none() {
+                rt.force_async_scripts.insert(node);
+            }
+        }
         if rt.doc.nodes[cloned.0].owner_doc==rt.doc.root(){crate::components::upgrade_tree(rt,cloned);}
         Ok(wrap_dom_node(rt, cloned))
     });
@@ -2609,6 +2627,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let nid = rt.doc.create_element(&tag, ns, Vec::new());
         if tag.eq_ignore_ascii_case("script") {
             rt.created_scripts.insert(nid);
+            rt.force_async_scripts.insert(nid);
         }
         crate::components::created(rt,nid,args.get(1))
     });
@@ -2625,6 +2644,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let nid = rt.doc.create_element_ns(ns_opt.as_deref(), &tag, Vec::new());
         if tag.eq_ignore_ascii_case("script") {
             rt.created_scripts.insert(nid);
+        }
+        if is_html_script(rt, nid) {
+            rt.force_async_scripts.insert(nid);
         }
         crate::components::created(rt,nid,args.get(2))
     });
@@ -3205,6 +3227,16 @@ pub(crate) fn is_connected_to_main_doc(doc: &ferrum_html::Document, nid: NodeId)
     doc.composed_root(nid)==doc.root()
 }
 
+fn is_html_script(rt: &JsRuntime, nid: NodeId) -> bool {
+    rt.doc
+        .as_element(nid)
+        .is_some_and(|el| el.namespace == Namespace::Html && el.tag_name == "script")
+}
+
+fn script_is_async(rt: &JsRuntime, nid: NodeId) -> bool {
+    rt.force_async_scripts.contains(&nid) || rt.doc.get_attribute(nid, "async").is_some()
+}
+
 // DOM-created scripts and contextual fragments run on connection. An
 // innerHTML fragment is inert. Mark a script before any reentrant move.
 fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
@@ -3240,8 +3272,13 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         if let Ok(url) = rt.document_base_url.join(src)
             && rt.pending_scripts.len() < 128
         {
+            let ordered = !script_is_async(rt, nid);
             let req=rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false);
-            rt.pending_scripts.push((nid, req));
+            rt.pending_scripts.push(crate::vm::PendingDynamicScript {
+                node: nid,
+                request: req,
+                ordered,
+            });
         }
     } else {
         let code = rt.doc.text_content(nid);
@@ -3929,6 +3966,9 @@ pub fn get_dom_node_prop(
         ))),
         "text" if rt.doc.as_element(nid).is_some_and(|el| matches!(el.tag_name.as_str(), "script" | "option" | "a")) =>
             Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
+        "async" if is_html_script(rt, nid) => Some(Ok(JsVal::Bool(script_is_async(rt, nid)))),
+        "defer" if is_html_script(rt, nid) => Some(Ok(JsVal::Bool(rt.doc.get_attribute(nid, "defer").is_some()))),
+        "noModule" if is_html_script(rt, nid) => Some(Ok(JsVal::Bool(rt.doc.get_attribute(nid, "nomodule").is_some()))),
         "nonce" => Some(Ok(JsVal::str(rt.doc.get_attribute(nid, "nonce").unwrap_or_default()))),
         "textContent" | "innerText" => Some(Ok(JsVal::str(rt.doc.text_content(nid)))),
         "data" | "nodeValue" => match &rt.doc.nodes[nid.0].kind {
@@ -4462,6 +4502,34 @@ pub fn set_dom_node_prop(
                 }
                 rt.dom_mutated = true;
             }
+            Ok(true)
+        }
+        "async" if is_html_script(rt, nid) => {
+            rt.force_async_scripts.remove(&nid);
+            if val.to_bool() {
+                rt.doc.set_attribute(nid, "async", "");
+            } else {
+                rt.doc.remove_attribute(nid, "async");
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "defer" if is_html_script(rt, nid) => {
+            if val.to_bool() {
+                rt.doc.set_attribute(nid, "defer", "");
+            } else {
+                rt.doc.remove_attribute(nid, "defer");
+            }
+            rt.dom_mutated = true;
+            Ok(true)
+        }
+        "noModule" if is_html_script(rt, nid) => {
+            if val.to_bool() {
+                rt.doc.set_attribute(nid, "nomodule", "");
+            } else {
+                rt.doc.remove_attribute(nid, "nomodule");
+            }
+            rt.dom_mutated = true;
             Ok(true)
         }
         "readOnly" | "required" | "multiple" | "noValidate" | "formNoValidate" => {
@@ -6220,4 +6288,260 @@ pub(crate) fn camel_to_kebab(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod script_idl_tests {
+    use crate::JsRuntime;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime(html: &str) -> JsRuntime {
+        JsRuntime::new(
+            parse_html(html),
+            Url::parse("https://example.test/app/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval_str(rt: &mut JsRuntime, code: &str) -> String {
+        let v = rt.eval_script(code).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        rt.val_to_string(&v)
+    }
+
+    #[test]
+    fn html_script_element_force_async_and_boolean_reflections() {
+        let mut rt = runtime(
+            "<!doctype html><html><head>\
+             <script id='p1' src='/a.js'></script>\
+             <script id='p2' async src='/b.js'></script>\
+             <script id='p3' defer nomodule src='/c.js'></script>\
+             </head><body><div id='d'></div></body></html>",
+        );
+
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const out = [];
+                // Prototype accessors exist on HTMLScriptElement.prototype
+                const descA = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'async');
+                const descD = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'defer');
+                const descN = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'noModule');
+                out.push(typeof descA.get, typeof descA.set, typeof descD.get, typeof descD.set, typeof descN.get, typeof descN.set);
+
+                // Parser-inserted scripts start with force_async = false
+                const p1 = document.getElementById('p1');
+                const p2 = document.getElementById('p2');
+                const p3 = document.getElementById('p3');
+                out.push(p1.async, p1.defer, p1.noModule);
+                out.push(p2.async, p2.hasAttribute('async'));
+                p2.removeAttribute('async');
+                out.push(p2.async);
+                out.push(p3.async, p3.defer, p3.noModule);
+
+                // Dynamically created script starts with force_async = true, no content attribute
+                const s1 = document.createElement('script');
+                out.push(s1.async, s1.hasAttribute('async'));
+                // Removing absent async attribute must NOT clear force_async
+                s1.removeAttribute('async');
+                out.push(s1.async);
+                s1.toggleAttribute('async', false);
+                out.push(s1.async);
+                // Setting async = false clears force_async and removes attribute
+                s1.async = false;
+                out.push(s1.async, s1.hasAttribute('async'));
+                // Setting async = true sets async="" content attribute
+                s1.async = true;
+                out.push(s1.async, s1.hasAttribute('async'), s1.getAttribute('async') === '');
+                // Now removing async yields false because force_async was cleared
+                s1.removeAttribute('async');
+                out.push(s1.async);
+
+                // setAttribute('async', ...) also clears force_async
+                const s2 = document.createElement('script');
+                s2.setAttribute('async', 'async');
+                out.push(s2.async, s2.hasAttribute('async'));
+                s2.removeAttribute('async');
+                out.push(s2.async);
+
+                // toggleAttribute('async') adds attribute and clears force_async
+                const s3 = document.createElement('script');
+                out.push(s3.toggleAttribute('async'), s3.async);
+                s3.removeAttribute('async');
+                out.push(s3.async);
+
+                // setAttributeNS(null, 'async', '') clears force_async, non-null NS does not
+                const s4 = document.createElement('script');
+                s4.setAttributeNS('urn:other', 'async', '');
+                s4.removeAttribute('async');
+                out.push(s4.async);
+                s4.setAttributeNS(null, 'async', '');
+                s4.removeAttribute('async');
+                out.push(s4.async);
+
+                // defer & noModule boolean reflection
+                const s5 = document.createElement('script');
+                out.push(s5.defer, s5.hasAttribute('defer'));
+                s5.defer = true;
+                out.push(s5.defer, s5.getAttribute('defer') === '');
+                s5.defer = false;
+                out.push(s5.defer, s5.hasAttribute('defer'));
+                s5.noModule = true;
+                out.push(s5.noModule, s5.hasAttribute('nomodule'));
+                s5.noModule = false;
+                out.push(s5.noModule, s5.hasAttribute('nomodule'));
+
+                // cloneNode of a non-async parser script has force_async = true
+                const cloned = p1.cloneNode(false);
+                out.push(cloned.async, cloned.hasAttribute('async'));
+
+                // Non-script element does not reflect async/defer attributes
+                const div = document.getElementById('d');
+                div.async = true;
+                out.push(div.hasAttribute('async'), div.async);
+
+                out.join(',');
+                "#,
+            ),
+            "function,function,function,function,function,function,\
+             false,false,false,\
+             true,true,\
+             false,\
+             false,true,true,\
+             true,false,\
+             true,\
+             true,\
+             false,false,\
+             true,true,true,\
+             false,\
+             true,true,\
+             false,\
+             true,true,\
+             false,\
+             true,\
+             false,\
+             false,false,\
+             true,true,\
+             false,false,\
+             true,true,\
+             false,false,\
+             true,false,\
+             false,true"
+        );
+    }
+
+    #[test]
+    fn dynamic_external_script_records_ordered_flag_from_async_state() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        rt.eval_script(
+            r#"
+            // 1. Default dynamic script -> async === true -> ordered: false
+            const a = document.createElement('script');
+            a.src = '/default-async.js';
+            document.head.appendChild(a);
+
+            // 2. script.async = false before append -> ordered: true
+            const b = document.createElement('script');
+            b.async = false;
+            b.defer = false;
+            b.src = '/ordered-1.js';
+            document.head.appendChild(b);
+
+            // 3. Connected first, async = false, then src set -> ordered: true
+            const c = document.createElement('script');
+            document.head.appendChild(c);
+            c.async = false;
+            c.src = '/ordered-2.js';
+
+            // 4. setAttribute('async', '') then removeAttribute('async') -> ordered: true
+            const d = document.createElement('script');
+            d.setAttribute('async', '');
+            d.removeAttribute('async');
+            d.src = '/ordered-3.js';
+            document.head.appendChild(d);
+
+            // 5. Explicit async = true -> ordered: false
+            const e = document.createElement('script');
+            e.async = false;
+            e.async = true;
+            e.src = '/explicit-async.js';
+            document.head.appendChild(e);
+
+            // Mutating .async after preparation must not retroactively change queued flag,
+            // and reading .async on an inserted default script must still reflect force_async.
+            b.async = true;
+            window.__a_async_after = a.async;
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(eval_str(&mut rt, "window.__a_async_after"), "true");
+        let queued: Vec<(String, bool)> = rt
+            .pending_scripts
+            .iter()
+            .map(|p| (p.request.url.path.clone(), p.ordered))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                ("/default-async.js".to_owned(), false),
+                ("/ordered-1.js".to_owned(), true),
+                ("/ordered-2.js".to_owned(), true),
+                ("/ordered-3.js".to_owned(), true),
+                ("/explicit-async.js".to_owned(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn contextual_fragment_scripts_initialize_force_async_and_queue_async_by_default() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const range = document.createRange();
+                range.selectNodeContents(document.body);
+                const frag = range.createContextualFragment(
+                    '<script id="f1" src="/frag-default.js"></script>' +
+                    '<script id="f2" async src="/frag-attr.js"></script>' +
+                    '<script id="f3" src="/frag-ordered.js"></script>'
+                );
+                const f1 = frag.querySelector('#f1');
+                const f2 = frag.querySelector('#f2');
+                const f3 = frag.querySelector('#f3');
+                const before = [
+                    f1.async, f1.hasAttribute('async'),
+                    f2.async, f2.hasAttribute('async'),
+                    f3.async,
+                ];
+                // Removing absent async attribute on f1 preserves force_async = true.
+                f1.removeAttribute('async');
+                // f2 had async attribute in markup, so removing it yields async = false.
+                f2.removeAttribute('async');
+                // Explicitly setting async = false on f3 clears force_async -> ordered.
+                f3.async = false;
+                const after = [f1.async, f2.async, f3.async];
+                document.body.appendChild(frag);
+                before.concat(after).join(',');
+                "#,
+            ),
+            "true,false,true,true,true,true,false,false"
+        );
+
+        let queued: Vec<(String, bool)> = rt
+            .pending_scripts
+            .iter()
+            .map(|p| (p.request.url.path.clone(), p.ordered))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                ("/frag-default.js".to_owned(), false),
+                ("/frag-attr.js".to_owned(), true),
+                ("/frag-ordered.js".to_owned(), true),
+            ]
+        );
+    }
 }

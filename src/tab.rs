@@ -221,7 +221,9 @@ pub struct Tab {
     ordered_scripts: VecDeque<PendingScript>,
     blocking_styles: Vec<(usize, NodeId)>,
     defer_scripts: VecDeque<(usize, NodeId)>,
+    dynamic_ordered_scripts: VecDeque<(usize, NodeId)>,
     scripts_ready: HashMap<usize, ReadyScript>,
+    next_script_seq: usize,
     dom_load_events_fired: bool,
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
@@ -354,7 +356,9 @@ impl Tab {
             ordered_scripts: VecDeque::new(),
             blocking_styles: Vec::new(),
             defer_scripts: VecDeque::new(),
+            dynamic_ordered_scripts: VecDeque::new(),
             scripts_ready: HashMap::new(),
+            next_script_seq: 1,
             dom_load_events_fired: false,
             next_dynamic_style_order: 10_000,
             font_set: fonts::FontSet::default(),
@@ -543,7 +547,13 @@ impl Tab {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.pending_requests > 0 || self.js.as_ref().is_some_and(|rt| rt.frames.waiting > 0 || rt.modules_pending())
+        self.pending_requests > 0
+            || !self.dynamic_ordered_scripts.is_empty()
+            || self.js.as_ref().is_some_and(|rt| {
+                rt.frames.waiting > 0
+                    || rt.modules_pending()
+                    || (self.js_enabled && !rt.pending_scripts.is_empty())
+            })
     }
 
     pub(super) fn has_playing_media(&self) -> bool {
@@ -557,6 +567,7 @@ impl Tab {
                 && (self.pointer.has_pending_retest() || self.wheel_retest_after.is_some()))
             || !self.ordered_scripts.is_empty()
             || !self.defer_scripts.is_empty()
+            || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|js| js.has_active_animations())
             || self.frames.child_tabs().any(Tab::has_active_work)
     }
@@ -617,7 +628,11 @@ impl Tab {
         self.blocking_styles.clear();
         self.ordered_scripts.clear();
         self.defer_scripts.clear();
+        self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        if let Some(js) = &mut self.js {
+            js.pending_scripts.clear();
+        }
         self.needs_repaint = true;
     }
 
@@ -757,6 +772,12 @@ impl Tab {
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
+        self.blocking_styles.clear();
+        self.ordered_scripts.clear();
+        self.defer_scripts.clear();
+        self.dynamic_ordered_scripts.clear();
+        self.scripts_ready.clear();
+        self.next_script_seq = 1;
         // A previous document must not run timers or queue another navigation
         // while the next response is in flight.
         self.js = None;
@@ -1161,7 +1182,9 @@ impl Tab {
         self.ordered_scripts.clear();
         self.blocking_styles.clear();
         self.defer_scripts.clear();
+        self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        self.next_script_seq = 1;
         self.dom_load_events_fired = false;
         self.interaction.focused = None;
         self.next_dynamic_style_order = 10_000;
@@ -1463,7 +1486,6 @@ impl Tab {
         if self.js_enabled {
             rt.set_ready_state("loading");
             let mut has_blocking_ext = false;
-            let mut next_seq = 1usize;
             let mut queued_through = 0;
             for (script_nid, ext_opt, inline_code, is_async, is_defer, style_order) in scripts {
                 let kind = rt.doc.get_attribute(script_nid, "type").unwrap_or_default();
@@ -1473,8 +1495,9 @@ impl Tab {
                 }
                 if kind.trim().eq_ignore_ascii_case("module") {
                     if rt.queue_module(script_nid, ext_opt, &inline_code, !is_async) && !is_async {
-                        self.defer_scripts.push_back((next_seq, script_nid));
-                        next_seq += 1;
+                        let seq = self.next_script_seq;
+                        self.next_script_seq += 1;
+                        self.defer_scripts.push_back((seq, script_nid));
                     }
                     continue;
                 }
@@ -1498,8 +1521,8 @@ impl Tab {
                             },
                         );
                     } else if is_defer {
-                        let seq = next_seq;
-                        next_seq += 1;
+                        let seq = self.next_script_seq;
+                        self.next_script_seq += 1;
                         self.defer_scripts.push_back((seq, script_nid));
                         self.spawn_net_task(
                             request,
@@ -1510,8 +1533,8 @@ impl Tab {
                         );
                     } else {
                         has_blocking_ext = true;
-                        let seq = next_seq;
-                        next_seq += 1;
+                        let seq = self.next_script_seq;
+                        self.next_script_seq += 1;
                         self.ordered_scripts.push_back(PendingScript::External {
                             seq,
                             nid: script_nid,
@@ -1589,7 +1612,10 @@ impl Tab {
         }
 
         self.discover_frames(storage);
-        if self.js_enabled { self.flush_ordered_scripts(); }
+        if self.js_enabled {
+            self.flush_ordered_scripts();
+            self.spawn_pending_dynamic_scripts();
+        }
         if self.frames.context.is_none() {
             if let Some(renderer)=&self.http.renderer{
                 let title:String=self.title.chars().take(4096).collect();
@@ -1954,47 +1980,7 @@ impl Tab {
                             self.scripts_ready.insert(seq, ready_script);
                             self.flush_ordered_scripts_budgeted(script_deadline);
                         } else if let Some(js) = &mut self.js {
-                            match ready_script {
-                                ReadyScript::PreParsed(parsed) => {
-                                    js.current_script = Some(script_nid);
-                                    let _ = js.eval_pre_parsed_result(parsed);
-                                    js.current_script = None;
-                                    let _ = dispatch_dom_event(
-                                        js,
-                                        Some(script_nid),
-                                        DomEventInit {
-                                            event_type: String::from("load"),
-                                            bubbles: false,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                ReadyScript::Source(code) => {
-                                    js.current_script = Some(script_nid);
-                                    let _ = js.eval_script(&code);
-                                    js.current_script = None;
-                                    let _ = dispatch_dom_event(
-                                        js,
-                                        Some(script_nid),
-                                        DomEventInit {
-                                            event_type: String::from("load"),
-                                            bubbles: false,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                                ReadyScript::Failed => {
-                                    let _ = dispatch_dom_event(
-                                        js,
-                                        Some(script_nid),
-                                        DomEventInit {
-                                            event_type: String::from("error"),
-                                            bubbles: false,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
-                            }
+                            Self::run_external_script(js, script_nid, ready_script);
                             if js.focus_changed {
                                 js.focus_changed = false;
                                 self.interaction.focused = js.focused_node;
@@ -2083,14 +2069,9 @@ impl Tab {
         if let Some(js) = &mut self.js { js.flush_image_events(); }
         self.tick_frames(storage);
         if self.js_enabled && !self.deferred_tick_work {
+            self.spawn_pending_dynamic_scripts();
             self.flush_ordered_scripts_budgeted(script_deadline);
-            let dynamic = self.js.as_mut().map(|js| std::mem::take(&mut js.pending_scripts)).unwrap_or_default();
-            for (script_nid, request) in dynamic {
-                self.spawn_net_task(
-                    request,
-                    NetResourceKind::ExternalScript { order_id: None, script_nid },
-                );
-            }
+            self.spawn_pending_dynamic_scripts();
         }
 
         // 2. Tick JS timers, 60 FPS `requestAnimationFrame`, GC & `localStorage` persistence
@@ -2254,6 +2235,7 @@ impl Tab {
                 js_reload = true;
             }
         }
+        self.spawn_pending_dynamic_scripts();
         if bump_epoch {
             self.bump_paint_epoch();
         }
@@ -3312,8 +3294,81 @@ impl Tab {
         })
     }
 
-    /// Executes ready parser-inserted blocking & deferred `<script>` elements in strict HTML5 document order,
-    /// firing `script.onload` / `script.onerror` on each and `DOMContentLoaded` + `window.load` once drained.
+    fn spawn_pending_dynamic_scripts(&mut self) {
+        if !self.js_enabled {
+            return;
+        }
+        let dynamic = self
+            .js
+            .as_mut()
+            .map(|js| std::mem::take(&mut js.pending_scripts))
+            .unwrap_or_default();
+        for pending in dynamic {
+            let order_id = if pending.ordered {
+                let seq = self.next_script_seq;
+                self.next_script_seq += 1;
+                self.dynamic_ordered_scripts.push_back((seq, pending.node));
+                Some(seq)
+            } else {
+                None
+            };
+            self.spawn_net_task(
+                pending.request,
+                NetResourceKind::ExternalScript {
+                    order_id,
+                    script_nid: pending.node,
+                },
+            );
+        }
+    }
+
+    fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+        match ready {
+            ReadyScript::PreParsed(parsed) => {
+                let previous = js.current_script.replace(nid);
+                let _ = js.eval_pre_parsed_result(parsed);
+                js.current_script = previous;
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: String::from("load"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+            }
+            ReadyScript::Source(code) => {
+                let previous = js.current_script.replace(nid);
+                let _ = js.eval_script(&code);
+                js.current_script = previous;
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: String::from("load"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+            }
+            ReadyScript::Failed => {
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: String::from("error"),
+                        bubbles: false,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    /// Executes ready parser-inserted blocking, deferred, and ordered dynamic `<script>` elements
+    /// in strict HTML5 order, firing `script.onload` / `script.onerror` on each and
+    /// `DOMContentLoaded` + `window.load` once drained.
     fn flush_ordered_scripts(&mut self) {
         self.flush_ordered_scripts_budgeted(None);
     }
@@ -3356,47 +3411,8 @@ impl Tab {
                     ran_any = true;
                 }
                 PendingScript::External { seq, nid } => {
-                    match self.scripts_ready.remove(&seq) {
-                        Some(ReadyScript::PreParsed(parsed)) => {
-                            js.current_script = Some(nid);
-                            let _ = js.eval_pre_parsed_result(parsed);
-                            js.current_script = None;
-                            let _ = dispatch_dom_event(
-                                js,
-                                Some(nid),
-                                DomEventInit {
-                                    event_type: String::from("load"),
-                                    bubbles: false,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        Some(ReadyScript::Source(code)) => {
-                            js.current_script = Some(nid);
-                            let _ = js.eval_script(&code);
-                            js.current_script = None;
-                            let _ = dispatch_dom_event(
-                                js,
-                                Some(nid),
-                                DomEventInit {
-                                    event_type: String::from("load"),
-                                    bubbles: false,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        _ => {
-                            let _ = dispatch_dom_event(
-                                js,
-                                Some(nid),
-                                DomEventInit {
-                                    event_type: String::from("error"),
-                                    bubbles: false,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
+                    let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+                    Self::run_external_script(js, nid, ready);
                     ran_any = true;
                 }
             }
@@ -3430,49 +3446,24 @@ impl Tab {
                     break;
                 }
                 let (seq, nid) = self.defer_scripts.pop_front().unwrap();
-                match self.scripts_ready.remove(&seq) {
-                    Some(ReadyScript::PreParsed(parsed)) => {
-                        js.current_script = Some(nid);
-                        let _ = js.eval_pre_parsed_result(parsed);
-                        js.current_script = None;
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(nid),
-                            DomEventInit {
-                                event_type: String::from("load"),
-                                bubbles: false,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    Some(ReadyScript::Source(code)) => {
-                        js.current_script = Some(nid);
-                        let _ = js.eval_script(&code);
-                        js.current_script = None;
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(nid),
-                            DomEventInit {
-                                event_type: String::from("load"),
-                                bubbles: false,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    _ => {
-                        let _ = dispatch_dom_event(
-                            js,
-                            Some(nid),
-                            DomEventInit {
-                                event_type: String::from("error"),
-                                bubbles: false,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
+                let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+                Self::run_external_script(js, nid, ready);
                 ran_any = true;
             }
+        }
+
+        while let Some(&(seq, _)) = self.dynamic_ordered_scripts.front() {
+            if !self.scripts_ready.contains_key(&seq) {
+                break;
+            }
+            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                self.deferred_tick_work = true;
+                break;
+            }
+            let (seq, nid) = self.dynamic_ordered_scripts.pop_front().unwrap();
+            let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
+            Self::run_external_script(js, nid, ready);
+            ran_any = true;
         }
 
         if self.ordered_scripts.is_empty()
@@ -3496,7 +3487,8 @@ impl Tab {
         }
 
         if self.dom_load_events_fired && !self.window_load_fired
-            && self.pending_requests == 0 && js.pending_scripts.is_empty() && !js.modules_pending()
+            && self.pending_requests == 0 && js.pending_scripts.is_empty()
+            && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
         {
             self.window_load_fired = true;
