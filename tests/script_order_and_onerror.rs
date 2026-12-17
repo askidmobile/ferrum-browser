@@ -1,0 +1,449 @@
+//! End-to-end integration tests for WHATWG dynamic `<script async=false>` insertion-ordered
+//! execution and 5-argument `window.onerror` (`OnErrorEventHandler`).
+mod common;
+
+use ferrum_browser::app::BrowserApp;
+use ferrum_platform::{PlatformWindow, WindowConfig};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct TestPage {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl TestPage {
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        Self { app, window }
+    }
+
+    fn wait_until(&mut self, expr: &str, expected: &str, timeout: Duration) {
+        let start = Instant::now();
+        loop {
+            self.app.tick(&mut self.window);
+            if let Some(js) = self.app.cur_tab_mut().js.as_mut()
+                && let Ok(v) = js.eval_script(expr)
+                && js.val_to_string(&v) == expected
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "timed out waiting for `{expr}` == `{expected}`; current = {:?}",
+                self.app
+                    .cur_tab_mut()
+                    .js
+                    .as_mut()
+                    .and_then(|js| js.eval_script(expr).ok().map(|v| js.val_to_string(&v)))
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn eval(&mut self, expr: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().unwrap();
+        let val = js.eval_script(expr).unwrap();
+        js.val_to_string(&val)
+    }
+}
+
+#[test]
+fn dynamic_ordered_scripts_execute_in_insertion_order_despite_out_of_order_network() {
+    let later_served = Arc::new(AtomicUsize::new(0));
+    let later_served_srv = later_served.clone();
+
+    let html = r#"<!doctype html><html><head><script>
+        window.__order = [];
+        window.__deps = [];
+        document.addEventListener('DOMContentLoaded', () => window.__order.push('DCL'));
+        window.addEventListener('load', () => window.__order.push('winLoad'));
+        const names = ['s1', 's2', 's3', 's4'];
+        for (const name of names) {
+            const s = document.createElement('script');
+            s.async = false;
+            s.defer = false;
+            s.src = '/' + name + '.js';
+            s.onload = () => window.__order.push('load:' + name);
+            s.onerror = () => window.__order.push('error:' + name);
+            document.head.appendChild(s);
+        }
+    </script></head><body></body></html>"#;
+
+    // 1 HTML + 1 favicon + 4 scripts = 6 requests
+    let (base, server) = common::server(6, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/s1.js" => {
+                // Force s1 to finish LAST on the network (after s2, s3, s4 are already delivered).
+                let start = Instant::now();
+                while later_served_srv.load(Ordering::Acquire) < 3
+                    && start.elapsed() < Duration::from_secs(3)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                thread::sleep(Duration::from_millis(35));
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__base = 10; window.__order.push('s1');",
+                )
+            }
+            "/s2.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__step2 = window.__base + 2; window.__order.push('s2');",
+                )
+            }
+            "/s3.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__step3 = window.__step2 + 3; window.__order.push('s3');",
+                )
+            }
+            "/s4.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__step4 = window.__step3 + 4; window.__order.push('s4');",
+                )
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("window.__order.length", "10", Duration::from_secs(6));
+    assert_eq!(
+        page.eval("window.__order.join(',') + '|' + window.__step4"),
+        "DCL,s1,load:s1,s2,load:s2,s3,load:s3,s4,load:s4,winLoad|19"
+    );
+    assert!(!page.app.cur_tab().is_loading());
+    server.join().unwrap();
+}
+
+#[test]
+fn dynamic_ordered_script_failure_fires_onerror_and_advances_queue() {
+    let later_served = Arc::new(AtomicUsize::new(0));
+    let later_served_srv = later_served.clone();
+
+    let html = r#"<!doctype html><html><head><script>
+        window.__order = [];
+        window.__errArg = '';
+        for (const name of ['s1', 's2', 's3', 's4']) {
+            const s = document.createElement('script');
+            s.async = false;
+            s.src = '/' + name + '.js';
+            s.onload = () => window.__order.push('load:' + name);
+            s.onerror = function(e) {
+                window.__errArg = arguments.length + ':' + (e instanceof Event) + ':' + !(e instanceof ErrorEvent);
+                window.__order.push('error:' + name);
+            };
+            document.head.appendChild(s);
+        }
+    </script></head><body></body></html>"#;
+
+    let (base, server) = common::server(6, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/s1.js" => {
+                let start = Instant::now();
+                while later_served_srv.load(Ordering::Acquire) < 3
+                    && start.elapsed() < Duration::from_secs(3)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                thread::sleep(Duration::from_millis(35));
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__order.push('s1');",
+                )
+            }
+            "/s2.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response("404 Not Found", "Content-Type: text/plain\r\n", "missing")
+            }
+            "/s3.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__order.push('s3');",
+                )
+            }
+            "/s4.js" => {
+                later_served_srv.fetch_add(1, Ordering::Release);
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__order.push('s4');",
+                )
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("window.__order.length", "7", Duration::from_secs(6));
+    assert_eq!(
+        page.eval("window.__order.join(',') + '|' + window.__errArg"),
+        "s1,load:s1,error:s2,s3,load:s3,s4,load:s4|1:true:true"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn dynamic_default_async_scripts_execute_out_of_order_without_waiting() {
+    let fast_ran = Arc::new(AtomicBool::new(false));
+    let fast_ran_srv = fast_ran.clone();
+
+    let html = r#"<!doctype html><html><head><script>
+        window.__order = [];
+        const slow = document.createElement('script');
+        slow.src = '/slow.js';
+        slow.onload = () => window.__order.push('load:slow');
+        document.head.appendChild(slow);
+
+        const fast = document.createElement('script');
+        fast.src = '/fast.js';
+        fast.onload = () => window.__order.push('load:fast');
+        document.head.appendChild(fast);
+        window.__defaultAsync = slow.async && fast.async;
+    </script></head><body></body></html>"#;
+
+    // 1 HTML + 1 favicon + slow.js + fast.js + /fast-ran beacon = 5 requests
+    let (base, server) = common::server(5, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/slow.js" => {
+                // Only release slow.js AFTER fast.js has ALREADY executed in JS!
+                let start = Instant::now();
+                while !fast_ran_srv.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(3)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__order.push('slow');",
+                )
+            }
+            "/fast.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "window.__order.push('fast'); fetch('/fast-ran');",
+            ),
+            "/fast-ran" => {
+                fast_ran_srv.store(true, Ordering::Release);
+                common::response("200 OK", "Content-Type: text/plain\r\n", "ok")
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until("window.__order.length", "4", Duration::from_secs(6));
+    assert_eq!(
+        page.eval("window.__defaultAsync + '|' + window.__order.join(',')"),
+        "true|fast,load:fast,slow,load:slow"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn external_script_uncaught_error_and_img_onerror_follow_whatwg_signatures() {
+    let html = r#"<!doctype html><html><head><script>
+        window.__winOnError = '';
+        window.__winListener = '';
+        window.__imgOnError = '';
+        window.onerror = function(message, source, lineno, colno, error) {
+            // Regression check for wpt.fyi: `message` MUST be a string so `.toLowerCase()` works.
+            window.__winOnError = [
+                arguments.length,
+                typeof message,
+                message.toLowerCase().includes('chart exploded'),
+                typeof source,
+                source.endsWith('/boom.js'),
+                typeof lineno,
+                typeof colno,
+                error instanceof TypeError,
+            ].join(',');
+            return true;
+        };
+        window.addEventListener('error', function(e) {
+            window.__winListener = [
+                arguments.length,
+                e instanceof ErrorEvent,
+                e.filename.endsWith('/boom.js'),
+                e.error instanceof TypeError,
+                e.defaultPrevented,
+            ].join(',');
+        });
+        function recordImg(ev) {
+            window.__imgOnError = [
+                arguments.length,
+                ev instanceof Event,
+                !(ev instanceof ErrorEvent),
+                ev.type,
+            ].join(',');
+        }
+    </script><script src="/boom.js"></script></head>
+    <body><img src="/missing.png" onerror="recordImg(event)"></body></html>"#;
+
+    // 1 HTML + 1 favicon + /boom.js + /missing.png = 4 requests
+    let (base, server) = common::server(4, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html),
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/boom.js" => common::response(
+                "200 OK",
+                "Content-Type: application/javascript\r\n",
+                "throw new TypeError('chart exploded');",
+            ),
+            "/missing.png" => common::response("404 Not Found", "Content-Type: text/plain\r\n", ""),
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    page.wait_until(
+        "Boolean(window.__winOnError && window.__winListener && window.__imgOnError)",
+        "true",
+        Duration::from_secs(6),
+    );
+    assert_eq!(
+        page.eval("window.__winOnError"),
+        "5,string,true,string,true,number,number,true"
+    );
+    assert_eq!(
+        page.eval("window.__winListener"),
+        "1,true,true,true,true"
+    );
+    assert_eq!(page.eval("window.__imgOnError"), "1,true,true,error");
+
+    let js = page.app.cur_tab().js.as_ref().unwrap();
+    assert!(
+        !js.console.iter().any(|c| c.text.starts_with("Event Error:")),
+        "window.onerror must not throw: {:?}",
+        js.console
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn stop_loading_and_denied_iframe_navigation_clear_dynamic_ordered_scripts() {
+    // 1. Unspawned `js.pending_scripts` must be cleared by `stop_loading()`.
+    let mut page =
+        TestPage::open("data:text/html;charset=utf-8,<!doctype html><head></head><body></body>");
+    page.wait_until("document.readyState", "complete", Duration::from_secs(5));
+    let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+    js.eval_script(
+        r#"
+        const s = document.createElement('script');
+        s.async = false;
+        s.src = 'http://127.0.0.1:1/never.js';
+        document.head.appendChild(s);
+        "#,
+    )
+    .unwrap();
+    assert!(page.app.cur_tab().is_loading());
+    page.app.cur_tab_mut().stop_loading();
+    assert!(!page.app.cur_tab().is_loading());
+
+    // 2. An iframe with an in-flight `<script async=false>` navigating to a denied URL
+    //    (skipping `install_html_document`) must still clear `dynamic_ordered_scripts` in
+    //    `send_request` so loading settles cleanly.
+    let hang_started = Arc::new(AtomicBool::new(false));
+    let hang_release = Arc::new(AtomicBool::new(false));
+    let hang_started_srv = hang_started.clone();
+    let hang_release_srv = hang_release.clone();
+
+    let parent_html = r#"<!doctype html><html><body><iframe id="f" src="/frame"></iframe></body></html>"#;
+    let frame_html = r#"<!doctype html><html><head><script>
+        const s = document.createElement('script');
+        s.async = false;
+        s.src = '/hang.js';
+        document.head.appendChild(s);
+    </script></head><body></body></html>"#;
+
+    // 1 parent HTML + 1 favicon + 1 /frame + 1 /hang.js + 1 /denied = 5 requests
+    let (base, server) = common::server(5, move |req| {
+        let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+        match path {
+            "/" => {
+                common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", parent_html)
+            }
+            "/favicon.ico" => common::response("404 Not Found", "", ""),
+            "/frame" => {
+                common::response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", frame_html)
+            }
+            "/hang.js" => {
+                hang_started_srv.store(true, Ordering::Release);
+                let start = Instant::now();
+                while !hang_release_srv.load(Ordering::Acquire)
+                    && start.elapsed() < Duration::from_secs(3)
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                common::response(
+                    "200 OK",
+                    "Content-Type: application/javascript\r\n",
+                    "window.__hung = true;",
+                )
+            }
+            "/denied" => common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\nX-Frame-Options: DENY\r\n",
+                "<!doctype html><body>denied</body>",
+            ),
+            other => panic!("unexpected request: {other}"),
+        }
+    });
+
+    let mut page = TestPage::open(&format!("{base}/"));
+    let start = Instant::now();
+    while !hang_started.load(Ordering::Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5), "iframe hang.js never started");
+        page.app.tick(&mut page.window);
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Navigate the iframe to a denied response while `/hang.js` is still in flight.
+    page.eval("document.getElementById('f').src = '/denied';");
+    let settle = Instant::now();
+    loop {
+        page.app.tick(&mut page.window);
+        if !page.app.cur_tab().is_loading() {
+            break;
+        }
+        assert!(
+            settle.elapsed() < Duration::from_secs(5),
+            "tab stayed loading after denied iframe navigation"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    hang_release.store(true, Ordering::Release);
+    server.join().unwrap();
+}

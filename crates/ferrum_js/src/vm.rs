@@ -148,6 +148,13 @@ impl StmtFlow {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingDynamicScript {
+    pub node: NodeId,
+    pub request: ferrum_net::HttpRequest,
+    pub ordered: bool,
+}
+
 pub struct JsRuntime {
     pub heap: Vec<JsObject>,
     pub envs: Vec<LexEnv>,
@@ -185,7 +192,8 @@ pub struct JsRuntime {
     pub base_url: Url,
     pub document_base_url: Url,
     pub(crate) created_scripts: std::collections::HashSet<NodeId>,
-    pub pending_scripts: Vec<(NodeId, ferrum_net::HttpRequest)>,
+    pub(crate) force_async_scripts: std::collections::HashSet<NodeId>,
+    pub pending_scripts: Vec<PendingDynamicScript>,
     pub http_client: HttpClient,
     pub fonts: FontSystem,
     pub images: HashMap<String, ImageResource>,
@@ -217,6 +225,7 @@ pub struct JsRuntime {
     pub loaded_frame_urls: HashMap<NodeId, String>,
     pub pending_frame_count: usize,
     pub current_script: Option<NodeId>,
+    reporting_error: bool,
     pub open_doc_buffers: HashMap<NodeId, String>,
     pub node_iterators: Vec<crate::dom_traversal_range::NodeIteratorState>,
     pub tree_walkers: Vec<crate::dom_traversal_range::TreeWalkerState>,
@@ -512,6 +521,7 @@ impl JsRuntime {
             document_base_url: base_url.clone(),
             base_url,
             created_scripts: Default::default(),
+            force_async_scripts: Default::default(),
             pending_scripts: Vec::new(),
             http_client,
             fonts: FontSystem::new(),
@@ -541,6 +551,7 @@ impl JsRuntime {
             loaded_frame_urls: HashMap::new(),
             pending_frame_count: 0,
             current_script: None,
+            reporting_error: false,
             open_doc_buffers: HashMap::new(),
             node_iterators: Vec::new(),
             tree_walkers: Vec::new(),
@@ -1839,21 +1850,35 @@ impl JsRuntime {
     }
 
     fn report_window_error(&mut self, message: &str, error: Option<JsVal>) {
-        if self.win_listeners.get("error").is_none_or(Vec::is_empty)
-            && !self.heap[self.global_obj.0].props.contains_key("onerror")
-        {
+        if self.reporting_error {
             return;
         }
+        let has_onerror = self.heap[self.global_obj.0]
+            .props
+            .get("onerror")
+            .is_some_and(|s| s.accessor || !s.value.is_nullish());
+        if self.win_listeners.get("error").is_none_or(Vec::is_empty) && !has_onerror {
+            return;
+        }
+        self.reporting_error = true;
         let saved_budget = self.step_budget;
         self.step_budget = self.task_budget();
         let ev = crate::events::create_as(self, "ErrorEvent", "error", true);
+        let filename = self
+            .current_script
+            .and_then(|nid| self.doc.get_attribute(nid, "src"))
+            .and_then(|src| self.document_base_url.join(&src).ok())
+            .unwrap_or_else(|| self.base_url.clone())
+            .to_string();
         self.set_prop_raw(ev, "message", JsVal::str(message));
+        self.set_prop_raw(ev, "filename", JsVal::str(filename));
+        self.set_prop_raw(ev, "lineno", JsVal::Number(0.0));
+        self.set_prop_raw(ev, "colno", JsVal::Number(0.0));
         self.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
-        if let Some(err) = error {
-            self.set_prop_raw(ev, "error", err);
-        }
+        self.set_prop_raw(ev, "error", error.unwrap_or(JsVal::Null));
         crate::events::dispatch_dom(self, None, ev);
         self.step_budget = saved_budget;
+        self.reporting_error = false;
     }
 
     fn log_script_syntax_error(&mut self, e: &str) {

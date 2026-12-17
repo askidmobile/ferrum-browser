@@ -198,7 +198,7 @@ pub(crate) fn assignment(rt: &mut JsRuntime, id: ObjId, key: &str, val: &JsVal) 
         && !name.is_empty()
     {
         if let JsVal::Object(cb) = val
-            && matches!(rt.heap[cb.0].kind, ObjectKind::Function(_))
+            && rt.is_callable(*cb)
         {
             let order = rt.events.next();
             rt.events
@@ -338,9 +338,38 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
             }
         }
     };
+    // WHATWG HTML §8.1.7.2: OnErrorEventHandler on Window / WorkerGlobalScope
+    // passes (message, filename, lineno, colno, error) for ErrorEvent instances
+    // and cancels the event only when the handler strictly returns `true`.
+    let on_error_handler = handler
+        && id == rt.global_obj
+        && event_type(rt, event) == "error"
+        && event_is_brand(rt, event, "ErrorEvent");
+    let one_arg = [JsVal::Object(event)];
+    let five_args;
+    let args: &[JsVal] = if on_error_handler {
+        let field = |rt: &JsRuntime, key: &str| {
+            rt.heap[event.0]
+                .props
+                .get(key)
+                .map(|s| s.value.clone())
+                .unwrap_or_else(|| event_attr_default("ErrorEvent", key))
+        };
+        five_args = [
+            field(rt, "message"),
+            field(rt, "filename"),
+            field(rt, "lineno"),
+            field(rt, "colno"),
+            field(rt, "error"),
+        ];
+        &five_args
+    } else {
+        &one_arg
+    };
     rt.begin_task();
-    match rt.call_function(cb, JsVal::Object(receiver), &[JsVal::Object(event)]) {
-        Ok(JsVal::Bool(false)) if handler => cancel(rt, event),
+    match rt.call_function(cb, JsVal::Object(receiver), args) {
+        Ok(JsVal::Bool(true)) if on_error_handler => cancel(rt, event),
+        Ok(JsVal::Bool(false)) if handler && !on_error_handler => cancel(rt, event),
         Err(e) => {
             rt.events.failed.insert(event);
             report(rt, e);
@@ -363,7 +392,7 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
     }
     if let Some(prop) = rt.heap[id.0].props.get(&key) {
         if let JsVal::Object(f) = prop.value
-            && matches!(rt.heap[f.0].kind, ObjectKind::Function(_))
+            && rt.is_callable(f)
         {
             call(rt, f, id, event, true);
         }
@@ -845,6 +874,13 @@ fn apply_event_defaults(rt: &mut JsRuntime, ev: ObjId, interface: &str) {
         let ports = JsVal::Object(rt.alloc_array(Vec::new()));
         set_event_field(rt, ev, "ports", ports);
     }
+    if interface == "ErrorEvent" {
+        set_event_field(rt, ev, "message", JsVal::str(""));
+        set_event_field(rt, ev, "filename", JsVal::str(""));
+        set_event_field(rt, ev, "lineno", JsVal::Number(0.));
+        set_event_field(rt, ev, "colno", JsVal::Number(0.));
+        set_event_field(rt, ev, "error", JsVal::Null);
+    }
 }
 
 fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
@@ -906,6 +942,9 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             "ports",
             "error",
             "message",
+            "filename",
+            "lineno",
+            "colno",
             "oldValue",
             "newValue",
             "storageArea",
@@ -922,6 +961,10 @@ fn event_ctor(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
             if !matches!(v, JsVal::Undefined) {
                 let v = if k == "ports" && interface == "MessageEvent" {
                     message_ports_value(rt, Some(&v))?
+                } else if interface == "ErrorEvent" && matches!(k, "message" | "filename") {
+                    JsVal::str(rt.checked_text(&v)?.to_string())
+                } else if interface == "ErrorEvent" && matches!(k, "lineno" | "colno") {
+                    JsVal::Number(JsVal::Number(rt.number_checked(&v)?).to_u32() as f64)
                 } else {
                     v
                 };
@@ -1680,5 +1723,208 @@ impl JsRuntime {
 
     pub fn client_box(&self, node: NodeId) -> Option<(f32, f32, f32, f32)> {
         crate::view::rect(self, node)
+    }
+}
+
+#[cfg(test)]
+mod onerror_tests {
+    use crate::{DomEventInit, JsRuntime, dispatch_dom_event};
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+
+    fn runtime(html: &str) -> JsRuntime {
+        JsRuntime::new(
+            parse_html(html),
+            Url::parse("https://example.test/page.html").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval_str(rt: &mut JsRuntime, code: &str) -> String {
+        let v = rt.eval_script(code).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        rt.val_to_string(&v)
+    }
+
+    #[test]
+    fn window_onerror_receives_five_args_and_strict_true_cancels_error_event() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        rt.eval_script(
+            r#"
+            window.__calls = [];
+            window.__listeners = [];
+            window.onerror = function(msg, url, line, col, err) {
+                window.__calls.push([
+                    arguments.length,
+                    typeof msg,
+                    msg.toLowerCase().includes('kaboom'),
+                    typeof url,
+                    url,
+                    typeof line,
+                    line,
+                    typeof col,
+                    col,
+                    err instanceof Error,
+                    err && err.message,
+                ].join('|'));
+                return true;
+            };
+            window.addEventListener('error', function(e) {
+                window.__listeners.push([
+                    arguments.length,
+                    e instanceof ErrorEvent,
+                    typeof e.message,
+                    e.filename,
+                    typeof e.lineno,
+                    typeof e.colno,
+                    e.error instanceof Error,
+                    e.defaultPrevented,
+                ].join('|'));
+            });
+            "#,
+        )
+        .unwrap();
+
+        let _ = rt.eval_script("throw new Error('Kaboom!');");
+
+        assert_eq!(
+            eval_str(&mut rt, "window.__calls.join(';;')"),
+            "5|string|true|string|https://example.test/page.html|number|0|number|0|true|Kaboom!"
+        );
+        assert_eq!(
+            eval_str(&mut rt, "window.__listeners.join(';;')"),
+            "1|true|string|https://example.test/page.html|number|number|true|true"
+        );
+        // No handler crash (`Event Error: ...`) in console!
+        assert!(
+            !rt.console.iter().any(|c| c.text.starts_with("Event Error:")),
+            "unexpected event error: {:?}",
+            rt.console
+        );
+    }
+
+    #[test]
+    fn window_onerror_return_false_or_truthy_non_boolean_does_not_cancel() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const results = [];
+                const err = new TypeError('bad');
+                for (const ret of [false, 1, 'true', undefined, null, true]) {
+                    window.onerror = function(msg, url, line, col, e) {
+                        results.push([arguments.length, msg, url, line, col, e === err].join(':'));
+                        return ret;
+                    };
+                    const ev = new ErrorEvent('error', {
+                        message: 'msg',
+                        filename: 'app.js',
+                        lineno: 42,
+                        colno: 7,
+                        error: err,
+                        cancelable: true,
+                    });
+                    const notCanceled = window.dispatchEvent(ev);
+                    results.push(String(notCanceled) + '/' + String(ev.defaultPrevented));
+                }
+                results.join('|');
+                "#,
+            ),
+            "5:msg:app.js:42:7:true|true/false|\
+             5:msg:app.js:42:7:true|true/false|\
+             5:msg:app.js:42:7:true|true/false|\
+             5:msg:app.js:42:7:true|true/false|\
+             5:msg:app.js:42:7:true|true/false|\
+             5:msg:app.js:42:7:true|false/true"
+        );
+    }
+
+    #[test]
+    fn plain_event_on_window_and_element_onerror_keep_one_arg_semantics() {
+        let mut rt = runtime(
+            "<!doctype html><html><body>\
+             <img id='i1' onerror='window.__inline(arguments.length, event instanceof Event, !(event instanceof ErrorEvent), event.type)'>\
+             <img id='i2'>\
+             </body></html>",
+        );
+
+        rt.eval_script(
+            r#"
+            window.__out = [];
+            window.__inline = function(len, isEv, notErrEv, ty) {
+                window.__out.push('inline:' + [len, isEv, notErrEv, ty].join(','));
+            };
+            // Plain Event('error') on window keeps 1-arg EventHandler & cancels on `return false`
+            window.onerror = function(e) {
+                window.__out.push('winPlain:' + arguments.length + ',' + (e instanceof Event) + ',' + (e instanceof ErrorEvent));
+                return false;
+            };
+            const plain = new Event('error', { cancelable: true });
+            const plainRes = window.dispatchEvent(plain);
+            window.__out.push('plainCanceled:' + (!plainRes) + ',' + plain.defaultPrevented);
+
+            // Returning true on plain Event('error') must NOT cancel
+            window.onerror = function() { return true; };
+            const plain2 = new Event('error', { cancelable: true });
+            window.dispatchEvent(plain2);
+            window.__out.push('plain2Canceled:' + plain2.defaultPrevented);
+
+            // Element onerror IDL property keeps 1-arg EventHandler even for ErrorEvent
+            const i2 = document.getElementById('i2');
+            i2.onerror = function(e) {
+                window.__out.push('imgIdl:' + arguments.length + ',' + (e instanceof ErrorEvent));
+                return false;
+            };
+            const imgEv = new ErrorEvent('error', { message: 'x', cancelable: true });
+            i2.dispatchEvent(imgEv);
+            window.__out.push('imgCanceled:' + imgEv.defaultPrevented);
+            "#,
+        )
+        .unwrap();
+
+        let i1 = rt.doc.get_element_by_id("i1").unwrap();
+        dispatch_dom_event(
+            &mut rt,
+            Some(i1),
+            DomEventInit {
+                event_type: "error".into(),
+                bubbles: false,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            eval_str(&mut rt, "window.__out.join('|')"),
+            "winPlain:1,true,false|plainCanceled:true,true|plain2Canceled:false|imgIdl:1,true|imgCanceled:true|inline:1,true,true,error"
+        );
+    }
+
+    #[test]
+    fn syntax_error_and_reentrant_error_reporting_mode() {
+        let mut rt = runtime("<!doctype html><html><body></body></html>");
+        rt.eval_script(
+            r#"
+            window.__count = 0;
+            window.__isSyntax = false;
+            window.onerror = function(msg, url, line, col, err) {
+                window.__count++;
+                if (err instanceof SyntaxError) window.__isSyntax = true;
+                // Re-entrant uncaught error from inline script must be suppressed by error reporting mode.
+                if (window.__count === 1) {
+                    const s = document.createElement('script');
+                    s.textContent = 'throw new Error("nested");';
+                    document.body.appendChild(s);
+                }
+                return true;
+            };
+            "#,
+        )
+        .unwrap();
+
+        let _ = rt.eval_script("function broken( {");
+        assert_eq!(
+            eval_str(&mut rt, "window.__count + ':' + window.__isSyntax"),
+            "1:true"
+        );
     }
 }
