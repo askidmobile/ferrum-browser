@@ -130,6 +130,7 @@ impl BrowserApp {
         // A second click before paint must not activate an old row at the
         // same position in the next panel.
         self.chrome_layout.context_menu_rows.clear();
+        self.chrome_layout.context_menu_indices.clear();
         self.needs_redraw = true;
     }
 
@@ -268,7 +269,9 @@ impl BrowserApp {
             return false;
         }
         let selected = menu.selected;
+        let prev_scroll = menu.scroll;
         let win_h = self.painter.height as f32;
+        let mut scroll_changed = false;
         match key {
             Key::Up | Key::Down | Key::Tab => {
                 let backwards = key == Key::Up || key == Key::Tab && mods.shift;
@@ -278,24 +281,29 @@ impl BrowserApp {
                     selected.map_or(0, |i| (i + 1) % len)
                 });
                 menu.ensure_selected_visible(win_h);
+                scroll_changed = menu.scroll != prev_scroll;
             }
             Key::PageUp => {
                 let cur = selected.unwrap_or(0);
                 menu.selected = Some(cur.saturating_sub(8));
                 menu.ensure_selected_visible(win_h);
+                scroll_changed = menu.scroll != prev_scroll;
             }
             Key::PageDown => {
                 let cur = selected.unwrap_or(0);
                 menu.selected = Some((cur + 8).min(len - 1));
                 menu.ensure_selected_visible(win_h);
+                scroll_changed = menu.scroll != prev_scroll;
             }
             Key::Home => {
                 menu.selected = Some(0);
                 menu.ensure_selected_visible(win_h);
+                scroll_changed = menu.scroll != prev_scroll;
             }
             Key::End => {
                 menu.selected = Some(len - 1);
                 menu.ensure_selected_visible(win_h);
+                scroll_changed = menu.scroll != prev_scroll;
             }
             Key::Left if !repeat => match menu.page {
                 Some(Page::Provider) => self.open_menu(Page::Preferences, Some(1)),
@@ -318,6 +326,11 @@ impl BrowserApp {
                 }
             }
             _ => {}
+        }
+        if scroll_changed {
+            self.chrome_layout.context_menu_rows.clear();
+            self.chrome_layout.context_menu_indices.clear();
+            self.top_chrome_dirty = true;
         }
         true
     }

@@ -45,7 +45,7 @@ form,.hint {
   box-shadow:0 8px 24px var(--shadow);
   border-radius:16px;
 }
-[dir="rtl"] form,[dir="rtl"] .hint {padding:6px 18px 6px 6px}
+[dir="rtl"] form {padding:6px 18px 6px 6px}
 .hint {justify-content:center;color:var(--muted);font-size:15px;padding:0 18px}
 form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ring)}
 .glass {flex-shrink:0;width:20px;height:20px;color:var(--muted);display:flex;align-items:center}
@@ -93,7 +93,7 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
   .shortcuts {gap:4px}
   .shortcut {width:84px}
   form,.hint {padding-left:14px;gap:8px}
-  [dir="rtl"] form,[dir="rtl"] .hint {padding-left:6px;padding-right:14px}
+  [dir="rtl"] form {padding-left:6px;padding-right:14px}
   .query {font-size:15px}
   .go {font-size:15px;min-width:88px;padding:0 14px}
 }

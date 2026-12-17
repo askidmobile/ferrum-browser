@@ -7,7 +7,7 @@ use ferrum_browser::{
     pages::{generate_error_page, generate_view_source_page},
     ui::{BrowserCommand, ContextMenuAction, MenuPage},
 };
-use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
+use ferrum_platform::{Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use std::time::{Duration, Instant};
 
 struct Harness {
@@ -264,10 +264,81 @@ fn language_menu_lists_all_36_languages_and_scrolls_with_keyboard_and_wheel() {
         ContextMenuAction::Browser(BrowserCommand::Language(expected_last_lang))
     );
 
-    // Wheel scroll up adjusts visible rows upward.
-    let before_last_visible = h.app.chrome_layout.context_menu_rows.last().unwrap().1.clone();
+    // Wheel scroll up clears keyboard selection and stale hit-test rows before repaint,
+    // so a click arriving before the next frame cannot activate a pre-scroll language.
+    let (stale_rect, before_last_visible) = h
+        .app
+        .chrome_layout
+        .context_menu_rows
+        .last()
+        .unwrap()
+        .clone();
     let menu_x = menu.x + 20.0;
     let menu_y = menu.y + 40.0;
+    h.app.handle_event(
+        WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            x: menu_x,
+            y: menu_y,
+            modifiers: none,
+        },
+        &mut h.window,
+    );
+    assert!(
+        h.app.context_menu.as_ref().unwrap().selected.is_none(),
+        "wheel scroll must clear keyboard selection so mouse hover highlight works"
+    );
+    assert!(
+        h.app.chrome_layout.context_menu_rows.is_empty(),
+        "wheel scroll must invalidate stale pre-scroll menu hit targets before repaint"
+    );
+    // Clicking the stale pre-scroll row rect before repaint must NOT activate the old language.
+    h.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: stale_rect.x + 8.0,
+            y: stale_rect.y + 8.0,
+            modifiers: none,
+        },
+        &mut h.window,
+    );
+    assert_eq!(
+        h.app.storage.settings.language,
+        Language::En,
+        "stale pre-scroll click must not switch to the old bottom language"
+    );
+    assert!(h.app.context_menu.is_none());
+
+    // Reopen Language menu, jump to End, verify keyboard scroll clears stale rows before repaint,
+    // and verify wheel scroll + repaint moves visible rows upward.
+    h.key(Key::Char(','), 188, ctrl);
+    for _ in 0..4 {
+        h.key(Key::Down, 40, none);
+    }
+    h.key(Key::Right, 39, none);
+    assert!(!h.app.chrome_layout.context_menu_rows.is_empty());
+    // Send PageDown via raw KeyDown (without render_and_present) to confirm stale rows are cleared.
+    h.app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::End,
+            code: "End".into(),
+            key_code: 35,
+            modifiers: none,
+            repeat: false,
+        },
+        &mut h.window,
+    );
+    assert!(
+        h.app.chrome_layout.context_menu_rows.is_empty(),
+        "keyboard scroll must clear stale menu hit targets before repaint"
+    );
+    h.app.render_and_present(&mut h.window);
+    assert_eq!(
+        h.app.chrome_layout.context_menu_rows.last().unwrap().1,
+        before_last_visible
+    );
+
     h.app.handle_event(
         WindowEvent::MouseWheel {
             delta_x: 0.0,

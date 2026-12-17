@@ -3779,14 +3779,22 @@ fn layout_inline_atoms(
     let classify_text = |s: &str| -> LineDir {
         let mut saw_digit = false;
         for ch in s.chars() {
+            let cp = ch as u32;
+            if ch.is_ascii_digit() || matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+                saw_digit = true;
+                continue;
+            }
+            if matches!(
+                cp,
+                0x060C | 0x061B | 0x061F | 0x066A | 0x066B | 0x066C | 0xFD3E | 0xFD3F
+            ) {
+                continue;
+            }
             if ferrum_render::text::is_rtl_char(ch) {
                 return LineDir::R;
             }
             if ch.is_alphabetic() {
                 return LineDir::L;
-            }
-            if ch.is_ascii_digit() || matches!(ch as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
-                saw_digit = true;
             }
         }
         if saw_digit { LineDir::Num } else { LineDir::Neutral }
@@ -4727,6 +4735,41 @@ mod overlay_and_scroll_tests {
         assert!(
             th_cell.width <= 161.0,
             "Thai table cell min-content must allow wrapping inside container: {th_cell:?}"
+        );
+    }
+
+    #[test]
+    fn rtl_inline_classifies_arabic_indic_digits_as_num_and_arabic_punctuation_as_neutral() {
+        // In RTL context, neutral Arabic question mark `؟` between LTR `HTTP` and Arabic-Indic
+        // digits `١٢٣` should stay adjacent to the LTR/Num sequence rather than breaking it as
+        // a strong R run, and standalone Arabic-Indic digits should group with adjacent LTR/Num.
+        let (doc, tree) = layout_for(
+            "<p id='p' dir='rtl'>HTTP ١٢٣ ؟ مرحبا</p>",
+            "body{margin:0;width:500px;font-size:16px} p{margin:0;width:500px}",
+            500.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let http = runs.iter().find(|r| r.text == "HTTP").unwrap();
+        let digits = runs.iter().find(|r| r.text == "١٢٣").unwrap();
+        let qmark = runs.iter().find(|r| r.text == "؟").unwrap();
+        let arabic = runs.iter().find(|r| r.text == "مرحبا").unwrap();
+        // In an RTL base line: logical order is [HTTP (L), ١٢٣ (Num), ؟ (Neutral), مرحبا (R)].
+        // `HTTP` + `١٢٣` form a single LTR/Num run (HTTP left of ١٢٣), `؟` resolves between
+        // LTR/Num and R using the base RTL direction, and `مرحبا` sits on the far left (end of RTL).
+        assert!(
+            http.rect.x < digits.rect.x && arabic.rect.x < http.rect.x && arabic.rect.x < qmark.rect.x,
+            "expected HTTP left of ١٢٣ and مرحبا on RTL trailing side, got xs: http={} digits={} qmark={} arabic={}",
+            http.rect.x,
+            digits.rect.x,
+            qmark.rect.x,
+            arabic.rect.x
         );
     }
 }

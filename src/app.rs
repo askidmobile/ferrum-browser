@@ -823,11 +823,18 @@ impl BrowserApp {
                 modifiers,
             } => {
                 if let Some(menu) = &mut self.context_menu {
-                    if delta_y != 0.0 && menu.is_scrollable(self.painter.height as f32) {
+                    let win_h = self.painter.height as f32;
+                    if delta_y != 0.0 && menu.is_scrollable(win_h) {
                         let steps = if delta_y > 0.0 { -2 } else { 2 };
-                        menu.scroll_by(steps, self.painter.height as f32);
-                        self.top_chrome_dirty = true;
-                        self.needs_redraw = true;
+                        let prev = menu.scroll;
+                        menu.scroll_by(steps, win_h);
+                        if menu.scroll != prev {
+                            menu.selected = None;
+                            self.chrome_layout.context_menu_rows.clear();
+                            self.chrome_layout.context_menu_indices.clear();
+                            self.top_chrome_dirty = true;
+                            self.needs_redraw = true;
+                        }
                     }
                     return;
                 }
@@ -1321,6 +1328,7 @@ impl BrowserApp {
             x, y, items, page: None, selected: None, hints: Vec::new(), scroll: 0,
         });
         self.chrome_layout.context_menu_rows.clear();
+        self.chrome_layout.context_menu_indices.clear();
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }
