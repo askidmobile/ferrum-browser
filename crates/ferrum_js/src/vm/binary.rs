@@ -723,7 +723,11 @@ impl JsRuntime {
                 return Err(rt.throw_str("TypeError: DataView first argument must be ArrayBuffer"));
             };
             let view=array_buffer_view(rt,buf,args,1,true)?;
-            let proto=if let JsVal::Object(p)=rt.get_prop(&target,"prototype")?{p}else{rt.dataview_proto};
+            let proto = if let JsVal::Object(t) = target {
+                rt.prototype_from_target(t, rt.dataview_proto)?
+            } else {
+                rt.dataview_proto
+            };
             if rt.buffer_limits(&view.buffer).detached{return Err(rt.throw_str("TypeError: detached DataView buffer"));}
             if rt.view_bytes(&view).is_none(){return Err(rt.throw_str("RangeError: DataView out of bounds"));}
             let id=rt.alloc_obj(Some(rt.dataview_proto),ObjectKind::DataView{view});

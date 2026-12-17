@@ -398,6 +398,8 @@ pub(crate) fn parse(source: &str) -> Result<Module, String> {
         allow_return: false,
         strict: true,
         speculative: 0,
+        nodes: 0,
+        no_in: false,
     };
     parser
         .module()

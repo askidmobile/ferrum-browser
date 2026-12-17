@@ -44,9 +44,12 @@ impl Parser {
             allow_target: self.allow_target,
             home:self.home, private_refs:Vec::new(),allow_return:false,
             speculative:0,
+            nodes: self.nodes,
+            no_in: false,
         };
         let expr = p.parse_expr()?;
         p.expect(&JsTok::Eof)?;
+        self.nodes = p.nodes;
         self.private_refs.append(&mut p.private_refs);
         p.finish_cover()?;
         Ok(expr)
@@ -334,10 +337,10 @@ impl Parser {
             }
         }
         self.expect(&JsTok::LParen)?;
-        let specifier = self.parse_assign_expr()?;
+        let specifier = self.with_in(true, Self::parse_assign_expr)?;
         let mut args = vec![ArrayElem::Single(specifier)];
         if self.eat(&JsTok::Comma) && self.peek() != &JsTok::RParen {
-            args.push(ArrayElem::Single(self.parse_assign_expr()?));
+            args.push(ArrayElem::Single(self.with_in(true, Self::parse_assign_expr)?));
             self.eat(&JsTok::Comma);
         }
         self.expect(&JsTok::RParen)?;

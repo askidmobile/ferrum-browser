@@ -503,7 +503,7 @@ impl JsRuntime {
                 }
             }
         }
-        if freeze && self.typed_info(*id).is_some_and(|v| v.3 > 0 && !self.immutable(&v.1)) {
+        if self.typed_info(*id).is_some_and(|v| v.3 > 0 && !self.immutable(&v.1)) {
             return false;
         }
         let event = crate::events::is_event(self, *id);
@@ -558,10 +558,12 @@ impl JsRuntime {
             }
             let elements = self.typed_info(o).is_some_and(|v| v.3 > 0 && !self.immutable(&v.1));
             let obj = &mut self.heap[o.0];
-            if freeze && elements {
-                return Err(
-                    self.throw_str("TypeError: Cannot freeze array buffer views with elements")
-                );
+            if elements {
+                return Err(self.throw_str(if freeze {
+                    "TypeError: Cannot freeze array buffer views with elements"
+                } else {
+                    "TypeError: Cannot seal array buffer views with elements"
+                }));
             }
             obj.sealed_elements = true;
             obj.frozen_elements |= freeze;

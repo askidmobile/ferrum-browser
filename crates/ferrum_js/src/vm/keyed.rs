@@ -160,9 +160,11 @@ fn function(rt: &mut JsRuntime, v: JsVal) -> Result<ObjId, JsVal> {
     Err(rt.throw_str("TypeError: function required"))
 }
 fn construct(rt: &mut JsRuntime, target: JsVal, a: &[JsVal], kind: Kind) -> ResultValue {
-    let proto = match rt.get_prop(&target, "prototype")? {
-        JsVal::Object(proto) => proto,
-        _ => rt.dom_interfaces[kind.name()],
+    let fallback = rt.dom_interfaces[kind.name()];
+    let proto = if let JsVal::Object(t) = target {
+        rt.prototype_from_target(t, fallback)?
+    } else {
+        fallback
     };
     let boxed = Box::default();
     let payload = match kind {

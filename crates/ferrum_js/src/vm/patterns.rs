@@ -225,13 +225,20 @@ pub(super) fn is_regex(rt: &mut JsRuntime, v: &JsVal) -> Result<bool, JsVal> {
         Ok(custom.to_bool())
     }
 }
-pub(super) fn wrap(rt: &mut JsRuntime, rx: std::sync::Arc<Pattern>) -> JsVal {
-    let id = rt.alloc_obj(Some(rt.regexp_proto), ObjectKind::Regex { rx });
+pub(super) fn wrap_with_proto(
+    rt: &mut JsRuntime,
+    rx: std::sync::Arc<Pattern>,
+    proto: ObjId,
+) -> JsVal {
+    let id = rt.alloc_obj(Some(proto), ObjectKind::Regex { rx });
     let mut slot = PropSlot::data(JsVal::Number(0.));
     slot.configurable = false;
     slot.enumerable = false;
     rt.heap[id.0].put("lastIndex", slot);
     JsVal::Object(id)
+}
+pub(super) fn wrap(rt: &mut JsRuntime, rx: std::sync::Arc<Pattern>) -> JsVal {
+    wrap_with_proto(rt, rx, rt.regexp_proto)
 }
 fn compile(rt: &mut JsRuntime, source: &JsVal, flags: &JsVal) -> Result<std::sync::Arc<Pattern>, JsVal> {
     let s = if matches!(source, JsVal::Undefined) {
@@ -245,6 +252,42 @@ fn compile(rt: &mut JsRuntime, source: &JsVal, flags: &JsVal) -> Result<std::syn
         text(rt, flags)?.to_string()
     };
     Pattern::new(s, f).map_err(|e| rt.throw_str(e))
+}
+pub(super) fn construct_with_target(rt: &mut JsRuntime, args: &[JsVal], target: ObjId) -> Value {
+    // ES262 22.2.3.1: read internal [[OriginalSource]]/[[OriginalFlags]] (or
+    // source/flags properties) before RegExpAlloc(newTarget) accesses
+    // newTarget.prototype, then run RegExpInitialize.
+    let (pattern, flags) = (arg(args, 0), arg(args, 1));
+    let re = is_regex(rt, pattern)?;
+    enum Spec {
+        Cloned(std::sync::Arc<Pattern>),
+        Compile(JsVal, JsVal),
+    }
+    let spec = if let JsVal::Object(id) = pattern
+        && let ObjectKind::Regex { rx } = &rt.heap[id.0].kind
+    {
+        if matches!(flags, JsVal::Undefined) {
+            Spec::Cloned(std::sync::Arc::clone(rx))
+        } else {
+            Spec::Compile(JsVal::str(&rx.source), flags.clone())
+        }
+    } else if re {
+        let src = rt.get_prop(pattern, "source")?;
+        let f = if matches!(flags, JsVal::Undefined) {
+            rt.get_prop(pattern, "flags")?
+        } else {
+            flags.clone()
+        };
+        Spec::Compile(src, f)
+    } else {
+        Spec::Compile(pattern.clone(), flags.clone())
+    };
+    let proto = rt.prototype_from_target(target, rt.regexp_proto)?;
+    let rx = match spec {
+        Spec::Cloned(rx) => rx,
+        Spec::Compile(src, f) => compile(rt, &src, &f)?,
+    };
+    Ok(wrap_with_proto(rt, rx, proto))
 }
 pub(super) fn construct(rt: &mut JsRuntime, args: &[JsVal], as_fn: bool) -> Value {
     let (pattern, flags) = (arg(args, 0), arg(args, 1));
@@ -443,12 +486,18 @@ fn match_array(
     JsVal::Object(result)
 }
 fn builtin(rt: &mut JsRuntime, obj: ObjId, input: &JsString, only_test: bool) -> Value {
+    if !matches!(rt.heap[obj.0].kind, ObjectKind::Regex { .. }) {
+        return Err(rt.throw_str("TypeError: not a regular expression"));
+    }
+    let this = JsVal::Object(obj);
+    // ES262 22.2.7.2: ToLength(Get(R, "lastIndex")) can invoke user code that
+    // recompiles R via RegExp.prototype.compile(); read [[RegExpMatcher]] and
+    // [[OriginalFlags]] only after step 2 completes.
+    let idx = read_index(rt, &this)?;
     let ObjectKind::Regex { rx } = &rt.heap[obj.0].kind else {
         return Err(rt.throw_str("TypeError: not a regular expression"));
     };
     let rx = Arc::clone(rx);
-    let this = JsVal::Object(obj);
-    let idx = read_index(rt, &this)?;
     let update = rx.flags.contains(['g', 'y']);
     let start = if update { idx } else { 0 };
     let found = if only_test {

@@ -163,16 +163,15 @@ fn allocate(
     if maximum.is_some_and(|max| n > max) {
         return Err(rt.throw_str("RangeError: initial length exceeds maxByteLength"));
     }
-    let proto = if matches!(target, JsVal::Object(_))
-        && let JsVal::Object(p) = rt.get_prop(&target, "prototype")?
-    {
-        p
+    let fallback = rt.dom_interfaces[if shared {
+        "SharedArrayBuffer"
     } else {
-        rt.dom_interfaces[if shared {
-            "SharedArrayBuffer"
-        } else {
-            "ArrayBuffer"
-        }]
+        "ArrayBuffer"
+    }];
+    let proto = if let JsVal::Object(t) = target {
+        rt.prototype_from_target(t, fallback)?
+    } else {
+        fallback
     };
     let b = if shared {
         let max = maximum.unwrap_or(n);

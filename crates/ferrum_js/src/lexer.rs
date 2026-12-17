@@ -135,6 +135,24 @@ pub(crate) fn tokenize_module(src:&str)->Result<Vec<TokenItem>,String>{
     tokenize(src,0,true,false)
 }
 
+/// Upper bound on lexed tokens for a single script/module to prevent OOM aborts
+/// on pathological multi-million-token inputs while easily accommodating large
+/// real-world JavaScript bundles.
+pub const MAX_TOKENS: usize = 2_000_000;
+
+#[inline]
+fn push_tok(out: &mut Vec<TokenItem>, item: TokenItem) -> Result<(), String> {
+    if out.len() >= MAX_TOKENS {
+        return Err(String::from("RangeError: JavaScript token limit exceeded"));
+    }
+    if out.len() == out.capacity() {
+        out.try_reserve(1)
+            .map_err(|_| String::from("RangeError: JavaScript parser memory limit exceeded"))?;
+    }
+    out.push(item);
+    Ok(())
+}
+
 // Use the same lexical grammar inside template substitutions. In particular,
 // braces inside comments, strings, nested templates and regexps do not end
 // the enclosing substitution.
@@ -144,15 +162,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
     }
     let bytes = src.as_bytes();
     let mut braces = 0usize;
-    // Minified bundles average ~2-3 bytes per token; reserving half the
-    // source length avoids a large mid-parse token vector reallocation
-    // while keeping the overhead modest for whitespace-heavy sources.
+    // Minified bundles average ~2-3 bytes per token; reserve a bounded initial
+    // capacity with `try_reserve` so huge sources never OOM-abort upfront.
     let init_cap = if template_depth == 0 {
-        (bytes.len() / 2 + 16).max(16)
+        (bytes.len() / 2 + 16).clamp(16, 65_536)
     } else {
         16
     };
-    let mut out: Vec<TokenItem> = Vec::with_capacity(init_cap);
+    let mut out: Vec<TokenItem> = Vec::new();
+    out.try_reserve(init_cap)
+        .map_err(|_| String::from("RangeError: JavaScript parser memory limit exceeded"))?;
     let mut paren_is_ctrl: Vec<bool> = Vec::new();
     let mut last_rparen_was_ctrl = false;
     let mut brace_stack: Vec<(bool, usize)> = Vec::new();
@@ -261,13 +280,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
         if b == b'\'' || b == b'"' {
             let (s, next_i, legacy) = read_js_string(src, i, b)?;
             i = next_i;
-            out.push(TokenItem {
-                tok: JsTok::Str(s),
-                had_newline_before: nl,
-                flags: if legacy { TOK_LEGACY_ESCAPE } else { 0 },
-                start,
-                end: i as u32,
-            });
+            push_tok(
+                &mut out,
+                TokenItem {
+                    tok: JsTok::Str(s),
+                    had_newline_before: nl,
+                    flags: if legacy { TOK_LEGACY_ESCAPE } else { 0 },
+                    start,
+                    end: i as u32,
+                },
+            )?;
             continue;
         }
 
@@ -275,13 +297,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
         if b == b'`' {
             let (tok, next_i) = read_template_literal(src, i, template_depth + 1)?;
             i = next_i;
-            out.push(TokenItem {
-                tok,
-                had_newline_before: nl,
-                flags: 0,
-                start,
-                end: i as u32,
-            });
+            push_tok(
+                &mut out,
+                TokenItem {
+                    tok,
+                    had_newline_before: nl,
+                    flags: 0,
+                    start,
+                    end: i as u32,
+                },
+            )?;
             continue;
         }
 
@@ -291,13 +316,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
         {
             let (num, next_i) = read_js_number(src, i)?;
             i = next_i;
-            out.push(TokenItem {
-                tok: num,
-                had_newline_before: nl,
-                flags: 0,
-                start,
-                end: i as u32,
-            });
+            push_tok(
+                &mut out,
+                TokenItem {
+                    tok: num,
+                    had_newline_before: nl,
+                    flags: 0,
+                    start,
+                    end: i as u32,
+                },
+            )?;
             continue;
         }
 
@@ -305,40 +333,49 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
         if is_js_ident_start(b) || b == b'\\' || b == b'#' {
             let (name, next, escaped) = read_identifier(src, i)?;
             i = next;
-            out.push(TokenItem {
-                tok: if b==b'#' {JsTok::Private(name)}else{JsTok::Ident(name)},
-                had_newline_before: nl,
-                flags: if escaped { TOK_ESCAPED } else { 0 },
-                start,
-                end: i as u32,
-            });
+            push_tok(
+                &mut out,
+                TokenItem {
+                    tok: if b==b'#' {JsTok::Private(name)}else{JsTok::Ident(name)},
+                    had_newline_before: nl,
+                    flags: if escaped { TOK_ESCAPED } else { 0 },
+                    start,
+                    end: i as u32,
+                },
+            )?;
             continue;
         }
 
         // Regex literal `/pattern/flags` vs Division `/` or `/=`
-        if b == b'/' && can_precede_regex(out.last(), prev_rparen_ctrl) {
+        if b == b'/' && can_precede_regex(&out, nl, prev_rparen_ctrl) {
             if let Some((pat, regex_flags, next_i)) = try_read_regex(src, i) {
                 i = next_i;
-                out.push(TokenItem {
-                    tok: JsTok::Regex(Box::new((pat, regex_flags))),
-                    had_newline_before: nl,
-                    flags: 0,
-                    start,
-                    end: i as u32,
-                });
+                push_tok(
+                    &mut out,
+                    TokenItem {
+                        tok: JsTok::Regex(Box::new((pat, regex_flags))),
+                        had_newline_before: nl,
+                        flags: 0,
+                        start,
+                        end: i as u32,
+                    },
+                )?;
                 continue;
             }
         }
 
         // 4-char operators
         if i + 4 <= bytes.len() && &bytes[i..i + 4] == b">>>=" {
-            out.push(TokenItem {
-                tok: JsTok::UShrEq,
-                had_newline_before: nl,
-                flags: 0,
-                start,
-                end: (i + 4) as u32,
-            });
+            push_tok(
+                &mut out,
+                TokenItem {
+                    tok: JsTok::UShrEq,
+                    had_newline_before: nl,
+                    flags: 0,
+                    start,
+                    end: (i + 4) as u32,
+                },
+            )?;
             i += 4;
             continue;
         }
@@ -359,13 +396,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
                 _ => None,
             };
             if let Some(tok) = tri {
-                out.push(TokenItem {
-                    tok,
-                    had_newline_before: nl,
-                    flags: 0,
-                    start,
-                    end: (i + 3) as u32,
-                });
+                push_tok(
+                    &mut out,
+                    TokenItem {
+                        tok,
+                        had_newline_before: nl,
+                        flags: 0,
+                        start,
+                        end: (i + 3) as u32,
+                    },
+                )?;
                 i += 3;
                 continue;
             }
@@ -401,13 +441,16 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
                 _ => None,
             };
             if let Some(tok) = duo {
-                out.push(TokenItem {
-                    tok,
-                    had_newline_before: nl,
-                    flags: 0,
-                    start,
-                    end: (i + 2) as u32,
-                });
+                push_tok(
+                    &mut out,
+                    TokenItem {
+                        tok,
+                        had_newline_before: nl,
+                        flags: 0,
+                        start,
+                        end: (i + 2) as u32,
+                    },
+                )?;
                 i += 2;
                 continue;
             }
@@ -464,6 +507,33 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
             }
         } else if b == b'{' {
             let block = classify_lbrace(&out, nl, prev_rparen_ctrl, colon_expr, expr_ctx);
+            // Collapse consecutive standalone empty statement-list blocks (`{} {} ...`)
+            // into a single empty block so multi-million-block inputs like
+            // `eval("{}".repeat(2**22))` stay O(1) in token/AST memory without
+            // altering directive prologues, completion values, or class-body errors.
+            if block && template_depth == 0 && out.len() >= 2 {
+                let len = out.len();
+                let prev_is_empty_stmt_block = out[len - 1].tok == JsTok::RBrace
+                    && out[len - 1].brace_is_block()
+                    && out[len - 2].tok == JsTok::LBrace
+                    && out[len - 2].brace_is_block()
+                    && (len == 2
+                        || out[len - 3].tok == JsTok::Semi
+                        || (matches!(out[len - 3].tok, JsTok::LBrace | JsTok::RBrace)
+                            && out[len - 3].brace_is_block()));
+                if prev_is_empty_stmt_block {
+                    let mut j = i + 1;
+                    while j < bytes.len()
+                        && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'}') {
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
             if block {
                 tok_flags |= TOK_BRACE_BLOCK;
             }
@@ -484,16 +554,21 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
                 colon_expr = brace_stack.last().is_some_and(|&(block, _)| !block);
             }
         }
-        out.push(TokenItem {
-            tok: single,
-            had_newline_before: nl,
-            flags: tok_flags,
-            start,
-            end: (i + 1) as u32,
-        });
+        push_tok(
+            &mut out,
+            TokenItem {
+                tok: single,
+                had_newline_before: nl,
+                flags: tok_flags,
+                start,
+                end: (i + 1) as u32,
+            },
+        )?;
         i += 1;
     }
 
+    out.try_reserve(1)
+        .map_err(|_| String::from("RangeError: JavaScript parser memory limit exceeded"))?;
     out.push(TokenItem {
         tok: JsTok::Eof,
         had_newline_before: had_nl,
@@ -714,28 +789,35 @@ fn function_body_is_block(out: &[TokenItem], colon_expr: bool) -> bool {
     }
 }
 
-fn can_precede_regex(prev: Option<&TokenItem>, prev_rparen_ctrl: bool) -> bool {
-    let Some(prev) = prev else { return true };
+fn can_precede_regex(out: &[TokenItem], nl: bool, prev_rparen_ctrl: bool) -> bool {
+    let Some(prev) = out.last() else { return true };
     match &prev.tok {
         JsTok::Ident(kw) => {
-            !prev.is_escaped()
-                && matches!(
-                    kw.as_str(),
-                    "return"
-                        | "throw"
-                        | "case"
-                        | "delete"
-                        | "void"
-                        | "typeof"
-                        | "instanceof"
-                        | "in"
-                        | "of"
-                        | "new"
-                        | "await"
-                        | "yield"
-                        | "else"
-                        | "do"
-                )
+            if prev.is_escaped() {
+                return false;
+            }
+            let after_dot = out.len() >= 2
+                && matches!(out[out.len() - 2].tok, JsTok::Dot | JsTok::QuestionDot);
+            if after_dot {
+                return false;
+            }
+            matches!(
+                kw.as_str(),
+                "return"
+                    | "throw"
+                    | "case"
+                    | "delete"
+                    | "void"
+                    | "typeof"
+                    | "instanceof"
+                    | "in"
+                    | "of"
+                    | "new"
+                    | "await"
+                    | "yield"
+                    | "else"
+                    | "do"
+            ) || (nl && matches!(kw.as_str(), "break" | "continue" | "debugger"))
         }
         JsTok::RParen => prev_rparen_ctrl,
         JsTok::RBrace => prev.brace_is_block(),

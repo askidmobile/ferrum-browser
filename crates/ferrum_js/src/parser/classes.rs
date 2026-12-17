@@ -37,7 +37,7 @@ impl Parser {
         let JsTok::Private(name) = self.bump() else {
             unreachable!()
         };
-        if min_prec > 8 || !self.eat_kw("in") {
+        if self.no_in || min_prec > 8 || !self.eat_kw("in") {
             return Err("SyntaxError: private name outside a member or 'in' expression".into());
         }
         self.private_refs.push(name.clone());
@@ -75,7 +75,7 @@ impl Parser {
     }
     fn class_key(&mut self) -> Result<ClassKey, String> {
         if self.eat(&JsTok::LBracket) {
-            let expr = self.parse_assign_expr()?;
+            let expr = self.with_in(true, Self::parse_assign_expr)?;
             self.expect(&JsTok::RBracket)?;
             Ok(ClassKey::Computed(expr))
         } else if matches!(self.peek(), JsTok::Private(_)) {
@@ -103,6 +103,7 @@ impl Parser {
             self.no_suspend,
             self.allow_target,
             self.allow_return,
+            self.no_in,
         );
         (
             self.home,
@@ -111,7 +112,8 @@ impl Parser {
             self.no_suspend,
             self.allow_target,
             self.allow_return,
-        ) = (Home::Initializer, block, false, true, true, false);
+            self.no_in,
+        ) = (Home::Initializer, block, false, true, true, false, false);
         let result = f(self);
         (
             self.home,
@@ -120,6 +122,7 @@ impl Parser {
             self.no_suspend,
             self.allow_target,
             self.allow_return,
+            self.no_in,
         ) = old;
         result
     }

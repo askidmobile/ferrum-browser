@@ -15,6 +15,11 @@ use std::sync::Arc;
 /// member/assign/unary chains) are parsed iteratively with O(1) recursion depth.
 pub const MAX_NESTING_DEPTH: usize = 1024;
 
+/// Maximum AST nodes (statements + primary expressions) permitted for a single
+/// script/module parse to prevent OOM aborts on pathological multi-million-node
+/// inputs while easily accommodating large real-world JavaScript bundles.
+pub const MAX_AST_NODES: usize = 1_000_000;
+
 /// A thread-safe (`Send + Sync + 'static`), pre-parsed classic JavaScript program
 /// produced on a background worker thread via [`pre_parse_script`] and evaluated in
 /// O(1) handoff via [`crate::JsRuntime::eval_pre_parsed`].
@@ -62,6 +67,8 @@ pub(crate) fn parse_eval(source:&str,inherited_strict:bool,context:EvalContext)-
         allow_target:context.allow_target,
         home:context.home,private_refs:Vec::new(),allow_return:false,
         speculative:0,
+        nodes: 0,
+        no_in: false,
     };
     p.strict=inherited_strict||p.use_strict(0);
     p.parse_stmt_list(&JsTok::Eof).and_then(|mut s|{
@@ -144,6 +151,8 @@ struct Parser {
     private_refs:Vec<String>,
     allow_return:bool,
     speculative:usize,
+    nodes: usize,
+    no_in: bool,
 }
 
 impl Parser {
@@ -162,7 +171,62 @@ impl Parser {
             cover_inits:0,
             allow_target:false,home:Home::None,private_refs:Vec::new(),allow_return:false,
             speculative:0,
+            nodes: 0,
+            no_in: false,
         })
+    }
+
+    #[inline]
+    fn bump_node(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_AST_NODES {
+            return Err(String::from("RangeError: JavaScript AST size limit exceeded"));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn with_in<T>(&mut self, allow_in: bool, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        let prev = self.no_in;
+        self.no_in = !allow_in;
+        let res = f(self);
+        self.no_in = prev;
+        res
+    }
+
+    fn resplit_regex_as_div(&mut self) -> Result<(), String> {
+        if !matches!(self.peek(), JsTok::Regex(_)) {
+            return Ok(());
+        }
+        let tok = &self.tokens[self.pos];
+        let start = tok.start as usize;
+        let end = tok.end as usize;
+        let nl = tok.had_newline_before;
+        let slice = &self.source[start..end];
+        let (op_tok, op_len) = if slice.starts_with("/=") {
+            (JsTok::SlashEq, 2usize)
+        } else {
+            (JsTok::Slash, 1usize)
+        };
+        let first = TokenItem {
+            tok: op_tok,
+            had_newline_before: nl,
+            flags: 0,
+            start: start as u32,
+            end: (start + op_len) as u32,
+        };
+        let rest_offset = (start + op_len) as u32;
+        let mut rest = tokenize_expr(&self.source[start + op_len..end])?;
+        if matches!(rest.last().map(|t| &t.tok), Some(JsTok::Eof)) {
+            rest.pop();
+        }
+        for item in &mut rest {
+            item.start += rest_offset;
+            item.end += rest_offset;
+        }
+        self.tokens
+            .splice(self.pos..=self.pos, std::iter::once(first).chain(rest));
+        Ok(())
     }
     fn function_source(&self, start: usize) -> Option<FunctionSource> {
         let from = self.tokens.get(start)?.start;
@@ -316,14 +380,20 @@ impl Parser {
     fn parse_stmt_list(&mut self, end_tok: &JsTok) -> Result<Vec<JsStmt>, String> {
         let mut stmts = Vec::new();
         while self.peek() != end_tok && self.peek() != &JsTok::Eof {
-            stmts.push(self.parse_stmt(None)?);
+            let stmt = self.parse_stmt(None)?;
+            if stmts.len() == stmts.capacity() {
+                stmts
+                    .try_reserve(1)
+                    .map_err(|_| String::from("RangeError: JavaScript parser memory limit exceeded"))?;
+            }
+            stmts.push(stmt);
         }
         Ok(stmts)
     }
 
     fn parse_block(&mut self) -> Result<Vec<JsStmt>, String> {
         self.expect(&JsTok::LBrace)?;
-        let stmts = self.parse_stmt_list(&JsTok::RBrace)?;
+        let stmts = self.with_in(true, |p| p.parse_stmt_list(&JsTok::RBrace))?;
         self.expect(&JsTok::RBrace)?;
         Ok(stmts)
     }
@@ -368,6 +438,7 @@ impl Parser {
     }
 
     fn parse_stmt_inner(&mut self, pending_label: Option<String>) -> Result<JsStmt, String> {
+        self.bump_node()?;
         if self.eat(&JsTok::Semi) {
             return Ok(JsStmt::Empty);
         }
@@ -387,13 +458,12 @@ impl Parser {
                 JsTok::Ident(name) => name,
                 _ => unreachable!(),
             };
-            if Self::reserved_word(&lbl) {
-                return Err("SyntaxError: reserved word used as label".into());
+            if Self::reserved_word(&lbl)
+                || (self.bad_name(&lbl) && !matches!(lbl.as_str(), "eval" | "arguments"))
+            {
+                return Err("SyntaxError: invalid label name".into());
             }
             self.bump();
-            if (lbl=="await"&&(self.in_async||self.module_goal)) || (lbl=="yield"&&(self.strict||self.in_generator)){
-                return Err("SyntaxError: invalid label name".into())
-            }
             let is_loop = matches!(
                 self.peek(),
                 JsTok::Ident(k) if matches!(k.as_str(), "while" | "do" | "for")
@@ -653,6 +723,11 @@ impl Parser {
                     let lbl = if !self.had_newline()
                         && let JsTok::Ident(s) = self.peek().clone()
                     {
+                        if Self::reserved_word(&s)
+                            || (self.bad_name(&s) && !matches!(s.as_str(), "eval" | "arguments"))
+                        {
+                            return Err("SyntaxError: invalid label name".into());
+                        }
                         self.bump();
                         Some(s)
                     } else {
@@ -666,6 +741,11 @@ impl Parser {
                     let lbl = if !self.had_newline()
                         && let JsTok::Ident(s) = self.peek().clone()
                     {
+                        if Self::reserved_word(&s)
+                            || (self.bad_name(&s) && !matches!(s.as_str(), "eval" | "arguments"))
+                        {
+                            return Err("SyntaxError: invalid label name".into());
+                        }
                         self.bump();
                         Some(s)
                     } else {
@@ -828,6 +908,7 @@ impl Parser {
             (self.is_kw("var") || self.is_kw("let") || self.is_kw("const"))) {
             self.speculative += 1;
             let saved = self.pos;
+            let saved_cover = self.cover_inits;
             let vk = match self.declaration_kind(true) {
                 Ok(v) => v,
                 Err(error) => {
@@ -840,13 +921,15 @@ impl Parser {
                     self.speculative -= 1;
                     let is_of = self.expect_ident()? == "of";
                     if (is_await || vk.resource()) && !is_of{return Err("SyntaxError: expected of".into())}
-                    let iterable = if is_of {
-                        self.parse_assign_expr()?
-                    } else {
-                        self.parse_expr()?
-                    };
+                    let iterable = self.with_in(true, |p| {
+                        if is_of {
+                            p.parse_assign_expr()
+                        } else {
+                            p.parse_expr()
+                        }
+                    })?;
                     self.expect(&JsTok::RParen)?;
-                    let body = Box::new(self.single_statement(false)?);
+                    let body = Box::new(self.with_in(true, |p| p.single_statement(false))?);
                     return Ok(JsStmt::ForInOf {
                         label,
                         is_of,
@@ -858,25 +941,65 @@ impl Parser {
                         ic: LoopIc::new(),
                     });
                 }
+                // Annex B.3.5: non-strict `for (var BindingIdentifier = Initializer[~In] in Expression)`
+                if !self.strict
+                    && !is_await
+                    && vk == VarKind::Var
+                    && let BindingPattern::Ident(ref name) = pat
+                    && self.eat(&JsTok::Eq)
+                {
+                    if let Ok(init) = self.with_in(false, Self::parse_assign_expr) {
+                        if self.plain_keyword("in") {
+                            self.speculative -= 1;
+                            if self.cover_inits != saved_cover {
+                                return Err("SyntaxError: invalid object initializer".into());
+                            }
+                            self.bump();
+                            let iterable = self.with_in(true, Self::parse_expr)?;
+                            self.expect(&JsTok::RParen)?;
+                            let body = Box::new(self.with_in(true, |p| p.single_statement(false))?);
+                            // Keep the lowered statement directly as `ForInOf` so
+                            // enclosing chained labels preserve iteration-target
+                            // semantics (`outer: inner: for (var k = 0 in o) continue outer;`).
+                            let init_assign = JsExpr::Assign {
+                                op: JsAssignOp::Assign,
+                                infer_name: true,
+                                target: Box::new(JsExpr::Ident(name.clone())),
+                                value: Box::new(init),
+                            };
+                            return Ok(JsStmt::ForInOf {
+                                label,
+                                is_of: false,
+                                is_await: false,
+                                var_kind: Some(VarKind::Var),
+                                pattern: Box::new(pat),
+                                iterable: JsExpr::Sequence(vec![init_assign, iterable]),
+                                body,
+                                ic: LoopIc::new(),
+                            });
+                        }
+                    }
+                }
             }
             self.speculative -= 1;
             if is_await{return Err("SyntaxError: expected of".into())}
             self.pos = saved;
-            let init_decl = self.parse_var_decl_no_semi()?;
+            self.cover_inits = saved_cover;
+            let init_decl = self.with_in(false, Self::parse_var_decl_no_semi)?;
             self.expect(&JsTok::Semi)?;
             let cond = if self.peek() == &JsTok::Semi {
                 None
             } else {
-                Some(self.parse_expr()?)
+                Some(self.with_in(true, Self::parse_expr)?)
             };
             self.expect(&JsTok::Semi)?;
             let step = if self.peek() == &JsTok::RParen {
                 None
             } else {
-                Some(self.parse_expr()?)
+                Some(self.with_in(true, Self::parse_expr)?)
             };
             self.expect(&JsTok::RParen)?;
-            let body = Box::new(self.single_statement(false)?);
+            let body = Box::new(self.with_in(true, |p| p.single_statement(false))?);
             return Ok(JsStmt::For {
                 label,
                 init: Some(Box::new(init_decl)),
@@ -918,7 +1041,12 @@ impl Parser {
             let start=self.pos;
             let cover=self.cover_inits;
             let expr=self.parse_left_hand_side_expr()?;
-            let pattern=self.assignment_pattern(&expr,start)?;
+            let pattern=if !self.strict && matches!(&expr, JsExpr::Call { optional: false, .. }) {
+                self.check_target(&expr)?;
+                BindingPattern::Target(Box::new(expr.clone()))
+            } else {
+                self.assignment_pattern(&expr,start)?
+            };
             self.cover_inits=cover;
             let is_of=self.plain_keyword("of") && self.eat_kw("of");
             if is_of && !is_await && self.pos==start+2 && matches!(&expr,JsExpr::Ident(n) if n=="async")
@@ -927,15 +1055,15 @@ impl Parser {
             }
             if is_await && !is_of{return Err("SyntaxError: expected of".into())}
             if !is_of && !self.eat_kw("in") {return Err("SyntaxError: expected in or of".into())}
-            let iterable=if is_of {self.parse_assign_expr()?} else{self.parse_expr()?};
+            let iterable=self.with_in(true, |p| if is_of {p.parse_assign_expr()} else{p.parse_expr()})?;
             self.expect(&JsTok::RParen)?;
-            let body=Box::new(self.single_statement(false)?);
+            let body=Box::new(self.with_in(true, |p| p.single_statement(false))?);
             return Ok(JsStmt::ForInOf{label,is_of,is_await,var_kind:None,pattern:Box::new(pattern),iterable,body,ic:LoopIc::new()});
         }
 
         if is_await{return Err("SyntaxError: expected of".into())}
         let start=self.pos;
-        let init_expr = self.parse_expr()?;
+        let init_expr = self.with_in(false, Self::parse_expr)?;
         if matches!(init_expr,JsExpr::Binary(JsBinOp::In,..) | JsExpr::PrivateIn(..)) && self.tokens[start].tok!=JsTok::LParen {
             return Err("SyntaxError: unexpected in in loop initializer".into())
         }
@@ -943,16 +1071,16 @@ impl Parser {
         let cond = if self.peek() == &JsTok::Semi {
             None
         } else {
-            Some(self.parse_expr()?)
+            Some(self.with_in(true, Self::parse_expr)?)
         };
         self.expect(&JsTok::Semi)?;
         let step = if self.peek() == &JsTok::RParen {
             None
         } else {
-            Some(self.parse_expr()?)
+            Some(self.with_in(true, Self::parse_expr)?)
         };
         self.expect(&JsTok::RParen)?;
-        let body = Box::new(self.single_statement(false)?);
+        let body = Box::new(self.with_in(true, |p| p.single_statement(false))?);
         Ok(JsStmt::For {
             label,
             init: Some(Box::new(JsStmt::Expr(init_expr))),
@@ -984,7 +1112,7 @@ impl Parser {
                     }
                     let pat = self.parse_binding_pattern()?;
                     let def = if self.eat(&JsTok::Eq) {
-                        Some(self.parse_assign_expr()?)
+                        Some(self.with_in(true, Self::parse_assign_expr)?)
                     } else {
                         None
                     };
@@ -1009,8 +1137,9 @@ impl Parser {
                         rest = Some(Box::new(BindingPattern::Ident(name)));
                         break;
                     }
+                    let identifier = matches!(self.peek(), JsTok::Ident(_));
                     let key = if self.eat(&JsTok::LBracket) {
-                        let ce = self.parse_assign_expr()?;
+                        let ce = self.with_in(true, Self::parse_assign_expr)?;
                         self.expect(&JsTok::RBracket)?;
                         PropKey::Computed(ce)
                     } else {
@@ -1019,9 +1148,9 @@ impl Parser {
                     let pat = if self.eat(&JsTok::Colon) {
                         self.parse_binding_pattern()?
                     } else if let PropKey::Static(ref name) = key {
-                        // A shorthand BindingProperty is an identifier in
-                        // the current context, including class static blocks.
-                        if self.bad_name(name) {
+                        // A shorthand BindingProperty requires an IdentifierReference
+                        // (string/numeric keys require `: BindingPattern`).
+                        if !identifier || self.bad_name(name) {
                             return Err("SyntaxError: restricted binding name".into());
                         }
                         BindingPattern::Ident(name.clone())
@@ -1029,7 +1158,7 @@ impl Parser {
                         return Err(String::from("Computed property in destructuring pattern requires ':'"));
                     };
                     let def = if self.eat(&JsTok::Eq) {
-                        Some(self.parse_assign_expr()?)
+                        Some(self.with_in(true, Self::parse_assign_expr)?)
                     } else {
                         None
                     };
@@ -1053,7 +1182,7 @@ impl Parser {
             let is_rest = self.eat(&JsTok::DotDotDot);
             let pattern = self.parse_binding_pattern()?;
             let default = if !is_rest && self.eat(&JsTok::Eq) {
-                Some(self.parse_assign_expr()?)
+                Some(self.with_in(true, Self::parse_assign_expr)?)
             } else {
                 None
             };
@@ -1381,7 +1510,7 @@ impl Parser {
             let lhs = self.parse_binary_expr(1)?;
 
             if self.eat(&JsTok::Question) {
-                let then_expr = self.parse_assign_expr()?;
+                let then_expr = self.with_in(true, Self::parse_assign_expr)?;
                 self.expect(&JsTok::Colon)?;
                 frames.push(AssignFrame::Ternary {
                     cond: lhs,
@@ -1467,7 +1596,7 @@ impl Parser {
             JsTok::Le => Some((JsBinOp::Le, 8, false)),
             JsTok::Gt => Some((JsBinOp::Gt, 8, false)),
             JsTok::Ge => Some((JsBinOp::Ge, 8, false)),
-            JsTok::Ident(s) if !self.current_escaped() && s == "in" => Some((JsBinOp::In, 8, false)),
+            JsTok::Ident(s) if !self.no_in && !self.current_escaped() && s == "in" => Some((JsBinOp::In, 8, false)),
             JsTok::Ident(s) if !self.current_escaped() && s == "instanceof" => Some((JsBinOp::Instanceof, 8, false)),
             JsTok::Shl => Some((JsBinOp::Shl, 9, false)),
             JsTok::Shr => Some((JsBinOp::Shr, 9, false)),
@@ -1493,6 +1622,7 @@ impl Parser {
         } else {
             self.parse_unary_expr()?
         };
+        self.resplit_regex_as_div()?;
         while let Some((op, prec, right_assoc)) = self.current_bin_op() {
             if prec < min_prec {
                 break;
@@ -1657,6 +1787,7 @@ impl Parser {
     }
 
     fn parse_left_hand_side_expr(&mut self) -> Result<JsExpr, String> {
+        let base_cover = self.cover_inits;
         let mut expr = if self.eat_kw("new") {
             if self.eat(&JsTok::Dot) {
                 if !self.allow_target || !self.eat_kw("target"){
@@ -1683,6 +1814,9 @@ impl Parser {
         loop {
             match self.peek() {
                 JsTok::Dot => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     self.bump();
                     let prop = self.member_name(&expr)?;
                     expr = JsExpr::Member {
@@ -1693,11 +1827,14 @@ impl Parser {
                     };
                 }
                 JsTok::QuestionDot => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     optional_chain = true;
                     self.bump();
                     if self.peek() == &JsTok::LBracket {
                         self.bump();
-                        let idx = self.parse_expr()?;
+                        let idx = self.with_in(true, Self::parse_expr)?;
                         self.expect(&JsTok::RBracket)?;
                         expr = JsExpr::Index {
                             object: Box::new(expr),
@@ -1722,8 +1859,11 @@ impl Parser {
                     }
                 }
                 JsTok::LBracket => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     self.bump();
-                    let idx = self.parse_expr()?;
+                    let idx = self.with_in(true, Self::parse_expr)?;
                     self.expect(&JsTok::RBracket)?;
                     expr = JsExpr::Index {
                         object: Box::new(expr),
@@ -1732,6 +1872,9 @@ impl Parser {
                     };
                 }
                 JsTok::LParen => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     let args = self.parse_call_args()?;
                     expr = JsExpr::Call {
                         callee: Box::new(expr),
@@ -1740,6 +1883,9 @@ impl Parser {
                     };
                 }
                 JsTok::Template(_) => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     if optional_chain {
                         return Err("SyntaxError: tagged template in an optional chain".into());
                     }
@@ -1778,6 +1924,7 @@ impl Parser {
         if self.is_kw("import") && !self.is_kw_at(2, "meta") {
             return Err("SyntaxError: import() is not a constructor".into())
         }
+        let base_cover = self.cover_inits;
         let mut expr = if self.eat_kw("new") {
             if self.eat(&JsTok::Dot) {
                 if !self.allow_target || !self.eat_kw("target"){
@@ -1803,6 +1950,9 @@ impl Parser {
         loop {
             match self.peek() {
                 JsTok::Dot => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     self.bump();
                     let prop = self.member_name(&expr)?;
                     expr = JsExpr::Member {
@@ -1813,8 +1963,11 @@ impl Parser {
                     };
                 }
                 JsTok::LBracket => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     self.bump();
-                    let idx = self.parse_expr()?;
+                    let idx = self.with_in(true, Self::parse_expr)?;
                     self.expect(&JsTok::RBracket)?;
                     expr = JsExpr::Index {
                         object: Box::new(expr),
@@ -1823,6 +1976,9 @@ impl Parser {
                     };
                 }
                 JsTok::Template(_) => {
+                    if self.cover_inits != base_cover {
+                        return Err("SyntaxError: invalid object initializer".into());
+                    }
                     if let JsTok::Template(tpl) = self.bump() {
                         let TemplateTok {
                             parts,
@@ -1854,9 +2010,9 @@ impl Parser {
         let mut args = Vec::new();
         while self.peek() != &JsTok::RParen && self.peek() != &JsTok::Eof {
             if self.eat(&JsTok::DotDotDot) {
-                args.push(ArrayElem::Spread(self.parse_assign_expr()?));
+                args.push(ArrayElem::Spread(self.with_in(true, Self::parse_assign_expr)?));
             } else {
-                args.push(ArrayElem::Single(self.parse_assign_expr()?));
+                args.push(ArrayElem::Single(self.with_in(true, Self::parse_assign_expr)?));
             }
             if !self.eat(&JsTok::Comma) {
                 break;
@@ -1876,9 +2032,9 @@ impl Parser {
                 continue;
             }
             if self.eat(&JsTok::DotDotDot) {
-                elems.push(ArrayElem::Spread(self.parse_assign_expr()?));
+                elems.push(ArrayElem::Spread(self.with_in(true, Self::parse_assign_expr)?));
             } else {
-                elems.push(ArrayElem::Single(self.parse_assign_expr()?));
+                elems.push(ArrayElem::Single(self.with_in(true, Self::parse_assign_expr)?));
             }
             if !self.eat(&JsTok::Comma) {
                 break;
@@ -1913,6 +2069,7 @@ impl Parser {
     }
 
     fn parse_primary_expr(&mut self) -> Result<JsExpr, String> {
+        self.bump_node()?;
         match self.peek() {
             JsTok::LegacyNumber(_) if self.strict => {
                 Err("SyntaxError: Legacy numeric literal in strict mode".into())
@@ -1946,9 +2103,23 @@ impl Parser {
             JsTok::Template(_) => self.parse_template_primary(),
             JsTok::LParen => {
                 self.bump();
-                let e = self.parse_expr()?;
+                let cover = self.cover_inits;
+                let e = self.with_in(true, Self::parse_expr)?;
                 self.expect(&JsTok::RParen)?;
-                Ok(e)
+                if self.cover_inits != cover {
+                    return Err("SyntaxError: invalid object initializer".into());
+                }
+                // Keep parenthesization visible on object/array literals and
+                // assignments so nested destructuring refinement rejects
+                // `({ a: ({ b }) } = ...)` and `[(a = 5)] = ...` while still
+                // allowing simple targets like `[(a) = 5] = ...`.
+                Ok(match e {
+                    JsExpr::Object(_)
+                    | JsExpr::Array(_)
+                    | JsExpr::Assign { .. }
+                    | JsExpr::DestructureAssign { .. } => JsExpr::Sequence(vec![e]),
+                    other => other,
+                })
             }
             JsTok::LBracket => self.parse_array_literal(),
             JsTok::LBrace => self.parse_object_literal(),
@@ -2041,7 +2212,7 @@ impl Parser {
 
         while self.peek() != &JsTok::RBrace && self.peek() != &JsTok::Eof {
             if self.eat(&JsTok::DotDotDot) {
-                props.push(PropDef::Spread(self.parse_assign_expr()?));
+                props.push(PropDef::Spread(self.with_in(true, Self::parse_assign_expr)?));
                 if !self.eat(&JsTok::Comma) {
                     break;
                 }
@@ -2086,8 +2257,12 @@ impl Parser {
             // or methods, even if their string values resemble identifiers.
             let identifier = matches!(self.peek(), JsTok::Ident(_));
             let key = if self.eat(&JsTok::LBracket) {
-                let ce = self.parse_assign_expr()?;
+                let before = self.cover_inits;
+                let ce = self.with_in(true, Self::parse_assign_expr)?;
                 self.expect(&JsTok::RBracket)?;
+                if self.cover_inits != before {
+                    return Err("SyntaxError: invalid object initializer".into());
+                }
                 PropKey::Computed(ce)
             } else {
                 PropKey::Static(self.parse_prop_ident_name()?)
@@ -2129,7 +2304,7 @@ impl Parser {
             } else if is_async || is_generator || kind != MethodKind::Method {
                 return Err("SyntaxError: expected a method parameter list".into());
             } else if self.eat(&JsTok::Colon) {
-                let val = self.parse_assign_expr()?;
+                let val = self.with_in(true, Self::parse_assign_expr)?;
                 if matches!(&key, PropKey::Static(s) if s == "__proto__") {
                     if props.iter().any(|p| matches!(p, PropDef::Prototype(_))) {
                         // Assignment patterns may read __proto__ repeatedly.
@@ -2157,7 +2332,7 @@ impl Parser {
                 let val=if self.eat(&JsTok::Eq){
                     self.cover_inits+=1;
                     let before = self.cover_inits;
-                    let init = self.parse_assign_expr()?;
+                    let init = self.with_in(true, Self::parse_assign_expr)?;
                     if self.cover_inits != before {
                         return Err("SyntaxError: invalid object initializer".into());
                     }

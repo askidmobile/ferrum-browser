@@ -172,7 +172,6 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 "yearOfWeek",
                 "daysInWeek"
             );
-            methods!($p, $kind, 0, "toPlainMonthDay", "toPlainYearMonth");
             methods!($p, $kind, 1, "withCalendar");
         };
     }
@@ -215,7 +214,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     time!(p, Time);
     let (_, p) = ctor!(Date, 3);
     date!(p, Date);
-    methods!(p, Date, 0, "toPlainDateTime");
+    methods!(p, Date, 0, "toPlainDateTime", "toPlainMonthDay", "toPlainYearMonth");
     methods!(p, Date, 1, "toZonedDateTime");
     let (_, p) = ctor!(DateTime, 3);
     date!(p, DateTime);
