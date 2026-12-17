@@ -195,11 +195,18 @@ pub fn strip_css_comments(input: &str) -> String {
 pub fn parse_stylesheet(source: &str) -> Stylesheet {
     let clean = strip_css_comments(source);
     let mut sheet = Stylesheet::default();
-    parse_rules_into(&clean, None, &mut sheet, 0);
+    let mut nesting_budget = MAX_NESTED_SELECTOR_TOTAL_BYTES;
+    parse_rules_into(&clean, None, &mut sheet, 0, &mut nesting_budget);
     sheet
 }
 
-fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, depth: u8) {
+fn parse_rules_into(
+    src: &str,
+    media: Option<&str>,
+    sheet: &mut Stylesheet,
+    depth: u8,
+    nesting_budget: &mut usize,
+) {
     if depth >= 48 { return; }
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -254,13 +261,13 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                         Some(prev) => format!("{prev} and {cond_trimmed}"),
                         None => cond_trimmed.to_owned(),
                     };
-                    parse_rules_into(block_inner, Some(&combined), sheet, depth + 1);
+                    parse_rules_into(block_inner, Some(&combined), sheet, depth + 1, nesting_budget);
                 } else if let Some(cond) = lower_hdr.strip_prefix("@container")
                     && cond.starts_with(|c:char| c.is_ascii_whitespace() || c == '(') {
                     // Preserve case in names and custom property values.
                     if let Some(query) = crate::container::Query::parse(&header["@container".len()..]) {
                         let first = sheet.rules.len();
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, nesting_budget);
                         for rule in &mut sheet.rules[first..] {
                             rule.containers.push(query.clone());
                         }
@@ -283,7 +290,7 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                             || cond.contains("clip-path")
                             || cond.contains("selector(:has"));
                     if !skip_not {
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, nesting_budget);
                     }
                 } else if lower_hdr.starts_with("@keyframes") || lower_hdr.starts_with("@-webkit-keyframes") {
                     if let Some((_, name)) = header.split_once(char::is_whitespace)
@@ -292,7 +299,7 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                         sheet.keyframes.push(frames);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    parse_rules_into(block_inner, media, sheet, depth + 1);
+                    parse_rules_into(block_inner, media, sheet, depth + 1, nesting_budget);
                 } else if lower_hdr.starts_with("@scope") {
                     let scope_parent = extract_scope_root(header);
                     if let Some(root_sel) = scope_parent {
@@ -302,9 +309,16 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                             None
                         };
                         let inner_ref = scoped_inner.as_deref().unwrap_or(block_inner);
-                        parse_style_block(inner_ref, &root_sel, media, sheet, depth + 1);
+                        parse_style_block(
+                            inner_ref,
+                            &root_sel,
+                            media,
+                            sheet,
+                            depth + 1,
+                            nesting_budget,
+                        );
                     } else {
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, nesting_budget);
                     }
                 } else if lower_hdr.starts_with("@font-face") {
                     if let Some(face) = FontFace::parse(block_inner, media) {
@@ -342,7 +356,7 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
         let (decl_text, after_block) = read_balanced_braces(src, i);
         i = after_block;
 
-        parse_style_block(decl_text, sel_text, media, sheet, depth + 1);
+        parse_style_block(decl_text, sel_text, media, sheet, depth + 1, nesting_budget);
     }
 }
 
@@ -423,10 +437,20 @@ fn split_selector_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn replace_unquoted_ampersand(child: &str, parent: &str) -> Option<String> {
+const MAX_EXPANDED_SELECTOR_BYTES: usize = 8192;
+const MAX_NESTED_SELECTOR_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+enum AmpReplace {
+    NotFound,
+    Replaced(String),
+    Overflow,
+}
+
+fn replace_unquoted_ampersand(child: &str, parent: &str, max_bytes: usize) -> AmpReplace {
     let bytes = child.as_bytes();
     let mut found = false;
-    let mut out = String::with_capacity(child.len() + parent.len());
+    let init_cap = child.len().saturating_add(parent.len()).min(max_bytes);
+    let mut out = String::with_capacity(init_cap);
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -434,53 +458,96 @@ fn replace_unquoted_ampersand(child: &str, parent: &str) -> Option<String> {
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
                 let ch1 = child[i..].chars().next().unwrap();
+                let ch2 = child[i + ch1.len_utf8()..].chars().next().unwrap();
+                if out
+                    .len()
+                    .saturating_add(ch1.len_utf8())
+                    .saturating_add(ch2.len_utf8())
+                    > max_bytes
+                {
+                    return AmpReplace::Overflow;
+                }
                 out.push(ch1);
-                i += ch1.len_utf8();
-                let ch2 = child[i..].chars().next().unwrap();
                 out.push(ch2);
-                i += ch2.len_utf8();
+                i += ch1.len_utf8() + ch2.len_utf8();
                 continue;
             }
             if b == q {
                 quote = None;
             }
             let ch = child[i..].chars().next().unwrap();
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(ch);
             i += ch.len_utf8();
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
+            if out.len().saturating_add(1) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(b as char);
             i += 1;
         } else if b == b'&' {
             found = true;
+            if out.len().saturating_add(parent.len()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push_str(parent);
             i += 1;
         } else {
             let ch = child[i..].chars().next().unwrap();
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    found.then_some(out)
+    if found {
+        AmpReplace::Replaced(out)
+    } else {
+        AmpReplace::NotFound
+    }
 }
 
-fn resolve_nested_selector(parent_sel: &str, child_sel: &str) -> String {
+fn resolve_nested_selector(parent_sel: &str, child_sel: &str) -> Option<String> {
+    if parent_sel.len() > MAX_EXPANDED_SELECTOR_BYTES
+        || child_sel.len() > MAX_EXPANDED_SELECTOR_BYTES
+    {
+        return None;
+    }
     let parents = split_selector_commas(parent_sel);
     let children = split_selector_commas(child_sel);
     let mut combined = Vec::new();
+    let mut remaining = MAX_EXPANDED_SELECTOR_BYTES;
     for p in &parents {
         for c in &children {
             if combined.len() >= 64 {
                 break;
             }
-            if let Some(replaced) = replace_unquoted_ampersand(c, p) {
-                combined.push(replaced);
-            } else {
-                combined.push(format!("{p} {c}"));
+            let sep = if combined.is_empty() { 0 } else { 2 };
+            let Some(budget) = remaining.checked_sub(sep) else {
+                return None;
+            };
+            match replace_unquoted_ampersand(c, p, budget) {
+                AmpReplace::Replaced(replaced) => {
+                    remaining = budget - replaced.len();
+                    combined.push(replaced);
+                }
+                AmpReplace::NotFound => {
+                    let needed = p.len().saturating_add(1).saturating_add(c.len());
+                    if needed > budget {
+                        return None;
+                    }
+                    remaining = budget - needed;
+                    combined.push(format!("{p} {c}"));
+                }
+                AmpReplace::Overflow => return None,
             }
         }
     }
-    combined.join(", ")
+    (!combined.is_empty()).then(|| combined.join(", "))
 }
 
 fn parse_style_block(
@@ -489,6 +556,7 @@ fn parse_style_block(
     media: Option<&str>,
     sheet: &mut Stylesheet,
     depth: u8,
+    nesting_budget: &mut usize,
 ) {
     if depth >= 48 {
         return;
@@ -587,15 +655,27 @@ fn parse_style_block(
                         Some(prev) => format!("{prev} and {cond_trimmed}"),
                         None => cond_trimmed.to_owned(),
                     };
-                    parse_style_block(inner, sel_text, Some(&combined), sheet, depth + 1);
+                    if let Some(rem) = nesting_budget.checked_sub(sel_text.len().max(1)) {
+                        *nesting_budget = rem;
+                        parse_style_block(
+                            inner,
+                            sel_text,
+                            Some(&combined),
+                            sheet,
+                            depth + 1,
+                            nesting_budget,
+                        );
+                    }
                 } else if let Some(cond) = lower_hdr.strip_prefix("@container")
                     && cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
                 {
                     if let Some(query) =
                         crate::container::Query::parse(&header["@container".len()..])
+                        && let Some(rem) = nesting_budget.checked_sub(sel_text.len().max(1))
                     {
+                        *nesting_budget = rem;
                         let first = sheet.rules.len();
-                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, nesting_budget);
                         for rule in &mut sheet.rules[first..] {
                             rule.containers.push(query.clone());
                         }
@@ -616,20 +696,51 @@ fn parse_style_block(
                             || cond.contains("filter")
                             || cond.contains("clip-path")
                             || cond.contains("selector(:has"));
-                    if !skip_not {
-                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                    if !skip_not
+                        && let Some(rem) = nesting_budget.checked_sub(sel_text.len().max(1))
+                    {
+                        *nesting_budget = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, nesting_budget);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                    if let Some(rem) = nesting_budget.checked_sub(sel_text.len().max(1)) {
+                        *nesting_budget = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, nesting_budget);
+                    }
                 } else if lower_hdr.starts_with("@scope") {
-                    let scoped = extract_scope_root(header)
-                        .map(|root| resolve_nested_selector(sel_text, &root))
-                        .unwrap_or_else(|| sel_text.to_owned());
-                    parse_style_block(inner, &scoped, media, sheet, depth + 1);
+                    if let Some(root) = extract_scope_root(header) {
+                        if let Some(scoped) = resolve_nested_selector(sel_text, &root)
+                            && let Some(rem) = nesting_budget.checked_sub(scoped.len().max(1))
+                        {
+                            *nesting_budget = rem;
+                            parse_style_block(
+                                inner,
+                                &scoped,
+                                media,
+                                sheet,
+                                depth + 1,
+                                nesting_budget,
+                            );
+                        }
+                    } else if let Some(rem) = nesting_budget.checked_sub(sel_text.len().max(1)) {
+                        *nesting_budget = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, nesting_budget);
+                    }
                 }
             } else if !header.is_empty() && !sel_text.is_empty() {
-                let combined_sel = resolve_nested_selector(sel_text, header);
-                parse_style_block(inner, &combined_sel, media, sheet, depth + 1);
+                if let Some(combined_sel) = resolve_nested_selector(sel_text, header)
+                    && let Some(rem) = nesting_budget.checked_sub(combined_sel.len().max(1))
+                {
+                    *nesting_budget = rem;
+                    parse_style_block(
+                        inner,
+                        &combined_sel,
+                        media,
+                        sheet,
+                        depth + 1,
+                        nesting_budget,
+                    );
+                }
             }
             continue;
         }

@@ -619,6 +619,70 @@ fn standalone_svg_style_utf8_at_rules_and_font_src_never_panic() {
 }
 
 #[test]
+fn standalone_svg_style_nested_selector_bomb_and_invalid_declaration_fallbacks() {
+    // 1. Exponential CSS nesting (`&&{` x 30 levels) must be bounded before allocation.
+    let mut bomb = String::from(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>.a{"##);
+    for _ in 0..30 {
+        bomb.push_str("&&{");
+    }
+    bomb.push_str("fill:#FF0000;");
+    for _ in 0..31 {
+        bomb.push('}');
+    }
+    bomb.push_str(r##"rect{fill:#00CC66}</style><rect class="a" width="4" height="4"/></svg>"##);
+    let start = std::time::Instant::now();
+    let bomb_img = decode_svg(bomb.as_bytes()).expect("nested selector bomb must stay bounded");
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "nested selector bomb took too long: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(bomb_img.get_pixel(2, 2), [0x00, 0xCC, 0x66, 255]);
+
+    // 1b. Wide nested sibling fanout inside a large expanded selector must stay bounded.
+    let mut fanout = String::from(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>.a{"##);
+    for _ in 0..10 {
+        fanout.push_str("&&{");
+    }
+    for _ in 0..5000 {
+        fanout.push_str("&{}");
+    }
+    for _ in 0..11 {
+        fanout.push('}');
+    }
+    fanout.push_str(r##"rect{fill:#112233}</style><rect class="a" width="4" height="4"/></svg>"##);
+    let start = std::time::Instant::now();
+    let fanout_img = decode_svg(fanout.as_bytes()).expect("nested fanout must stay bounded");
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "nested fanout took too long: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(fanout_img.get_pixel(2, 2), [0x11, 0x22, 0x33, 255]);
+
+    // 2. Invalid CSS declarations must NOT erase valid XML presentation attrs or earlier declarations.
+    let fallback_img = icon(
+        r##"<svg viewBox="0 0 30 10" width="30" height="10">
+            <style>
+                .bad-imp { stroke-width: bogus !important; fill: not-a-color !important; opacity: 10px !important; }
+            </style>
+            <!-- 0..10: invalid inline stroke-width must keep XML stroke-width="6" -->
+            <rect x="0" y="0" width="10" height="10" fill="none" stroke="#FF0000" stroke-width="6" style="stroke-width:bogus"/>
+            <!-- 10..20: invalid later inline declaration must keep earlier valid stroke-width:6 -->
+            <rect x="10" y="0" width="10" height="10" fill="none" stroke="#00FF00" style="stroke-width:6;stroke-width:bogus"/>
+            <!-- 20..30: invalid !important rule must keep valid XML fill, stroke-width, and opacity -->
+            <rect class="bad-imp" x="20" y="0" width="10" height="10" fill="#0000FF" stroke="#FFFF00" stroke-width="6" opacity="0.5"/>
+        </svg>"##,
+    );
+    // With stroke-width=6 centered on rect border (half-width=3), pixel (2, 5) is inside the stroke!
+    // If stroke-width fell back to default 1px, pixel (2, 5) would be transparent.
+    assert_eq!(fallback_img.get_pixel(2, 5), [0xFF, 0x00, 0x00, 255]);
+    assert_eq!(fallback_img.get_pixel(12, 5), [0x00, 0xFF, 0x00, 255]);
+    assert_eq!(fallback_img.get_pixel(25, 5), [0x00, 0x00, 0xFF, 128]);
+    assert_eq!(fallback_img.get_pixel(28, 5), [0xFF, 0xFF, 0x00, 128]);
+}
+
+#[test]
 fn standalone_svg_style_media_viewport_and_empty_char_data() {
     // 1. Both `@media` rules and `<style media="...">` use the requested decode viewport.
     let responsive = br##"<svg viewBox="0 0 10 10" width="10" height="10">

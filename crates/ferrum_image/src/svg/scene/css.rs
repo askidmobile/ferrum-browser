@@ -44,6 +44,125 @@ pub(super) fn is_protected_attr(prop: &str) -> bool {
     )
 }
 
+fn is_valid_svg_transform(value: &str) -> bool {
+    if value.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let mut rest = value.trim();
+    let mut seen = false;
+    while !rest.is_empty() {
+        let Some(open) = rest.find('(') else {
+            return false;
+        };
+        let name = rest[..open]
+            .trim()
+            .trim_start_matches(',')
+            .trim()
+            .to_ascii_lowercase();
+        let Some(close) = rest[open + 1..].find(')') else {
+            return false;
+        };
+        let args = parse_numbers(&rest[open + 1..open + 1 + close]);
+        let ok = match name.as_str() {
+            "translate" | "scale" | "rotate" | "skewx" | "skewy" => !args.is_empty(),
+            "matrix" => args.len() >= 6,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+        seen = true;
+        rest = rest[open + 1 + close + 1..].trim();
+    }
+    seen
+}
+
+/// Validates declaration values for supported SVG presentation properties before cascade
+/// selection so invalid declarations cannot erase valid XML attributes or earlier fallbacks.
+fn is_valid_css_value(property: &str, raw_value: &str) -> bool {
+    let value = raw_value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if value.eq_ignore_ascii_case("inherit") {
+        return true;
+    }
+    match property {
+        "fill" | "stroke" => {
+            value.eq_ignore_ascii_case("none")
+                || fragment(value).is_some()
+                || parse_svg_paint(value, [0, 0, 0, 255]).is_some()
+        }
+        "color" | "stop-color" => {
+            !value.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url("))
+                && parse_svg_paint(value, [0, 0, 0, 255]).is_some()
+        }
+        "fill-rule" | "clip-rule" => {
+            value.eq_ignore_ascii_case("evenodd") || value.eq_ignore_ascii_case("nonzero")
+        }
+        "stroke-width" => size(value, 100.0).is_some_and(|w| w >= 0.0),
+        "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" => {
+            let num = value.strip_suffix('%').unwrap_or(value).trim();
+            num.parse::<f32>().ok().is_some_and(|v| v.is_finite())
+        }
+        "font-size" => parse_svg_font_size(value, 16.0).is_some(),
+        "text-anchor" => {
+            value.eq_ignore_ascii_case("start")
+                || value.eq_ignore_ascii_case("middle")
+                || value.eq_ignore_ascii_case("end")
+        }
+        "dominant-baseline" | "alignment-baseline" => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "auto"
+                | "alphabetic"
+                | "baseline"
+                | "ideographic"
+                | "text-bottom"
+                | "text-after-edge"
+                | "middle"
+                | "central"
+                | "hanging"
+                | "text-top"
+                | "text-before-edge"
+                | "before-edge"
+                | "mathematical"
+        ),
+        "display" => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "none"
+                | "inline"
+                | "block"
+                | "inline-block"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "table"
+                | "table-row"
+                | "table-cell"
+                | "list-item"
+                | "contents"
+                | "flow-root"
+                | "run-in"
+        ),
+        "visibility" => {
+            value.eq_ignore_ascii_case("visible")
+                || value.eq_ignore_ascii_case("hidden")
+                || value.eq_ignore_ascii_case("collapse")
+        }
+        "clip-path" | "mask" => {
+            value.eq_ignore_ascii_case("none") || fragment(value).is_some()
+        }
+        "mask-type" => {
+            value.eq_ignore_ascii_case("luminance") || value.eq_ignore_ascii_case("alpha")
+        }
+        "transform" => is_valid_svg_transform(value),
+        "width" | "height" | "border-radius" => size(value, 100.0).is_some_and(|v| v >= 0.0),
+        "x" | "y" => size(value, 100.0).is_some(),
+        _ => true,
+    }
+}
+
 /// Reads the body of an open `<style>` element up to its matching `</style>` closing tag
 /// in strictly linear O(N) time, preserving `<![CDATA[...]]>` verbatim, skipping XML
 /// comments `<!--...-->`, and decoding XML entities in regular character data.
@@ -269,7 +388,7 @@ pub(super) fn apply_inline_only(attrs: &mut Attrs) {
     };
     let mut winners: HashMap<Cow<'_, str>, (CascadeKey, Cow<'_, str>)> = HashMap::new();
     for (idx, decl) in ferrum_css::parse_declarations(&inline).into_iter().enumerate() {
-        if is_protected_attr(&decl.property) {
+        if is_protected_attr(&decl.property) || !is_valid_css_value(&decl.property, &decl.value) {
             continue;
         }
         let key = CascadeKey {
@@ -396,7 +515,7 @@ pub(super) fn apply_stylesheets_and_inline(
             // declaration per property can ever win.
             let mut rule_winners: HashMap<String, (bool, usize, String)> = HashMap::new();
             for d in rule.declarations {
-                if is_protected_attr(&d.property) {
+                if is_protected_attr(&d.property) || !is_valid_css_value(&d.property, &d.value) {
                     continue;
                 }
                 let order = decl_order;
@@ -533,7 +652,9 @@ pub(super) fn apply_stylesheets_and_inline(
 
         if let Some(inline) = get_attr(&el.attrs, "style").filter(|s| s.len() <= 65536) {
             for (idx, decl) in ferrum_css::parse_declarations(inline).into_iter().enumerate() {
-                if is_protected_attr(&decl.property) {
+                if is_protected_attr(&decl.property)
+                    || !is_valid_css_value(&decl.property, &decl.value)
+                {
                     continue;
                 }
                 let key = CascadeKey {
