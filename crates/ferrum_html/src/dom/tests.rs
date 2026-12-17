@@ -92,3 +92,49 @@ fn large_arenas_grow_gradually_and_parser_templates_are_bounded() {
         assert_eq!(doc.get_attribute(node, "data-n"), Some(i.to_string()));
     }
 }
+
+#[test]
+fn bogus_comments_preserve_exact_child_order_in_templates_inner_html_and_subdocuments() {
+    let mut doc = parse_html(
+        "<!doctype html><body><template id=t><!--?lit$1$--><?lit$2$><div id=a><?lit$3$></div></template><div id=host></div></body>",
+    );
+    let tpl = doc.get_element_by_id("t").unwrap();
+    let content = doc.template_contents(tpl).unwrap();
+    let kids = doc.children(content);
+    assert_eq!(kids.len(), 3);
+    assert!(matches!(&doc.nodes[kids[0].0].kind, NodeKind::Comment(s) if s == "?lit$1$"));
+    assert!(matches!(&doc.nodes[kids[1].0].kind, NodeKind::Comment(s) if s == "?lit$2$"));
+    assert_eq!(doc.as_element(kids[2]).unwrap().tag_name, "div");
+    let inner = doc.children(kids[2]);
+    assert_eq!(inner.len(), 1);
+    assert!(matches!(&doc.nodes[inner[0].0].kind, NodeKind::Comment(s) if s == "?lit$3$"));
+
+    // Fragment parsing via template.innerHTML and normal element.innerHTML.
+    doc.set_inner_html(tpl, "<!--?lit$10$--><?lit$20$><span id=x></span><!foo bar>");
+    let tpl_kids = doc.children(content);
+    assert_eq!(tpl_kids.len(), 4);
+    assert!(matches!(&doc.nodes[tpl_kids[0].0].kind, NodeKind::Comment(s) if s == "?lit$10$"));
+    assert!(matches!(&doc.nodes[tpl_kids[1].0].kind, NodeKind::Comment(s) if s == "?lit$20$"));
+    assert_eq!(doc.as_element(tpl_kids[2]).unwrap().tag_name, "span");
+    assert!(matches!(&doc.nodes[tpl_kids[3].0].kind, NodeKind::Comment(s) if s == "foo bar"));
+
+    let host = doc.get_element_by_id("host").unwrap();
+    doc.set_inner_html(host, "<?lit$99$><b>ok</b>");
+    let host_kids = doc.children(host);
+    assert_eq!(host_kids.len(), 2);
+    assert!(matches!(&doc.nodes[host_kids[0].0].kind, NodeKind::Comment(s) if s == "?lit$99$"));
+    assert_eq!(doc.as_element(host_kids[1]).unwrap().tag_name, "b");
+
+    // DOMParser inert subdocument path.
+    let sub = crate::parser::parse_inert_subdocument(
+        &mut doc,
+        "<!doctype html><body><!--?lit$1$--><?lit$2$><div id=a></div><!bar></body>",
+    );
+    let sub_body = doc.get_elements_by_tag_name(sub, "body")[0];
+    let sub_kids = doc.children(sub_body);
+    assert_eq!(sub_kids.len(), 4);
+    assert!(matches!(&doc.nodes[sub_kids[0].0].kind, NodeKind::Comment(s) if s == "?lit$1$"));
+    assert!(matches!(&doc.nodes[sub_kids[1].0].kind, NodeKind::Comment(s) if s == "?lit$2$"));
+    assert_eq!(doc.as_element(sub_kids[2]).unwrap().tag_name, "div");
+    assert!(matches!(&doc.nodes[sub_kids[3].0].kind, NodeKind::Comment(s) if s == "bar"));
+}

@@ -577,3 +577,83 @@ fn deferred_import_is_shared_and_evaluates_on_first_ordinary_read() {
     );
     worker.join().unwrap();
 }
+
+#[test]
+fn import_map_scopes_prefixes_fallback_invalid_entries_and_null_blocking() {
+    let (url, worker) = site(10, |path| match path {
+        "/" => {
+            r#"<!doctype html>
+            <script>window.out = [];</script>
+            <script type="importmap">{
+                "imports": {
+                    "lit": "/node_modules/lit/index.js",
+                    "shared": "/shared/top.js",
+                    "blocked-in-scope": "/shared/top.js",
+                    "bad-prefix/": "/missing-slash",
+                    "bad-num": 42
+                },
+                "scopes": {
+                    "http://[invalid": { "ignored": "/never.js" },
+                    "/node_modules/lit/": {
+                        "@lit/reactive-element": "/node_modules/@lit/reactive-element/reactive-element.js",
+                        "lit-html/": "/node_modules/lit-html/",
+                        "lit-html/directives/": "/node_modules/lit-html-custom-directives/",
+                        "blocked-in-scope": null
+                    },
+                    "/node_modules/lit/sub/": {
+                        "lit-html/": "/node_modules/lit-html-sub/"
+                    }
+                }
+            }</script>
+            <script type="module" src="/views/wpt-app.js"></script>"#
+        }
+        "/views/wpt-app.js" => {
+            r#"
+            import { summary } from 'lit';
+            import { tag as topTag } from 'shared';
+            import { tag as subTag } from '/node_modules/lit/sub/entry.js';
+            window.out.push(summary, topTag, subTag);
+            try { await import('bad-prefix/x.js'); window.out.push('unexpected'); }
+            catch (e) { window.out.push(e.name); }
+            try { await import('@lit/reactive-element'); window.out.push('unexpected'); }
+            catch (e) { window.out.push(e.name); }
+            "#
+        }
+        "/node_modules/lit/index.js" => {
+            r#"
+            import { reactive } from '@lit/reactive-element';
+            import { html } from 'lit-html/lit-html.js';
+            import { customDir } from 'lit-html/directives/if-defined.js';
+            import { tag as fallbackTag } from 'shared';
+            let blockedErr = 'none';
+            try { await import('blocked-in-scope'); }
+            catch (e) { blockedErr = e.name; }
+            export const summary = [reactive, html, customDir, fallbackTag, blockedErr].join(':');
+            "#
+        }
+        "/node_modules/@lit/reactive-element/reactive-element.js" => {
+            r#"export const reactive = 're';"#
+        }
+        "/node_modules/lit-html/lit-html.js" => r#"export const html = 'lh';"#,
+        "/node_modules/lit-html-custom-directives/if-defined.js" => {
+            r#"export const customDir = 'dir';"#
+        }
+        "/node_modules/lit/sub/entry.js" => {
+            r#"
+            import { subHtml } from 'lit-html/core.js';
+            import { reactive } from '@lit/reactive-element';
+            export const tag = subHtml + '+' + reactive;
+            "#
+        }
+        "/node_modules/lit-html-sub/core.js" => r#"export const subHtml = 'sub';"#,
+        "/shared/top.js" => r#"export const tag = 'top';"#,
+        _ => panic!("unexpected path {path}"),
+    });
+    let mut page = Page::open(&url);
+    assert!(page.errors().is_empty(), "{:?}", page.errors());
+    assert_eq!(
+        page.eval("out.join('|')"),
+        "re:lh:dir:top:TypeError|top|sub+re|TypeError|TypeError"
+    );
+    worker.join().unwrap();
+}

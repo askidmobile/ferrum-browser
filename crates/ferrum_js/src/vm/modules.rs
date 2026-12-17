@@ -73,6 +73,135 @@ enum Target {
     Script(NodeId),
     Promise(ObjId, Phase),
 }
+type SpecifierMap = Vec<(String, Option<Url>)>;
+
+#[derive(Default)]
+struct ImportMap {
+    imports: SpecifierMap,
+    scopes: Vec<(String, SpecifierMap)>,
+}
+
+fn cmp_import_map_keys_desc(a: &str, b: &str) -> std::cmp::Ordering {
+    b.encode_utf16()
+        .count()
+        .cmp(&a.encode_utf16().count())
+        .then_with(|| b.encode_utf16().cmp(a.encode_utf16()))
+}
+
+fn is_special_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
+}
+
+/// WHATWG HTML §8.1.6.4 "resolve a URL-like module specifier".
+fn resolve_url_like_specifier(specifier: &str, base_url: &Url) -> Option<Url> {
+    if specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../") {
+        return base_url.join(specifier).ok();
+    }
+    Url::parse(specifier).ok()
+}
+
+/// WHATWG HTML §8.1.6.4 "normalize a specifier key".
+fn normalize_specifier_key(specifier_key: &str, base_url: &Url) -> Option<String> {
+    if specifier_key.is_empty() {
+        return None;
+    }
+    if let Some(url) = resolve_url_like_specifier(specifier_key, base_url) {
+        return Some(url.to_string());
+    }
+    Some(specifier_key.to_owned())
+}
+
+fn json_prop_key(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.starts_with("\0u")
+        && let JsVal::Str(s) = symbols::key(raw)
+    {
+        std::borrow::Cow::Owned(s.as_ref().to_owned())
+    } else {
+        std::borrow::Cow::Borrowed(symbols::ordinary(raw))
+    }
+}
+
+fn merge_specifier_map(existing: &mut SpecifierMap, incoming: SpecifierMap) {
+    if existing.is_empty() {
+        *existing = incoming;
+        return;
+    }
+    let known: HashSet<String> = existing.iter().map(|(k, _)| k.clone()).collect();
+    let mut changed = false;
+    for (key, url) in incoming {
+        if !known.contains(&key) {
+            existing.push((key, url));
+            changed = true;
+        }
+    }
+    if changed {
+        existing.sort_by(|(a, _), (b, _)| cmp_import_map_keys_desc(a, b));
+    }
+}
+
+/// WHATWG HTML §8.1.6.4 "resolve an imports match".
+fn resolve_imports_match(
+    normalized_specifier: &str,
+    as_url: Option<&Url>,
+    specifier_map: &SpecifierMap,
+) -> Result<Option<Url>, String> {
+    let allow_prefix = as_url.is_none_or(|u| is_special_scheme(&u.scheme));
+    for (specifier_key, resolution_result) in specifier_map {
+        if specifier_key == normalized_specifier {
+            return match resolution_result {
+                Some(url) => Ok(Some(url.clone())),
+                None => Err(format!(
+                    "Resolution of specifier {specifier_key:?} was blocked by a null entry"
+                )),
+            };
+        }
+        if specifier_key.ends_with('/')
+            && normalized_specifier.starts_with(specifier_key.as_str())
+            && allow_prefix
+        {
+            let Some(resolution_url) = resolution_result else {
+                return Err(format!(
+                    "Resolution of specifier {specifier_key:?} was blocked by a null entry"
+                ));
+            };
+            let after_prefix = &normalized_specifier[specifier_key.len()..];
+            let resolved = resolution_url.join(after_prefix).map_err(|_| {
+                format!(
+                    "Resolution of specifier {normalized_specifier:?} failed relative to import map address"
+                )
+            })?;
+            if !resolved.to_string().starts_with(&resolution_url.to_string()) {
+                return Err(format!(
+                    "Module specifier {normalized_specifier:?} backtracks above its import map prefix {specifier_key:?}"
+                ));
+            }
+            return Ok(Some(resolved));
+        }
+    }
+    Ok(None)
+}
+
+impl ImportMap {
+    fn merge(&mut self, incoming: ImportMap) {
+        merge_specifier_map(&mut self.imports, incoming.imports);
+        let mut scopes_added = false;
+        for (scope_prefix, scope_imports) in incoming.scopes {
+            if let Some((_, existing_scope)) =
+                self.scopes.iter_mut().find(|(p, _)| p == &scope_prefix)
+            {
+                merge_specifier_map(existing_scope, scope_imports);
+            } else {
+                self.scopes.push((scope_prefix, scope_imports));
+                scopes_added = true;
+            }
+        }
+        if scopes_added {
+            self.scopes
+                .sort_by(|(a, _), (b, _)| cmp_import_map_keys_desc(a, b));
+        }
+    }
+}
+
 type Finished = (usize, Transfer, Result<HttpResponse, String>);
 pub(super) struct ModuleMap {
     by_url: HashMap<(String, ModuleType), usize>,
@@ -81,7 +210,7 @@ pub(super) struct ModuleMap {
     entries: Vec<Entry>,
     aliases: HashMap<EnvId, HashMap<String, Binding>>,
     namespaces: HashMap<ObjId, HashMap<String, Binding>>,
-    import_map: HashMap<String, Url>,
+    import_map: ImportMap,
     deferred: HashMap<NodeId, usize>,
     jobs: VecDeque<(Target, usize)>,
     queue: VecDeque<usize>,
@@ -101,7 +230,7 @@ impl Default for ModuleMap {
             entries: Vec::new(),
             aliases: HashMap::new(),
             namespaces: HashMap::new(),
-            import_map: HashMap::new(),
+            import_map: ImportMap::default(),
             deferred: HashMap::new(),
             jobs: VecDeque::new(),
             queue: VecDeque::new(),
@@ -149,27 +278,35 @@ impl ModuleMap {
             || !self.deferred.is_empty()
     }
     fn resolve(&self, base: &Url, spec: &str) -> Result<Url, String> {
-        if let Some(x) = self.import_map.get(spec) {
-            return Ok(x.clone());
-        }
-        if let Some((k, url)) = self
-            .import_map
-            .iter()
-            .filter(|(k, _)| k.ends_with('/') && spec.starts_with(k.as_str()))
-            .max_by_key(|(k, _)| k.len())
-        {
-            let resolved = url.join(&spec[k.len()..])?;
-            if resolved.to_string().starts_with(&url.to_string()) {
+        let base_url_str = base.to_string();
+        let as_url = resolve_url_like_specifier(spec, base);
+        let normalized_specifier = as_url
+            .as_ref()
+            .map(Url::to_string)
+            .unwrap_or_else(|| spec.to_owned());
+
+        for (scope_prefix, scope_imports) in &self.import_map.scopes {
+            if (scope_prefix == &base_url_str
+                || (scope_prefix.ends_with('/') && base_url_str.starts_with(scope_prefix.as_str())))
+                && let Some(resolved) =
+                    resolve_imports_match(&normalized_specifier, as_url.as_ref(), scope_imports)?
+            {
                 return Ok(resolved);
             }
-            return Err("Module specifier escapes its import map prefix".into());
         }
-        if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
-            return base.join(spec);
+
+        if let Some(resolved) = resolve_imports_match(
+            &normalized_specifier,
+            as_url.as_ref(),
+            &self.import_map.imports,
+        )? {
+            return Ok(resolved);
         }
-        if spec.contains(':') {
-            return Url::parse(spec);
+
+        if let Some(url) = as_url {
+            return Ok(url);
         }
+
         Err(format!("Unresolved bare module specifier {spec:?}"))
     }
     fn allocate(&mut self, url: Url, options: Options, inline: bool) -> Result<usize, String> {
@@ -312,26 +449,99 @@ impl JsRuntime {
         let b = self.modules.namespaces.get(&id)?.get(key)?.clone();
         Some(self.binding_value(b))
     }
-    pub fn register_import_map(&mut self, source: &str) {
-        if let Ok(obj) = json_parse_str(self, source)
-            && let Ok(JsVal::Object(map)) = self.get_prop(&obj, "imports")
-        {
-            for (k, v) in &self.heap[map.0].props {
-                if let JsVal::Str(path) = &v.value
-                    && (path.starts_with("./")
-                        || path.starts_with("../")
-                        || path.starts_with('/')
-                        || path.contains(':'))
-                    && let Ok(url) = self.document_base_url.join(path)
-                    && (!k.ends_with('/') || url.path.ends_with('/'))
-                {
-                    self.modules
-                        .import_map
-                        .entry(k.as_ref().to_owned())
-                        .or_insert(url);
-                }
-            }
+    fn is_json_object(&self, val: &JsVal) -> Option<ObjId> {
+        let JsVal::Object(id) = *val else {
+            return None;
+        };
+        matches!(self.heap[id.0].kind, ObjectKind::Ordinary).then_some(id)
+    }
+
+    fn normalize_specifier_map(&self, map_id: ObjId, base_url: &Url) -> SpecifierMap {
+        let mut normalized: HashMap<String, Option<Url>> = HashMap::new();
+        for (raw_key, slot) in &self.heap[map_id.0].props {
+            let key = json_prop_key(raw_key.as_ref());
+            let Some(normalized_key) = normalize_specifier_key(&key, base_url) else {
+                continue;
+            };
+            let resolved = match &slot.value {
+                JsVal::Str(path) => match resolve_url_like_specifier(path.as_ref(), base_url) {
+                    Some(url) if !normalized_key.ends_with('/') || url.to_string().ends_with('/') => {
+                        Some(url)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            normalized.insert(normalized_key, resolved);
         }
+        let mut sorted: SpecifierMap = normalized.into_iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| cmp_import_map_keys_desc(a, b));
+        sorted
+    }
+
+    fn normalize_scopes(
+        &self,
+        scopes_id: ObjId,
+        base_url: &Url,
+    ) -> Result<Vec<(String, SpecifierMap)>, ()> {
+        let mut normalized: HashMap<String, SpecifierMap> = HashMap::new();
+        for (raw_prefix, slot) in &self.heap[scopes_id.0].props {
+            let Some(potential_map) = self.is_json_object(&slot.value) else {
+                return Err(());
+            };
+            let prefix_key = json_prop_key(raw_prefix.as_ref());
+            let Ok(prefix_url) = base_url.join(&prefix_key) else {
+                continue;
+            };
+            let specifier_map = self.normalize_specifier_map(potential_map, base_url);
+            normalized.insert(prefix_url.to_string(), specifier_map);
+        }
+        let mut sorted: Vec<(String, SpecifierMap)> = normalized.into_iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| cmp_import_map_keys_desc(a, b));
+        Ok(sorted)
+    }
+
+    pub fn register_import_map(&mut self, source: &str) {
+        let Ok(parsed) = json_parse_str(self, source) else {
+            return;
+        };
+        let Some(root_id) = self.is_json_object(&parsed) else {
+            return;
+        };
+        let base_url = self.document_base_url.clone();
+        let imports_val = self.heap[root_id.0]
+            .props
+            .get("imports")
+            .map(|s| s.value.clone());
+        let scopes_val = self.heap[root_id.0]
+            .props
+            .get("scopes")
+            .map(|s| s.value.clone());
+
+        let imports = if let Some(val) = imports_val {
+            let Some(map_id) = self.is_json_object(&val) else {
+                return;
+            };
+            self.normalize_specifier_map(map_id, &base_url)
+        } else {
+            Vec::new()
+        };
+
+        let scopes = if let Some(val) = scopes_val {
+            let Some(scopes_id) = self.is_json_object(&val) else {
+                return;
+            };
+            let Ok(normalized_scopes) = self.normalize_scopes(scopes_id, &base_url) else {
+                return;
+            };
+            normalized_scopes
+        } else {
+            Vec::new()
+        };
+
+        self.modules
+            .import_map
+            .merge(ImportMap { imports, scopes });
     }
     fn parse_module(&mut self, id: usize, text: &str) -> Result<(), JsVal> {
         self.module_bytes(text.len())?;
@@ -779,4 +989,310 @@ fn import_phase(
         Err(e) => rt.settle_promise(promise, e, true),
     }
     Ok(JsVal::Object(promise))
+}
+
+#[cfg(test)]
+mod import_map_tests {
+    use super::*;
+
+    fn runtime(base: &str) -> JsRuntime {
+        JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html><body></body>"),
+            Url::parse(base).unwrap(),
+            ferrum_net::HttpClient::new(),
+        )
+    }
+
+    fn resolve_str(rt: &JsRuntime, referrer: &str, spec: &str) -> Result<String, String> {
+        let base = Url::parse(referrer).unwrap();
+        rt.modules.resolve(&base, spec).map(|u| u.to_string())
+    }
+
+    #[test]
+    fn import_map_wpt_fyi_lit_scopes_and_prefixes() {
+        let mut rt = runtime("https://wpt.fyi/results/");
+        rt.register_import_map(
+            r#"{
+                "imports": {
+                    "lit": "/node_modules/lit/index.js"
+                },
+                "scopes": {
+                    "/node_modules/lit/": {
+                        "@lit/reactive-element": "/node_modules/@lit/reactive-element/reactive-element.js",
+                        "lit-element/": "/node_modules/lit-element/",
+                        "lit-html": "/node_modules/lit-html/lit-html.js",
+                        "lit-html/": "/node_modules/lit-html/"
+                    }
+                }
+            }"#,
+        );
+
+        assert_eq!(
+            resolve_str(&rt, "https://wpt.fyi/views/wpt-app.js", "lit").unwrap(),
+            "https://wpt.fyi/node_modules/lit/index.js"
+        );
+        assert!(
+            resolve_str(
+                &rt,
+                "https://wpt.fyi/views/wpt-app.js",
+                "@lit/reactive-element"
+            )
+            .is_err()
+        );
+
+        let lit = "https://wpt.fyi/node_modules/lit/index.js";
+        assert_eq!(
+            resolve_str(&rt, lit, "@lit/reactive-element").unwrap(),
+            "https://wpt.fyi/node_modules/@lit/reactive-element/reactive-element.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lit, "lit-html").unwrap(),
+            "https://wpt.fyi/node_modules/lit-html/lit-html.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lit, "lit-html/directive.js").unwrap(),
+            "https://wpt.fyi/node_modules/lit-html/directive.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lit, "lit-element/lit-element.js").unwrap(),
+            "https://wpt.fyi/node_modules/lit-element/lit-element.js"
+        );
+        // Fallback from matching scope to top-level "imports".
+        assert_eq!(
+            resolve_str(&rt, lit, "lit").unwrap(),
+            "https://wpt.fyi/node_modules/lit/index.js"
+        );
+        // Backtracking above prefix must be rejected.
+        assert!(resolve_str(&rt, lit, "lit-html/../secret.js").is_err());
+    }
+
+    #[test]
+    fn import_map_overlapping_scopes_nested_prefixes_and_relative_keys() {
+        let mut rt = runtime("https://example.com/app/index.html");
+        rt.register_import_map(
+            r#"{
+                "imports": {
+                    "pkg": "/top/pkg.js",
+                    "pkg/": "/top/pkg/",
+                    "pkg/sub/": "/top/sub/",
+                    "pkg/sub/exact.js": "/top/exact.js",
+                    "shared": "/top/shared.js"
+                },
+                "scopes": {
+                    "/app/": {
+                        "pkg": "/app-scope/pkg.js",
+                        "outer": "/app-scope/outer.js"
+                    },
+                    "./nested/": {
+                        "pkg": "/nested-scope/pkg.js",
+                        "pkg/": "/nested-scope/pkg/",
+                        "pkg/sub/": "/nested-scope/sub/"
+                    },
+                    "nested/exact.js": {
+                        "pkg": "/exact-scope/pkg.js"
+                    }
+                }
+            }"#,
+        );
+
+        let exact = "https://example.com/app/nested/exact.js";
+        let sibling = "https://example.com/app/nested/exact.js.map";
+        let app_mod = "https://example.com/app/main.js";
+        let root_mod = "https://example.com/other.js";
+
+        // Exact scope URL matches exact referrer, NOT sibling with shared prefix.
+        assert_eq!(
+            resolve_str(&rt, exact, "pkg").unwrap(),
+            "https://example.com/exact-scope/pkg.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, sibling, "pkg").unwrap(),
+            "https://example.com/nested-scope/pkg.js"
+        );
+        // Unmatched key in inner scope falls through to next matching outer scope, then imports.
+        assert_eq!(
+            resolve_str(&rt, exact, "outer").unwrap(),
+            "https://example.com/app-scope/outer.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, exact, "shared").unwrap(),
+            "https://example.com/top/shared.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, app_mod, "pkg").unwrap(),
+            "https://example.com/app-scope/pkg.js"
+        );
+
+        // Longest prefix wins inside nested scope and top-level imports.
+        assert_eq!(
+            resolve_str(&rt, sibling, "pkg/sub/a.js").unwrap(),
+            "https://example.com/nested-scope/sub/a.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, sibling, "pkg/other.js").unwrap(),
+            "https://example.com/nested-scope/pkg/other.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root_mod, "pkg/sub/exact.js").unwrap(),
+            "https://example.com/top/exact.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root_mod, "pkg/sub/file.js").unwrap(),
+            "https://example.com/top/sub/file.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root_mod, "pkg/file.js").unwrap(),
+            "https://example.com/top/pkg/file.js"
+        );
+    }
+
+    #[test]
+    fn import_map_invalid_entries_ignored_and_null_blocks_resolution() {
+        let mut rt = runtime("https://example.com/dir/page.html");
+        rt.register_import_map(
+            r#"{
+                "imports": {
+                    "": "/ignored.js",
+                    "good": "/good.js",
+                    "bad-slash/": "/no-trailing-slash",
+                    "bad-query/": "/dir/?q=1",
+                    "bad-bare": "bare-address",
+                    "bad-type": 123,
+                    "blocked-top": null,
+                    "fallback": "/top-fallback.js",
+                    "prefix/": "/top-prefix/",
+                    "/direct.js": null
+                },
+                "scopes": {
+                    "http://[invalid": {
+                        "x": "/x.js"
+                    },
+                    "/scoped/": {
+                        "fallback": null,
+                        "prefix/": null,
+                        "ok": "/scoped-ok.js"
+                    }
+                }
+            }"#,
+        );
+
+        let root = "https://example.com/app.js";
+        let scoped = "https://example.com/scoped/mod.js";
+
+        // Valid entries still resolve despite invalid sibling entries/scopes.
+        assert_eq!(
+            resolve_str(&rt, root, "good").unwrap(),
+            "https://example.com/good.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, scoped, "ok").unwrap(),
+            "https://example.com/scoped-ok.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root, "fallback").unwrap(),
+            "https://example.com/top-fallback.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root, "prefix/a.js").unwrap(),
+            "https://example.com/top-prefix/a.js"
+        );
+
+        // Invalid entries do not resolve.
+        assert!(resolve_str(&rt, root, "bad-slash/x.js").is_err());
+        assert!(resolve_str(&rt, root, "bad-query/x.js").is_err());
+        assert!(resolve_str(&rt, root, "bad-bare").is_err());
+        assert!(resolve_str(&rt, root, "bad-type").is_err());
+        assert!(resolve_str(&rt, root, "blocked-top").is_err());
+
+        // Null entries block fallback to outer scopes, top-level imports, and URL-like fallbacks.
+        assert!(resolve_str(&rt, scoped, "fallback").is_err());
+        assert!(resolve_str(&rt, scoped, "prefix/a.js").is_err());
+        assert!(resolve_str(&rt, root, "/direct.js").is_err());
+        assert!(resolve_str(&rt, scoped, "../direct.js").is_err());
+
+        // Malformed whole maps are rejected atomically without disturbing existing mappings.
+        rt.register_import_map("not json");
+        rt.register_import_map("[]");
+        rt.register_import_map(r#"{"imports":"bad","scopes":{"/s/":{"k":"/k.js"}}}"#);
+        rt.register_import_map(r#"{"imports":{"never":"/never.js"},"scopes":{"/s/":"bad"}}"#);
+        assert!(resolve_str(&rt, root, "never").is_err());
+        assert_eq!(
+            resolve_str(&rt, root, "good").unwrap(),
+            "https://example.com/good.js"
+        );
+    }
+
+    #[test]
+    fn import_map_multiple_maps_merge_and_remap_url_like_specifiers() {
+        let mut rt = runtime("https://example.com/base/page.html");
+        rt.eval_script(
+            "Object.prototype.imports = { polluted: '/evil.js' };\
+             Object.prototype.scopes = { '/': { polluted: '/evil.js' } };",
+        )
+        .unwrap();
+
+        rt.register_import_map(
+            r#"{
+                "imports": {
+                    "first": "/v1.js",
+                    "blocked": null,
+                    "/legacy/mod.js": "/modern/mod.js"
+                },
+                "scopes": {
+                    "/lib/": {
+                        "dep": "/lib-v1.js"
+                    }
+                }
+            }"#,
+        );
+        rt.register_import_map(
+            r#"{
+                "imports": {
+                    "first": "/v2.js",
+                    "blocked": "/unblock.js",
+                    "second": "/second.js"
+                },
+                "scopes": {
+                    "/lib/": {
+                        "dep": "/lib-v2.js",
+                        "extra": "/lib-extra.js"
+                    },
+                    "/lib/sub/": {
+                        "dep": "/lib-sub.js"
+                    }
+                }
+            }"#,
+        );
+
+        let root = "https://example.com/base/app.js";
+        let lib = "https://example.com/lib/a.js";
+        let lib_sub = "https://example.com/lib/sub/a.js";
+
+        assert!(resolve_str(&rt, root, "polluted").is_err());
+        assert_eq!(
+            resolve_str(&rt, root, "first").unwrap(),
+            "https://example.com/v1.js"
+        );
+        assert!(resolve_str(&rt, root, "blocked").is_err());
+        assert_eq!(
+            resolve_str(&rt, root, "second").unwrap(),
+            "https://example.com/second.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, root, "../legacy/mod.js").unwrap(),
+            "https://example.com/modern/mod.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lib, "dep").unwrap(),
+            "https://example.com/lib-v1.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lib, "extra").unwrap(),
+            "https://example.com/lib-extra.js"
+        );
+        assert_eq!(
+            resolve_str(&rt, lib_sub, "dep").unwrap(),
+            "https://example.com/lib-sub.js"
+        );
+    }
 }
