@@ -6,7 +6,17 @@ mod table;
 use super::*;
 use keys::Order;
 use locales::identity;
+use std::cell::RefCell;
 use table::Layer;
+
+struct DefaultCollatorCache {
+    languages: Vec<String>,
+    collator: Collator,
+}
+
+thread_local! {
+    static DEFAULT_COLLATOR: RefCell<Option<DefaultCollatorCache>> = const { RefCell::new(None) };
+}
 
 pub(super) struct Collator {
     settings: Settings,
@@ -162,6 +172,28 @@ impl Collator {
             .map_err(|s| rt.throw_str(format!("RangeError: {s}")))?;
         Ok(JsVal::Number(order as i32 as f64))
     }
+    fn compare_default(
+        rt: &mut JsRuntime,
+        a: &crate::value::JsString,
+        b: &crate::value::JsString,
+    ) -> Value {
+        let order = DEFAULT_COLLATOR.with(|slot| -> Result<Result<std::cmp::Ordering, &'static str>, JsVal> {
+            if let Some(entry) = slot.borrow().as_ref()
+                && entry.languages.as_slice() == rt.languages.as_slice()
+            {
+                return Ok(entry.collator.order.compare(a, b));
+            }
+            let collator = Collator::create(rt, &[])?;
+            let order = collator.order.compare(a, b);
+            *slot.borrow_mut() = Some(DefaultCollatorCache {
+                languages: rt.languages.clone(),
+                collator,
+            });
+            Ok(order)
+        })?;
+        let ord = order.map_err(|s| rt.throw_str(format!("RangeError: {s}")))?;
+        Ok(JsVal::Number(ord as i32 as f64))
+    }
 }
 fn compare(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> Value {
     let service = instance(rt, &t)?;
@@ -205,8 +237,14 @@ pub(super) fn install(rt: &mut JsRuntime, intl: ObjId) {
         }
         let x = rt.checked_text(&t)?;
         let y = rt.checked_text(args.first().unwrap_or(&JsVal::Undefined))?;
-        let c = Collator::create(rt, args.get(1..).unwrap_or_default())?;
-        c.compare(rt, &x, &y)
+        let use_default = args.get(1).is_none_or(|v| matches!(v, JsVal::Undefined))
+            && args.get(2).is_none_or(|v| matches!(v, JsVal::Undefined));
+        if use_default {
+            Collator::compare_default(rt, &x, &y)
+        } else {
+            let c = Collator::create(rt, args.get(1..).unwrap_or_default())?;
+            c.compare(rt, &x, &y)
+        }
     });
     method(rt, sp, "toLocaleUpperCase", 0, |rt, t, args| {
         casing::convert(rt, t, args, true)
@@ -214,4 +252,158 @@ pub(super) fn install(rt: &mut JsRuntime, intl: ObjId) {
     method(rt, sp, "toLocaleLowerCase", 0, |rt, t, args| {
         casing::convert(rt, t, args, false)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::JsRuntime;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+    use std::time::Instant;
+
+    fn test_runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body></body>"),
+            Url::parse("https://collation.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval_str(rt: &mut JsRuntime, code: &str) -> String {
+        let val = rt
+            .eval_script(code)
+            .unwrap_or_else(|e| panic!("JS error: {e}\ncode: {code}"));
+        rt.val_to_string(&val)
+    }
+
+    #[test]
+    fn default_locale_compare_matches_collator_and_tracks_locale_changes() {
+        let mut rt = test_runtime();
+        let corpus_check = r#"
+            (function() {
+                const col = new Intl.Collator();
+                const samples = [
+                    "", "a", "A", "b", "z", "ä", "ö", "å", "é", "e\u0301",
+                    "ё", "е\u0308", "a2", "a10", "-a", "/css/a.html", "/css/b.html",
+                    "undefined", "\uD800", "\uD800a", "Ω", "α"
+                ];
+                for (let i = 0; i < samples.length; i++) {
+                    for (let j = 0; j < samples.length; j++) {
+                        const a = samples[i];
+                        const b = samples[j];
+                        const want = col.compare(a, b);
+                        if (a.localeCompare(b) !== want) return "mismatch1:" + i + ":" + j;
+                        if (a.localeCompare(b, undefined) !== want) return "mismatch2:" + i + ":" + j;
+                        if (a.localeCompare(b, undefined, undefined) !== want) return "mismatch3:" + i + ":" + j;
+                    }
+                }
+                return "ok";
+            })()
+        "#;
+
+        for langs in [
+            vec!["en-US".into(), "en".into()],
+            vec!["sv-SE".into(), "sv".into()],
+            vec!["de-DE".into(), "de".into()],
+            vec!["ru-RU".into(), "ru".into()],
+            vec!["th-TH".into(), "th".into()],
+            vec!["en-US".into()],
+        ] {
+            rt.set_languages(langs.clone());
+            assert_eq!(eval_str(&mut rt, corpus_check), "ok", "langs={langs:?}");
+        }
+
+        // Verify cache invalidates cleanly across locales with distinct collation rules.
+        rt.set_languages(vec!["en-US".into()]);
+        assert_eq!(eval_str(&mut rt, "'ä'.localeCompare('z')"), "-1");
+        assert_eq!(eval_str(&mut rt, "'-a'.localeCompare('a')"), "-1");
+
+        rt.set_languages(vec!["sv-SE".into()]);
+        assert_eq!(eval_str(&mut rt, "'ä'.localeCompare('z')"), "1");
+
+        rt.set_languages(vec!["th-TH".into()]);
+        assert_eq!(eval_str(&mut rt, "'-a'.localeCompare('a')"), "0");
+
+        // Non-default locales/options, coercion order, and error checks remain strict.
+        rt.set_languages(vec!["en-US".into()]);
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const log = [];
+                const r = String.prototype.localeCompare.call(
+                    { toString() { log.push("this"); return "a"; } },
+                    { toString() { log.push("that"); return "b"; } }
+                );
+                const errs = [];
+                for (const fn of [
+                    () => String.prototype.localeCompare.call(null, "a"),
+                    () => String.prototype.localeCompare.call(undefined, "a"),
+                    () => String.prototype.localeCompare.call(Symbol(), "a"),
+                    () => "a".localeCompare(Symbol()),
+                    () => "a".localeCompare("b", null),
+                    () => "a".localeCompare("b", undefined, null),
+                    () => "a".localeCompare("b", "bad--tag"),
+                    () => "a".localeCompare("b", undefined, { sensitivity: "bogus" })
+                ]) {
+                    try { fn(); errs.push("none"); } catch (e) { errs.push(e.name); }
+                }
+                [
+                    r,
+                    log.join(","),
+                    "undefined".localeCompare(),
+                    "ä".localeCompare("z", "sv"),
+                    "a2".localeCompare("a10", undefined, { numeric: true }),
+                    "a".localeCompare("A", undefined, { sensitivity: "base" }),
+                    errs.join(",")
+                ].join("|")
+                "#
+            ),
+            "-1|this,that|0|1|-1|0|TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,RangeError,RangeError"
+        );
+    }
+
+    #[test]
+    fn default_locale_compare_handles_50k_comparisons_quickly() {
+        let mut rt = test_runtime();
+        let start = Instant::now();
+        let out = eval_str(
+            &mut rt,
+            r#"
+            const paths = [];
+            for (let i = 0; i < 4000; i++) {
+                paths.push("/css/css-grid/sub-" + (i % 97) + "/test-" + ((i * 7919) % 4000) + ".html");
+            }
+            let comparisons = 0;
+            paths.sort((a, b) => {
+                comparisons++;
+                return a.localeCompare(b);
+            });
+            let extra = 0;
+            const target = 55000;
+            for (let i = 0; comparisons + extra < target; i++) {
+                const idx = i % (paths.length - 1);
+                if (paths[idx].localeCompare(paths[idx + 1]) > 0) {
+                    throw new Error("unsorted at " + idx);
+                }
+                extra++;
+            }
+            const col = new Intl.Collator();
+            let sortedOk = true;
+            for (let i = 0; i < paths.length - 1; i++) {
+                if (col.compare(paths[i], paths[i + 1]) > 0) {
+                    sortedOk = false;
+                    break;
+                }
+            }
+            [sortedOk, comparisons + extra >= 50000].join("|")
+            "#,
+        );
+        let elapsed = start.elapsed();
+        assert_eq!(out, "true|true", "elapsed={elapsed:?}");
+        assert!(
+            elapsed.as_secs() < 30,
+            "50k+ default localeCompare calls took too long: {elapsed:?}"
+        );
+    }
 }

@@ -192,19 +192,130 @@ pub fn strip_css_comments(input: &str) -> String {
     out
 }
 
+const MAX_SINGLE_SELECTOR_BYTES: usize = 65_536;
+const MAX_MEDIA_CONDITION_BYTES: usize = 4096;
+const DEFAULT_MAX_STYLESHEET_RULES: usize = 65_536;
+const DEFAULT_MAX_MATERIALIZED_BYTES: usize = 32 * 1024 * 1024;
+
+struct ParseBudget {
+    nesting_bytes: usize,
+    rules_remaining: usize,
+    materialized_bytes: usize,
+}
+
+fn pseudo_class_bytes(ps: &crate::selector::PseudoClass) -> usize {
+    use crate::selector::PseudoClass;
+    let base = std::mem::size_of::<PseudoClass>();
+    let extra = match ps {
+        PseudoClass::Lang(s) | PseudoClass::Unknown(s) => s.len().saturating_add(24),
+        PseudoClass::Part(parts) => parts.iter().fold(0usize, |acc, p| {
+            acc.saturating_add(std::mem::size_of::<String>())
+                .saturating_add(p.len())
+                .saturating_add(24)
+        }),
+        PseudoClass::Not(list)
+        | PseudoClass::Is(list)
+        | PseudoClass::Where(list)
+        | PseudoClass::Host(list)
+        | PseudoClass::HostContext(list)
+        | PseudoClass::Slotted(list) => selector_list_bytes(list),
+        PseudoClass::Has(list) => list.iter().fold(0usize, |acc, r| {
+            acc.saturating_add(std::mem::size_of::<crate::selector::RelativeSelector>())
+                .saturating_add(complex_selector_bytes(&r.selector))
+        }),
+        _ => 0,
+    };
+    base.saturating_add(extra)
+}
+
+fn complex_selector_bytes(sel: &ComplexSelector) -> usize {
+    use crate::selector::{AttrMatcher, Combinator, CompoundSelector};
+    let mut total = std::mem::size_of::<ComplexSelector>()
+        .saturating_add(sel.combinators.len().saturating_mul(std::mem::size_of::<Combinator>()));
+    for part in &sel.parts {
+        total = total.saturating_add(std::mem::size_of::<CompoundSelector>());
+        if let Some(tag) = &part.tag {
+            total = total.saturating_add(tag.len().saturating_add(24));
+        }
+        if let Some(id) = &part.id {
+            total = total.saturating_add(id.len().saturating_add(24));
+        }
+        for cls in &part.classes {
+            total = total
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(cls.len())
+                .saturating_add(24);
+        }
+        for attr in &part.attrs {
+            total = total
+                .saturating_add(std::mem::size_of::<AttrMatcher>())
+                .saturating_add(attr.name.len())
+                .saturating_add(attr.value.len())
+                .saturating_add(48);
+        }
+        for ps in &part.pseudos {
+            total = total.saturating_add(pseudo_class_bytes(ps));
+        }
+    }
+    total
+}
+
+fn selector_list_bytes(list: &[ComplexSelector]) -> usize {
+    list.iter()
+        .fold(std::mem::size_of::<Vec<ComplexSelector>>(), |acc, sel| {
+            acc.saturating_add(complex_selector_bytes(sel))
+        })
+}
+
+fn font_face_bytes(face: &FontFace) -> usize {
+    let sources_bytes = face.sources.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(std::mem::size_of::<String>())
+            .saturating_add(s.len())
+            .saturating_add(24)
+    });
+    std::mem::size_of::<FontFace>()
+        .saturating_add(face.family.len().saturating_add(24))
+        .saturating_add(sources_bytes)
+        .saturating_add(face.ranges.len().saturating_mul(8))
+        .saturating_add(face.media.as_ref().map_or(0, |m| m.len().saturating_add(24)))
+}
+
 pub fn parse_stylesheet(source: &str) -> Stylesheet {
+    let mut budget = DEFAULT_MAX_MATERIALIZED_BYTES;
+    parse_stylesheet_with_limits(source, DEFAULT_MAX_STYLESHEET_RULES, &mut budget)
+}
+
+pub fn parse_stylesheet_with_limits(
+    source: &str,
+    max_rules: usize,
+    materialized_budget: &mut usize,
+) -> Stylesheet {
     let clean = strip_css_comments(source);
     let mut sheet = Stylesheet::default();
-    parse_rules_into(&clean, None, &mut sheet, 0);
+    let mut budget = ParseBudget {
+        nesting_bytes: MAX_NESTED_SELECTOR_TOTAL_BYTES.min(*materialized_budget),
+        rules_remaining: max_rules,
+        materialized_bytes: *materialized_budget,
+    };
+    parse_rules_into(&clean, None, &mut sheet, 0, &mut budget);
+    *materialized_budget = budget.materialized_bytes;
     sheet
 }
 
-fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, depth: u8) {
-    if depth >= 48 { return; }
+fn parse_rules_into(
+    src: &str,
+    media: Option<&str>,
+    sheet: &mut Stylesheet,
+    depth: u8,
+    budget: &mut ParseBudget,
+) {
+    if depth >= 48 || budget.rules_remaining == 0 || budget.materialized_bytes == 0 {
+        return;
+    }
     let bytes = src.as_bytes();
     let mut i = 0usize;
 
-    while i < bytes.len() {
+    while i < bytes.len() && budget.rules_remaining > 0 && budget.materialized_bytes > 0 {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -240,7 +351,13 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
             if i < bytes.len() && bytes[i] == b';' {
                 i += 1;
                 if let Some(imp) = extract_import_url(header) {
-                    sheet.imports.push(imp);
+                    let cost = imp.len().saturating_add(48);
+                    if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
+                        budget.materialized_bytes = rem;
+                        sheet.imports.push(imp);
+                    } else {
+                        budget.materialized_bytes = 0;
+                    }
                 }
                 continue;
             }
@@ -254,14 +371,21 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                         Some(prev) => format!("{prev} and {cond_trimmed}"),
                         None => cond_trimmed.to_owned(),
                     };
-                    parse_rules_into(block_inner, Some(&combined), sheet, depth + 1);
+                    if combined.len() <= MAX_MEDIA_CONDITION_BYTES {
+                        parse_rules_into(block_inner, Some(&combined), sheet, depth + 1, budget);
+                    }
                 } else if let Some(cond) = lower_hdr.strip_prefix("@container")
                     && cond.starts_with(|c:char| c.is_ascii_whitespace() || c == '(') {
                     // Preserve case in names and custom property values.
                     if let Some(query) = crate::container::Query::parse(&header["@container".len()..]) {
                         let first = sheet.rules.len();
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                         for rule in &mut sheet.rules[first..] {
+                            let Some(rem) = budget.materialized_bytes.checked_sub(16) else {
+                                budget.materialized_bytes = 0;
+                                break;
+                            };
+                            budget.materialized_bytes = rem;
                             rule.containers.push(query.clone());
                         }
                     }
@@ -283,16 +407,16 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                             || cond.contains("clip-path")
                             || cond.contains("selector(:has"));
                     if !skip_not {
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                     }
                 } else if lower_hdr.starts_with("@keyframes") || lower_hdr.starts_with("@-webkit-keyframes") {
                     if let Some((_, name)) = header.split_once(char::is_whitespace)
-                        && let Some(frames) = parse_keyframes(name, block_inner, media)
+                        && let Some(frames) = parse_keyframes(name, block_inner, media, budget)
                     {
                         sheet.keyframes.push(frames);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    parse_rules_into(block_inner, media, sheet, depth + 1);
+                    parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                 } else if lower_hdr.starts_with("@scope") {
                     let scope_parent = extract_scope_root(header);
                     if let Some(root_sel) = scope_parent {
@@ -302,13 +426,26 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
                             None
                         };
                         let inner_ref = scoped_inner.as_deref().unwrap_or(block_inner);
-                        parse_style_block(inner_ref, &root_sel, media, sheet, depth + 1);
+                        parse_style_block(
+                            inner_ref,
+                            &root_sel,
+                            media,
+                            sheet,
+                            depth + 1,
+                            budget,
+                        );
                     } else {
-                        parse_rules_into(block_inner, media, sheet, depth + 1);
+                        parse_rules_into(block_inner, media, sheet, depth + 1, budget);
                     }
                 } else if lower_hdr.starts_with("@font-face") {
                     if let Some(face) = FontFace::parse(block_inner, media) {
-                        sheet.font_faces.push(face);
+                        let cost = font_face_bytes(&face);
+                        if let Some(rem) = budget.materialized_bytes.checked_sub(cost) {
+                            budget.materialized_bytes = rem;
+                            sheet.font_faces.push(face);
+                        } else {
+                            budget.materialized_bytes = 0;
+                        }
                     }
                 }
                 continue;
@@ -342,7 +479,7 @@ fn parse_rules_into(src: &str, media: Option<&str>, sheet: &mut Stylesheet, dept
         let (decl_text, after_block) = read_balanced_braces(src, i);
         i = after_block;
 
-        parse_style_block(decl_text, sel_text, media, sheet, depth + 1);
+        parse_style_block(decl_text, sel_text, media, sheet, depth + 1, budget);
     }
 }
 
@@ -423,10 +560,20 @@ fn split_selector_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn replace_unquoted_ampersand(child: &str, parent: &str) -> Option<String> {
+const MAX_EXPANDED_SELECTOR_BYTES: usize = 8192;
+const MAX_NESTED_SELECTOR_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+enum AmpReplace {
+    NotFound,
+    Replaced(String),
+    Overflow,
+}
+
+fn replace_unquoted_ampersand(child: &str, parent: &str, max_bytes: usize) -> AmpReplace {
     let bytes = child.as_bytes();
     let mut found = false;
-    let mut out = String::with_capacity(child.len() + parent.len());
+    let init_cap = child.len().saturating_add(parent.len()).min(max_bytes);
+    let mut out = String::with_capacity(init_cap);
     let mut quote: Option<u8> = None;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -434,53 +581,146 @@ fn replace_unquoted_ampersand(child: &str, parent: &str) -> Option<String> {
         if let Some(q) = quote {
             if b == b'\\' && i + 1 < bytes.len() {
                 let ch1 = child[i..].chars().next().unwrap();
+                let ch2 = child[i + ch1.len_utf8()..].chars().next().unwrap();
+                if out
+                    .len()
+                    .saturating_add(ch1.len_utf8())
+                    .saturating_add(ch2.len_utf8())
+                    > max_bytes
+                {
+                    return AmpReplace::Overflow;
+                }
                 out.push(ch1);
-                i += ch1.len_utf8();
-                let ch2 = child[i..].chars().next().unwrap();
                 out.push(ch2);
-                i += ch2.len_utf8();
+                i += ch1.len_utf8() + ch2.len_utf8();
                 continue;
             }
             if b == q {
                 quote = None;
             }
             let ch = child[i..].chars().next().unwrap();
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(ch);
             i += ch.len_utf8();
         } else if b == b'"' || b == b'\'' {
             quote = Some(b);
+            if out.len().saturating_add(1) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(b as char);
             i += 1;
         } else if b == b'&' {
             found = true;
+            if out.len().saturating_add(parent.len()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push_str(parent);
             i += 1;
         } else {
             let ch = child[i..].chars().next().unwrap();
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                return AmpReplace::Overflow;
+            }
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    found.then_some(out)
+    if found {
+        AmpReplace::Replaced(out)
+    } else {
+        AmpReplace::NotFound
+    }
 }
 
-fn resolve_nested_selector(parent_sel: &str, child_sel: &str) -> String {
+fn resolve_nested_selector(parent_sel: &str, child_sel: &str) -> Option<String> {
+    if parent_sel.len() > MAX_EXPANDED_SELECTOR_BYTES
+        || child_sel.len() > MAX_EXPANDED_SELECTOR_BYTES
+    {
+        return None;
+    }
     let parents = split_selector_commas(parent_sel);
     let children = split_selector_commas(child_sel);
     let mut combined = Vec::new();
+    let mut remaining = MAX_EXPANDED_SELECTOR_BYTES;
     for p in &parents {
         for c in &children {
             if combined.len() >= 64 {
                 break;
             }
-            if let Some(replaced) = replace_unquoted_ampersand(c, p) {
-                combined.push(replaced);
-            } else {
-                combined.push(format!("{p} {c}"));
+            let sep = if combined.is_empty() { 0 } else { 2 };
+            let Some(budget) = remaining.checked_sub(sep) else {
+                return None;
+            };
+            match replace_unquoted_ampersand(c, p, budget) {
+                AmpReplace::Replaced(replaced) => {
+                    remaining = budget - replaced.len();
+                    combined.push(replaced);
+                }
+                AmpReplace::NotFound => {
+                    let needed = p.len().saturating_add(1).saturating_add(c.len());
+                    if needed > budget {
+                        return None;
+                    }
+                    remaining = budget - needed;
+                    combined.push(format!("{p} {c}"));
+                }
+                AmpReplace::Overflow => return None,
             }
         }
     }
-    combined.join(", ")
+    (!combined.is_empty()).then(|| combined.join(", "))
+}
+
+fn flush_style_decls(
+    parsed_sel: &mut Option<Vec<ComplexSelector>>,
+    sel_bytes: usize,
+    decls: &mut Vec<Declaration>,
+    media: Option<&str>,
+    sheet: &mut Stylesheet,
+    budget: &mut ParseBudget,
+    is_final: bool,
+) {
+    if decls.is_empty() {
+        return;
+    }
+    if parsed_sel.is_none() || budget.rules_remaining == 0 || budget.materialized_bytes == 0 {
+        decls.clear();
+        return;
+    }
+    let decl_bytes = decls.iter().fold(0usize, |acc, d| {
+        acc.saturating_add(std::mem::size_of::<Declaration>())
+            .saturating_add(d.property.len())
+            .saturating_add(d.value.len())
+            .saturating_add(48)
+    });
+    let media_bytes = media.map_or(0, |m| m.len().saturating_add(24));
+    let rule_cost = sel_bytes
+        .saturating_add(decl_bytes)
+        .saturating_add(media_bytes)
+        .saturating_add(std::mem::size_of::<StyleRule>());
+    let Some(rem) = budget.materialized_bytes.checked_sub(rule_cost) else {
+        decls.clear();
+        budget.materialized_bytes = 0;
+        return;
+    };
+    let Some(selectors) = (if is_final {
+        parsed_sel.take()
+    } else {
+        parsed_sel.clone()
+    }) else {
+        decls.clear();
+        return;
+    };
+    budget.materialized_bytes = rem;
+    budget.rules_remaining -= 1;
+    sheet.rules.push(StyleRule {
+        selectors,
+        declarations: std::mem::take(decls),
+        media_condition: media.map(str::to_owned),
+        containers: Vec::new(),
+    });
 }
 
 fn parse_style_block(
@@ -489,32 +729,27 @@ fn parse_style_block(
     media: Option<&str>,
     sheet: &mut Stylesheet,
     depth: u8,
+    budget: &mut ParseBudget,
 ) {
-    if depth >= 48 {
+    if depth >= 48 || budget.rules_remaining == 0 || budget.materialized_bytes == 0 {
         return;
     }
-    let parsed_sel = parse_selector_list(sel_text).ok();
+    let mut parsed_sel = if sel_text.len() <= MAX_SINGLE_SELECTOR_BYTES
+        && sel_text.len() <= budget.materialized_bytes
+    {
+        parse_selector_list(sel_text).ok()
+    } else {
+        None
+    };
+    let sel_bytes = parsed_sel.as_deref().map_or(0, selector_list_bytes);
+    if sel_bytes > budget.materialized_bytes {
+        parsed_sel = None;
+    }
     let bytes = block.as_bytes();
     let mut i = 0usize;
     let mut decl_buf: Vec<Declaration> = Vec::new();
 
-    let flush_decls = |decls: &mut Vec<Declaration>, sheet: &mut Stylesheet| {
-        if decls.is_empty() {
-            return;
-        }
-        if let Some(selectors) = &parsed_sel {
-            sheet.rules.push(StyleRule {
-                selectors: selectors.clone(),
-                declarations: std::mem::take(decls),
-                media_condition: media.map(str::to_owned),
-                containers: Vec::new(),
-            });
-        } else {
-            decls.clear();
-        }
-    };
-
-    while i < bytes.len() {
+    while i < bytes.len() && budget.rules_remaining > 0 && budget.materialized_bytes > 0 {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -578,7 +813,9 @@ fn parse_style_block(
             let header = trim_css_selector(&block[start..i]);
             let (inner, after) = read_balanced_braces(block, i);
             i = after;
-            flush_decls(&mut decl_buf, sheet);
+            if inner.trim().is_empty() {
+                continue;
+            }
             if header.starts_with('@') {
                 let lower_hdr = header.to_ascii_lowercase();
                 if let Some(cond) = lower_hdr.strip_prefix("@media") {
@@ -587,16 +824,53 @@ fn parse_style_block(
                         Some(prev) => format!("{prev} and {cond_trimmed}"),
                         None => cond_trimmed.to_owned(),
                     };
-                    parse_style_block(inner, sel_text, Some(&combined), sheet, depth + 1);
+                    if combined.len() <= MAX_MEDIA_CONDITION_BYTES
+                        && let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
+                    {
+                        flush_style_decls(
+                            &mut parsed_sel,
+                            sel_bytes,
+                            &mut decl_buf,
+                            media,
+                            sheet,
+                            budget,
+                            false,
+                        );
+                        budget.nesting_bytes = rem;
+                        parse_style_block(
+                            inner,
+                            sel_text,
+                            Some(&combined),
+                            sheet,
+                            depth + 1,
+                            budget,
+                        );
+                    }
                 } else if let Some(cond) = lower_hdr.strip_prefix("@container")
                     && cond.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
                 {
                     if let Some(query) =
                         crate::container::Query::parse(&header["@container".len()..])
+                        && let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
                     {
+                        flush_style_decls(
+                            &mut parsed_sel,
+                            sel_bytes,
+                            &mut decl_buf,
+                            media,
+                            sheet,
+                            budget,
+                            false,
+                        );
+                        budget.nesting_bytes = rem;
                         let first = sheet.rules.len();
-                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
                         for rule in &mut sheet.rules[first..] {
+                            let Some(mrem) = budget.materialized_bytes.checked_sub(16) else {
+                                budget.materialized_bytes = 0;
+                                break;
+                            };
+                            budget.materialized_bytes = mrem;
                             rule.containers.push(query.clone());
                         }
                     }
@@ -616,20 +890,83 @@ fn parse_style_block(
                             || cond.contains("filter")
                             || cond.contains("clip-path")
                             || cond.contains("selector(:has"));
-                    if !skip_not {
-                        parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                    if !skip_not
+                        && let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
+                    {
+                        flush_style_decls(
+                            &mut parsed_sel,
+                            sel_bytes,
+                            &mut decl_buf,
+                            media,
+                            sheet,
+                            budget,
+                            false,
+                        );
+                        budget.nesting_bytes = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
                     }
                 } else if lower_hdr.starts_with("@layer") {
-                    parse_style_block(inner, sel_text, media, sheet, depth + 1);
+                    if let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1)) {
+                        flush_style_decls(
+                            &mut parsed_sel,
+                            sel_bytes,
+                            &mut decl_buf,
+                            media,
+                            sheet,
+                            budget,
+                            false,
+                        );
+                        budget.nesting_bytes = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
+                    }
                 } else if lower_hdr.starts_with("@scope") {
-                    let scoped = extract_scope_root(header)
-                        .map(|root| resolve_nested_selector(sel_text, &root))
-                        .unwrap_or_else(|| sel_text.to_owned());
-                    parse_style_block(inner, &scoped, media, sheet, depth + 1);
+                    if let Some(root) = extract_scope_root(header) {
+                        if let Some(scoped) = resolve_nested_selector(sel_text, &root)
+                            && let Some(rem) = budget.nesting_bytes.checked_sub(scoped.len().max(1))
+                        {
+                            flush_style_decls(
+                                &mut parsed_sel,
+                                sel_bytes,
+                                &mut decl_buf,
+                                media,
+                                sheet,
+                                budget,
+                                false,
+                            );
+                            budget.nesting_bytes = rem;
+                            parse_style_block(inner, &scoped, media, sheet, depth + 1, budget);
+                        }
+                    } else if let Some(rem) = budget.nesting_bytes.checked_sub(sel_text.len().max(1))
+                    {
+                        flush_style_decls(
+                            &mut parsed_sel,
+                            sel_bytes,
+                            &mut decl_buf,
+                            media,
+                            sheet,
+                            budget,
+                            false,
+                        );
+                        budget.nesting_bytes = rem;
+                        parse_style_block(inner, sel_text, media, sheet, depth + 1, budget);
+                    }
                 }
             } else if !header.is_empty() && !sel_text.is_empty() {
-                let combined_sel = resolve_nested_selector(sel_text, header);
-                parse_style_block(inner, &combined_sel, media, sheet, depth + 1);
+                if let Some(combined_sel) = resolve_nested_selector(sel_text, header)
+                    && let Some(rem) = budget.nesting_bytes.checked_sub(combined_sel.len().max(1))
+                {
+                    flush_style_decls(
+                        &mut parsed_sel,
+                        sel_bytes,
+                        &mut decl_buf,
+                        media,
+                        sheet,
+                        budget,
+                        false,
+                    );
+                    budget.nesting_bytes = rem;
+                    parse_style_block(inner, &combined_sel, media, sheet, depth + 1, budget);
+                }
             }
             continue;
         }
@@ -638,12 +975,22 @@ fn parse_style_block(
         if hit_semi {
             i += 1;
         }
-        if let Some(decl) = parse_single_declaration(item) {
+        if parsed_sel.is_some()
+            && let Some(decl) = parse_single_declaration(item)
+        {
             decl_buf.push(decl);
         }
     }
 
-    flush_decls(&mut decl_buf, sheet);
+    flush_style_decls(
+        &mut parsed_sel,
+        sel_bytes,
+        &mut decl_buf,
+        media,
+        sheet,
+        budget,
+        true,
+    );
 }
 
 fn trim_css_selector(s: &str) -> &str {
@@ -670,13 +1017,19 @@ fn extract_css_url_local(val: &str) -> Option<String> {
     crate::style::extract_css_url(val)
 }
 
-fn parse_keyframes(name: &str, block: &str, media: Option<&str>) -> Option<crate::motion::Keyframes> {
+fn parse_keyframes(
+    name: &str,
+    block: &str,
+    media: Option<&str>,
+    parse_budget: &mut ParseBudget,
+) -> Option<crate::motion::Keyframes> {
     use crate::motion::{Frame, Keyframes};
     let name = name.trim().trim_matches(['\'', '"']);
     if name.is_empty() || name == "none" { return None; }
     let mut frames = Vec::new();
     let mut rest = block;
-    let mut budget = 1_048_576usize;
+    let mut budget = 1_048_576usize.min(parse_budget.materialized_bytes);
+    let initial_budget = budget;
     while let Some(open) = rest.find('{') {
         let header = &rest[..open];
         let (body, end) = read_balanced_braces(rest, open);
@@ -691,8 +1044,20 @@ fn parse_keyframes(name: &str, block: &str, media: Option<&str>) -> Option<crate
                     p / 100.
                 }
             };
-            budget = budget.checked_sub(body.len() + 128)?;
-            if frames.len() >= 4096 { return None; }
+            let cost = body.len().saturating_add(128);
+            budget = match budget.checked_sub(cost) {
+                Some(rem) => rem,
+                None => {
+                    parse_budget.materialized_bytes =
+                        parse_budget.materialized_bytes.saturating_sub(initial_budget);
+                    return None;
+                }
+            };
+            if frames.len() >= 4096 {
+                let used = initial_budget.saturating_sub(budget);
+                parse_budget.materialized_bytes = parse_budget.materialized_bytes.saturating_sub(used);
+                return None;
+            }
             let mut frame = Frame::new(offset);
             for d in &declarations {
                 if d.important { continue; }
@@ -706,6 +1071,8 @@ fn parse_keyframes(name: &str, block: &str, media: Option<&str>) -> Option<crate
         }
         rest = &rest[end..];
     }
+    let used = initial_budget.saturating_sub(budget);
+    parse_budget.materialized_bytes = parse_budget.materialized_bytes.saturating_sub(used);
     frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
     Some(Keyframes { name: name.into(), media: media.map(str::to_owned), frames: frames.into() })
 }
@@ -749,16 +1116,17 @@ fn read_balanced_braces(s: &str, open_idx: usize) -> (&str, usize) {
 }
 
 fn extract_import_url(header: &str) -> Option<String> {
-    if header.len() < 7 || !header[..7].eq_ignore_ascii_case("@import") {
+    if !header.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("@import")) {
         return None;
     }
     let rest = header.get(7..)?.trim();
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("url(") {
+    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
         crate::style::extract_css_url(rest)
     } else if rest.starts_with('"') || rest.starts_with('\'') {
         let q = rest.chars().next()?;
-        let end = rest[1..].find(q)?;
-        Some(rest[1..1 + end].to_owned())
+        let tail = rest.get(1..)?;
+        let end = tail.find(q)?;
+        Some(tail[..end].to_owned())
     } else {
         None
     }
