@@ -467,4 +467,235 @@ mod tests {
         assert_eq!(f64_buf[8], 33.0);
         assert_eq!(defined_bits, [0xFF, 0x01]);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_vm_a12_fused_terminators_never_read_past_code_page() {
+        use core::ffi::c_void;
+        use core::ptr::null_mut;
+
+        if !has_native_x64_vm() {
+            return;
+        }
+
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        #[repr(C)]
+        struct SystemInfo {
+            arch_or_oem: u32,
+            page_size: u32,
+            min_addr: *mut c_void,
+            max_addr: *mut c_void,
+            active_proc_mask: usize,
+            num_processors: u32,
+            proc_type: u32,
+            alloc_granularity: u32,
+            proc_level: u16,
+            proc_rev: u16,
+        }
+
+        unsafe extern "system" {
+            fn GetSystemInfo(info: *mut SystemInfo);
+            fn VirtualAlloc(
+                addr: *mut c_void,
+                size: usize,
+                alloc_type: u32,
+                protect: u32,
+            ) -> *mut c_void;
+            fn VirtualProtect(
+                addr: *mut c_void,
+                size: usize,
+                new_protect: u32,
+                old_protect: *mut u32,
+            ) -> i32;
+            fn VirtualFree(addr: *mut c_void, size: usize, free_type: u32) -> i32;
+        }
+
+        struct GuardedCodePage {
+            base: *mut u8,
+            rw: *mut u8,
+            page_size: usize,
+        }
+
+        impl GuardedCodePage {
+            fn new() -> Self {
+                let mut info = SystemInfo {
+                    arch_or_oem: 0,
+                    page_size: 0,
+                    min_addr: null_mut(),
+                    max_addr: null_mut(),
+                    active_proc_mask: 0,
+                    num_processors: 0,
+                    proc_type: 0,
+                    alloc_granularity: 0,
+                    proc_level: 0,
+                    proc_rev: 0,
+                };
+                // SAFETY: `info` is a valid writable `SystemInfo`.
+                unsafe { GetSystemInfo(&mut info) };
+                let page_size = (info.page_size as usize).max(4096);
+                let total = page_size * 3;
+                // SAFETY: Allocate [NOACCESS][READWRITE][NOACCESS].
+                let base = unsafe {
+                    VirtualAlloc(null_mut(), total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                } as *mut u8;
+                assert!(!base.is_null(), "VirtualAlloc failed");
+                let mut old = 0u32;
+                // SAFETY: Protect leading and trailing guard pages with PAGE_NOACCESS.
+                let ok1 = unsafe {
+                    VirtualProtect(base as *mut c_void, page_size, PAGE_NOACCESS, &mut old)
+                };
+                let ok2 = unsafe {
+                    VirtualProtect(
+                        base.add(page_size * 2) as *mut c_void,
+                        page_size,
+                        PAGE_NOACCESS,
+                        &mut old,
+                    )
+                };
+                assert!(ok1 != 0 && ok2 != 0, "VirtualProtect failed");
+                Self {
+                    base,
+                    rw: unsafe { base.add(page_size) },
+                    page_size,
+                }
+            }
+
+            fn run_at_page_end(
+                &self,
+                code: &[BcInst],
+                init_regs: &[f64],
+                budget_iters: u64,
+                completion_reg: i32,
+            ) -> (u32, u64, f64, [f64; REGISTERS]) {
+                let byte_len = core::mem::size_of_val(code);
+                assert!(byte_len <= self.page_size && byte_len % align_of::<BcInst>() == 0);
+                // Place `code` flush against the trailing PAGE_NOACCESS guard page:
+                // any read of even 1 byte past the last instruction faults immediately.
+                let code_ptr = unsafe { self.rw.add(self.page_size - byte_len) as *mut BcInst };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(code.as_ptr(), code_ptr, code.len());
+                }
+                let mut regs = [0.0f64; REGISTERS];
+                regs[..init_regs.len()].copy_from_slice(init_regs);
+                let mut ctx = VmExecCtx {
+                    code: code_ptr as *const BcInst,
+                    regs: regs.as_mut_ptr(),
+                    seqs: core::ptr::null(),
+                    consts: core::ptr::null(),
+                    stores: core::ptr::null(),
+                    store_count: 0,
+                    exit_status: 99,
+                    budget_iters,
+                    iters_done: 0,
+                    completion_val: -1.0,
+                    completion_reg,
+                    _pad: 0,
+                    helpers: &TEST_HELPERS,
+                };
+                // SAFETY: `code_ptr` points to valid `BcInst`s inside the RW page and all
+                // sequences below terminate at or before the last instruction.
+                let ran = unsafe { try_exec_native(&mut ctx) };
+                assert!(ran);
+                (ctx.exit_status, ctx.iters_done, ctx.completion_val, regs)
+            }
+        }
+
+        impl Drop for GuardedCodePage {
+            fn drop(&mut self) {
+                // SAFETY: `self.base` was allocated by `VirtualAlloc`.
+                unsafe {
+                    let _ = VirtualFree(self.base as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        let gp = GuardedCodePage::new();
+
+        // 1. Fused LT -> TEST_EXIT (next.a == cur.dst) on false/NaN/±0: must exit without over-read.
+        let lt_same = [
+            BcInst::new(OP_LT, 2, 0, 1, 0),
+            BcInst::new(OP_TEST_EXIT, 0, 2, 0, 0),
+        ];
+        for (a, b) in [
+            (5.0, 5.0),
+            (9.0, 2.0),
+            (-0.0, 0.0),
+            (0.0, -0.0),
+            (f64::NAN, 1.0),
+            (1.0, f64::NAN),
+            (f64::NAN, f64::NAN),
+        ] {
+            let (st, iters, comp, regs) = gp.run_at_page_end(&lt_same, &[a, b, 99.0], 1, 2);
+            assert_eq!(st, EXIT_FINISHED);
+            assert_eq!(iters, 0);
+            assert_eq!(comp.to_bits(), 0.0f64.to_bits());
+            assert_eq!(regs[2].to_bits(), 0.0f64.to_bits());
+        }
+
+        // 2. Fused LE -> TEST_EXIT (next.a == cur.dst) on false/NaN: must exit without over-read.
+        let le_same = [
+            BcInst::new(OP_LE, 2, 0, 1, 0),
+            BcInst::new(OP_TEST_EXIT, 0, 2, 0, 0),
+        ];
+        for (a, b) in [(6.0, 5.0), (f64::NAN, 1.0), (1.0, f64::NAN)] {
+            let (st, iters, comp, regs) = gp.run_at_page_end(&le_same, &[a, b, 99.0], 1, 2);
+            assert_eq!(st, EXIT_FINISHED);
+            assert_eq!(iters, 0);
+            assert_eq!(comp.to_bits(), 0.0f64.to_bits());
+            assert_eq!(regs[2].to_bits(), 0.0f64.to_bits());
+        }
+
+        // 3. Negative guard: (LT|LE) -> TEST_EXIT where next.a != cur.dst, comparison true but r3 falsy.
+        let lt_diff = [
+            BcInst::new(OP_LT, 2, 0, 1, 0),
+            BcInst::new(OP_TEST_EXIT, 0, 3, 0, 0),
+        ];
+        let le_diff = [
+            BcInst::new(OP_LE, 2, 0, 1, 0),
+            BcInst::new(OP_TEST_EXIT, 0, 3, 0, 0),
+        ];
+        for r3 in [0.0, -0.0, f64::NAN] {
+            let (st, _, comp, regs) = gp.run_at_page_end(&lt_diff, &[1.0, 5.0, -7.0, r3], 1, 2);
+            assert_eq!(st, EXIT_FINISHED);
+            assert_eq!(comp.to_bits(), 1.0f64.to_bits());
+            assert_eq!(regs[2].to_bits(), 1.0f64.to_bits());
+
+            let (st, _, comp, regs) = gp.run_at_page_end(&le_diff, &[5.0, 5.0, -7.0, r3], 1, 2);
+            assert_eq!(st, EXIT_FINISHED);
+            assert_eq!(comp.to_bits(), 1.0f64.to_bits());
+            assert_eq!(regs[2].to_bits(), 1.0f64.to_bits());
+        }
+
+        // 4. MOVE -> BACKEDGE hitting budget=1, MOVE -> DONE, ADD -> DONE/RETURN flush at page end.
+        let move_backedge = [
+            BcInst::new(OP_MOVE, 1, 0, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        let (st, iters, comp, regs) = gp.run_at_page_end(&move_backedge, &[42.5, 0.0], 1, 1);
+        assert_eq!(st, EXIT_BUDGET);
+        assert_eq!(iters, 1);
+        assert_eq!(comp, 42.5);
+        assert_eq!(regs[1], 42.5);
+
+        let move_done = [
+            BcInst::new(OP_MOVE, 1, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        let (st, _, comp, _) = gp.run_at_page_end(&move_done, &[-0.0, 1.0], 1, 1);
+        assert_eq!(st, EXIT_FINISHED);
+        assert_eq!(comp.to_bits(), (-0.0f64).to_bits());
+
+        let add_return = [
+            BcInst::new(OP_ADD, 2, 0, 1, 0),
+            BcInst::new(OP_RETURN, 0, 2, 0, 0),
+        ];
+        let (st, _, comp, _) = gp.run_at_page_end(&add_return, &[19.5, 22.5, 0.0], 1, -1);
+        assert_eq!(st, EXIT_RETURN);
+        assert_eq!(comp, 42.0);
+    }
 }

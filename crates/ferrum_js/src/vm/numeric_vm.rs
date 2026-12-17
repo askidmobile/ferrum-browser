@@ -2612,4 +2612,323 @@ mod tests {
             assert!(seen, "fixed-seed generator never observed exit status {exit}");
         }
     }
+
+    #[test]
+    fn a12_tail_dispatch_fusion_boundaries_guards_and_standalone_targets_match() {
+        let subnormal_pos = f64::from_bits(1);
+        let subnormal_neg = f64::from_bits(0x8000_0000_0000_0001);
+        let custom_nan = f64::from_bits(0x7ff8_0000_0000_1234);
+
+        // 1. (LT|LE) -> TEST_EXIT with next.a == cur.dst across edge values (false/NaN/±0/true),
+        //    including exact 2-instruction buffer termination on false/NaN and self-clobbering dst.
+        let cmp_edges = [
+            f64::NEG_INFINITY,
+            -2.0,
+            subnormal_neg,
+            -0.0,
+            0.0,
+            subnormal_pos,
+            2.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for &op in &[OP_LT, OP_LE] {
+            let two_inst_end = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_TEST_EXIT, 0, 2, 0, 0),
+            ];
+            let with_body = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_TEST_EXIT, 0, 2, 0, 0),
+                BcInst::new(OP_LOAD_CONST, 4, 0, 0, 0), // r4 = 77.0 if loop continues
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &a in &cmp_edges {
+                for &b in &cmp_edges {
+                    let expected = if op == OP_LT { a < b } else { a <= b };
+                    let out = run_both_full(
+                        &format!("a12 cmp->test_exit same_reg op={op} a={a:?} b={b:?}"),
+                        &with_body,
+                        &[77.0],
+                        &[a, b, -123.5, 5.0, -1.0],
+                        &[],
+                        &[],
+                        1,
+                        2,
+                        -99.0,
+                    );
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                    assert_eq!(out.iters_done, 0);
+                    assert_eq!(
+                        out.regs[2].to_bits(),
+                        (if expected { 1.0f64 } else { 0.0f64 }).to_bits()
+                    );
+                    assert_eq!(out.completion_val.to_bits(), out.regs[2].to_bits());
+                    assert_eq!(out.regs[4], if expected { 77.0 } else { -1.0 });
+
+                    // On false/NaN, TEST_EXIT at the exact end of `code` must not read past it.
+                    if !expected {
+                        let out_end = run_both_full(
+                            &format!("a12 cmp->test_exit exact_end op={op} a={a:?} b={b:?}"),
+                            &two_inst_end,
+                            &[],
+                            &[a, b, f64::NAN],
+                            &[],
+                            &[],
+                            1,
+                            2,
+                            -99.0,
+                        );
+                        assert_eq!(out_end.exit_status, EXIT_FINISHED);
+                        assert_eq!(out_end.regs[2].to_bits(), 0.0f64.to_bits());
+                        assert_eq!(out_end.completion_val.to_bits(), 0.0f64.to_bits());
+                    }
+                }
+            }
+
+            // Self-clobbering dst (dst == a and dst == b)
+            for &(dst, a_val, b_val) in &[
+                (0u8, 1.0, 2.0),
+                (0u8, 2.0, 1.0),
+                (1u8, 1.0, 2.0),
+                (1u8, 2.0, 1.0),
+                (0u8, f64::NAN, 1.0),
+            ] {
+                let code_self = [
+                    BcInst::new(op, dst, 0, 1, 0),
+                    BcInst::new(OP_TEST_EXIT, 0, dst, 0, 0),
+                    BcInst::new(OP_LOAD_CONST, 3, 0, 0, 0),
+                    BcInst::new(OP_DONE, 0, 0, 0, 0),
+                ];
+                let out = run_both_with_state(
+                    &format!("a12 self_clobber op={op} dst={dst} a={a_val:?} b={b_val:?}"),
+                    &code_self,
+                    &[55.0],
+                    &[a_val, b_val, 0.0, -1.0],
+                    &[],
+                    &[],
+                    1,
+                    dst as i32,
+                );
+                assert_eq!(out.exit_status, EXIT_FINISHED);
+                let expected = if op == OP_LT { a_val < b_val } else { a_val <= b_val };
+                assert_eq!(out.regs[3], if expected { 55.0 } else { -1.0 });
+            }
+
+            // 2. Negative guard: (LT|LE) -> TEST_EXIT where next.a != cur.dst
+            let diff_reg = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_TEST_EXIT, 0, 3, 0, 0),
+                BcInst::new(OP_LOAD_CONST, 4, 0, 0, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &(a, b) in &[(1.0, 5.0), (5.0, 5.0), (9.0, 5.0), (f64::NAN, 5.0)] {
+                for &r3 in &[0.0, -0.0, f64::NAN, 1.0, -42.5, f64::INFINITY] {
+                    let out = run_both_with_state(
+                        &format!("a12 cmp->test_exit diff_reg op={op} a={a:?} b={b:?} r3={r3:?}"),
+                        &diff_reg,
+                        &[88.0],
+                        &[a, b, -7.0, r3, -1.0],
+                        &[],
+                        &[],
+                        1,
+                        4,
+                    );
+                    let cmp_res = if op == OP_LT { a < b } else { a <= b };
+                    let r3_truthy = r3 != 0.0 && !r3.is_nan();
+                    assert_eq!(out.exit_status, EXIT_FINISHED);
+                    assert_eq!(
+                        out.regs[2].to_bits(),
+                        (if cmp_res { 1.0f64 } else { 0.0f64 }).to_bits()
+                    );
+                    assert_eq!(out.regs[4], if r3_truthy { 88.0 } else { -1.0 });
+                }
+            }
+
+            // 3. Fallback when (LT|LE) is followed by a non-TEST_EXIT opcode
+            let fallback_code = [
+                BcInst::new(op, 2, 0, 1, 0),
+                BcInst::new(OP_ADD, 4, 2, 3, 0),
+                BcInst::new(OP_DONE, 0, 0, 0, 0),
+            ];
+            for &(a, b) in &[(1.0, 2.0), (2.0, 2.0), (3.0, 2.0), (f64::NAN, 2.0)] {
+                let out = run_both_with_state(
+                    &format!("a12 cmp->add fallback op={op} a={a:?} b={b:?}"),
+                    &fallback_code,
+                    &[],
+                    &[a, b, 9.0, 10.0, 0.0],
+                    &[],
+                    &[],
+                    1,
+                    4,
+                );
+                assert_eq!(out.exit_status, EXIT_FINISHED);
+                let expected = if op == OP_LT { a < b } else { a <= b };
+                assert_eq!(out.regs[4], 10.0 + if expected { 1.0 } else { 0.0 });
+            }
+        }
+
+        // 4. MOVE -> MOVE chain (bit-exact -0.0 and NaN payload, self-move) & MOVE -> BACKEDGE
+        let move_chain = [
+            BcInst::new(OP_MOVE, 1, 0, 0, 0),
+            BcInst::new(OP_MOVE, 2, 1, 0, 0),
+            BcInst::new(OP_MOVE, 3, 2, 0, 0),
+            BcInst::new(OP_MOVE, 3, 3, 0, 0), // self-move
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        for &v in &[-0.0f64, 0.0, custom_nan, subnormal_neg, 1234.5] {
+            let out = run_both_with_state(
+                &format!("a12 move->move chain v={:#018x}", v.to_bits()),
+                &move_chain,
+                &[],
+                &[v, 1.0, 2.0, 3.0],
+                &[],
+                &[],
+                1,
+                3,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            assert_eq!(out.regs[1].to_bits(), v.to_bits());
+            assert_eq!(out.regs[2].to_bits(), v.to_bits());
+            assert_eq!(out.regs[3].to_bits(), v.to_bits());
+            assert_eq!(out.completion_val.to_bits(), v.to_bits());
+        }
+
+        let move_backedge = [
+            BcInst::new(OP_MOVE, 1, 0, 0, 0),
+            BcInst::new(OP_MOVE, 2, 1, 0, 0),
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),
+        ];
+        for &budget in &[1u64, 2, 5] {
+            let out = run_both_with_state(
+                &format!("a12 move->move->backedge budget={budget}"),
+                &move_backedge,
+                &[],
+                &[42.25, 0.0, 0.0],
+                &[],
+                &[],
+                budget,
+                2,
+            );
+            assert_eq!(out.exit_status, EXIT_BUDGET);
+            assert_eq!(out.iters_done, budget);
+            assert_eq!(out.completion_val, 42.25);
+        }
+
+        // 5. ADD -> ADD chain & full fused hot loop (LE->TEST_EXIT + ADD->ADD + ADD->MOVE + MOVE->MOVE + MOVE->BACKEDGE)
+        let add_chain = [
+            BcInst::new(OP_ADD, 2, 0, 1, 0),
+            BcInst::new(OP_ADD, 3, 2, 0, 0),
+            BcInst::new(OP_ADD, 3, 3, 1, 0),
+            BcInst::new(OP_MOVE, 4, 3, 0, 0),
+            BcInst::new(OP_RETURN, 0, 4, 0, 0),
+        ];
+        for &(a, b) in &[
+            (1.5, 2.25),
+            (-0.0, -0.0),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (subnormal_pos, subnormal_pos),
+        ] {
+            let out = run_both_with_state(
+                &format!("a12 add->add->add->move->return a={a:?} b={b:?}"),
+                &add_chain,
+                &[],
+                &[a, b, 0.0, 0.0, 0.0],
+                &[],
+                &[],
+                1,
+                -1,
+            );
+            assert_eq!(out.exit_status, EXIT_RETURN);
+        }
+
+        let hot_sum_loop = [
+            BcInst::new(OP_LE, 3, 0, 1, 0),        // r3 = (i <= n)
+            BcInst::new(OP_TEST_EXIT, 0, 3, 0, 0), // fused LE -> TEST_EXIT
+            BcInst::new(OP_ADD, 4, 2, 0, 0),       // next_sum = sum + i
+            BcInst::new(OP_ADD, 5, 0, 6, 0),       // fused ADD -> ADD: next_i = i + 1
+            BcInst::new(OP_MOVE, 2, 4, 0, 0),      // fused ADD -> MOVE: sum = next_sum
+            BcInst::new(OP_MOVE, 0, 5, 0, 0),      // fused MOVE -> MOVE: i = next_i
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 0),  // fused MOVE -> BACKEDGE
+        ];
+        let out_b1 = run_both_with_state(
+            "a12 hot_sum_loop budget=1",
+            &hot_sum_loop,
+            &[],
+            &[1.0, 250.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[],
+            &[],
+            1,
+            2,
+        );
+        assert_eq!(out_b1.exit_status, EXIT_BUDGET);
+        assert_eq!(out_b1.iters_done, 1);
+        assert_eq!(out_b1.regs[2], 1.0);
+        assert_eq!(out_b1.regs[0], 2.0);
+
+        let out_full = run_both_with_state(
+            "a12 hot_sum_loop full 1..=250",
+            &hot_sum_loop,
+            &[],
+            &[1.0, 250.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            &[],
+            &[],
+            500,
+            2,
+        );
+        assert_eq!(out_full.exit_status, EXIT_FINISHED);
+        assert_eq!(out_full.iters_done, 250);
+        assert_eq!(out_full.completion_val, 31375.0);
+        assert_eq!(out_full.regs[3].to_bits(), 0.0f64.to_bits());
+
+        // 6. Standalone jump-table targets remain intact when jumping straight onto the 2nd
+        //    instruction of every fused pair (TEST_EXIT, MOVE, BACKEDGE, ADD).
+        let jump_into_test_exit = [
+            BcInst::new(OP_JUMP, 0, 0, 0, 2),      // pc 0 -> pc 2 (skip OP_LT at pc 1!)
+            BcInst::new(OP_LT, 2, 0, 1, 0),        // pc 1: skipped
+            BcInst::new(OP_TEST_EXIT, 0, 2, 0, 0), // pc 2: standalone TEST_EXIT on r2
+            BcInst::new(OP_LOAD_CONST, 3, 0, 0, 0),
+            BcInst::new(OP_DONE, 0, 0, 0, 0),
+        ];
+        for &r2 in &[0.0, -0.0, f64::NAN, 1.0, -5.0] {
+            let out = run_both_with_state(
+                &format!("a12 standalone jump->TEST_EXIT r2={r2:?}"),
+                &jump_into_test_exit,
+                &[99.0],
+                &[10.0, 1.0, r2, -1.0],
+                &[],
+                &[],
+                1,
+                3,
+            );
+            assert_eq!(out.exit_status, EXIT_FINISHED);
+            let r2_truthy = r2 != 0.0 && !r2.is_nan();
+            assert_eq!(out.regs[3], if r2_truthy { 99.0 } else { -1.0 });
+        }
+
+        // Jump straight onto 2nd ADD, 2nd MOVE, and BACKEDGE via OP_JUMP_IF_FALSE
+        let jump_into_add_and_move = [
+            BcInst::new(OP_JUMP_IF_FALSE, 0, 0, 0, 2), // if !r0 jump straight to pc 2 (2nd ADD)
+            BcInst::new(OP_ADD, 1, 1, 2, 0),           // pc 1: skipped when r0 == 0
+            BcInst::new(OP_ADD, 1, 1, 3, 0),           // pc 2: standalone ADD -> MOVE
+            BcInst::new(OP_MOVE, 4, 1, 0, 0),          // pc 3
+            BcInst::new(OP_JUMP_IF_FALSE, 0, 5, 0, 6), // if !r5 jump straight to pc 6 (BACKEDGE)
+            BcInst::new(OP_MOVE, 4, 2, 0, 0),          // pc 5: skipped when r5 == 0
+            BcInst::new(OP_BACKEDGE, 0, 0, 0, 3),      // pc 6 -> pc 3 (standalone MOVE)
+        ];
+        let out_j1 = run_both_with_state(
+            "a12 standalone jump->ADD and BACKEDGE->MOVE",
+            &jump_into_add_and_move,
+            &[],
+            &[0.0, 10.0, 100.0, 5.0, 0.0, 0.0],
+            &[],
+            &[],
+            2,
+            4,
+        );
+        assert_eq!(out_j1.exit_status, EXIT_BUDGET);
+        assert_eq!(out_j1.iters_done, 2);
+        assert_eq!(out_j1.regs[1], 15.0);
+        assert_eq!(out_j1.regs[4], 15.0);
+    }
 }

@@ -86,6 +86,7 @@ core::arch::global_asm!(
     "jmp rax",
 
     // ---- 2: OP_MOVE (dst = a) ----
+    // A12 tail-dispatch fusion: MOVE -> {MOVE, BACKEDGE}.
     ".p2align 4",
     ".L_op_move:",
     "movzx ecx, byte ptr [r12 + 1]",
@@ -94,11 +95,16 @@ core::arch::global_asm!(
     "mov qword ptr [r14 + rcx*8], rax",
     "add r12, 8",
     "movzx eax, byte ptr [r12]",
+    "cmp eax, 2",
+    "je .L_op_move",
+    "cmp eax, 34",
+    "je .L_op_backedge",
     "movsxd rax, dword ptr [r13 + rax*4]",
     "add rax, r13",
     "jmp rax",
 
     // ---- 3: OP_ADD (dst = a + b) ----
+    // A12 tail-dispatch fusion: ADD -> {ADD, MOVE}.
     ".p2align 4",
     ".L_op_add:",
     "movzx ecx, byte ptr [r12 + 1]",
@@ -109,6 +115,10 @@ core::arch::global_asm!(
     "movsd qword ptr [r14 + rcx*8], xmm0",
     "add r12, 8",
     "movzx eax, byte ptr [r12]",
+    "cmp eax, 3",
+    "je .L_op_add",
+    "cmp eax, 2",
+    "je .L_op_move",
     "movsxd rax, dword ptr [r13 + rax*4]",
     "add rax, r13",
     "jmp rax",
@@ -406,6 +416,8 @@ core::arch::global_asm!(
     "jmp rax",
 
     // ---- 20: OP_LT (b > a, NaN-safe) ----
+    // A12 tail-dispatch fusion: LT -> TEST_EXIT (when next.a == cur.dst).
+    // Preserves bit-exact 0.0/1.0 write to regs[dst] and never reads past TEST_EXIT on exit.
     ".p2align 4",
     ".L_op_lt:",
     "movzx ecx, byte ptr [r12 + 1]",
@@ -418,12 +430,23 @@ core::arch::global_asm!(
     "cvtsi2sd xmm0, eax",
     "movsd qword ptr [r14 + rcx*8], xmm0",
     "add r12, 8",
-    "movzx eax, byte ptr [r12]",
-    "movsxd rax, dword ptr [r13 + rax*4]",
+    "movzx edx, byte ptr [r12]",
+    "cmp edx, 29",
+    "jne .L_lt_dispatch",
+    "cmp byte ptr [r12 + 2], cl",
+    "jne .L_op_test_exit",
+    "test eax, eax",
+    "jz .L_op_done",
+    "add r12, 8",
+    "movzx edx, byte ptr [r12]",
+    ".L_lt_dispatch:",
+    "movsxd rax, dword ptr [r13 + rdx*4]",
     "add rax, r13",
     "jmp rax",
 
     // ---- 21: OP_LE (b >= a, NaN-safe) ----
+    // A12 tail-dispatch fusion: LE -> TEST_EXIT (when next.a == cur.dst).
+    // Preserves bit-exact 0.0/1.0 write to regs[dst] and never reads past TEST_EXIT on exit.
     ".p2align 4",
     ".L_op_le:",
     "movzx ecx, byte ptr [r12 + 1]",
@@ -436,8 +459,17 @@ core::arch::global_asm!(
     "cvtsi2sd xmm0, eax",
     "movsd qword ptr [r14 + rcx*8], xmm0",
     "add r12, 8",
-    "movzx eax, byte ptr [r12]",
-    "movsxd rax, dword ptr [r13 + rax*4]",
+    "movzx edx, byte ptr [r12]",
+    "cmp edx, 29",
+    "jne .L_le_dispatch",
+    "cmp byte ptr [r12 + 2], cl",
+    "jne .L_op_test_exit",
+    "test eax, eax",
+    "jz .L_op_done",
+    "add r12, 8",
+    "movzx edx, byte ptr [r12]",
+    ".L_le_dispatch:",
+    "movsxd rax, dword ptr [r13 + rdx*4]",
     "add rax, r13",
     "jmp rax",
 
