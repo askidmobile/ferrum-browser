@@ -660,6 +660,41 @@ fn standalone_svg_style_nested_selector_bomb_and_invalid_declaration_fallbacks()
     );
     assert_eq!(fanout_img.get_pixel(2, 2), [0x11, 0x22, 0x33, 255]);
 
+    // 1c. Repeated selector cloning via interleaved declarations and nested blocks must stay bounded.
+    let mut clone_bomb_unknown = String::from(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>"##);
+    for _ in 0..2000 {
+        clone_bomb_unknown.push_str(".a");
+    }
+    clone_bomb_unknown.push('{');
+    for _ in 0..2000 {
+        clone_bomb_unknown.push_str("fill:#123456;@x{}");
+    }
+    clone_bomb_unknown.push_str(r##"}</style><rect class="a" width="4" height="4"/></svg>"##);
+    let img_unknown = decode_svg(clone_bomb_unknown.as_bytes()).expect("unknown nested block clone bomb");
+    assert_eq!(img_unknown.get_pixel(2, 2), [0x12, 0x34, 0x56, 255]);
+
+    // Same pattern with non-empty real nested rules that DO trigger flush_decls must hit the budget cleanly.
+    let mut clone_bomb_nested = String::from(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>"##);
+    let mut css_probe = String::new();
+    for _ in 0..2000 {
+        css_probe.push_str(".a");
+    }
+    css_probe.push('{');
+    for _ in 0..2000 {
+        css_probe.push_str("fill:#AA0000;&{fill:#00AA00}");
+    }
+    css_probe.push('}');
+    let mut budget = 4 * 1024 * 1024usize;
+    let bounded_sheet = ferrum_css::parser::parse_stylesheet_with_limits(&css_probe, 16_384, &mut budget);
+    assert!(
+        bounded_sheet.rules.len() < 100,
+        "expected selector-cloning bomb to hit materialized budget early, got {} rules",
+        bounded_sheet.rules.len()
+    );
+    clone_bomb_nested.push_str(&css_probe);
+    clone_bomb_nested.push_str(r##"</style><rect class="a" width="4" height="4"/></svg>"##);
+    let _ = decode_svg(clone_bomb_nested.as_bytes()).expect("nested rule clone bomb must stay bounded");
+
     // 2. Invalid CSS declarations must NOT erase valid XML presentation attrs or earlier declarations.
     let fallback_img = icon(
         r##"<svg viewBox="0 0 30 10" width="30" height="10">

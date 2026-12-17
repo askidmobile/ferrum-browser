@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_STYLE_BYTES: usize = 1 << 20;
 const MAX_STYLE_RULES: usize = 16_384;
+const MAX_SVG_CSS_MATERIALIZED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_MATCH_WORK: usize = 2_000_000;
 const MAX_SVG_ATTRS: usize = 262_144;
 const MAX_CASCADED_BYTES: usize = 8 * 1024 * 1024;
@@ -477,15 +478,21 @@ pub(super) fn apply_stylesheets_and_inline(
     let viewport = root_viewport(&nodes[0], requested_size);
     let mut rules: Vec<IndexedRule> = Vec::new();
     let mut decl_order = 0usize;
+    let mut css_budget = MAX_SVG_CSS_MATERIALIZED_BYTES;
 
     for block in blocks {
+        let max_rules = MAX_STYLE_RULES.saturating_sub(rules.len());
+        if max_rules == 0 || css_budget == 0 {
+            break;
+        }
         if let Some(media) = block.media.as_deref()
             && !media.trim().is_empty()
             && !matches_media_query(media, viewport)
         {
             continue;
         }
-        let sheet = ferrum_css::parse_stylesheet(&block.css);
+        let sheet =
+            ferrum_css::parser::parse_stylesheet_with_limits(&block.css, max_rules, &mut css_budget);
         for rule in sheet.rules {
             if rules.len() >= MAX_STYLE_RULES {
                 break;
