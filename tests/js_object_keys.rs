@@ -206,6 +206,87 @@ fn cached_literal_constants_still_consume_their_evaluation_steps() {
 }
 
 #[test]
+fn parenthesized_sequence_wrappers_preserve_budget_while_commas_still_charge() {
+    use ferrum_js::JsVal;
+    use ferrum_js::ast::JsExpr;
+
+    let mut rt = runtime();
+    let measure_expr = |rt: &mut ferrum_js::JsRuntime, expr: &JsExpr| -> usize {
+        rt.step_budget = 100;
+        rt.eval_expr(expr, rt.global_env, &JsVal::Undefined)
+            .unwrap();
+        100 - rt.step_budget
+    };
+
+    let bare_obj = ferrum_js::parser::parse_single_expr("{ a: 1, b: 2 }").unwrap();
+    let paren_obj = ferrum_js::parser::parse_single_expr("({ a: 1, b: 2 })").unwrap();
+    let multi_paren_obj = ferrum_js::parser::parse_single_expr("((({ a: 1, b: 2 })))").unwrap();
+    assert_eq!(measure_expr(&mut rt, &bare_obj), 3);
+    assert_eq!(measure_expr(&mut rt, &paren_obj), 3);
+    assert_eq!(measure_expr(&mut rt, &multi_paren_obj), 3);
+
+    let bare_arr = ferrum_js::parser::parse_single_expr("[1, 2]").unwrap();
+    let paren_arr = ferrum_js::parser::parse_single_expr("([1, 2])").unwrap();
+    assert_eq!(
+        measure_expr(&mut rt, &bare_arr),
+        measure_expr(&mut rt, &paren_arr)
+    );
+
+    // Multi-element comma sequences still charge their own budget step plus each operand.
+    let comma = ferrum_js::parser::parse_single_expr("(1, 2)").unwrap();
+    assert_eq!(measure_expr(&mut rt, &comma), 3);
+    rt.step_budget = 2;
+    assert!(rt.eval_expr(&comma, rt.global_env, &JsVal::Undefined).is_err());
+
+    // Empty and manually nested Sequence AST nodes still charge budget steps.
+    let empty_seq = JsExpr::Sequence(Vec::new());
+    assert_eq!(measure_expr(&mut rt, &empty_seq), 1);
+    rt.step_budget = 0;
+    assert!(
+        rt.eval_expr(&empty_seq, rt.global_env, &JsVal::Undefined)
+            .is_err()
+    );
+    let nested_seq = JsExpr::Sequence(vec![JsExpr::Sequence(vec![JsExpr::Number(7.0)])]);
+    assert_eq!(measure_expr(&mut rt, &nested_seq), 2);
+
+    // Strict-mode tail-return path (`return_expr`) matches `eval_expr` for paren wrappers and commas.
+    rt.eval_script(
+        r#"
+        "use strict";
+        function bare() { return { a: 1, b: 2 }; }
+        function paren() { return ({ a: 1, b: 2 }); }
+        function multi() { return ((({ a: 1, b: 2 }))); }
+        function commaObj() { return (1, ({ a: 1, b: 2 })); }
+        function justStr() { return "b"; }
+        function commaStr() { return ("a", "b"); }
+    "#,
+    )
+    .unwrap();
+    let measure_call = |rt: &mut ferrum_js::JsRuntime, src: &str| -> usize {
+        let expr = ferrum_js::parser::parse_single_expr(src).unwrap();
+        rt.step_budget = 100;
+        rt.eval_expr(&expr, rt.global_env, &JsVal::Undefined)
+            .unwrap();
+        100 - rt.step_budget
+    };
+    let bare_ret = measure_call(&mut rt, "bare()");
+    assert_eq!(measure_call(&mut rt, "paren()"), bare_ret);
+    assert_eq!(measure_call(&mut rt, "multi()"), bare_ret);
+    assert_eq!(measure_call(&mut rt, "commaObj()"), bare_ret + 2);
+    assert_eq!(
+        measure_call(&mut rt, "commaStr()"),
+        measure_call(&mut rt, "justStr()") + 2
+    );
+
+    // Parenthesized nested destructuring patterns remain rejected as SyntaxError.
+    assert!(
+        rt.eval_script("var a, b; ({ a: ({ b }) } = { a: { b: 42 } });")
+            .is_err()
+    );
+    assert!(rt.eval_script("var a; [(a = 5)] = [1];").is_err());
+}
+
+#[test]
 fn spreading_observes_getters_that_remove_or_expose_later_properties() {
     assert_eq!(
         run(r#"
