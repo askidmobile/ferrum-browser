@@ -72,7 +72,7 @@ pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
 pub enum NumericVmBackend {
     /// Portable Rust bytecode interpreter (`exec_bytecode_portable`).
     Portable,
-    /// Hand-written Windows x64 `global_asm!` direct-threaded VM.
+    /// Hand-written Windows x64 direct-threaded VM provided by `ferrum_platform::js_vm`.
     Win64Asm,
 }
 
@@ -1408,7 +1408,22 @@ mod tests {
         if ferrum_platform::js_kernels::is_portable_mode() {
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);
             assert!(!ferrum_platform::js_kernels::has_avx2());
+            assert!(!ferrum_platform::js_vm::has_native_x64_vm());
+            assert!(!uses_native_vm());
+            assert_eq!(active_numeric_vm_backend(), NumericVmBackend::Portable);
         }
+
+        let expected_vm =
+            ferrum_platform::js_vm::has_native_x64_vm() && !cfg!(feature = "portable-kernels");
+        assert_eq!(uses_native_vm(), expected_vm);
+        assert_eq!(
+            active_numeric_vm_backend(),
+            if expected_vm {
+                NumericVmBackend::Win64Asm
+            } else {
+                NumericVmBackend::Portable
+            }
+        );
 
         if cfg!(feature = "portable-kernels") {
             assert_eq!(active_scanner_backend(), KernelBackend::Portable);
@@ -1416,16 +1431,6 @@ mod tests {
             assert_eq!(active_numeric_vm_backend(), NumericVmBackend::Portable);
             assert!(!ferrum_platform::js_kernels::has_avx2());
         } else {
-            let expected_vm = cfg!(all(target_arch = "x86_64", windows));
-            assert_eq!(uses_native_vm(), expected_vm);
-            assert_eq!(
-                active_numeric_vm_backend(),
-                if expected_vm {
-                    NumericVmBackend::Win64Asm
-                } else {
-                    NumericVmBackend::Portable
-                }
-            );
             let expected_scanner = if ferrum_platform::js_kernels::has_avx2() {
                 KernelBackend::Avx2
             } else {

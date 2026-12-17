@@ -13,7 +13,7 @@ type Reg = u8;
 
 #[cfg(any(test, feature = "conformance"))]
 std::thread_local! {
-    /// Per-thread observability counters for `Plan::try_run_asm_x64`:
+    /// Per-thread observability counters for `Plan::try_run_bytecode`:
     /// `(entries, chunks, iters, defined_bitmap_snapshots)`.
     static NUMERIC_BYTECODE_STATS: std::cell::Cell<(u64, u64, u64, u64)> =
         const { std::cell::Cell::new((0, 0, 0, 0)) };
@@ -22,10 +22,10 @@ std::thread_local! {
 #[cfg(test)]
 std::thread_local! {
     /// Test-only switch allowing unit tests in `numeric_loop` to route
-    /// `try_run_asm_x64` directly into `exec_bytecode_portable`.
+    /// `try_run_bytecode` directly into `exec_bytecode_portable`.
     static FORCE_PORTABLE_BYTECODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Optional deterministic hook to trigger `Interrupt::cancel` after N chunks
-    /// inside `try_run_asm_x64`, testing chunk-boundary interruption cleanly.
+    /// inside `try_run_bytecode`, testing chunk-boundary interruption cleanly.
     static CANCEL_AFTER_CHUNKS: std::cell::RefCell<Option<(crate::Interrupt, u64)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -347,14 +347,14 @@ impl Plan<'_> {
         }
         Some(true)
     }
-    fn try_run_asm_x64(
+    fn try_run_bytecode(
         &mut self,
         rt: &mut JsRuntime,
         bufs: &mut [BorrowedBuf<'_>],
         last: &mut JsVal,
         cost: usize,
     ) -> Option<(bool, bool, u32)> {
-        use super::asm_x64::*;
+        use super::numeric_vm::*;
         if self.append.is_some() || self.arrays.iter().any(|a| a.growable) {
             return None;
         }
@@ -579,7 +579,7 @@ impl Plan<'_> {
             c.set((entries + 1, chunks, iters, bitmaps + defined_snaps));
         });
 
-        // 4. Execute in 4096-iteration chunks inside x86-64 direct-threaded asm so
+        // 4. Execute in 4096-iteration chunks inside the bytecode VM so
         //    interrupts remain responsive within microseconds with zero per-iter overhead.
         let mut total_iters = 0u32;
         let mut last_comp = 0.0f64;
@@ -605,6 +605,7 @@ impl Plan<'_> {
                 completion_val: 0.0,
                 completion_reg,
                 _pad: 0,
+                helpers: &JS_VM_HELPERS,
             };
             // SAFETY: All pointers, register indices (< 128), sequence bounds, and jump
             // targets were validated during lowering above and live across this call.
@@ -722,7 +723,7 @@ impl JsRuntime {
     }
 
     /// Returns `(entries, chunks, iters, defined_bitmap_snapshots)` recorded by
-    /// `Plan::try_run_asm_x64` on the current thread since the last reset.
+    /// `Plan::try_run_bytecode` on the current thread since the last reset.
     #[cfg(any(test, feature = "conformance"))]
     pub fn numeric_bytecode_stats(&self) -> (u64, u64, u64, u64) {
         NUMERIC_BYTECODE_STATS.with(|c| c.get())
@@ -770,7 +771,7 @@ impl JsRuntime {
         self.step_budget = self.step_budget.saturating_sub(plan.inspected.div_ceil(8));
         let cost = plan.code.len().div_ceil(16).max(1);
         let (finished, interrupted, iters) = if let Some(res) =
-            plan.try_run_asm_x64(self, &mut bufs, last, cost)
+            plan.try_run_bytecode(self, &mut bufs, last, cost)
         {
             res
         } else {
@@ -1065,7 +1066,7 @@ mod tests {
         }
 
         // 2. Zero-budget outer loop behavior (`vm/numeric_loop.rs:564-567`):
-        //    when `rt.step_budget / cost == 0`, `try_run_asm_x64` must NOT invoke `exec_bytecode`
+        //    when `rt.step_budget / cost == 0`, `try_run_bytecode` must NOT invoke `exec_bytecode`
         //    with `budget_iters == 0`, and must leave `last`, scalars, and arrays completely untouched.
         for force_portable in [false, true] {
             let _guard = ForcePortableGuard::set(force_portable);
@@ -1096,7 +1097,7 @@ mod tests {
             for (budget, cost) in [(0usize, 1usize), (1usize, 2usize)] {
                 rt.reset_numeric_bytecode_stats();
                 rt.step_budget = budget;
-                let res = plan.try_run_asm_x64(&mut rt, &mut bufs, &mut last, cost);
+                let res = plan.try_run_bytecode(&mut rt, &mut bufs, &mut last, cost);
                 assert_eq!(
                     res,
                     Some((false, false, 0)),
