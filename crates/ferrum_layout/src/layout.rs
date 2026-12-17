@@ -292,7 +292,10 @@ impl LayoutTree {
             for run in &mut node.text_runs {
                 if let Some(st) = changed.get(&run.style_node) {
                     let bg_changed = run.style.background_color != st.background_color;
+                    // Preserve the line-resolved bidi direction assigned during layout.
+                    let keep_rtl = run.style.direction_rtl;
                     run.style = st.clone();
+                    run.style.direction_rtl = keep_rtl;
                     if bg_changed && Some(run.style_node) != node.dom_node {
                         run.inline_bg = if st.background_color.a > 0 {
                             Some(st.background_color.to_rgba_array())
@@ -4110,7 +4113,7 @@ fn layout_inline_atoms(
     }
 
     let mut line_y = start_y;
-    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), .. } in lines {
+    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
         parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
@@ -4121,7 +4124,7 @@ fn layout_inline_atoms(
                 InlineAtom::Word {
                     text_node,
                     style_node,
-                    style,
+                    mut style,
                     text,
                     width,
                     ascent,
@@ -4129,6 +4132,9 @@ fn layout_inline_atoms(
                     inline_bg,
                     ..
                 } => {
+                    if bidi_reordered {
+                        style.direction_rtl = placed.rtl_level;
+                    }
                     // Generated inline text belongs to its owner's element,
                     // but its relative inset belongs to the pseudo-element.
                     let (dx, dy) = if text_node == style_node {
@@ -5018,5 +5024,52 @@ mod overlay_and_scroll_tests {
             "auto-positioned absolute child after 'مرحبا' must sit at its visual trailing edge: abs={auto_abs:?} text={:?}",
             first.rect
         );
+    }
+
+    #[test]
+    fn rtl_resolved_bidi_level_propagates_to_text_runs_for_shaping() {
+        let (doc, tree) = layout_for(
+            "<p id='ltr_in_rtl' dir='rtl'>one ( two ) three</p>\
+             <p id='ar_in_rtl' dir='rtl'>مرحبا ( بالعالم )</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        let ltr_runs = runs_for(&tree.root, doc.get_element_by_id("ltr_in_rtl").unwrap()).unwrap();
+        let one = ltr_runs.iter().find(|r| r.text == "one").unwrap();
+        let open = ltr_runs.iter().find(|r| r.text == "(").unwrap();
+        let two = ltr_runs.iter().find(|r| r.text == "two").unwrap();
+        let close = ltr_runs.iter().find(|r| r.text == ")").unwrap();
+        let three = ltr_runs.iter().find(|r| r.text == "three").unwrap();
+        assert!(
+            one.rect.x < open.rect.x
+                && open.rect.x < two.rect.x
+                && two.rect.x < close.rect.x
+                && close.rect.x < three.rect.x,
+            "expected LTR visual order `one ( two ) three`"
+        );
+        for run in [one, open, two, close, three] {
+            assert!(
+                !run.style.direction_rtl,
+                "standalone '{}' inside LTR segment of RTL paragraph must keep resolved LTR shaping",
+                run.text
+            );
+        }
+
+        let ar_runs = runs_for(&tree.root, doc.get_element_by_id("ar_in_rtl").unwrap()).unwrap();
+        for run in ar_runs {
+            assert!(
+                run.style.direction_rtl,
+                "token '{}' inside Arabic RTL segment must keep RTL shaping (mirroring brackets)",
+                run.text
+            );
+        }
     }
 }
