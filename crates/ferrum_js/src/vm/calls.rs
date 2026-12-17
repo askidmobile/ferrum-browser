@@ -235,7 +235,13 @@ impl JsRuntime {
                     continue;
                 }
                 JsExpr::Sequence(list) if !list.is_empty() => {
-                    self.check_budget()?;
+                    // A 1-element Sequence wrapping a non-Sequence expression is
+                    // a transparent parser parenthesization marker whose inner
+                    // expression charges its own step; real comma sequences (and
+                    // manually nested Sequence nodes) still charge a step here.
+                    if list.len() > 1 || matches!(list[0], JsExpr::Sequence(_)) {
+                        self.check_budget()?;
+                    }
                     let (last, prior) = list.split_last().unwrap();
                     for v in prior {
                         self.eval_expr(v, env, this)?;

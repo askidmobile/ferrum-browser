@@ -5869,6 +5869,18 @@ impl JsRuntime {
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
+        // The parser wraps parenthesized object/array/assignment expressions in
+        // a 1-element Sequence so destructuring refinement sees the parens.
+        // Unwrap a single non-Sequence element before charging budget so parens
+        // do not spend an extra step beyond the inner expression.
+        let expr = match expr {
+            JsExpr::Sequence(list)
+                if list.len() == 1 && !matches!(list[0], JsExpr::Sequence(_)) =>
+            {
+                &list[0]
+            }
+            _ => expr,
+        };
         self.check_budget()?;
         match expr {
             JsExpr::Undefined => Ok(JsVal::Undefined),
