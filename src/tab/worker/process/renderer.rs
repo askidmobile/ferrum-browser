@@ -729,6 +729,7 @@ fn paint(
     store.settings.search_template = init.search_template;
     store.settings.default_zoom = init.zoom;
     store.settings.dark_mode = init.view.dark;
+    store.settings.language = init.view.lang;
     let mut last_view = init.view;
     let mut renderer = Renderer::new(
         pipe.clone(),
@@ -1032,7 +1033,7 @@ mod video_pump_tests {
     fn video_callback_returns_while_the_shared_stdout_writer_is_blocked() {
         let pipe = Pipe::new(View {
             w: 320, h: 200, visible: true, focused: true,
-            dark: false, caret: false, panel: None, gpu_video: true,
+            dark: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
         });
         let version = pipe.interrupt.version();
         let link = Arc::new(Link {

@@ -2,6 +2,7 @@
 //! name, a confirmation action or a target for data removal.
 use super::*;
 use crate::assets::{FONT_HEADING, FONT_UI};
+use crate::i18n::format_bytes;
 use ferrum_net::{HttpClient, SiteDataScope, Url};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,15 +133,57 @@ pub(super) fn layout(cl: &mut ChromeLayout, width: f32) {
     };
 }
 
-fn size(n: usize) -> String {
-    if n < 1024 {
-        format!("{n} Б")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} КиБ", n as f64 / 1024.).replace('.', ",")
-    } else {
-        format!("{:.1} МиБ", n as f64 / 1048576.).replace('.', ",")
+fn wrap_lines(
+    fonts: &mut FontSystem,
+    text: &str,
+    family: &str,
+    size: f32,
+    weight: u16,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    if max_lines == 0 || text.is_empty() {
+        return Vec::new();
     }
+    let mut lines = Vec::new();
+    let mut remaining = text.trim();
+    while !remaining.is_empty() && lines.len() < max_lines {
+        if fonts.measure_text(remaining, family, size, weight, false, 0.) <= max_width {
+            lines.push(remaining.to_owned());
+            break;
+        }
+        if lines.len() + 1 == max_lines {
+            let elided = super::address::elide(remaining, false, |s| {
+                fonts.measure_text(s, family, size, weight, false, 0.) <= max_width
+            });
+            lines.push(elided);
+            break;
+        }
+        let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(remaining).collect();
+        let mut last_fit = bounds.get(1).copied().unwrap_or(remaining.len());
+        let mut last_space: Option<usize> = None;
+        for &end in bounds.iter().skip(1) {
+            let slice = remaining[..end].trim_end();
+            if fonts.measure_text(slice, family, size, weight, false, 0.) <= max_width {
+                last_fit = end;
+                if remaining[..end].ends_with(char::is_whitespace) {
+                    last_space = Some(end);
+                }
+            } else {
+                break;
+            }
+        }
+        let split_at = last_space
+            .filter(|&pos| pos > 0)
+            .unwrap_or(last_fit)
+            .max(1);
+        let head = remaining[..split_at].trim_end();
+        lines.push(head.to_owned());
+        remaining = remaining[split_at..].trim_start();
+    }
+    lines
 }
+
 struct Surface<'a> {
     painter: &'a mut Painter,
     fonts: &'a mut FontSystem,
@@ -153,11 +196,19 @@ impl Surface<'_> {
     fn text(&mut self, y: f32, text: &str, size: f32, weight: u16, color: Color) {
         let r = self.rect;
         let family = if weight >= 700 { FONT_HEADING } else { FONT_UI };
+        let max_w = (r.width - 34.).max(20.);
+        let shown = if self.fonts.measure_text(text, family, size, weight, false, 0.) > max_w {
+            super::address::elide(text, false, |s| {
+                self.fonts.measure_text(s, family, size, weight, false, 0.) <= max_w
+            })
+        } else {
+            text.to_owned()
+        };
         self.painter.draw_text(
             self.fonts,
             r.x + 17.,
             r.y + y,
-            text,
+            &shown,
             family,
             size,
             weight,
@@ -165,6 +216,36 @@ impl Surface<'_> {
             0.,
             color,
         );
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn wrapped(
+        &mut self,
+        y: f32,
+        text: &str,
+        size: f32,
+        weight: u16,
+        color: Color,
+        line_step: f32,
+        max_lines: usize,
+    ) {
+        let r = self.rect;
+        let family = if weight >= 700 { FONT_HEADING } else { FONT_UI };
+        let max_w = (r.width - 34.).max(20.);
+        let lines = wrap_lines(self.fonts, text, family, size, weight, max_w, max_lines);
+        for (i, line) in lines.iter().enumerate() {
+            self.painter.draw_text(
+                self.fonts,
+                r.x + 17.,
+                r.y + y + i as f32 * line_step,
+                line,
+                family,
+                size,
+                weight,
+                false,
+                0.,
+                color,
+            );
+        }
     }
     fn domain(&mut self, s: &str) {
         let text = super::address::suffix(s, self.fonts, 16., 700, self.rect.width - 37.);
@@ -186,16 +267,24 @@ impl Surface<'_> {
         };
         self.painter
             .fill_rounded_rect(r.x, r.y, r.width, r.height, [8.; 4], bg);
+        let max_w = (r.width - 14.).max(12.);
+        let shown = if self.fonts.measure_text(label, FONT_UI, 13., 600, false, 0.) > max_w {
+            super::address::elide(label, false, |s| {
+                self.fonts.measure_text(s, FONT_UI, 13., 600, false, 0.) <= max_w
+            })
+        } else {
+            label.to_owned()
+        };
         let w = self
             .fonts
-            .measure_text(label, FONT_UI, 13., 600, false, 0.);
+            .measure_text(&shown, FONT_UI, 13., 600, false, 0.);
         self.painter
             .push_clip(r.x + 6., r.y, r.width - 12., r.height);
         self.painter.draw_text(
             self.fonts,
             r.x + (r.width - w) * 0.5,
             r.y + 21.,
-            label,
+            &shown,
             FONT_UI,
             13.,
             600,
@@ -219,6 +308,8 @@ pub(super) fn paint(
     if !panel.valid(tab) || r.width < 40. {
         return;
     }
+    let lang = state.storage.settings.language;
+    let s = lang.strings();
     painter.draw_box_shadow(
         r.x,
         r.y,
@@ -254,96 +345,80 @@ pub(super) fn paint(
         ui.domain(if tab.url.scheme == "about" {
             "Ferrum"
         } else {
-            "Локальная страница"
+            s.site_info_local_page
         });
-        ui.text(57., "Данные сайта здесь недоступны", 13., 400, p.muted);
+        ui.text(57., s.site_info_unavailable, 13., 400, p.muted);
         ui.line(78.);
-        ui.text(107., "Управлять сохранёнными данными", 13., 400, p.text);
-        ui.text(128., "всех сайтов можно в настройках.", 13., 400, p.text);
-        ui.button(cl.site_info_clear_btn, "Открыть настройки", false);
+        ui.wrapped(107., s.site_info_manage_in_settings, 13., 400, p.text, 20., 3);
+        ui.button(cl.site_info_clear_btn, s.site_info_open_settings, false);
         ui.painter.pop_clip();
         return;
     };
-    ui.domain(scope.domain().unwrap_or("Все сайты"));
+    ui.domain(scope.domain().unwrap_or(s.site_info_all_sites));
     match panel.screen {
         Screen::Confirm(action) => {
             let data = action == Removal::CookiesAndStorage;
             ui.text(
                 57.,
                 match (data, global) {
-                    (true, true) => "Удалить cookie и данные всех сайтов?",
-                    (false, true) => "Очистить HTTP-кэш всех сайтов?",
-                    (true, false) => "Удалить cookie и данные сайта?",
-                    (false, false) => "Очистить HTTP-кэш сайта?",
+                    (true, true) => s.site_info_confirm_clear_all_data,
+                    (false, true) => s.site_info_confirm_clear_all_cache,
+                    (true, false) => s.site_info_confirm_clear_site_data,
+                    (false, false) => s.site_info_confirm_clear_site_cache,
                 },
                 14.,
                 600,
                 p.text,
             );
-            ui.text(
+            ui.wrapped(
                 84.,
                 if data {
-                    "Удалятся cookie, файлы сайта, базы и Cache API."
+                    s.site_info_confirm_data_desc
                 } else {
-                    "Удалятся копии страниц, изображений"
+                    s.site_info_confirm_cache_desc
                 },
                 13.,
                 400,
                 p.muted,
+                19.,
+                2,
             );
-            ui.text(
-                104.,
-                if data {
-                    "Возможно, придётся войти заново."
-                } else {
-                    "и фрагментов видео в памяти и на диске."
-                },
-                13.,
-                400,
-                p.muted,
-            );
-            ui.button(cl.site_info_cancel, "Отмена", false);
-            ui.button(cl.site_info_confirm, "Удалить", true);
+            ui.button(cl.site_info_cancel, s.site_info_cancel, false);
+            ui.button(cl.site_info_confirm, s.site_info_delete, true);
             ui.line(183.);
             ui.text(
                 210.,
                 if global {
-                    "Действие затронет все сайты профиля."
+                    s.site_info_scope_all_note
                 } else {
-                    "Будут затронуты и поддомены сайта."
+                    s.site_info_scope_site_note
                 },
                 12.5,
                 400,
                 p.muted,
             );
-            ui.text(232., "История и загрузки сохранятся.", 12.5, 400, p.muted);
+            ui.text(232., s.site_info_history_kept, 12.5, 400, p.muted);
         }
         Screen::Busy => {
-            ui.text(86., "Выполняется очистка данных…", 14., 600, p.muted);
-            ui.text(
-                113.,
-                "Можно продолжать работу в браузере.",
-                13.,
-                400,
-                p.text,
-            );
+            ui.text(86., s.site_info_clearing, 14., 600, p.muted);
+            ui.wrapped(113., s.site_info_can_continue, 13., 400, p.text, 19., 2);
         }
         _ => {
             let secure = tab.has_verified_connection();
             let (label, color) = if global {
-                ("Данные этого профиля", p.muted)
+                (s.site_info_profile_data, p.muted)
             } else if secure {
-                ("Соединение защищено", p.ok_green)
+                (s.site_info_conn_secure, p.ok_green)
             } else if tab.loaded_from_cache {
-                ("Копия страницы из кэша", p.muted)
+                (s.site_info_conn_cached, p.muted)
             } else if tab.is_loading() {
-                ("Устанавливается соединение", p.muted)
+                (s.site_info_conn_connecting, p.muted)
             } else {
-                ("Нет защищённого соединения", [231, 136, 40, 255])
+                (s.site_info_conn_insecure, [231, 136, 40, 255])
             };
             ui.text(54., label, 13., 600, color);
             let transport = if global {
-                "Cookie, локальные хранилища и HTTP-кэш".into()
+                s.site_info_transport_all.to_owned()
             } else {
                 let mut fields = Vec::new();
                 if let Some(v) = tab.http_version {
@@ -357,9 +432,9 @@ pub(super) fn paint(
                 }
                 if fields.is_empty() {
                     fields.push(if tab.loaded_from_cache {
-                        "Нет нового соединения"
+                        s.site_info_no_new_conn
                     } else {
-                        "Нет данных о соединении"
+                        s.site_info_no_conn_info
                     })
                 }
                 fields.join(" · ")
@@ -367,66 +442,45 @@ pub(super) fn paint(
             ui.text(74., &transport, 12., 400, p.muted);
             ui.line(83.);
             let stats = &panel.stats;
-            ui.text(
-                101.,
-                &format!(
-                    "Cookie {}   localStorage {}   OPFS {}",
-                    stats.cookies,
-                    size(stats.local),
-                    size(stats.files)
-                ),
-                13.,
-                400,
-                p.text,
+            let storage_line = s.site_info_stats_storage_line(
+                stats.cookies,
+                &format_bytes(lang, stats.local as u64),
+                &format_bytes(lang, stats.files as u64),
             );
-            ui.text(
-                120.,
-                &format!(
-                    "IndexedDB {}     Cache API {}",
-                    size(stats.databases),
-                    size(stats.cache_api)
-                ),
-                13.,
-                400,
-                p.text,
+            ui.text(101., &storage_line, 13., 400, p.text);
+            let db_line = s.site_info_stats_db_line(
+                &format_bytes(lang, stats.databases as u64),
+                &format_bytes(lang, stats.cache_api as u64),
             );
-            ui.text(
-                139.,
-                &format!(
-                    "HTTP-кэш в памяти {}    На диске {}",
-                    size(stats.memory),
-                    size(stats.disk)
-                ),
-                13.,
-                400,
-                p.text,
+            ui.text(120., &db_line, 13., 400, p.text);
+            let cache_line = s.site_info_stats_http_cache_line(
+                &format_bytes(lang, stats.memory as u64),
+                &format_bytes(lang, stats.disk as u64),
             );
+            ui.text(139., &cache_line, 13., 400, p.text);
             let (status, col) = match panel.screen {
-                Screen::Failed => (
-                    "Не удалось удалить все данные. Повторите попытку.",
-                    [225, 100, 80, 255],
-                ),
-                Screen::Done(Removal::Cache) => ("HTTP-кэш очищен", p.ok_green),
-                Screen::Done(_) => ("Cookie и данные сайтов удалены", p.ok_green),
-                _ if global => ("Действия применяются ко всем сайтам.", p.muted),
-                _ => ("Включая поддомены и встроенные сервисы", p.muted),
+                Screen::Failed => (s.site_info_clear_failed, [225, 100, 80, 255]),
+                Screen::Done(Removal::Cache) => (s.site_info_cache_cleared, p.ok_green),
+                Screen::Done(_) => (s.site_info_data_cleared, p.ok_green),
+                _ if global => (s.site_info_applies_all, p.muted),
+                _ => (s.site_info_includes_subdomains, p.muted),
             };
             ui.text(160., status, 12., 400, col);
             ui.button(
                 cl.site_info_clear_btn,
                 if global {
-                    "Удалить данные всех сайтов…"
+                    s.site_info_btn_clear_all_data
                 } else {
-                    "Удалить cookie и данные сайта…"
+                    s.site_info_btn_clear_site_data
                 },
                 false,
             );
             ui.button(
                 cl.site_info_cache,
                 if global {
-                    "Очистить HTTP-кэш всех сайтов…"
+                    s.site_info_btn_clear_all_cache
                 } else {
-                    "Очистить HTTP-кэш сайта…"
+                    s.site_info_btn_clear_site_cache
                 },
                 false,
             );

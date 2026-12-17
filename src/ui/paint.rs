@@ -25,21 +25,39 @@ fn console_lines<'a>(fonts: &mut FontSystem, text: &'a str, max_width: f32) -> V
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r');
         let stops = fonts.char_x_positions(line, FONT_MONO, 12., 400, false, 0.);
+        let mut char_byte_to_idx = Vec::with_capacity(line.len() + 1);
+        let mut ci = 0usize;
+        for (offset, ch) in line.char_indices() {
+            while char_byte_to_idx.len() <= offset {
+                char_byte_to_idx.push(ci);
+            }
+            ci += 1;
+            let _ = ch;
+        }
+        while char_byte_to_idx.len() <= line.len() {
+            char_byte_to_idx.push(ci);
+        }
         let mut start = 0;
         let mut origin = 0.;
         let mut word = None;
-        for (i, (offset, ch)) in line.char_indices().enumerate() {
-            let Some(&end) = stops.get(i + 1) else { break };
+        let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(line).collect();
+        for pair in bounds.windows(2) {
+            let offset = pair[0];
+            let next_off = pair[1];
+            let start_ci = char_byte_to_idx[offset];
+            let end_ci = char_byte_to_idx[next_off];
+            let Some(&end) = stops.get(end_ci) else { break };
             if end - origin > max_width && offset > start {
-                let (next, x) = word.take().filter(|&(at, pen)| {
-                    at > start && end - pen <= max_width
-                }).unwrap_or((offset, stops[i]));
+                let (next, x) = word
+                    .take()
+                    .filter(|&(at, pen)| at > start && end - pen <= max_width)
+                    .unwrap_or((offset, stops[start_ci]));
                 lines.push(&line[start..next]);
                 start = next;
                 origin = x;
             }
-            if ch.is_whitespace() {
-                word = Some((offset + ch.len_utf8(), end));
+            if line[offset..next_off].chars().all(char::is_whitespace) {
+                word = Some((next_off, end));
             }
         }
         lines.push(&line[start..]);
@@ -304,44 +322,45 @@ fn hovered_control(
     if state.context_menu.is_some() || state.show_site_info {
         return None;
     }
+    let s = state.storage.settings.language.strings();
     let (mx, my) = state.mouse_pos;
     let check = |id: u64, label: &'static str, r: Rect| -> Option<(u64, &'static str, Rect)> {
         (r.width > 0.0 && r.height > 0.0 && r.contains(mx, my)).then_some((id, label, r))
     };
     for (id, label, r) in [
-        (901u64, "Свернуть", layout.win_min_btn),
+        (901u64, s.tooltip_minimize, layout.win_min_btn),
         (
             902,
             if state.is_maximized {
-                "Восстановить"
+                s.tooltip_restore
             } else {
-                "Развернуть"
+                s.tooltip_maximize
             },
             layout.win_max_btn,
         ),
-        (903, "Закрыть", layout.win_close_btn),
-        (904, "Новая вкладка", layout.new_tab_btn),
+        (903, s.tooltip_close, layout.win_close_btn),
+        (904, s.new_tab, layout.new_tab_btn),
         (
             905,
             if active.is_loading() {
-                "Остановить"
+                s.tooltip_stop
             } else {
-                "Обновить"
+                s.reload
             },
             layout.reload_btn,
         ),
-        (906, "Назад", layout.back_btn),
-        (907, "Вперёд", layout.fwd_btn),
-        (908, "На главную", layout.home_btn),
-        (909, "Данные сайта", layout.lock_btn),
-        (910, "Закладка", layout.star_btn),
-        (911, "Уменьшить масштаб", layout.zoom_out_btn),
-        (912, "Сбросить масштаб", layout.zoom_reset_btn),
-        (913, "Увеличить масштаб", layout.zoom_in_btn),
-        (914, "Найти на странице", layout.find_btn),
-        (915, "Сменить тему", layout.theme_btn),
-        (916, "Инструменты разработчика", layout.devtools_btn),
-        (917, "Меню", layout.menu_btn),
+        (906, s.nav_back, layout.back_btn),
+        (907, s.nav_forward, layout.fwd_btn),
+        (908, s.nav_home, layout.home_btn),
+        (909, s.tooltip_site_info, layout.lock_btn),
+        (910, s.tooltip_bookmark, layout.star_btn),
+        (911, s.tooltip_zoom_out, layout.zoom_out_btn),
+        (912, s.tooltip_zoom_reset, layout.zoom_reset_btn),
+        (913, s.tooltip_zoom_in, layout.zoom_in_btn),
+        (914, s.find_in_page, layout.find_btn),
+        (915, s.tooltip_toggle_theme, layout.theme_btn),
+        (916, s.devtools, layout.devtools_btn),
+        (917, s.tooltip_menu, layout.menu_btn),
     ] {
         if let Some(hit) = check(id, label, r) {
             return Some(hit);
@@ -349,9 +368,9 @@ fn hovered_control(
     }
     if state.show_find {
         for (id, label, r) in [
-            (920u64, "Предыдущее совпадение", layout.find_prev_btn),
-            (921, "Следующее совпадение", layout.find_next_btn),
-            (922, "Закрыть поиск", layout.find_close_btn),
+            (920u64, s.tooltip_find_prev, layout.find_prev_btn),
+            (921, s.tooltip_find_next, layout.find_next_btn),
+            (922, s.tooltip_find_close, layout.find_close_btn),
         ] {
             if let Some(hit) = check(id, label, r) {
                 return Some(hit);
@@ -360,7 +379,7 @@ fn hovered_control(
     }
     for &(idx, _, cr) in &layout.tab_rects {
         if cr.contains(mx, my) {
-            return Some((930 + idx as u64, "Закрыть вкладку", cr));
+            return Some((930 + idx as u64, s.tooltip_close_tab, cr));
         }
     }
     None
@@ -373,6 +392,8 @@ pub fn paint_browser_chrome(
     state: ChromeRenderState<'_>,
 ) {
     motion::set_reduced_motion(ferrum_platform::reduced_motion().unwrap_or(false));
+    let lang = state.storage.settings.language;
+    let s = lang.strings();
     let dark = state.storage.settings.dark_mode;
     let pal = UiPalette::for_theme(dark);
     let (mx, my) = state.mouse_pos;
@@ -731,7 +752,7 @@ pub fn paint_browser_chrome(
             ADDRESS_FONT_SIZE,
             omni_focused,
             state.caret_visible,
-            "Введите адрес сайта или поисковый запрос...",
+            s.omnibox_placeholder,
             &pal,
         );
     }
@@ -994,7 +1015,7 @@ pub fn paint_browser_chrome(
             13.0,
             state.focus == ActiveFocus::FindBar,
             state.caret_visible,
-            "Поиск на странице...",
+            s.find_placeholder,
             &pal,
         );
 
@@ -1063,7 +1084,7 @@ pub fn paint_browser_chrome(
 
     // 10. Плавающая подсказка ссылки внизу слева
     if let Some(raw) = &active.hovered_link {
-        let preview = address::preview(raw, fonts, (layout.webpage_viewport.width - 32.0).max(1.0));
+        let preview = address::preview(raw, fonts, (layout.webpage_viewport.width - 32.0).max(1.0), lang);
         let link = preview.as_str();
         let tw = fonts
             .measure_text(link, FONT_UI, 12.0, 400, false, 0.0)
@@ -1157,7 +1178,7 @@ pub fn paint_browser_chrome(
                 if selected { pal.text } else { pal.muted },
             );
             let is_web = url.starts_with("http://") || url.starts_with("https://");
-            let kind = if is_web { "Сайт" } else { "Страница" };
+            let kind = if is_web { s.suggestion_site } else { s.suggestion_page };
             let cap_w = fonts.measure_text(kind, FONT_UI, 12.0, 500, false, 0.0);
             let cap_x = row_r.x + row_r.width - 16.0 - cap_w;
             let text_x = row_r.x + 46.0;
@@ -1182,7 +1203,7 @@ pub fn paint_browser_chrome(
             let preview_x = text_x + title_w + 10.0;
             let preview_room = (cap_x - 12.0 - preview_x).max(0.0);
             if preview_room > 12.0 {
-                let preview = address::preview(url, fonts, preview_room);
+                let preview = address::preview(url, fonts, preview_room, lang);
                 painter.push_clip(preview_x, row_r.y, preview_room, row_r.height);
                 painter.draw_text(
                     fonts,
@@ -1336,14 +1357,16 @@ fn paint_devtools_panel(
     state: &ChromeRenderState<'_>,
     pal: &UiPalette,
 ) {
+    let lang = state.storage.settings.language;
+    let s = lang.strings();
     let dr = layout.devtools_rect;
     painter.fill_rect(dr.x, dr.y, dr.width, dr.height, pal.panel_bg);
     painter.fill_rect(dr.x, dr.y, 1.0, dr.height, pal.border);
 
     let tabs = [
-        (DevToolsTab::Elements, "Elements"),
-        (DevToolsTab::Console, "Console"),
-        (DevToolsTab::Network, "Network"),
+        (DevToolsTab::Elements, s.devtools_elements),
+        (DevToolsTab::Console, s.devtools_console),
+        (DevToolsTab::Network, s.devtools_network),
     ];
     for (i, (kind, label)) in tabs.iter().enumerate() {
         let br = layout.devtools_tab_btns[i];
@@ -1409,7 +1432,7 @@ fn paint_devtools_panel(
                     fonts,
                     dr.x + 10.,
                     inspect_y + 18.,
-                    &format!("Computed CSS: {tag}"),
+                    &s.computed_css_label(tag),
                     FONT_MONO,
                     12.,
                     700,
@@ -1515,14 +1538,14 @@ fn paint_devtools_panel(
                 12.5,
                 repl_focused,
                 state.caret_visible,
-                "Выполнить JavaScript (Enter)...",
+                s.devtools_repl_placeholder,
                 pal,
             );
             return;
         }
         DevToolsTab::Network => {
             let body = Rect { x: dr.x + 8., y: body_y, width: dr.width - 16., height: body_h };
-            network::paint(painter, fonts, body, &info.network, state.mouse_pos, pal);
+            network::paint(painter, fonts, body, &info.network, state.mouse_pos, pal, lang);
         }
     }
 

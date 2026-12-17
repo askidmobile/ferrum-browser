@@ -21,7 +21,11 @@ mod frames;
 mod view;
 use std::rc::Rc;
 
-use crate::pages::{generate_error_page, generate_internal_page, generate_view_source_page};
+use crate::i18n::Language;
+use crate::pages::{
+    generate_download_complete_page, generate_download_failed_page, generate_error_page,
+    generate_image_error_page, generate_internal_page, generate_view_source_page,
+};
 use crate::storage::BrowserStorage;
 use ferrum_css::{
     parse_stylesheet, ComputedStyle, InteractionState, MediaViewport, Stylesheet,
@@ -252,6 +256,7 @@ pub struct Tab {
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub dark_mode: bool,
+    pub language: Language,
     pub js_enabled: bool,
 
     pub search_matches: Vec<SearchMatch>,
@@ -294,6 +299,7 @@ impl Tab {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let dark_mode = storage.settings.dark_mode;
+        let language = storage.settings.language;
         let js_enabled = storage.settings.js_enabled;
         let zoom = storage.settings.default_zoom;
 
@@ -303,7 +309,7 @@ impl Tab {
             worker: None,
             page_visible: true,
             page_focused: true,
-            title: String::from("Новая вкладка"),
+            title: language.strings().new_tab.to_owned(),
             url: initial_url.clone(),
             resolve_base_url: initial_url.clone(),
             raw_html: String::new(),
@@ -379,6 +385,7 @@ impl Tab {
             viewport_w: viewport_w.max(200.0),
             viewport_h: viewport_h.max(200.0),
             dark_mode,
+            language,
             js_enabled,
             search_matches: Vec::new(),
             active_match: None,
@@ -839,8 +846,12 @@ impl Tab {
                 Url::from_user_input(inner_raw, &storage.settings.search_template);
             if inner_url.scheme == "about" {
                 let (_,raw_html)=self.internal_page(&inner_url,storage);
-                let vs_html =
-                    generate_view_source_page(&inner_url.to_string(), &raw_html, self.dark_mode);
+                let vs_html = generate_view_source_page(
+                    &inner_url.to_string(),
+                    &raw_html,
+                    self.dark_mode,
+                    self.language,
+                );
                 self.install_html_document(
                     url,
                     vs_html,
@@ -849,7 +860,10 @@ impl Tab {
                     storage,
                 );
             } else {
-                self.title = format!("Загрузка view-source:{inner_url}...");
+                self.title = self
+                    .language
+                    .strings()
+                    .tab_loading_view_source_title(&inner_url.to_string());
                 self.spawn_net_task(
                     HttpRequest::get(inner_url.clone()),
                     NetResourceKind::ViewSourceDocument {
@@ -861,7 +875,10 @@ impl Tab {
         }
 
         // 4. Async HTTP / HTTPS / File / Data fetch on worker thread
-        self.title = format!("Загрузка {}...", url.host_header());
+        self.title = self
+            .language
+            .strings()
+            .tab_loading_host_title(&url.host_header());
         self.spawn_net_task(req, NetResourceKind::MainDocument);
         self.needs_repaint = true;
     }
@@ -1415,6 +1432,7 @@ impl Tab {
         }
         rt.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
         rt.dark_mode = self.dark_mode;
+        rt.set_languages(self.language.navigator_languages());
         rt.csp = csp;
         rt.scripting_enabled = self.js_enabled;
         rt.document_base_url = self.resolve_base_url.clone();
@@ -1741,22 +1759,18 @@ impl Tab {
                         #[cfg(not(windows))]
                         let record=storage.save_download(&fname,&final_url.to_string(),&resp.body);
                         if let Some(rec)=record {
-                            let dl_html = format!(
-                                "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Загрузка завершена</title></head>\
-                                <body style='font-family:Segoe UI,sans-serif;padding:32px;background:#0f1117;color:#f1f5f9;'>\
-                                <h2>Файл успешно сохранён</h2>\
-                                <p>Имя файла: <b>{}</b> ({:.1} КБ)</p>\
-                                <p>Путь в проекте: <code>{}</code></p>\
-                                <p><a href='about:downloads' style='color:#60a5fa;'>Открыть менеджер загрузок</a></p></body></html>",
-                                crate::pages::escape_html(&rec.filename),
-                                rec.size_bytes as f32 / 1024.0,
-                                crate::pages::escape_html(&rec.saved_rel_path)
+                            let dl_html = generate_download_complete_page(
+                                &rec.filename,
+                                rec.size_bytes,
+                                &rec.saved_rel_path,
+                                self.dark_mode,
+                                self.language,
                             );
                             self.install_html_document(final_url, dl_html, None, None, storage);
                         } else {
                             // An attachment must never execute as a web page
                             // when writing it to disk was denied or failed.
-                            let html = String::from("<!doctype html><meta charset=utf-8><title>Загрузка не сохранена</title><main style='font:18px Segoe UI;padding:40px'><h1>Загрузка не сохранена</h1><p>Проверьте доступ к папке загрузок и свободное место на диске.</p></main>");
+                            let html = generate_download_failed_page(self.dark_mode, self.language);
                             self.install_html_document(final_url, html, None, None, storage);
                         }
                         action = TabAction::TitleOrUrlChanged;
@@ -1786,7 +1800,8 @@ impl Tab {
                             );
                             self.install_html_document(final_url, html, None, resp.csp, storage);
                         } else {
-                            self.install_html_document(final_url, "<!doctype html><p>Не удалось декодировать изображение.</p>".into(), None, resp.csp, storage);
+                            let html = generate_image_error_page(self.dark_mode, self.language);
+                            self.install_html_document(final_url, html, None, resp.csp, storage);
                         }
                     } else {
                         let html = if ctype.starts_with("text/plain") || ctype.starts_with("application/json")
@@ -1818,12 +1833,13 @@ impl Tab {
                         transfer_size: 0,
                         duration_ms: 0,
                     });
-                    let err_html = generate_error_page(&msg.req_url, &err, self.dark_mode);
+                    let err_html =
+                        generate_error_page(&msg.req_url, &err, self.dark_mode, self.language);
                     let u = self.url.clone();
                     self.install_html_document(
                         u,
                         err_html,
-                        Some(String::from("Ошибка загрузки")),
+                        Some(self.language.strings().tab_load_error_title.to_owned()),
                         None,
                         storage,
                     );
@@ -1832,7 +1848,8 @@ impl Tab {
                 (NetResourceKind::ViewSourceDocument { original_url }, Ok(resp)) => {
                     self.record_net_log(&msg.req_method, &resp);
                     let raw = resp.text();
-                    let vs_html = generate_view_source_page(&original_url, &raw, self.dark_mode);
+                    let vs_html =
+                        generate_view_source_page(&original_url, &raw, self.dark_mode, self.language);
                     let u = self.url.clone();
                     self.install_html_document(
                         u,
@@ -1844,7 +1861,8 @@ impl Tab {
                     action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Err(err)) => {
-                    let err_html = generate_error_page(&original_url, &err, self.dark_mode);
+                    let err_html =
+                        generate_error_page(&original_url, &err, self.dark_mode, self.language);
                     let u = self.url.clone();
                     self.install_html_document(u, err_html, None, None, storage);
                 }
@@ -3804,7 +3822,14 @@ impl Tab {
         if let Some(worker) = &self.worker {
             self.viewport_w = vp_rect.width;
             self.viewport_h = vp_rect.height;
-            worker.paint(painter, fonts, vp_rect, caret_visible, self.dark_mode);
+            worker.paint(
+                painter,
+                fonts,
+                vp_rect,
+                caret_visible,
+                self.dark_mode,
+                self.language,
+            );
             return false;
         }
         self.video_only_nodes.clear();

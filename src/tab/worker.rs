@@ -24,6 +24,7 @@ struct View {
     w: u32,
     h: u32,
     dark: bool,
+    lang: crate::i18n::Language,
     caret: bool,
     visible: bool,
     focused: bool,
@@ -721,6 +722,7 @@ struct SupervisorEvent {
 pub(super) struct Client {
     pipe: Arc<Pipe>,
     thread: Option<JoinHandle<()>>,
+    retry_width: std::cell::Cell<f32>,
     frame: Option<Frame>,
     video: Option<PresentedVideo>,
     video_dirty: bool,
@@ -809,16 +811,16 @@ impl Client {
             v.dark = dark;
         });
     }
-    fn retry_button(view: Rect) -> Rect {
+    fn retry_button(view: Rect, width: f32) -> Rect {
         Rect {
             x: view.x + ((view.width - 430.) * 0.5).max(20.),
             y: view.y + view.height * 0.5 + 14.,
-            width: 171.,
+            width,
             height: 40.,
         }
     }
     pub(super) fn retry_hit(&self, view: Rect, x: f32, y: f32) -> bool {
-        self.thread.is_none() && Self::retry_button(view).contains(x, y)
+        self.thread.is_none() && Self::retry_button(view, self.retry_width.get()).contains(x, y)
     }
     pub(super) fn paint(
         &self,
@@ -827,8 +829,9 @@ impl Client {
         vp: Rect,
         caret: bool,
         dark: bool,
+        lang: crate::i18n::Language,
     ) {
-        let _ = self.paint_dirty(dst, fonts, vp, caret, dark, None);
+        let _ = self.paint_dirty(dst, fonts, vp, caret, dark, lang, None);
     }
     pub(super) fn paint_dirty(
         &self,
@@ -837,6 +840,7 @@ impl Client {
         vp: Rect,
         caret: bool,
         dark: bool,
+        lang: crate::i18n::Language,
         dirty_rows: Option<(u32, u32)>,
     ) -> (u32, u32) {
         let full_span = (
@@ -844,15 +848,20 @@ impl Client {
             (vp.y + vp.height).round().max(0.0) as u32,
         );
         if self.thread.is_none() {
+            let s = lang.strings();
             let palette = crate::ui::UiPalette::for_theme(dark);
-            let b = Self::retry_button(vp);
+            let btn_label = s.crashed_reload_label();
+            let text_w = fonts.measure_text(&btn_label, crate::assets::FONT_UI, 15., 600, false, 0.);
+            let width = (text_w + 36.).max(171.).min((vp.width - 40.).max(171.));
+            self.retry_width.set(width);
+            let b = Self::retry_button(vp, width);
             dst.push_clip(vp.x, vp.y, vp.width, vp.height);
             dst.fill_rect(vp.x, vp.y, vp.width, vp.height, palette.toolbar_bg);
             dst.draw_text(
                 fonts,
                 b.x,
                 b.y - 55.,
-                "Вкладка остановлена",
+                s.tab_crashed_heading,
                 crate::assets::FONT_HEADING,
                 26.,
                 700,
@@ -864,7 +873,7 @@ impl Client {
                 fonts,
                 b.x,
                 b.y - 23.,
-                "Попробуйте открыть страницу снова.",
+                s.tab_crashed_desc,
                 crate::assets::FONT_UI,
                 16.,
                 400,
@@ -875,9 +884,9 @@ impl Client {
             dst.fill_rounded_rect(b.x, b.y, b.width, b.height, [9.; 4], palette.primary);
             dst.draw_text(
                 fonts,
-                b.x + 18.,
+                b.x + (b.width - text_w) * 0.5,
                 b.y + 25.,
-                "Обновить   Ctrl+R",
+                &btn_label,
                 crate::assets::FONT_UI,
                 15.,
                 600,
@@ -893,6 +902,7 @@ impl Client {
             view.h = vp.height.round().max(1.) as u32;
             view.caret = caret;
             view.dark = dark;
+            view.lang = lang;
         });
         if let Some(span) = self
             .frame
@@ -976,7 +986,7 @@ impl Client {
                 self.video = None;
                 self.video_dirty = false;
                 self.pending_dirty_rows = None;
-                tab.title = String::from("Вкладка остановлена — перезагрузите страницу");
+                tab.title = tab.language.strings().tab_crashed_title.to_owned();
                 tab.tls_info = None;
                 tab.http_version = None;
                 tab.needs_repaint = true;
@@ -1335,6 +1345,10 @@ impl Renderer {
             tab.set_page_activity(view.visible, view.focused);
             tab.set_gpu_video_overlay_enabled(view.gpu_video);
             self.store.settings.dark_mode = view.dark;
+            if self.store.settings.language != view.lang {
+                self.store.settings.language = view.lang;
+                tab.set_language(view.lang);
+            }
             tab.set_viewport(view.w as f32, view.h as f32, view.dark);
             if view.visible {
                 tab.needs_repaint = true;
@@ -1713,6 +1727,7 @@ impl Tab {
             w: width.round().max(1.) as u32,
             h: height.round().max(1.) as u32,
             dark: shell.dark_mode,
+            lang: shell.language,
             visible,
             focused: visible,
             caret: false,
@@ -1739,11 +1754,12 @@ impl Tab {
         let started = task.is_ok();
         if !started {
             pipe.stop();
-            shell.title = String::from("Недостаточно ресурсов для новой вкладки");
+            shell.title = shell.language.strings().tab_spawn_failed_title.to_owned();
         }
         shell.worker = Some(Box::new(Client {
             pipe,
             thread: task.ok(),
+            retry_width: std::cell::Cell::new(171.),
             frame: None,
             video: None,
             video_dirty: false,
@@ -1827,7 +1843,15 @@ impl Tab {
         if let Some(worker) = &self.worker {
             self.viewport_w = vp.width;
             self.viewport_h = vp.height;
-            worker.paint_dirty(painter, fonts, vp, caret, self.dark_mode, dirty_rows)
+            worker.paint_dirty(
+                painter,
+                fonts,
+                vp,
+                caret,
+                self.dark_mode,
+                self.language,
+                dirty_rows,
+            )
         } else {
             self.paint(painter, fonts, vp, caret);
             (
@@ -1998,6 +2022,19 @@ impl Tab {
         }
         self.dark_mode = dark;
     }
+    pub(crate) fn change_language(&mut self, lang: crate::i18n::Language) {
+        if let Some(c) = &self.worker {
+            c.configure(|v| v.lang = lang);
+        }
+        self.set_language(lang);
+        if self.is_crashed() {
+            self.title = lang.strings().tab_crashed_title.to_owned();
+            self.needs_repaint = true;
+        }
+    }
+    pub(crate) fn is_crashed(&self) -> bool {
+        self.worker.as_ref().is_some_and(|c| c.thread.is_none())
+    }
     pub(super) fn poll_worker(&mut self) -> TabAction {
         let mut worker = self.worker.take().expect("desktop tab");
         let result = worker.receive(self);
@@ -2044,7 +2081,7 @@ impl Tab {
             self.hovered_link = None;
             c.has_csp = false;
             self.url = req.url.clone();
-            self.title = String::from("Загрузка…");
+            self.title = self.language.strings().tab_loading_generic.to_owned();
             self.pending_requests = 1;
             self.needs_repaint = true;
         }
@@ -2217,7 +2254,7 @@ mod frame_present_tests {
             video_gaps: vec![(7, (1 << 40) | 10, (1 << 40) | 13)],
             view: View {
                 w: 640, h: 480, visible: true, focused: true,
-                dark: false, caret: false, panel: None, gpu_video: true,
+                dark: false, lang: crate::i18n::Language::En, caret: false, panel: None, gpu_video: true,
             },
         };
         let decoded = Work::decode(&work.encode().unwrap()).unwrap();

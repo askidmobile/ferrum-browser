@@ -402,7 +402,8 @@ pub struct ContextMenu {
     pub items: Vec<(String, ContextMenuAction)>,
     pub page: Option<MenuPage>,
     pub selected: Option<usize>,
-    pub(crate) hints: Vec<String>,
+    pub(crate) hints: Vec<(String, bool)>,
+    pub(crate) scroll: usize,
 }
 
 /// Interactive hit-regions computed each frame for crisp 1:1 UI clicking & hover highlights.
@@ -439,6 +440,7 @@ pub struct ChromeLayout {
     pub site_info_confirm: Rect,
     pub context_menu_rect: Rect,
     pub context_menu_rows: Vec<(Rect, ContextMenuAction)>,
+    pub(crate) context_menu_indices: Vec<usize>,
     pub find_box_rect: Rect,
     pub find_prev_btn: Rect,
     pub find_next_btn: Rect,
@@ -581,7 +583,7 @@ impl ChromeLayout {
         }
 
         if let Some(cm) = context_menu {
-            menu::layout(&mut cl, cm, win_w, win_h);
+            menu::layout(&mut cl, cm, win_w, win_h, fonts);
         }
 
         // 3. Bookmarks Bar (`82..112`)

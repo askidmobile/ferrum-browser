@@ -5,7 +5,8 @@
 pub(crate) mod links;
 mod preferences;
 mod shared;
-pub(crate) use preferences::ENGINES;
+pub(crate) use preferences::{ENGINES, engine_display_name};
+use crate::i18n::Language;
 use ferrum_net::sanitize_filename;
 use std::collections::HashMap;
 use std::fs;
@@ -44,6 +45,7 @@ pub struct BrowserSettings {
     pub search_template: String,
     pub js_enabled: bool,
     pub default_zoom: f32,
+    pub language: Language,
 }
 
 impl Default for BrowserSettings {
@@ -56,6 +58,7 @@ impl Default for BrowserSettings {
             search_template: ENGINES[0].1.to_owned(),
             js_enabled: true,
             default_zoom: 1.0,
+            language: Language::En,
         }
     }
 }
@@ -89,11 +92,12 @@ impl BrowserStorage {
     /// No profile reads or writes. Explicit file downloads still use create_new
     /// in the temporary directory, never the user's downloads directory.
     pub fn in_memory() -> Self {
+        let settings = BrowserSettings::default();
         Self {
-            bookmarks: default_bookmarks(),
+            bookmarks: default_bookmarks(settings.language),
             history: Vec::new(),
             downloads: Vec::new(),
-            settings: BrowserSettings::default(),
+            settings,
             origin_storage: Default::default(),
             next_visit: 1,
             channels: Default::default(),
@@ -105,6 +109,11 @@ impl BrowserStorage {
 
     pub fn load() -> Self {
         let _ = fs::create_dir_all(DATA_DIR);
+
+        let (settings, persist_detected_language) = preferences::resolve_initial_settings(
+            load_tsv_lines("settings.tsv"),
+            &ferrum_platform::locale::preferred_languages(),
+        );
 
         let bookmarks = load_tsv_lines("bookmarks.tsv")
             .map(|rows| {
@@ -120,7 +129,7 @@ impl BrowserStorage {
                     })
                     .collect::<Vec<_>>()
             })
-            .unwrap_or_else(default_bookmarks);
+            .unwrap_or_else(|| default_bookmarks(settings.language));
 
         let mut next_visit = 1u64;
         let history = load_tsv_lines("history.tsv")
@@ -173,11 +182,7 @@ impl BrowserStorage {
             }
         }
 
-        let settings = load_tsv_lines("settings.tsv")
-            .map(BrowserSettings::from_rows)
-            .unwrap_or_default();
-
-        Self {
+        let storage = Self {
             channels: Default::default(),
             persistent: true,
             replica: false,
@@ -189,7 +194,11 @@ impl BrowserStorage {
             origin_storage:ferrum_js::StorageNamespace::from_serialized(origin_storage)
                 .with_indexed_db(Self::data_dir().join("indexeddb")),
             next_visit,
+        };
+        if persist_detected_language {
+            let _ = storage.save_settings();
         }
+        storage
     }
 
     pub fn load_origin_local_storage(&self, origin: &str) -> HashMap<String, String> {
@@ -415,10 +424,10 @@ impl BrowserStorage {
     }
 }
 
-fn default_bookmarks() -> Vec<Bookmark> {
+fn default_bookmarks(lang: Language) -> Vec<Bookmark> {
     vec![
         Bookmark {
-            title: String::from("Главная"),
+            title: lang.strings().default_bookmark_home.to_owned(),
             url: String::from("about:home"),
         },
         Bookmark {

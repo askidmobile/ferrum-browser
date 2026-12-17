@@ -4,6 +4,7 @@
 //! copying still operate on the complete URL.
 use super::*;
 use crate::assets::FONT_UI;
+use crate::i18n::Language;
 use ferrum_net::Url;
 
 #[derive(Debug)]
@@ -30,8 +31,7 @@ pub(super) fn elide(s: &str, right: bool, mut fits: impl FnMut(&str) -> bool) ->
     if !fits("…") {
         return String::new();
     }
-    let mut points = value.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
-    points.push(value.len());
+    let points: Vec<usize> = ferrum_render::text::grapheme_boundaries(value).collect();
     let mut low = 0;
     let mut high = points.len();
     while high - low > 1 {
@@ -149,7 +149,7 @@ pub(super) fn display(
     painter.pop_clip();
 }
 
-pub(super) fn preview(raw: &str, fonts: &mut FontSystem, width: f32) -> String {
+pub(super) fn preview(raw: &str, fonts: &mut FontSystem, width: f32, lang: Language) -> String {
     let measure = |s: &str, _: bool| fonts.measure_text(s, FONT_UI, 12., 400, false, 0.);
     if raw.len() <= 64 * 1024
         && let Ok(url) = Url::parse_web(raw, None)
@@ -163,7 +163,7 @@ pub(super) fn preview(raw: &str, fonts: &mut FontSystem, width: f32) -> String {
         return prefix + &domain + &path;
     }
     if raw.len() > 64 * 1024 {
-        return "Длинная ссылка".into();
+        return lang.strings().address_long_link.to_owned();
     }
     let clean = crate::storage::links::text(raw, 512);
     elide(&clean, false, |s| {

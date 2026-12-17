@@ -26,6 +26,7 @@ body {min-height:100vh;color:var(--text);background:var(--sky)}
   background-repeat:no-repeat;background-position:center bottom;background-size:cover;
 }
 nav {position:absolute;z-index:2;right:24px;top:22px;display:flex;align-items:center;gap:2px}
+[dir="rtl"] nav {left:24px;right:auto}
 a {text-decoration:none;color:var(--text)}
 nav a {
   display:flex;align-items:center;gap:8px;font:500 14px/20px var(--font-ui);
@@ -44,6 +45,7 @@ form,.hint {
   box-shadow:0 8px 24px var(--shadow);
   border-radius:16px;
 }
+[dir="rtl"] form,[dir="rtl"] .hint {padding:6px 18px 6px 6px}
 .hint {justify-content:center;color:var(--muted);font-size:15px;padding:0 18px}
 form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ring)}
 .glass {flex-shrink:0;width:20px;height:20px;color:var(--muted);display:flex;align-items:center}
@@ -55,9 +57,9 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 }
 .query::placeholder {color:var(--muted);opacity:1}
 .go {
-  flex-shrink:0;border:none;border-radius:12px;padding:0;width:107px;height:44px;
+  flex-shrink:0;border:none;border-radius:12px;padding:0 18px;min-width:107px;width:auto;height:44px;
   color:#ffffff;background:var(--button);font:500 16px/44px var(--font-ui);
-  cursor:pointer;text-align:center
+  cursor:pointer;text-align:center;white-space:nowrap
 }
 .go:hover {background:var(--button-hover)}
 .go:focus {outline:2px solid var(--focus)}
@@ -84,14 +86,16 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
 }
 @media (max-width:680px) {
   nav {top:12px;right:10px;gap:2px}
+  [dir="rtl"] nav {left:10px;right:auto}
   nav a {padding:8px}
   main {padding-left:16px;padding-right:16px}
   .logo {width:260px;height:60px}
   .shortcuts {gap:4px}
   .shortcut {width:84px}
   form,.hint {padding-left:14px;gap:8px}
+  [dir="rtl"] form,[dir="rtl"] .hint {padding-left:6px;padding-right:14px}
   .query {font-size:15px}
-  .go {font-size:15px;width:88px}
+  .go {font-size:15px;min-width:88px;padding:0 14px}
 }
 @media (max-width:450px) {
   nav span {display:none}
@@ -113,7 +117,7 @@ form:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--focus-ri
   h1 {margin-bottom:10px}
   .logo {width:170px;height:39px}
   form,.hint {height:48px;padding-top:3px;padding-bottom:3px}
-  .go {height:38px;line-height:38px;font-size:14px;width:82px}
+  .go {height:38px;line-height:38px;font-size:14px;min-width:82px;padding:0 12px}
   .shortcuts {margin-top:8px}
   .shortcut {padding-top:4px;padding-bottom:4px}
   .badge {width:38px;height:38px;border-radius:10px;line-height:36px;font-size:16px;margin-bottom:4px}

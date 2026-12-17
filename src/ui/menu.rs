@@ -1,13 +1,16 @@
 //! Popup menus are painted by the window, outside the document surface.
 use super::*;
 use crate::assets::FONT_UI;
-use crate::storage::ENGINES;
+use crate::i18n::Language;
+use crate::storage::{ENGINES, engine_display_name};
+use ferrum_net::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuPage {
     Main,
     Preferences,
     Provider,
+    Language,
     Zoom,
 }
 
@@ -22,8 +25,20 @@ pub enum BrowserCommand {
     BookmarkBar,
     JavaScript,
     Provider(usize),
+    Language(Language),
     Zoom(i8),
     DefaultZoom,
+}
+
+fn max_visible_rows(menu: &ContextMenu, h: f32) -> usize {
+    if menu.page.is_none() {
+        return menu.items.len().max(1);
+    }
+    (((h - 106.) / 32.).floor() as usize).clamp(4, 14)
+}
+
+fn body_slots(menu: &ContextMenu, h: f32) -> usize {
+    max_visible_rows(menu, h).saturating_sub(1).max(1)
 }
 
 impl ContextMenu {
@@ -36,6 +51,8 @@ impl ContextMenu {
         use BrowserCommand as Act;
         use MenuPage as Page;
         let settings = &profile.settings;
+        let lang = settings.language;
+        let s = lang.strings();
         let mut menu = Self {
             x: 0.,
             y: 0.,
@@ -43,98 +60,208 @@ impl ContextMenu {
             page: Some(page),
             selected,
             hints: Vec::new(),
+            scroll: 0,
         };
-        let mut add = |label: &str, hint: &str, cmd| {
+        let mut add = |label: &str, hint: &str, accent: bool, cmd| {
             menu.items
                 .push((label.to_owned(), ContextMenuAction::Browser(cmd)));
-            menu.hints.push(hint.to_owned());
+            menu.hints.push((hint.to_owned(), accent));
         };
         let pct = format!("{:.0}%", zoom * 100.);
-        let state = |v| if v { "Вкл" } else { "Выкл" };
+        let state = |v| if v { s.menu_state_on } else { s.menu_state_off };
         match page {
             Page::Main => {
-                add("Новая вкладка", "Ctrl+T", Act::NewTab);
-                add("Закладки", "Ctrl+Shift+O", Act::Library("about:bookmarks"));
-                add("История", "Ctrl+H", Act::Library("about:history"));
-                add("Загрузки", "Ctrl+J", Act::Library("about:downloads"));
-                add("Найти на странице", "Ctrl+F", Act::Find);
-                add("Масштаб", &pct, Act::Show(Page::Zoom));
-                add("Настройки", "Ctrl+,", Act::Show(Page::Preferences));
-                add("Данные сайтов", "", Act::Library("about:cache"));
-                add("Инструменты разработчика", "F12", Act::DeveloperTools);
+                add(s.new_tab, "Ctrl+T", false, Act::NewTab);
+                add(s.bookmarks, "Ctrl+Shift+O", false, Act::Library("about:bookmarks"));
+                add(s.history, "Ctrl+H", false, Act::Library("about:history"));
+                add(s.downloads, "Ctrl+J", false, Act::Library("about:downloads"));
+                add(s.find_in_page, "Ctrl+F", false, Act::Find);
+                add(s.menu_zoom, &pct, false, Act::Show(Page::Zoom));
+                add(s.settings, "Ctrl+,", false, Act::Show(Page::Preferences));
+                add(s.site_data, "", false, Act::Library("about:cache"));
+                add(s.devtools, "F12", false, Act::DeveloperTools);
             }
             Page::Preferences => {
-                add("Главное меню", "", Act::Show(Page::Main));
-                add("Поиск", settings.engine_name(), Act::Show(Page::Provider));
+                add(s.menu_main, "", false, Act::Show(Page::Main));
+                add(s.menu_search, settings.engine_name(lang), false, Act::Show(Page::Provider));
                 add(
-                    "Тема",
+                    s.theme,
                     if settings.dark_mode {
-                        "Тёмная"
+                        s.theme_dark
                     } else {
-                        "Светлая"
+                        s.theme_light
                     },
+                    false,
                     Act::Theme,
                 );
                 add(
-                    "Панель закладок",
+                    s.bookmark_bar,
                     state(settings.show_bookmark_bar),
+                    settings.show_bookmark_bar,
                     Act::BookmarkBar,
                 );
                 add(
-                    "JavaScript в новых вкладках",
+                    s.js_in_new_tabs,
                     state(settings.js_enabled),
+                    settings.js_enabled,
                     Act::JavaScript,
                 );
-                add("Масштаб", &pct, Act::Show(Page::Zoom));
-                add("Данные сайтов", "", Act::Library("about:cache"));
-                add("Страница настроек", "", Act::Library("about:settings"));
+                // Placed at index 5 so indices 0..=4 keep existing keyboard positions.
+                add(s.menu_language, lang.native_name(), false, Act::Show(Page::Language));
+                add(s.menu_zoom, &pct, false, Act::Show(Page::Zoom));
+                add(s.site_data, "", false, Act::Library("about:cache"));
+                add(s.menu_settings_page, "", false, Act::Library("about:settings"));
             }
             Page::Provider => {
-                add("Настройки", "", Act::Show(Page::Preferences));
-                let selected = |template: &str| {
-                    if template == settings.search_template {
-                        "Выбран"
-                    } else {
-                        ""
-                    }
-                };
-                for (i, (name, template)) in ENGINES.iter().enumerate() {
-                    add(name, selected(template), Act::Provider(i));
+                add(s.settings, "", false, Act::Show(Page::Preferences));
+                for (i, (_, template)) in ENGINES.iter().enumerate() {
+                    let active = *template == settings.search_template;
+                    add(
+                        engine_display_name(i, lang),
+                        if active { s.menu_selected } else { "" },
+                        active,
+                        Act::Provider(i),
+                    );
                 }
                 if let Some(template) = settings.custom_engine() {
                     let name = Url::parse_search_template(template)
                         .map(|u| u.host)
-                        .unwrap_or_else(|| "Свой поиск".to_owned());
-                    add(&name, selected(template), Act::Provider(ENGINES.len()));
+                        .unwrap_or_else(|| s.engine_custom.to_owned());
+                    let active = template == settings.search_template;
+                    add(
+                        &name,
+                        if active { s.menu_selected } else { "" },
+                        active,
+                        Act::Provider(ENGINES.len()),
+                    );
+                }
+            }
+            Page::Language => {
+                add(s.settings, lang.native_name(), false, Act::Show(Page::Preferences));
+                for candidate in Language::ALL {
+                    let active = candidate == lang;
+                    add(
+                        candidate.native_name(),
+                        if active { s.menu_selected } else { "" },
+                        active,
+                        Act::Language(candidate),
+                    );
                 }
             }
             Page::Zoom => {
-                add("Главное меню", &pct, Act::Show(Page::Main));
-                add("Увеличить", "Ctrl++", Act::Zoom(1));
-                add("Уменьшить", "Ctrl+−", Act::Zoom(-1));
-                add("Сбросить до 100%", "Ctrl+0", Act::Zoom(0));
+                add(s.menu_main, &pct, false, Act::Show(Page::Main));
+                add(s.menu_zoom_in, "Ctrl++", false, Act::Zoom(1));
+                add(s.menu_zoom_out, "Ctrl+−", false, Act::Zoom(-1));
+                add(s.menu_zoom_reset, "Ctrl+0", false, Act::Zoom(0));
+                let is_default = (settings.default_zoom - zoom).abs() < 0.001;
                 add(
-                    &format!("Открывать вкладки при {pct}"),
-                    if (settings.default_zoom - zoom).abs() < 0.001 {
-                        "Вкл"
-                    } else {
-                        ""
-                    },
+                    &s.zoom_default_label(&pct),
+                    if is_default { s.menu_state_on } else { "" },
+                    is_default,
                     Act::DefaultZoom,
                 );
             }
         }
         menu
     }
+
+    pub(crate) fn is_scrollable(&self, win_h: f32) -> bool {
+        self.page.is_some() && self.items.len() > max_visible_rows(self, win_h)
+    }
+
+    pub(crate) fn max_scroll(&self, win_h: f32) -> usize {
+        if !self.is_scrollable(win_h) {
+            return 0;
+        }
+        let body_len = self.items.len().saturating_sub(1);
+        body_len.saturating_sub(body_slots(self, win_h))
+    }
+
+    pub(crate) fn scroll_by(&mut self, delta: i32, win_h: f32) {
+        let max = self.max_scroll(win_h);
+        if max == 0 {
+            self.scroll = 0;
+            return;
+        }
+        if delta < 0 {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs() as usize);
+        } else {
+            self.scroll = (self.scroll + delta as usize).min(max);
+        }
+    }
+
+    pub(crate) fn ensure_index_visible(&mut self, index: usize, win_h: f32) {
+        if !self.is_scrollable(win_h) || index == 0 {
+            self.scroll = self.scroll.min(self.max_scroll(win_h));
+            return;
+        }
+        let slots = body_slots(self, win_h);
+        let body_idx = index - 1;
+        if body_idx < self.scroll {
+            self.scroll = body_idx;
+        } else if body_idx >= self.scroll + slots {
+            self.scroll = body_idx + 1 - slots;
+        }
+        self.scroll = self.scroll.min(self.max_scroll(win_h));
+    }
+
+    pub(crate) fn ensure_selected_visible(&mut self, win_h: f32) {
+        if let Some(sel) = self.selected {
+            self.ensure_index_visible(sel, win_h);
+        } else {
+            self.scroll = self.scroll.min(self.max_scroll(win_h));
+        }
+    }
 }
 
-use ferrum_net::Url;
-pub(super) fn layout(cl: &mut ChromeLayout, menu: &ContextMenu, w: f32, h: f32) {
+pub(super) fn layout(
+    cl: &mut ChromeLayout,
+    menu: &ContextMenu,
+    w: f32,
+    h: f32,
+    fonts: &mut FontSystem,
+) {
     let native = menu.page.is_some();
-    let width = (if native { 312f32 } else { 248f32 }).min((w - 12.).max(1.));
-    let count = menu.items.len().max(1) as f32;
-    let row = ((h - 94.) / count).clamp(24., if native { 36. } else { 31. });
-    let height = count * row + 12.;
+    let scrollable = menu.is_scrollable(h);
+    let mut desired = if native { 312f32 } else { 248f32 };
+    for (i, (label, action)) in menu.items.iter().enumerate() {
+        let lw = fonts.measure_text(label, FONT_UI, 13.5, 600, false, 0.);
+        let hw = menu
+            .hints
+            .get(i)
+            .filter(|(v, _)| !v.is_empty())
+            .map_or(0., |(v, _)| {
+                fonts.measure_text(v, FONT_UI, 12.5, 500, false, 0.) + 16.
+            });
+        let back = i == 0 && matches!(menu.page, Some(page) if page != MenuPage::Main);
+        let next = !back && matches!(action, ContextMenuAction::Browser(BrowserCommand::Show(_)));
+        let pad = (if back { 30. } else { 13. })
+            + (if next { 31. } else { 13. })
+            + (if scrollable { 14. } else { 0. })
+            + 18.;
+        desired = desired.max(lw + hw + pad);
+    }
+    let cap = if native { 420f32 } else { 360f32 };
+    let width = desired.min(cap).min((w - 12.).max(1.));
+
+    let indices: Vec<usize> = if scrollable {
+        let slots = body_slots(menu, h);
+        let max_scroll = menu.max_scroll(h);
+        let start = 1 + menu.scroll.min(max_scroll);
+        let end = (start + slots).min(menu.items.len());
+        std::iter::once(0).chain(start..end).collect()
+    } else {
+        (0..menu.items.len()).collect()
+    };
+
+    let count = indices.len().max(1) as f32;
+    let row = if scrollable {
+        ((h - 106.) / count).clamp(26., 34.)
+    } else {
+        ((h - 94.) / count).clamp(24., if native { 36. } else { 31. })
+    };
+    let divider_gap = if scrollable { 5. } else { 0. };
+    let height = count * row + 12. + divider_gap;
     let x = if native { w - width - 9. } else { menu.x };
     let y = if native {
         cl.menu_btn.bottom() + 4.
@@ -149,14 +276,26 @@ pub(super) fn layout(cl: &mut ChromeLayout, menu: &ContextMenu, w: f32, h: f32) 
         width,
         height,
     };
-    for (i, (_, action)) in menu.items.iter().enumerate() {
+    let row_w = width - 12. - if scrollable { 8. } else { 0. };
+    cl.context_menu_rows.clear();
+    cl.context_menu_indices.clear();
+    for (slot, item_idx) in indices.into_iter().enumerate() {
+        let Some((_, action)) = menu.items.get(item_idx) else {
+            continue;
+        };
+        let extra_y = if scrollable && slot > 0 { divider_gap } else { 0. };
         let r = Rect {
             x: left + 6.,
-            y: top + 6. + i as f32 * row,
-            width: width - 12.,
+            y: top + 6. + slot as f32 * row + extra_y,
+            width: if scrollable && slot == 0 {
+                width - 12.
+            } else {
+                row_w
+            },
             height: row,
         };
         cl.context_menu_rows.push((r, action.clone()));
+        cl.context_menu_indices.push(item_idx);
     }
 }
 
@@ -173,17 +312,24 @@ pub(super) fn paint(
     painter.draw_box_shadow(x, y, w, h, [12.; 4], 0., 8., 24., 0., [0, 12, 32, 56]);
     painter.fill_rounded_rect(x, y, w, h, [12.; 4], pal.panel_bg);
     painter.stroke_rounded_border(x, y, w, h, [12.; 4], [1.; 4], [pal.border; 4]);
-    for (i, (r, action)) in layout.context_menu_rows.iter().enumerate() {
-        let Some((label, _)) = menu.items.get(i) else {
+
+    let scrollable = menu.items.len() > layout.context_menu_rows.len();
+    for (slot, (r, action)) in layout.context_menu_rows.iter().enumerate() {
+        let item_idx = layout
+            .context_menu_indices
+            .get(slot)
+            .copied()
+            .unwrap_or(slot);
+        let Some((label, _)) = menu.items.get(item_idx) else {
             continue;
         };
         let highlight = menu
             .selected
-            .map_or_else(|| r.contains(pointer.0, pointer.1), |n| n == i);
+            .map_or_else(|| r.contains(pointer.0, pointer.1), |n| n == item_idx);
         if highlight {
             painter.fill_rounded_rect(r.x, r.y, r.width, r.height, [7.; 4], pal.btn_hover);
         }
-        let back = i == 0 && matches!(menu.page,Some(page) if page!=MenuPage::Main);
+        let back = item_idx == 0 && matches!(menu.page, Some(page) if page != MenuPage::Main);
         let next = !back && matches!(action, ContextMenuAction::Browser(BrowserCommand::Show(_)));
         let mid = r.y + r.height * 0.5;
         if back || next {
@@ -197,8 +343,7 @@ pub(super) fn paint(
         }
         let mut right = r.right() - if next { 31. } else { 13. };
         let left = r.x + if back { 30. } else { 13. };
-        if let Some(hint) = menu.hints.get(i).filter(|v| !v.is_empty()) {
-            let accent = matches!(hint.as_str(), "Вкл" | "Выбран");
+        if let Some((hint, accent)) = menu.hints.get(item_idx).filter(|(v, _)| !v.is_empty()) {
             let width = fonts.measure_text(hint, FONT_UI, 12.5, 500, false, 0.);
             painter.draw_text(
                 fonts,
@@ -210,7 +355,7 @@ pub(super) fn paint(
                 500,
                 false,
                 0.,
-                if accent { pal.link } else { pal.muted },
+                if *accent { pal.link } else { pal.muted },
             );
             right -= width + 8.;
         }
@@ -228,5 +373,23 @@ pub(super) fn paint(
             pal.text,
         );
         painter.pop_clip();
+
+        if scrollable && slot == 0 {
+            painter.fill_rect(x + 10., r.bottom() + 2., w - 20., 1., pal.row_line);
+        }
+    }
+
+    if scrollable && layout.context_menu_rows.len() > 1 {
+        let first_body = layout.context_menu_rows[1].0;
+        let last_body = layout.context_menu_rows[layout.context_menu_rows.len() - 1].0;
+        let track_top = first_body.y + 2.;
+        let track_h = (last_body.bottom() - first_body.y - 4.).max(12.);
+        let total_body = menu.items.len().saturating_sub(1).max(1) as f32;
+        let shown_body = (layout.context_menu_rows.len() - 1) as f32;
+        let max_scroll = (total_body - shown_body).max(1.);
+        let frac = (menu.scroll as f32 / max_scroll).clamp(0., 1.);
+        let thumb_h = (track_h * (shown_body / total_body)).clamp(20., track_h);
+        let thumb_y = track_top + frac * (track_h - thumb_h);
+        painter.fill_rounded_rect(x + w - 8., thumb_y, 4., thumb_h, [2.; 4], pal.border);
     }
 }

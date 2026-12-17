@@ -1,0 +1,334 @@
+//! End-to-end multilingual UI, RTL, HTTP Accept-Language, navigator.languages,
+//! and scrollable 36-language picker integration tests.
+
+use ferrum_browser::{
+    app::BrowserApp,
+    i18n::Language,
+    pages::{generate_error_page, generate_view_source_page},
+    ui::{BrowserCommand, ContextMenuAction, MenuPage},
+};
+use ferrum_platform::{Key, Modifiers, PlatformWindow, WindowConfig, WindowEvent};
+use std::time::{Duration, Instant};
+
+struct Harness {
+    app: BrowserApp,
+    window: PlatformWindow,
+}
+
+impl Harness {
+    fn open(url: &str) -> Self {
+        let window = PlatformWindow::new_headless(WindowConfig {
+            width: 1000,
+            height: 760,
+            ..Default::default()
+        });
+        let app = BrowserApp::new_isolated(1000, 760, Some(url));
+        let mut h = Self { app, window };
+        h.settle();
+        h
+    }
+
+    fn settle(&mut self) {
+        let start = Instant::now();
+        loop {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "navigation did not settle (url={} loading={})",
+                self.app.cur_tab().url,
+                self.app.cur_tab().is_loading()
+            );
+            self.app.tick(&mut self.window);
+            if self.app.needs_redraw {
+                self.app.render_and_present(&mut self.window);
+            }
+            if !self.app.cur_tab().is_loading() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn eval(&mut self, script: &str) -> String {
+        let js = self.app.cur_tab_mut().js.as_mut().expect("js runtime");
+        let val = js.eval_script(script).expect("eval");
+        let out = js.val_to_string(&val);
+        self.app.tick(&mut self.window);
+        out
+    }
+
+    fn key(&mut self, key: Key, key_code: u32, modifiers: Modifiers) {
+        let code = match key {
+            Key::Char(c) => format!("Key{}", c.to_ascii_uppercase()),
+            _ => format!("{key:?}"),
+        };
+        self.app.handle_event(
+            WindowEvent::KeyDown {
+                key,
+                code: code.clone(),
+                key_code,
+                modifiers,
+                repeat: false,
+            },
+            &mut self.window,
+        );
+        self.app.handle_event(
+            WindowEvent::KeyUp {
+                key,
+                code,
+                key_code,
+                modifiers,
+            },
+            &mut self.window,
+        );
+        self.app.tick(&mut self.window);
+        if self.app.needs_redraw {
+            self.app.render_and_present(&mut self.window);
+        }
+    }
+}
+
+#[test]
+fn live_language_switch_updates_settings_start_rtl_http_and_navigator() {
+    let mut h = Harness::open("about:settings");
+    assert_eq!(h.app.storage.settings.language, Language::En);
+    assert_eq!(h.app.cur_tab().title, Language::En.strings().settings);
+    assert_eq!(
+        h.app.window_title(),
+        format!("{} — Ferrum Browser", Language::En.strings().settings)
+    );
+    assert_eq!(
+        h.app.http.accept_language(),
+        Language::En.accept_language_header()
+    );
+    {
+        let doc = h.app.cur_tab().doc().unwrap();
+        let html = doc.get_elements_by_tag_name(doc.root(), "html")[0];
+        assert_eq!(doc.get_attribute(html, "lang").as_deref(), Some("en"));
+        assert_eq!(doc.get_attribute(html, "dir").as_deref(), Some("ltr"));
+    }
+
+    // Switch live to Russian: about:settings reloads in Russian, Accept-Language updates.
+    h.app.set_language(Language::Ru, &mut h.window);
+    h.settle();
+    assert_eq!(h.app.storage.settings.language, Language::Ru);
+    assert_eq!(h.app.cur_tab().title, Language::Ru.strings().settings);
+    assert_eq!(
+        h.app.http.accept_language(),
+        Language::Ru.accept_language_header()
+    );
+    {
+        let doc = h.app.cur_tab().doc().unwrap();
+        let html = doc.get_elements_by_tag_name(doc.root(), "html")[0];
+        assert_eq!(doc.get_attribute(html, "lang").as_deref(), Some("ru"));
+        assert_eq!(doc.get_attribute(html, "dir").as_deref(), Some("ltr"));
+    }
+
+    // Switch live to Arabic: about:settings switches to RTL (dir="rtl", lang="ar").
+    h.app.set_language(Language::Ar, &mut h.window);
+    h.settle();
+    assert_eq!(
+        h.app.http.accept_language(),
+        Language::Ar.accept_language_header()
+    );
+    {
+        let doc = h.app.cur_tab().doc().unwrap();
+        let html = doc.get_elements_by_tag_name(doc.root(), "html")[0];
+        assert_eq!(doc.get_attribute(html, "lang").as_deref(), Some("ar"));
+        assert_eq!(doc.get_attribute(html, "dir").as_deref(), Some("rtl"));
+    }
+
+    // Open about:home and verify Yandex search placeholder adapts cleanly between En and Ru.
+    h.app.set_language(Language::En, &mut h.window);
+    h.settle();
+    h.app.open_new_tab(
+        ferrum_net::Url::parse("about:home").unwrap(),
+        true,
+    );
+    h.settle();
+    let placeholder = |h: &Harness| {
+        let doc = h.app.cur_tab().doc().unwrap();
+        let input = doc.get_element_by_id("term").unwrap();
+        doc.get_attribute(input, "placeholder").unwrap()
+    };
+    assert_eq!(placeholder(&h), "Search DuckDuckGo");
+
+    h.app.set_language(Language::Ru, &mut h.window);
+    h.settle();
+    assert_eq!(placeholder(&h), "Поиск в DuckDuckGo");
+
+    // Verify Yandex localized brand + idiomatic Russian placeholder ("Поиск в Яндексе").
+    h.app.storage.settings.search_template = "https://yandex.ru/search/?text={query}".to_owned();
+    h.app.set_language(Language::En, &mut h.window);
+    h.settle();
+    assert_eq!(placeholder(&h), "Search Yandex");
+
+    h.app.set_language(Language::Ru, &mut h.window);
+    h.settle();
+    assert_eq!(placeholder(&h), "Поиск в Яндексе");
+
+    // Open a JS-enabled page and verify live navigator.language, navigator.languages, and Intl default.
+    let encoded = ferrum_net::url::percent_encode_query(
+        "<!doctype html><title>js-lang</title><body>ok</body>",
+    )
+    .replace('+', "%20");
+    let data_url = format!("data:text/html;charset=utf-8,{encoded}");
+    h.app
+        .open_new_tab(ferrum_net::Url::parse(&data_url).unwrap(), true);
+    h.settle();
+    assert_eq!(h.eval("navigator.language"), "ru-RU");
+    assert_eq!(h.eval("navigator.languages.join(',')"), "ru-RU,ru,en-US,en");
+    assert!(
+        h.eval("new Intl.DateTimeFormat().resolvedOptions().locale")
+            .starts_with("ru"),
+        "Intl default locale should track live Russian language"
+    );
+
+    h.app.set_language(Language::RoMd, &mut h.window);
+    h.settle();
+    assert_eq!(h.eval("navigator.language"), "ro-MD");
+    assert_eq!(
+        h.eval("navigator.languages.join(',')"),
+        "ro-MD,ro,en-US,en"
+    );
+    assert_eq!(
+        h.app.http.accept_language(),
+        "ro-MD,ro;q=0.9,en-US;q=0.8,en;q=0.7"
+    );
+}
+
+#[test]
+fn language_menu_lists_all_36_languages_and_scrolls_with_keyboard_and_wheel() {
+    let mut h = Harness::open("about:home");
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let none = Modifiers::default();
+
+    // Open Preferences menu (Ctrl+,)
+    h.key(Key::Char(','), 188, ctrl);
+    assert_eq!(
+        h.app.context_menu.as_ref().unwrap().page,
+        Some(MenuPage::Preferences)
+    );
+
+    // Language entry lives at row index 5 (0=Main header, 1=Search, 2=Theme, 3=BookmarkBar, 4=JS).
+    // Ctrl+, selects row 1, so 4 Down presses reach row 5.
+    assert_eq!(h.app.context_menu.as_ref().unwrap().selected, Some(1));
+    for _ in 0..4 {
+        h.key(Key::Down, 40, none);
+    }
+    assert_eq!(h.app.context_menu.as_ref().unwrap().selected, Some(5));
+    h.key(Key::Right, 39, none);
+
+    let menu = h.app.context_menu.as_ref().unwrap();
+    assert_eq!(menu.page, Some(MenuPage::Language));
+    // Sticky header (1 item) + all 36 languages = 37 items.
+    assert_eq!(menu.items.len(), 1 + Language::ALL.len());
+    assert!(
+        h.app.chrome_layout.context_menu_rows.len() < menu.items.len(),
+        "36-language menu should scroll instead of overflowing the viewport"
+    );
+    assert_eq!(
+        h.app.chrome_layout.context_menu_rows[0].1,
+        ContextMenuAction::Browser(BrowserCommand::Show(MenuPage::Preferences))
+    );
+    let initial_first_lang = h.app.chrome_layout.context_menu_rows[1].1.clone();
+    assert_eq!(
+        initial_first_lang,
+        ContextMenuAction::Browser(BrowserCommand::Language(Language::ALL[0]))
+    );
+
+    // Jump to bottom with End — scroll must advance so the last language is visible.
+    h.key(Key::End, 35, none);
+    let menu = h.app.context_menu.as_ref().unwrap();
+    let last_idx = menu.items.len() - 1;
+    assert_eq!(menu.selected, Some(last_idx));
+    let expected_last_lang = match &menu.items[last_idx].1 {
+        ContextMenuAction::Browser(BrowserCommand::Language(lang)) => *lang,
+        other => panic!("expected Language action, got {other:?}"),
+    };
+    assert_eq!(expected_last_lang, *Language::ALL.last().unwrap());
+    assert_eq!(
+        h.app.chrome_layout.context_menu_rows[0].1,
+        ContextMenuAction::Browser(BrowserCommand::Show(MenuPage::Preferences)),
+        "header row must remain sticky when scrolled"
+    );
+    assert_ne!(
+        h.app.chrome_layout.context_menu_rows[1].1,
+        initial_first_lang,
+        "End key must scroll 36-language menu"
+    );
+    assert_eq!(
+        h.app.chrome_layout.context_menu_rows.last().unwrap().1,
+        ContextMenuAction::Browser(BrowserCommand::Language(expected_last_lang))
+    );
+
+    // Wheel scroll up adjusts visible rows upward.
+    let before_last_visible = h.app.chrome_layout.context_menu_rows.last().unwrap().1.clone();
+    let menu_x = menu.x + 20.0;
+    let menu_y = menu.y + 40.0;
+    h.app.handle_event(
+        WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            x: menu_x,
+            y: menu_y,
+            modifiers: none,
+        },
+        &mut h.window,
+    );
+    h.app.render_and_present(&mut h.window);
+    let after_last_visible = h.app.chrome_layout.context_menu_rows.last().unwrap().1.clone();
+    assert_ne!(
+        after_last_visible, before_last_visible,
+        "wheel up must scroll menu up"
+    );
+
+    // Jump back to End and press Enter to switch to the last language;
+    // selecting a language returns to Preferences with the Language row (5) selected.
+    h.key(Key::End, 35, none);
+    h.key(Key::Enter, 13, none);
+    h.settle();
+    assert_eq!(h.app.storage.settings.language, expected_last_lang);
+    let menu = h.app.context_menu.as_ref().unwrap();
+    assert_eq!(menu.page, Some(MenuPage::Preferences));
+    assert_eq!(menu.selected, Some(5));
+
+    // Re-entering Language auto-scrolls to keep the active (last) language visible,
+    // and Left returns cleanly to Preferences row 5.
+    h.key(Key::Right, 39, none);
+    assert_eq!(
+        h.app.context_menu.as_ref().unwrap().page,
+        Some(MenuPage::Language)
+    );
+    assert!(
+        h.app
+            .chrome_layout
+            .context_menu_rows
+            .iter()
+            .any(|(_, act)| *act
+                == ContextMenuAction::Browser(BrowserCommand::Language(expected_last_lang))),
+        "reopening Language menu must scroll to keep the active language visible"
+    );
+    h.key(Key::Left, 37, none);
+    let menu = h.app.context_menu.as_ref().unwrap();
+    assert_eq!(menu.page, Some(MenuPage::Preferences));
+    assert_eq!(menu.selected, Some(5));
+}
+
+#[test]
+fn error_and_view_source_pages_respect_language_and_rtl() {
+    let ar_err = generate_error_page("https://example.com/", "timeout", true, Language::Ar);
+    assert!(ar_err.contains(r#"<html lang="ar" dir="rtl">"#));
+    assert!(ar_err.contains(Language::Ar.strings().error_page_retry));
+
+    let ru_src = generate_view_source_page(
+        "https://example.com/",
+        "<h1>Hi</h1>",
+        true,
+        Language::Ru,
+    );
+    assert!(ru_src.contains(r#"<html lang="ru" dir="ltr">"#));
+    assert!(ru_src.contains(Language::Ru.strings().view_source_label));
+}

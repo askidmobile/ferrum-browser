@@ -102,17 +102,31 @@ impl BrowserApp {
         self.show_site_info = false;
         self.suggestions.clear();
         self.selected_suggestion = None;
-        self.context_menu = Some(ContextMenu::browser(
+        let mut menu = ContextMenu::browser(
             page,
             &self.storage,
             self.cur_tab().zoom,
             selected,
-        ));
-        if !self.settings_saved && page == Page::Preferences
-            && let Some(menu) = &mut self.context_menu
-        {
-            menu.hints[0] = "Не удалось сохранить".into();
+        );
+        if page == Page::Language {
+            let active_idx = crate::i18n::Language::ALL
+                .iter()
+                .position(|&l| l == self.storage.settings.language)
+                .map_or(1, |i| i + 1);
+            menu.ensure_index_visible(
+                selected.unwrap_or(active_idx),
+                self.painter.height as f32,
+            );
+        } else {
+            menu.ensure_selected_visible(self.painter.height as f32);
         }
+        if !self.settings_saved && page == Page::Preferences {
+            menu.hints[0] = (
+                self.storage.settings.language.strings().menu_save_failed.into(),
+                false,
+            );
+        }
+        self.context_menu = Some(menu);
         // A second click before paint must not activate an old row at the
         // same position in the next panel.
         self.chrome_layout.context_menu_rows.clear();
@@ -138,10 +152,15 @@ impl BrowserApp {
         let mut reopen = None;
         match cmd {
             Command::Show(page) => {
-                self.open_menu(
-                    page,
-                    keyboard.map(|_| if page == Page::Main { 0 } else { 1 }),
-                );
+                let target = match page {
+                    Page::Main => 0,
+                    Page::Language => crate::i18n::Language::ALL
+                        .iter()
+                        .position(|&l| l == self.storage.settings.language)
+                        .map_or(1, |i| i + 1),
+                    _ => 1,
+                };
+                self.open_menu(page, keyboard.map(|_| target));
             }
             Command::NewTab => self.open_home_tab(),
             Command::Library(url) => {
@@ -176,6 +195,10 @@ impl BrowserApp {
                     self.update_preferences(true);
                 }
                 self.open_menu(Page::Preferences, keyboard.map(|_| 1));
+            }
+            Command::Language(lang) => {
+                self.set_language(lang, window);
+                self.open_menu(Page::Preferences, keyboard.map(|_| 5));
             }
             Command::Zoom(delta) => {
                 let z = if delta == 0 {
@@ -245,6 +268,7 @@ impl BrowserApp {
             return false;
         }
         let selected = menu.selected;
+        let win_h = self.painter.height as f32;
         match key {
             Key::Up | Key::Down | Key::Tab => {
                 let backwards = key == Key::Up || key == Key::Tab && mods.shift;
@@ -253,11 +277,29 @@ impl BrowserApp {
                 } else {
                     selected.map_or(0, |i| (i + 1) % len)
                 });
+                menu.ensure_selected_visible(win_h);
             }
-            Key::Home => menu.selected = Some(0),
-            Key::End => menu.selected = Some(len - 1),
+            Key::PageUp => {
+                let cur = selected.unwrap_or(0);
+                menu.selected = Some(cur.saturating_sub(8));
+                menu.ensure_selected_visible(win_h);
+            }
+            Key::PageDown => {
+                let cur = selected.unwrap_or(0);
+                menu.selected = Some((cur + 8).min(len - 1));
+                menu.ensure_selected_visible(win_h);
+            }
+            Key::Home => {
+                menu.selected = Some(0);
+                menu.ensure_selected_visible(win_h);
+            }
+            Key::End => {
+                menu.selected = Some(len - 1);
+                menu.ensure_selected_visible(win_h);
+            }
             Key::Left if !repeat => match menu.page {
                 Some(Page::Provider) => self.open_menu(Page::Preferences, Some(1)),
+                Some(Page::Language) => self.open_menu(Page::Preferences, Some(5)),
                 Some(Page::Preferences) => self.open_menu(Page::Main, Some(6)),
                 Some(Page::Zoom) => self.open_menu(Page::Main, Some(5)),
                 _ => self.context_menu = None,

@@ -123,7 +123,7 @@ fn internal_settings_button_opens_only_the_native_menu() {
         app.context_menu.as_ref().and_then(|menu| menu.page)
             == Some(ferrum_browser::ui::MenuPage::Preferences)
     };
-    d.until(|a| a.cur_tab().title == "Настройки" && !a.cur_tab().is_loading());
+    d.until(|a| a.cur_tab().title == "Settings" && !a.cur_tab().is_loading());
     assert!(d.app.context_menu.is_none());
     let generation = d.app.cur_tab().nav_generation;
     let dark = d.app.storage.settings.dark_mode;

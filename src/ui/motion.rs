@@ -103,6 +103,8 @@ pub(crate) fn update_tooltip(target: Option<(u64, &'static str)>) -> Option<&'st
                     since: now,
                     shown: false,
                 });
+            } else if let Some(tip) = guard.tip.as_mut() {
+                tip.text = text;
             }
             let tip = guard.tip.as_mut().expect("tip создан выше");
             if !tip.shown
