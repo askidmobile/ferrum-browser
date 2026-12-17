@@ -464,12 +464,12 @@ pub(super) fn apply_stylesheets_and_inline(
         }
     }
 
-    // Precompute deduplicated class-token sets once per element in O(total class bytes) so
-    // bucket lookup and compound `.a.b` matching are O(1) per class requirement.
+    // Precompute deduplicated class-token sets once per element (including `<style>` so
+    // sibling/ancestor combinators like `style.marker + rect` match cleanly) in O(class bytes).
     let class_sets: Vec<Option<HashSet<&str>>> = nodes
         .iter()
         .map(|el| {
-            if el.name == "#text" || el.name == "style" {
+            if el.name == "#text" {
                 return None;
             }
             let raw = get_attr(&el.attrs, "class")?;
@@ -823,16 +823,50 @@ fn matches_compound(
     true
 }
 
-fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+fn contains_ignore_ascii_case(haystack: &str, needle: &str, work: &mut usize) -> bool {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
-    if n.is_empty() {
+    if n.is_empty() || n.len() > h.len() {
         return false;
     }
-    if n.len() > h.len() {
+    if !charge_work(work, h.len().saturating_add(n.len()) / 8) {
         return false;
     }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    if n.len() <= 8 {
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    // Linear-time KMP over ASCII-lowercased bytes: strictly O(|h| + |n|) worst-case.
+    let mut lps = vec![0u32; n.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < n.len() {
+        if n[i].to_ascii_lowercase() == n[len].to_ascii_lowercase() {
+            len += 1;
+            lps[i] = len as u32;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1] as usize;
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let mut hi = 0usize;
+    let mut ni = 0usize;
+    while hi < h.len() {
+        if h[hi].to_ascii_lowercase() == n[ni].to_ascii_lowercase() {
+            hi += 1;
+            ni += 1;
+            if ni == n.len() {
+                return true;
+            }
+        } else if ni != 0 {
+            ni = lps[ni - 1] as usize;
+        } else {
+            hi += 1;
+        }
+    }
+    false
 }
 
 fn charge_work(work: &mut usize, cost: usize) -> bool {
@@ -913,12 +947,12 @@ fn matches_attr(attrs: &[(String, String)], matcher: &AttrMatcher, work: &mut us
             if matcher.value.is_empty() {
                 return false;
             }
-            if !charge_work(work, actual.len() / 16) {
-                return false;
-            }
             if matcher.case_insensitive {
-                contains_ignore_ascii_case(actual, &matcher.value)
+                contains_ignore_ascii_case(actual, &matcher.value, work)
             } else {
+                if !charge_work(work, actual.len().saturating_add(matcher.value.len()) / 16) {
+                    return false;
+                }
                 actual.contains(&matcher.value)
             }
         }

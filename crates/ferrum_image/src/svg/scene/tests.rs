@@ -566,6 +566,37 @@ fn standalone_svg_style_hardening_nth_overflow_many_siblings_and_amplification()
         "2k attr ~= checks x 20k tokens took too long: {:?}",
         start_attr.elapsed()
     );
+
+    // 8. Case-insensitive `[attr*="..." i]` substring matching stays strictly linear (KMP).
+    let mut ci_sub = String::with_capacity(800 * 1024);
+    ci_sub.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>rect[data-x*=""##);
+    for _ in 0..256_000 {
+        ci_sub.push('a');
+    }
+    ci_sub.push_str(r##"b" i]{fill:#FF0000}</style><rect width="4" height="4" fill="#00AA00" data-x=""##);
+    for _ in 0..512_000 {
+        ci_sub.push('a');
+    }
+    ci_sub.push_str(r##""/></svg>"##);
+    let start_kmp = std::time::Instant::now();
+    let kmp_img = decode_svg(ci_sub.as_bytes()).expect("large case-insensitive *= must decode linearly");
+    assert!(
+        start_kmp.elapsed().as_secs() < 5,
+        "case-insensitive *= KMP probe took too long: {:?}",
+        start_kmp.elapsed()
+    );
+    assert_eq!(kmp_img.get_pixel(2, 2), [0x00, 0xAA, 0x00, 255]);
+}
+
+#[test]
+fn standalone_svg_style_element_class_participates_in_combinators() {
+    let img = icon(
+        r##"<svg viewBox="0 0 10 10" width="10" height="10">
+            <style class="marker">style.marker + rect { fill: #FF0000; }</style>
+            <rect width="10" height="10" fill="#0000FF"/>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0xFF, 0x00, 0x00, 255]);
 }
 
 #[test]
