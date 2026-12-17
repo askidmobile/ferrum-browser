@@ -832,6 +832,45 @@ fn navigator_brand(rt: &JsRuntime, this: &JsVal) -> bool {
     matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.navigator") == Some(id))
 }
 
+fn navigator_languages_array(rt: &mut JsRuntime) -> ObjId {
+    let default_pair = ["en-US", "en"];
+    let effective_len = if rt.languages.is_empty() {
+        default_pair.len()
+    } else {
+        rt.languages.len()
+    };
+    if let Some(id) = rt.navigator_languages_obj
+        && let ObjectKind::Array(items) = &rt.heap[id.0].kind
+        && items.len() == effective_len
+        && (if rt.languages.is_empty() {
+            items
+                .iter()
+                .zip(default_pair)
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang))
+        } else {
+            items
+                .iter()
+                .zip(&rt.languages)
+                .all(|(val, lang)| matches!(val, JsVal::Str(s) if &**s == lang.as_str()))
+        })
+    {
+        return id;
+    }
+    let items: Vec<JsVal> = if rt.languages.is_empty() {
+        default_pair.into_iter().map(JsVal::str).collect()
+    } else {
+        rt.languages.iter().map(JsVal::str).collect()
+    };
+    let arr = rt.alloc_array(items);
+    let obj = &mut rt.heap[arr.0];
+    obj.extensible = false;
+    obj.sealed_elements = true;
+    obj.frozen_elements = true;
+    obj.length_readonly = true;
+    rt.navigator_languages_obj = Some(arr);
+    arr
+}
+
 fn install_navigator(rt: &mut JsRuntime) {
     let class = if rt.workers.dedicated() { "WorkerNavigator" } else { "Navigator" };
     let (_, proto) = crate::channels::interface(rt, class,
@@ -850,14 +889,18 @@ fn install_navigator(rt: &mut JsRuntime) {
     let nav = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
     rt.dom_interfaces.insert("@nav.navigator", nav);
     rt.set_prop_raw(nav, "userAgent", JsVal::str(&rt.http_client.user_agent.clone()));
-    rt.set_prop_raw(nav, "language", JsVal::str("ru-RU"));
-    let langs = rt.alloc_array(vec![
-        JsVal::str("ru-RU"),
-        JsVal::str("ru"),
-        JsVal::str("en-US"),
-        JsVal::str("en"),
-    ]);
-    rt.set_prop_raw(nav, "languages", JsVal::Object(langs));
+    native_getter_enum(rt, proto, "language", "get language", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str(rt.default_locale()))
+    });
+    native_getter_enum(rt, proto, "languages", "get languages", |rt, this, _| {
+        if !navigator_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Object(navigator_languages_array(rt)))
+    });
     rt.set_prop_raw(nav, "platform", JsVal::str("Win32"));
     rt.set_prop_raw(nav, "vendor", JsVal::str("Google Inc."));
     rt.set_prop_raw(nav, "vendorSub", JsVal::str(""));

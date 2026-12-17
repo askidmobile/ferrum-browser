@@ -262,6 +262,23 @@ impl Options {
         Ok(Some(n as usize))
     }
 }
+/// Resolves the runtime's active default locale through CLDR without panicking
+/// on region-qualified tags that are not direct `cldr.bin` keys (e.g. `zh-CN`,
+/// `uz-UZ`). Falls back to `"en-US"`.
+fn default_locale(rt: &JsRuntime) -> (Locale, String) {
+    for raw in &rt.languages {
+        if let Some(canon) = locales::canonicalize(raw)
+            && let Some((loc, matched)) = Locale::matched(&canon)
+        {
+            return (loc, matched.to_owned());
+        }
+    }
+    (
+        Locale::direct("en-US").expect("en-US must exist in cldr.bin"),
+        String::from("en-US"),
+    )
+}
+
 #[derive(Clone)]
 struct Settings {
     locale: Locale,
@@ -279,8 +296,14 @@ impl Settings {
         }
         let (locale, matched, tag) = requested
             .iter()
-            .find_map(|s| Locale::matched(s).map(|(loc, matched)| (loc, matched, s.as_str())))
-            .unwrap_or((Locale::direct("ru-RU").unwrap(), "ru-RU", "ru-RU"));
+            .find_map(|s| {
+                Locale::matched(s)
+                    .map(|(loc, matched)| (loc, matched.to_owned(), s.clone()))
+            })
+            .unwrap_or_else(|| {
+                let (loc, matched) = default_locale(rt);
+                (loc, matched.clone(), matched)
+            });
         let system = locale
             .lookup("defaultNumberingSystem")
             .unwrap_or("latn")
@@ -288,11 +311,11 @@ impl Settings {
         Ok((
             Self {
                 locale,
-                tag: matched.to_string(),
+                tag: matched,
                 system,
             },
             opts,
-            tag.to_owned(),
+            tag,
         ))
     }
     fn numbering(
@@ -409,5 +432,204 @@ impl Parts {
         } else {
             Ok(JsVal::str(self.text()))
         }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use crate::JsRuntime;
+    use ferrum_html::parse_html;
+    use ferrum_net::{HttpClient, Url};
+    use std::time::{Duration, Instant};
+
+    fn test_runtime() -> JsRuntime {
+        JsRuntime::new(
+            parse_html("<body></body>"),
+            Url::parse("https://locale.example/").unwrap(),
+            HttpClient::new(),
+        )
+    }
+
+    fn eval_str(rt: &mut JsRuntime, code: &str) -> String {
+        let val = rt
+            .eval_script(code)
+            .unwrap_or_else(|e| panic!("JS error: {e}\ncode: {code}"));
+        rt.val_to_string(&val)
+    }
+
+    #[test]
+    fn navigator_language_and_languages_default_identity_frozen_and_live_update() {
+        let mut rt = test_runtime();
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                var first = navigator.languages;
+                var strictPushErr = false;
+                var strictSetErr = false;
+                var brandErr = false;
+                try { (function(){ "use strict"; navigator.languages.push("zz"); })(); } catch (e) { strictPushErr = e.name === "TypeError"; }
+                try { (function(){ "use strict"; navigator.languages[0] = "zz"; })(); } catch (e) { strictSetErr = e.name === "TypeError"; }
+                try { Object.getOwnPropertyDescriptor(Navigator.prototype, "language").get.call({}); } catch (e) { brandErr = e.name === "TypeError"; }
+                [
+                    navigator.language,
+                    navigator.languages.join(","),
+                    navigator.languages === first,
+                    Object.isFrozen(navigator.languages),
+                    strictPushErr,
+                    strictSetErr,
+                    brandErr
+                ].join("|")
+                "#
+            ),
+            "en-US|en-US,en|true|true|true|true|true"
+        );
+
+        // Cached FrozenArray must survive GC and keep exact identity.
+        rt.collect_garbage();
+        assert_eq!(eval_str(&mut rt, "navigator.languages === first"), "true");
+
+        // No-op set_languages preserves array identity.
+        rt.set_languages(vec!["en-US".into(), "en".into()]);
+        assert_eq!(eval_str(&mut rt, "navigator.languages === first"), "true");
+
+        // Live language switch updates both properties and allocates a new frozen array.
+        rt.set_languages(vec!["ro-MD".into(), "ro".into(), "en-US".into(), "en".into()]);
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                var second = navigator.languages;
+                [
+                    navigator.language,
+                    second.join(","),
+                    second !== first,
+                    navigator.languages === second,
+                    Object.isFrozen(second)
+                ].join("|")
+                "#
+            ),
+            "ro-MD|ro-MD,ro,en-US,en|true|true|true"
+        );
+
+        // Empty / whitespace-only list falls back safely to en-US.
+        rt.set_languages(vec![String::new(), String::from("   ")]);
+        assert_eq!(
+            eval_str(&mut rt, "navigator.language + '|' + navigator.languages.join(',')"),
+            "en-US|en-US,en"
+        );
+    }
+
+    #[test]
+    fn dedicated_worker_inherits_runtime_languages() {
+        let mut rt = test_runtime();
+        rt.set_languages(vec!["tr-TR".into(), "tr".into(), "en-US".into()]);
+        eval_str(
+            &mut rt,
+            r#"
+            var workerResult = "";
+            var workerErr = "";
+            var code = [
+                "var l = navigator.languages;",
+                "postMessage([",
+                "  navigator.language,",
+                "  l.join(','),",
+                "  l === navigator.languages,",
+                "  Object.isFrozen(l),",
+                "  new Intl.DateTimeFormat().resolvedOptions().locale,",
+                "  'i'.toLocaleUpperCase()",
+                "].join('|'));"
+            ].join("\n");
+            var url = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+            var w = new Worker(url);
+            w.onmessage = function(e) { workerResult = String(e.data); w.terminate(); };
+            w.onerror = function(e) { workerErr = String(e.message || "error"); w.terminate(); };
+            "#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            rt.tick_timers_and_raf();
+            let done = eval_str(&mut rt, "workerResult || workerErr");
+            if !done.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(eval_str(&mut rt, "workerErr"), "");
+        assert_eq!(
+            eval_str(&mut rt, "workerResult"),
+            "tr-TR|tr-TR,tr,en-US|true|true|tr-TR|\u{0130}"
+        );
+    }
+
+    #[test]
+    fn intl_defaults_handle_all_36_target_locales_and_turkish_casing() {
+        const TARGET_LOCALES: [&str; 36] = [
+            "en-US", "ru-RU", "zh-CN", "zh-TW", "es-ES", "it-IT", "pt-BR", "de-DE", "fr-FR",
+            "ar-SA", "tr-TR", "th-TH", "ko-KR", "ja-JP", "tt-RU", "tg-TJ", "uz-UZ", "ka-GE",
+            "kk-KZ", "be-BY", "uk-UA", "ro-MD", "ro-RO", "pl-PL", "bg-BG", "fi-FI", "sv-SE",
+            "nb-NO", "da-DK", "nl-NL", "cs-CZ", "el-GR", "vi-VN", "id-ID", "az-AZ", "ky-KG",
+        ];
+
+        let mut rt = test_runtime();
+        for tag in TARGET_LOCALES {
+            rt.set_languages(vec![tag.to_owned(), "en-US".into()]);
+            let out = eval_str(
+                &mut rt,
+                r#"
+                var dtf = new Intl.DateTimeFormat(undefined, { timeZone: "UTC", dateStyle: "medium" });
+                var nf = new Intl.NumberFormat();
+                var col = new Intl.Collator();
+                [
+                    dtf.resolvedOptions().locale,
+                    dtf.format(new Date(Date.UTC(2025, 0, 15, 12, 0, 0))),
+                    nf.resolvedOptions().locale,
+                    nf.format(12345.67),
+                    col.resolvedOptions().locale,
+                    col.compare("a", "b"),
+                    "i".toLocaleUpperCase(),
+                    "I".toLocaleLowerCase()
+                ].join("|")
+                "#,
+            );
+            let parts: Vec<&str> = out.split('|').collect();
+            assert_eq!(parts.len(), 8, "unexpected output for {tag}: {out}");
+            assert!(!parts[0].is_empty(), "empty DateTimeFormat locale for {tag}");
+            assert!(!parts[1].is_empty(), "empty DateTimeFormat output for {tag}");
+            assert!(!parts[2].is_empty(), "empty NumberFormat locale for {tag}");
+            assert!(!parts[3].is_empty(), "empty NumberFormat output for {tag}");
+            assert!(!parts[4].is_empty(), "empty Collator locale for {tag}");
+            assert_eq!(parts[5], "-1", "Collator compare failed for {tag}");
+
+            if matches!(tag, "tr-TR" | "az-AZ") {
+                assert_eq!(parts[6], "\u{0130}", "dotted I uppercase failed for {tag}");
+                assert_eq!(parts[7], "\u{0131}", "dotless i lowercase failed for {tag}");
+            } else {
+                assert_eq!(parts[6], "I", "uppercase failed for {tag}");
+                assert_eq!(parts[7], "i", "lowercase failed for {tag}");
+            }
+        }
+
+        // Verify live Intl behavior switches cleanly between en-US and ru-RU.
+        rt.set_languages(vec!["en-US".into(), "en".into()]);
+        assert_eq!(
+            eval_str(&mut rt, "new Intl.NumberFormat().format(1234.5)"),
+            "1,234.5"
+        );
+        rt.set_languages(vec!["ru-RU".into(), "ru".into()]);
+        assert_eq!(
+            eval_str(&mut rt, "new Intl.NumberFormat().format(1234.5)"),
+            "1\u{a0}234,5"
+        );
+
+        // Unsupported / malformed tags fall back cleanly to en-US without panicking.
+        rt.set_languages(vec!["not--a--tag".into(), "zz-ZZ".into()]);
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                "new Intl.DateTimeFormat().resolvedOptions().locale + '|' + new Intl.Collator().resolvedOptions().locale"
+            ),
+            "en-US|en-US"
+        );
     }
 }

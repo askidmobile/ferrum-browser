@@ -304,6 +304,7 @@ fn run(init: loader::Init, scope: Scope) {
         loaded.http,
         state,
     );
+    rt.set_languages(loaded.languages);
     rt.csp = loaded.policy;
     rt.connect_channels(&loaded.bus, &loaded.partition);
     // The worker gets the creator's storage key, including the top-level site.
