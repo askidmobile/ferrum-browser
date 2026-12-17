@@ -492,4 +492,82 @@ fn standalone_svg_style_hardening_nth_overflow_many_siblings_and_amplification()
         err.contains("SVG style byte limit exceeded"),
         "unexpected amplification error: {err}"
     );
+
+    // 4. Repeated declarations in a single rule deduplicate & respect work budget (fast, linear).
+    let mut dup_decls = String::with_capacity(260 * 1024);
+    dup_decls.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>rect{"##);
+    for _ in 0..20_000 {
+        dup_decls.push_str("fill:red;");
+    }
+    dup_decls.push_str("}</style>");
+    for _ in 0..4_000 {
+        dup_decls.push_str("<rect/>");
+    }
+    dup_decls.push_str("</svg>");
+    let start_dup = std::time::Instant::now();
+    assert!(decode_svg(dup_decls.as_bytes()).is_ok());
+    assert!(
+        start_dup.elapsed().as_secs() < 5,
+        "20k repeated declarations x 4k rects took too long: {:?}",
+        start_dup.elapsed()
+    );
+
+    // 5. Malformed `</` runs inside <style> scan in strictly linear O(N) time.
+    let mut bad_close = String::with_capacity(850 * 1024);
+    bad_close.push_str(r##"<svg viewBox="0 0 4 4" width="4" height="4"><style>"##);
+    for _ in 0..400_000 {
+        bad_close.push_str("</");
+    }
+    bad_close.push_str("x></style><rect width=\"4\" height=\"4\" fill=\"#00AAFF\"/></svg>");
+    let start_scan = std::time::Instant::now();
+    let scanned = decode_svg(bad_close.as_bytes()).expect("malformed </ runs must decode linearly");
+    assert!(
+        start_scan.elapsed().as_secs() < 5,
+        "400k malformed </ runs took too long: {:?}",
+        start_scan.elapsed()
+    );
+    assert_eq!(scanned.get_pixel(2, 2), [0x00, 0xAA, 0xFF, 255]);
+}
+
+#[test]
+fn standalone_svg_style_media_viewport_and_empty_char_data() {
+    // 1. Both `@media` rules and `<style media="...">` use the requested decode viewport.
+    let responsive = br##"<svg viewBox="0 0 10 10" width="10" height="10">
+        <style>
+            rect { fill: #FF0000; }
+            @media (min-width: 50px) { rect.m { fill: #0000FF; } }
+        </style>
+        <style media="(min-width: 50px)">
+            rect.tag { fill: #00CC00; }
+        </style>
+        <rect class="m" x="0" y="0" width="5" height="10"/>
+        <rect class="tag" x="5" y="0" width="5" height="10"/>
+    </svg>"##;
+    let small = decode_svg(responsive).unwrap();
+    assert_eq!(small.get_pixel(2, 5), [0xFF, 0x00, 0x00, 255]);
+    assert_eq!(small.get_pixel(7, 5), [0xFF, 0x00, 0x00, 255]);
+
+    let large = decode_svg_sized(responsive, Some(100), Some(100), [0, 0, 0, 255]).unwrap();
+    assert_eq!(large.get_pixel(25, 50), [0x00, 0x00, 0xFF, 255]);
+    assert_eq!(large.get_pixel(75, 50), [0x00, 0xCC, 0x00, 255]);
+
+    // 2. Non-empty character data in <desc>/<title> prevents `:empty` matching, while XML comments do not.
+    let empty_check = icon(
+        r##"<svg viewBox="0 0 30 10" width="30" height="10">
+            <style>
+                rect { fill: #0000FF; }
+                desc:empty + rect { fill: #FF0000; }
+                title:empty + rect { fill: #00FF00; }
+            </style>
+            <desc>Not empty</desc>
+            <rect x="0" y="0" width="10" height="10"/>
+            <desc><!-- comment only --></desc>
+            <rect x="10" y="0" width="10" height="10"/>
+            <title><![CDATA[Also not empty]]></title>
+            <rect x="20" y="0" width="10" height="10"/>
+        </svg>"##,
+    );
+    assert_eq!(empty_check.get_pixel(5, 5), [0x00, 0x00, 0xFF, 255]);
+    assert_eq!(empty_check.get_pixel(15, 5), [0xFF, 0x00, 0x00, 255]);
+    assert_eq!(empty_check.get_pixel(25, 5), [0x00, 0x00, 0xFF, 255]);
 }

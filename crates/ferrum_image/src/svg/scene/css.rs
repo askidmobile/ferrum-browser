@@ -44,9 +44,9 @@ pub(super) fn is_protected_attr(prop: &str) -> bool {
     )
 }
 
-/// Reads the body of an open `<style>` element up to its matching `</style>` closing tag,
-/// preserving `<![CDATA[...]]>` verbatim, skipping XML comments `<!--...-->`, and decoding
-/// XML entities in regular character data.
+/// Reads the body of an open `<style>` element up to its matching `</style>` closing tag
+/// in strictly linear O(N) time, preserving `<![CDATA[...]]>` verbatim, skipping XML
+/// comments `<!--...-->`, and decoding XML entities in regular character data.
 pub(super) fn read_style_block(remaining: &mut &str, budget: &mut usize) -> String {
     let mut out = String::new();
     let s = *remaining;
@@ -118,16 +118,35 @@ pub(super) fn read_style_block(remaining: &mut &str, budget: &mut usize) -> Stri
             return out;
         }
 
-        if let Some(after_slash) = tail.strip_prefix("</")
-            && let Some(gt) = after_slash.find('>')
-        {
-            let close_name = after_slash[..gt].trim();
-            let local = close_name.rsplit(':').next().unwrap_or("");
-            if local.eq_ignore_ascii_case("style") {
-                append_decoded(&mut out, &s[seg_start..lt], budget);
-                *remaining = &after_slash[gt + 1..];
-                return out;
+        if bytes.get(lt + 1) == Some(&b'/') {
+            // Single-pass closing-tag scan: never scan past a nested `<`, guaranteeing O(N) time.
+            let mut p = lt + 2;
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
             }
+            let name_start = p;
+            while p < bytes.len()
+                && !matches!(bytes[p], b'<' | b'>' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                p += 1;
+            }
+            let close_name = &s[name_start..p];
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bytes.get(p) == Some(&b'>') {
+                let local = close_name.rsplit(':').next().unwrap_or("");
+                if local.eq_ignore_ascii_case("style") {
+                    append_decoded(&mut out, &s[seg_start..lt], budget);
+                    *remaining = &s[p + 1..];
+                    return out;
+                }
+                i = p + 1;
+                continue;
+            }
+            // Stopped at `<` or EOF; resume directly from `p` so bytes are never rescanned.
+            i = p.max(lt + 2);
+            continue;
         }
 
         i = lt + 1;
@@ -276,20 +295,31 @@ pub(super) fn apply_inline_only(attrs: &mut Attrs) {
     }
 }
 
+struct MatchTree<'a> {
+    nodes: &'a [Element],
+    parents: &'a [Option<usize>],
+    prev_sib: &'a [Option<usize>],
+    has_char_data: &'a [bool],
+    siblings: Option<&'a SiblingIndex>,
+}
+
 /// Parses `<style>` blocks, matches selectors against the parsed SVG tree, and applies
 /// winning CSS + inline declarations onto each element's attributes in cascade order.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_stylesheets_and_inline(
     nodes: &mut [Element],
     parents: &[Option<usize>],
     prev_sib: &[Option<usize>],
+    has_char_data: &[bool],
     blocks: &[StyleBlock],
+    requested_size: (Option<u32>, Option<u32>),
     attr_count: &mut usize,
 ) -> Result<(), String> {
     if blocks.is_empty() {
         return apply_inline_all(nodes, attr_count);
     }
 
-    let viewport = root_viewport(&nodes[0]);
+    let viewport = root_viewport(&nodes[0], requested_size);
     let mut rules: Vec<IndexedRule> = Vec::new();
     let mut decl_order = 0usize;
 
@@ -321,23 +351,43 @@ pub(super) fn apply_stylesheets_and_inline(
             if selectors.is_empty() {
                 continue;
             }
-            let mut declarations = Vec::new();
+            // Deduplicate repeated declarations within the same rule so repeated properties
+            // cannot multiply work across matching elements. Within a single rule every
+            // declaration shares the same specificity, so only the highest `(important, order)`
+            // declaration per property can ever win.
+            let mut rule_winners: HashMap<String, (bool, usize, String)> = HashMap::new();
             for d in rule.declarations {
                 if is_protected_attr(&d.property) {
                     continue;
                 }
                 let order = decl_order;
                 decl_order = decl_order.saturating_add(1);
-                declarations.push(OrderedDecl {
-                    property: d.property,
-                    value: d.value,
-                    important: d.important,
-                    order,
-                });
+                match rule_winners.get_mut(&d.property) {
+                    Some((existing_imp, existing_ord, existing_val)) => {
+                        if (d.important, order) > (*existing_imp, *existing_ord) {
+                            *existing_imp = d.important;
+                            *existing_ord = order;
+                            *existing_val = d.value;
+                        }
+                    }
+                    None => {
+                        rule_winners.insert(d.property, (d.important, order, d.value));
+                    }
+                }
             }
-            if declarations.is_empty() {
+            if rule_winners.is_empty() {
                 continue;
             }
+            let mut declarations: Vec<OrderedDecl> = rule_winners
+                .into_iter()
+                .map(|(property, (important, order, value))| OrderedDecl {
+                    property,
+                    value,
+                    important,
+                    order,
+                })
+                .collect();
+            declarations.sort_by_key(|d| d.order);
             rules.push(IndexedRule {
                 selectors,
                 declarations,
@@ -378,70 +428,55 @@ pub(super) fn apply_stylesheets_and_inline(
     // Match against the raw XML tree first so CSS mutations never affect attribute selectors.
     // Rule strings are borrowed during matching and checked against MAX_CASCADED_BYTES before
     // cloning, preventing memory amplification from large values matching thousands of nodes.
+    let tree = MatchTree {
+        nodes,
+        parents,
+        prev_sib,
+        has_char_data,
+        siblings: siblings.as_ref(),
+    };
     let mut work = MAX_MATCH_WORK;
     let mut cascaded_bytes = 0usize;
     let mut projected_attrs = *attr_count;
     let mut updates: Vec<(usize, Vec<(String, String)>)> = Vec::new();
-    let mut candidates: Vec<(usize, usize)> = Vec::new();
     let mut seen_classes: HashSet<&str> = HashSet::new();
 
-    for id in 0..nodes.len() {
-        let el = &nodes[id];
+    for id in 0..tree.nodes.len() {
+        let el = &tree.nodes[id];
         if el.name == "#text" || el.name == "style" {
             continue;
         }
-        candidates.clear();
-        if let Some(el_id) = get_attr(&el.attrs, "id")
-            && let Some(list) = by_id.get(el_id)
-        {
-            candidates.extend_from_slice(list);
-        }
-        if let Some(class_attr) = get_attr(&el.attrs, "class") {
-            seen_classes.clear();
-            for cls in class_attr.split_ascii_whitespace() {
-                if seen_classes.insert(cls)
-                    && let Some(list) = by_class.get(cls)
-                {
-                    candidates.extend_from_slice(list);
-                }
-            }
-        }
-        if let Some(list) = by_tag.get(el.name.as_str()) {
-            candidates.extend_from_slice(list);
-        }
-        candidates.extend_from_slice(&universal);
 
         let mut winners: HashMap<Cow<'_, str>, (CascadeKey, Cow<'_, str>)> = HashMap::new();
 
-        for &(rule_idx, sel_idx) in &candidates {
-            if work == 0 {
-                break;
+        if work > 0 {
+            if let Some(el_id) = get_attr(&el.attrs, "id")
+                && let Some(list) = by_id.get(el_id)
+            {
+                apply_bucket(&tree, &rules, id, list, &mut work, &mut winners);
             }
-            let rule = &rules[rule_idx];
-            let sel = &rule.selectors[sel_idx];
-            if matches_complex(
-                nodes,
-                parents,
-                prev_sib,
-                siblings.as_ref(),
-                id,
-                sel,
-                &mut work,
-            ) {
-                for decl in &rule.declarations {
-                    let key = CascadeKey {
-                        important: decl.important,
-                        is_inline: false,
-                        specificity: sel.specificity,
-                        order: decl.order,
-                    };
-                    insert_winner(
-                        &mut winners,
-                        Cow::Borrowed(decl.property.as_str()),
-                        key,
-                        Cow::Borrowed(decl.value.as_str()),
-                    );
+            if work > 0
+                && let Some(class_attr) = get_attr(&el.attrs, "class")
+            {
+                seen_classes.clear();
+                for cls in class_attr.split_ascii_whitespace() {
+                    if work == 0 {
+                        break;
+                    }
+                    if seen_classes.insert(cls)
+                        && let Some(list) = by_class.get(cls)
+                    {
+                        apply_bucket(&tree, &rules, id, list, &mut work, &mut winners);
+                    }
                 }
+            }
+            if work > 0
+                && let Some(list) = by_tag.get(el.name.as_str())
+            {
+                apply_bucket(&tree, &rules, id, list, &mut work, &mut winners);
+            }
+            if work > 0 && !universal.is_empty() {
+                apply_bucket(&tree, &rules, id, &universal, &mut work, &mut winners);
             }
         }
 
@@ -507,6 +542,43 @@ pub(super) fn apply_stylesheets_and_inline(
     Ok(())
 }
 
+fn apply_bucket<'a>(
+    tree: &MatchTree<'_>,
+    rules: &'a [IndexedRule],
+    id: usize,
+    bucket: &[(usize, usize)],
+    work: &mut usize,
+    winners: &mut HashMap<Cow<'a, str>, (CascadeKey, Cow<'a, str>)>,
+) {
+    for &(rule_idx, sel_idx) in bucket {
+        if *work == 0 {
+            break;
+        }
+        let rule = &rules[rule_idx];
+        let sel = &rule.selectors[sel_idx];
+        if matches_complex(tree, id, sel, work) {
+            for decl in &rule.declarations {
+                if *work == 0 {
+                    break;
+                }
+                *work -= 1;
+                let key = CascadeKey {
+                    important: decl.important,
+                    is_inline: false,
+                    specificity: sel.specificity,
+                    order: decl.order,
+                };
+                insert_winner(
+                    winners,
+                    Cow::Borrowed(decl.property.as_str()),
+                    key,
+                    Cow::Borrowed(decl.value.as_str()),
+                );
+            }
+        }
+    }
+}
+
 fn apply_inline_all(nodes: &mut [Element], attr_count: &mut usize) -> Result<(), String> {
     for node in nodes.iter_mut() {
         if node.name == "#text" || node.name == "style" {
@@ -542,15 +614,28 @@ fn insert_winner<'a>(
 }
 
 fn commit_entries(attrs: &mut Attrs, entries: Vec<(String, String)>) {
-    attrs.retain(|(k, _)| !entries.iter().any(|(prop, _)| k.eq_ignore_ascii_case(prop)));
+    attrs.retain(|(k, _)| {
+        let lower = k.to_ascii_lowercase();
+        entries
+            .binary_search_by(|(prop, _)| prop.as_str().cmp(lower.as_str()))
+            .is_err()
+    });
     attrs.extend(entries);
 }
 
-fn root_viewport(root: &Element) -> MediaViewport {
+fn root_viewport(root: &Element, requested: (Option<u32>, Option<u32>)) -> MediaViewport {
     let vb = geometry::view_box(root);
     let initial = vb.unwrap_or([0., 0., 64., 64.]);
-    let w = root.length("width", initial[2], initial[2]).max(1.);
-    let h = root.length("height", initial[3], initial[3]).max(1.);
+    let intrinsic_w = root.length("width", initial[2], initial[2]).max(1.);
+    let intrinsic_h = root.length("height", initial[3], initial[3]).max(1.);
+    let w = requested
+        .0
+        .unwrap_or_else(|| intrinsic_w.round() as u32)
+        .clamp(1, 2048) as f32;
+    let h = requested
+        .1
+        .unwrap_or_else(|| intrinsic_h.round() as u32)
+        .clamp(1, 2048) as f32;
     MediaViewport {
         width: w,
         height: h,
@@ -560,10 +645,7 @@ fn root_viewport(root: &Element) -> MediaViewport {
 }
 
 fn matches_complex(
-    nodes: &[Element],
-    parents: &[Option<usize>],
-    prev_sib: &[Option<usize>],
-    siblings: Option<&SiblingIndex>,
+    tree: &MatchTree<'_>,
     id: usize,
     sel: &ComplexSelector,
     work: &mut usize,
@@ -572,10 +654,7 @@ fn matches_complex(
         return false;
     }
     matches_from(
-        nodes,
-        parents,
-        prev_sib,
-        siblings,
+        tree,
         id,
         &sel.parts,
         &sel.combinators,
@@ -585,12 +664,8 @@ fn matches_complex(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn matches_from(
-    nodes: &[Element],
-    parents: &[Option<usize>],
-    prev_sib: &[Option<usize>],
-    siblings: Option<&SiblingIndex>,
+    tree: &MatchTree<'_>,
     id: usize,
     parts: &[CompoundSelector],
     combinators: &[Combinator],
@@ -601,107 +676,48 @@ fn matches_from(
     if depth > 128 || *work == 0 {
         return false;
     }
-    if !matches_compound(
-        nodes,
-        parents,
-        prev_sib,
-        siblings,
-        id,
-        &parts[idx],
-        depth,
-        work,
-    ) {
+    if !matches_compound(tree, id, &parts[idx], depth, work) {
         return false;
     }
     if idx == 0 {
         return true;
     }
     match combinators[idx - 1] {
-        Combinator::Child => parents[id].is_some_and(|p| {
-            matches_from(
-                nodes,
-                parents,
-                prev_sib,
-                siblings,
-                p,
-                parts,
-                combinators,
-                idx - 1,
-                depth + 1,
-                work,
-            )
-        }),
+        Combinator::Child => tree.parents[id]
+            .is_some_and(|p| matches_from(tree, p, parts, combinators, idx - 1, depth + 1, work)),
         Combinator::Descendant => {
-            let mut anc = parents[id];
+            let mut anc = tree.parents[id];
             while let Some(p) = anc {
                 if *work == 0 {
                     return false;
                 }
-                if matches_from(
-                    nodes,
-                    parents,
-                    prev_sib,
-                    siblings,
-                    p,
-                    parts,
-                    combinators,
-                    idx - 1,
-                    depth + 1,
-                    work,
-                ) {
+                if matches_from(tree, p, parts, combinators, idx - 1, depth + 1, work) {
                     return true;
                 }
-                anc = parents[p];
+                anc = tree.parents[p];
             }
             false
         }
-        Combinator::NextSibling => prev_sib[id].is_some_and(|s| {
-            matches_from(
-                nodes,
-                parents,
-                prev_sib,
-                siblings,
-                s,
-                parts,
-                combinators,
-                idx - 1,
-                depth + 1,
-                work,
-            )
-        }),
+        Combinator::NextSibling => tree.prev_sib[id]
+            .is_some_and(|s| matches_from(tree, s, parts, combinators, idx - 1, depth + 1, work)),
         Combinator::SubsequentSibling => {
-            let mut sib = prev_sib[id];
+            let mut sib = tree.prev_sib[id];
             while let Some(s) = sib {
                 if *work == 0 {
                     return false;
                 }
-                if matches_from(
-                    nodes,
-                    parents,
-                    prev_sib,
-                    siblings,
-                    s,
-                    parts,
-                    combinators,
-                    idx - 1,
-                    depth + 1,
-                    work,
-                ) {
+                if matches_from(tree, s, parts, combinators, idx - 1, depth + 1, work) {
                     return true;
                 }
-                sib = prev_sib[s];
+                sib = tree.prev_sib[s];
             }
             false
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn matches_compound(
-    nodes: &[Element],
-    parents: &[Option<usize>],
-    prev_sib: &[Option<usize>],
-    siblings: Option<&SiblingIndex>,
+    tree: &MatchTree<'_>,
     id: usize,
     comp: &CompoundSelector,
     depth: usize,
@@ -711,7 +727,7 @@ fn matches_compound(
         return false;
     }
     *work -= 1;
-    let el = &nodes[id];
+    let el = &tree.nodes[id];
     if el.name == "#text" {
         return false;
     }
@@ -741,16 +757,7 @@ fn matches_compound(
         }
     }
     for pseudo in &comp.pseudos {
-        if !matches_pseudo(
-            nodes,
-            parents,
-            prev_sib,
-            siblings,
-            id,
-            pseudo,
-            depth,
-            work,
-        ) {
+        if !matches_pseudo(tree, id, pseudo, depth, work) {
             return false;
         }
     }
@@ -819,12 +826,8 @@ fn nth_matches(a: i32, b: i32, index_1based: i32) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn matches_pseudo(
-    nodes: &[Element],
-    parents: &[Option<usize>],
-    prev_sib: &[Option<usize>],
-    siblings: Option<&SiblingIndex>,
+    tree: &MatchTree<'_>,
     id: usize,
     pseudo: &PseudoClass,
     depth: usize,
@@ -835,53 +838,39 @@ fn matches_pseudo(
     }
     match pseudo {
         PseudoClass::Root => id == 0,
-        PseudoClass::FirstChild => siblings.is_some_and(|s| s.child_from_start[id] == 1),
-        PseudoClass::LastChild => siblings.is_some_and(|s| s.child_from_end[id] == 1),
-        PseudoClass::OnlyChild => {
-            siblings.is_some_and(|s| s.child_from_start[id] == 1 && s.child_from_end[id] == 1)
-        }
-        PseudoClass::FirstOfType => siblings.is_some_and(|s| s.type_from_start[id] == 1),
-        PseudoClass::LastOfType => siblings.is_some_and(|s| s.type_from_end[id] == 1),
-        PseudoClass::OnlyOfType => {
-            siblings.is_some_and(|s| s.type_from_start[id] == 1 && s.type_from_end[id] == 1)
-        }
-        PseudoClass::NthChild(a, b) => siblings.is_some_and(|s| {
+        PseudoClass::FirstChild => tree.siblings.is_some_and(|s| s.child_from_start[id] == 1),
+        PseudoClass::LastChild => tree.siblings.is_some_and(|s| s.child_from_end[id] == 1),
+        PseudoClass::OnlyChild => tree
+            .siblings
+            .is_some_and(|s| s.child_from_start[id] == 1 && s.child_from_end[id] == 1),
+        PseudoClass::FirstOfType => tree.siblings.is_some_and(|s| s.type_from_start[id] == 1),
+        PseudoClass::LastOfType => tree.siblings.is_some_and(|s| s.type_from_end[id] == 1),
+        PseudoClass::OnlyOfType => tree
+            .siblings
+            .is_some_and(|s| s.type_from_start[id] == 1 && s.type_from_end[id] == 1),
+        PseudoClass::NthChild(a, b) => tree.siblings.is_some_and(|s| {
             let idx = s.child_from_start[id];
             idx > 0 && nth_matches(*a, *b, idx)
         }),
-        PseudoClass::NthLastChild(a, b) => siblings.is_some_and(|s| {
+        PseudoClass::NthLastChild(a, b) => tree.siblings.is_some_and(|s| {
             let idx = s.child_from_end[id];
             idx > 0 && nth_matches(*a, *b, idx)
         }),
-        PseudoClass::NthOfType(a, b) => siblings.is_some_and(|s| {
+        PseudoClass::NthOfType(a, b) => tree.siblings.is_some_and(|s| {
             let idx = s.type_from_start[id];
             idx > 0 && nth_matches(*a, *b, idx)
         }),
-        PseudoClass::NthLastOfType(a, b) => siblings.is_some_and(|s| {
+        PseudoClass::NthLastOfType(a, b) => tree.siblings.is_some_and(|s| {
             let idx = s.type_from_end[id];
             idx > 0 && nth_matches(*a, *b, idx)
         }),
-        PseudoClass::Empty => {
-            let mut cur = id + 1;
-            let end = nodes[id].end;
-            while cur < end {
-                if *work == 0 {
-                    return false;
-                }
-                *work -= 1;
-                if nodes[cur].name != "#text" || !nodes[cur].text.is_empty() {
-                    return false;
-                }
-                cur = nodes[cur].end;
-            }
-            true
-        }
+        PseudoClass::Empty => !tree.has_char_data[id] && tree.nodes[id].end == id + 1,
         PseudoClass::Not(list) => !list
             .iter()
-            .any(|s| matches_complex(nodes, parents, prev_sib, siblings, id, s, work)),
+            .any(|s| matches_complex(tree, id, s, work)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => list
             .iter()
-            .any(|s| matches_complex(nodes, parents, prev_sib, siblings, id, s, work)),
+            .any(|s| matches_complex(tree, id, s, work)),
         _ => false,
     }
 }
