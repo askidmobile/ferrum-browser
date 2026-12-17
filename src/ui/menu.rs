@@ -31,10 +31,11 @@ pub enum BrowserCommand {
 }
 
 fn max_visible_rows(menu: &ContextMenu, h: f32) -> usize {
-    if menu.page.is_none() {
-        return menu.items.len().max(1);
+    match menu.page {
+        None | Some(MenuPage::Main) => menu.items.len().max(1),
+        Some(MenuPage::Language) => (((h - 106.) / 32.).floor() as usize).clamp(4, 14),
+        Some(_) => (((h - 94.) / 24.).floor() as usize).max(4),
     }
-    (((h - 106.) / 32.).floor() as usize).clamp(4, 14)
 }
 
 fn body_slots(menu: &ContextMenu, h: f32) -> usize {
