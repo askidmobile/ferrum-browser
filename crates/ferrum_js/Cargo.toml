@@ -6,6 +6,7 @@ description = "Scratch-built ES6+ JavaScript engine with TypedArrays, Promises/a
 
 [features]
 conformance = []
+portable-kernels = ["ferrum_platform/portable-js-kernels"]
 
 [dependencies]
 ferrum_layout = { path = "../ferrum_layout" }

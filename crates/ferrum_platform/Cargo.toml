@@ -7,3 +7,5 @@ description = "Cross-platform x64 OS abstraction layer (Windowing, Clipboard, TL
 [features]
 # Exercise portable rasterization and video conversion even on AVX2 hosts.
 portable-pixels = []
+# Exercise portable JS byte/JSON scanners even on AVX2 hosts.
+portable-js-kernels = []

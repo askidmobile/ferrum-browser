@@ -1,9 +1,9 @@
 //! Scratch-built ES6+ JavaScript Lexer supporting template literals (`${...}`),
 //! arrow functions (`=>`), optional chaining (`?.`), nullish coalescing (`??`),
 //! spread (`...`), numeric literals (hex/bin/oct/float), and regex literals.
-//! Accelerated on x86-64 with AVX2 `core::arch::asm!` 32-byte/iter scanners.
+//! Accelerated via platform-isolated byte scanners in `ferrum_platform::js_kernels`.
 
-pub(crate) mod asm_x64;
+pub(crate) mod scanners;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemplateTok {
@@ -179,7 +179,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
     while i < bytes.len() {
         let mut b = bytes[i];
         if b <= b' ' {
-            let (ws_len, saw_nl) = asm_x64::scan_whitespace(&bytes[i..]);
+            let (ws_len, saw_nl) = scanners::scan_whitespace(&bytes[i..]);
             if ws_len > 0 {
                 had_nl |= saw_nl;
                 i += ws_len;
@@ -208,7 +208,7 @@ fn tokenize(src: &str, template_depth: usize,module:bool,expr_ctx:bool) -> Resul
                 || (b == b'-' && (out.is_empty() || had_nl) && bytes[i..].starts_with(b"-->"))))
         {
             while i < bytes.len() {
-                i += asm_x64::scan_line_comment(&bytes[i..]);
+                i += scanners::scan_line_comment(&bytes[i..]);
                 if i >= bytes.len() || line_at(i) {
                     break;
                 }
@@ -503,7 +503,7 @@ fn read_identifier(src: &str, start: usize) -> Result<(String, usize, bool), Str
     if let Some(&b0) = bytes.get(i)
         && (b0.is_ascii_alphabetic() || b0 == b'_' || b0 == b'$')
     {
-        i += 1 + asm_x64::scan_ascii_ident(&bytes[i + 1..]);
+        i += 1 + scanners::scan_ascii_ident(&bytes[i + 1..]);
         let next_b = bytes.get(i).copied().unwrap_or(0);
         if next_b != b'\\' && next_b < 0x80 {
             return Ok((src[start..i].to_owned(), i, false));
@@ -789,7 +789,7 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
     use crate::value::JsString;
     let bytes = src.as_bytes();
     let content_start = start + 1;
-    let first_run = asm_x64::scan_string_run(&bytes[content_start..], quote);
+    let first_run = scanners::scan_string_run(&bytes[content_start..], quote);
     let mut i = content_start + first_run;
     if i < bytes.len() && bytes[i] == quote {
         // Fast path: unescaped string literal (zero heap allocation for <= 14 bytes!).
@@ -827,7 +827,7 @@ fn read_js_string(src:&str,start:usize,quote:u8)->Result<(crate::value::JsString
             i = next_i;
             continue;
         }
-        let run = asm_x64::scan_string_run(&bytes[i..], quote);
+        let run = scanners::scan_string_run(&bytes[i..], quote);
         if run > 0 {
             out.push_str(&src[i..i + run]);
             i += run;
@@ -916,7 +916,7 @@ fn read_template_literal(src: &str, start: usize, depth: usize) -> Result<(JsTok
     let mut units=Vec::new();
 
     while i < bytes.len() {
-        let run = asm_x64::scan_template_run(&bytes[i..]);
+        let run = scanners::scan_template_run(&bytes[i..]);
         if run > 0 {
             let seg = &src[i..i + run];
             cur.push_str(seg);

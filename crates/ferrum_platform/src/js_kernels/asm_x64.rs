@@ -1,6 +1,6 @@
-//! Hand-written x86-64 AVX2 `core::arch::asm!` fast lexical scanners for
-//! multi-megabyte JavaScript bundles (100% ACG-safe in-binary static code,
-//! zero RWX allocations, zero external crates).
+//! Hand-written x86-64 AVX2 `core::arch::asm!` and SIMD scanners for
+//! JavaScript lexing and JSON string scanning (100% ACG-safe in-binary static
+//! code, zero RWX allocations, zero external crates).
 //!
 //! ABI & Register Safety (Windows x64 / System V):
 //! - All GP (`reg`) and vector (`ymm_reg`) operands go through Rust's inline
@@ -10,192 +10,23 @@
 //! - Every loop-scratch output uses `out(...)` (early-clobber) so it can never
 //!   alias any loop-invariant `in(...)` constant or end pointer.
 //! - Every `asm!` block uses `options(nostack, readonly)`.
-//! - Every AVX2 kernel is bit-for-bit equivalent to its portable scalar fallback.
+//! - Every vector load stays strictly inside `[ptr..ptr + 32]` within the input slice.
 
-#[cfg(target_arch = "x86_64")]
 use core::arch::{asm, x86_64::*};
-use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Cached AVX2 support probe: 0 = uninitialized, 1 = no AVX2, 2 = AVX2 available.
-static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
-
-#[inline]
-pub(crate) fn has_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        match AVX2_STATE.load(Ordering::Relaxed) {
-            2 => true,
-            1 => false,
-            _ => {
-                let avail = std::arch::is_x86_feature_detected!("avx2");
-                AVX2_STATE.store(if avail { 2 } else { 1 }, Ordering::Relaxed);
-                avail
-            }
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
-/// Scalar fallback: skips ASCII whitespace (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`)
-/// and returns `(bytes_skipped, saw_lf_or_cr)`.
-#[inline]
-pub(crate) fn scan_whitespace_scalar(bytes: &[u8]) -> (usize, bool) {
-    let mut i = 0;
-    let mut saw_nl = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b' ' || b == b'\t' || b == 0x0b || b == 0x0c {
-            i += 1;
-        } else if b == b'\n' || b == b'\r' {
-            saw_nl = true;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    (i, saw_nl)
-}
-
-/// Scalar fallback: length of contiguous ASCII identifier continuation run `[A-Za-z0-9_$]`.
-#[inline]
-pub(crate) fn scan_ascii_ident_scalar(bytes: &[u8]) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-/// Scalar fallback: length of contiguous string-literal bytes before `quote`, `\`, `\n`, or `\r`.
-#[inline]
-pub(crate) fn scan_string_run_scalar(bytes: &[u8], quote: u8) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == quote || b == b'\\' || b == b'\n' || b == b'\r' {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Scalar fallback: length of single-line comment bytes before `\n`, `\r`, or `0xE2` (U+2028/U+2029 lead).
-#[inline]
-pub(crate) fn scan_line_comment_scalar(bytes: &[u8]) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' || b == 0xe2 {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Scalar fallback: length of template literal text bytes before `` ` ``, `\`, `$`, or `\r`.
-#[inline]
-pub(crate) fn scan_template_run_scalar(bytes: &[u8]) -> usize {
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'`' || b == b'\\' || b == b'$' || b == b'\r' {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Fast dispatcher: skips ASCII whitespace and tracks `\n`/`\r`.
-#[inline]
-pub(crate) fn scan_whitespace(bytes: &[u8]) -> (usize, bool) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 32 && has_avx2() {
-            // SAFETY: AVX2 verified by `has_avx2()`, `bytes.len() >= 32`.
-            let (n, nl) = unsafe { scan_whitespace_avx2_asm(bytes) };
-            let (tail, tail_nl) = scan_whitespace_scalar(&bytes[n..]);
-            return (n + tail, nl | tail_nl);
-        }
-    }
-    scan_whitespace_scalar(bytes)
-}
-
-/// Fast dispatcher: scans contiguous `[A-Za-z0-9_$]` bytes.
-#[inline]
-pub(crate) fn scan_ascii_ident(bytes: &[u8]) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 32 && has_avx2() {
-            // SAFETY: AVX2 verified by `has_avx2()`, `bytes.len() >= 32`.
-            let n = unsafe { scan_ascii_ident_avx2_asm(bytes) };
-            return n + scan_ascii_ident_scalar(&bytes[n..]);
-        }
-    }
-    scan_ascii_ident_scalar(bytes)
-}
-
-/// Fast dispatcher: scans contiguous string-literal bytes stopping at `quote`, `\`, `\n`, `\r`.
-#[inline]
-pub(crate) fn scan_string_run(bytes: &[u8], quote: u8) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 32 && has_avx2() {
-            // SAFETY: AVX2 verified by `has_avx2()`, `bytes.len() >= 32`.
-            let n = unsafe { scan_string_run_avx2_asm(bytes, quote) };
-            return n + scan_string_run_scalar(&bytes[n..], quote);
-        }
-    }
-    scan_string_run_scalar(bytes, quote)
-}
-
-/// Fast dispatcher: scans single-line comment bytes stopping at `\n`, `\r`, or `0xE2`.
-#[inline]
-pub(crate) fn scan_line_comment(bytes: &[u8]) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 32 && has_avx2() {
-            // SAFETY: AVX2 verified by `has_avx2()`, `bytes.len() >= 32`.
-            let n = unsafe { scan_line_comment_avx2_asm(bytes) };
-            return n + scan_line_comment_scalar(&bytes[n..]);
-        }
-    }
-    scan_line_comment_scalar(bytes)
-}
-
-/// Fast dispatcher: scans template-literal bytes stopping at `` ` ``, `\`, `$`, `\r`.
-#[inline]
-pub(crate) fn scan_template_run(bytes: &[u8]) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if bytes.len() >= 32 && has_avx2() {
-            // SAFETY: AVX2 verified by `has_avx2()`, `bytes.len() >= 32`.
-            let n = unsafe { scan_template_run_avx2_asm(bytes) };
-            return n + scan_template_run_scalar(&bytes[n..]);
-        }
-    }
-    scan_template_run_scalar(bytes)
-}
-
-/// 32-byte/iter AVX2 `asm!` scanner for ASCII whitespace (`0x09..=0x0D` or `0x20`)
-/// while tracking whether any `\n` (`0x0A`) or `\r` (`0x0D`) occurred before the
-/// first non-whitespace byte.
+/// 32-byte/iter AVX2 `asm!` prefix scanner for ASCII whitespace
+/// (`0x09..=0x0D` or `0x20`) while tracking whether any `\n` (`0x0A`) or `\r`
+/// (`0x0D`) occurred strictly before the first non-whitespace byte.
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// Stops either at the first non-whitespace byte inside a full 32-byte block or
+/// at `bytes.len() & !31`. The caller must finish `&bytes[consumed..]` with a
+/// scalar fallback and OR the newline flag.
 ///
 /// # Safety
 /// - Caller must verify AVX2 CPU support.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn scan_whitespace_avx2_asm(bytes: &[u8]) -> (usize, bool) {
+pub(super) unsafe fn scan_whitespace_avx2_asm(bytes: &[u8]) -> (usize, bool) {
     let base = bytes.as_ptr();
     let mut ptr = base;
     let end32 = base.wrapping_add(bytes.len() & !31);
@@ -266,14 +97,16 @@ pub(crate) unsafe fn scan_whitespace_avx2_asm(bytes: &[u8]) -> (usize, bool) {
     (ptr as usize - base as usize, saw_nl != 0)
 }
 
-/// 32-byte/iter AVX2 `asm!` scanner for ASCII identifier continuation characters
-/// `[A-Za-z0-9_$]`.
+/// 32-byte/iter AVX2 `asm!` prefix scanner for ASCII identifier continuation
+/// characters `[A-Za-z0-9_$]`.
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback.
 ///
 /// # Safety
 /// - Caller must verify AVX2 CPU support.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn scan_ascii_ident_avx2_asm(bytes: &[u8]) -> usize {
+pub(super) unsafe fn scan_ascii_ident_avx2_asm(bytes: &[u8]) -> usize {
     let base = bytes.as_ptr();
     let mut ptr = base;
     let end32 = base.wrapping_add(bytes.len() & !31);
@@ -338,14 +171,16 @@ pub(crate) unsafe fn scan_ascii_ident_avx2_asm(bytes: &[u8]) -> usize {
     ptr as usize - base as usize
 }
 
-/// 32-byte/iter AVX2 `asm!` scanner for JS string literals: stops at the first
-/// occurrence of `quote`, `'\\'`, `'\n'`, or `'\r'`.
+/// 32-byte/iter AVX2 `asm!` prefix scanner for JS string literals: stops at the
+/// first occurrence of `quote`, `'\\'`, `'\n'`, or `'\r'`.
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback.
 ///
 /// # Safety
 /// - Caller must verify AVX2 CPU support.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn scan_string_run_avx2_asm(bytes: &[u8], quote: u8) -> usize {
+pub(super) unsafe fn scan_string_run_avx2_asm(bytes: &[u8], quote: u8) -> usize {
     let base = bytes.as_ptr();
     let mut ptr = base;
     let end32 = base.wrapping_add(bytes.len() & !31);
@@ -397,14 +232,16 @@ pub(crate) unsafe fn scan_string_run_avx2_asm(bytes: &[u8], quote: u8) -> usize 
     ptr as usize - base as usize
 }
 
-/// 32-byte/iter AVX2 `asm!` scanner for single-line comments: stops at `\n`, `\r`,
-/// or `0xE2` (the UTF-8 lead byte of U+2028 / U+2029 line separators).
+/// 32-byte/iter AVX2 `asm!` prefix scanner for single-line comments: stops at
+/// `\n`, `\r`, or `0xE2` (the UTF-8 lead byte of U+2028 / U+2029 separators).
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback.
 ///
 /// # Safety
 /// - Caller must verify AVX2 CPU support.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn scan_line_comment_avx2_asm(bytes: &[u8]) -> usize {
+pub(super) unsafe fn scan_line_comment_avx2_asm(bytes: &[u8]) -> usize {
     let base = bytes.as_ptr();
     let mut ptr = base;
     let end32 = base.wrapping_add(bytes.len() & !31);
@@ -452,14 +289,16 @@ pub(crate) unsafe fn scan_line_comment_avx2_asm(bytes: &[u8]) -> usize {
     ptr as usize - base as usize
 }
 
-/// 32-byte/iter AVX2 `asm!` scanner for JS template literals: stops at `` ` ``,
-/// `'\\'`, `'$'`, or `'\r'`.
+/// 32-byte/iter AVX2 `asm!` prefix scanner for JS template literals: stops at
+/// `` ` ``, `'\\'`, `'$'`, or `'\r'`.
+///
+/// Prefix contract: processes whole 32-byte blocks in `bytes[..bytes.len() & !31]`.
+/// The caller must finish `&bytes[consumed..]` with a scalar fallback.
 ///
 /// # Safety
 /// - Caller must verify AVX2 CPU support.
-#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn scan_template_run_avx2_asm(bytes: &[u8]) -> usize {
+pub(super) unsafe fn scan_template_run_avx2_asm(bytes: &[u8]) -> usize {
     let base = bytes.as_ptr();
     let mut ptr = base;
     let end32 = base.wrapping_add(bytes.len() & !31);
@@ -511,67 +350,43 @@ pub(crate) unsafe fn scan_template_run_avx2_asm(bytes: &[u8]) -> usize {
     ptr as usize - base as usize
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avx2_scanners_match_scalar_exhaustively() {
-        // Test every byte value 0..=255 at every position 0..=64 inside a 96-byte buffer.
-        for pos in 0..=64usize {
-            // 1. ASCII identifier scanner
-            let mut buf = vec![b'a'; 96];
-            for b in 0u8..=255 {
-                buf[pos] = b;
-                let expected = scan_ascii_ident_scalar(&buf);
-                let actual = scan_ascii_ident(&buf);
-                assert_eq!(actual, expected, "ident mismatch at pos={pos}, byte={b:#x}");
-                buf[pos] = b'Z';
-            }
-
-            // 2. String scanner (single and double quotes)
-            let mut sbuf = vec![b'x'; 96];
-            for quote in [b'\'', b'"'] {
-                for b in 0u8..=255 {
-                    sbuf[pos] = b;
-                    let expected = scan_string_run_scalar(&sbuf, quote);
-                    let actual = scan_string_run(&sbuf, quote);
-                    assert_eq!(actual, expected, "string mismatch quote={quote} pos={pos} b={b:#x}");
-                    sbuf[pos] = b'x';
-                }
-            }
-
-            // 3. Whitespace + newline scanner
-            let mut wbuf = vec![b' '; 96];
-            if pos > 0 {
-                wbuf[pos - 1] = b'\n';
-            }
-            wbuf[pos] = b'X';
-            assert_eq!(scan_whitespace(&wbuf), scan_whitespace_scalar(&wbuf));
-            if pos > 0 {
-                wbuf[pos - 1] = b'\t';
-            }
-            wbuf[pos] = b'X';
-            if pos + 1 < 96 {
-                wbuf[pos + 1] = b'\n';
-            }
-            assert_eq!(
-                scan_whitespace(&wbuf),
-                scan_whitespace_scalar(&wbuf),
-                "newline after stop byte must not leak at pos={pos}"
-            );
-
-            // 4. Line comment & template scanners
-            let mut cbuf = vec![b'c'; 96];
-            for stop in [b'\n', b'\r', 0xe2, b'a'] {
-                cbuf[pos] = stop;
-                assert_eq!(scan_line_comment(&cbuf), scan_line_comment_scalar(&cbuf));
-            }
-            let mut tbuf = vec![b't'; 96];
-            for stop in [b'`', b'\\', b'$', b'\r', b'\n'] {
-                tbuf[pos] = stop;
-                assert_eq!(scan_template_run(&tbuf), scan_template_run_scalar(&tbuf));
-            }
+/// 32-byte/iter AVX2 full scanner for JSON strings: scans `bytes[start..]`
+/// until the first `"`, `\`, or ASCII control byte (`< 0x20`), including any
+/// trailing `< 32`-byte scalar tail.
+///
+/// Full-result contract: returns the final absolute byte index in `bytes`
+/// (`start..=bytes.len()`, or `start` if `start > bytes.len()`).
+///
+/// # Safety
+/// - Caller must verify AVX2 CPU support.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn scan_json_string_avx2(bytes: &[u8], start: usize) -> usize {
+    let ptr = bytes.as_ptr();
+    let quote = _mm256_set1_epi8(b'"' as i8);
+    let slash = _mm256_set1_epi8(b'\\' as i8);
+    let max_ctrl = _mm256_set1_epi8(31);
+    let zero = _mm256_setzero_si256();
+    let mut i = start;
+    while bytes.len().saturating_sub(i) >= 32 {
+        // SAFETY: `bytes.len() - i >= 32` guarantees `[ptr.add(i)..ptr.add(i + 32)]`
+        // is strictly within `bytes`; `_mm256_loadu_si256` handles arbitrary alignment.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i) as *const __m256i) };
+        let q = _mm256_cmpeq_epi8(v, quote);
+        let s = _mm256_cmpeq_epi8(v, slash);
+        // Unsigned saturating subtraction: `b <= 31` iff `b.saturating_sub(31) == 0`.
+        let c = _mm256_cmpeq_epi8(_mm256_subs_epu8(v, max_ctrl), zero);
+        let mask = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(q, s), c)) as u32;
+        if mask != 0 {
+            return i + mask.trailing_zeros() as usize;
         }
+        i += 32;
     }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 32 {
+            break;
+        }
+        i += 1;
+    }
+    i
 }

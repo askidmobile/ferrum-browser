@@ -59,10 +59,38 @@ pub mod value;
 pub mod vm;
 pub mod web_apis;
 
+pub use ferrum_platform::js_kernels::{
+    KernelBackend, active_scanner_backend, select_scanner_backend,
+};
 pub use parser::{pre_parse_script, PreParsedScript};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
-pub use vm::JsRuntime;
+pub use vm::{JsRuntime, uses_native_vm};
 pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};
+
+/// Active execution backend for compiled numeric-loop bytecode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericVmBackend {
+    /// Portable Rust bytecode interpreter (`exec_bytecode_portable`).
+    Portable,
+    /// Hand-written Windows x64 `global_asm!` direct-threaded VM.
+    Win64Asm,
+}
+
+/// Returns `true` when `ferrum_js` was compiled with `portable-kernels`.
+#[inline]
+pub const fn is_portable_kernels() -> bool {
+    cfg!(feature = "portable-kernels")
+}
+
+/// Returns the active numeric-loop bytecode VM backend for this build.
+#[inline]
+pub const fn active_numeric_vm_backend() -> NumericVmBackend {
+    if uses_native_vm() {
+        NumericVmBackend::Win64Asm
+    } else {
+        NumericVmBackend::Portable
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1365,6 +1393,75 @@ mod tests {
         assert_eq!(
             rt.val_to_string(&res),
             "50005000|50005000|true|8380416|8386560|4095|645|true|45"
+        );
+    }
+
+    #[test]
+    fn portable_kernels_mode_selects_expected_backends_for_scanners_json_and_numeric_vm() {
+        assert_eq!(is_portable_kernels(), cfg!(feature = "portable-kernels"));
+        if is_portable_kernels() {
+            assert!(
+                ferrum_platform::js_kernels::is_portable_mode(),
+                "ferrum_js/portable-kernels must enable ferrum_platform/portable-js-kernels"
+            );
+        }
+        if ferrum_platform::js_kernels::is_portable_mode() {
+            assert_eq!(active_scanner_backend(), KernelBackend::Portable);
+            assert!(!ferrum_platform::js_kernels::has_avx2());
+        }
+
+        if cfg!(feature = "portable-kernels") {
+            assert_eq!(active_scanner_backend(), KernelBackend::Portable);
+            assert!(!uses_native_vm());
+            assert_eq!(active_numeric_vm_backend(), NumericVmBackend::Portable);
+            assert!(!ferrum_platform::js_kernels::has_avx2());
+        } else {
+            let expected_vm = cfg!(all(target_arch = "x86_64", windows));
+            assert_eq!(uses_native_vm(), expected_vm);
+            assert_eq!(
+                active_numeric_vm_backend(),
+                if expected_vm {
+                    NumericVmBackend::Win64Asm
+                } else {
+                    NumericVmBackend::Portable
+                }
+            );
+            let expected_scanner = if ferrum_platform::js_kernels::has_avx2() {
+                KernelBackend::Avx2
+            } else {
+                KernelBackend::Portable
+            };
+            assert_eq!(active_scanner_backend(), expected_scanner);
+        }
+
+        // Exercise lexer scanners, JSON.parse, and hot numeric bytecode loops end-to-end
+        // under whichever backend (default or portable-kernels) is active.
+        let doc = parse_html("<!DOCTYPE html><html><body></body></html>");
+        let url = Url::parse("https://ferrum.local/portable-check").unwrap();
+        let mut rt = JsRuntime::new(doc, url, HttpClient::new());
+        rt.reset_numeric_bytecode_stats();
+        let script = r#"
+            const longIdentifierNameAcrossSixtyFourByteAvx2BoundaryForLexerCheck = 42;
+            const parsed = JSON.parse('{"k":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaé€😀bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}');
+            function runNumeric() {
+                var arr = new Float64Array(256);
+                for (var j = 0; j < 256; j++) {
+                    arr[j] = j * 1.5;
+                }
+                var acc = 0;
+                for (var i = 0; i < 4096; i++) {
+                    acc += arr[i & 255];
+                }
+                return acc;
+            }
+            `${longIdentifierNameAcrossSixtyFourByteAvx2BoundaryForLexerCheck}|${parsed.k.length}|${runNumeric()}`;
+        "#;
+        let out = rt.eval_script(script).expect("end-to-end portable check");
+        assert_eq!(rt.val_to_string(&out), "42|76|783360");
+        let (entries, chunks, iters, _) = rt.numeric_bytecode_stats();
+        assert!(
+            entries > 0 && chunks > 0 && iters > 0,
+            "numeric loop must enter bytecode path (not Plan::one) in both default and portable-kernels modes: stats=({entries}, {chunks}, {iters})"
         );
     }
 }
