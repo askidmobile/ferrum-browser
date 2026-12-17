@@ -6493,4 +6493,55 @@ mod script_idl_tests {
             ]
         );
     }
+
+    #[test]
+    fn contextual_fragment_scripts_initialize_force_async_and_queue_async_by_default() {
+        let mut rt = runtime("<!doctype html><html><head></head><body></body></html>");
+        assert_eq!(
+            eval_str(
+                &mut rt,
+                r#"
+                const range = document.createRange();
+                range.selectNodeContents(document.body);
+                const frag = range.createContextualFragment(
+                    '<script id="f1" src="/frag-default.js"></script>' +
+                    '<script id="f2" async src="/frag-attr.js"></script>' +
+                    '<script id="f3" src="/frag-ordered.js"></script>'
+                );
+                const f1 = frag.querySelector('#f1');
+                const f2 = frag.querySelector('#f2');
+                const f3 = frag.querySelector('#f3');
+                const before = [
+                    f1.async, f1.hasAttribute('async'),
+                    f2.async, f2.hasAttribute('async'),
+                    f3.async,
+                ];
+                // Removing absent async attribute on f1 preserves force_async = true.
+                f1.removeAttribute('async');
+                // f2 had async attribute in markup, so removing it yields async = false.
+                f2.removeAttribute('async');
+                // Explicitly setting async = false on f3 clears force_async -> ordered.
+                f3.async = false;
+                const after = [f1.async, f2.async, f3.async];
+                document.body.appendChild(frag);
+                before.concat(after).join(',');
+                "#,
+            ),
+            "true,false,true,true,true,true,false,false"
+        );
+
+        let queued: Vec<(String, bool)> = rt
+            .pending_scripts
+            .iter()
+            .map(|p| (p.request.url.path.clone(), p.ordered))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                ("/frag-default.js".to_owned(), false),
+                ("/frag-attr.js".to_owned(), true),
+                ("/frag-ordered.js".to_owned(), true),
+            ]
+        );
+    }
 }
