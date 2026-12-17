@@ -25,6 +25,7 @@ fn console_lines<'a>(fonts: &mut FontSystem, text: &'a str, max_width: f32) -> V
     for line in text.split('\n') {
         let line = line.trim_end_matches('\r');
         let stops = fonts.char_x_positions(line, FONT_MONO, 12., 400, false, 0.);
+        let monotonic = stops.windows(2).all(|w| w[1] >= w[0]);
         let mut char_byte_to_idx = Vec::with_capacity(line.len() + 1);
         let mut ci = 0usize;
         for (offset, ch) in line.char_indices() {
@@ -46,18 +47,34 @@ fn console_lines<'a>(fonts: &mut FontSystem, text: &'a str, max_width: f32) -> V
             let next_off = pair[1];
             let start_ci = char_byte_to_idx[offset];
             let end_ci = char_byte_to_idx[next_off];
-            let Some(&end) = stops.get(end_ci) else { break };
-            if end - origin > max_width && offset > start {
+            let (seg_w, cur_end) = if monotonic {
+                let Some(&end) = stops.get(end_ci) else { break };
+                (end - origin, end)
+            } else {
+                let w = fonts.measure_text(&line[start..next_off], FONT_MONO, 12., 400, false, 0.);
+                (w, w)
+            };
+            if seg_w > max_width && offset > start {
                 let (next, x) = word
                     .take()
-                    .filter(|&(at, pen)| at > start && end - pen <= max_width)
-                    .unwrap_or((offset, stops[start_ci]));
+                    .filter(|&(at, pen)| {
+                        if at <= start {
+                            return false;
+                        }
+                        if monotonic {
+                            cur_end - pen <= max_width
+                        } else {
+                            fonts.measure_text(&line[at..next_off], FONT_MONO, 12., 400, false, 0.)
+                                <= max_width
+                        }
+                    })
+                    .unwrap_or((offset, if monotonic { stops[start_ci] } else { 0. }));
                 lines.push(&line[start..next]);
                 start = next;
                 origin = x;
             }
             if line[offset..next_off].chars().all(char::is_whitespace) {
-                word = Some((next_off, end));
+                word = Some((next_off, cur_end));
             }
         }
         lines.push(&line[start..]);
@@ -1273,12 +1290,13 @@ fn draw_text_input(
         Vec::new()
     };
     let caret_px = positions.get(input.cursor).copied().unwrap_or(0.0);
+    let total_width = positions.iter().copied().fold(0.0f32, f32::max);
     let show_start = input.anchor == 0 && input.cursor + 1 == positions.len();
     let scroll_x = if !focused || show_start {
         0.
     } else {
         let visible = (rect.width - 4.).max(1.);
-        let max_offset = (positions.last().copied().unwrap_or_default() - visible).max(0.);
+        let max_offset = (total_width - visible).max(0.);
         input
             .viewport_x
             .get()
@@ -1293,10 +1311,12 @@ fn draw_text_input(
     {
         let sx0 = rect.x + positions.get(s).copied().unwrap_or(0.0) - scroll_x;
         let sx1 = rect.x + positions.get(e).copied().unwrap_or(0.0) - scroll_x;
+        let lo = sx0.min(sx1);
+        let hi = sx0.max(sx1);
         painter.fill_rounded_rect(
-            sx0,
+            lo,
             rect.y + 3.0,
-            (sx1 - sx0).max(2.0),
+            (hi - lo).max(2.0),
             rect.height - 6.0,
             [3.0; 4],
             pal.selection_bg,

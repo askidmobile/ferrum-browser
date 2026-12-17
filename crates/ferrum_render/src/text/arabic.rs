@@ -30,12 +30,16 @@ pub(crate) fn needs_bidi_or_shaping(text: &str, rtl: Option<bool>) -> bool {
 }
 
 /// One visually ordered glyph-input scalar produced from logical input.
-/// `count` is the number of original Unicode scalars represented (1 normally,
-/// 2 for a mandatory Lam-Alef ligature), preserving `sum(count) == input.chars().count()`.
+/// `logical_start` and `count` identify the original Unicode scalar span
+/// (normally `count == 1`, `count >= 2` for a mandatory Lam-Alef ligature,
+/// and `count == 0` for transparent marks already folded into that ligature's span),
+/// preserving `sum(count) == input.chars().count()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VisualChar {
     pub ch: char,
+    pub logical_start: usize,
     pub count: usize,
+    pub rtl: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -163,7 +167,7 @@ fn join_type(ch: char) -> JoinType {
 /// Shapes Arabic letters in logical order into Arabic Presentation Forms-B
 /// (`U+FE80..=U+FEFC`), collapsing mandatory Lam-Alef pairs into single ligature
 /// code points with `count = 2`.
-pub(crate) fn shape_arabic_logical(chars: &[char]) -> Vec<VisualChar> {
+pub(crate) fn shape_arabic_logical(chars: &[char], line_start: usize) -> Vec<VisualChar> {
     let mut out = Vec::with_capacity(chars.len());
     let n = chars.len();
     let mut i = 0;
@@ -171,7 +175,12 @@ pub(crate) fn shape_arabic_logical(chars: &[char]) -> Vec<VisualChar> {
     while i < n {
         let ch = chars[i];
         let Some(forms) = arabic_forms(ch) else {
-            out.push(VisualChar { ch, count: 1 });
+            out.push(VisualChar {
+                ch,
+                logical_start: line_start + i,
+                count: 1,
+                rtl: false,
+            });
             i += 1;
             continue;
         };
@@ -202,10 +211,21 @@ pub(crate) fn shape_arabic_logical(chars: &[char]) -> Vec<VisualChar> {
             {
                 let lig_cp = if prev_joins_left { fin } else { iso };
                 let lig = char::from_u32(lig_cp as u32).unwrap_or(ch);
-                out.push(VisualChar { ch: lig, count: 2 });
-                // Preserve any transparent tashkeel marks that appeared between Lam and Alef.
-                for &mark in &chars[i + 1..q] {
-                    out.push(VisualChar { ch: mark, count: 1 });
+                out.push(VisualChar {
+                    ch: lig,
+                    logical_start: line_start + i,
+                    count: q - i + 1,
+                    rtl: false,
+                });
+                // Preserve any transparent tashkeel marks that appeared between Lam and Alef
+                // (their logical indices are already covered by the ligature's span).
+                for (m_off, &mark) in chars[i + 1..q].iter().enumerate() {
+                    out.push(VisualChar {
+                        ch: mark,
+                        logical_start: line_start + i + 1 + m_off,
+                        count: 0,
+                        rtl: false,
+                    });
                 }
                 i = q + 1;
                 continue;
@@ -240,7 +260,9 @@ pub(crate) fn shape_arabic_logical(chars: &[char]) -> Vec<VisualChar> {
         let shaped = char::from_u32(shaped_cp as u32).unwrap_or(ch);
         out.push(VisualChar {
             ch: shaped,
+            logical_start: line_start + i,
             count: 1,
+            rtl: false,
         });
         i += 1;
     }
@@ -552,11 +574,16 @@ pub(crate) fn reorder_by_levels<T>(items: &mut [T], levels: &mut [u8]) {
 /// Shapes Arabic contextually and reorders a single line (no embedded `\n`)
 /// into visual Left-to-Right painting order while keeping combining marks
 /// attached immediately after their base character.
-fn shape_and_reorder_line(line: &[char], explicit_rtl: Option<bool>, out: &mut Vec<VisualChar>) {
+fn shape_and_reorder_line(
+    line: &[char],
+    line_start: usize,
+    explicit_rtl: Option<bool>,
+    out: &mut Vec<VisualChar>,
+) {
     if line.is_empty() {
         return;
     }
-    let shaped = shape_arabic_logical(line);
+    let shaped = shape_arabic_logical(line, line_start);
     let orig_classes: Vec<BidiClass> = shaped.iter().map(|v| bidi_class(v.ch)).collect();
     let levels = resolve_levels(&orig_classes, explicit_rtl);
 
@@ -578,8 +605,10 @@ fn shape_and_reorder_line(line: &[char], explicit_rtl: Option<bool>, out: &mut V
     reorder_by_levels(&mut clusters, &mut cluster_levels);
 
     for (start, end, lvl) in clusters {
+        let is_rtl = lvl % 2 == 1;
         for &(mut vc) in &shaped[start..end] {
-            if lvl % 2 == 1 {
+            vc.rtl = is_rtl;
+            if is_rtl {
                 vc.ch = mirror_bracket(vc.ch);
             }
             out.push(vc);
@@ -596,13 +625,18 @@ pub(crate) fn shape_and_reorder(text: &str, explicit_rtl: Option<bool>) -> Vec<V
     let mut line_start = 0;
     for i in 0..chars.len() {
         if chars[i] == '\n' {
-            shape_and_reorder_line(&chars[line_start..i], explicit_rtl, &mut out);
-            out.push(VisualChar { ch: '\n', count: 1 });
+            shape_and_reorder_line(&chars[line_start..i], line_start, explicit_rtl, &mut out);
+            out.push(VisualChar {
+                ch: '\n',
+                logical_start: i,
+                count: 1,
+                rtl: false,
+            });
             line_start = i + 1;
         }
     }
     if line_start < chars.len() {
-        shape_and_reorder_line(&chars[line_start..], explicit_rtl, &mut out);
+        shape_and_reorder_line(&chars[line_start..], line_start, explicit_rtl, &mut out);
     }
     out
 }
@@ -619,20 +653,20 @@ mod tests {
     fn arabic_contextual_shaping_and_lam_alef_ligatures() {
         // "العربية" -> ا(iso) ل(init) ع(med) ر(fin) ب(init) ي(med) ة(fin)
         let chars: Vec<char> = "العربية".chars().collect();
-        let shaped = shape_arabic_logical(&chars);
+        let shaped = shape_arabic_logical(&chars, 0);
         let cps: Vec<u32> = shaped.iter().map(|v| v.ch as u32).collect();
         assert_eq!(cps, vec![0xFE8D, 0xFEDF, 0xFECC, 0xFEAE, 0xFE91, 0xFEF4, 0xFE94]);
         assert_eq!(shaped.iter().map(|v| v.count).sum::<usize>(), chars.len());
 
         // "الإعدادات" has Lam + Alef-with-Hamza-below (ل + إ -> ﻹ isolated, count=2)
         let settings: Vec<char> = "الإعدادات".chars().collect();
-        let shaped = shape_arabic_logical(&settings);
+        let shaped = shape_arabic_logical(&settings, 0);
         assert!(shaped.iter().any(|v| v.ch == '\u{FEF9}' && v.count == 2));
         assert_eq!(shaped.iter().map(|v| v.count).sum::<usize>(), settings.len());
 
         // Connected Lam-Alef: "بلا" -> ب(init) + لا(final 0xFEFC, count=2)
         let bla: Vec<char> = "بلا".chars().collect();
-        let shaped = shape_arabic_logical(&bla);
+        let shaped = shape_arabic_logical(&bla, 0);
         assert_eq!(
             shaped.iter().map(|v| (v.ch as u32, v.count)).collect::<Vec<_>>(),
             vec![(0xFE91, 1), (0xFEFC, 2)]

@@ -1967,6 +1967,7 @@ fn layout_positioned(
                     baseline_y: py + asc.min(ph),
                     text: ap.content.clone(),
                     inline_bg: None,
+                    space_before: false,
                 });
                 ln.children.push(pnode);
             }
@@ -2043,6 +2044,7 @@ fn layout_positioned(
                 generated.text_runs.push(TextRun{
                     text_node:owner,style_node:owner,style:style.clone(),rect,
                     baseline_y:rect.y+baseline,text:text.to_owned(),inline_bg:None,
+                    space_before:false,
                 });
             }
             if before {ln.children.insert(0,generated)}else{ln.children.push(generated)}
@@ -3455,6 +3457,7 @@ fn layout_inline_atoms(
         x_rel: f32,
         vertical: Placement,
         atom: InlineAtom,
+        space_before: bool,
     }
 
     let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
@@ -3501,6 +3504,7 @@ fn layout_inline_atoms(
     let mut anchors = Vec::new();
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
+    let mut had_break = false;
     let strut = Strut::new(ctx.fonts, &parent.style);
     let mut metrics = strut.metrics();
 
@@ -3534,6 +3538,7 @@ fn layout_inline_atoms(
                     &mut pending_space,
                     &mut metrics,
                 );
+                had_break = true;
             }
             InlineAtom::Word {
                 leading_space,
@@ -3551,6 +3556,8 @@ fn layout_inline_atoms(
                     }
                     continue;
                 }
+                let had_space = had_break || pending_space > 0.0 || leading_space > 0.0;
+                had_break = false;
                 let sp = if cur_line.is_empty() {
                     0.0
                 } else {
@@ -3580,9 +3587,16 @@ fn layout_inline_atoms(
                 metrics.include(vertical, line_h);
                 let x_rel = pen_x;
                 pen_x += width;
-                cur_line.push(PlacedItem { x_rel, vertical, atom });
+                cur_line.push(PlacedItem {
+                    x_rel,
+                    vertical,
+                    atom,
+                    space_before: had_space,
+                });
             }
             InlineAtom::AtomicBox(b) => {
+                let had_space = had_break || pending_space > 0.0;
+                had_break = false;
                 let mb = b.dims.margin_box();
                 let sp = if cur_line.is_empty() { 0.0 } else { pending_space };
                 if !nowrap && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
@@ -3609,6 +3623,7 @@ fn layout_inline_atoms(
                     x_rel,
                     vertical,
                     atom: InlineAtom::AtomicBox(b),
+                    space_before: had_space,
                 });
             }
         }
@@ -3952,29 +3967,19 @@ fn layout_inline_atoms(
                     }
                     lvl -= 1;
                 }
+                // Assign visual X offsets while keeping `items_in_line` (and thus
+                // `parent.text_runs` / `parent.children`) in logical DOM order for
+                // find-in-page, selection extraction, and CSS painting order.
                 let mut cursor = 0.0f32;
-                let mut new_x = vec![0.0f32; items_in_line.len()];
-                let mut order = Vec::with_capacity(items_in_line.len());
                 for slot in slots {
                     match slot {
                         Slot::Gap(g) => cursor += g,
                         Slot::Item(idx) => {
-                            new_x[idx] = cursor;
+                            items_in_line[idx].x_rel = cursor;
                             cursor += atom_width(&items_in_line[idx].atom);
-                            order.push(idx);
                         }
                     }
                 }
-                let mut old: Vec<Option<PlacedItem>> =
-                    items_in_line.into_iter().map(Some).collect();
-                let mut reordered = Vec::with_capacity(order.len());
-                for idx in order {
-                    if let Some(mut item) = old[idx].take() {
-                        item.x_rel = new_x[idx];
-                        reordered.push(item);
-                    }
-                }
-                items_in_line = reordered;
             }
         }
 
@@ -4013,6 +4018,7 @@ fn layout_inline_atoms(
                         baseline_y: top + ascent,
                         text,
                         inline_bg,
+                        space_before: placed.space_before,
                     });
                 }
                 InlineAtom::AtomicBox(mut abox) => {
@@ -4770,6 +4776,65 @@ mod overlay_and_scroll_tests {
             digits.rect.x,
             qmark.rect.x,
             arabic.rect.x
+        );
+    }
+
+    #[test]
+    fn cjk_and_thai_copy_and_find_preserve_unspaced_boundaries() {
+        let (doc, tree) = layout_for(
+            "<p id='zh'>中文测试</p>\
+             <p id='zhw' style='width:38px'>中文测试</p>\
+             <p id='th'>การตั้งค่าภาษาไทย</p>\
+             <p id='en'>hello world</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0 0 8px 0}",
+            400.0,
+            400.0,
+        );
+        let select_id = |id: &str| {
+            let b = tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+            tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.))
+                .0
+        };
+        assert_eq!(select_id("zh"), "中文测试");
+        assert_eq!(select_id("zhw"), "中文测试");
+        assert_eq!(select_id("th"), "การตั้งค่าภาษาไทย");
+        assert_eq!(select_id("en"), "hello world");
+
+        assert_eq!(tree.find_text_matches("中文测试").len(), 2);
+        assert_eq!(tree.find_text_matches("การตั้งค่าภาษาไทย").len(), 1);
+        assert_eq!(tree.find_text_matches("hello world").len(), 1);
+    }
+
+    #[test]
+    fn rtl_find_in_page_and_selection_preserve_logical_order_and_highlight_geometry() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        let b = tree.node_bounds[&doc.get_element_by_id("ar").unwrap()];
+        let (copied, _) = tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
+        assert_eq!(copied, "مرحبا بالعالم");
+
+        let full = tree.find_text_matches("مرحبا بالعالم");
+        assert_eq!(full.len(), 1, "RTL phrase must match in logical order");
+        assert!(
+            full[0].continuation.is_empty(),
+            "single-line RTL phrase match should merge into one rect: {:?}",
+            full[0]
+        );
+
+        let head = tree.find_text_matches("مر");
+        let tail = tree.find_text_matches("حبا");
+        assert_eq!(head.len(), 1);
+        assert_eq!(tail.len(), 1);
+        // Logical start of an RTL word ("مر") sits to the RIGHT of its logical end ("حبا").
+        assert!(
+            head[0].rect.x > tail[0].rect.x,
+            "expected RTL prefix 'مر' right of suffix 'حبا': head={:?} tail={:?}",
+            head[0].rect,
+            tail[0].rect
         );
     }
 }

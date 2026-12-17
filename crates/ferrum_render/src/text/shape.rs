@@ -244,7 +244,9 @@ impl FontSystem {
 #[derive(Clone, Copy)]
 struct Cluster {
     glyph: Shape,
+    logical_start: usize,
     units: usize,
+    rtl: bool,
     scale: f32,
     advance: f32,
     offset: Offset,
@@ -257,7 +259,9 @@ pub(crate) struct Placement {
     pub y: f32,
     pub pen: f32,
     pub advance: f32,
+    pub logical_start: usize,
     pub count: usize,
+    pub rtl: bool,
     pub visible: bool,
     key: GlyphCacheKey,
 }
@@ -318,7 +322,9 @@ impl FontSystem {
                     y: -c.offset.y * c.scale,
                     pen,
                     advance,
+                    logical_start: c.logical_start,
                     count: c.units,
+                    rtl: c.rtl,
                     visible: c.visible,
                 },
             );
@@ -328,6 +334,7 @@ impl FontSystem {
         let mut skip = 0;
         let mut written_script = 1;
         let mut prev_thai_above = false;
+        let mut logical_pos = 0usize;
         let mut chars = text.chars();
         while let Some(ch) = chars.next() {
             let control = matches!(ch, '\t' | '\r' | '\n');
@@ -393,13 +400,16 @@ impl FontSystem {
             };
             let mut current = Cluster {
                 glyph: g,
+                logical_start: logical_pos,
                 units: count,
+                rtl: false,
                 scale,
                 advance,
                 offset: Offset::default(),
                 visible: !control,
                 script: written_script,
             };
+            logical_pos += count;
             if let Some(mut prev) = pending.take() {
                 if key.kern && prev.visible && !control && g.real() && prev.glyph.face == g.face {
                     let mask = if prev.script == 1 {
@@ -446,7 +456,9 @@ impl FontSystem {
                     y: -c.offset.y * c.scale,
                     pen,
                     advance,
+                    logical_start: c.logical_start,
                     count: c.units,
+                    rtl: c.rtl,
                     visible: c.visible,
                 },
             );
@@ -493,7 +505,9 @@ impl FontSystem {
             };
             let mut current = Cluster {
                 glyph: g,
+                logical_start: vc.logical_start,
                 units: vc.count,
+                rtl: vc.rtl,
                 scale,
                 advance,
                 offset: Offset::default(),
@@ -659,16 +673,77 @@ impl FontSystem {
         )
     }
     fn run_positions(&mut self, text: &str, run: Run<'_>) -> Vec<f32> {
-        let mut stops = Vec::with_capacity(text.len().min(4096) + 1);
-        stops.push(0.);
+        let n = text.chars().count();
+        if n == 0 {
+            return vec![0.];
+        }
+        if !arabic::needs_bidi_or_shaping(text, run.rtl) {
+            let mut stops = Vec::with_capacity(n + 1);
+            stops.push(0.);
+            self.place(text, run, |_, p| {
+                for i in 1..=p.count {
+                    stops.push(p.pen + p.advance * (i as f32 / p.count as f32));
+                }
+            });
+            if stops.len() == 1 {
+                stops.resize(n + 1, 0.);
+            }
+            return stops;
+        }
+        let mut lead = vec![0.0f32; n];
+        let mut trail = vec![0.0f32; n];
+        let mut seen = vec![false; n];
+        let mut last_rtl_trail: Option<f32> = None;
         self.place(text, run, |_, p| {
-            for i in 1..=p.count {
-                stops.push(p.pen + p.advance * (i as f32 / p.count as f32));
+            if p.count == 0 {
+                return;
+            }
+            if p.rtl {
+                if p.advance == 0.0
+                    && let Some(base_trail) = last_rtl_trail
+                {
+                    for i in 0..p.count {
+                        let idx = p.logical_start + i;
+                        if idx < n {
+                            lead[idx] = base_trail;
+                            trail[idx] = base_trail;
+                            seen[idx] = true;
+                        }
+                    }
+                    return;
+                }
+                for i in 0..p.count {
+                    let idx = p.logical_start + i;
+                    if idx < n {
+                        lead[idx] = p.pen + p.advance * (1.0 - i as f32 / p.count as f32);
+                        trail[idx] = p.pen + p.advance * (1.0 - (i + 1) as f32 / p.count as f32);
+                        seen[idx] = true;
+                    }
+                }
+                if p.advance > 0.0 {
+                    last_rtl_trail = Some(p.pen);
+                }
+            } else {
+                last_rtl_trail = None;
+                for i in 0..p.count {
+                    let idx = p.logical_start + i;
+                    if idx < n {
+                        lead[idx] = p.pen + p.advance * (i as f32 / p.count as f32);
+                        trail[idx] = p.pen + p.advance * ((i + 1) as f32 / p.count as f32);
+                        seen[idx] = true;
+                    }
+                }
             }
         });
-        if stops.len() == 1 && !text.is_empty() {
-            stops.resize(text.chars().count() + 1, 0.);
+        let mut stops = Vec::with_capacity(n + 1);
+        let mut prev = 0.0f32;
+        for i in 0..n {
+            if seen[i] {
+                prev = lead[i];
+            }
+            stops.push(prev);
         }
+        stops.push(if seen[n - 1] { trail[n - 1] } else { prev });
         stops
     }
 }
@@ -839,9 +914,33 @@ mod tests {
                 sample.chars().count() + 1,
                 "caret stops must match scalar count + 1 for {sample}"
             );
-            assert!((w - *pos.last().unwrap()).abs() < 1e-3);
+            // Logical index 0 of an Arabic-leading string sits at the right edge (w).
+            assert!(
+                (w - pos[0]).abs() < 1e-3,
+                "logical start 0 should be at right edge {w}, got {} for {sample}",
+                pos[0]
+            );
+            let max_stop = pos.iter().copied().fold(0.0f32, f32::max);
+            let min_stop = pos.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!((w - max_stop).abs() < 1e-3);
+            assert!(min_stop.abs() < 1e-3);
             assert!((w - drawn).abs() < 1e-3);
         }
+
+        // Pure RTL word: logical caret positions decrease monotonically from w (right) to 0 (left).
+        let ar_pos = fonts.char_x_positions("مرحبا", "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(ar_pos.len(), 6);
+        assert!(ar_pos[0] > 10.0 && ar_pos[5].abs() < 1e-3, "got {ar_pos:?}");
+        for pair in ar_pos.windows(2) {
+            assert!(pair[0] > pair[1], "pure RTL caret stops must decrease: {ar_pos:?}");
+        }
+
+        // Mixed RTL + LTR ("ذاكرة HTTP"): Arabic chars decrease right-to-left while "HTTP"
+        // increases left-to-right at the left side of the visual run.
+        let mix = "ذاكرة HTTP";
+        let mix_pos = fonts.char_x_positions(mix, "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(mix_pos.len(), mix.chars().count() + 1);
+        assert!(mix_pos[0] > mix_pos[4] && mix_pos[6] < mix_pos[7] && mix_pos[7] < mix_pos[10], "got {mix_pos:?}");
 
         // Verify Lam-Alef produces a single placement with count == 2 and visual RTL order.
         let mut placements = Vec::new();

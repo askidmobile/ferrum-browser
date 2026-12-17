@@ -403,3 +403,65 @@ fn error_and_view_source_pages_respect_language_and_rtl() {
     assert!(ru_src.contains(r#"<html lang="ru" dir="ltr">"#));
     assert!(ru_src.contains(Language::Ru.strings().view_source_label));
 }
+
+#[test]
+fn rtl_text_input_maps_right_edge_click_to_logical_start_and_left_edge_to_end() {
+    use ferrum_browser::ui::TextInput;
+    use ferrum_render::FontSystem;
+
+    let mut fonts = FontSystem::new();
+    let mut input = TextInput::default();
+    input.set_text("مرحبا");
+    let width = fonts.measure_text(&input.text, "Segoe UI", 16.0, 400, false, 0.0);
+    assert!(width > 10.0);
+
+    // Clicking the right visual edge of an Arabic string puts the cursor at logical index 0.
+    input.set_cursor_from_x(width, &mut fonts, "Segoe UI", 16.0, false);
+    assert_eq!(input.cursor, 0, "right edge of RTL text must map to logical start 0");
+
+    // Clicking the left visual edge puts the cursor at the logical end (5).
+    input.set_cursor_from_x(0.0, &mut fonts, "Segoe UI", 16.0, false);
+    assert_eq!(input.cursor, 5, "left edge of RTL text must map to logical end 5");
+
+    // Also verify HTML <input dir="rtl"> text-control click hit-testing.
+    let html = r#"<!doctype html><body style="margin:0"><input id="ar" dir="rtl" value="مرحبا" style="width:200px;height:32px;padding:0;border:0;font:16px Segoe UI"></body>"#;
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    let mut h = Harness::open(&format!("data:text/html;charset=utf-8,{encoded}"));
+    let vp = h.app.chrome_layout.webpage_viewport;
+    let click = |h: &mut Harness, local_x: f32| {
+        let (x, y) = (vp.x + local_x, vp.y + 16.0);
+        let modifiers = Modifiers::default();
+        h.app.handle_event(
+            WindowEvent::MouseDown {
+                button: MouseButton::Left,
+                x,
+                y,
+                modifiers,
+            },
+            &mut h.window,
+        );
+        h.app.handle_event(
+            WindowEvent::MouseUp {
+                button: MouseButton::Left,
+                x,
+                y,
+                modifiers,
+            },
+            &mut h.window,
+        );
+        h.app.tick(&mut h.window);
+    };
+    // Right edge of dir="rtl" input -> logical offset 0; left edge -> logical offset 5.
+    click(&mut h, 198.0);
+    assert_eq!(
+        h.eval("document.getElementById('ar').selectionStart"),
+        "0",
+        "right edge click on RTL <input> must place caret at logical start 0"
+    );
+    click(&mut h, 2.0);
+    assert_eq!(
+        h.eval("document.getElementById('ar').selectionStart"),
+        "5",
+        "left edge click on RTL <input> must place caret at logical end 5"
+    );
+}

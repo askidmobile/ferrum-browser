@@ -7,6 +7,7 @@ const MAX_MATCHES: usize = 25_000;
 
 struct Chunk<'a> {
     run: &'a TextRun,
+    rtl: bool,
     start: usize,
     end: usize,
     chars: usize,
@@ -19,8 +20,39 @@ impl Chunk<'_> {
         let at = position.clamp(self.start, self.end);
         self.column += stream[self.scanned..at].chars().count();
         self.scanned = at;
-        self.run.rect.x + self.run.rect.width * self.column as f32 / self.chars.max(1) as f32
+        let frac = self.column as f32 / self.chars.max(1) as f32;
+        if self.rtl {
+            self.run.rect.x + self.run.rect.width * (1.0 - frac)
+        } else {
+            self.run.rect.x + self.run.rect.width * frac
+        }
     }
+}
+fn run_is_rtl(run: &TextRun) -> bool {
+    let mut saw_digit = false;
+    for ch in run.text.chars() {
+        let cp = ch as u32;
+        if ch.is_ascii_digit() || matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+            saw_digit = true;
+            continue;
+        }
+        if matches!(
+            cp,
+            0x060C | 0x061B | 0x061F | 0x066A | 0x066B | 0x066C | 0xFD3E | 0xFD3F
+        ) {
+            continue;
+        }
+        if ferrum_render::text::is_rtl_char(ch) {
+            return true;
+        }
+        if ch.is_alphabetic() {
+            return false;
+        }
+    }
+    if saw_digit {
+        return false;
+    }
+    run.style.direction_rtl
 }
 fn append_space(s: &mut String) {
     if !s.is_empty() && !s.ends_with(' ') {
@@ -58,11 +90,8 @@ fn collect(
             if run.style.visibility_hidden || run.text.is_empty() {
                 continue;
             }
-            if let Some(last) = chunks.last() {
-                let r = last.run.rect;
-                if (r.y - run.rect.y).abs() > 0.5 || run.rect.x - r.x - r.width > 0.5 {
-                    append_space(&mut stream);
-                }
+            if !chunks.is_empty() && run.space_before {
+                append_space(&mut stream);
             }
             let start = stream.len();
             normalize(&mut stream, &run.text);
@@ -71,6 +100,7 @@ fn collect(
                 let chars = stream[start..end].chars().count();
                 chunks.push(Chunk {
                     run,
+                    rtl: run_is_rtl(run),
                     start,
                     end,
                     chars,
@@ -93,14 +123,20 @@ fn collect(
                 if ch.start >= end {
                     break;
                 }
-                let x = ch.x_at(&stream, start);
-                let right = ch.x_at(&stream, end);
+                let a = ch.x_at(&stream, start);
+                let b = ch.x_at(&stream, end);
+                let (x, right) = (a.min(b), a.max(b));
                 let r = ch.run.rect;
+                let gap_limit = ch.run.style.font_size * 0.65;
                 if let Some(prev) = parts.last_mut()
                     && (prev.y - r.y).abs() < 0.5
-                    && x >= prev.x
+                    && x <= prev.x + prev.width + gap_limit
+                    && right >= prev.x - gap_limit
                 {
-                    prev.width = (right - prev.x).max(prev.width);
+                    let left = prev.x.min(x);
+                    let far_right = (prev.x + prev.width).max(right);
+                    prev.x = left;
+                    prev.width = (far_right - left).max(2.);
                     prev.height = prev.height.max(r.height);
                 } else {
                     parts.push(Rect {
