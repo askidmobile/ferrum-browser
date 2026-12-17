@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Světlý",
     bookmark_bar: "Lišta záložek",
     js_in_new_tabs: "JavaScript v nových kartách",
+    reduced_motion: "Omezit pohyb",
+    reduced_motion_auto: "Auto",
+    reduced_motion_off: "Vypnuto",
+    reduced_motion_reduce: "Omezit",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Minimalizovat",

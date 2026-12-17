@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Vaalea",
     bookmark_bar: "Kirjanmerkkipalkki",
     js_in_new_tabs: "JavaScript uusissa välilehdissä",
+    reduced_motion: "Vähennä liikettä",
+    reduced_motion_auto: "Auto",
+    reduced_motion_off: "Pois",
+    reduced_motion_reduce: "Vähennä",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Pienennä",

@@ -323,6 +323,7 @@ impl Tab {
         tab.js_enabled = self.js_enabled && spec.allows("allow-scripts");
         tab.zoom = self.zoom;
         tab.dark_mode = self.dark_mode;
+        tab.reduced_motion = self.reduced_motion;
         tab.language = self.language;
         if let Some(js) = self.js.as_mut() {
             bridge::set_document(js, id, None);
@@ -579,6 +580,7 @@ impl Tab {
                 && child.caret == visible_caret
                 && tab.zoom == self.zoom
                 && tab.dark_mode == self.dark_mode
+                && tab.reduced_motion == self.reduced_motion
                 && tab.language == self.language
             {
                 continue;
@@ -586,6 +588,9 @@ impl Tab {
             child.caret = visible_caret;
             tab.zoom = self.zoom;
             tab.dark_mode = self.dark_mode;
+            if tab.reduced_motion != self.reduced_motion {
+                tab.set_reduced_motion(self.reduced_motion);
+            }
             if tab.language != self.language {
                 tab.set_language(self.language);
             }
@@ -613,6 +618,25 @@ impl Tab {
         }
         for child in self.frames.children.values_mut() {
             child.tab.set_language(lang);
+        }
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        let changed = self.reduced_motion != reduced;
+        self.reduced_motion = reduced;
+        let js_changed = self
+            .js
+            .as_mut()
+            .is_some_and(|js| js.set_reduced_motion(reduced));
+        if changed || js_changed {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+        }
+        for child in self.frames.children.values_mut() {
+            child.tab.set_reduced_motion(reduced);
         }
     }
 

@@ -139,13 +139,21 @@ impl JsRuntime {
         ran
     }
     pub(super) fn run_frame(&mut self, now: f64) -> bool {
+        self.run_frame_with_budget(now, None)
+    }
+
+    pub(super) fn run_frame_with_budget(&mut self, now: f64, budget_ms: Option<f64>) -> bool {
         if self.raf_queue.is_empty() || crate::interrupt::requested() {
             return false;
         }
+        let start = self.now_ms();
         let batch: Vec<_> = self.raf_queue.keys().copied().collect();
         let mut ran = false;
         for id in batch {
             if crate::interrupt::requested() {
+                break;
+            }
+            if ran && budget_ms.is_some_and(|limit| self.now_ms() - start >= limit) {
                 break;
             }
             if let Some(cb) = self.raf_queue.remove(&id) {

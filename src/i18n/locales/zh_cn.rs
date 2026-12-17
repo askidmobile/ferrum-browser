@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "浅色",
     bookmark_bar: "书签栏",
     js_in_new_tabs: "在新标签页中启用 JavaScript",
+    reduced_motion: "减弱动态效果",
+    reduced_motion_auto: "自动",
+    reduced_motion_off: "关闭",
+    reduced_motion_reduce: "减弱",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "最小化",

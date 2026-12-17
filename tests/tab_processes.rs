@@ -40,6 +40,7 @@ fn main() {
     run!(hidden_tabs_suspend_animation_frames_and_restore_focus_in_order);
     run!(gui_controls_and_same_document_actions_do_not_interrupt_running_modules);
     run!(stop_loading_aborts_running_module_and_clears_loading_state_cleanly);
+    run!(reduced_motion_ipc_and_scroll_animations_work_across_renderer);
 }
 
 #[cfg(windows)]

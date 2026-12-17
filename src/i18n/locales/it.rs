@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Chiaro",
     bookmark_bar: "Barra dei segnalibri",
     js_in_new_tabs: "JavaScript nelle nuove schede",
+    reduced_motion: "Riduci movimento",
+    reduced_motion_auto: "Auto",
+    reduced_motion_off: "Disattivo",
+    reduced_motion_reduce: "Riduci",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Riduci a icona",

@@ -259,6 +259,7 @@ pub struct Tab {
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub dark_mode: bool,
+    pub reduced_motion: bool,
     pub language: Language,
     pub js_enabled: bool,
 
@@ -302,6 +303,7 @@ impl Tab {
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let dark_mode = storage.settings.dark_mode;
+        let reduced_motion = storage.settings.effective_reduced_motion();
         let language = storage.settings.language;
         let js_enabled = storage.settings.js_enabled;
         let zoom = storage.settings.default_zoom;
@@ -391,6 +393,7 @@ impl Tab {
             viewport_w: viewport_w.max(200.0),
             viewport_h: viewport_h.max(200.0),
             dark_mode,
+            reduced_motion,
             language,
             js_enabled,
             search_matches: Vec::new(),
@@ -1483,6 +1486,7 @@ impl Tab {
         }
         rt.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
         rt.dark_mode = self.dark_mode;
+        rt.initialize_reduced_motion(self.reduced_motion);
         rt.set_languages(self.language.navigator_languages());
         rt.csp = csp;
         rt.scripting_enabled = self.js_enabled;
@@ -2132,6 +2136,7 @@ impl Tab {
                 js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
             }
             js.dark_mode = self.dark_mode;
+            let _ = js.set_reduced_motion(self.reduced_motion);
 
             let was_dirty = self.needs_repaint
                 || (self.needs_style_and_layout && !can_defer)
@@ -2163,7 +2168,7 @@ impl Tab {
                 js_start.duration_since(last) >= js_gap
             });
             if playing_media && self.layout.is_some()
-                && !media_due && (self.deferred_tick_work || !timer_due)
+                && !media_due && self.deferred_tick_work
             {
                 js.tick_media_only();
             } else if timer_due {
@@ -2171,6 +2176,8 @@ impl Tab {
                 self.frames.with_children(js, JsRuntime::tick_timers_and_raf);
                 self.last_js_tick_at = Some(std::time::Instant::now());
                 self.last_js_tick_cost = js_start.elapsed();
+            } else {
+                self.frames.with_children(js, JsRuntime::tick_scroll_frame);
             }
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
@@ -2329,9 +2336,10 @@ impl Tab {
     }
 
     /// Lightweight tick for frames produced while a scroll gesture is active:
-    /// applies state changed synchronously by `scroll` listeners (without running
-    /// page timers/rAF/network tasks) and keeps media presentation alive, so
-    /// wheel input is never queued behind heavy page JavaScript.
+    /// keeps CSS/WAAPI animations, budgeted `requestAnimationFrame` callbacks,
+    /// `IntersectionObserver`/`ResizeObserver` notifications, and playing media
+    /// alive while deferring heavy `setTimeout`/idle hydration work so wheel
+    /// input stays responsive without freezing animations or ScrollTrigger scrub.
     pub(super) fn tick_input(&mut self, storage: &mut BrowserStorage) -> TabAction {
         if self.worker.is_some() {
             return TabAction::None;
@@ -2352,36 +2360,54 @@ impl Tab {
         let mut js_scroll = None;
         let mut bump_epoch_media = false;
         if let Some(js) = &mut self.js {
-            if playing_media {
-                let _ = js.tick_media_only();
-                let dirty_media = js.take_dirty_media_nodes();
-                if !dirty_media.is_empty() {
-                    let overlay_only = self.promoted_video_node.is_some()
-                        && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node)
-                        && !js.dom_mutated
-                        && !js.focus_changed
-                        && js.pending_scroll.is_none()
-                        && js.view.pending_elements.is_empty()
-                        && !self.needs_style_and_layout
-                        && !self.hover_style_dirty;
-                    if overlay_only {
-                        for nid in dirty_media {
-                            if !self.video_only_nodes.contains(&nid) {
-                                self.video_only_nodes.push(nid);
-                            }
-                        }
-                    } else {
-                        self.video_only_nodes.clear();
-                        bump_epoch_media = true;
-                    }
-                    self.needs_repaint = true;
-                }
+            js.suppress_idle = true;
+            js.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
+            if js.pending_scroll.is_none() {
+                js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
             }
-            if std::mem::take(&mut js.canvas_dirty) {
+            js.dark_mode = self.dark_mode;
+            let _ = js.set_reduced_motion(self.reduced_motion);
+
+            let old_fs_len = js.doc.fullscreen.len();
+            let before_dirty_gen = js.doc.dirty_generation;
+            self.frames.with_children(js, JsRuntime::tick_scroll_frame);
+
+            let canvas_changed = std::mem::take(&mut js.canvas_dirty);
+            let anim_changed = js.animation_changed();
+            let dirty_media = js.take_dirty_media_nodes();
+            let fs_changed = js.doc.fullscreen.len() != old_fs_len;
+            let dom_changed = js.doc.dirty_generation != before_dirty_gen;
+            if !dirty_media.is_empty() {
+                let overlay_only = self.promoted_video_node.is_some()
+                    && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node)
+                    && !js.dom_mutated
+                    && !js.focus_changed
+                    && !canvas_changed
+                    && !anim_changed
+                    && !fs_changed
+                    && !dom_changed
+                    && js.pending_scroll.is_none()
+                    && js.view.pending_elements.is_empty()
+                    && !self.needs_style_and_layout
+                    && !self.hover_style_dirty;
+                if overlay_only {
+                    for nid in dirty_media {
+                        if !self.video_only_nodes.contains(&nid) {
+                            self.video_only_nodes.push(nid);
+                        }
+                    }
+                } else {
+                    self.video_only_nodes.clear();
+                    bump_epoch_media = true;
+                }
+                self.needs_repaint = true;
+            }
+            if canvas_changed || anim_changed || fs_changed || dom_changed {
                 self.video_only_nodes.clear();
                 self.needs_repaint = true;
                 bump_epoch = true;
             }
+            storage.flush_local_storage();
             if js.focus_changed {
                 js.focus_changed = false;
                 if self.interaction.focused != js.focused_node {
@@ -3619,7 +3645,9 @@ impl Tab {
                 ferrum_css::style::Overflow::Hidden | ferrum_css::style::Overflow::Clip))
     }
 
-    /// Route each wheel axis to the deepest scrollport that can move on it.
+    /// Route each wheel axis to the deepest scrollport that can move on it,
+    /// dispatching a cancelable DOM `WheelEvent("wheel")` at the hit-tested target
+    /// before performing native scrolling.
     pub fn scroll_at(
         &mut self,
         vp_rect: Rect,
@@ -3629,16 +3657,100 @@ impl Tab {
         dy: f32,
     ) {
         if let Some(w)=&self.worker {return w.wheel(vp_rect,screen_x,screen_y,dx,dy);}
-        if let Some((id, vp, x, y)) = self.frame_at(vp_rect,screen_x,screen_y) {
+        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, true);
+    }
+
+    pub(super) fn scroll_at_without_wheel(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        dx: f32,
+        dy: f32,
+    ) {
+        let _ = self.scroll_at_inner(vp_rect, screen_x, screen_y, dx, dy, false);
+    }
+
+    fn scroll_at_inner(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        dx: f32,
+        dy: f32,
+        dispatch_wheel: bool,
+    ) -> bool {
+        if dx == 0. && dy == 0. {
+            return false;
+        }
+        if let Some((id, vp, x, y)) = self.frame_at(vp_rect, screen_x, screen_y) {
             let child = self.child(id);
             let old = (child.scroll_x, child.scroll_y);
             let old_scrollers = child.elem_scroll_y.clone();
             let old_x = child.elem_scroll_x.clone();
-            child.scroll_at(vp,x,y,dx,dy);
-            if old != (child.scroll_x,child.scroll_y) || old_scrollers != child.elem_scroll_y
-                || old_x != child.elem_scroll_x {
+            let prevented = child.scroll_at_inner(vp, x, y, dx, dy, dispatch_wheel);
+            if prevented {
+                if child.needs_repaint {
+                    self.needs_repaint = true;
+                }
+                return true;
+            }
+            if old != (child.scroll_x, child.scroll_y)
+                || old_scrollers != child.elem_scroll_y
+                || old_x != child.elem_scroll_x
+            {
                 self.needs_repaint = true;
-                return;
+                return false;
+            }
+            // Iframe did not cancel the wheel event and hit its scroll boundary:
+            // chain native scroll to the parent without firing a duplicate wheel event.
+            return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, false);
+        }
+        self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, dispatch_wheel)
+    }
+
+    fn scroll_at_local(
+        &mut self,
+        vp_rect: Rect,
+        screen_x: f32,
+        screen_y: f32,
+        dx: f32,
+        dy: f32,
+        dispatch_wheel: bool,
+    ) -> bool {
+        if dispatch_wheel {
+            let hit = self.hit_test(vp_rect, screen_x, screen_y);
+            if let Some(js) = &mut self.js {
+                let zoom = self.zoom.max(0.1);
+                let client_x = (screen_x - vp_rect.x) / zoom;
+                let client_y = (screen_y - vp_rect.y) / zoom;
+                let target = hit
+                    .as_ref()
+                    .map(|h| h.node)
+                    .or_else(|| js.doc.body())
+                    .or_else(|| js.doc.document_element());
+                let cancelled = dispatch_dom_event(
+                    js,
+                    target,
+                    DomEventInit {
+                        event_type: String::from("wheel"),
+                        client_x,
+                        client_y,
+                        offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
+                        offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
+                        buttons: self.mouse_buttons_mask,
+                        delta_x: dx / zoom,
+                        delta_y: dy / zoom,
+                        delta_z: 0.0,
+                        delta_mode: 0,
+                        bubbles: true,
+                        cancelable: true,
+                        ..Default::default()
+                    },
+                );
+                if cancelled {
+                    return true;
+                }
             }
         }
         let (mut dx, mut dy) = (dx, dy);
@@ -3682,13 +3794,14 @@ impl Tab {
                 self.needs_repaint = true;
             }
         }
-        if dx == 0. && dy == 0. { return; }
+        if dx == 0. && dy == 0. { return false; }
         let prev_scroll = (self.scroll_x, self.scroll_y);
         self.scroll_by(dx, dy);
         if (self.scroll_x, self.scroll_y) != prev_scroll {
             self.wheel_retest_after =
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
         }
+        false
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
@@ -3709,15 +3822,7 @@ impl Tab {
             self.needs_repaint = true;
             if let Some(js) = &mut self.js {
                 js.scroll_pos = (self.scroll_x / self.zoom, self.scroll_y / self.zoom);
-                let _ = dispatch_dom_event(
-                    js,
-                    None,
-                    DomEventInit {
-                        event_type: String::from("scroll"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
+                view::notify(js, None);
             }
         }
     }
@@ -3894,6 +3999,7 @@ impl Tab {
                 vp_rect,
                 caret_visible,
                 self.dark_mode,
+                self.reduced_motion,
                 self.language,
             );
             return false;

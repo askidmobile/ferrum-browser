@@ -159,6 +159,10 @@ impl BrowserApp {
                         .iter()
                         .position(|&l| l == self.storage.settings.language)
                         .map_or(1, |i| i + 1),
+                    Page::ReducedMotion => crate::storage::ReducedMotionPreference::ALL
+                        .iter()
+                        .position(|&p| p == self.storage.settings.reduced_motion)
+                        .map_or(1, |i| i + 1),
                     _ => 1,
                 };
                 self.open_menu(page, keyboard.map(|_| target));
@@ -200,6 +204,10 @@ impl BrowserApp {
             Command::Language(lang) => {
                 self.set_language(lang, window);
                 self.open_menu(Page::Preferences, keyboard.map(|_| 5));
+            }
+            Command::ReducedMotion(pref) => {
+                self.set_reduced_motion(pref);
+                self.open_menu(Page::Preferences, keyboard.map(|_| 6));
             }
             Command::Zoom(delta) => {
                 let z = if delta == 0 {
@@ -308,6 +316,7 @@ impl BrowserApp {
             Key::Left if !repeat => match menu.page {
                 Some(Page::Provider) => self.open_menu(Page::Preferences, Some(1)),
                 Some(Page::Language) => self.open_menu(Page::Preferences, Some(5)),
+                Some(Page::ReducedMotion) => self.open_menu(Page::Preferences, Some(6)),
                 Some(Page::Preferences) => self.open_menu(Page::Main, Some(6)),
                 Some(Page::Zoom) => self.open_menu(Page::Main, Some(5)),
                 _ => self.context_menu = None,

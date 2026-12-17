@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "밝음",
     bookmark_bar: "북마크바",
     js_in_new_tabs: "새 탭에서 JavaScript 사용",
+    reduced_motion: "동작 줄이기",
+    reduced_motion_auto: "자동",
+    reduced_motion_off: "끔",
+    reduced_motion_reduce: "줄이기",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "최소화",

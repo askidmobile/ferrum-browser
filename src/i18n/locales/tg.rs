@@ -44,6 +44,10 @@ pub(in crate::i18n) const STRINGS: Strings = Strings {
     theme_light: "Равшан",
     bookmark_bar: "Лавҳаи хатчӯбҳо",
     js_in_new_tabs: "JavaScript дар варақаҳои нав",
+    reduced_motion: "Кам кардани ҳаракат",
+    reduced_motion_auto: "Авто",
+    reduced_motion_off: "Хомӯш",
+    reduced_motion_reduce: "Кам кардан",
 
     // --- Window, toolbar & find-in-page tooltips and placeholders ---
     tooltip_minimize: "Ҷамъ кардан",

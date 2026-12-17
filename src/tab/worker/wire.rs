@@ -143,6 +143,7 @@ wire_fields!(View {
     w,
     h,
     dark,
+    reduced_motion,
     lang,
     caret,
     visible,
