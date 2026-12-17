@@ -126,10 +126,16 @@ impl Host {
     pub(super) fn child_tabs_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
         self.children.values_mut().map(|c| c.tab.as_mut())
     }
-    pub(super) fn stop_loading(&mut self) {
-        for child in self.children.values_mut() {
+    pub(super) fn stop_loading(&mut self, mut parent_js: Option<&mut JsRuntime>) {
+        for (&id, child) in &mut self.children {
+            let uncommitted = child.loaded != Some(child.tab.nav_generation);
             child.tab.stop_loading();
-            child.loaded = Some(child.tab.nav_generation);
+            if uncommitted {
+                if let Some(js) = parent_js.as_deref_mut() {
+                    bridge::set_document(js, id, None);
+                }
+                child.loaded = Some(child.tab.nav_generation);
+            }
         }
     }
 }
@@ -635,5 +641,60 @@ impl Tab {
     }
     pub(super) fn child(&mut self, id: NodeId) -> &mut Tab {
         &mut self.frames.children.get_mut(&id).unwrap().tab
+    }
+}
+
+#[cfg(test)]
+mod stop_loading_tests {
+    use super::*;
+
+    #[test]
+    fn stop_loading_clears_uncommitted_iframe_document_and_preserves_committed_child() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/parent.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url,
+            r#"<!doctype html><body>
+                <iframe id="stay" srcdoc="<p>stay</p>"></iframe>
+                <iframe id="nav" srcdoc="<p>initial</p>"></iframe>
+            </body>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        for _ in 0..10 {
+            tab.tick(&mut storage);
+            if !tab.is_loading() && tab.embedded_tabs().count() == 2 {
+                break;
+            }
+        }
+        assert_eq!(tab.embedded_tabs().count(), 2);
+        let stay_id = tab.doc().unwrap().get_element_by_id("stay").unwrap();
+        let nav_id = tab.doc().unwrap().get_element_by_id("nav").unwrap();
+        assert!(tab.js.as_ref().unwrap().iframe_docs.contains_key(&stay_id));
+        assert!(tab.js.as_ref().unwrap().iframe_docs.contains_key(&nav_id));
+
+        // Simulate `#nav` starting an uncommitted cross-origin navigation whose
+        // `nav_generation` bumped before `tick_frames()` cleared `child.loaded`.
+        {
+            let nav_child = tab.frames.children.get_mut(&nav_id).unwrap();
+            nav_child.tab.url = Url::parse("https://cross-origin.example/secret").unwrap();
+            nav_child.tab.nav_generation = nav_child.tab.nav_generation.wrapping_add(1);
+            assert_ne!(nav_child.loaded, Some(nav_child.tab.nav_generation));
+        }
+
+        tab.stop_loading();
+        assert!(!tab.is_loading());
+        let js = tab.js.as_ref().unwrap();
+        // Committed same-origin sibling stays intact; uncommitted child is cleared & restricted.
+        assert!(js.iframe_docs.contains_key(&stay_id));
+        assert!(!js.frames.restricted.contains(&stay_id));
+        assert!(!js.iframe_docs.contains_key(&nav_id));
+        assert!(js.frames.restricted.contains(&nav_id));
+        assert_eq!(tab.embedded_tabs().count(), 1);
+        let nav_child = tab.frames.children.get(&nav_id).unwrap();
+        assert_eq!(nav_child.loaded, Some(nav_child.tab.nav_generation));
     }
 }

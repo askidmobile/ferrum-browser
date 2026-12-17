@@ -97,7 +97,7 @@ impl JsRuntime {
     }
 
     pub(super) fn run_timers(&mut self, now: f64, frame_deadline: f64) -> bool {
-        if self.timers.is_empty() {
+        if self.timers.is_empty() || crate::interrupt::requested() {
             return false;
         }
         let mut batch: Vec<_> = self
@@ -110,9 +110,12 @@ impl JsRuntime {
         let end = (self.now_ms() + 24.).min(frame_deadline);
         let mut ran = false;
         for (_, id) in batch.into_iter().take(1024) {
+            if crate::interrupt::requested() {
+                break;
+            }
             // Deliver at least one due timer even if a posted-message
             // callback consumed this turn's entire frame budget.
-            if ran && (self.checkpoint_pending || self.now_ms() >= end || crate::interrupt::requested()) {
+            if ran && (self.checkpoint_pending || self.now_ms() >= end) {
                 break;
             }
             let Some(task) = self.timers.get(&id).cloned() else {
@@ -136,13 +139,19 @@ impl JsRuntime {
         ran
     }
     pub(super) fn run_frame(&mut self, now: f64) -> bool {
+        if self.raf_queue.is_empty() || crate::interrupt::requested() {
+            return false;
+        }
         let batch: Vec<_> = self.raf_queue.keys().copied().collect();
         let mut ran = false;
         for id in batch {
+            if crate::interrupt::requested() {
+                break;
+            }
             if let Some(cb) = self.raf_queue.remove(&id) {
                 self.run_scheduled(cb, &[JsVal::Number(now)], "rAF");
                 ran = true;
-                if self.checkpoint_pending {
+                if self.checkpoint_pending || crate::interrupt::requested() {
                     break;
                 }
             }
@@ -429,24 +438,30 @@ pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f
             break;
         }
         let mut did = crate::channels::tick(rt, end);
-        if rt.checkpoint_pending {
+        if rt.checkpoint_pending || crate::interrupt::requested() {
             return true;
         }
         if rt.now_ms() < end {
             did |= rt.run_timers(now, end);
         }
-        if rt.checkpoint_pending {
+        if rt.checkpoint_pending || crate::interrupt::requested() {
             return true;
         }
         if rt.now_ms() < end {
             did |= crate::events::tick(rt, now);
+            if crate::interrupt::requested() {
+                return true;
+            }
             did |= crate::requests::drain(rt);
+        }
+        if crate::interrupt::requested() {
+            return ran || did;
         }
         if did {
             rt.drain_microtasks();
             ran = true;
         }
-        if !did || rt.checkpoint_pending {
+        if !did || rt.checkpoint_pending || crate::interrupt::requested() {
             break;
         }
     }

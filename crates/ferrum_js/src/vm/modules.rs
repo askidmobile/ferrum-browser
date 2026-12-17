@@ -858,6 +858,16 @@ impl JsRuntime {
         self.modules.queue.clear();
         self.modules.jobs.clear();
         self.modules.deferred.clear();
+        // Reset dependency lists on parsed-but-unlinked records so a later
+        // dynamic import cleanly re-expands and re-fetches cancelled children.
+        for entry in &mut self.modules.entries {
+            if let Some(r) = &mut entry.record
+                && !r.linked
+                && r.evaluation.is_none()
+            {
+                r.dependencies.clear();
+            }
+        }
         let entries = &self.modules.entries;
         self.modules
             .by_url
@@ -1405,6 +1415,248 @@ mod import_map_tests {
                 .iter()
                 .any(|e| e.level == LogLevel::Error && e.text.contains("real-module-boom")),
             "genuine module errors must still be logged: {:?}",
+            rt.console
+        );
+    }
+
+    #[test]
+    fn stop_modules_clears_unlinked_dependencies_so_reimport_refetches_and_resolves() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let b_started = Arc::new(AtomicBool::new(false));
+        let b_release = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let b_started_srv = Arc::clone(&b_started);
+        let b_release_srv = Arc::clone(&b_release);
+        let done_srv = Arc::clone(&done);
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !done_srv.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let b_started = Arc::clone(&b_started_srv);
+                let b_release = Arc::clone(&b_release_srv);
+                let done = Arc::clone(&done_srv);
+                workers.push(std::thread::spawn(move || {
+                    conn.set_nonblocking(false).unwrap();
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = [0u8; 2048];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_ascii_whitespace().nth(1).unwrap_or("/");
+                    let body = match path {
+                        "/a.js" => "import { val } from './b.js'; export const out = val + 1;",
+                        "/b.js" => {
+                            b_started.store(true, Ordering::Release);
+                            let wait = Instant::now();
+                            while !b_release.load(Ordering::Acquire)
+                                && !done.load(Ordering::Acquire)
+                                && wait.elapsed() < Duration::from_secs(4)
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            "export const val = 41;"
+                        }
+                        _ => "",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut rt = runtime(&format!("{base}/index.html"));
+        let a_url = format!("{base}/a.js");
+        let b_url = format!("{base}/b.js");
+        rt.eval_script(&format!(
+            "import('{a_url}').then(m => {{ globalThis.__first = m.out; }});"
+        ))
+        .unwrap();
+
+        // Wait until `/a.js` has parsed & expanded its dependency `/b.js` and `/b.js` is in-flight.
+        let start = Instant::now();
+        while !b_started.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "/b.js was never requested"
+            );
+            rt.tick_timers_and_raf();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let a_id = *rt
+            .modules
+            .by_url
+            .get(&(a_url.clone(), ModuleType::JavaScript))
+            .expect("/a.js must be parsed in module map");
+        assert!(rt.modules.entries[a_id].record.is_some());
+        assert_eq!(
+            rt.modules.entries[a_id]
+                .record
+                .as_ref()
+                .unwrap()
+                .dependencies
+                .len(),
+            1
+        );
+
+        // Stop cancels `/b.js` and must clear unlinked `dependencies` on `/a.js`.
+        rt.stop_modules();
+        assert!(!rt.modules_pending());
+        assert!(
+            rt.modules.entries[a_id]
+                .record
+                .as_ref()
+                .unwrap()
+                .dependencies
+                .is_empty(),
+            "stop_modules must clear dependencies of parsed-but-unlinked records"
+        );
+        assert!(
+            !rt.modules
+                .by_url
+                .contains_key(&(b_url.clone(), ModuleType::JavaScript))
+        );
+
+        // Release `/b.js` and dynamically re-import `/a.js`; it must re-fetch `/b.js` and resolve!
+        b_release.store(true, Ordering::Release);
+        rt.eval_script(&format!(
+            "import('{a_url}').then(m => {{ globalThis.__reimported = m.out; }});"
+        ))
+        .unwrap();
+        let wait = Instant::now();
+        loop {
+            rt.tick_timers_and_raf();
+            let v = rt.eval_script("String(globalThis.__reimported)").unwrap();
+            if rt.val_to_string(&v) == "42" && !rt.modules_pending() {
+                break;
+            }
+            assert!(
+                wait.elapsed() < Duration::from_secs(5),
+                "re-importing /a.js hung after stop_modules (pending={})",
+                rt.modules_pending()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = rt.eval_script("typeof globalThis.__first").unwrap();
+        assert_eq!(rt.val_to_string(&first), "undefined");
+
+        done.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn interrupted_tick_timers_and_raf_preserves_queued_timers_raf_and_microtasks() {
+        let mut rt = runtime("https://example.com/app.html");
+        rt.eval_script(
+            r#"
+            globalThis.__timer = 0;
+            globalThis.__raf = 0;
+            globalThis.__queuedMicro = 0;
+            setTimeout(() => { globalThis.__timer++; }, 0);
+            requestAnimationFrame(() => { globalThis.__raf++; });
+            "#,
+        )
+        .unwrap();
+
+        thread_local! {
+            static ACTIVE_INT: std::cell::RefCell<Option<crate::Interrupt>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn trigger_cancel(_: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
+            ACTIVE_INT.with(|slot| {
+                if let Some(int) = slot.borrow().as_ref() {
+                    int.cancel();
+                }
+            });
+            Ok(JsVal::Undefined)
+        }
+        let interrupt = crate::Interrupt::default();
+        ACTIVE_INT.with(|slot| *slot.borrow_mut() = Some(interrupt.clone()));
+        rt.set_global_fn("__triggerCancel", trigger_cancel);
+
+        let body = rt.doc.body().unwrap();
+        let s_mod = rt.doc.create_element(
+            "script",
+            ferrum_html::dom::Namespace::Html,
+            vec![("type".into(), "module".into())],
+        );
+        rt.doc.append_child(body, s_mod);
+        // Queue a non-deferred inline module (evaluated inside `tick_modules()`),
+        // which cancels the interrupt mid-turn and then spins.
+        assert!(rt.queue_module(
+            s_mod,
+            None,
+            "__triggerCancel(); let s = 0; for (let i = 0; i < 50000; i++) s += i; globalThis.__modDone = s;",
+            false
+        ));
+        let micro_cb = rt
+            .eval_script("(() => { globalThis.__queuedMicro++; })")
+            .unwrap();
+        let JsVal::Object(micro_fn) = micro_cb else {
+            panic!("expected function");
+        };
+        // Enqueue a pending microtask directly so it is ready at the start of the turn.
+        rt.microtasks.push_back(Job::Callback(micro_fn));
+
+        // 1. Mid-turn abort inside `tick_modules()` must not execute or consume
+        //    subsequent queued microtasks, timers, or rAF callbacks, nor log errors.
+        let ver = interrupt.version();
+        interrupt.run(ver, || {
+            let _ = rt.tick_timers_and_raf();
+        });
+        assert!(
+            rt.console.is_empty(),
+            "interrupted tick_timers_and_raf must not log console errors: {:?}",
+            rt.console
+        );
+        assert!(
+            !rt.timers.is_empty(),
+            "queued timer must not be consumed on interrupted turn"
+        );
+        assert!(
+            !rt.raf_queue.is_empty(),
+            "queued rAF must not be consumed on interrupted turn"
+        );
+        assert!(
+            !rt.microtasks.is_empty(),
+            "queued microtask must not be consumed on interrupted turn"
+        );
+
+        // 2. A pre-cancelled turn must also bail immediately without consuming them.
+        let stale_ver = interrupt.version().wrapping_sub(1);
+        interrupt.run(stale_ver, || {
+            assert!(!rt.tick_timers_and_raf());
+        });
+        assert!(!rt.timers.is_empty());
+        assert!(!rt.raf_queue.is_empty());
+        assert!(!rt.microtasks.is_empty());
+
+        // 3. On the next uncancelled turn, all queued callbacks run cleanly.
+        let fresh_ver = interrupt.version();
+        interrupt.run(fresh_ver, || {
+            rt.tick_timers_and_raf();
+        });
+        let summary = rt
+            .eval_script("`${globalThis.__timer}:${globalThis.__raf}:${globalThis.__queuedMicro}:${typeof globalThis.__modDone}`")
+            .unwrap();
+        assert_eq!(rt.val_to_string(&summary), "1:1:1:undefined");
+        assert!(
+            rt.console.is_empty(),
+            "unexpected console entries: {:?}",
             rt.console
         );
     }

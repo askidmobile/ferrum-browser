@@ -649,7 +649,7 @@ impl Tab {
         self.image_queue = Default::default();
         self.dom_load_events_fired = true;
         self.window_load_fired = true;
-        self.frames.stop_loading();
+        self.frames.stop_loading(self.js.as_mut());
         if let Some(js) = &mut self.js {
             js.pending_scripts.clear();
             js.stop_modules();
@@ -3364,11 +3364,17 @@ impl Tab {
     }
 
     fn run_external_script(js: &mut JsRuntime, nid: NodeId, ready: ReadyScript) {
+        if ferrum_js::Interrupt::requested() {
+            return;
+        }
         match ready {
             ReadyScript::PreParsed(parsed) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
@@ -3383,6 +3389,9 @@ impl Tab {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
                 let _ = dispatch_dom_event(
                     js,
                     Some(nid),
