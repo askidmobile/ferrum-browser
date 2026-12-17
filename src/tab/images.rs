@@ -43,6 +43,19 @@ pub(super) struct ImageQueue {
 }
 
 impl Tab {
+    /// Cancels pending lazy/in-flight image scheduling while preserving
+    /// decoded-image byte accounting for images retained in `self.images`.
+    pub(super) fn stop_image_loading(&mut self) {
+        self.image_queue.lazy.clear();
+        self.image_queue.aliases.clear();
+        let images = &self.images;
+        let failed = &self.image_queue.failed;
+        self.image_queue
+            .original
+            .retain(|_, raw| images.contains_key(raw) || failed.contains(raw));
+        self.fetched_img_urls
+            .retain(|raw| images.contains_key(raw) || failed.contains(raw));
+    }
     pub(super) fn select_images(&mut self, mut nodes: Vec<NodeId>) {
         let Some(js) = self.js.as_mut() else { return };
         nodes.extend(js.changed_images());
@@ -289,5 +302,69 @@ impl Tab {
         if let Some(js) = &mut self.js {
             js.finish_image_url(&raw_src, success);
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_loading_tests {
+    use super::*;
+
+    #[test]
+    fn stop_loading_preserves_decoded_image_byte_accounting_and_clears_canceled_state() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/images.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 640., 480.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><body><img id='p' src='https://example.test/a.png'></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+
+        let decoded = ImageResource::from(RgbaImage::new(64, 64));
+        let expected_bytes = decoded.data.len();
+        tab.fetched_img_urls
+            .insert("https://example.test/a.png".into());
+        tab.image_queue.original.insert(
+            "https://example.test/a.png".into(),
+            "https://example.test/a.png".into(),
+        );
+        tab.decoded_image("https://example.test/a.png".into(), Some(decoded));
+        assert_eq!(tab.image_queue.bytes, expected_bytes);
+
+        // Simulate a pending lazy/in-flight image that gets canceled by Stop.
+        let img_id = tab.doc().unwrap().get_element_by_id("p").unwrap();
+        tab.image_queue.lazy.insert(img_id);
+        tab.fetched_img_urls
+            .insert("https://example.test/pending.png".into());
+        tab.image_queue.original.insert(
+            "https://example.test/pending.png".into(),
+            "https://example.test/pending.png".into(),
+        );
+        tab.image_queue.aliases.insert(
+            "https://example.test/pending.png".into(),
+            vec!["/pending.png".into()],
+        );
+        // Simulate 384 MiB - 1024 bytes already accounted for in retained images.
+        tab.image_queue.bytes = 384 * 1024 * 1024 - 1024;
+
+        tab.stop_loading();
+
+        assert!(tab.image_queue.lazy.is_empty());
+        assert!(tab.image_queue.aliases.is_empty());
+        assert!(tab.fetched_img_urls.contains("https://example.test/a.png"));
+        assert!(!tab.fetched_img_urls.contains("https://example.test/pending.png"));
+        assert!(!tab
+            .image_queue
+            .original
+            .contains_key("https://example.test/pending.png"));
+        assert_eq!(tab.image_queue.bytes, 384 * 1024 * 1024 - 1024);
+
+        // A new decoded image exceeding the remaining 1024-byte budget must still be rejected.
+        let over_limit = ImageResource::from(RgbaImage::new(32, 32)); // 4096 bytes > 1024
+        tab.decoded_image("https://example.test/over.png".into(), Some(over_limit));
+        assert!(!tab.images.contains_key("https://example.test/over.png"));
+        assert!(tab.image_queue.failed.contains("https://example.test/over.png"));
     }
 }

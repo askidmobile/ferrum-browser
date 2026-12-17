@@ -208,6 +208,7 @@ pub(super) struct ModuleMap {
     #[cfg(feature = "conformance")]
     fixtures: Option<Rc<HashMap<String, Vec<u8>>>>,
     entries: Vec<Entry>,
+    free_slots: Vec<usize>,
     aliases: HashMap<EnvId, HashMap<String, Binding>>,
     namespaces: HashMap<ObjId, HashMap<String, Binding>>,
     import_map: ImportMap,
@@ -228,6 +229,7 @@ impl Default for ModuleMap {
             #[cfg(feature = "conformance")]
             fixtures: None,
             entries: Vec::new(),
+            free_slots: Vec::new(),
             aliases: HashMap::new(),
             namespaces: HashMap::new(),
             import_map: ImportMap::default(),
@@ -322,16 +324,24 @@ impl ModuleMap {
             }
             return Ok(*id);
         }
-        if self.entries.len() >= MAX_MODULES {
+        let live_entries = self.entries.len().saturating_sub(self.free_slots.len());
+        if live_entries >= MAX_MODULES {
             return Err("Module count limit exceeded".into());
         }
-        let id = self.entries.len();
-        self.entries.push(Entry {
+        let entry = Entry {
             base: url,
             options,
             record: None,
             error: None,
-        });
+        };
+        let id = if let Some(slot) = self.free_slots.pop() {
+            self.entries[slot] = entry;
+            slot
+        } else {
+            let id = self.entries.len();
+            self.entries.push(entry);
+            id
+        };
         if !inline {
             self.by_url.insert(key, id);
             self.queue.push_back(id);
@@ -856,8 +866,16 @@ impl JsRuntime {
         self.modules.rx = rx;
         self.modules.active = 0;
         self.modules.queue.clear();
-        self.modules.jobs.clear();
         self.modules.deferred.clear();
+        // Reject outstanding dynamic `import()` promises so surviving page
+        // `.catch()` / `.finally()` handlers and awaiting callers can recover.
+        let jobs = std::mem::take(&mut self.modules.jobs);
+        for (target, _) in jobs {
+            if let Target::Promise(p, _) = target {
+                let reason = self.throw_str("AbortError: Module loading stopped");
+                self.settle_promise(p, reason, true);
+            }
+        }
         // Reset dependency lists on parsed-but-unlinked records so a later
         // dynamic import cleanly re-expands and re-fetches cancelled children.
         for entry in &mut self.modules.entries {
@@ -872,6 +890,14 @@ impl JsRuntime {
         self.modules
             .by_url
             .retain(|_, id| entries[*id].record.is_some() || entries[*id].error.is_some());
+        // Reclaim canceled unfinished slots so retrying stopped imports does
+        // not double-charge against `MAX_MODULES`, while preserving live IDs.
+        self.modules.free_slots.clear();
+        for (id, entry) in self.modules.entries.iter().enumerate() {
+            if entry.record.is_none() && entry.error.is_none() {
+                self.modules.free_slots.push(id);
+            }
+        }
     }
     fn pump_modules(&mut self) {
         while self.modules.active < MAX_RUNNING {
@@ -1483,7 +1509,11 @@ mod import_map_tests {
         let a_url = format!("{base}/a.js");
         let b_url = format!("{base}/b.js");
         rt.eval_script(&format!(
-            "import('{a_url}').then(m => {{ globalThis.__first = m.out; }});"
+            "globalThis.__firstFinally = false; \
+             import('{a_url}')\
+               .then(m => {{ globalThis.__first = m.out; }})\
+               .catch(e => {{ globalThis.__firstErr = String(e); }})\
+               .finally(() => {{ globalThis.__firstFinally = true; }});"
         ))
         .unwrap();
 
@@ -1553,9 +1583,63 @@ mod import_map_tests {
         }
         let first = rt.eval_script("typeof globalThis.__first").unwrap();
         assert_eq!(rt.val_to_string(&first), "undefined");
+        let first_err = rt
+            .eval_script("`${globalThis.__firstErr}|${globalThis.__firstFinally}`")
+            .unwrap();
+        let first_err_str = rt.val_to_string(&first_err);
+        assert!(
+            first_err_str.contains("AbortError") && first_err_str.ends_with("|true"),
+            "canceled dynamic import must settle its promise via catch/finally, got: {first_err_str}"
+        );
 
         done.store(true, Ordering::Release);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stop_modules_reclaims_canceled_slots_from_allocation_budget() {
+        let mut rt = runtime("https://example.com/app.html");
+        // Retain one parsed inline module so its ID must remain stable across stops.
+        let kept_id = rt
+            .modules
+            .allocate(
+                Url::parse("https://example.com/kept.js").unwrap(),
+                Options::default(),
+                true,
+            )
+            .unwrap();
+        rt.parse_module(kept_id, "export const ok = 1;").unwrap();
+
+        // Allocate 400 unfinished modules (leaving room within MAX_MODULES = 512), then stop twice.
+        for i in 0..400 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules.allocate(url, Options::default(), false).unwrap();
+        }
+        rt.stop_modules();
+        rt.stop_modules();
+        assert_eq!(rt.modules.free_slots.len(), 400);
+        assert!(rt.modules.entries[kept_id].record.is_some());
+
+        // Retrying 400 allocations reuses reclaimed slots without hitting MAX_MODULES.
+        for i in 0..400 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules
+                .allocate(url, Options::default(), false)
+                .expect("retrying canceled modules must reuse reclaimed slots");
+        }
+        assert_eq!(rt.modules.free_slots.len(), 0);
+        assert_eq!(rt.modules.entries.len(), 401);
+
+        // Filling the remaining 111 slots reaches MAX_MODULES = 512, and the 513th fails.
+        for i in 400..511 {
+            let url = Url::parse(&format!("https://example.com/m{i}.js")).unwrap();
+            rt.modules.allocate(url, Options::default(), false).unwrap();
+        }
+        let overflow = Url::parse("https://example.com/overflow.js").unwrap();
+        assert!(
+            rt.modules.allocate(overflow, Options::default(), false).is_err(),
+            "MAX_MODULES cap must still be enforced for live entries"
+        );
     }
 
     #[test]

@@ -482,7 +482,8 @@ fn stop_loading_clears_pending_es_modules_and_preserves_nav_generation() {
                         "200 OK",
                         "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n",
                         r#"<!doctype html><head><title>mod-stop</title>
-                        <script>window.__dcl = 0; window.__load = 0;
+                        <script>window.__dcl = 0; window.__load = 0; window.__rs = [];
+                        document.addEventListener('readystatechange', () => window.__rs.push(document.readyState));
                         document.addEventListener('DOMContentLoaded', () => window.__dcl++);
                         window.addEventListener('load', () => window.__load++);</script>
                         <script type="module" src="/slow-mod.js"></script>
@@ -538,6 +539,12 @@ fn stop_loading_clears_pending_es_modules_and_preserves_nav_generation() {
     assert!(!page.app.cur_tab().is_loading());
     assert_eq!(page.eval("typeof window.__modRan"), "undefined");
     assert_eq!(page.eval("window.__dcl + ':' + window.__load"), "0:0");
+    assert_eq!(page.eval("document.readyState"), "complete");
+    let rs_count_after_first_stop = page.eval("String(window.__rs.length)");
+    assert_eq!(page.eval("window.__rs[window.__rs.length - 1]"), "complete");
+    // A second Stop on an already-complete document must not re-fire readystatechange.
+    page.app.cur_tab_mut().stop_loading();
+    assert_eq!(page.eval("String(window.__rs.length)"), rs_count_after_first_stop);
 
     done.store(true, Ordering::Release);
     server.join().unwrap();

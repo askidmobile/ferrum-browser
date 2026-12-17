@@ -646,7 +646,9 @@ impl Tab {
         self.defer_scripts.clear();
         self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
-        self.image_queue = Default::default();
+        self.stop_image_loading();
+        let was_complete = self.window_load_fired;
+        self.document_interactive = true;
         self.dom_load_events_fired = true;
         self.window_load_fired = true;
         self.frames.stop_loading(self.js.as_mut());
@@ -654,6 +656,9 @@ impl Tab {
             js.pending_scripts.clear();
             js.stop_modules();
             js.frames.waiting = 0;
+            if !was_complete {
+                js.set_ready_state("complete");
+            }
         }
         self.needs_repaint = true;
     }
