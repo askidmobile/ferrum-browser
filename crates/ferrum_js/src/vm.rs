@@ -203,9 +203,6 @@ pub struct JsRuntime {
     /// True while the embedder is handling active user input (scroll/wheel);
     /// idle callbacks yield until the input burst settles.
     pub suppress_idle: bool,
-    /// Loop AST sites that already compiled to a numeric plan once. Used only
-    /// as a warm-up hint so hot functions skip the interpreted warm-up trips.
-    hot_loops: std::collections::HashSet<usize>,
     pub node_bounds: HashMap<NodeId, (f32, f32, f32, f32)>,
     pub viewport_size: (f32, f32),
     /// Physical screen size and work area (`width`, `height`, `availWidth`, `availHeight`).
@@ -426,35 +423,37 @@ fn collect_simple_hoists(stmts: &[JsStmt], top: bool, out: &mut Vec<JsString>) -
             }
             JsStmt::VarDecl { .. } => { if is_top { return false; } }
             JsStmt::FuncDecl(_) => return false,
-            JsStmt::ClassDecl { .. } => { if is_top { return false; } }
+            JsStmt::ClassDecl(_) => { if is_top { return false; } }
             JsStmt::Block(inner) => {
                 for s in inner.iter().rev() { stack.push((s, false)); }
             }
-            JsStmt::Labeled(_, inner) | JsStmt::With(_, inner) => stack.push((inner, false)),
-            JsStmt::If { then_branch, else_branch, .. } => {
-                if let Some(eb) = else_branch { stack.push((eb, false)); }
-                stack.push((then_branch, false));
+            JsStmt::Labeled(_, inner) => stack.push((inner, false)),
+            JsStmt::With(w) => stack.push((&w.1, false)),
+            JsStmt::If(if_stmt) => {
+                if let Some(eb) = &if_stmt.else_branch { stack.push((eb, false)); }
+                stack.push((&if_stmt.then_branch, false));
             }
-            JsStmt::While { body, .. } | JsStmt::DoWhile { body, .. } => stack.push((body, false)),
-            JsStmt::For { init, body, .. } => {
-                stack.push((body, false));
-                if let Some(i) = init { stack.push((i, false)); }
+            JsStmt::While(w) => stack.push((&w.body, false)),
+            JsStmt::DoWhile(d) => stack.push((&d.body, false)),
+            JsStmt::For(f) => {
+                stack.push((&f.body, false));
+                if let Some(i) = &f.init { stack.push((i, false)); }
             }
-            JsStmt::ForInOf { var_kind, pattern, body, .. } => {
-                if *var_kind == Some(VarKind::Var) {
-                    pat_visit(pattern, out);
+            JsStmt::ForInOf(f) => {
+                if f.var_kind == Some(VarKind::Var) {
+                    pat_visit(&f.pattern, out);
                 }
-                stack.push((body, false));
+                stack.push((&f.body, false));
             }
-            JsStmt::Switch { cases, .. } => {
-                for (_, case) in cases {
+            JsStmt::Switch(sw) => {
+                for (_, case) in &sw.cases {
                     for s in case.iter().rev() { stack.push((s, false)); }
                 }
             }
-            JsStmt::Try { try_block, catch_block, finally_block, .. } => {
-                if let Some(fb) = finally_block { for s in fb.iter().rev() { stack.push((s, false)); } }
-                if let Some(cb) = catch_block { for s in cb.iter().rev() { stack.push((s, false)); } }
-                for s in try_block.iter().rev() { stack.push((s, false)); }
+            JsStmt::Try(tr) => {
+                if let Some(fb) = &tr.finally_block { for s in fb.iter().rev() { stack.push((s, false)); } }
+                if let Some(cb) = &tr.catch_block { for s in cb.iter().rev() { stack.push((s, false)); } }
+                for s in tr.try_block.iter().rev() { stack.push((s, false)); }
             }
             _ => {}
         }
@@ -535,7 +534,6 @@ impl JsRuntime {
             view: crate::view::View::default(),
             dom_queries: Default::default(),
             suppress_idle: false,
-            hot_loops: std::collections::HashSet::new(),
             node_bounds: HashMap::new(),
             viewport_size: (1280.0, 720.0),
             screen_size: ferrum_platform::screen_metrics()
@@ -1887,21 +1885,14 @@ impl JsRuntime {
         self.reporting_error = false;
     }
 
-    fn log_script_syntax_error(&mut self, e: &str) {
-        let text = if e.starts_with("SyntaxError:") {
-            format!("Uncaught {e}")
-        } else {
-            format!("Uncaught SyntaxError: {e}")
-        };
+    fn log_script_compile_error(&mut self, e: &str) {
+        let normalized = crate::parser::format_compile_error(e);
+        let text = format!("Uncaught {normalized}");
         self.console.push(ConsoleEntry {
             level: LogLevel::Error,
             text: text.clone(),
         });
-        let err_val = self.throw_str(if e.starts_with("SyntaxError:") {
-            e.to_owned()
-        } else {
-            format!("SyntaxError: {e}")
-        });
+        let err_val = self.throw_str(normalized.into_owned());
         self.report_window_error(&text, Some(err_val));
     }
 
@@ -1912,7 +1903,7 @@ impl JsRuntime {
         let stmts = match parse_script(source) {
             Ok(s) => s,
             Err(e) => {
-                self.log_script_syntax_error(&e);
+                self.log_script_compile_error(&e);
                 return Err(e);
             }
         };
@@ -1945,7 +1936,7 @@ impl JsRuntime {
         match script {
             Ok(parsed) => self.eval_pre_parsed(parsed),
             Err(e) => {
-                self.log_script_syntax_error(&e);
+                self.log_script_compile_error(&e);
                 Err(e)
             }
         }
@@ -3010,63 +3001,55 @@ impl JsRuntime {
                         stack.push((s, false));
                     }
                 }
-                JsStmt::Labeled(_, inner) | JsStmt::With(_, inner) => {
+                JsStmt::Labeled(_, inner) => {
                     stack.push((inner, false));
                 }
-                JsStmt::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    if let Some(eb) = else_branch {
+                JsStmt::With(w) => {
+                    stack.push((&w.1, false));
+                }
+                JsStmt::If(if_stmt) => {
+                    if let Some(eb) = &if_stmt.else_branch {
                         stack.push((eb, false));
                     }
-                    stack.push((then_branch, false));
+                    stack.push((&if_stmt.then_branch, false));
                 }
-                JsStmt::While { body, .. } | JsStmt::DoWhile { body, .. } => {
-                    stack.push((body, false));
+                JsStmt::While(w) => {
+                    stack.push((&w.body, false));
                 }
-                JsStmt::For { init, body, .. } => {
-                    stack.push((body, false));
-                    if let Some(init_s) = init {
+                JsStmt::DoWhile(d) => {
+                    stack.push((&d.body, false));
+                }
+                JsStmt::For(f) => {
+                    stack.push((&f.body, false));
+                    if let Some(init_s) = &f.init {
                         stack.push((init_s, false));
                     }
                 }
-                JsStmt::ForInOf {
-                    var_kind,
-                    pattern,
-                    body,
-                    ..
-                } => {
-                    if *var_kind == Some(VarKind::Var) {
-                        self.hoist_var_pattern(pattern, env);
+                JsStmt::ForInOf(f) => {
+                    if f.var_kind == Some(VarKind::Var) {
+                        self.hoist_var_pattern(&f.pattern, env);
                     }
-                    stack.push((body, false));
+                    stack.push((&f.body, false));
                 }
-                JsStmt::Switch { cases, .. } => {
-                    for (_, case_stmts) in cases.iter().rev() {
+                JsStmt::Switch(sw) => {
+                    for (_, case_stmts) in sw.cases.iter().rev() {
                         for s in case_stmts.iter().rev() {
                             stack.push((s, false));
                         }
                     }
                 }
-                JsStmt::Try {
-                    try_block,
-                    catch_block,
-                    finally_block,
-                    ..
-                } => {
-                    if let Some(fb) = finally_block {
+                JsStmt::Try(tr) => {
+                    if let Some(fb) = &tr.finally_block {
                         for s in fb.iter().rev() {
                             stack.push((s, false));
                         }
                     }
-                    if let Some(cb) = catch_block {
+                    if let Some(cb) = &tr.catch_block {
                         for s in cb.iter().rev() {
                             stack.push((s, false));
                         }
                     }
-                    for s in try_block.iter().rev() {
+                    for s in tr.try_block.iter().rev() {
                         stack.push((s, false));
                     }
                 }
@@ -4088,7 +4071,7 @@ impl JsRuntime {
                     match ast.body.as_slice() {
                         [] | [JsStmt::Return(None) | JsStmt::Empty] => Some(TinyBody::Nothing),
                         [JsStmt::Return(Some(expr))]
-                            if !(ast.strict && matches!(expr, JsExpr::Call { .. })) =>
+                            if !(ast.strict && matches!(expr, JsExpr::Call(_))) =>
                         {
                             Some(TinyBody::Return(expr))
                         }
@@ -4281,7 +4264,7 @@ impl JsRuntime {
         matches!(
             stmt,
             JsStmt::FuncDecl(_)
-                | JsStmt::ClassDecl { .. }
+                | JsStmt::ClassDecl(_)
                 | JsStmt::VarDecl {
                     kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                     ..
@@ -4552,13 +4535,8 @@ impl JsRuntime {
                 let binding = self.resolve_loop_binding(env, name)?;
                 LoopRhs::Binding(binding, name.as_str().into())
             }
-            JsExpr::Member {
-                object,
-                prop,
-                optional: false,
-                ..
-            } if prop == "length" => {
-                let JsExpr::Ident(name) = &**object else {
+            JsExpr::Member(m) if !m.optional && m.prop == "length" => {
+                let JsExpr::Ident(name) = &m.object else {
                     return None;
                 };
                 let binding = self.resolve_loop_binding(env, name)?;
@@ -4685,23 +4663,26 @@ impl JsRuntime {
     #[inline(never)]
     fn exec_for_stmt(
         &mut self,
-        label: &Option<String>,
-        init: &Option<Box<JsStmt>>,
-        cond: &Option<JsExpr>,
-        step: &Option<Box<JsExpr>>,
-        body: &JsStmt,
-        ic: &LoopIc,
+        for_stmt: &ForStmt,
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<StmtFlow, JsVal> {
-        let init_lexical = init.as_deref().is_some_and(Self::stmt_needs_block_scope);
+        let ForStmt {
+            label,
+            init,
+            cond,
+            step,
+            body,
+            ic,
+        } = for_stmt;
+        let init_lexical = init.as_ref().is_some_and(Self::stmt_needs_block_scope);
         let mut scope = if init_lexical {
             self.alloc_env(Some(env), false)
         } else {
             env
         };
         let per_iteration = matches!(
-            init.as_deref(),
+            init.as_ref(),
             Some(JsStmt::VarDecl {
                 kind: VarKind::Let,
                 ..
@@ -4710,7 +4691,7 @@ impl JsRuntime {
         let reuse_env = per_iteration
             && !*ic
                 .capture
-                .get_or_init(|| for_parts_may_capture(cond.as_ref(), step.as_deref(), body));
+                .get_or_init(|| for_parts_may_capture(cond.as_ref(), step.as_ref(), body));
         let result = (|| {
             if let Some(st) = init {
                 if init_lexical {
@@ -4726,11 +4707,7 @@ impl JsRuntime {
                 scope = next;
             }
             let mut first = true;
-            let loop_key = cond
-                .as_ref()
-                .map(|c| c as *const JsExpr as usize)
-                .unwrap_or(body as *const JsStmt as usize);
-            let mut warm = if self.hot_loops.contains(&loop_key) {
+            let mut warm = if ic.hot.is_hot(self.runtime_id) {
                 numeric_loop::warm_start(true)
             } else {
                 0
@@ -4759,14 +4736,14 @@ impl JsRuntime {
                 let fired = numeric_loop::hot(&mut warm);
                 if fired
                     && let Some(c) = cond
-                    && self.numeric_loop(scope, c, body, step.as_deref(), this_val, loop_key, &mut last, &mut warm)?
+                    && self.numeric_loop(scope, c, body, step.as_ref(), this_val, &ic.hot, &mut last, &mut warm)?
                 {
                     break;
                 }
                 if fired
                     && let Some(c) = cond
                     && ic.header.get().is_none()
-                    && let Some(h) = self.compile_for_header(scope, c, step.as_deref())
+                    && let Some(h) = self.compile_for_header(scope, c, step.as_ref())
                 {
                     let _ = ic.header.set(h);
                 }
@@ -5044,10 +5021,10 @@ impl JsRuntime {
         self.check_budget()?;
         match stmt {
             JsStmt::Empty | JsStmt::Strict => Ok(StmtFlow::Empty),
-            JsStmt::With(expr, body) => {
-                let value = self.eval_expr(expr, env, this_val)?;
+            JsStmt::With(w) => {
+                let value = self.eval_expr(&w.0, env, this_val)?;
                 let with_env = self.with_env(env, value)?;
-                self.exec_stmt(body, with_env, this_val)
+                self.exec_stmt(&w.1, with_env, this_val)
                     .map(StmtFlow::statement)
             }
             JsStmt::Block(list) => {
@@ -5074,23 +5051,19 @@ impl JsRuntime {
                 self.publish_block_function(ast, env);
                 Ok(StmtFlow::Empty)
             }
-            JsStmt::ClassDecl { name, expr } => {
-                let cls_val = self.eval_expr(expr, env, this_val)?;
-                self.define_var(env, name, cls_val, VarKind::Let);
+            JsStmt::ClassDecl(c) => {
+                let cls_val = self.eval_expr(&c.expr, env, this_val)?;
+                self.define_var(env, &c.name, cls_val, VarKind::Let);
                 Ok(StmtFlow::Empty)
             }
             JsStmt::Expr(e) => {
                 let v = self.eval_expr(e, env, this_val)?;
                 Ok(StmtFlow::Normal(v))
             }
-            JsStmt::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let mut cur_cond = cond;
-                let mut cur_then = then_branch.as_ref();
-                let mut cur_else = else_branch.as_deref();
+            JsStmt::If(if_stmt) => {
+                let mut cur_cond = &if_stmt.cond;
+                let mut cur_then = &if_stmt.then_branch;
+                let mut cur_else = if_stmt.else_branch.as_ref();
                 loop {
                     if self.eval_expr(cur_cond, env, this_val)?.to_bool() {
                         return self
@@ -5100,41 +5073,35 @@ impl JsRuntime {
                     let Some(eb) = cur_else else {
                         return Ok(StmtFlow::Normal(JsVal::Undefined));
                     };
-                    if let JsStmt::If {
-                        cond: c2,
-                        then_branch: t2,
-                        else_branch: e2,
-                    } = eb
-                    {
+                    if let JsStmt::If(if2) = eb {
                         self.check_budget()?;
-                        cur_cond = c2;
-                        cur_then = t2.as_ref();
-                        cur_else = e2.as_deref();
+                        cur_cond = &if2.cond;
+                        cur_then = &if2.then_branch;
+                        cur_else = if2.else_branch.as_ref();
                         continue;
                     }
                     return self.exec_stmt(eb, env, this_val).map(StmtFlow::statement);
                 }
             }
-            JsStmt::While { label, cond, body } => {
+            JsStmt::While(w) => {
                 let mut last = JsVal::Undefined;
-                let loop_key = cond as *const JsExpr as usize;
-                let mut warm = if self.hot_loops.contains(&loop_key) {
+                let mut warm = if w.hot.is_hot(self.runtime_id) {
                     numeric_loop::warm_start(true)
                 } else {
                     0
                 };
                 loop {
                     if numeric_loop::hot(&mut warm)
-                        && self.numeric_loop(env, cond, body, None, this_val, loop_key, &mut last, &mut warm)?
+                        && self.numeric_loop(env, &w.cond, &w.body, None, this_val, &w.hot, &mut last, &mut warm)?
                     {
                         break;
                     }
-                    if !self.eval_expr(cond, env, this_val)?.to_bool() {
+                    if !self.eval_expr(&w.cond, env, this_val)?.to_bool() {
                         break;
                     }
                     match self
-                        .exec_stmt(body, env, this_val)?
-                        .loop_value(label.as_ref(), &mut last)
+                        .exec_stmt(&w.body, env, this_val)?
+                        .loop_value(w.label.as_ref(), &mut last)
                     {
                         Ok(false) => {}
                         Ok(true) => break,
@@ -5143,45 +5110,36 @@ impl JsRuntime {
                 }
                 Ok(StmtFlow::Normal(last))
             }
-            JsStmt::DoWhile { label, body, cond } => {
+            JsStmt::DoWhile(d) => {
                 let mut last = JsVal::Undefined;
                 loop {
                     match self
-                        .exec_stmt(body, env, this_val)?
-                        .loop_value(label.as_ref(), &mut last)
+                        .exec_stmt(&d.body, env, this_val)?
+                        .loop_value(d.label.as_ref(), &mut last)
                     {
                         Ok(false) => {}
                         Ok(true) => break,
                         Err(outer) => return Ok(outer),
                     }
-                    if !self.eval_expr(cond, env, this_val)?.to_bool() {
+                    if !self.eval_expr(&d.cond, env, this_val)?.to_bool() {
                         break;
                     }
                 }
                 Ok(StmtFlow::Normal(last))
             }
-            JsStmt::For {
-                label,
-                init,
-                cond,
-                step,
-                body,
-                ic,
-            } => self.exec_for_stmt(label, init, cond, step, body, ic, env, this_val),
-            JsStmt::ForInOf {
-                label,
-                is_of,
-                is_await: _,
-                var_kind,
-                pattern,
-                iterable,
-                body,
-                ic,
-            } => self.exec_for_in_of(label, *is_of, *var_kind, pattern, iterable, body, ic, env, this_val),
-            JsStmt::Switch {
-                discriminant,
-                cases,
-            } => self.exec_switch(discriminant, cases, env, this_val),
+            JsStmt::For(f) => self.exec_for_stmt(f, env, this_val),
+            JsStmt::ForInOf(f) => self.exec_for_in_of(
+                &f.label,
+                f.is_of,
+                f.var_kind,
+                &f.pattern,
+                &f.iterable,
+                &f.body,
+                &f.ic,
+                env,
+                this_val,
+            ),
+            JsStmt::Switch(sw) => self.exec_switch(&sw.discriminant, &sw.cases, env, this_val),
             JsStmt::Return(opt_e) => {
                 if let Some(expr) = opt_e
                     && self.envs[env.0].tail_calls
@@ -5200,12 +5158,14 @@ impl JsRuntime {
                 let err = self.eval_expr(e, env, this_val)?;
                 Err(err)
             }
-            JsStmt::Try {
-                try_block,
-                catch_param,
-                catch_block,
-                finally_block,
-            } => self.exec_try(try_block, catch_param, catch_block, finally_block, env, this_val),
+            JsStmt::Try(tr) => self.exec_try(
+                &tr.try_block,
+                &tr.catch_param,
+                &tr.catch_block,
+                &tr.finally_block,
+                env,
+                this_val,
+            ),
         }
     }
 
@@ -5242,7 +5202,10 @@ impl JsRuntime {
         env: EnvId,
         this_val: &JsVal,
     ) -> Result<JsVal, JsVal> {
-        let mut out = Vec::with_capacity(elems.len());
+        let mut out = Vec::new();
+        if out.try_reserve_exact(elems.len()).is_err() {
+            return Err(self.throw_str("RangeError: array allocation failed"));
+        }
         let mut holes = Vec::new();
         for el in elems {
             match el {
@@ -5354,7 +5317,7 @@ impl JsRuntime {
             };
             match e {
                 JsExpr::Ident(n) => n.clone(),
-                JsExpr::Member { prop, .. } => format!(".{prop}"),
+                JsExpr::Member(m) => format!(".{}", m.prop),
                 JsExpr::Index { .. } => String::from("[index]"),
                 _ => format!("{e:?}").chars().take(60).collect(),
             }
@@ -5401,14 +5364,14 @@ impl JsRuntime {
                     return Ok(JsVal::Bool(result));
                 }
             }
-            JsExpr::Member { object, prop, .. } => {
-                let obj = self.eval_expr(object, env, this_val)?;
+            JsExpr::Member(m) => {
+                let obj = self.eval_expr(&m.object, env, this_val)?;
                 if obj.is_nullish() {
                     return Err(self.throw_str("TypeError: Cannot convert undefined or null to object"));
                 }
                 let obj = array::species::receiver(self, obj)?;
                 if let JsVal::Object(oid) = obj {
-                    return self.delete_reference(env, oid, prop);
+                    return self.delete_reference(env, oid, &m.prop);
                 }
             }
             JsExpr::Index { object, index, .. } => {
@@ -5455,13 +5418,11 @@ impl JsRuntime {
                 binding.write(self, name, next.clone(), strict)?;
                 (old, next)
             }
-            JsExpr::Member {
-                object, prop, ic, ..
-            } => {
-                let obj = self.eval_expr(object, env, this_val)?;
-                let old = self.get_member_ic(&obj, prop, ic)?;
+            JsExpr::Member(m) => {
+                let obj = self.eval_expr(&m.object, env, this_val)?;
+                let old = self.get_member_ic(&obj, &m.prop, &m.ic)?;
                 let (old, next) = self.increment(&old, delta)?;
-                self.set_member_ic(&obj, prop, next.clone(), self.envs[env.0].strict, ic)?;
+                self.set_member_ic(&obj, &m.prop, next.clone(), self.envs[env.0].strict, &m.ic)?;
                 (old, next)
             }
             JsExpr::Index { object, index, .. } => {
@@ -5473,7 +5434,7 @@ impl JsRuntime {
                 self.write_property(&obj, &k, next.clone(), true, self.envs[env.0].strict)?;
                 (old, next)
             }
-            JsExpr::Call { .. } => {
+            JsExpr::Call(_) => {
                 self.eval_expr(target, env, this_val)?;
                 return Err(self.throw_str("ReferenceError: invalid update target"));
             }
@@ -5486,12 +5447,9 @@ impl JsRuntime {
     fn is_deep_postfix(expr: &JsExpr) -> bool {
         fn inner(e: &JsExpr) -> Option<&JsExpr> {
             match e {
-                JsExpr::Member { object, .. } | JsExpr::Index { object, .. }
-                    if !matches!(**object, JsExpr::Super) =>
-                {
-                    Some(object)
-                }
-                JsExpr::Call { callee, .. } if !matches!(**callee, JsExpr::Super) => Some(callee),
+                JsExpr::Member(m) if !matches!(m.object, JsExpr::Super) => Some(&m.object),
+                JsExpr::Index { object, .. } if !matches!(**object, JsExpr::Super) => Some(object),
+                JsExpr::Call(c) if !matches!(c.callee, JsExpr::Super) => Some(&c.callee),
                 _ => None,
             }
         }
@@ -5522,24 +5480,24 @@ impl JsRuntime {
         let mut cur = root;
         loop {
             match cur {
-                JsExpr::Member { object, prop, .. }
-                    if !matches!(**object, JsExpr::Super) && !prop.starts_with('#') =>
+                JsExpr::Member(m)
+                    if !matches!(m.object, JsExpr::Super) && !m.prop.starts_with('#') =>
                 {
                     spine.push(cur);
-                    cur = object;
+                    cur = &m.object;
                 }
                 JsExpr::Index { object, .. } if !matches!(**object, JsExpr::Super) => {
                     spine.push(cur);
                     cur = object;
                 }
-                JsExpr::Call { callee, .. }
-                    if !matches!(**callee, JsExpr::Super)
-                        && !matches!(&**callee, JsExpr::Ident(s) if s == "eval")
-                        && !matches!(&**callee, JsExpr::OptionalChain(_))
-                        && !classes::special(callee) =>
+                JsExpr::Call(c)
+                    if !matches!(c.callee, JsExpr::Super)
+                        && !matches!(&c.callee, JsExpr::Ident(s) if s == "eval")
+                        && !matches!(&c.callee, JsExpr::OptionalChain(_))
+                        && !classes::special(&c.callee) =>
                 {
                     spine.push(cur);
-                    cur = callee;
+                    cur = &c.callee;
                 }
                 _ => break,
             }
@@ -5557,14 +5515,12 @@ impl JsRuntime {
         for step in spine.into_iter().rev() {
             self.check_budget()?;
             match step {
-                JsExpr::Member {
-                    prop, optional, ic, ..
-                } => {
-                    if *optional && val.is_nullish() {
+                JsExpr::Member(m) => {
+                    if m.optional && val.is_nullish() {
                         val = JsVal::Undefined;
                         receiver = JsVal::Undefined;
                     } else {
-                        let next = self.get_member_ic(&val, prop, ic)?;
+                        let next = self.get_member_ic(&val, &m.prop, &m.ic)?;
                         receiver = val;
                         val = next;
                     }
@@ -5582,23 +5538,19 @@ impl JsRuntime {
                         val = next;
                     }
                 }
-                JsExpr::Call {
-                    callee,
-                    args,
-                    optional,
-                } => {
-                    if *optional && val.is_nullish() {
+                JsExpr::Call(c) => {
+                    if c.optional && val.is_nullish() {
                         val = JsVal::Undefined;
                         receiver = JsVal::Undefined;
                     } else {
-                        let arg_vals = self.eval_arg_list(args, env, this_val)?;
+                        let arg_vals = self.eval_arg_list(&c.args, env, this_val)?;
                         let JsVal::Object(function) = val else {
                             self.recycle_args(arg_vals);
                             return Err(self.throw_str(format!(
                                 "TypeError: {} is not a function",
-                                match &**callee {
+                                match &c.callee {
                                     JsExpr::Ident(n) => n.as_str(),
-                                    JsExpr::Member { prop, .. } => prop.as_str(),
+                                    JsExpr::Member(m) => m.prop.as_str(),
                                     _ => "<expr>",
                                 }
                             )));
@@ -5815,18 +5767,16 @@ impl JsRuntime {
                     expr if classes::special(expr) => {
                         chain.push(PendingTarget::Special(self.access(expr, env, this_val)?));
                     }
-                    JsExpr::Member {
-                        object, prop, ic, ..
-                    } => {
-                        let obj = self.eval_expr(object, env, this_val)?;
-                        chain.push(PendingTarget::Member(obj, prop, ic));
+                    JsExpr::Member(m) => {
+                        let obj = self.eval_expr(&m.object, env, this_val)?;
+                        chain.push(PendingTarget::Member(obj, &m.prop, &m.ic));
                     }
                     JsExpr::Index { object, index, .. } => {
                         let obj = self.eval_expr(object, env, this_val)?;
                         let idx = self.eval_expr(index, env, this_val)?;
                         chain.push(PendingTarget::Index(obj, idx));
                     }
-                    JsExpr::Call { .. } => {
+                    JsExpr::Call(_) => {
                         self.eval_expr(cur_target, env, this_val)?;
                         chain.push(PendingTarget::Invalid);
                     }
@@ -5922,20 +5872,18 @@ impl JsRuntime {
                 binding.write(self, name, final_v.clone(), strict)?;
                 Ok(final_v)
             }
-            JsExpr::Member {
-                object, prop, ic, ..
-            } => {
-                let obj = self.eval_expr(object, env, this_val)?;
+            JsExpr::Member(m) => {
+                let obj = self.eval_expr(&m.object, env, this_val)?;
                 let final_v = if op == JsAssignOp::Assign {
                     self.eval_expr(value, env, this_val)?
                 } else {
-                    let cur = self.get_member_ic(&obj, prop, ic)?;
+                    let cur = self.get_member_ic(&obj, &m.prop, &m.ic)?;
                     if skip(&cur) {
                         return Ok(cur);
                     }
                     self.compute_compound_assign(op, cur, value, env, this_val)?
                 };
-                self.set_member_ic(&obj, prop, final_v.clone(), self.envs[env.0].strict, ic)?;
+                self.set_member_ic(&obj, &m.prop, final_v.clone(), self.envs[env.0].strict, &m.ic)?;
                 Ok(final_v)
             }
             JsExpr::Index { object, index, .. } => {
@@ -5957,7 +5905,7 @@ impl JsRuntime {
                 self.write_property(&obj, &k, final_v.clone(), true, self.envs[env.0].strict)?;
                 Ok(final_v)
             }
-            JsExpr::Call { .. } => {
+            JsExpr::Call(_) => {
                 self.eval_expr(target, env, this_val)?;
                 if op == JsAssignOp::Assign {
                     self.eval_expr(value, env, this_val)?;
@@ -5998,16 +5946,16 @@ impl JsRuntime {
             JsExpr::This => self.resolve_this(this_val),
             JsExpr::NewTarget => self.lookup_ident(env, classes::NEW_TARGET),
             JsExpr::Super => self.super_base(this_val),
-            JsExpr::PrivateIn(name, expr) => {
-                let value = self.eval_expr(expr, env, this_val)?;
-                self.private_in(env, name, value)
+            JsExpr::PrivateIn(p) => {
+                let value = self.eval_expr(&p.1, env, this_val)?;
+                self.private_in(env, &p.0, value)
             }
             JsExpr::Ident(name) => self.lookup_ident_cached(expr as *const JsExpr as usize, env, name),
-            JsExpr::Template { parts, exprs } => {
-                self.eval_template_expr(parts, exprs, env, this_val)
+            JsExpr::Template(tpl) => {
+                self.eval_template_expr(&tpl.parts, &tpl.exprs, env, this_val)
             }
-            JsExpr::TaggedTemplate { tag, parts, exprs } => {
-                self.prepare_tag(tag, parts, exprs, env, this_val)?.run(self)
+            JsExpr::TaggedTemplate(tt) => {
+                self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, env, this_val)?.run(self)
             }
             JsExpr::Array(elems) => self.eval_array_literal(elems, env, this_val),
             JsExpr::Object(props) => self.eval_object_literal(props, env, this_val),
@@ -6043,20 +5991,15 @@ impl JsRuntime {
             method if classes::special(method) => {
                 self.read_method(method, env, this_val).map(|v| v.0)
             }
-            JsExpr::Member {
-                object,
-                prop,
-                optional,
-                ic,
-            } => {
-                if Self::is_deep_postfix(object) {
+            JsExpr::Member(m) => {
+                if Self::is_deep_postfix(&m.object) {
                     return self.eval_postfix_chain(expr, env, this_val);
                 }
-                let obj = self.eval_expr(object, env, this_val)?;
-                if *optional && obj.is_nullish() {
+                let obj = self.eval_expr(&m.object, env, this_val)?;
+                if m.optional && obj.is_nullish() {
                     return Ok(JsVal::Undefined);
                 }
-                self.get_member_ic(&obj, prop, ic)
+                self.get_member_ic(&obj, &m.prop, &m.ic)
             }
             JsExpr::Index {
                 object,
@@ -6073,39 +6016,39 @@ impl JsRuntime {
                 let idx = self.eval_expr(index, env, this_val)?;
                 self.get_computed(&obj, idx)
             }
-            JsExpr::Call {
-                callee,
-                args,
-                optional,
-            } => {
+            JsExpr::Call(call) => {
+                let callee = &call.callee;
+                let args = &call.args;
+                let optional = call.optional;
                 if Self::is_deep_postfix(callee) {
                     return self.eval_postfix_chain(expr, env, this_val);
                 }
-                if !*optional
+                if !optional
                     && args.len() <= 8
                     && args.iter().all(|a| matches!(a, ArrayElem::Single(_)))
                     && !classes::special(callee)
-                    && !matches!(&**callee, JsExpr::Ident(s) if s == "eval")
+                    && !matches!(callee, JsExpr::Ident(s) if s == "eval")
                 {
-                    let (target, receiver) = match &**callee {
+                    let (target, receiver) = match callee {
                         JsExpr::Ident(name) => {
                             if self.envs[env.0].with_active {
                                 let mut base = None;
-                                let v = self.lookup_receiver_impl(env, name, &mut base, false, Some(&**callee as *const JsExpr as usize))?;
+                                let v = self.lookup_receiver_impl(env, name, &mut base, false, Some(callee as *const JsExpr as usize))?;
                                 (Some(v), base.map_or(JsVal::Undefined, JsVal::Object))
                             } else {
-                                (Some(self.lookup_ident_cached(&**callee as *const JsExpr as usize, env, name)?), JsVal::Undefined)
+                                (Some(self.lookup_ident_cached(callee as *const JsExpr as usize, env, name)?), JsVal::Undefined)
                             }
                         }
-                        JsExpr::Member { object, prop, ic, optional } if !*optional => {
-                            let recv = self.eval_expr(object, env, this_val)?;
+                        JsExpr::Member(m) if !m.optional => {
+                            let recv = self.eval_expr(&m.object, env, this_val)?;
                             if recv.is_nullish() {
                                 return Err(self.throw_str(format!(
-                                    "TypeError: Cannot read properties of {} (reading '{prop}')",
-                                    if matches!(recv, JsVal::Null) { "null" } else { "undefined" }
+                                    "TypeError: Cannot read properties of {} (reading '{}')",
+                                    if matches!(recv, JsVal::Null) { "null" } else { "undefined" },
+                                    m.prop
                                 )));
                             }
-                            let v = self.get_member_ic(&recv, prop, ic)?;
+                            let v = self.get_member_ic(&recv, &m.prop, &m.ic)?;
                             (Some(v), recv)
                         }
                         JsExpr::Index { object, index, optional } if !*optional => {
@@ -6185,10 +6128,10 @@ impl JsRuntime {
                         return Err(self.not_callable(callee));
                     }
                 }
-                self.prepare_call(callee, args, *optional, env, this_val)?
+                self.prepare_call(callee, args, optional, env, this_val)?
                     .run(self)
             }
-            JsExpr::New { callee, args } => self.eval_new_expr(callee, args, env, this_val),
+            JsExpr::New(n) => self.eval_new_expr(&n.callee, &n.args, env, this_val),
             JsExpr::Unary(op, inner) => {
                 if matches!(&**inner, JsExpr::Unary(..)) {
                     return self.eval_unary_chain(expr, env, this_val);

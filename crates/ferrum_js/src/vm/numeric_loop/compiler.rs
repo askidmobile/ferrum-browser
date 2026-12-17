@@ -289,18 +289,13 @@ impl<'a> Compiler<'_, 'a> {
                 };
                 id
             }
-            JsExpr::Member {
-                object,
-                prop,
-                optional: false,
-                ..
-            } if matches!(&**object, JsExpr::This) => {
+            JsExpr::Member(m) if !m.optional && matches!(m.object, JsExpr::This) => {
                 let tid = self.this_obj?;
                 let parent = &self.rt.heap[tid.0];
                 if !matches!(&parent.kind, ObjectKind::Ordinary | ObjectKind::Array(_)) {
                     return None;
                 }
-                let prop = parent.props.get(prop)?;
+                let prop = parent.props.get(&m.prop)?;
                 if prop.accessor {
                     return None;
                 }
@@ -532,21 +527,22 @@ impl<'a> Compiler<'_, 'a> {
     fn append_unit(&mut self, expr: &'a JsExpr) -> Option<Reg> {
         match expr {
             JsExpr::Index { object, index, optional: false } => self.character_code(object, index, 0),
-            JsExpr::Call { callee, args, optional: false } => {
-                let JsExpr::Member { object, prop, optional: false, .. } = &**callee else { return None };
-                let [ArrayElem::Single(index)] = args.as_slice() else { return None };
-                match prop.as_str() {
+            JsExpr::Call(call) if !call.optional => {
+                let JsExpr::Member(m) = &call.callee else { return None };
+                if m.optional { return None; }
+                let [ArrayElem::Single(index)] = &*call.args else { return None };
+                match m.prop.as_str() {
                     "charAt" => {
-                        self.intrinsic(self.rt.string_proto, prop, strings::char_at_method)?;
-                        self.character_code(object, index, 0)
+                        self.intrinsic(self.rt.string_proto, &m.prop, strings::char_at_method)?;
+                        self.character_code(&m.object, index, 0)
                     }
                     "fromCharCode" => {
-                        let JsExpr::Ident(name) = &**object else { return None };
+                        let JsExpr::Ident(name) = &m.object else { return None };
                         let JsVal::Object(ctor) = *self.binding(name)?.1 else { return None };
                         if !matches!(self.rt.heap[ctor.0].kind, ObjectKind::Function(JsFunction::Native { .. })) {
                             return None;
                         }
-                        self.intrinsic(ctor, prop, strings::from_char_code)?;
+                        self.intrinsic(ctor, &m.prop, strings::from_char_code)?;
                         self.number(index, 0)
                     }
                     _ => None,
@@ -644,19 +640,17 @@ impl<'a> Compiler<'_, 'a> {
                 let b = self.number(r, d + 1)?;
                 self.binary(*op, a, b)
             }
-            JsExpr::Call {
-                callee,
-                args,
-                optional: false,
-            } => {
-                if let JsExpr::Member { object, prop, optional: false, .. } = &**callee
-                    && prop == "charCodeAt"
-                    && let [ArrayElem::Single(index)] = args.as_slice()
+            JsExpr::Call(call) if !call.optional => {
+                let args = &call.args;
+                if let JsExpr::Member(m) = &call.callee
+                    && !m.optional
+                    && m.prop == "charCodeAt"
+                    && let [ArrayElem::Single(index)] = &**args
                 {
-                    self.intrinsic(self.rt.string_proto, prop, strings::char_code_at)?;
-                    return self.character_code(object, index, d);
+                    self.intrinsic(self.rt.string_proto, &m.prop, strings::char_code_at)?;
+                    return self.character_code(&m.object, index, d);
                 }
-                let JsExpr::Ident(name) = &**callee else {
+                let JsExpr::Ident(name) = &call.callee else {
                     return None;
                 };
                 if args.len() > 8 || !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {
@@ -677,12 +671,7 @@ impl<'a> Compiler<'_, 'a> {
                 self.inline_num(&code, &regs, &mut stack, 0)?;
                 (stack.len() == 1).then_some(stack[0])
             }
-            JsExpr::Member {
-                object,
-                prop,
-                optional: false,
-                ..
-            } if prop == "length" => self.length(object),
+            JsExpr::Member(m) if !m.optional && m.prop == "length" => self.length(&m.object),
             JsExpr::Index {
                 object,
                 index,
@@ -839,14 +828,10 @@ impl<'a> Compiler<'_, 'a> {
                 self.plan.completion = Completion::Undefined;
             }
             JsStmt::Empty => {}
-            JsStmt::If {
-                cond,
-                else_branch: None,
-                ..
-            } => {
+            JsStmt::If(if_stmt) if if_stmt.else_branch.is_none() => {
                 // A rarely taken branch may contain arbitrary calls or a
                 // break. Commit nothing and let the full VM take it.
-                let predicate = self.test(cond, d + 1)?;
+                let predicate = self.test(&if_stmt.cond, d + 1)?;
                 self.emit(Op::SideExit(predicate))?;
                 self.plan.completion = Completion::Undefined;
             }

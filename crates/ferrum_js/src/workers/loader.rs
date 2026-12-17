@@ -207,7 +207,7 @@ pub(super) fn import_scripts(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Re
             .checked_sub(text.len())
             .ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
         let code = crate::parser::parse_script(&text)
-            .map_err(|e| rt.throw_str(format!("SyntaxError: {e}")))?;
+            .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
         rt.eval_parsed(&code, rt.step_budget)?;
     }
     Ok(JsVal::Undefined)
