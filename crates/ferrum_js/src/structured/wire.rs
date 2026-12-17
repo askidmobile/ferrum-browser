@@ -16,7 +16,7 @@ wire_enum!(Node {
     0=>Record(p),1=>Array(length,p),2=>Map(items),3=>Set(items),4=>Regex(pattern,flags),5=>Date(ms),
     6=>Error(name,message),7=>File(bytes,mime,file),8=>Bytes(index),9=>Typed(i,kind,off,len),
     10=>View(i,off,len),11=>Boxed(v),12=>Geometry(g),13=>Image(w,h,i),14=>FileList(files),15=>DomError(detail),16=>FileSystem(handle),
-    17=>WasmMemory(index,max_pages),18=>WasmModule(index)
+    17=>WasmMemory(index,max_pages),18=>WasmModule(index),19=>DomQuad(p1,p2,p3,p4)
 });
 
 impl Snapshot {
@@ -129,8 +129,21 @@ impl Snapshot {
                         .iter()
                         .all(|i| matches!(result.objects.get(*i), Some(Node::File(_, _, Some(_)))))
                 }
+                Node::DomQuad(p1, p2, p3, p4) => {
+                    let pts = [*p1, *p2, *p3, *p4];
+                    pts.iter().enumerate().all(|(k, i)| {
+                        !pts[..k].contains(i)
+                            && matches!(
+                                result.objects.get(*i),
+                                Some(Node::Geometry(g)) if g.is_writable_point()
+                            )
+                    })
+                }
                 Node::WasmMemory(..) | Node::WasmModule(..) => false,
-                Node::Geometry(_) | Node::File(..) | Node::Date(_) | Node::Error(..) => true,
+                Node::Geometry(_)
+                | Node::File(..)
+                | Node::Date(_)
+                | Node::Error(..) => true,
             };
             if !ok || size > limit.saturating_mul(3) {
                 return Err(ipc::invalid());
@@ -153,6 +166,8 @@ mod tests {
             Node::Typed(0, TypedKind::Uint16, 1, Some(2)),
             Node::View(0, 1, Some(usize::MAX)),
             Node::Record(vec![("x".into(), Value::Ref(1))]),
+            Node::DomQuad(0, 0, 0, 0),
+            Node::DomQuad(1, 2, 3, 4),
         ] {
             let a = Snapshot {
                 root: Value::Ref(0),
@@ -165,5 +180,53 @@ mod tests {
             let bytes = a.to_packet().unwrap();
             assert!(Snapshot::from_packet(&bytes, 4096).is_err());
         }
+    }
+
+    #[test]
+    fn dom_quad_wire_roundtrip_and_validation() {
+        let mut rt = crate::JsRuntime::new(
+            ferrum_html::parse_html("<!doctype html>"),
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        let quad = rt
+            .eval_script("new DOMQuad({x:1,y:2,z:3,w:4},{x:5,y:6},{x:7,y:8},{x:9,y:10})")
+            .unwrap();
+        let snap = Snapshot::capture(&mut rt, &quad, 65536).unwrap();
+        let packet = snap.to_packet().unwrap();
+        let decoded = Snapshot::from_packet(&packet, 65536).unwrap();
+        let restored = decoded.restore(&mut rt);
+        rt.set_global("__restored_quad", restored);
+        let check = rt
+            .eval_script(
+                "__restored_quad instanceof DOMQuad \
+                 && JSON.stringify(__restored_quad.p1) === '{\"x\":1,\"y\":2,\"z\":3,\"w\":4}' \
+                 && __restored_quad.p4.x === 9 && __restored_quad.p4.y === 10",
+            )
+            .unwrap();
+        assert!(check.to_bool());
+
+        // Read-only DOMPointReadOnly or aliased corners in a forged packet must be rejected.
+        let ro_pt = rt.eval_script("new DOMPointReadOnly(1, 2)").unwrap();
+        let ro_snap = Snapshot::capture(&mut rt, &ro_pt, 65536).unwrap();
+        let Node::Geometry(ro_geom) = ro_snap.objects.into_iter().next().unwrap() else {
+            unreachable!();
+        };
+        let forged = Snapshot {
+            root: Value::Ref(0),
+            objects: vec![
+                Node::DomQuad(1, 2, 3, 4),
+                Node::Geometry(ro_geom.clone()),
+                Node::Geometry(ro_geom.clone()),
+                Node::Geometry(ro_geom.clone()),
+                Node::Geometry(ro_geom),
+            ],
+            shared: Default::default(),
+            modules: Default::default(),
+            buffers: vec![],
+            size: 0,
+        };
+        let bytes = forged.to_packet().unwrap();
+        assert!(Snapshot::from_packet(&bytes, 65536).is_err());
     }
 }

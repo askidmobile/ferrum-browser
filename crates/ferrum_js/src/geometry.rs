@@ -77,6 +77,9 @@ impl ferrum_platform::ipc::Wire for Geometry {
     }
 }
 impl Geometry {
+    pub(crate) fn is_writable_point(&self) -> bool {
+        !self.readonly && matches!(self.value, Value::Point(_))
+    }
     pub(crate) fn restore(&self, rt: &mut JsRuntime) -> ObjId {
         let JsVal::Object(id) = alloc(rt, self.value.clone(), self.readonly) else {
             unreachable!()
@@ -394,18 +397,29 @@ fn rect_to_json(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
     }
     Ok(JsVal::Object(obj))
 }
-fn alloc_quad(rt: &mut JsRuntime, points: [[f64; 4]; 4]) -> JsVal {
-    let quad = rt.alloc_obj(prototype(rt, "DOMQuad"), ObjectKind::DomQuad);
-    for (key, coords) in QUAD.into_iter().zip(points) {
-        let pt = alloc(rt, Value::Point(coords), false);
-        let mut slot = crate::value::PropSlot::data(pt);
+pub(crate) fn alloc_quad_shell(rt: &mut JsRuntime) -> ObjId {
+    rt.alloc_obj(prototype(rt, "DOMQuad"), ObjectKind::DomQuad)
+}
+pub(crate) fn init_quad(rt: &mut JsRuntime, quad: ObjId, pts: [ObjId; 4]) {
+    for (key, pid) in QUAD.into_iter().zip(pts) {
+        let mut slot = crate::value::PropSlot::data(JsVal::Object(pid));
         slot.writable = false;
         slot.configurable = false;
         rt.heap[quad.0].put(key, slot);
     }
+}
+fn alloc_quad(rt: &mut JsRuntime, points: [[f64; 4]; 4]) -> JsVal {
+    let quad = alloc_quad_shell(rt);
+    let pts = points.map(|coords| {
+        let JsVal::Object(pid) = alloc(rt, Value::Point(coords), false) else {
+            unreachable!()
+        };
+        pid
+    });
+    init_quad(rt, quad, pts);
     JsVal::Object(quad)
 }
-fn quad_points(rt: &JsRuntime, this: &JsVal) -> Option<[ObjId; 4]> {
+pub(crate) fn quad_points(rt: &JsRuntime, this: &JsVal) -> Option<[ObjId; 4]> {
     let JsVal::Object(id) = *this else {
         return None;
     };

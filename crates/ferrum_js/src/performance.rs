@@ -67,6 +67,9 @@ impl Timeline {
     pub fn busy(&self) -> bool {
         self.queued
     }
+    pub(crate) fn is_platform_object(&self, id: ObjId) -> bool {
+        Some(id) == self.performance || Some(id) == self.timing || Some(id) == self.old_navigation
+    }
 }
 fn queue(rt: &mut JsRuntime, e: Entry) {
     for &id in &rt.timeline.listeners {

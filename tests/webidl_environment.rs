@@ -1042,3 +1042,92 @@ fn webidl_url_uadata_trusted_tojson_and_non_standard_omissions() {
          <b>ok</b>|\"<b>ok</b>\"|1+1|\"https://example.test/s.js\"|true|true|true|true"
     );
 }
+
+#[test]
+fn webidl_structured_clone_domquad_and_non_serializable_interfaces() {
+    let mut rt = runtime();
+    rt.record_paint();
+    let resp = ferrum_net::HttpResponse {
+        final_url: Url::parse("https://event.test/app.js").unwrap(),
+        version: Some(ferrum_net::HttpVersion::Http11),
+        status: 200,
+        reason: "OK".into(),
+        headers: vec![("content-type".into(), "application/javascript".into())],
+        body: b"console.log(1);".to_vec(),
+        encoded_body_size: 15,
+        duration_ms: 12,
+        timing: ferrum_net::NetworkTiming::default(),
+        from_cache: false,
+        origin_tainted: false,
+        tls_info: None,
+        csp: None,
+        nosniff: false,
+    };
+    rt.record_resource("https://event.test/app.js", &resp, "script");
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            function rejectsClone(v) {
+                try { structuredClone(v); return false; }
+                catch (e) { return e instanceof DOMException && e.name === 'DataCloneError'; }
+            }
+
+            // W3C Geometry 1 §5: DOMQuad is [Serializable] with sub-serialization of p1..p4
+            var quad = new DOMQuad({ x: 1, y: 2, z: 3, w: 4 }, { x: 11, y: 2 }, { x: 11, y: 7 }, { x: 1, y: 7 });
+            quad.p1.x = -3;
+            var clonedQuad = structuredClone(quad);
+            var pair = structuredClone({ q: quad, p: quad.p1 });
+            clonedQuad.p2.y = 99;
+
+            var quadCloneOk = clonedQuad instanceof DOMQuad
+                && clonedQuad !== quad
+                && clonedQuad.p1 instanceof DOMPoint
+                && clonedQuad.p1 !== quad.p1
+                && clonedQuad.p1.x === -3
+                && clonedQuad.p1.z === 3
+                && clonedQuad.p1.w === 4
+                && quad.p2.y === 2
+                && clonedQuad.getBounds().left === -3
+                && pair.q instanceof DOMQuad
+                && pair.p === pair.q.p1
+                && pair.p !== quad.p1
+                && JSON.stringify(pair.q) === JSON.stringify(quad);
+
+            // HTML §2.7.3 + Performance Timeline / User Timing / UA-CH: non-[Serializable] interfaces reject structuredClone
+            var mark = performance.mark('clone-m', { startTime: 5, detail: { ok: true } });
+            var measure = performance.measure('clone-ms', { start: 5, duration: 3 });
+            var res = performance.getEntriesByType('resource')[0];
+            var nav = performance.getEntriesByType('navigation')[0];
+            var paint = performance.getEntriesByType('paint')[0];
+
+            var nonSerializableOk = [
+                performance,
+                performance.timing,
+                performance.navigation,
+                mark,
+                measure,
+                res,
+                nav,
+                paint,
+                navigator.userAgentData
+            ].every(rejectsClone);
+
+            // Plain objects produced by toJSON() are structured-cloneable
+            var markCopy = structuredClone(mark.toJSON());
+            var timingCopy = structuredClone(performance.timing.toJSON());
+            var resCopy = structuredClone(res.toJSON());
+            var uadCopy = structuredClone(navigator.userAgentData.toJSON());
+            var toJsonCloneOk = markCopy.name === 'clone-m'
+                && markCopy.entryType === 'mark'
+                && typeof timingCopy.navigationStart === 'number'
+                && resCopy.initiatorType === 'script'
+                && uadCopy.platform === navigator.userAgentData.platform
+                && uadCopy.brands.length === navigator.userAgentData.brands.length;
+
+            [quadCloneOk, nonSerializableOk, toJsonCloneOk].join('|')
+        "#
+        ),
+        "true|true|true"
+    );
+}
