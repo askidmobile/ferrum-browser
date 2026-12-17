@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 const MAX_DEPTH: usize = 256;
-const MAX_SIZE: usize = 32 * 1024 * 1024;
+const MAX_SIZE: usize = 256 * 1024 * 1024;
+const MAX_VALUES: usize = 16_000_000;
+// `Record` stores byte offsets in `u32`; `MAX_SIZE` must never exceed `u32::MAX`.
+const _: () = assert!(MAX_SIZE <= u32::MAX as usize);
 type ResultVal = Result<JsVal, JsVal>;
 
 // The lossy UTF-8 view has a U+FFFD at every isolated surrogate. Keep a
@@ -438,13 +441,24 @@ pub fn json_parse_str(rt: &mut JsRuntime, src: &str) -> ResultVal {
 }
 
 fn read(rt: &mut JsRuntime, src: &str, wide: &Wide, trace: Option<&mut Records>) -> ResultVal {
-    if src.len() > MAX_SIZE {
+    read_with_limits(rt, src, wide, trace, MAX_SIZE, MAX_VALUES)
+}
+
+fn read_with_limits(
+    rt: &mut JsRuntime,
+    src: &str,
+    wide: &Wide,
+    trace: Option<&mut Records>,
+    max_size: usize,
+    max_values: usize,
+) -> ResultVal {
+    if src.len() > max_size {
         return Err(rt.throw_str("RangeError: JSON size limit exceeded"));
     }
     let mut input = Reader {
         src,
         pos: 0,
-        budget: 1_000_000,
+        budget: max_values,
         trace,
         wide,
     };
@@ -473,7 +487,7 @@ fn callback(rt: &JsRuntime, v: Option<&JsVal>) -> Option<ObjId> {
 
 fn array_length(rt: &mut JsRuntime, value: &JsVal) -> Result<usize, JsVal> {
     let len = array::to_length(rt, value)?;
-    if len > 2_000_000 {
+    if len > MAX_VALUES {
         return Err(rt.throw_str("RangeError: JSON array length limit"));
     }
     Ok(len)
@@ -855,7 +869,7 @@ pub(crate) fn stringify(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultV
         gap,
         names,
         replacer: callback(rt, args.get(1)),
-        budget: 1_000_000,
+        budget: MAX_VALUES,
         out: String::new(),
     };
     let value = w.transform(rt, holder, "")?;
@@ -1605,6 +1619,65 @@ mod tests {
         "#;
         let out = rt.eval_script(script).expect("A3 JSON.parse test");
         assert_eq!(rt.val_to_string(&out), "true|true|true|true");
+    }
+
+    #[test]
+    fn json_parse_handles_over_one_million_values_and_preserves_guards() {
+        assert_eq!(MAX_SIZE, 256 * 1024 * 1024);
+        assert_eq!(MAX_VALUES, 16_000_000);
+
+        let doc = ferrum_html::parse_html("<!DOCTYPE html><html><body></body></html>");
+        let url = ferrum_net::Url::parse("https://ferrum.local/json-limits").unwrap();
+        let mut rt = JsRuntime::new(doc, url, ferrum_net::HttpClient::new());
+
+        // Build a >1M-value payload (~1,050,003 JSON values, exceeding the legacy 1M cap).
+        const COUNT: usize = 1_050_000;
+        let mut payload = String::with_capacity(COUNT * 2 + 64);
+        payload.push_str(r#"{"count":1050000,"items":["#);
+        for i in 0..COUNT {
+            if i > 0 {
+                payload.push(',');
+            }
+            payload.push(char::from(b'0' + (i % 10) as u8));
+        }
+        payload.push_str("]}");
+
+        let parsed = json_parse_str(&mut rt, &payload)
+            .expect("JSON payload with >1M values must parse cleanly");
+        rt.set_global("__bigJson", parsed);
+        let check = rt
+            .eval_script(
+                "__bigJson.count === 1050000 && __bigJson.items.length === 1050000 && __bigJson.items[0] === 0 && __bigJson.items[1049999] === 9",
+            )
+            .expect("big JSON verification");
+        assert_eq!(rt.val_to_string(&check), "true");
+
+        // Verify size, value-budget, and nesting-depth guards keep their exact error types/messages.
+        let size_err = read_with_limits(&mut rt, "[1,2,3,4,5]", &Wide::default(), None, 4, 100)
+            .expect_err("size cap must trigger RangeError");
+        assert_eq!(
+            rt.val_to_string(&size_err),
+            "RangeError: JSON size limit exceeded"
+        );
+
+        let value_err = read_with_limits(&mut rt, "[1,2,3,4,5]", &Wide::default(), None, 1024, 3)
+            .expect_err("value budget cap must trigger SyntaxError");
+        assert!(
+            rt.val_to_string(&value_err)
+                .starts_with("SyntaxError: JSON value limit exceeded"),
+            "unexpected value limit error: {}",
+            rt.val_to_string(&value_err)
+        );
+
+        let deep = format!("{}{}", "[".repeat(MAX_DEPTH + 2), "]".repeat(MAX_DEPTH + 2));
+        let depth_err = json_parse_str(&mut rt, &deep)
+            .expect_err("nesting past MAX_DEPTH must trigger SyntaxError");
+        assert!(
+            rt.val_to_string(&depth_err)
+                .starts_with("SyntaxError: JSON nesting limit exceeded"),
+            "unexpected depth limit error: {}",
+            rt.val_to_string(&depth_err)
+        );
     }
 
     #[test]

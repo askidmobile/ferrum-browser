@@ -291,3 +291,151 @@ fn text_and_tspan_render_glyphs_with_anchor_baseline_transform_and_opacity() {
         .count();
     assert!(painted >= 20, "expected inline SVG <text> to paint, got {painted}");
 }
+
+#[test]
+fn standalone_svg_style_wpt_logo_classes_render_exact_colors() {
+    // Mirrors wpt.fyi `/static/logo.svg`: `<style>` rules assign `.st0`, `.st1`, `.st2` fills
+    // so shapes must NOT fall back to black `#000000`.
+    let img = icon(
+        r##"<?xml version="1.0" encoding="utf-8"?>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 30 10" width="30" height="10">
+            <style type="text/css">
+                /* WPT brand palette */
+                .st0{fill:#003C57;}
+                .st1{fill:#7ED2EE;}
+                .st2{fill:#FFFFFF;}
+            </style>
+            <rect class="st0" x="0" y="0" width="10" height="10"/>
+            <path class="st1" d="M10 0h10v10H10Z"/>
+            <polygon class="st2" points="20,0 30,0 30,10 20,10"/>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x00, 0x3C, 0x57, 255]);
+    assert_eq!(img.get_pixel(15, 5), [0x7E, 0xD2, 0xEE, 255]);
+    assert_eq!(img.get_pixel(25, 5), [0xFF, 0xFF, 0xFF, 255]);
+}
+
+#[test]
+fn standalone_svg_style_cascade_specificity_combinators_cdata_and_important() {
+    let img = icon(
+        r##"<svg viewBox="0 0 80 10" width="80" height="10">
+            <style><![CDATA[
+                /* Universal & type selectors beat XML presentation attrs */
+                * { fill: #111111; }
+                rect { fill: #222222; }
+                /* Comma-separated selector list + multi-class compound */
+                .c1, .c2 { fill: #333333; }
+                rect.c1.extra { fill: #444444; }
+                /* Specificity: #id beats class & tag even if earlier in source */
+                #hero, #inline-win { fill: #0000FF; }
+                rect.c1 { fill: #00FF00; }
+                /* Descendant and child combinators */
+                g#layer path.st0 { fill: #AA5500; }
+                g#outer > rect.child-only { fill: #00AA55; }
+                /* !important rule overrides normal inline style */
+                .imp { fill: #CC00CC !important; }
+                /* Source order tie-break for equal specificity */
+                .tie { fill: #120000; }
+                .tie { fill: #009999; }
+            ]]></style>
+            <style type="text/plain">
+                /* Non-CSS style block must be ignored */
+                .st0, rect, #hero { fill: #FF00FF !important; }
+            </style>
+            <!-- 0..10: presentation attr fill=#ff0000 overridden by rect rule (#222222) -->
+            <rect x="0" y="0" width="10" height="10" fill="#ff0000"/>
+            <!-- 10..20: #hero (1,0,0) beats rect.c1 (0,1,1) -> #0000FF -->
+            <rect id="hero" class="c1" x="10" y="0" width="10" height="10"/>
+            <!-- 20..30: rect.c1.extra (0,2,1) beats rect.c1 (0,1,1) -> #444444 -->
+            <rect class="c1 extra" x="20" y="0" width="10" height="10"/>
+            <!-- 30..40: inline style beats #inline-win normal #id rule -> #FF8800 -->
+            <rect id="inline-win" class="c2" x="30" y="0" width="10" height="10" style="fill:#FF8800"/>
+            <!-- 40..50: !important in <style> beats normal inline style -> #CC00CC -->
+            <rect class="imp" x="40" y="0" width="10" height="10" style="fill:#001122"/>
+            <!-- 50..60: !important in inline style beats !important in <style> -> #77EE11 -->
+            <rect class="imp" x="50" y="0" width="10" height="10" style="fill:#77EE11 !important"/>
+            <!-- 60..70: descendant combinator g#layer path.st0 -> #AA5500 -->
+            <g id="layer"><g><path class="st0" d="M60 0h10v10H60Z"/></g></g>
+            <!-- 70..80: child combinator g#outer > rect.child-only -> #00AA55; nested non-child falls back to .tie (#009999) -->
+            <g id="outer">
+                <rect class="child-only" x="70" y="0" width="5" height="10"/>
+                <g><rect class="child-only tie" x="75" y="0" width="5" height="10"/></g>
+            </g>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x22, 0x22, 0x22, 255]);
+    assert_eq!(img.get_pixel(15, 5), [0x00, 0x00, 0xFF, 255]);
+    assert_eq!(img.get_pixel(25, 5), [0x44, 0x44, 0x44, 255]);
+    assert_eq!(img.get_pixel(35, 5), [0xFF, 0x88, 0x00, 255]);
+    assert_eq!(img.get_pixel(45, 5), [0xCC, 0x00, 0xCC, 255]);
+    assert_eq!(img.get_pixel(55, 5), [0x77, 0xEE, 0x11, 255]);
+    assert_eq!(img.get_pixel(65, 5), [0xAA, 0x55, 0x00, 255]);
+    assert_eq!(img.get_pixel(72, 5), [0x00, 0xAA, 0x55, 255]);
+    assert_eq!(img.get_pixel(77, 5), [0x00, 0x99, 0x99, 255]);
+}
+
+#[test]
+fn standalone_svg_style_preserves_group_use_inheritance_and_late_defs_style() {
+    let img = icon(
+        r##"<svg viewBox="0 0 40 10" width="40" height="10">
+            <!-- 0..10: child inherits fill from styled <g> -->
+            <g class="brand">
+                <rect x="0" y="0" width="10" height="10"/>
+            </g>
+            <!-- 10..20: <use> inherits fill from styled <g> into unstyled target -->
+            <g class="accent">
+                <use href="#plain-box" x="10" y="0"/>
+            </g>
+            <!-- 20..30: <use> target's own <style> class beats inherited fill -->
+            <g fill="#FF0000">
+                <use href="#styled-box" x="20" y="0"/>
+            </g>
+            <!-- 30..40: XML entity &gt; in <style> + display override from none to inline -->
+            <g class="reveal">
+                <rect display="none" x="30" y="0" width="10" height="10"/>
+            </g>
+            <defs>
+                <rect id="plain-box" width="10" height="10"/>
+                <rect id="styled-box" class="brand" width="10" height="10"/>
+                <style>
+                    /* Late <style> inside <defs> still applies to earlier shapes */
+                    .brand { fill: #003C57; }
+                    .accent { fill: #7ED2EE; }
+                    g.reveal &gt; rect { display: inline; fill: #22AA44; }
+                </style>
+            </defs>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x00, 0x3C, 0x57, 255]);
+    assert_eq!(img.get_pixel(15, 5), [0x7E, 0xD2, 0xEE, 255]);
+    assert_eq!(img.get_pixel(25, 5), [0x00, 0x3C, 0x57, 255]);
+    assert_eq!(img.get_pixel(35, 5), [0x22, 0xAA, 0x44, 255]);
+}
+
+#[test]
+fn standalone_svg_style_selector_list_max_specificity_opacity_and_gradient_stop() {
+    let img = icon(
+        r##"<svg viewBox="0 0 30 10" width="30" height="10">
+            <style>
+                /* Selector list must take max matching specificity (#id-win = 1,0,0 > .cls = 0,1,0) */
+                rect, #id-win { fill: #0044FF; }
+                .cls { fill: #FF0000; }
+                .semi { fill: #00FF00; fill-opacity: 0.5; }
+                .grad-stop { stop-color: #FF00AA; }
+                .grad-rect { fill: url(#styled-grad); }
+            </style>
+            <defs>
+                <linearGradient id="styled-grad">
+                    <stop class="grad-stop" offset="0%"/>
+                    <stop class="grad-stop" offset="100%"/>
+                </linearGradient>
+            </defs>
+            <rect id="id-win" class="cls" x="0" y="0" width="10" height="10"/>
+            <rect class="semi" x="10" y="0" width="10" height="10"/>
+            <rect class="grad-rect" x="20" y="0" width="10" height="10"/>
+        </svg>"##,
+    );
+    assert_eq!(img.get_pixel(5, 5), [0x00, 0x44, 0xFF, 255]);
+    assert_eq!(img.get_pixel(15, 5), [0x00, 0xFF, 0x00, 128]);
+    assert_eq!(img.get_pixel(25, 5), [0xFF, 0x00, 0xAA, 255]);
+}

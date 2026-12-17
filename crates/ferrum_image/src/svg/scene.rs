@@ -3,6 +3,7 @@
 //! and script never participate in image decoding.
 use super::*;
 use std::collections::HashMap;
+mod css;
 mod effects;
 mod foreign;
 mod geometry;
@@ -74,17 +75,7 @@ fn decode_entities(s: &str) -> String {
 }
 
 fn inline_declarations(attrs: &mut Attrs) {
-    if let Some(inline) = get_attr(attrs, "style").filter(|s| s.len() <= 65536) {
-        for decl in ferrum_css::parse_declarations(inline) {
-            // Inline presentation properties are local to the element.
-            if !matches!(
-                decl.property.as_str(),
-                "id" | "href" | "xlink:href" | "d" | "style"
-            ) {
-                attrs.push((decl.property, decl.value));
-            }
-        }
-    }
+    css::apply_inline_only(attrs);
 }
 
 struct Scene {
@@ -97,6 +88,11 @@ struct Scene {
 impl Scene {
     fn parse(text: &str, styles: &[Presentation]) -> Result<Self, String> {
         let mut nodes: Vec<Element> = Vec::new();
+        let mut parents: Vec<Option<usize>> = Vec::new();
+        let mut prev_sib: Vec<Option<usize>> = Vec::new();
+        let mut last_child: Vec<Option<usize>> = Vec::new();
+        let mut style_blocks: Vec<css::StyleBlock> = Vec::new();
+        let mut style_budget = css::MAX_STYLE_BYTES;
         let mut stack: Vec<usize> = Vec::new();
         let mut ids = HashMap::new();
         let mut remaining = text;
@@ -126,6 +122,9 @@ impl Scene {
                     css: Presentation::default(),
                     cost,
                 });
+                parents.push(stack.last().copied());
+                prev_sib.push(None);
+                last_child.push(None);
             }
             remaining = &remaining[remaining.len() - tail.len() - 1..];
             if remaining.starts_with("<!--") {
@@ -156,6 +155,9 @@ impl Scene {
                         css: Presentation::default(),
                         cost: cdata.len(),
                     });
+                    parents.push(stack.last().copied());
+                    prev_sib.push(None);
+                    last_child.push(None);
                 }
                 remaining = rest;
                 continue;
@@ -204,11 +206,16 @@ impl Scene {
             if let Some(id) = get_attr(&attrs, "id") {
                 ids.entry(id.to_owned()).or_insert(index);
             }
-            inline_declarations(&mut attrs);
             attr_count += attrs.len();
             if attr_count > 262144 {
                 return Err("too many SVG attributes".into());
             }
+            let parent = stack.last().copied();
+            let prev = parent.and_then(|p| last_child[p]);
+            if let Some(p) = parent {
+                last_child[p] = Some(index);
+            }
+            let is_style_elem = name == "style";
             nodes.push(Element {
                 name,
                 attrs,
@@ -217,8 +224,23 @@ impl Scene {
                 css: styles.get(elem_count).cloned().unwrap_or_default(),
                 cost: tag.len(),
             });
+            parents.push(parent);
+            prev_sib.push(prev);
+            last_child.push(None);
             elem_count += 1;
-            if !single {
+            if is_style_elem && !single {
+                let raw_css = css::read_style_block(&mut remaining, &mut style_budget);
+                let in_foreign = stack.iter().any(|&p| nodes[p].name == "foreignobject");
+                if !in_foreign
+                    && css::is_css_style_type(&nodes[index].attrs)
+                    && !raw_css.trim().is_empty()
+                {
+                    style_blocks.push(css::StyleBlock {
+                        media: get_attr(&nodes[index].attrs, "media").map(str::to_owned),
+                        css: raw_css,
+                    });
+                }
+            } else if !single {
                 stack.push(index);
             } else if index == 0 {
                 break;
@@ -231,6 +253,13 @@ impl Scene {
         for id in stack {
             nodes[id].end = len;
         }
+        css::apply_stylesheets_and_inline(
+            &mut nodes,
+            &parents,
+            &prev_sib,
+            &style_blocks,
+            &mut attr_count,
+        )?;
         Ok(Self { nodes, ids, external: HashMap::new() })
     }
     fn children(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
