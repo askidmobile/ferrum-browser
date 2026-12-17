@@ -1502,7 +1502,7 @@ impl Painter {
         rgba: [u8; 4],
     ) -> f32 {
         self.draw_run(fonts,x,baseline_y,text,crate::text::shape::Run{
-            family,size:size_px,weight,italic,spacing:letter_spacing,features:Default::default(),
+            family,size:size_px,weight,italic,spacing:letter_spacing,features:Default::default(),rtl:None,
         },rgba)
     }
 
@@ -1511,7 +1511,8 @@ impl Painter {
         style:&ferrum_css::ComputedStyle, zoom:f32, rgba:[u8;4])->f32{
         self.draw_run(fonts,x,baseline_y,text,crate::text::shape::Run{
             family:&style.font_family,size:style.font_size*zoom,weight:style.font_weight,
-            italic:style.italic,spacing:style.letter_spacing*zoom,features:style.font_features
+            italic:style.italic,spacing:style.letter_spacing*zoom,features:style.font_features,
+            rtl:Some(style.direction_rtl),
         },rgba)
     }
 

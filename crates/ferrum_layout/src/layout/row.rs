@@ -103,8 +103,7 @@ pub(super) fn arrange(
                 if style.overflow_hidden || style.overflow_y_scrollable {
                     edges
                 } else {
-                    let word = text.split_ascii_whitespace()
-                        .map(|s| ctx.fonts.measure_style(s, style)).fold(0_f32, f32::max);
+                    let word = min_content_text_width(ctx.fonts, &text, style);
                     (word + edges).min(specified.unwrap_or(f32::INFINITY)).min(max)
                 }
             });

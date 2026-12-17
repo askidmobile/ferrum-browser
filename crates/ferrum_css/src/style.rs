@@ -1813,9 +1813,23 @@ fn apply_declaration(
             "margin-inline-end" => "margin-left",
             "padding-inline-start" => "padding-right",
             "padding-inline-end" => "padding-left",
+            "border-inline-start" => "border-right",
+            "border-inline-end" => "border-left",
+            "border-inline-start-width" => "border-right-width",
+            "border-inline-end-width" => "border-left-width",
+            "border-inline-start-color" => "border-right-color",
+            "border-inline-end-color" => "border-left-color",
             _ => prop,
         }
-    } else { prop };
+    } else {
+        match prop {
+            "border-inline-start-width" => "border-left-width",
+            "border-inline-end-width" => "border-right-width",
+            "border-inline-start-color" => "border-left-color",
+            "border-inline-end-color" => "border-right-color",
+            _ => prop,
+        }
+    };
     if val.eq_ignore_ascii_case("inherit") || val.eq_ignore_ascii_case("initial")
         || val.eq_ignore_ascii_case("unset")
     {
@@ -2138,8 +2152,22 @@ fn apply_declaration(
         }
         "float" => {
             st.float = match val.to_ascii_lowercase().as_str() {
-                "left" | "inline-start" => FloatMode::Left,
-                "right" | "inline-end" => FloatMode::Right,
+                "left" => FloatMode::Left,
+                "right" => FloatMode::Right,
+                "inline-start" => {
+                    if st.direction_rtl {
+                        FloatMode::Right
+                    } else {
+                        FloatMode::Left
+                    }
+                }
+                "inline-end" => {
+                    if st.direction_rtl {
+                        FloatMode::Left
+                    } else {
+                        FloatMode::Right
+                    }
+                }
                 "none" => FloatMode::None,
                 "inherit" => parent.float,
                 _ => st.float,
@@ -2149,6 +2177,20 @@ fn apply_declaration(
             st.clear = match val.to_ascii_lowercase().as_str() {
                 "left" => ClearMode::Left,
                 "right" => ClearMode::Right,
+                "inline-start" => {
+                    if st.direction_rtl {
+                        ClearMode::Right
+                    } else {
+                        ClearMode::Left
+                    }
+                }
+                "inline-end" => {
+                    if st.direction_rtl {
+                        ClearMode::Left
+                    } else {
+                        ClearMode::Right
+                    }
+                }
                 "both" => ClearMode::Both,
                 "none" => ClearMode::None,
                 _ => st.clear,
@@ -4811,5 +4853,56 @@ mod stacking_and_bg_tests {
         let after = host_st.after_block.as_deref().expect("expected after_block");
         assert!(after.has_z_index && after.z_index == 3);
         assert_eq!(after.border_top_width, 1.0);
+    }
+
+    #[test]
+    fn logical_border_and_float_flip_under_direction_rtl() {
+        let html = r#"<html><body>
+            <div id="ltr" dir="ltr">
+                <div id="b_ltr"></div>
+                <div id="f_start_ltr"></div>
+                <div id="f_end_ltr"></div>
+            </div>
+            <div id="rtl" dir="rtl">
+                <div id="b_rtl"></div>
+                <div id="f_start_rtl"></div>
+                <div id="f_end_rtl"></div>
+            </div>
+        </body></html>"#;
+        let css = r#"
+            #b_ltr, #b_rtl {
+                border-inline-start: 3px solid #de103e;
+                border-inline-end: 1px solid #202227;
+            }
+            #f_start_ltr, #f_start_rtl { float: inline-start; clear: inline-start; }
+            #f_end_ltr, #f_end_rtl { float: inline-end; clear: inline-end; }
+        "#;
+        let (doc, styles) = styles_for(html, css);
+
+        let b_ltr = &styles[&doc.get_element_by_id("b_ltr").unwrap()];
+        assert!(!b_ltr.direction_rtl);
+        assert_eq!(b_ltr.border_left_width, 3.0);
+        assert_eq!(b_ltr.border_right_width, 1.0);
+        assert_eq!(b_ltr.border_left_color, CssColor::rgb(0xde, 0x10, 0x3e));
+
+        let b_rtl = &styles[&doc.get_element_by_id("b_rtl").unwrap()];
+        assert!(b_rtl.direction_rtl);
+        assert_eq!(b_rtl.border_right_width, 3.0);
+        assert_eq!(b_rtl.border_left_width, 1.0);
+        assert_eq!(b_rtl.border_right_color, CssColor::rgb(0xde, 0x10, 0x3e));
+
+        let fs_ltr = &styles[&doc.get_element_by_id("f_start_ltr").unwrap()];
+        let fe_ltr = &styles[&doc.get_element_by_id("f_end_ltr").unwrap()];
+        assert_eq!(fs_ltr.float, FloatMode::Left);
+        assert_eq!(fs_ltr.clear, ClearMode::Left);
+        assert_eq!(fe_ltr.float, FloatMode::Right);
+        assert_eq!(fe_ltr.clear, ClearMode::Right);
+
+        let fs_rtl = &styles[&doc.get_element_by_id("f_start_rtl").unwrap()];
+        let fe_rtl = &styles[&doc.get_element_by_id("f_end_rtl").unwrap()];
+        assert_eq!(fs_rtl.float, FloatMode::Right);
+        assert_eq!(fs_rtl.clear, ClearMode::Right);
+        assert_eq!(fe_rtl.float, FloatMode::Left);
+        assert_eq!(fe_rtl.clear, ClearMode::Left);
     }
 }

@@ -1,7 +1,7 @@
 //! A single horizontal run iterator for layout, painting and caret movement.
 //! Cache keys include the selected face and its variable instance. Exposing
 //! a newly loaded web face invalidates family selection and word widths.
-use super::{FontSystem, FxMap, GlyphCacheKey, GlyphStore};
+use super::{FontSystem, FxMap, GlyphCacheKey, GlyphStore, arabic};
 use crate::ttf::{
     RasterizedGlyph,
     opentype::{self, Offset, Pair},
@@ -18,6 +18,7 @@ struct StyleKey {
     spacing: u32,
     kern: bool,
     liga: bool,
+    rtl: u8,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Run<'a> {
@@ -27,6 +28,7 @@ pub(crate) struct Run<'a> {
     pub italic: bool,
     pub spacing: f32,
     pub features: FontFeatures,
+    pub rtl: Option<bool>,
 }
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Face {
@@ -128,28 +130,15 @@ impl FontSystem {
                 };
             }
         }
-        for cjk in [false, true] {
-            if cjk && (ch as u32) < 0x2e80 {
-                break;
-            }
-            let Some(slot) = (if cjk {
-                self.resolve_cjk_slot()
-            } else {
-                self.resolve_symbol_slot()
-            }) else {
-                continue;
+        if let Some((slot, gid)) = self.resolve_script_fallback(ch, run.weight) {
+            return Shape {
+                face: Face {
+                    slot,
+                    weight: 0,
+                    italic: false,
+                },
+                id: gid as u32,
             };
-            let gid = self.store.fonts[slot as usize].glyph_index(ch);
-            if gid != 0 {
-                return Shape {
-                    face: Face {
-                        slot,
-                        weight: 0,
-                        italic: false,
-                    },
-                    id: gid as u32,
-                };
-            }
         }
         Shape {
             face: Face {
@@ -194,6 +183,7 @@ impl FontSystem {
                 italic,
                 spacing: 0.,
                 features: FontFeatures::default(),
+                rtl: None,
             },
         );
         self.store.raster(shape.key(size_px))
@@ -242,6 +232,11 @@ impl FontSystem {
             spacing: run.spacing.to_bits(),
             kern: run.features.kerning_enabled(),
             liga: run.features.ligatures_enabled(run.spacing),
+            rtl: match run.rtl {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
         }
     }
 }
@@ -272,17 +267,46 @@ impl Placement {
         store.raster_with(self.key, f)
     }
 }
+#[inline]
+fn is_thai_above_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E31}' | '\u{0E34}'..='\u{0E37}' | '\u{0E47}' | '\u{0E4D}')
+}
+
+#[inline]
+fn is_thai_tone_or_top_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E48}'..='\u{0E4C}')
+}
+
+#[inline]
+fn is_thai_below_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E38}'..='\u{0E3A}')
+}
+
 impl FontSystem {
     fn walk(
         &mut self,
         text: &str,
         run: Run<'_>,
         key: StyleKey,
-        mut output: impl FnMut(&mut GlyphStore, Placement),
+        output: impl FnMut(&mut GlyphStore, Placement),
     ) -> f32 {
         if run.size <= 0.1 || !run.size.is_finite() || text.is_empty() {
             return 0.;
         }
+        if arabic::needs_bidi_or_shaping(text, run.rtl) {
+            self.walk_bidi(text, run, key, output)
+        } else {
+            self.walk_ltr(text, run, key, output)
+        }
+    }
+
+    fn walk_ltr(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        key: StyleKey,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
         let mut pen = 0.;
         let mut emit = |store: &mut GlyphStore, c: Cluster| {
             let advance = c.advance + c.offset.advance * c.scale;
@@ -303,6 +327,7 @@ impl FontSystem {
         let mut pending: Option<Cluster> = None;
         let mut skip = 0;
         let mut written_script = 1;
+        let mut prev_thai_above = false;
         let mut chars = text.chars();
         while let Some(ch) = chars.next() {
             let control = matches!(ch, '\t' | '\r' | '\n');
@@ -312,7 +337,7 @@ impl FontSystem {
                 written_script = script;
             }
             let mut count = 1;
-            let scale = if g.real() {
+            let (scale, upem) = if g.real() {
                 let slot = g.face.slot as usize;
                 if !control
                     && !chars.as_str().is_empty()
@@ -341,14 +366,30 @@ impl FontSystem {
                         }
                     }
                 }
-                self.store.fonts[slot].scale_for_pixel_height(run.size)
+                let font = &self.store.fonts[slot];
+                (font.scale_for_pixel_height(run.size), font.units_per_em as f32)
             } else {
-                1.
+                (1., 2048.)
             };
+            let next_ch = chars.clone().next();
+            let thai_lift = if is_thai_tone_or_top_mark(ch)
+                && (prev_thai_above || next_ch == Some('\u{0E33}'))
+            {
+                0.20 * upem
+            } else {
+                0.0
+            };
+            if is_thai_above_mark(ch) {
+                prev_thai_above = true;
+            } else if !is_thai_tone_or_top_mark(ch) && !is_thai_below_mark(ch) {
+                prev_thai_above = false;
+            }
+            let raw_advance = self.advance(g, run.size, scale);
             let advance = match ch {
                 '\n' | '\r' => 0.,
-                '\t' => self.advance(g, run.size, scale) * 4. + run.spacing,
-                _ => self.advance(g, run.size, scale) + run.spacing * count as f32,
+                '\t' => raw_advance * 4. + run.spacing,
+                _ if raw_advance == 0. && !control && ch != ' ' => 0.,
+                _ => raw_advance + run.spacing * count as f32,
             };
             let mut current = Cluster {
                 glyph: g,
@@ -377,6 +418,107 @@ impl FontSystem {
                 }
                 emit(&mut self.store, prev);
             }
+            current.offset.y += thai_lift;
+            pending = Some(current);
+        }
+        if let Some(c) = pending {
+            emit(&mut self.store, c);
+        }
+        pen.max(0.)
+    }
+
+    fn walk_bidi(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        key: StyleKey,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
+        let visual = arabic::shape_and_reorder(text, run.rtl);
+        let mut pen = 0.;
+        let mut emit = |store: &mut GlyphStore, c: Cluster| {
+            let advance = c.advance + c.offset.advance * c.scale;
+            output(
+                store,
+                Placement {
+                    key: c.glyph.key(run.size),
+                    x: pen + c.offset.x * c.scale,
+                    y: -c.offset.y * c.scale,
+                    pen,
+                    advance,
+                    count: c.units,
+                    visible: c.visible,
+                },
+            );
+            pen += advance;
+        };
+        let mut pending: Option<Cluster> = None;
+        let mut skip = 0;
+        let mut written_script = 1;
+        let mut prev_thai_above = false;
+        for idx in 0..visual.len() {
+            let vc = visual[idx];
+            let ch = vc.ch;
+            let control = matches!(ch, '\t' | '\r' | '\n');
+            let g = self.shape_for(if control { ' ' } else { ch }, key.family, run);
+            let script = opentype::script(ch);
+            if script != 1 {
+                written_script = script;
+            }
+            let (scale, upem) = if g.real() {
+                let font = &self.store.fonts[g.face.slot as usize];
+                (font.scale_for_pixel_height(run.size), font.units_per_em as f32)
+            } else {
+                (1., 2048.)
+            };
+            let next_ch = visual.get(idx + 1).map(|v| v.ch);
+            let thai_lift = if is_thai_tone_or_top_mark(ch)
+                && (prev_thai_above || next_ch == Some('\u{0E33}'))
+            {
+                0.20 * upem
+            } else {
+                0.0
+            };
+            if is_thai_above_mark(ch) {
+                prev_thai_above = true;
+            } else if !is_thai_tone_or_top_mark(ch) && !is_thai_below_mark(ch) {
+                prev_thai_above = false;
+            }
+            let raw_advance = self.advance(g, run.size, scale);
+            let advance = match ch {
+                '\n' | '\r' => 0.,
+                '\t' => raw_advance * 4. + run.spacing,
+                _ if raw_advance == 0. && !control && ch != ' ' => 0.,
+                _ => raw_advance + run.spacing * vc.count as f32,
+            };
+            let mut current = Cluster {
+                glyph: g,
+                units: vc.count,
+                scale,
+                advance,
+                offset: Offset::default(),
+                visible: !control,
+                script: written_script,
+            };
+            if let Some(mut prev) = pending.take() {
+                if key.kern && prev.visible && !control && g.real() && prev.glyph.face == g.face {
+                    let mask = if prev.script == 1 {
+                        written_script
+                    } else {
+                        prev.script
+                    };
+                    let pair = self.pair(prev.glyph, g, mask, skip);
+                    prev.offset.x += pair.left.x;
+                    prev.offset.y += pair.left.y;
+                    prev.offset.advance += pair.left.advance;
+                    current.offset = pair.right;
+                    skip = pair.skip;
+                } else {
+                    skip = 0;
+                }
+                emit(&mut self.store, prev);
+            }
+            current.offset.y += thai_lift;
             pending = Some(current);
         }
         if let Some(c) = pending {
@@ -442,6 +584,7 @@ impl FontSystem {
                 italic,
                 spacing: letter_spacing,
                 features: Default::default(),
+                rtl: None,
             },
         )
     }
@@ -455,6 +598,7 @@ impl FontSystem {
                 italic: style.italic,
                 spacing: style.letter_spacing,
                 features: style.font_features,
+                rtl: Some(style.direction_rtl),
             },
         )
     }
@@ -491,6 +635,7 @@ impl FontSystem {
                 italic,
                 spacing: letter_spacing,
                 features: Default::default(),
+                rtl: None,
             },
         )
     }
@@ -509,6 +654,7 @@ impl FontSystem {
                 italic: style.italic,
                 spacing: style.letter_spacing * zoom,
                 features: style.font_features,
+                rtl: Some(style.direction_rtl),
             },
         )
     }
@@ -582,5 +728,183 @@ mod tests {
         assert_ne!(wider, new);
         fonts.clear_web_faces();
         assert_eq!(fonts.measure_style("AVATAR", &style), wider);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_36_languages_resolve_real_non_tofu_glyphs_across_ui_and_mono_stacks() {
+        const UI_STACK: &str = "Roboto, Segoe UI, Arial, sans-serif";
+        const MONO_STACK: &str = "JetBrains Mono, Consolas, Courier New, monospace";
+        let samples = [
+            "English",
+            "Русский",
+            "简体中文 设置 新标签页",
+            "繁體中文 設定 書籤",
+            "Español",
+            "Italiano",
+            "Português",
+            "Deutsch",
+            "Français",
+            "العربية الإعدادات بلا",
+            "Türkçe ğışİçöü",
+            "ไทย การตั้งค่า น้ำ ที่",
+            "한국어 설정 새 탭",
+            "日本語 設定 新しいタブ ブックマーク",
+            "Татарча әөүҗңһ",
+            "Тоҷикӣ ғӣқӯҳҷ",
+            "Oʻzbekcha gʻ oʻ",
+            "ქართული პარამეტრები ᲐᲑᲒ",
+            "Қазақша әғқңөұүһі",
+            "Беларуская іў",
+            "Українська ґєії",
+            "Moldovenească ăâîșț",
+            "Română ăâîșț",
+            "Polski ąćęłńóśźż",
+            "Български",
+            "Suomi äöå",
+            "Svenska åäö",
+            "Norsk æøå",
+            "Dansk æøå",
+            "Nederlands",
+            "Čeština čďěňřšťůýž",
+            "Ελληνικά αβγδεζηθικλμνξοπρστυφχψω",
+            "Tiếng Việt đăâêôơưệểễậẩẫộổỗựửữ",
+            "Bahasa Indonesia",
+            "Azərbaycanca əğıİöşü",
+            "Кыргызча ңөү",
+        ];
+
+        let mut fonts = FontSystem::new();
+        for family in [UI_STACK, MONO_STACK, "Arial", "sans-serif"] {
+            let fid = fonts.shaping.family(family);
+            for (weight, italic) in [(400u16, false), (700, false), (400, true)] {
+                let run = Run {
+                    family,
+                    size: 16.0,
+                    weight,
+                    italic,
+                    spacing: 0.0,
+                    features: FontFeatures::default(),
+                    rtl: None,
+                };
+                for sample in samples {
+                    for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+                        let shape = fonts.shape_for(ch, fid, run);
+                        assert!(
+                            shape.real() && shape.id != 0,
+                            "tofu/missing glyph for '{ch}' (U+{:04X}) in sample '{sample}' (family={family}, w={weight}, i={italic})",
+                            ch as u32
+                        );
+                        let raster = fonts.store.raster(shape.key(16.0));
+                        assert!(
+                            raster.width > 0 && raster.height > 0,
+                            "empty bitmap for '{ch}' (U+{:04X}) in sample '{sample}' (family={family})",
+                            ch as u32
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arabic_shaping_bidi_and_caret_positions_stay_in_sync() {
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(400, 80);
+        for sample in [
+            "العربية",
+            "الإعدادات",
+            "فتح علامة تبويب جديدة",
+            "ذاكرة التخزين المؤقت HTTP",
+            "الإصدار 2026 (100%)",
+        ] {
+            let w = fonts.measure_text(sample, "Segoe UI", 16.0, 400, false, 0.0);
+            let pos = fonts.char_x_positions(sample, "Segoe UI", 16.0, 400, false, 0.0);
+            let drawn = painter.draw_text(
+                &mut fonts,
+                8.0,
+                40.0,
+                sample,
+                "Segoe UI",
+                16.0,
+                400,
+                false,
+                0.0,
+                [20, 20, 20, 255],
+            );
+            assert!(w > 10.0, "Arabic run should have positive width: {sample}");
+            assert_eq!(
+                pos.len(),
+                sample.chars().count() + 1,
+                "caret stops must match scalar count + 1 for {sample}"
+            );
+            assert!((w - *pos.last().unwrap()).abs() < 1e-3);
+            assert!((w - drawn).abs() < 1e-3);
+        }
+
+        // Verify Lam-Alef produces a single placement with count == 2 and visual RTL order.
+        let mut placements = Vec::new();
+        let run = Run {
+            family: "Segoe UI",
+            size: 16.0,
+            weight: 400,
+            italic: false,
+            spacing: 0.0,
+            features: FontFeatures::default(),
+            rtl: Some(true),
+        };
+        fonts.place("الإعدادات", run, |_, p| placements.push(p));
+        assert_eq!(placements.len(), 8, "9 scalars collapse to 8 placements via Lam-Alef");
+        assert!(placements.iter().any(|p| p.count == 2));
+        assert_eq!(placements.iter().map(|p| p.count).sum::<usize>(), 9);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thai_stacked_tone_marks_lift_vertically_and_skip_letter_spacing() {
+        let mut fonts = FontSystem::new();
+        let run = Run {
+            family: "Roboto, Segoe UI, Arial, sans-serif",
+            size: 20.0,
+            weight: 400,
+            italic: false,
+            spacing: 2.0,
+            features: FontFeatures::default(),
+            rtl: None,
+        };
+
+        // "ตั้ง" = ต (base) + ั (above-vowel) + ้ (tone mark, must lift) + ง
+        let mut stacked = Vec::new();
+        fonts.place("ตั้ง", run, |_, p| stacked.push(p));
+        assert_eq!(stacked.len(), 4);
+        assert_eq!(stacked[1].advance, 0.0, "combining above-vowel must not take letter-spacing");
+        assert_eq!(stacked[2].advance, 0.0, "combining tone mark must not take letter-spacing");
+        assert!(
+            stacked[2].y < stacked[1].y - 1.5,
+            "stacked tone mark ้ (y={}) must be lifted above vowel ั (y={})",
+            stacked[2].y,
+            stacked[1].y
+        );
+
+        // "ค่า" = ค (base) + ่ (unstacked tone mark, y == 0) + า
+        let mut unstacked = Vec::new();
+        fonts.place("ค่า", run, |_, p| unstacked.push(p));
+        assert_eq!(unstacked.len(), 3);
+        assert!(
+            unstacked[1].y.abs() < 0.01,
+            "unstacked tone mark ่ should stay at base height, got y={}",
+            unstacked[1].y
+        );
+
+        // "น้ำ" = น (base) + ้ (tone mark before sara am ำ, must lift) + ำ
+        let mut sara_am = Vec::new();
+        fonts.place("น้ำ", run, |_, p| sara_am.push(p));
+        assert_eq!(sara_am.len(), 3);
+        assert!(
+            sara_am[1].y < -1.5,
+            "tone mark ้ before sara am ำ must be lifted above nikhahit, got y={}",
+            sara_am[1].y
+        );
     }
 }

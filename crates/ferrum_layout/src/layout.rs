@@ -1578,18 +1578,22 @@ fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred
     let mut width = 0_f32;
     for before in [true, false] {
         if let Some((pseudo, text)) = generated::part(&style, before) {
-            for word in apply_text_transform(text, pseudo.text_transform).split_ascii_whitespace() {
-                width = width.max(ctx.fonts.measure_style(word, pseudo));
-            }
+            width = width.max(min_content_text_width(
+                ctx.fonts,
+                &apply_text_transform(text, pseudo.text_transform),
+                pseudo,
+            ));
         }
     }
     let mut row_sum = 0_f32;
     ctx.depth += 1;
     for child in ctx.doc.flat_children(id) {
         let part = match &ctx.ctx.doc.nodes[child.0].kind {
-            NodeKind::Text(text) => apply_text_transform(text, style.text_transform).split_ascii_whitespace().map(|word| {
-                ctx.ctx.fonts.measure_style(word, &style)
-            }).fold(0_f32, f32::max),
+            NodeKind::Text(text) => min_content_text_width(
+                ctx.ctx.fonts,
+                &apply_text_transform(text, style.text_transform),
+                &style,
+            ),
             NodeKind::Element(_) => min_content_width(ctx, child),
             _ => continue,
         };
@@ -3148,6 +3152,113 @@ fn collect_inline_atoms(
     ctx.depth -= 1;
 }
 
+#[inline]
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2FFF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF65..=0xFF9F
+            | 0x20000..=0x2FFFF
+    )
+}
+
+#[inline]
+fn is_thai_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
+}
+
+#[inline]
+fn is_thai_leading_vowel(ch: char) -> bool {
+    matches!(ch as u32, 0x0E40..=0x0E44)
+}
+
+#[inline]
+fn is_no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、' | '，' | '．' | '：' | '；' | '！' | '？'
+            | '）' | '」' | '』' | '】' | '》' | '〉' | '〕' | '］' | '｝'
+            | '・' | 'ー' | '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'
+            | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
+            | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヶ'
+            | '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '…' | 'ๆ' | 'ฯ'
+    )
+}
+
+#[inline]
+fn is_no_break_after(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '［' | '｛' | '(' | '[' | '{'
+    )
+}
+
+/// Splits a whitespace-delimited token into line-breakable units for CJK
+/// (per-ideograph/kana with kinsoku punctuation rules) and Thai (per Unicode
+/// extended grapheme cluster, keeping leading vowels attached to their base).
+/// Non-CJK/non-Thai tokens pass through intact as a single unit.
+pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
+    if !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
+        return vec![word];
+    }
+    let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(word).collect();
+    if bounds.len() <= 2 {
+        return vec![word];
+    }
+    let mut units = Vec::with_capacity(bounds.len());
+    let mut start = bounds[0];
+    for idx in 1..bounds.len() - 1 {
+        let prev_slice = &word[bounds[idx - 1]..bounds[idx]];
+        let next_slice = &word[bounds[idx]..bounds[idx + 1]];
+        let Some(p) = prev_slice.chars().next() else {
+            continue;
+        };
+        let Some(n) = next_slice.chars().next() else {
+            continue;
+        };
+        let break_here = !is_no_break_after(p)
+            && !is_thai_leading_vowel(p)
+            && !is_no_break_before(n)
+            && (is_cjk_breakable(p)
+                || is_cjk_breakable(n)
+                || is_thai_char(p)
+                || is_thai_char(n));
+        if break_here {
+            units.push(&word[start..bounds[idx]]);
+            start = bounds[idx];
+        }
+    }
+    if start < word.len() {
+        units.push(&word[start..]);
+    }
+    units
+}
+
+pub(super) fn min_content_text_width(
+    fonts: &mut FontSystem,
+    text: &str,
+    style: &ComputedStyle,
+) -> f32 {
+    let mut max_w = 0.0f32;
+    let nowrap = style.white_space == WhiteSpace::Nowrap;
+    for word in text.split_ascii_whitespace() {
+        if nowrap || !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
+            max_w = max_w.max(fonts.measure_style(word, style));
+        } else {
+            for unit in split_breakable_units(word) {
+                max_w = max_w.max(fonts.measure_style(unit, style));
+            }
+        }
+    }
+    max_w
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_wrappable_words(
     ctx: &mut LayoutContext<'_>,
@@ -3186,65 +3297,79 @@ fn push_wrappable_words(
         return;
     }
 
+    let allow_wrap = st.white_space != WhiteSpace::Nowrap;
     for (idx, word) in words.iter().enumerate() {
-        let lead = if idx > 0 || (starts_with_ws && !out.is_empty()) {
+        let word_lead = if idx > 0 || (starts_with_ws && !out.is_empty()) {
             sp_w
         } else {
             0.0
         };
-        let w = ctx.fonts.measure_style(word, &st);
+        let units = if allow_wrap {
+            split_breakable_units(word)
+        } else {
+            vec![*word]
+        };
 
-        // Break super-long unbroken tokens (like 150-char URLs) if wider than container
-        if w > max_line_w && max_line_w > st.font_size * 3.0 && st.white_space != WhiteSpace::Nowrap {
-            let mut chunk = String::new();
-            let mut first_chunk = true;
-            for ch in word.chars() {
-                chunk.push(ch);
-                let cw = ctx.fonts.measure_style(&chunk, &st);
-                if cw > max_line_w * 0.92 && chunk.chars().count() > 1 {
-                    let last = chunk.pop().unwrap();
-                    let w_fit = ctx.fonts.measure_style(&chunk, &st);
+        for (u_idx, unit) in units.into_iter().enumerate() {
+            let lead = if u_idx == 0 { word_lead } else { 0.0 };
+            let w = ctx.fonts.measure_style(unit, st);
+
+            // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
+            if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
+                let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(unit).collect();
+                let mut start = 0usize;
+                let mut first_chunk = true;
+                let mut prev = 0usize;
+                for &b in bounds.iter().skip(1) {
+                    let candidate = &unit[start..b];
+                    let cw = ctx.fonts.measure_style(candidate, st);
+                    if cw > max_line_w * 0.92 && prev > start {
+                        let fit = &unit[start..prev];
+                        let w_fit = ctx.fonts.measure_style(fit, st);
+                        out.push(InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style: st.clone(),
+                            text: fit.to_owned(),
+                            width: w_fit,
+                            ascent: asc,
+                            line_h: st.line_height,
+                            leading_space: if first_chunk { lead } else { 0.0 },
+                            inline_bg,
+                        });
+                        first_chunk = false;
+                        start = prev;
+                    }
+                    prev = b;
+                }
+                if start < unit.len() {
+                    let tail = &unit[start..];
+                    let cw = ctx.fonts.measure_style(tail, st);
                     out.push(InlineAtom::Word {
                         text_node,
                         style_node,
                         style: st.clone(),
-                        text: std::mem::take(&mut chunk),
-                        width: w_fit,
+                        text: tail.to_owned(),
+                        width: cw,
                         ascent: asc,
                         line_h: st.line_height,
                         leading_space: if first_chunk { lead } else { 0.0 },
                         inline_bg,
                     });
-                    first_chunk = false;
-                    chunk.push(last);
                 }
-            }
-            if !chunk.is_empty() {
-                let cw = ctx.fonts.measure_style(&chunk, &st);
+            } else {
                 out.push(InlineAtom::Word {
                     text_node,
                     style_node,
                     style: st.clone(),
-                    text: chunk,
-                    width: cw,
+                    text: unit.to_owned(),
+                    width: w,
                     ascent: asc,
                     line_h: st.line_height,
-                    leading_space: if first_chunk { lead } else { 0.0 },
+                    leading_space: lead,
                     inline_bg,
                 });
             }
-        } else {
-            out.push(InlineAtom::Word {
-                text_node,
-                style_node,
-                style: st.clone(),
-                text: (*word).to_owned(),
-                width: w,
-                ascent: asc,
-                line_h: st.line_height,
-                leading_space: lead,
-                inline_bg,
-            });
         }
     }
 
@@ -3514,19 +3639,19 @@ fn layout_inline_atoms(
                 let room = line.area.2 - item.x_rel - dots;
                 if room >= 0. || only {
                     if *width > room {
-                        let mut lo = 0;
-                        let mut hi = text.len();
+                        let stops: Vec<usize> =
+                            ferrum_render::text::grapheme_boundaries(text).collect();
+                        let mut lo = 0usize;
+                        let mut hi = stops.len().saturating_sub(1);
                         while lo < hi {
-                            let mut mid = lo + (hi - lo).div_ceil(2);
-                            while !text.is_char_boundary(mid) { mid += 1; }
-                            if measure(&text[..mid]) <= room {
+                            let mid = lo + (hi - lo).div_ceil(2);
+                            if measure(&text[..stops[mid]]) <= room {
                                 lo = mid;
                             } else {
                                 hi = mid - 1;
-                                while !text.is_char_boundary(hi) { hi -= 1; }
                             }
                         }
-                        text.truncate(lo);
+                        text.truncate(stops[lo]);
                     }
                     text.push('\u{2026}');
                     *width = measure(text);
@@ -3644,11 +3769,206 @@ fn layout_inline_atoms(
             }
         }
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LineDir {
+        L,
+        R,
+        Num,
+        Neutral,
+    }
+    let classify_text = |s: &str| -> LineDir {
+        let mut saw_digit = false;
+        for ch in s.chars() {
+            if ferrum_render::text::is_rtl_char(ch) {
+                return LineDir::R;
+            }
+            if ch.is_alphabetic() {
+                return LineDir::L;
+            }
+            if ch.is_ascii_digit() || matches!(ch as u32, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+                saw_digit = true;
+            }
+        }
+        if saw_digit { LineDir::Num } else { LineDir::Neutral }
+    };
+    let classify_atom = |atom: &InlineAtom| -> LineDir {
+        match atom {
+            InlineAtom::Word { text, .. } => classify_text(text),
+            InlineAtom::AtomicBox(abox) => {
+                if !abox.style.direction_rtl {
+                    // Explicit `dir="ltr"` atomic inline (e.g. `<span dir="ltr">`).
+                    if parent.style.direction_rtl {
+                        return LineDir::L;
+                    }
+                }
+                for run in &abox.text_runs {
+                    let d = classify_text(&run.text);
+                    if d != LineDir::Neutral {
+                        return d;
+                    }
+                }
+                for child in &abox.children {
+                    for run in &child.text_runs {
+                        let d = classify_text(&run.text);
+                        if d != LineDir::Neutral {
+                            return d;
+                        }
+                    }
+                }
+                LineDir::Neutral
+            }
+            _ => LineDir::Neutral,
+        }
+    };
+    let atom_width = |atom: &InlineAtom| -> f32 {
+        match atom {
+            InlineAtom::Word { width, .. } => *width,
+            InlineAtom::AtomicBox(abox) => abox.dims.margin_box().width,
+            _ => 0.0,
+        }
+    };
+
     let mut line_y = start_y;
-    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
+    let para_rtl = parent.style.direction_rtl;
+    for Line { items: mut items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
         parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
+
+        // Apply UAX #9 L2 visual reordering across inline items on the line
+        // when the block is RTL or any word on the line contains RTL characters.
+        let needs_line_bidi = items_in_line.len() > 1
+            && (para_rtl
+                || items_in_line
+                    .iter()
+                    .any(|p| matches!(&p.atom, InlineAtom::Word { text, .. } if text.chars().any(ferrum_render::text::is_rtl_char))));
+        if needs_line_bidi {
+            #[derive(Clone, Copy)]
+            enum Slot {
+                Item(usize),
+                Gap(f32),
+            }
+            let mut slots = Vec::with_capacity(items_in_line.len() * 2);
+            let mut dirs = Vec::with_capacity(items_in_line.len() * 2);
+            let mut prev_end = 0.0f32;
+            for (idx, placed) in items_in_line.iter().enumerate() {
+                let gap = (placed.x_rel - prev_end).max(0.0);
+                if gap > 0.01 {
+                    slots.push(Slot::Gap(gap));
+                    dirs.push(LineDir::Neutral);
+                }
+                slots.push(Slot::Item(idx));
+                dirs.push(classify_atom(&placed.atom));
+                prev_end = placed.x_rel + atom_width(&placed.atom);
+            }
+            let para_dir = if para_rtl { LineDir::R } else { LineDir::L };
+            // W7: numbers preceded by strong L (or start of LTR line) resolve to L.
+            let mut last_strong = para_dir;
+            for d in &mut dirs {
+                match *d {
+                    LineDir::L | LineDir::R => last_strong = *d,
+                    LineDir::Num if last_strong == LineDir::L => *d = LineDir::L,
+                    _ => {}
+                }
+            }
+            let strong_for_n1 = |d: LineDir| -> Option<LineDir> {
+                match d {
+                    LineDir::L => Some(LineDir::L),
+                    LineDir::R | LineDir::Num => Some(LineDir::R),
+                    LineDir::Neutral => None,
+                }
+            };
+            let n = dirs.len();
+            let mut i = 0;
+            while i < n {
+                if dirs[i] == LineDir::Neutral {
+                    let s = i;
+                    while i < n && dirs[i] == LineDir::Neutral {
+                        i += 1;
+                    }
+                    let prev = if s > 0 {
+                        strong_for_n1(dirs[s - 1]).unwrap_or(para_dir)
+                    } else {
+                        para_dir
+                    };
+                    let next = if i < n {
+                        strong_for_n1(dirs[i]).unwrap_or(para_dir)
+                    } else {
+                        para_dir
+                    };
+                    let resolved = if prev == next { prev } else { para_dir };
+                    for d in &mut dirs[s..i] {
+                        *d = resolved;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let mut levels: Vec<u8> = dirs
+                .into_iter()
+                .map(|d| {
+                    if para_rtl {
+                        match d {
+                            LineDir::L | LineDir::Num => 2,
+                            _ => 1,
+                        }
+                    } else {
+                        match d {
+                            LineDir::R => 1,
+                            LineDir::Num => 2,
+                            _ => 0,
+                        }
+                    }
+                })
+                .collect();
+            let max_level = levels.iter().copied().max().unwrap_or(0);
+            if max_level > 0 {
+                let min_odd = levels.iter().copied().filter(|&l| l % 2 == 1).min().unwrap_or(1);
+                let mut lvl = max_level;
+                while lvl >= min_odd {
+                    let mut j = 0;
+                    while j < n {
+                        if levels[j] >= lvl {
+                            let s = j;
+                            while j < n && levels[j] >= lvl {
+                                j += 1;
+                            }
+                            slots[s..j].reverse();
+                            levels[s..j].reverse();
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if lvl == 0 {
+                        break;
+                    }
+                    lvl -= 1;
+                }
+                let mut cursor = 0.0f32;
+                let mut new_x = vec![0.0f32; items_in_line.len()];
+                let mut order = Vec::with_capacity(items_in_line.len());
+                for slot in slots {
+                    match slot {
+                        Slot::Gap(g) => cursor += g,
+                        Slot::Item(idx) => {
+                            new_x[idx] = cursor;
+                            cursor += atom_width(&items_in_line[idx].atom);
+                            order.push(idx);
+                        }
+                    }
+                }
+                let mut old: Vec<Option<PlacedItem>> =
+                    items_in_line.into_iter().map(Some).collect();
+                let mut reordered = Vec::with_capacity(order.len());
+                for idx in order {
+                    if let Some(mut item) = old[idx].take() {
+                        item.x_rel = new_x[idx];
+                        reordered.push(item);
+                    }
+                }
+                items_in_line = reordered;
+            }
+        }
 
         for placed in items_in_line {
             let abs_x = start_x + align_offset + placed.x_rel;
@@ -4271,5 +4591,142 @@ mod overlay_and_scroll_tests {
         let dialog = tree.node_bounds[&doc.get_element_by_id("box").unwrap()];
         assert!((dialog.width - 380.0).abs() < 1.0, "dialog must shrink to min-width, got {dialog:?}");
         assert!((dialog.x - 210.0).abs() < 1.0, "dialog must be centered, got {dialog:?}");
+    }
+
+    #[test]
+    fn rtl_inline_layout_reorders_words_visually_and_keeps_ltr_runs_intact() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم</p>\
+             <p id='mix' dir='rtl'>اضغط Ctrl + D للبحث</p>",
+            "body{margin:0;width:500px;font-size:16px} p{margin:0}",
+            500.0,
+            300.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let ar_id = doc.get_element_by_id("ar").unwrap();
+        let ar_runs = runs_for(&tree.root, ar_id).expect("ar paragraph runs");
+        let w1 = ar_runs.iter().find(|r| r.text == "مرحبا").expect("first Arabic word");
+        let w2 = ar_runs.iter().find(|r| r.text == "بالعالم").expect("second Arabic word");
+        assert!(
+            w1.rect.x > w2.rect.x,
+            "first logical Arabic word must appear to the RIGHT of the second: w1={:?} w2={:?}",
+            w1.rect,
+            w2.rect
+        );
+
+        let mix_id = doc.get_element_by_id("mix").unwrap();
+        let mix_runs = runs_for(&tree.root, mix_id).expect("mixed paragraph runs");
+        let first_ar = mix_runs.iter().find(|r| r.text == "اضغط").unwrap();
+        let ctrl = mix_runs.iter().find(|r| r.text == "Ctrl").unwrap();
+        let plus = mix_runs.iter().find(|r| r.text == "+").unwrap();
+        let d_key = mix_runs.iter().find(|r| r.text == "D").unwrap();
+        let last_ar = mix_runs.iter().find(|r| r.text == "للبحث").unwrap();
+        // Visual Left-to-Right order: للبحث  Ctrl + D  اضغط
+        assert!(
+            last_ar.rect.x < ctrl.rect.x
+                && ctrl.rect.x < plus.rect.x
+                && plus.rect.x < d_key.rect.x
+                && d_key.rect.x < first_ar.rect.x,
+            "expected visual order [للبحث, Ctrl, +, D, اضغط], got xs: last={} ctrl={} plus={} d={} first={}",
+            last_ar.rect.x,
+            ctrl.rect.x,
+            plus.rect.x,
+            d_key.rect.x,
+            first_ar.rect.x
+        );
+    }
+
+    #[test]
+    fn cjk_and_thai_wrap_cleanly_without_splitting_combining_marks() {
+        // CJK sentence with kinsoku punctuation must wrap across multiple lines inside narrow box
+        // and never start a line with closing punctuation `。` or `，`.
+        let (doc, tree) = layout_for(
+            "<p id='zh'>点击地址栏左侧的图标，即可管理所有网站的数据。</p>\
+             <p id='ja'>ブックマークと履歴の設定を管理します。</p>\
+             <p id='th'>การตั้งค่าภาษาไทยและข้อมูลเว็บไซต์ทั้งหมดสำหรับการใช้งาน</p>",
+            "body{margin:0;width:120px;font-size:16px} p{margin:0;width:120px}",
+            200.0,
+            600.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        let zh_runs = runs_for(&tree.root, doc.get_element_by_id("zh").unwrap()).unwrap();
+        let zh_ys: std::collections::BTreeSet<i32> =
+            zh_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(zh_ys.len() >= 2, "Chinese paragraph must wrap onto multiple lines: {zh_ys:?}");
+        for run in zh_runs {
+            assert!(
+                !run.text.starts_with('，') && !run.text.starts_with('。'),
+                "kinsoku closing punctuation must not start a unit: {:?}",
+                run.text
+            );
+        }
+
+        let ja_runs = runs_for(&tree.root, doc.get_element_by_id("ja").unwrap()).unwrap();
+        let ja_ys: std::collections::BTreeSet<i32> =
+            ja_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(ja_ys.len() >= 2, "Japanese paragraph must wrap onto multiple lines: {ja_ys:?}");
+        for run in ja_runs {
+            assert!(
+                !run.text.starts_with('ッ') && !run.text.starts_with('ー') && !run.text.starts_with('。'),
+                "Japanese small kana / chouonpu / period must stay attached: {:?}",
+                run.text
+            );
+        }
+
+        let th_runs = runs_for(&tree.root, doc.get_element_by_id("th").unwrap()).unwrap();
+        let th_ys: std::collections::BTreeSet<i32> =
+            th_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(th_ys.len() >= 2, "Thai paragraph must wrap onto multiple lines: {th_ys:?}");
+        for run in th_runs {
+            let first = run.text.chars().next().unwrap();
+            let is_thai_mark = matches!(
+                first as u32,
+                0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0E33
+            );
+            assert!(
+                !is_thai_mark,
+                "Thai combining mark must never be split to the start of a run: {:?}",
+                run.text
+            );
+        }
+        // Leading vowel `แ` in `และ` must stay attached to its consonant cluster.
+        assert!(
+            th_runs.iter().all(|r| r.text != "แ" && r.text != "เ"),
+            "Thai leading vowels must not orphan from their base consonant"
+        );
+    }
+
+    #[test]
+    fn cjk_and_thai_min_content_width_does_not_blow_out_flex_or_table() {
+        let (doc, tree) = layout_for(
+            "<div id='flex'><div id='zh_item'>点击地址栏左侧的图标即可管理所有网站的数据</div></div>\
+             <table id='tbl'><tr><td id='th_cell'>การตั้งค่าภาษาไทยและข้อมูลเว็บไซต์ทั้งหมด</td></tr></table>",
+            "body{margin:0;width:160px;font-size:16px}\
+             #flex{display:flex;width:160px}\
+             #tbl{width:160px}",
+            160.0,
+            400.0,
+        );
+        let zh_item = tree.node_bounds[&doc.get_element_by_id("zh_item").unwrap()];
+        let th_cell = tree.node_bounds[&doc.get_element_by_id("th_cell").unwrap()];
+        assert!(
+            zh_item.width <= 161.0,
+            "Chinese flex item min-content must allow shrinking to container: {zh_item:?}"
+        );
+        assert!(
+            th_cell.width <= 161.0,
+            "Thai table cell min-content must allow wrapping inside container: {th_cell:?}"
+        );
     }
 }

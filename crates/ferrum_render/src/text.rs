@@ -1,7 +1,15 @@
 //! Cross-platform `FontSystem`: family/weight/style matching, in-memory system `.ttf` loading,
 //! multi-font Unicode glyph fallback, and fast `GlyphCache` measurement & layout.
 
+pub(crate) mod arabic;
 pub(crate) mod shape;
+
+pub use arabic::is_rtl_char;
+
+/// Unicode UAX #29 extended grapheme cluster byte boundaries (including 0 and `text.len()`).
+pub fn grapheme_boundaries(text: &str) -> impl Iterator<Item = usize> + '_ {
+    ferrum_net::unicode::breaks::grapheme_boundaries(text)
+}
 
 /// Pair scalar offsets used by glyph runs with UTF-8 offsets used by the
 /// document. Caret hit testing and soft wraps share the same boundaries.
@@ -202,8 +210,6 @@ pub struct FontSystem {
     slot_map: FxMap<FontKey, Option<u16>>,
     named_slot_map: FxMap<(&'static str, bool, bool), Option<u16>>,
     custom_fonts: HashMap<String, Vec<WebFace>>,
-    symbol_slot: Option<Option<u16>>,
-    cjk_slot: Option<Option<u16>>,
 }
 
 impl Default for FontSystem {
@@ -220,8 +226,6 @@ impl FontSystem {
             slot_map: FxMap::default(),
             named_slot_map: FxMap::default(),
             custom_fonts: HashMap::new(),
-            symbol_slot: None,
-            cjk_slot: None,
         }
     }
 
@@ -312,6 +316,21 @@ impl FontSystem {
             "calibri" => Some("Calibri"),
             "consolas" | "menlo" | "monaco" | "sf mono" | "fira code" => Some("Consolas"),
             "courier" | "courier new" => Some("Courier New"),
+            "leelawadee ui" => Some("Leelawadee UI"),
+            "malgun gothic" => Some("Malgun Gothic"),
+            "yu gothic ui" => Some("Yu Gothic UI"),
+            "yu gothic" => Some("Yu Gothic"),
+            "microsoft yahei" => Some("Microsoft YaHei"),
+            "microsoft yahei ui" => Some("Microsoft YaHei UI"),
+            "microsoft jhenghei" => Some("Microsoft JhengHei"),
+            "microsoft jhenghei ui" => Some("Microsoft JhengHei UI"),
+            "simsun" => Some("SimSun"),
+            "ms gothic" => Some("MS Gothic"),
+            "meiryo" => Some("Meiryo"),
+            "sylfaen" => Some("Sylfaen"),
+            "microsoft sans serif" => Some("Microsoft Sans Serif"),
+            "segoe ui symbol" => Some("Segoe UI Symbol"),
+            "arial unicode ms" => Some("Arial Unicode MS"),
             _ => None,
         }
     }
@@ -322,7 +341,8 @@ impl FontSystem {
             return cached;
         }
         let mut loaded = None;
-        if let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic)
+        if self.store.fonts.len() < 512
+            && let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic)
             && let Ok(ttf) = TrueTypeFont::from_bytes(bytes)
         {
             let slot = self.store.fonts.len() as u16;
@@ -331,6 +351,35 @@ impl FontSystem {
         }
         self.named_slot_map.insert(key, loaded);
         loaded
+    }
+
+    fn named_slot_with_glyph(
+        &mut self,
+        face: &'static str,
+        bold: bool,
+        italic: bool,
+        ch: char,
+    ) -> Option<u16> {
+        if let Some(slot) = self.load_named_slot(face, bold, italic)
+            && self.store.fonts[slot as usize].glyph_index(ch) != 0
+        {
+            return Some(slot);
+        }
+        // Upright fallback: Windows italic faces (e.g. Segoe UI Italic, Arial Italic)
+        // omit Arabic and other scripts that exist in the upright face.
+        if italic
+            && let Some(slot) = self.load_named_slot(face, bold, false)
+            && self.store.fonts[slot as usize].glyph_index(ch) != 0
+        {
+            return Some(slot);
+        }
+        if bold
+            && let Some(slot) = self.load_named_slot(face, false, false)
+            && self.store.fonts[slot as usize].glyph_index(ch) != 0
+        {
+            return Some(slot);
+        }
+        None
     }
 
     fn resolve_slot(
@@ -377,9 +426,11 @@ impl FontSystem {
                 continue;
             }
             if let Some(sys_face) = Self::map_known_system_face(&clean) {
-                if let Some(slot) = self.load_named_slot(sys_face, bold, italic)
-                    && ch.is_none_or(|ch| self.store.fonts[slot as usize].glyph_index(ch) != 0)
-                {
+                let slot = match ch {
+                    Some(c) => self.named_slot_with_glyph(sys_face, bold, italic, c),
+                    None => self.load_named_slot(sys_face, bold, italic),
+                };
+                if let Some(slot) = slot {
                     return Some((slot, 0, false));
                 }
             }
@@ -406,10 +457,30 @@ impl FontSystem {
             italic,
         };
         if let Some(&cached) = self.slot_map.get(&key) {
+            if let Some(slot) = cached
+                && ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
+            {
+                return Some((slot, 0, false));
+            }
+            // If generic italic/bold missed `ch`, retry upright/regular generic before script fallback.
+            if let Some(c) = ch
+                && (italic || bold)
+            {
+                let candidates: &[&'static str] = match generic {
+                    GenericFamily::SansSerif => &["Arial", "Segoe UI", "Tahoma"],
+                    GenericFamily::Serif => &["Times New Roman", "Georgia"],
+                    GenericFamily::Monospace => &["Consolas", "Courier New"],
+                };
+                for &face in candidates {
+                    if let Some(slot) = self.named_slot_with_glyph(face, bold, false, c) {
+                        return Some((slot, 0, false));
+                    }
+                }
+            }
             return cached.map(|slot| (slot, 0, false));
         }
 
-        let candidates: &[&str] = match generic {
+        let candidates: &[&'static str] = match generic {
             // Chrome on Windows resolves generic `sans-serif` to Arial.
             GenericFamily::SansSerif => &["Arial", "Segoe UI", "Tahoma"],
             GenericFamily::Serif => &["Times New Roman", "Georgia"],
@@ -418,61 +489,126 @@ impl FontSystem {
 
         let mut loaded_slot = None;
         for &face in candidates {
-            if let Some(bytes) = SystemFonts::load_font_ttf(face, bold, italic) {
-                if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let slot = self.store.fonts.len() as u16;
-                    self.store.fonts.push(ttf);
-                    loaded_slot = Some(slot);
-                    break;
-                }
+            if let Some(slot) = self.load_named_slot(face, bold, italic) {
+                loaded_slot = Some(slot);
+                break;
             }
         }
         self.slot_map.insert(key, loaded_slot);
+        if let Some(slot) = loaded_slot
+            && ch.is_none_or(|c| self.store.fonts[slot as usize].glyph_index(c) != 0)
+        {
+            return Some((slot, 0, false));
+        }
+        if let Some(c) = ch
+            && (italic || bold)
+        {
+            for &face in candidates {
+                if let Some(slot) = self.named_slot_with_glyph(face, bold, false, c) {
+                    return Some((slot, 0, false));
+                }
+            }
+        }
         loaded_slot.map(|slot| (slot, 0, false))
     }
 
-    fn resolve_symbol_slot(&mut self) -> Option<u16> {
-        if let Some(cached) = self.symbol_slot {
-            return cached;
-        }
-        let mut slot = None;
-        for face in ["Segoe UI Symbol", "Arial Unicode MS", "Segoe UI"] {
-            if let Some(bytes) = SystemFonts::load_font_ttf(face, false, false) {
-                if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let s = self.store.fonts.len() as u16;
-                    self.store.fonts.push(ttf);
-                    slot = Some(s);
-                    break;
-                }
+    fn script_fallback_faces(ch: char) -> (&'static [&'static str], bool) {
+        const GENERAL: &[&str] = &[
+            "Segoe UI",
+            "Tahoma",
+            "Arial",
+            "Segoe UI Symbol",
+            "Arial Unicode MS",
+        ];
+        match ch as u32 {
+            // Thai
+            0x0E00..=0x0E7F => (
+                &["Leelawadee UI", "Tahoma", "Microsoft Sans Serif", "Arial Unicode MS"],
+                true,
+            ),
+            // Korean Hangul + Jamo
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => {
+                (&["Malgun Gothic", "Arial Unicode MS"], true)
             }
+            // Japanese Hiragana / Katakana / Halfwidth Kana
+            0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F => (
+                &[
+                    "Yu Gothic UI",
+                    "Yu Gothic",
+                    "Microsoft YaHei",
+                    "MS Gothic",
+                    "Arial Unicode MS",
+                ],
+                true,
+            ),
+            // CJK Unified Ideographs, CJK Punctuation, Fullwidth Forms
+            0x2E80..=0x303F
+            | 0x3100..=0x312F
+            | 0x3190..=0x31EF
+            | 0x3200..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FFFF => (
+                &[
+                    "Microsoft YaHei",
+                    "Microsoft JhengHei",
+                    "Yu Gothic UI",
+                    "SimSun",
+                    "Malgun Gothic",
+                    "Arial Unicode MS",
+                ],
+                true,
+            ),
+            // Arabic & Presentation Forms
+            0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF => (
+                &["Segoe UI", "Tahoma", "Arial", "Microsoft Sans Serif"],
+                true,
+            ),
+            // Georgian (Mkhedruli, Mtavruli, Supplement)
+            0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => {
+                (&["Segoe UI", "Sylfaen", "Microsoft Sans Serif"], true)
+            }
+            _ => (GENERAL, false),
         }
-        self.symbol_slot = Some(slot);
-        slot
     }
 
-    fn resolve_cjk_slot(&mut self) -> Option<u16> {
-        if let Some(cached) = self.cjk_slot {
-            return cached;
-        }
-        let mut slot = None;
-        for face in [
-            "Microsoft YaHei",
-            "SimSun",
-            "Yu Gothic",
-            "Malgun Gothic",
-            "Meiryo",
-        ] {
-            if let Some(bytes) = SystemFonts::load_font_ttf(face, false, false) {
-                if let Ok(ttf) = TrueTypeFont::from_bytes(bytes) {
-                    let s = self.store.fonts.len() as u16;
-                    self.store.fonts.push(ttf);
-                    slot = Some(s);
-                    break;
+    /// Lazily searches script-appropriate system fallback fonts (preserving bold
+    /// weight where available) and returns `(slot, gid)` for the first face that
+    /// actually defines a non-zero glyph for `ch`.
+    pub(super) fn resolve_script_fallback(&mut self, ch: char, weight: u16) -> Option<(u16, u16)> {
+        const GENERAL: &[&str] = &[
+            "Segoe UI",
+            "Tahoma",
+            "Arial",
+            "Segoe UI Symbol",
+            "Arial Unicode MS",
+        ];
+        let (faces, allow_bold) = Self::script_fallback_faces(ch);
+        let want_bold = allow_bold && weight >= 600;
+        for &face in faces {
+            if let Some(slot) = self.named_slot_with_glyph(face, want_bold, false, ch) {
+                let gid = self.store.fonts[slot as usize].glyph_index(ch);
+                if gid != 0 {
+                    return Some((slot, gid));
                 }
             }
         }
-        self.cjk_slot = Some(slot);
-        slot
+        if !std::ptr::eq(faces.as_ptr(), GENERAL.as_ptr()) {
+            for &face in GENERAL {
+                if let Some(slot) = self.named_slot_with_glyph(face, false, false, ch) {
+                    let gid = self.store.fonts[slot as usize].glyph_index(ch);
+                    if gid != 0 {
+                        return Some((slot, gid));
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Cached primary slot lookup (`ch == None`) avoiding per-call family string
