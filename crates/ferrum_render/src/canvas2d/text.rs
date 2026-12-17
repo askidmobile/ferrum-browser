@@ -101,6 +101,7 @@ impl Canvas2dContext {
             italic: self.state.font_italic,
             spacing: 0.,
             features: Default::default(),
+            rtl: None,
         };
         let width = fonts.measure_run_width(text, run);
         if width < 0. || !width.is_finite() {

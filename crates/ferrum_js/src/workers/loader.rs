@@ -20,6 +20,7 @@ pub(super) struct Init {
     pub databases: crate::indexed::broker::Profile,
     pub database_partition: Option<String>,
     pub isolated: bool,
+    pub languages: Vec<String>,
     pub source: String,
     failure: Option<String>,
 }
@@ -132,6 +133,7 @@ impl Init {
                 .clone()
                 .unwrap_or_else(|| rt.base_url.origin()),
             isolated: rt.workers.isolated,
+            languages: rt.languages.clone(),
             source: text,
             failure,
         })

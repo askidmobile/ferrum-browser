@@ -3,6 +3,7 @@
 
 mod start;
 mod library;
+use crate::i18n::{Language, format_download_size};
 use crate::storage::BrowserStorage;
 use ferrum_net::{base64, HttpClient};
 
@@ -13,31 +14,52 @@ pub fn generate_internal_page(
     http: &HttpClient,
     dark_mode: bool,
 ) -> (String, String) {
+    let lang = storage.settings.language;
+    let s = lang.strings();
     let page = path.trim().to_ascii_lowercase();
     match page.as_str() {
-        "webgl" => (String::from("WebGL 3D Shader Studio — Ferrum"), page_webgl(dark_mode)),
-        "wasm" => (String::from("WebAssembly Binary VM Lab — Ferrum"), page_wasm(dark_mode)),
-        "demo" => (String::from("HTML5 / CSS3 / ES6+ JS Showcase — Ferrum"), page_demo(dark_mode)),
+        "webgl" => (
+            format!("{} — Ferrum", s.webgl_title),
+            page_webgl(dark_mode, lang),
+        ),
+        "wasm" => (
+            format!("{} — Ferrum", s.wasm_title),
+            page_wasm(dark_mode, lang),
+        ),
+        "demo" => (
+            format!("{} — Ferrum", s.demo_title),
+            page_demo(dark_mode, lang),
+        ),
         "bookmarks" | "history" | "downloads" | "cache" | "settings" => {
             library::view(&page, storage, http, dark_mode)
         }
         "invalid-url" => (
-            "Проверьте адрес — Ferrum".into(),
-            format!(r#"<!doctype html><html lang="ru"><meta charset="utf-8">
-                <title>Проверьте адрес</title><style>{}
+            format!("{} — Ferrum", s.invalid_url_title),
+            format!(
+                r#"<!doctype html><html lang="{lang_code}" dir="{dir}"><meta charset="utf-8">
+                <title>{title}</title><style>{vars}
                 body {{ margin: 12% auto; padding: 32px; max-width: 560px; background: var(--bg);
                         color: var(--text); font: 16px/1.6 var(--font-ui); }}
                 h1 {{ font: 700 36px/44px var(--font-heading); }}
                 a {{ color: var(--link) }}</style>
-                <h1>Проверьте адрес</h1>
-                <p>Адрес может содержать код, недопустимые символы, логин или пароль.
-                Исправьте его в адресной строке. Ferrum не отправил введённый текст в поисковую систему.</p>
-                <a href="about:home">На главную</a></html>"#, theme_vars(dark_mode))
+                <h1>{title}</h1>
+                <p>{desc}</p>
+                <a href="about:home">{home}</a></html>"#,
+                lang_code = lang.code(),
+                dir = lang.dir(),
+                title = escape_html(s.invalid_url_title),
+                vars = theme_vars(dark_mode),
+                desc = escape_html(s.invalid_url_desc),
+                home = escape_html(s.nav_home),
+            ),
         ),
         "blank" => (String::from("about:blank"), String::from("<html><body></body></html>")),
         _ => {
             let _ = url_str;
-            (String::from("Новая вкладка — Ferrum Browser"), start::home(storage, dark_mode))
+            (
+                format!("{} — Ferrum Browser", s.new_tab),
+                start::home(storage, dark_mode),
+            )
         }
     }
 }
@@ -98,13 +120,15 @@ fn theme_vars(dark: bool) -> &'static str {
     }
 }
 
-fn page_webgl(dark: bool) -> String {
+fn page_webgl(dark: bool, lang: Language) -> String {
     let vars = theme_vars(dark);
+    let s = lang.strings();
+    let arrow = if lang.is_rtl() { "→" } else { "←" };
     let tpl = r##"<!DOCTYPE html>
-<html>
+<html lang="__LANG__" dir="__DIR__">
 <head>
 <meta charset="utf-8">
-<title>WebGL 3D Shader Studio — Ferrum</title>
+<title>__TITLE__ — Ferrum</title>
 <style>
 __VARS__
 * { box-sizing: border-box; }
@@ -156,6 +180,10 @@ body {
     color: var(--ok);
     padding: 7px 10px;
 }
+[dir="rtl"] .stats {
+    margin-left: 0;
+    margin-right: auto;
+}
 .stage {
     text-align: center;
 }
@@ -174,22 +202,22 @@ canvas {
 <body>
 <div class="wrap">
     <div class="topbar">
-        <h2 style="margin:0;">WebGL 3D Programmable GLSL Studio</h2>
-        <a href="about:home">← На главную</a>
+        <h2 style="margin:0;">__HEADING__</h2>
+        <a href="about:home">__ARROW__ __HOME__</a>
     </div>
     <div class="panel">
         <div class="controls">
-            <button class="btn btn-primary" id="btnCube">3D Куб (Phong GLSL)</button>
-            <button class="btn" id="btnCrystal">3D Кристалл</button>
-            <button class="btn" id="btnWave">GLSL Фрагментный Шейдер</button>
-            <button class="btn" id="btnWire">Режим: Грани</button>
-            <button class="btn" id="btnPause">Пауза / Старт</button>
-            <span class="stats" id="fpsBox">WebGL 2.0 Ready</span>
+            <button class="btn btn-primary" id="btnCube">__BTN_CUBE__</button>
+            <button class="btn" id="btnCrystal">__BTN_CRYSTAL__</button>
+            <button class="btn" id="btnWave">__BTN_WAVE__</button>
+            <button class="btn" id="btnWire" data-solid="__MODE_SOLID__" data-wire="__MODE_WIRE__">__MODE_SOLID__</button>
+            <button class="btn" id="btnPause">__BTN_PAUSE__</button>
+            <span class="stats" id="fpsBox" dir="ltr">__READY__</span>
         </div>
         <div class="stage">
             <canvas id="glCanvas" width="460" height="300"></canvas>
         </div>
-        <div class="hint">Зажмите левую кнопку мыши на холсте для вращения 3D-камеры в реальном времени. Весь конвейер GLSL + Z-Buffer работает на чистом Rust!</div>
+        <div class="hint">__HINT__</div>
     </div>
 </div>
 
@@ -387,7 +415,7 @@ document.getElementById('btnCrystal').onclick = () => { mode = 1; };
 document.getElementById('btnWave').onclick = () => { mode = 2; };
 document.getElementById('btnWire').onclick = (e) => {
     wireframe = !wireframe;
-    e.target.textContent = wireframe ? 'Режим: Каркас' : 'Режим: Грани';
+    e.target.textContent = e.target.getAttribute(wireframe ? 'data-wire' : 'data-solid');
 };
 document.getElementById('btnPause').onclick = () => { paused = !paused; };
 
@@ -455,17 +483,38 @@ renderFrame(performance.now());
 </script>
 </body>
 </html>"##;
-    tpl.replace("__VARS__", vars)
+    crate::i18n::fmt_many(
+        tpl,
+        &[
+            ("__LANG__", lang.code()),
+            ("__DIR__", lang.dir()),
+            ("__VARS__", vars),
+            ("__TITLE__", &escape_html(s.webgl_title)),
+            ("__HEADING__", &escape_html(s.webgl_heading)),
+            ("__ARROW__", arrow),
+            ("__HOME__", &escape_html(s.nav_home)),
+            ("__BTN_CUBE__", &escape_html(s.webgl_btn_cube)),
+            ("__BTN_CRYSTAL__", &escape_html(s.webgl_btn_crystal)),
+            ("__BTN_WAVE__", &escape_html(s.webgl_btn_wave)),
+            ("__MODE_SOLID__", &escape_html(s.webgl_mode_solid)),
+            ("__MODE_WIRE__", &escape_html(s.webgl_mode_wireframe)),
+            ("__BTN_PAUSE__", &escape_html(s.webgl_btn_pause)),
+            ("__READY__", &escape_html(s.webgl_ready)),
+            ("__HINT__", &escape_html(s.webgl_hint)),
+        ],
+    )
 }
 
-fn page_wasm(dark: bool) -> String {
+fn page_wasm(dark: bool, lang: Language) -> String {
     let vars = theme_vars(dark);
+    let s = lang.strings();
+    let arrow = if lang.is_rtl() { "→" } else { "←" };
     let wasm_b64 = build_mandelbrot_wasm_base64();
     let tpl = r##"<!DOCTYPE html>
-<html>
+<html lang="__LANG__" dir="__DIR__">
 <head>
 <meta charset="utf-8">
-<title>WebAssembly Binary VM Lab — Ferrum</title>
+<title>__TITLE__ — Ferrum</title>
 <style>
 __VARS__
 * { box-sizing: border-box; }
@@ -524,22 +573,22 @@ canvas {
 <body>
 <div class="wrap">
     <div class="topbar">
-        <h2 style="margin:0;">WebAssembly 1.0 Binary Execution Lab</h2>
-        <a href="about:home">← На главную</a>
+        <h2 style="margin:0;">__HEADING__</h2>
+        <a href="about:home">__ARROW__ __HOME__</a>
     </div>
     <div class="panel">
         <div class="controls">
-            <button class="btn btn-primary" id="btnZoomIn">Приблизить (×1.8)</button>
-            <button class="btn" id="btnZoomOut">Отдалить</button>
-            <button class="btn" id="btnSeahorse">Долина Морских Коньков</button>
-            <button class="btn" id="btnPalette">Сменить палитру</button>
-            <button class="btn" id="btnReset">Сброс</button>
-            <button class="btn" id="btnFib">Тест Wasm fib(20)</button>
+            <button class="btn btn-primary" id="btnZoomIn">__BTN_ZOOM_IN__</button>
+            <button class="btn" id="btnZoomOut">__BTN_ZOOM_OUT__</button>
+            <button class="btn" id="btnSeahorse">__BTN_SEAHORSE__</button>
+            <button class="btn" id="btnPalette">__BTN_PALETTE__</button>
+            <button class="btn" id="btnReset">__BTN_RESET__</button>
+            <button class="btn" id="btnFib">__BTN_FIB__</button>
         </div>
         <div style="text-align:center;">
             <canvas id="wasmCanvas" width="320" height="210"></canvas>
         </div>
-        <div class="metrics" id="wasmMetrics">Загрузка бинарного модуля WebAssembly...</div>
+        <div class="metrics" id="wasmMetrics" data-fractal="__FMT_FRACTAL__" data-fib="__FMT_FIB__">__LOADING__</div>
     </div>
 </div>
 
@@ -570,8 +619,12 @@ function renderWasmFractal() {
     imgData.data.set(rgbaView);
     ctx.putImageData(imgData, 0, 0);
 
-    metricsEl.textContent =
-        `Wasm VM OK | Размер: ${w}x${h} | Итераций f64 в Wasm: ${totalIters} | Время Wasm: ${dt} мс | Центр: (${cx.toFixed(4)}, ${cy.toFixed(4)})`;
+    metricsEl.textContent = (metricsEl.getAttribute('data-fractal') || '')
+        .replace('{size}', `${w}x${h}`)
+        .replace('{iters}', `${totalIters}`)
+        .replace('{dt}', `${dt}`)
+        .replace('{cx}', cx.toFixed(4))
+        .replace('{cy}', cy.toFixed(4));
 }
 
 canvas.addEventListener('click', (e) => {
@@ -600,7 +653,9 @@ document.getElementById('btnFib').onclick = () => {
     const t0 = performance.now();
     const res = wasmExports.fib(20);
     const dt = (performance.now() - t0).toFixed(2);
-    metricsEl.textContent = `Рекурсивный вызов Wasm fib(20) = ${res} (выполнено за ${dt} мс)`;
+    metricsEl.textContent = (metricsEl.getAttribute('data-fib') || '')
+        .replace('{res}', `${res}`)
+        .replace('{dt}', `${dt}`);
 };
 
 async function boot() {
@@ -612,17 +667,39 @@ boot();
 </script>
 </body>
 </html>"##;
-    tpl.replace("__VARS__", vars)
-        .replace("__WASM_B64__", &wasm_b64)
+    crate::i18n::fmt_many(
+        tpl,
+        &[
+            ("__LANG__", lang.code()),
+            ("__DIR__", lang.dir()),
+            ("__VARS__", vars),
+            ("__WASM_B64__", &wasm_b64),
+            ("__TITLE__", &escape_html(s.wasm_title)),
+            ("__HEADING__", &escape_html(s.wasm_heading)),
+            ("__ARROW__", arrow),
+            ("__HOME__", &escape_html(s.nav_home)),
+            ("__BTN_ZOOM_IN__", &escape_html(s.wasm_btn_zoom_in)),
+            ("__BTN_ZOOM_OUT__", &escape_html(s.wasm_btn_zoom_out)),
+            ("__BTN_SEAHORSE__", &escape_html(s.wasm_btn_seahorse)),
+            ("__BTN_PALETTE__", &escape_html(s.wasm_btn_palette)),
+            ("__BTN_RESET__", &escape_html(s.wasm_btn_reset)),
+            ("__BTN_FIB__", &escape_html(s.wasm_btn_fib)),
+            ("__LOADING__", &escape_html(s.wasm_loading)),
+            ("__FMT_FRACTAL__", &escape_html(s.wasm_metrics_fractal)),
+            ("__FMT_FIB__", &escape_html(s.wasm_metrics_fib)),
+        ],
+    )
 }
 
-fn page_demo(dark: bool) -> String {
+fn page_demo(dark: bool, lang: Language) -> String {
     let vars = theme_vars(dark);
+    let s = lang.strings();
+    let arrow = if lang.is_rtl() { "→" } else { "←" };
     let tpl = r##"<!DOCTYPE html>
-<html>
+<html lang="__LANG__" dir="__DIR__">
 <head>
 <meta charset="utf-8">
-<title>HTML5 / CSS3 / ES6+ JS Showcase — Ferrum</title>
+<title>__TITLE__ — Ferrum</title>
 <style>
 __VARS__
 * { box-sizing: border-box; }
@@ -682,33 +759,36 @@ th, td {
     text-align: left;
     font-size: 13px;
 }
+[dir="rtl"] th, [dir="rtl"] td {
+    text-align: right;
+}
 th { background-color: var(--surface-2); }
 </style>
 </head>
 <body>
 <div class="wrap">
     <div class="topbar">
-        <h2 style="margin:0;">Демонстрация веб-платформы Ferrum</h2>
-        <a href="about:home">← На главную</a>
+        <h2 style="margin:0;">__HEADING__</h2>
+        <a href="about:home">__ARROW__ __HOME__</a>
     </div>
 
     <div class="grid">
         <div class="card">
-            <h3>1. Живое приложение ES6+ JS &amp; DOM</h3>
+            <h3>__CARD_JS__</h3>
             <div class="todo-row">
-                <input class="todo-input" id="taskInput" type="text" placeholder="Новая задача...">
-                <button class="btn" id="addBtn">Добавить</button>
+                <input class="todo-input" id="taskInput" type="text" placeholder="__TASK_PH__">
+                <button class="btn" id="addBtn">__ADD_BTN__</button>
             </div>
             <ul id="taskList">
-                <li>Собственный парсер HTML5 и CSS3</li>
-                <li>Рендерер шрифтов TrueType (Кириллица + Латиница)</li>
-                <li>Движок ES6+ JS, WebGL 2.0 и WebAssembly</li>
+                <li>__TASK_1__</li>
+                <li>__TASK_2__</li>
+                <li>__TASK_3__</li>
             </ul>
         </div>
 
         <div class="card">
-            <h3>2. Векторная графика Inline SVG</h3>
-            <p style="color:var(--muted); font-size:13px;">Отрисовано нашим векторным растеризатором SVG:</p>
+            <h3>__CARD_SVG__</h3>
+            <p style="color:var(--muted); font-size:13px;">__SVG_DESC__</p>
             <svg width="260" height="110" viewBox="0 0 260 110">
                 <rect x="4" y="4" width="252" height="102" fill="#1e293b" stroke="#3b82f6" stroke-width="2" />
                 <circle cx="55" cy="55" r="32" fill="#3b82f6" />
@@ -718,23 +798,23 @@ th { background-color: var(--surface-2); }
         </div>
 
         <div class="card">
-            <h3>3. Подсистемы движка (HTML Table)</h3>
+            <h3>__CARD_TABLE__</h3>
             <table>
                 <thead>
-                    <tr><th>Крейт</th><th>Назначение</th><th>Статус</th></tr>
+                    <tr><th>__COL_CRATE__</th><th>__COL_PURPOSE__</th><th>__COL_STATUS__</th></tr>
                 </thead>
                 <tbody>
-                    <tr><td><code>ferrum_platform</code></td><td>Win32 x64, Schannel TLS, GDI TTF</td><td>OK</td></tr>
-                    <tr><td><code>ferrum_render</code></td><td>2D SDF, TrueType, Canvas 2D</td><td>OK</td></tr>
-                    <tr><td><code>ferrum_webgl</code></td><td>Компилятор GLSL ES, 3D Z-Buffer</td><td>OK</td></tr>
-                    <tr><td><code>ferrum_wasm</code></td><td>Декодер и стек-ВМ WebAssembly 1.0</td><td>OK</td></tr>
+                    <tr><td><code dir="ltr">ferrum_platform</code></td><td>__ROW_PLATFORM__</td><td>OK</td></tr>
+                    <tr><td><code dir="ltr">ferrum_render</code></td><td>__ROW_RENDER__</td><td>OK</td></tr>
+                    <tr><td><code dir="ltr">ferrum_webgl</code></td><td>__ROW_WEBGL__</td><td>OK</td></tr>
+                    <tr><td><code dir="ltr">ferrum_wasm</code></td><td>__ROW_WASM__</td><td>OK</td></tr>
                 </tbody>
             </table>
         </div>
 
         <div class="card">
-            <h3>4. Интерактивный Canvas 2D</h3>
-            <canvas id="c2d" width="360" height="140"></canvas>
+            <h3>__CARD_CANVAS__</h3>
+            <canvas id="c2d" width="360" height="140" data-label="__CANVAS_LABEL__"></canvas>
         </div>
     </div>
 </div>
@@ -770,15 +850,50 @@ ctx.stroke();
 
 ctx.fillStyle = '#ffffff';
 ctx.font = 'bold 16px Segoe UI';
-ctx.fillText('HTML5 Canvas 2D Context — Pure Rust', 18, 30);
+ctx.fillText(c.getAttribute('data-label') || '', 18, 30);
 </script>
 </body>
 </html>"##;
-    tpl.replace("__VARS__", vars)
+    crate::i18n::fmt_many(
+        tpl,
+        &[
+            ("__LANG__", lang.code()),
+            ("__DIR__", lang.dir()),
+            ("__VARS__", vars),
+            ("__TITLE__", &escape_html(s.demo_title)),
+            ("__HEADING__", &escape_html(s.demo_heading)),
+            ("__ARROW__", arrow),
+            ("__HOME__", &escape_html(s.nav_home)),
+            ("__CARD_JS__", &escape_html(s.demo_card_js)),
+            ("__TASK_PH__", &escape_html(s.demo_task_placeholder)),
+            ("__ADD_BTN__", &escape_html(s.demo_add_btn)),
+            ("__TASK_1__", &escape_html(s.demo_task_1)),
+            ("__TASK_2__", &escape_html(s.demo_task_2)),
+            ("__TASK_3__", &escape_html(s.demo_task_3)),
+            ("__CARD_SVG__", &escape_html(s.demo_card_svg)),
+            ("__SVG_DESC__", &escape_html(s.demo_svg_desc)),
+            ("__CARD_TABLE__", &escape_html(s.demo_card_table)),
+            ("__COL_CRATE__", &escape_html(s.demo_col_crate)),
+            ("__COL_PURPOSE__", &escape_html(s.demo_col_purpose)),
+            ("__COL_STATUS__", &escape_html(s.demo_col_status)),
+            ("__ROW_PLATFORM__", &escape_html(s.demo_row_platform)),
+            ("__ROW_RENDER__", &escape_html(s.demo_row_render)),
+            ("__ROW_WEBGL__", &escape_html(s.demo_row_webgl)),
+            ("__ROW_WASM__", &escape_html(s.demo_row_wasm)),
+            ("__CARD_CANVAS__", &escape_html(s.demo_card_canvas)),
+            ("__CANVAS_LABEL__", &escape_html(s.demo_canvas_label)),
+        ],
+    )
 }
 
-pub fn generate_view_source_page(target_url: &str, raw_html: &str, dark: bool) -> String {
+pub fn generate_view_source_page(
+    target_url: &str,
+    raw_html: &str,
+    dark: bool,
+    lang: Language,
+) -> String {
     let vars = theme_vars(dark);
+    let s = lang.strings();
     let mut lines_html = String::with_capacity(raw_html.len() * 2);
     for (idx, line) in raw_html.lines().enumerate() {
         lines_html.push_str(&format!(
@@ -789,49 +904,141 @@ pub fn generate_view_source_page(target_url: &str, raw_html: &str, dark: bool) -
     }
     format!(
         r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>view-source:{url}</title>
+<html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8"><title>view-source:{url}</title>
 <style>
 {vars}
 body {{ margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:var(--font-mono); font-size:13px; }}
-.hdr {{ padding:10px 14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); margin-bottom:12px; }}
-.code {{ padding:14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); white-space:pre-wrap; }}
+.hdr {{ padding:10px 14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); margin-bottom:12px; font-family:var(--font-ui); }}
+.code {{ padding:14px; border-radius:8px; background:var(--surface); border:1px solid var(--border); white-space:pre-wrap; text-align:left; }}
 .ln {{ color:var(--muted); margin-right:12px; }}
 </style></head>
 <body>
-    <div class="hdr">Исходный HTML-код: <b>{url}</b></div>
-    <div class="code">{lines_html}</div>
+    <div class="hdr">{label} <b dir="ltr">{url}</b></div>
+    <div class="code" dir="ltr">{lines_html}</div>
 </body></html>"##,
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        label = escape_html(s.view_source_label),
         url = escape_html(target_url)
     )
 }
 
-pub fn generate_error_page(url: &str, error_msg: &str, dark: bool) -> String {
+pub fn generate_error_page(url: &str, error_msg: &str, dark: bool, lang: Language) -> String {
     let vars = theme_vars(dark);
+    let s = lang.strings();
     let retry = crate::storage::links::destination(url)
-        .map(|u|format!(r#"<a class="btn" href="{}">Повторить попытку</a>"#,escape_html(&u.to_string())))
+        .map(|u| {
+            format!(
+                r#"<a class="btn" href="{}">{}</a>"#,
+                escape_html(&u.to_string()),
+                escape_html(s.error_page_retry)
+            )
+        })
         .unwrap_or_default();
     format!(
         r##"<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Ошибка загрузки страницы</title>
+<html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8"><title>{title}</title>
 <style>
 {vars}
 body {{ margin:0; padding:48px 24px; background:var(--bg); color:var(--text); font-family:var(--font-ui); }}
 .card {{ max-width:620px; margin:0 auto; padding:28px; border-radius:16px; background:var(--surface); border:1px solid var(--border); }}
-.err {{ padding:12px; border-radius:8px; background:var(--surface-2); font-family:var(--font-mono); font-size:13px; color:var(--danger); margin:14px 0; }}
+.err {{ padding:12px; border-radius:8px; background:var(--surface-2); font-family:var(--font-mono); font-size:13px; color:var(--danger); margin:14px 0; text-align:left; }}
 .btn {{ display:inline-block; padding:8px 18px; border-radius:8px; background:var(--primary); color:var(--on-primary); text-decoration:none; font-weight:600; margin-right:10px; }}
+[dir="rtl"] .btn {{ margin-right:0; margin-left:10px; }}
 </style></head>
 <body>
     <div class="card">
-        <h2 style="margin-top:0;">Не удалось открыть страницу</h2>
-        <p>Проверьте адрес и попробуйте снова.</p>
-        <p>Адрес: <b>{u}</b></p>
-        <div class="err">{e}</div>
+        <h2 style="margin-top:0;">{heading}</h2>
+        <p>{desc}</p>
+        <p>{addr_label} <b dir="ltr">{u}</b></p>
+        <div class="err" dir="ltr">{e}</div>
         {retry}
-        <a href="about:home" style="color:var(--link);">На главную</a>
+        <a href="about:home" style="color:var(--link);">{home}</a>
     </div>
 </body></html>"##,
-        u = escape_html(&crate::storage::links::display_address(url)),
-        e = escape_html(&crate::storage::links::text(error_msg,1024)),
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        title = escape_html(s.error_page_title),
+        heading = escape_html(s.error_page_heading),
+        desc = escape_html(s.error_page_desc),
+        addr_label = escape_html(s.error_page_address_label),
+        home = escape_html(s.nav_home),
+        u = escape_html(&crate::storage::links::display_address(url, lang)),
+        e = escape_html(&crate::storage::links::text(error_msg, 1024)),
+    )
+}
+
+pub fn generate_download_complete_page(
+    filename: &str,
+    size_bytes: usize,
+    saved_rel_path: &str,
+    dark: bool,
+    lang: Language,
+) -> String {
+    let vars = theme_vars(dark);
+    let s = lang.strings();
+    let size = format_download_size(lang, size_bytes as u64);
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8"><title>{title}</title>
+<style>
+{vars}
+body {{ margin:0; padding:40px 24px; background:var(--bg); color:var(--text); font-family:var(--font-ui); }}
+.card {{ max-width:620px; margin:0 auto; padding:28px; border-radius:16px; background:var(--surface); border:1px solid var(--border); }}
+code {{ font-family:var(--font-mono); color:var(--muted); }}
+a {{ color:var(--link); }}
+</style></head>
+<body>
+    <div class="card">
+        <h2 style="margin-top:0;">{heading}</h2>
+        <p>{file_label} <b dir="ltr">{filename}</b> (<span dir="ltr">{size}</span>)</p>
+        <p>{path_label} <code dir="ltr">{path}</code></p>
+        <p><a href="about:downloads">{open_manager}</a></p>
+    </div>
+</body></html>"##,
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        title = escape_html(s.download_done_title),
+        heading = escape_html(s.download_done_heading),
+        file_label = escape_html(s.download_file_label),
+        filename = escape_html(filename),
+        size = escape_html(&size),
+        path_label = escape_html(s.download_path_label),
+        path = escape_html(saved_rel_path),
+        open_manager = escape_html(s.download_open_manager),
+    )
+}
+
+pub fn generate_download_failed_page(dark: bool, lang: Language) -> String {
+    let vars = theme_vars(dark);
+    let s = lang.strings();
+    format!(
+        r##"<!doctype html>
+<html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8"><title>{title}</title>
+<style>
+{vars}
+body {{ margin:0; padding:40px 24px; background:var(--bg); color:var(--text); font:18px/1.5 var(--font-ui); }}
+main {{ max-width:620px; margin:0 auto; padding:28px; border-radius:16px; background:var(--surface); border:1px solid var(--border); }}
+</style></head>
+<body><main><h1 style="margin-top:0;">{title}</h1><p>{desc}</p></main></body></html>"##,
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        title = escape_html(s.download_failed_title),
+        desc = escape_html(s.download_failed_desc),
+    )
+}
+
+pub fn generate_image_error_page(dark: bool, lang: Language) -> String {
+    let vars = theme_vars(dark);
+    let s = lang.strings();
+    format!(
+        r##"<!doctype html>
+<html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8">
+<style>{vars} body {{ margin:0; padding:32px; background:var(--bg); color:var(--text); font:16px/1.5 var(--font-ui); }}</style></head>
+<body><p>{msg}</p></body></html>"##,
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        msg = escape_html(s.image_decode_failed),
     )
 }
 
@@ -1079,20 +1286,34 @@ mod design_tests {
         let http = HttpClient::new();
         let (title, light) =
             generate_internal_page("about:home", "home", &storage, &http, false);
-        assert_eq!(title, "Новая вкладка — Ferrum Browser");
+        assert_eq!(title, "New Tab — Ferrum Browser");
+        assert!(light.contains(r#"<html lang="en" dir="ltr">"#));
         assert!(light.contains("body class=\"day\""));
         assert!(light.contains(".background{background-image:url('data:image/png;base64,"));
         assert!(light.matches("data:image/png;base64,").count() >= 2);
         assert!(light.contains("alt=\"Ferrum\""));
         assert!(light.contains("width=\"340\" height=\"78\""));
         assert!(light.contains("height:56px"));
-        assert!(light.contains("width:107px;height:44px"));
+        assert!(light.contains("min-width:107px;width:auto;height:44px"));
         assert!(light.contains("width:48px;height:48px"));
         assert!(light.contains("#f1f2f5"));
         assert!(light.contains("#202227"));
         assert!(light.contains("#de103e"));
-        assert!(light.contains(">Найти</button>"));
+        assert!(light.contains(">Search</button>"));
 
+        storage.settings.language = Language::Ru;
+        let (ru_title, ru_html) =
+            generate_internal_page("about:home", "home", &storage, &http, false);
+        assert_eq!(ru_title, "Новая вкладка — Ferrum Browser");
+        assert!(ru_html.contains(r#"<html lang="ru" dir="ltr">"#));
+        assert!(ru_html.contains(">Найти</button>"));
+
+        storage.settings.language = Language::Ar;
+        let (_, ar_html) =
+            generate_internal_page("about:home", "home", &storage, &http, false);
+        assert!(ar_html.contains(r#"<html lang="ar" dir="rtl">"#));
+
+        storage.settings.language = Language::En;
         let dark = start::home(&storage, true);
         assert!(dark.contains("body class=\"night\""));
         assert!(dark.contains("#101114"));
@@ -1116,6 +1337,7 @@ mod design_tests {
     #[test]
     fn downloads_page_matches_guide_layout_copy_and_source_label() {
         let mut storage = BrowserStorage::in_memory();
+        storage.settings.language = Language::Ru;
         let http = HttpClient::new();
         let empty = generate_internal_page("about:downloads", "downloads", &storage, &http, false).1;
         assert!(empty.contains("Загруженных файлов пока нет"));
@@ -1155,6 +1377,13 @@ mod design_tests {
         assert!(light.contains("Ничего не найдено. Попробуйте другой запрос"));
         assert!(light.contains("browser_data/downloads"));
 
+        storage.settings.language = Language::En;
+        let (en_title, en_light) =
+            generate_internal_page("about:downloads", "downloads", &storage, &http, false);
+        assert_eq!(en_title, "Downloads");
+        assert!(en_light.contains("7.4 MB"));
+        assert!(en_light.contains("390 B"));
+
         let dark = generate_internal_page("about:downloads", "downloads", &storage, &http, true).1;
         assert!(dark.contains("body class=\"dark\""));
         assert!(dark.contains("#101114"));
@@ -1162,18 +1391,29 @@ mod design_tests {
 
     #[test]
     fn error_and_invalid_pages_use_guide_copy_and_palette() {
-        let err = generate_error_page("https://example.com/", "timeout", true);
+        let err = generate_error_page("https://example.com/", "timeout", true, Language::Ru);
         assert!(err.contains("Не удалось открыть страницу"));
         assert!(err.contains("Проверьте адрес и попробуйте снова"));
         assert!(err.contains("#101114"));
         assert!(err.contains("#de103e"));
-        let storage = BrowserStorage::in_memory();
+        let err_en = generate_error_page("https://example.com/", "timeout", true, Language::En);
+        assert!(err_en.contains("Unable to open page"));
+        assert!(err_en.contains(r#"<html lang="en" dir="ltr">"#));
+        let err_ar = generate_error_page("https://example.com/", "timeout", true, Language::Ar);
+        assert!(err_ar.contains(r#"<html lang="ar" dir="rtl">"#));
+
+        let mut storage = BrowserStorage::in_memory();
         let http = HttpClient::new();
-        let (_, invalid) =
+        let (_, invalid_en) =
             generate_internal_page("about:invalid-url", "invalid-url", &storage, &http, false);
-        assert!(invalid.contains("Проверьте адрес"));
-        assert!(invalid.contains("#f1f2f5"));
-        assert!(invalid.contains("var(--link)"));
+        assert!(invalid_en.contains("Check the address"));
+        assert!(invalid_en.contains("#f1f2f5"));
+        assert!(invalid_en.contains("var(--link)"));
+
+        storage.settings.language = Language::Ru;
+        let (_, invalid_ru) =
+            generate_internal_page("about:invalid-url", "invalid-url", &storage, &http, false);
+        assert!(invalid_ru.contains("Проверьте адрес"));
         let (_, view) = generate_internal_page("about:home", "home", &storage, &http, true);
         assert!(view.contains("Новая вкладка"));
     }

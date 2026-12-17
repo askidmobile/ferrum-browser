@@ -103,6 +103,7 @@ impl BrowserApp {
         width: u32, height: u32, initial_url_arg: Option<&str>,
         mut storage: BrowserStorage, http: HttpClient, threaded: bool,
     ) -> Self {
+        http.set_accept_language(storage.settings.language.accept_language_header());
         let mut fonts = FontSystem::new();
         let painter = Painter::new(width, height);
 
@@ -471,6 +472,21 @@ impl BrowserApp {
         self.needs_redraw = true;
     }
 
+    pub fn set_language(&mut self, lang: crate::i18n::Language, window: &mut PlatformWindow) {
+        self.storage.settings.language = lang;
+        self.settings_saved = self.storage.save_settings();
+        self.http.set_accept_language(lang.accept_language_header());
+        for tab in &mut self.tabs {
+            tab.change_language(lang);
+            if matches!(tab.url.scheme.as_str(), "about" | "view-source") {
+                tab.reload(&mut self.storage);
+            }
+        }
+        self.top_chrome_dirty = true;
+        self.needs_redraw = true;
+        window.set_title(&self.window_title());
+    }
+
     fn sync_active_viewport(&mut self) {
         if self.is_fullscreen() {
             return;
@@ -515,16 +531,18 @@ impl BrowserApp {
             return;
         }
 
+        let lang = self.storage.settings.language;
+        let s = lang.strings();
         let builtins = [
-            ("Главная страница Ferrum", "about:home"),
-            ("3D WebGL Shader Studio", "about:webgl"),
-            ("WebAssembly Binary VM Lab", "about:wasm"),
-            ("HTML5 / CSS3 / JS Showcase", "about:demo"),
-            ("Закладки", "about:bookmarks"),
-            ("История посещений", "about:history"),
-            ("Загрузки", "about:downloads"),
-            ("Кэш и файлы cookie", "about:cache"),
-            ("Настройки", "about:settings"),
+            (s.omnibox_home, "about:home"),
+            (s.webgl_title, "about:webgl"),
+            (s.wasm_title, "about:wasm"),
+            (s.demo_title, "about:demo"),
+            (s.bookmarks, "about:bookmarks"),
+            (s.browsing_history, "about:history"),
+            (s.downloads, "about:downloads"),
+            (s.omnibox_cache, "about:cache"),
+            (s.settings, "about:settings"),
         ];
         for (t, u) in builtins {
             if u.contains(&q) || t.to_lowercase().contains(&q) {
@@ -536,7 +554,7 @@ impl BrowserApp {
         let history = self.storage.history.iter().rev().map(|h| (&h.title, &h.url));
         for (title, raw) in bookmarks.chain(history) {
             if self.suggestions.len() >= 6 { break; }
-            if let Some((title, url)) = crate::storage::links::suggested(title, raw, &q)
+            if let Some((title, url)) = crate::storage::links::suggested(title, raw, &q, lang)
                 && !self.suggestions.iter().any(|(_, u)| u == &url)
             {
                 self.suggestions.push((title, url));
@@ -804,7 +822,23 @@ impl BrowserApp {
                 y,
                 modifiers,
             } => {
-                if self.context_menu.is_some() || self.is_point_in_floating_ui(x,y) {
+                if let Some(menu) = &mut self.context_menu {
+                    let win_h = self.painter.height as f32;
+                    if delta_y != 0.0 && menu.is_scrollable(win_h) {
+                        let steps = if delta_y > 0.0 { -2 } else { 2 };
+                        let prev = menu.scroll;
+                        menu.scroll_by(steps, win_h);
+                        if menu.scroll != prev {
+                            menu.selected = None;
+                            self.chrome_layout.context_menu_rows.clear();
+                            self.chrome_layout.context_menu_indices.clear();
+                            self.top_chrome_dirty = true;
+                            self.needs_redraw = true;
+                        }
+                    }
+                    return;
+                }
+                if self.is_point_in_floating_ui(x,y) {
                     return;
                 }
                 if modifiers.ctrl {
@@ -1267,32 +1301,34 @@ impl BrowserApp {
 
     fn open_context_menu(&mut self, x: f32, y: f32, target: Option<crate::tab::ContextReply>) {
         self.show_site_info = false;
+        let s = self.storage.settings.language.strings();
         let mut items: Vec<(String, ContextMenuAction)> = Vec::new();
         let tab = self.cur_tab();
         // Use the release hit, including when no hover update has arrived.
         if let Some(link) = target.as_ref().and_then(|t| t.link.clone()) {
             items.push((
-                String::from("Открыть ссылку в новой вкладке"),
+                s.ctx_open_link_new_tab.to_owned(),
                 ContextMenuAction::OpenLinkNewTab(link.clone()),
             ));
-            items.push((String::from("Копировать адрес ссылки"), ContextMenuAction::CopyLink(link)));
+            items.push((s.ctx_copy_link.to_owned(), ContextMenuAction::CopyLink(link)));
         }
         if tab.has_selection() {
-            items.push((String::from("Копировать выделенный текст"), ContextMenuAction::CopySelection));
+            items.push((s.ctx_copy_selection.to_owned(), ContextMenuAction::CopySelection));
         }
-        items.push((String::from("Назад"), ContextMenuAction::Back));
-        items.push((String::from("Вперёд"), ContextMenuAction::Forward));
-        items.push((String::from("Перезагрузить"), ContextMenuAction::Reload));
-        items.push((String::from("Просмотреть исходный код"), ContextMenuAction::ViewSource));
+        items.push((s.nav_back.to_owned(), ContextMenuAction::Back));
+        items.push((s.nav_forward.to_owned(), ContextMenuAction::Forward));
+        items.push((s.ctx_reload.to_owned(), ContextMenuAction::Reload));
+        items.push((s.ctx_view_source.to_owned(), ContextMenuAction::ViewSource));
         if let Some(target) = target {
             let node = target.node.map(ferrum_html::NodeId);
-            items.push((String::from("Исследовать элемент"), ContextMenuAction::InspectElement(node)));
+            items.push((s.ctx_inspect_element.to_owned(), ContextMenuAction::InspectElement(node)));
         }
 
         self.context_menu = Some(ContextMenu {
-            x, y, items, page: None, selected: None, hints: Vec::new(),
+            x, y, items, page: None, selected: None, hints: Vec::new(), scroll: 0,
         });
         self.chrome_layout.context_menu_rows.clear();
+        self.chrome_layout.context_menu_indices.clear();
         self.top_chrome_dirty = true;
         self.needs_redraw = true;
     }

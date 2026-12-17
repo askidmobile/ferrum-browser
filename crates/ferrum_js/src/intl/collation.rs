@@ -67,19 +67,24 @@ impl Collator {
         let case = opts.choice(rt, "caseFirst", "upper lower false")?;
         let (locale, matched, raw) = requested
             .iter()
-            .find_map(|s| Locale::matched(s).map(|(loc, name)| (loc, name, s.as_str())))
-            .unwrap_or((Locale::direct("ru-RU").unwrap(), "ru-RU", "ru-RU"));
-        let mut tag = matched.to_owned();
+            .find_map(|s| {
+                Locale::matched(s).map(|(loc, name)| (loc, name.to_owned(), s.clone()))
+            })
+            .unwrap_or_else(|| {
+                let (loc, name) = default_locale(rt);
+                (loc, name.clone(), name)
+            });
+        let mut tag = matched;
         let locale_collations = identity::collations(locale.name());
         let accepted = |k: &&str| usage != "search" && locale_collations.contains(*k);
-        let co = identity::keyword(raw, "co");
+        let co = identity::keyword(&raw, "co");
         let choice = option
             .as_deref()
             .filter(accepted)
             .or_else(|| co.as_deref().filter(accepted));
         let key = choice.unwrap_or("default");
         let (layers, flags) = tailoring(locale, key, usage);
-        let kn = identity::keyword(raw, "kn")
+        let kn = identity::keyword(&raw, "kn")
             .as_deref()
             .and_then(|v| match v {
                 "" => Some(true),
@@ -87,7 +92,7 @@ impl Collator {
                 _ => None,
             });
         let numeric = numeric.or(kn).unwrap_or(false);
-        let ext = identity::keyword(raw, "kf");
+        let ext = identity::keyword(&raw, "kf");
         let kf = ["lower", "upper", "false"]
             .into_iter()
             .find(|s| Some(*s) == ext.as_deref());

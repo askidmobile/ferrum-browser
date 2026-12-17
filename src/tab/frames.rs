@@ -308,6 +308,7 @@ impl Tab {
         tab.js_enabled = self.js_enabled && spec.allows("allow-scripts");
         tab.zoom = self.zoom;
         tab.dark_mode = self.dark_mode;
+        tab.language = self.language;
         if let Some(js) = self.js.as_mut() {
             bridge::set_document(js, id, None);
         }
@@ -563,12 +564,16 @@ impl Tab {
                 && child.caret == visible_caret
                 && tab.zoom == self.zoom
                 && tab.dark_mode == self.dark_mode
+                && tab.language == self.language
             {
                 continue;
             }
             child.caret = visible_caret;
             tab.zoom = self.zoom;
             tab.dark_mode = self.dark_mode;
+            if tab.language != self.language {
+                tab.set_language(self.language);
+            }
             let mut painter = Painter::new(width, height);
             let vp = Rect {
                 x: 0.,
@@ -583,6 +588,16 @@ impl Tab {
             }
             tab.needs_repaint = false;
             self.frames.surfaces.insert(id, image);
+        }
+    }
+
+    pub(crate) fn set_language(&mut self, lang: crate::i18n::Language) {
+        self.language = lang;
+        if let Some(js) = &mut self.js {
+            js.set_languages(lang.navigator_languages());
+        }
+        for child in self.frames.children.values_mut() {
+            child.tab.set_language(lang);
         }
     }
 

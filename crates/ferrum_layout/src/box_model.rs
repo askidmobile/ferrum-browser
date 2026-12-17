@@ -132,6 +132,10 @@ pub struct TextRun {
     pub baseline_y: f32,
     pub text: String,
     pub inline_bg: Option<[u8; 4]>,
+    /// True when CSS collapsible whitespace or an explicit `<br>` separated this
+    /// run from the preceding inline item in source order (false for unspaced
+    /// CJK/Thai/inline splits).
+    pub space_before: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -337,41 +341,64 @@ impl LayoutTree {
     /// Extracts selected text and visual highlight rectangles between two page-space points
     /// `(start_x, start_y)` and `(end_x, end_y)` for drag-selection and `Ctrl+C` copy.
     pub fn extract_selected_text(&self, p0: (f32, f32), p1: (f32, f32)) -> (String, Vec<Rect>) {
-        let (start, end) = if p0.1 < p1.1 - 6.0 || ((p0.1 - p1.1).abs() <= 6.0 && p0.0 <= p1.0) {
+        let (start, end) = if p0.1 < p1.1 || (p0.1 == p1.1 && p0.0 <= p1.0) {
             (p0, p1)
         } else {
             (p1, p0)
         };
-        let mut runs: Vec<(f32, f32, Rect, &str)> = Vec::new();
-        Self::collect_all_text_runs(&self.root, &mut runs);
+        let mut runs: Vec<(usize, bool, f32, f32, Rect, &str, bool)> = Vec::new();
+        let mut block_seq = 0usize;
+        Self::collect_all_text_runs(&self.root, &mut block_seq, &mut runs);
 
         let mut text = String::new();
         let mut rects = Vec::new();
-        let mut prev_y: Option<f32> = None;
+        let mut prev: Option<(usize, f32)> = None;
 
-        for (ry, rx, r, content) in runs {
+        for (block_id, block_rtl, ry, rx, r, content, space_before) in runs {
             let line_mid_y = ry + r.height * 0.5;
             if line_mid_y < start.1 - r.height * 0.4 || line_mid_y > end.1 + r.height * 0.4 {
                 continue;
             }
-            let same_start_line = (line_mid_y - start.1).abs() <= r.height * 0.7;
-            let same_end_line = (line_mid_y - end.1).abs() <= r.height * 0.7;
+            let same_start_line = start.1 >= ry - 0.01 && start.1 < ry + r.height;
+            let same_end_line = end.1 >= ry && end.1 <= ry + r.height + 0.01;
 
-            if same_start_line && rx + r.width < start.0 {
-                continue;
-            }
-            if same_end_line && rx > end.0 {
-                continue;
+            if same_start_line && same_end_line {
+                let lo_x = start.0.min(end.0);
+                let hi_x = start.0.max(end.0);
+                if rx + r.width < lo_x || rx > hi_x {
+                    continue;
+                }
+            } else {
+                if same_start_line {
+                    if block_rtl {
+                        if rx > start.0 {
+                            continue;
+                        }
+                    } else if rx + r.width < start.0 {
+                        continue;
+                    }
+                }
+                if same_end_line {
+                    if block_rtl {
+                        if rx + r.width < end.0 {
+                            continue;
+                        }
+                    } else if rx > end.0 {
+                        continue;
+                    }
+                }
             }
 
-            if let Some(py) = prev_y {
+            if let Some((prev_block, py)) = prev {
                 if (ry - py).abs() > r.height * 0.6 {
-                    text.push('\n');
-                } else {
+                    if block_id != prev_block || space_before {
+                        text.push('\n');
+                    }
+                } else if block_id != prev_block || space_before {
                     text.push(' ');
                 }
             }
-            prev_y = Some(ry);
+            prev = Some((block_id, ry));
             text.push_str(content);
             rects.push(r);
         }
@@ -379,12 +406,27 @@ impl LayoutTree {
         (text, rects)
     }
 
-    fn collect_all_text_runs<'a>(ln: &'a LayoutNode, out: &mut Vec<(f32, f32, Rect, &'a str)>) {
+    fn collect_all_text_runs<'a>(
+        ln: &'a LayoutNode,
+        block_seq: &mut usize,
+        out: &mut Vec<(usize, bool, f32, f32, Rect, &'a str, bool)>,
+    ) {
+        let block_id = *block_seq;
+        *block_seq += 1;
+        let block_rtl = ln.style.direction_rtl;
         for run in &ln.text_runs {
-            out.push((run.rect.y, run.rect.x, run.rect, run.text.as_str()));
+            out.push((
+                block_id,
+                block_rtl,
+                run.rect.y,
+                run.rect.x,
+                run.rect,
+                run.text.as_str(),
+                run.space_before,
+            ));
         }
         for c in &ln.children {
-            Self::collect_all_text_runs(c, out);
+            Self::collect_all_text_runs(c, block_seq, out);
         }
     }
 }

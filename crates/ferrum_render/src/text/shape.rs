@@ -1,7 +1,7 @@
 //! A single horizontal run iterator for layout, painting and caret movement.
 //! Cache keys include the selected face and its variable instance. Exposing
 //! a newly loaded web face invalidates family selection and word widths.
-use super::{FontSystem, FxMap, GlyphCacheKey, GlyphStore};
+use super::{FontSystem, FxMap, GlyphCacheKey, GlyphStore, arabic};
 use crate::ttf::{
     RasterizedGlyph,
     opentype::{self, Offset, Pair},
@@ -18,6 +18,7 @@ struct StyleKey {
     spacing: u32,
     kern: bool,
     liga: bool,
+    rtl: u8,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Run<'a> {
@@ -27,6 +28,7 @@ pub(crate) struct Run<'a> {
     pub italic: bool,
     pub spacing: f32,
     pub features: FontFeatures,
+    pub rtl: Option<bool>,
 }
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct Face {
@@ -49,7 +51,7 @@ struct Word {
 pub(super) struct Cache {
     families: FxMap<String, u16>,
     pub(super) primary_slots: FxMap<(u16, u16, bool), Option<(u16, u16, bool)>>,
-    glyphs: FxMap<(u16, u16, bool, char), Shape>,
+    glyphs: FxMap<(u16, u16, bool, char, char), Shape>,
     words: FxMap<StyleKey, FxMap<Box<str>, Word>>,
     positions: usize,
     word_count: usize,
@@ -112,9 +114,9 @@ impl Shape {
     }
 }
 impl FontSystem {
-    fn choose_char(&mut self, ch: char, run: Run<'_>) -> Shape {
+    fn choose_char_for(&mut self, ch: char, source_ch: char, run: Run<'_>) -> Shape {
         if let Some((slot, weight, italic)) =
-            self.resolve_slot(run.family, run.weight, run.italic, Some(ch))
+            self.resolve_slot_for(run.family, run.weight, run.italic, Some(source_ch), Some(ch))
         {
             let gid = self.store.fonts[slot as usize].glyph_index(ch);
             if gid != 0 || ch == ' ' {
@@ -128,24 +130,32 @@ impl FontSystem {
                 };
             }
         }
-        for cjk in [false, true] {
-            if cjk && (ch as u32) < 0x2e80 {
-                break;
-            }
-            let Some(slot) = (if cjk {
-                self.resolve_cjk_slot()
-            } else {
-                self.resolve_symbol_slot()
-            }) else {
-                continue;
+        if let Some((slot, gid)) = self.resolve_script_fallback(ch, run.weight) {
+            return Shape {
+                face: Face {
+                    slot,
+                    weight: 0,
+                    italic: false,
+                },
+                id: gid as u32,
             };
-            let gid = self.store.fonts[slot as usize].glyph_index(ch);
+        }
+        if source_ch != ch
+            && let Some((slot, weight, italic)) = self.resolve_slot_for(
+                run.family,
+                run.weight,
+                run.italic,
+                Some(source_ch),
+                Some(source_ch),
+            )
+        {
+            let gid = self.store.fonts[slot as usize].glyph_index(source_ch);
             if gid != 0 {
                 return Shape {
                     face: Face {
                         slot,
-                        weight: 0,
-                        italic: false,
+                        weight,
+                        italic,
                     },
                     id: gid as u32,
                 };
@@ -161,14 +171,23 @@ impl FontSystem {
         }
     }
     fn shape_for(&mut self, ch: char, family: u16, run: Run<'_>) -> Shape {
+        self.shape_for_source(ch, ch, family, run)
+    }
+    fn shape_for_source(
+        &mut self,
+        ch: char,
+        source_ch: char,
+        family: u16,
+        run: Run<'_>,
+    ) -> Shape {
         if family == u16::MAX {
-            return self.choose_char(ch, run);
+            return self.choose_char_for(ch, source_ch, run);
         }
-        let k = (family, run.weight, run.italic, ch);
+        let k = (family, run.weight, run.italic, ch, source_ch);
         if let Some(&g) = self.shaping.glyphs.get(&k) {
             return g;
         }
-        let shape = self.choose_char(ch, run);
+        let shape = self.choose_char_for(ch, source_ch, run);
         if self.shaping.glyphs.len() >= 32768 {
             self.shaping.glyphs.clear();
         }
@@ -194,6 +213,7 @@ impl FontSystem {
                 italic,
                 spacing: 0.,
                 features: FontFeatures::default(),
+                rtl: None,
             },
         );
         self.store.raster(shape.key(size_px))
@@ -242,6 +262,11 @@ impl FontSystem {
             spacing: run.spacing.to_bits(),
             kern: run.features.kerning_enabled(),
             liga: run.features.ligatures_enabled(run.spacing),
+            rtl: match run.rtl {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
         }
     }
 }
@@ -249,7 +274,9 @@ impl FontSystem {
 #[derive(Clone, Copy)]
 struct Cluster {
     glyph: Shape,
+    logical_start: usize,
     units: usize,
+    rtl: bool,
     scale: f32,
     advance: f32,
     offset: Offset,
@@ -262,7 +289,9 @@ pub(crate) struct Placement {
     pub y: f32,
     pub pen: f32,
     pub advance: f32,
+    pub logical_start: usize,
     pub count: usize,
+    pub rtl: bool,
     pub visible: bool,
     key: GlyphCacheKey,
 }
@@ -272,17 +301,46 @@ impl Placement {
         store.raster_with(self.key, f)
     }
 }
+#[inline]
+fn is_thai_above_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E31}' | '\u{0E34}'..='\u{0E37}' | '\u{0E47}' | '\u{0E4D}')
+}
+
+#[inline]
+fn is_thai_tone_or_top_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E48}'..='\u{0E4C}')
+}
+
+#[inline]
+fn is_thai_below_mark(ch: char) -> bool {
+    matches!(ch, '\u{0E38}'..='\u{0E3A}')
+}
+
 impl FontSystem {
     fn walk(
         &mut self,
         text: &str,
         run: Run<'_>,
         key: StyleKey,
-        mut output: impl FnMut(&mut GlyphStore, Placement),
+        output: impl FnMut(&mut GlyphStore, Placement),
     ) -> f32 {
         if run.size <= 0.1 || !run.size.is_finite() || text.is_empty() {
             return 0.;
         }
+        if arabic::needs_bidi_or_shaping(text, run.rtl) {
+            self.walk_bidi(text, run, key, output)
+        } else {
+            self.walk_ltr(text, run, key, output)
+        }
+    }
+
+    fn walk_ltr(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        key: StyleKey,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
         let mut pen = 0.;
         let mut emit = |store: &mut GlyphStore, c: Cluster| {
             let advance = c.advance + c.offset.advance * c.scale;
@@ -294,7 +352,9 @@ impl FontSystem {
                     y: -c.offset.y * c.scale,
                     pen,
                     advance,
+                    logical_start: c.logical_start,
                     count: c.units,
+                    rtl: c.rtl,
                     visible: c.visible,
                 },
             );
@@ -303,6 +363,8 @@ impl FontSystem {
         let mut pending: Option<Cluster> = None;
         let mut skip = 0;
         let mut written_script = 1;
+        let mut prev_thai_above = false;
+        let mut logical_pos = 0usize;
         let mut chars = text.chars();
         while let Some(ch) = chars.next() {
             let control = matches!(ch, '\t' | '\r' | '\n');
@@ -312,7 +374,7 @@ impl FontSystem {
                 written_script = script;
             }
             let mut count = 1;
-            let scale = if g.real() {
+            let (scale, upem) = if g.real() {
                 let slot = g.face.slot as usize;
                 if !control
                     && !chars.as_str().is_empty()
@@ -341,18 +403,146 @@ impl FontSystem {
                         }
                     }
                 }
-                self.store.fonts[slot].scale_for_pixel_height(run.size)
+                let font = &self.store.fonts[slot];
+                (font.scale_for_pixel_height(run.size), font.units_per_em as f32)
             } else {
-                1.
+                (1., 2048.)
             };
+            let next_ch = chars.clone().next();
+            let thai_lift = if is_thai_tone_or_top_mark(ch)
+                && (prev_thai_above || next_ch == Some('\u{0E33}'))
+            {
+                0.20 * upem
+            } else {
+                0.0
+            };
+            if is_thai_above_mark(ch) {
+                prev_thai_above = true;
+            } else if !is_thai_tone_or_top_mark(ch) && !is_thai_below_mark(ch) {
+                prev_thai_above = false;
+            }
+            let raw_advance = self.advance(g, run.size, scale);
             let advance = match ch {
                 '\n' | '\r' => 0.,
-                '\t' => self.advance(g, run.size, scale) * 4. + run.spacing,
-                _ => self.advance(g, run.size, scale) + run.spacing * count as f32,
+                '\t' => raw_advance * 4. + run.spacing,
+                _ if raw_advance == 0. && !control && ch != ' ' => 0.,
+                _ => raw_advance + run.spacing * count as f32,
             };
             let mut current = Cluster {
                 glyph: g,
+                logical_start: logical_pos,
                 units: count,
+                rtl: false,
+                scale,
+                advance,
+                offset: Offset::default(),
+                visible: !control,
+                script: written_script,
+            };
+            logical_pos += count;
+            if let Some(mut prev) = pending.take() {
+                if key.kern && prev.visible && !control && g.real() && prev.glyph.face == g.face {
+                    let mask = if prev.script == 1 {
+                        written_script
+                    } else {
+                        prev.script
+                    };
+                    let pair = self.pair(prev.glyph, g, mask, skip);
+                    prev.offset.x += pair.left.x;
+                    prev.offset.y += pair.left.y;
+                    prev.offset.advance += pair.left.advance;
+                    current.offset = pair.right;
+                    skip = pair.skip;
+                } else {
+                    skip = 0;
+                }
+                emit(&mut self.store, prev);
+            }
+            current.offset.y += thai_lift;
+            pending = Some(current);
+        }
+        if let Some(c) = pending {
+            emit(&mut self.store, c);
+        }
+        pen.max(0.)
+    }
+
+    fn walk_bidi(
+        &mut self,
+        text: &str,
+        run: Run<'_>,
+        key: StyleKey,
+        mut output: impl FnMut(&mut GlyphStore, Placement),
+    ) -> f32 {
+        let visual = arabic::shape_and_reorder(text, run.rtl);
+        let mut pen = 0.;
+        let mut emit = |store: &mut GlyphStore, c: Cluster| {
+            let advance = c.advance + c.offset.advance * c.scale;
+            output(
+                store,
+                Placement {
+                    key: c.glyph.key(run.size),
+                    x: pen + c.offset.x * c.scale,
+                    y: -c.offset.y * c.scale,
+                    pen,
+                    advance,
+                    logical_start: c.logical_start,
+                    count: c.units,
+                    rtl: c.rtl,
+                    visible: c.visible,
+                },
+            );
+            pen += advance;
+        };
+        let mut pending: Option<Cluster> = None;
+        let mut skip = 0;
+        let mut written_script = 1;
+        let mut prev_thai_above = false;
+        for idx in 0..visual.len() {
+            let vc = visual[idx];
+            let ch = vc.ch;
+            let control = matches!(ch, '\t' | '\r' | '\n');
+            let g = self.shape_for_source(
+                if control { ' ' } else { ch },
+                if control { ' ' } else { vc.source_ch },
+                key.family,
+                run,
+            );
+            let script = opentype::script(ch);
+            if script != 1 {
+                written_script = script;
+            }
+            let (scale, upem) = if g.real() {
+                let font = &self.store.fonts[g.face.slot as usize];
+                (font.scale_for_pixel_height(run.size), font.units_per_em as f32)
+            } else {
+                (1., 2048.)
+            };
+            let next_ch = visual.get(idx + 1).map(|v| v.ch);
+            let thai_lift = if is_thai_tone_or_top_mark(ch)
+                && (prev_thai_above || next_ch == Some('\u{0E33}'))
+            {
+                0.20 * upem
+            } else {
+                0.0
+            };
+            if is_thai_above_mark(ch) {
+                prev_thai_above = true;
+            } else if !is_thai_tone_or_top_mark(ch) && !is_thai_below_mark(ch) {
+                prev_thai_above = false;
+            }
+            let raw_advance = self.advance(g, run.size, scale);
+            let advance = match ch {
+                '\n' | '\r' => 0.,
+                '\t' => raw_advance * 4. + run.spacing,
+                _ if raw_advance == 0. && !control && ch != ' ' => 0.,
+                _ => raw_advance + run.spacing * vc.count as f32,
+            };
+            let mut current = Cluster {
+                glyph: g,
+                logical_start: vc.logical_start,
+                units: vc.count,
+                rtl: vc.rtl,
                 scale,
                 advance,
                 offset: Offset::default(),
@@ -377,6 +567,7 @@ impl FontSystem {
                 }
                 emit(&mut self.store, prev);
             }
+            current.offset.y += thai_lift;
             pending = Some(current);
         }
         if let Some(c) = pending {
@@ -442,6 +633,7 @@ impl FontSystem {
                 italic,
                 spacing: letter_spacing,
                 features: Default::default(),
+                rtl: None,
             },
         )
     }
@@ -455,6 +647,7 @@ impl FontSystem {
                 italic: style.italic,
                 spacing: style.letter_spacing,
                 features: style.font_features,
+                rtl: Some(style.direction_rtl),
             },
         )
     }
@@ -491,6 +684,7 @@ impl FontSystem {
                 italic,
                 spacing: letter_spacing,
                 features: Default::default(),
+                rtl: None,
             },
         )
     }
@@ -509,21 +703,173 @@ impl FontSystem {
                 italic: style.italic,
                 spacing: style.letter_spacing * zoom,
                 features: style.font_features,
+                rtl: Some(style.direction_rtl),
             },
         )
     }
     fn run_positions(&mut self, text: &str, run: Run<'_>) -> Vec<f32> {
-        let mut stops = Vec::with_capacity(text.len().min(4096) + 1);
-        stops.push(0.);
+        let n = text.chars().count();
+        if n == 0 {
+            return vec![0.];
+        }
+        if !arabic::needs_bidi_or_shaping(text, run.rtl) {
+            let mut stops = Vec::with_capacity(n + 1);
+            stops.push(0.);
+            self.place(text, run, |_, p| {
+                for i in 1..=p.count {
+                    stops.push(p.pen + p.advance * (i as f32 / p.count as f32));
+                }
+            });
+            if stops.len() == 1 {
+                stops.resize(n + 1, 0.);
+            }
+            return stops;
+        }
+        let mut lead = vec![0.0f32; n];
+        let mut trail = vec![0.0f32; n];
+        let mut seen = vec![false; n];
+        let mut last_rtl_trail: Option<f32> = None;
         self.place(text, run, |_, p| {
-            for i in 1..=p.count {
-                stops.push(p.pen + p.advance * (i as f32 / p.count as f32));
+            if p.count == 0 {
+                return;
+            }
+            if p.rtl {
+                if p.advance == 0.0
+                    && let Some(base_trail) = last_rtl_trail
+                {
+                    for i in 0..p.count {
+                        let idx = p.logical_start + i;
+                        if idx < n {
+                            lead[idx] = base_trail;
+                            trail[idx] = base_trail;
+                            seen[idx] = true;
+                        }
+                    }
+                    return;
+                }
+                for i in 0..p.count {
+                    let idx = p.logical_start + i;
+                    if idx < n {
+                        lead[idx] = p.pen + p.advance * (1.0 - i as f32 / p.count as f32);
+                        trail[idx] = p.pen + p.advance * (1.0 - (i + 1) as f32 / p.count as f32);
+                        seen[idx] = true;
+                    }
+                }
+                if p.advance > 0.0 {
+                    last_rtl_trail = Some(p.pen);
+                }
+            } else {
+                last_rtl_trail = None;
+                for i in 0..p.count {
+                    let idx = p.logical_start + i;
+                    if idx < n {
+                        lead[idx] = p.pen + p.advance * (i as f32 / p.count as f32);
+                        trail[idx] = p.pen + p.advance * ((i + 1) as f32 / p.count as f32);
+                        seen[idx] = true;
+                    }
+                }
             }
         });
-        if stops.len() == 1 && !text.is_empty() {
-            stops.resize(text.chars().count() + 1, 0.);
+        let mut stops = Vec::with_capacity(n + 1);
+        let mut prev = 0.0f32;
+        for i in 0..n {
+            if seen[i] {
+                prev = lead[i];
+            }
+            stops.push(prev);
         }
+        stops.push(if seen[n - 1] { trail[n - 1] } else { prev });
         stops
+    }
+
+    /// Returns merged visual `(left_x, right_x)` highlight spans covering the
+    /// logical character index range `range` in `text` (handles LTR, RTL, and
+    /// mixed bidi runs such as `abc אבג`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        family: &str,
+        size_px: f32,
+        weight: u16,
+        italic: bool,
+        letter_spacing: f32,
+    ) -> Vec<(f32, f32)> {
+        self.run_selection_spans(
+            text,
+            range,
+            Run {
+                family,
+                size: size_px,
+                weight,
+                italic,
+                spacing: letter_spacing,
+                features: Default::default(),
+                rtl: None,
+            },
+        )
+    }
+
+    /// Styled variant of [`Self::selection_spans`] for HTML text controls.
+    pub fn styled_selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        style: &ferrum_css::ComputedStyle,
+        zoom: f32,
+    ) -> Vec<(f32, f32)> {
+        self.run_selection_spans(
+            text,
+            range,
+            Run {
+                family: &style.font_family,
+                size: style.font_size * zoom,
+                weight: style.font_weight,
+                italic: style.italic,
+                spacing: style.letter_spacing * zoom,
+                features: style.font_features,
+                rtl: Some(style.direction_rtl),
+            },
+        )
+    }
+
+    fn run_selection_spans(
+        &mut self,
+        text: &str,
+        range: std::ops::Range<usize>,
+        run: Run<'_>,
+    ) -> Vec<(f32, f32)> {
+        if range.start >= range.end || text.is_empty() {
+            return Vec::new();
+        }
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        self.place(text, run, |_, p| {
+            if p.count == 0 {
+                return;
+            }
+            let p_end = p.logical_start + p.count;
+            let lo = p.logical_start.max(range.start);
+            let hi = p_end.min(range.end);
+            if lo >= hi {
+                return;
+            }
+            let f0 = (lo - p.logical_start) as f32 / p.count as f32;
+            let f1 = (hi - p.logical_start) as f32 / p.count as f32;
+            let (x0, x1) = if p.rtl {
+                (p.pen + p.advance * (1.0 - f1), p.pen + p.advance * (1.0 - f0))
+            } else {
+                (p.pen + p.advance * f0, p.pen + p.advance * f1)
+            };
+            if let Some(last) = spans.last_mut()
+                && x0 <= last.1 + 0.5
+            {
+                last.1 = last.1.max(x1);
+            } else {
+                spans.push((x0, x1));
+            }
+        });
+        spans
     }
 }
 
@@ -582,5 +928,255 @@ mod tests {
         assert_ne!(wider, new);
         fonts.clear_web_faces();
         assert_eq!(fonts.measure_style("AVATAR", &style), wider);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn all_36_languages_resolve_real_non_tofu_glyphs_across_ui_and_mono_stacks() {
+        const UI_STACK: &str = "Roboto, Segoe UI, Arial, sans-serif";
+        const MONO_STACK: &str = "JetBrains Mono, Consolas, Courier New, monospace";
+        let samples = [
+            "English",
+            "Русский",
+            "简体中文 设置 新标签页",
+            "繁體中文 設定 書籤",
+            "Español",
+            "Italiano",
+            "Português",
+            "Deutsch",
+            "Français",
+            "العربية الإعدادات بلا",
+            "Türkçe ğışİçöü",
+            "ไทย การตั้งค่า น้ำ ที่",
+            "한국어 설정 새 탭",
+            "日本語 設定 新しいタブ ブックマーク",
+            "Татарча әөүҗңһ",
+            "Тоҷикӣ ғӣқӯҳҷ",
+            "Oʻzbekcha gʻ oʻ",
+            "ქართული პარამეტრები ᲐᲑᲒ",
+            "Қазақша әғқңөұүһі",
+            "Беларуская іў",
+            "Українська ґєії",
+            "Moldovenească ăâîșț",
+            "Română ăâîșț",
+            "Polski ąćęłńóśźż",
+            "Български",
+            "Suomi äöå",
+            "Svenska åäö",
+            "Norsk æøå",
+            "Dansk æøå",
+            "Nederlands",
+            "Čeština čďěňřšťůýž",
+            "Ελληνικά αβγδεζηθικλμνξοπρστυφχψω",
+            "Tiếng Việt đăâêôơưệểễậẩẫộổỗựửữ",
+            "Bahasa Indonesia",
+            "Azərbaycanca əğıİöşü",
+            "Кыргызча ңөү",
+        ];
+
+        let mut fonts = FontSystem::new();
+        for family in [UI_STACK, MONO_STACK, "Arial", "sans-serif"] {
+            let fid = fonts.shaping.family(family);
+            for (weight, italic) in [(400u16, false), (700, false), (400, true)] {
+                let run = Run {
+                    family,
+                    size: 16.0,
+                    weight,
+                    italic,
+                    spacing: 0.0,
+                    features: FontFeatures::default(),
+                    rtl: None,
+                };
+                for sample in samples {
+                    for ch in sample.chars().filter(|c| !c.is_whitespace()) {
+                        let shape = fonts.shape_for(ch, fid, run);
+                        assert!(
+                            shape.real() && shape.id != 0,
+                            "tofu/missing glyph for '{ch}' (U+{:04X}) in sample '{sample}' (family={family}, w={weight}, i={italic})",
+                            ch as u32
+                        );
+                        let raster = fonts.store.raster(shape.key(16.0));
+                        assert!(
+                            raster.width > 0 && raster.height > 0,
+                            "empty bitmap for '{ch}' (U+{:04X}) in sample '{sample}' (family={family})",
+                            ch as u32
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arabic_shaping_bidi_and_caret_positions_stay_in_sync() {
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(400, 80);
+        for sample in [
+            "العربية",
+            "الإعدادات",
+            "فتح علامة تبويب جديدة",
+            "ذاكرة التخزين المؤقت HTTP",
+            "الإصدار 2026 (100%)",
+        ] {
+            let w = fonts.measure_text(sample, "Segoe UI", 16.0, 400, false, 0.0);
+            let pos = fonts.char_x_positions(sample, "Segoe UI", 16.0, 400, false, 0.0);
+            let drawn = painter.draw_text(
+                &mut fonts,
+                8.0,
+                40.0,
+                sample,
+                "Segoe UI",
+                16.0,
+                400,
+                false,
+                0.0,
+                [20, 20, 20, 255],
+            );
+            assert!(w > 10.0, "Arabic run should have positive width: {sample}");
+            assert_eq!(
+                pos.len(),
+                sample.chars().count() + 1,
+                "caret stops must match scalar count + 1 for {sample}"
+            );
+            // Logical index 0 of an Arabic-leading string sits at the right edge (w).
+            assert!(
+                (w - pos[0]).abs() < 1e-3,
+                "logical start 0 should be at right edge {w}, got {} for {sample}",
+                pos[0]
+            );
+            let max_stop = pos.iter().copied().fold(0.0f32, f32::max);
+            let min_stop = pos.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!((w - max_stop).abs() < 1e-3);
+            assert!(min_stop.abs() < 1e-3);
+            assert!((w - drawn).abs() < 1e-3);
+        }
+
+        // Pure RTL word: logical caret positions decrease monotonically from w (right) to 0 (left).
+        let ar_pos = fonts.char_x_positions("مرحبا", "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(ar_pos.len(), 6);
+        assert!(ar_pos[0] > 10.0 && ar_pos[5].abs() < 1e-3, "got {ar_pos:?}");
+        for pair in ar_pos.windows(2) {
+            assert!(pair[0] > pair[1], "pure RTL caret stops must decrease: {ar_pos:?}");
+        }
+
+        // Mixed RTL + LTR ("ذاكرة HTTP"): Arabic chars decrease right-to-left while "HTTP"
+        // increases left-to-right at the left side of the visual run.
+        let mix = "ذاكرة HTTP";
+        let mix_pos = fonts.char_x_positions(mix, "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(mix_pos.len(), mix.chars().count() + 1);
+        assert!(mix_pos[0] > mix_pos[4] && mix_pos[6] < mix_pos[7] && mix_pos[7] < mix_pos[10], "got {mix_pos:?}");
+
+        // Mixed LTR + RTL ("abc אבג") Ctrl+A selection must cover the full visual width,
+        // and partial mixed selection splits into distinct visual spans without covering unselected glyphs.
+        let mixed_ltr = "abc אבג";
+        let mixed_w = fonts.measure_text(mixed_ltr, "Segoe UI", 16.0, 400, false, 0.0);
+        let full_spans =
+            fonts.selection_spans(mixed_ltr, 0..mixed_ltr.chars().count(), "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(full_spans.len(), 1, "select-all on mixed bidi should merge to 1 full span: {full_spans:?}");
+        assert!(full_spans[0].0.abs() < 1e-3 && (full_spans[0].1 - mixed_w).abs() < 1e-2, "got {full_spans:?} vs {mixed_w}");
+        let partial = fonts.selection_spans(mixed_ltr, 2..5, "Segoe UI", 16.0, 400, false, 0.0);
+        assert_eq!(partial.len(), 2, "selecting 'c א' in 'abc אבג' must produce 2 visual spans: {partial:?}");
+        assert!(partial[0].1 < partial[1].0, "unselected 'בג' must remain unhighlighted between spans: {partial:?}");
+
+        // Arabic @font-face restricted to unicode-range: U+0600-06FF must still be selected
+        // after contextual shaping converts U+0628 ('ب') to Presentation Form U+FE8F.
+        let face_bytes = ferrum_platform::SystemFonts::load_font_ttf("Tahoma", false, false).unwrap();
+        let slot = fonts
+            .add_font(crate::TrueTypeFont::from_bytes(face_bytes).unwrap())
+            .unwrap();
+        fonts.expose_face(
+            "ArabicWebTest",
+            crate::text::WebFace {
+                slot,
+                weights: (1, 1000),
+                italic: false,
+                ranges: vec![(0x0600, 0x06FF)],
+            },
+        );
+        let mut ar_places = Vec::new();
+        fonts.place(
+            "بلا",
+            Run {
+                family: "ArabicWebTest, Arial",
+                size: 16.0,
+                weight: 400,
+                italic: false,
+                spacing: 0.0,
+                features: FontFeatures::default(),
+                rtl: Some(true),
+            },
+            |_, p| ar_places.push(p),
+        );
+        assert_eq!(ar_places.len(), 2);
+        assert!(
+            ar_places.iter().all(|p| p.key.font_slot == slot),
+            "Arabic @font-face with unicode-range U+0600-06FF must be chosen for shaped glyphs (expected slot {slot}, got {:?})",
+            ar_places.iter().map(|p| p.key.font_slot).collect::<Vec<_>>()
+        );
+
+        // Verify Lam-Alef produces a single placement with count == 2 and visual RTL order.
+        let mut placements = Vec::new();
+        let run = Run {
+            family: "Segoe UI",
+            size: 16.0,
+            weight: 400,
+            italic: false,
+            spacing: 0.0,
+            features: FontFeatures::default(),
+            rtl: Some(true),
+        };
+        fonts.place("الإعدادات", run, |_, p| placements.push(p));
+        assert_eq!(placements.len(), 8, "9 scalars collapse to 8 placements via Lam-Alef");
+        assert!(placements.iter().any(|p| p.count == 2));
+        assert_eq!(placements.iter().map(|p| p.count).sum::<usize>(), 9);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thai_stacked_tone_marks_lift_vertically_and_skip_letter_spacing() {
+        let mut fonts = FontSystem::new();
+        let run = Run {
+            family: "Roboto, Segoe UI, Arial, sans-serif",
+            size: 20.0,
+            weight: 400,
+            italic: false,
+            spacing: 2.0,
+            features: FontFeatures::default(),
+            rtl: None,
+        };
+
+        // "ตั้ง" = ต (base) + ั (above-vowel) + ้ (tone mark, must lift) + ง
+        let mut stacked = Vec::new();
+        fonts.place("ตั้ง", run, |_, p| stacked.push(p));
+        assert_eq!(stacked.len(), 4);
+        assert_eq!(stacked[1].advance, 0.0, "combining above-vowel must not take letter-spacing");
+        assert_eq!(stacked[2].advance, 0.0, "combining tone mark must not take letter-spacing");
+        assert!(
+            stacked[2].y < stacked[1].y - 1.5,
+            "stacked tone mark ้ (y={}) must be lifted above vowel ั (y={})",
+            stacked[2].y,
+            stacked[1].y
+        );
+
+        // "ค่า" = ค (base) + ่ (unstacked tone mark, y == 0) + า
+        let mut unstacked = Vec::new();
+        fonts.place("ค่า", run, |_, p| unstacked.push(p));
+        assert_eq!(unstacked.len(), 3);
+        assert!(
+            unstacked[1].y.abs() < 0.01,
+            "unstacked tone mark ่ should stay at base height, got y={}",
+            unstacked[1].y
+        );
+
+        // "น้ำ" = น (base) + ้ (tone mark before sara am ำ, must lift) + ำ
+        let mut sara_am = Vec::new();
+        fonts.place("น้ำ", run, |_, p| sara_am.push(p));
+        assert_eq!(sara_am.len(), 3);
+        assert!(
+            sara_am[1].y < -1.5,
+            "tone mark ้ before sara am ำ must be lifted above nikhahit, got y={}",
+            sara_am[1].y
+        );
     }
 }

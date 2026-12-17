@@ -1,23 +1,51 @@
 //! Only the window changes preferences. Old profiles keep their exact
 //! search template and can return to it after trying a built-in provider.
 use super::{BrowserSettings, sanitize_tsv};
+use crate::i18n::Language;
 use ferrum_net::Url;
 
 pub(crate) const ENGINES: [(&str, &str); 4] = [
     ("DuckDuckGo", "https://html.duckduckgo.com/html/?q={query}"),
     ("Google", "https://www.google.com/search?q={query}"),
-    ("Яндекс", "https://yandex.ru/search/?text={query}"),
+    ("Yandex", "https://yandex.ru/search/?text={query}"),
     ("Bing", "https://www.bing.com/search?q={query}"),
 ];
+
+pub(crate) fn engine_display_name(index: usize, lang: Language) -> &'static str {
+    if index == 2 {
+        lang.strings().engine_yandex
+    } else {
+        ENGINES.get(index).map_or("", |(name, _)| *name)
+    }
+}
 
 fn custom(pattern: &str) -> bool {
     !ENGINES.iter().any(|(_, template)| *template == pattern)
         && Url::parse_search_template(pattern).is_some()
 }
 
+pub(super) fn resolve_initial_settings(
+    rows: Option<Vec<Vec<String>>>,
+    os_tags: &[String],
+) -> (BrowserSettings, bool) {
+    let (mut settings, has_language) = rows
+        .map(BrowserSettings::from_rows_with_presence)
+        .unwrap_or_else(|| (BrowserSettings::default(), false));
+    if !has_language {
+        settings.language = Language::from_system_preferences(os_tags);
+    }
+    (settings, !has_language)
+}
+
 impl BrowserSettings {
+    #[cfg(test)]
     pub(super) fn from_rows(rows: Vec<Vec<String>>) -> Self {
+        Self::from_rows_with_presence(rows).0
+    }
+
+    pub(super) fn from_rows_with_presence(rows: Vec<Vec<String>>) -> (Self, bool) {
         let mut settings = Self::default();
+        let mut has_language = false;
         for row in rows {
             let [key, value, ..] = row.as_slice() else {
                 continue;
@@ -38,24 +66,31 @@ impl BrowserSettings {
                         settings.default_zoom = z.clamp(0.5, 3.0);
                     }
                 }
+                "language" => {
+                    if let Some(lang) = Language::from_tag(value) {
+                        settings.language = lang;
+                        has_language = true;
+                    }
+                }
                 _ => {}
             }
         }
         if custom(&settings.search_template) {
             settings.custom_search_template = Some(settings.search_template.clone());
         }
-        settings
+        (settings, has_language)
     }
 
     pub(super) fn serialize(&self) -> String {
         let mut rows = format!(
-            "dark_mode\t{}\nhome_url\t{}\nsearch_template\t{}\njs_enabled\t{}\ndefault_zoom\t{}\nshow_bookmark_bar\t{}\n",
+            "dark_mode\t{}\nhome_url\t{}\nsearch_template\t{}\njs_enabled\t{}\ndefault_zoom\t{}\nshow_bookmark_bar\t{}\nlanguage\t{}\n",
             self.dark_mode,
             sanitize_tsv(&self.home_url),
             sanitize_tsv(&self.search_template),
             self.js_enabled,
             self.default_zoom,
             self.show_bookmark_bar,
+            self.language.code(),
         );
         if let Some(other) = &self.custom_search_template {
             rows.push_str(&format!(
@@ -74,16 +109,16 @@ impl BrowserSettings {
         }
     }
 
-    pub(crate) fn engine_name(&self) -> &str {
+    pub(crate) fn engine_name(&self, lang: Language) -> &'static str {
         ENGINES
             .iter()
-            .find(|(_, t)| *t == self.search_template)
-            .map(|(name, _)| *name)
+            .position(|(_, t)| *t == self.search_template)
+            .map(|idx| engine_display_name(idx, lang))
             .unwrap_or_else(|| {
                 if custom(&self.search_template) {
-                    "Свой поиск"
+                    lang.strings().engine_custom
                 } else {
-                    "Не задан"
+                    lang.strings().engine_unset
                 }
             })
     }
@@ -125,39 +160,80 @@ mod tests {
         ));
         assert_eq!(old.default_zoom, 1.);
         assert!(old.show_bookmark_bar && !old.js_enabled);
+        assert_eq!(old.language, Language::En);
         old.show_bookmark_bar = false;
         assert!(old.select_engine(1));
         let mut saved = parse(&old.serialize());
         assert!(!saved.show_bookmark_bar);
-        assert_eq!(saved.engine_name(), "Google");
+        assert_eq!(saved.engine_name(Language::En), "Google");
         assert!(saved.select_engine(ENGINES.len()));
         assert_eq!(saved.search_template, before);
         assert!(!saved.select_engine(usize::MAX));
     }
 
-
     #[test]
-    fn theme_and_toolbar_preferences_round_trip() {
+    fn theme_language_and_toolbar_preferences_round_trip() {
         let mut s = BrowserSettings::default();
         s.dark_mode = false;
         s.show_bookmark_bar = false;
         s.default_zoom = 1.25;
+        s.language = Language::RoMd;
         let saved = parse(&s.serialize());
         assert!(!saved.dark_mode);
         assert!(!saved.show_bookmark_bar);
         assert!((saved.default_zoom - 1.25).abs() < f32::EPSILON);
         assert!(saved.js_enabled);
+        assert_eq!(saved.language, Language::RoMd);
     }
+
+    #[test]
+    fn first_run_os_language_detection_and_explicit_preference() {
+        // Fresh profile with supported OS language detects and requests persistence.
+        let (fresh, needs_save) = resolve_initial_settings(None, &["ru-RU".into(), "en-US".into()]);
+        assert_eq!(fresh.language, Language::Ru);
+        assert!(needs_save);
+
+        // Fresh profile with unsupported OS language falls back to English and requests persistence.
+        let (fallback, needs_save) = resolve_initial_settings(None, &["xx-YY".into()]);
+        assert_eq!(fallback.language, Language::En);
+        assert!(needs_save);
+
+        // Existing legacy profile without `language` row detects OS language once.
+        let legacy_rows: Vec<Vec<String>> = "dark_mode\tfalse\n"
+            .lines()
+            .map(|l| l.split('\t').map(str::to_owned).collect())
+            .collect();
+        let (upgraded, needs_save) =
+            resolve_initial_settings(Some(legacy_rows), &["uk-UA".into()]);
+        assert!(!upgraded.dark_mode);
+        assert_eq!(upgraded.language, Language::Uk);
+        assert!(needs_save);
+
+        // Saved explicit language is respected even if OS language differs.
+        let saved_rows: Vec<Vec<String>> = upgraded
+            .serialize()
+            .lines()
+            .map(|l| l.split('\t').map(str::to_owned).collect())
+            .collect();
+        let (reloaded, needs_save) =
+            resolve_initial_settings(Some(saved_rows), &["de-DE".into()]);
+        assert_eq!(reloaded.language, Language::Uk);
+        assert!(!needs_save);
+    }
+
     #[test]
     fn no_implicit_provider_switch() {
         let mut s =
             parse("search_template\tinvalid\ncustom_search_template\tdata:text/html,{query}\n");
-        assert_eq!(s.engine_name(), "Не задан");
+        assert_eq!(s.engine_name(Language::En), "Not set");
+        assert_eq!(s.engine_name(Language::Ru), "Не задан");
         assert!(s.custom_engine().is_none());
         assert_eq!(s.search_template, "invalid");
         for (index, (_, template)) in ENGINES.iter().enumerate() {
             assert!(s.select_engine(index));
             assert!(Url::parse_search_template(template).is_some());
         }
+        assert_eq!(engine_display_name(2, Language::En), "Yandex");
+        assert_eq!(engine_display_name(2, Language::Ru), "Яндекс");
     }
 }

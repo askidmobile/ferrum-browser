@@ -1,5 +1,6 @@
 //! All profile links are data, even when the author controls the title.
 //! Never interpret them as script, search terms, or inline documents.
+use crate::i18n::Language;
 use ferrum_net::Url;
 
 pub(crate) fn text(value: &str, limit: usize) -> String {
@@ -42,7 +43,7 @@ pub(crate) fn destination(input: &str) -> Option<Url> {
     }
 }
 
-pub(crate) fn display_address(raw: &str) -> String {
+pub(crate) fn display_address(raw: &str, lang: Language) -> String {
     if let Some(mut u) = destination(raw) {
         u.query = None;
         u.fragment = None;
@@ -52,10 +53,11 @@ pub(crate) fn display_address(raw: &str) -> String {
         }
         return text(&u.to_string(), 148);
     }
+    let s = lang.strings();
     match raw.split_once(':').map(|v| v.0) {
-        Some("file") => "Локальный файл".to_owned(),
-        Some("data") => "Встроенный документ".to_owned(),
-        _ => "Ссылка недоступна".to_owned(),
+        Some("file") => s.address_local_file.to_owned(),
+        Some("data") => s.address_embedded_doc.to_owned(),
+        _ => s.address_unavailable.to_owned(),
     }
 }
 
@@ -89,7 +91,7 @@ fn compact_host(host: &str, max: usize) -> String {
     format!("…{end}")
 }
 
-pub(crate) fn suggested(title: &str, raw: &str, query: &str) -> Option<(String, String)> {
+pub(crate) fn suggested(title: &str, raw: &str, query: &str, lang: Language) -> Option<(String, String)> {
     if raw.len() > 64 * 1024 {
         return None;
     }
@@ -99,7 +101,7 @@ pub(crate) fn suggested(title: &str, raw: &str, query: &str) -> Option<(String, 
     }
     let url = native_destination(raw)?;
     let caption = if title.trim().is_empty() || title == raw {
-        display_address(raw)
+        display_address(raw, lang)
     } else {
         caption
     };

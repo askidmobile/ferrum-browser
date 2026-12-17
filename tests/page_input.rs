@@ -772,7 +772,7 @@ fn new_tab_selects_address_and_switching_clears_stale_suggestions() {
     page.load();
     assert_eq!(page.app.tabs.len(), 2);
     assert_eq!(page.app.focus, ActiveFocus::Omnibox);
-    assert_eq!(page.app.window_title(), "Новая вкладка — Ferrum Browser");
+    assert_eq!(page.app.window_title(), "New Tab — Ferrum Browser");
     page.type_text("wiki");
     assert_eq!(page.app.omnibox.text, "wiki");
     assert!(!page.app.suggestions.is_empty());
@@ -3144,7 +3144,7 @@ fn keyboard_menu_updates_new_tabs_and_returns_to_custom_search_without_network()
         doc.get_attribute(doc.get_element_by_id("term").unwrap(), "placeholder")
             .unwrap()
     }
-    assert_eq!(provider(&p), "Поиск в lookup.test");
+    assert_eq!(provider(&p), "Search lookup.test");
     p.key(Key::Char(','), 188, ctrl, None);
     assert_eq!(
         p.app.context_menu.as_ref().unwrap().page,
@@ -3154,7 +3154,7 @@ fn keyboard_menu_updates_new_tabs_and_returns_to_custom_search_without_network()
     p.key(Key::Down, 40, none, None);
     p.key(Key::Enter, 13, none, None);
     p.load();
-    assert_eq!(provider(&p), "Поиск в Google");
+    assert_eq!(provider(&p), "Search Google");
     assert_eq!(
         p.app.storage.settings.search_template,
         "https://www.google.com/search?q={query}"
@@ -3163,7 +3163,7 @@ fn keyboard_menu_updates_new_tabs_and_returns_to_custom_search_without_network()
     p.key(Key::End, 35, none, None);
     p.key(Key::Enter, 13, none, None);
     p.load();
-    assert_eq!(provider(&p), "Поиск в lookup.test");
+    assert_eq!(provider(&p), "Search lookup.test");
     p.key(Key::Escape, 27, none, None);
     let h = p.app.chrome_layout.webpage_viewport.height;
     p.key(Key::Char('b'), 66, ctrl_shift, None);
@@ -3185,7 +3185,7 @@ fn keyboard_menu_updates_new_tabs_and_returns_to_custom_search_without_network()
     p.key(Key::Char('t'), 84, ctrl, None);
     p.load();
     assert!(!p.app.cur_tab().js_enabled);
-    assert_eq!(provider(&p), "Поиск в lookup.test");
+    assert_eq!(provider(&p), "Search lookup.test");
 }
 
 #[test]
@@ -3655,21 +3655,27 @@ fn native_bar_rejects_saved_script_addresses_and_marks_untrusted_text() {
 
 #[test]
 fn generated_errors_do_not_offer_script_or_credential_retries() {
+    use ferrum_browser::i18n::Language;
     use ferrum_browser::pages::generate_error_page;
     for invalid in [
         "javascript:alert(1)",
         "data:text/html,ignored",
         "https://user:password@bad.test/",
     ] {
-        let doc = generate_error_page(invalid, "<img>\u{202e}message", false);
+        let doc = generate_error_page(invalid, "<img>\u{202e}message", false, Language::En);
         assert!(
-            !doc.contains("Повторить попытку")
+            !doc.contains("Try again")
                 && !doc.contains("<img>")
                 && !doc.contains('\u{202e}')
                 && !doc.contains("password")
         );
     }
-    let doc = generate_error_page("https://example.com/a?one=1&two=2", "failed", true);
+    let doc = generate_error_page(
+        "https://example.com/a?one=1&two=2",
+        "failed",
+        true,
+        Language::En,
+    );
     assert!(doc.contains(r#"href="https://example.com/a?one=1&amp;two=2""#));
 }
 

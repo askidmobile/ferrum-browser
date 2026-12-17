@@ -58,6 +58,73 @@ fn stream_body_has_no_known_content_length_even_if_staged() {
     }
 }
 
+#[test]
+fn accept_language_defaults_propagates_overrides_and_validates() {
+    let client = HttpClient::new();
+    let cloned = client.clone();
+    let isolated = HttpClient::new();
+    let url = Url::parse("https://locale.example/").unwrap();
+    let header_of = |c: &HttpClient, req: &HttpRequest| {
+        c.request_fields(req)
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("accept-language"))
+            .map(|(_, v)| v)
+    };
+
+    // Default value is English.
+    let req = HttpRequest::get(url.clone());
+    assert_eq!(client.accept_language(), crate::http::DEFAULT_ACCEPT_LANGUAGE);
+    assert_eq!(
+        header_of(&client, &req).as_deref(),
+        Some(crate::http::DEFAULT_ACCEPT_LANGUAGE)
+    );
+
+    // Live update propagates to cloned HttpClient handles but not separate clients.
+    assert!(client.set_accept_language("ro-MD,ro;q=0.9,en-US;q=0.8,en;q=0.7"));
+    assert_eq!(
+        cloned.accept_language(),
+        "ro-MD,ro;q=0.9,en-US;q=0.8,en;q=0.7"
+    );
+    assert_eq!(
+        header_of(&cloned, &req).as_deref(),
+        Some("ro-MD,ro;q=0.9,en-US;q=0.8,en;q=0.7")
+    );
+    assert_eq!(
+        isolated.accept_language(),
+        crate::http::DEFAULT_ACCEPT_LANGUAGE
+    );
+
+    // Explicit per-request Accept-Language header takes precedence.
+    let mut explicit = HttpRequest::get(url);
+    explicit
+        .headers
+        .push(("Accept-Language".into(), "ja-JP,ja;q=0.9".into()));
+    assert_eq!(
+        header_of(&cloned, &explicit).as_deref(),
+        Some("ja-JP,ja;q=0.9")
+    );
+
+    // Invalid inputs are rejected without mutating the active value.
+    for bad in [
+        "",
+        "   ",
+        "en-US\r\nX-Injected: 1",
+        "en-US\r\n",
+        "en-US\nX-Injected: 1",
+        "en-US\0",
+        "en-US\x07",
+        "en-US\tfr",
+        "ru-RU,кириллица",
+    ] {
+        assert!(!client.set_accept_language(bad), "should reject {bad:?}");
+        assert_eq!(
+            client.accept_language(),
+            "ro-MD,ro;q=0.9,en-US;q=0.8,en;q=0.7"
+        );
+    }
+}
+
 impl Stream {
     pub fn connect(url: &Url, tcp: TcpStream) -> Result<Self, String> {
         if url.is_https() {
@@ -273,7 +340,10 @@ impl HttpClient {
             );
         }
         if !has("accept-language") {
-            push("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7");
+            let accept_language = self.accept_language();
+            if !accept_language.is_empty() {
+                push("Accept-Language", &accept_language);
+            }
         }
         if req.is_top_level_nav && !has("upgrade-insecure-requests") {
             push("Upgrade-Insecure-Requests", "1");

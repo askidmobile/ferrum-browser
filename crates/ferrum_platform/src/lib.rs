@@ -16,6 +16,7 @@ pub mod media;
 pub mod pixels;
 pub mod quic_crypto;
 pub mod worker;
+pub mod locale;
 pub mod time_zone;
 #[cfg(windows)]
 pub mod sandbox;

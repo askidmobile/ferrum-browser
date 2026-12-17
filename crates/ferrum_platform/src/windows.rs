@@ -467,6 +467,7 @@ unsafe extern "system" {
         pvBuffer: *mut c_void,
         cjBuffer: DWORD,
     ) -> DWORD;
+    fn GetTextFaceW(hdc: HDC, c: i32, lpName: *mut u16) -> i32;
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -1883,15 +1884,48 @@ fn ttf_table_checksum(data: &[u8]) -> u32 {
     sum
 }
 
+fn font_face_matches(requested: &str, actual: &str) -> bool {
+    let req = requested.trim();
+    let act = actual.trim();
+    if req.is_empty() || act.is_empty() {
+        return false;
+    }
+    if act.eq_ignore_ascii_case(req) {
+        return true;
+    }
+    // On localized East Asian Windows editions, GDI may report the localized
+    // CJK face name in GetTextFaceW even when CreateFontW received the
+    // canonical English family name.
+    let aliases: &[&str] = match req.to_ascii_lowercase().as_str() {
+        "microsoft yahei" => &["微软雅黑"],
+        "microsoft yahei ui" => &["微软雅黑 ui"],
+        "microsoft jhenghei" => &["微軟正黑體"],
+        "microsoft jhenghei ui" => &["微軟正黑體 ui"],
+        "simsun" => &["宋体", "中易宋体"],
+        "yu gothic" => &["游ゴシック"],
+        "yu gothic ui" => &["游ゴシック ui"],
+        "meiryo" => &["メイリオ"],
+        "ms gothic" => &["ｍｓ ゴシック", "ＭＳ ゴシック", "ms ゴシック"],
+        "malgun gothic" => &["맑은 고딕"],
+        _ => &[],
+    };
+    aliases.iter().any(|alias| act.eq_ignore_ascii_case(alias))
+}
+
 /// Extracts TrueType outline & metric tables directly from Win32 GDI memory
 /// via `GetFontData` and packs them into a standalone `.ttf` byte vector.
-/// Never accesses any filesystem paths.
+/// Rejects silent GDI fallback substitution when the requested family is not
+/// installed. Never accesses any filesystem paths.
 pub fn load_system_font_ttf(family: &str, bold: bool, italic: bool) -> Option<Vec<u8>> {
     // Sorted by 4-byte ASCII tag per OpenType specification
     const REQUIRED_TAGS: [&[u8; 4]; 7] = [
         b"cmap", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp",
     ];
-    const OPTIONAL_TAGS: [&[u8; 4]; 2] = [b"OS/2", b"kern"];
+    const OPTIONAL_TAGS: [&[u8; 4]; 5] = [b"GDEF", b"GPOS", b"GSUB", b"OS/2", b"kern"];
+
+    if family.trim().is_empty() {
+        return None;
+    }
 
     unsafe {
         let hdc = CreateCompatibleDC(null_mut());
@@ -1921,6 +1955,27 @@ pub fn load_system_font_ttf(family: &str, bold: bool, italic: bool) -> Option<Ve
         }
         let old_obj = SelectObject(hdc, hfont);
 
+        // Verify GDI actually selected the requested family rather than
+        // silently substituting Arial or MS Sans Serif for an uninstalled font.
+        let mut actual_buf = [0u16; 128];
+        let face_len = GetTextFaceW(hdc, actual_buf.len() as i32, actual_buf.as_mut_ptr());
+        let actual_name = if face_len > 0 {
+            let len = (face_len as usize).min(actual_buf.len());
+            let end = actual_buf[..len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(len);
+            String::from_utf16_lossy(&actual_buf[..end])
+        } else {
+            String::new()
+        };
+        if !font_face_matches(family, &actual_name) {
+            let _ = SelectObject(hdc, old_obj);
+            let _ = DeleteObject(hfont);
+            let _ = DeleteDC(hdc);
+            return None;
+        }
+
         let fetch_table = |tag: &[u8; 4]| -> Option<Vec<u8>> {
             let dw_table = u32::from_le_bytes(*tag);
             let size = GetFontData(hdc, dw_table, 0, null_mut(), 0);
@@ -1935,7 +1990,8 @@ pub fn load_system_font_ttf(family: &str, bold: bool, italic: bool) -> Option<Ve
             Some(buf)
         };
 
-        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(9);
+        let mut tables: Vec<([u8; 4], Vec<u8>)> =
+            Vec::with_capacity(REQUIRED_TAGS.len() + OPTIONAL_TAGS.len());
         let mut all_required_found = true;
         for tag in REQUIRED_TAGS {
             if let Some(bytes) = fetch_table(tag) {
@@ -2034,6 +2090,20 @@ mod tests {
         let bytes = ttf.expect("Should extract system TrueType tables via GetFontData in memory");
         assert!(bytes.len() > 10_000);
         assert_eq!(&bytes[0..4], &[0x00, 0x01, 0x00, 0x00]);
+        // Optional OpenType layout tables should be preserved alongside core TrueType tables.
+        assert!(bytes.windows(4).any(|w| w == b"GSUB"));
+        assert!(bytes.windows(4).any(|w| w == b"GPOS"));
+    }
+
+    #[test]
+    fn missing_system_font_does_not_silently_substitute_arial() {
+        assert!(load_system_font_ttf("FerrumNonExistentFont12345", false, false).is_none());
+        assert!(load_system_font_ttf("", false, false).is_none());
+        assert!(font_face_matches("Microsoft YaHei", "Microsoft YaHei"));
+        assert!(font_face_matches("Microsoft YaHei", "微软雅黑"));
+        assert!(font_face_matches("Yu Gothic UI", "游ゴシック UI"));
+        assert!(font_face_matches("Malgun Gothic", "맑은 고딕"));
+        assert!(!font_face_matches("Meiryo", "Arial"));
     }
 
     #[test]

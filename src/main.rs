@@ -26,7 +26,13 @@ fn main() {
     let mut window = match PlatformWindow::new(config) {
         Ok(w) => w,
         Err(err) => {
-            ferrum_platform::report_startup_error(&format!("Не удалось открыть окно Ferrum Browser.\n{err}"));
+            let msg = app
+                .storage
+                .settings
+                .language
+                .strings()
+                .startup_window_error_text(&err.to_string());
+            ferrum_platform::report_startup_error(&msg);
             app.shutdown();
             std::process::exit(1);
         }

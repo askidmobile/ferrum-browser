@@ -108,11 +108,11 @@ fn inline_widths(ctx: &mut LayoutSession, owner: NodeId, nodes: &[NodeId]) -> (f
                     &mut leading,
                     &mut pending,
                 );
-                for word in
-                    apply_text_transform(text, style.text_transform).split_ascii_whitespace()
-                {
-                    minimum = minimum.max(ctx.ctx.fonts.measure_style(word, &style));
-                }
+                minimum = minimum.max(min_content_text_width(
+                    ctx.ctx.fonts,
+                    &apply_text_transform(text, style.text_transform),
+                    &style,
+                ));
             }
             NodeKind::Element(el) if el.tag_name == "br" => {
                 widest = widest.max(line);

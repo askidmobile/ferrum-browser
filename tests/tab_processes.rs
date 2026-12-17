@@ -51,7 +51,7 @@ fn windows_child_processes_are_distinct_and_reload_after_exit() {
     let other = d.app.cur_tab().renderer_pid().unwrap();
     assert_ne!(pid, other);
     assert!(d.app.tabs[0].terminate_renderer());
-    d.until(|a| a.tabs[0].title.contains("остановлена"));
+    d.until(|a| a.tabs[0].title.contains("stopped"));
     assert_eq!(d.app.cur_tab().renderer_pid(), Some(other));
     d.key(Key::Tab, true);
     let view = d.app.chrome_layout.webpage_viewport;

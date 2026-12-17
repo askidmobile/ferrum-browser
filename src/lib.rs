@@ -2,6 +2,7 @@
 
 mod assets;
 pub mod app;
+pub mod i18n;
 pub mod pages;
 pub mod storage;
 pub mod tab;

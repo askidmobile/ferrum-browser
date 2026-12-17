@@ -2,24 +2,16 @@
 //! share column widths and never expose a query string as a resource name.
 use super::*;
 use crate::assets::FONT_MONO;
+use crate::i18n::{Language, format_bytes, format_duration_ms};
 use crate::tab::NetLogEntry;
 
-fn bytes(n: usize) -> String {
-    if n < 1024 {
-        format!("{n} Б")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} КиБ", n as f64 / 1024.).replace('.', ",")
-    } else {
-        format!("{:.1} МиБ", n as f64 / 1048576.).replace('.', ",")
-    }
-}
-
-fn columns(entry: &NetLogEntry) -> (String, String, String) {
+fn columns(entry: &NetLogEntry, lang: Language) -> (String, String, String) {
+    let s = lang.strings();
     let status = if entry.status == 0 {
         if entry.content_type.is_empty() {
             "—"
         } else {
-            "ERR"
+            s.net_err_badge
         }
         .to_owned()
     } else if entry.from_cache && entry.transfer_size > 0 {
@@ -28,17 +20,13 @@ fn columns(entry: &NetLogEntry) -> (String, String, String) {
         entry.status.to_string()
     };
     let size = if entry.from_cache && entry.transfer_size == 0 {
-        "Кэш".to_owned()
+        s.net_cache_badge.to_owned()
     } else if entry.from_cache || entry.status == 0 {
         "—".to_owned()
     } else {
-        bytes(entry.encoded_body_size)
+        format_bytes(lang, entry.encoded_body_size as u64)
     };
-    let duration = if entry.duration_ms >= 1000 {
-        format!("{:.2} с", entry.duration_ms as f64 / 1000.).replace('.', ",")
-    } else {
-        format!("{} мс", entry.duration_ms)
-    };
+    let duration = format_duration_ms(lang, entry.duration_ms);
     (status, size, duration)
 }
 
@@ -49,7 +37,9 @@ pub(super) fn paint(
     entries: &[NetLogEntry],
     mouse: (f32, f32),
     pal: &UiPalette,
+    lang: Language,
 ) {
+    let s = lang.strings();
     let left = area.x + 5.;
     let right = area.right() - 5.;
     let size_end = right - 61.;
@@ -75,10 +65,10 @@ pub(super) fn paint(
         );
     };
     for (x, heading, end) in [
-        (left, "Код", false),
-        (name_x, "Ресурс", false),
-        (size_end, "Тело", true),
-        (right, "Время", true),
+        (left, s.net_col_status, false),
+        (name_x, s.net_col_resource, false),
+        (size_end, s.net_col_size, true),
+        (right, s.net_col_time, true),
     ] {
         label(p, fonts, x, area.y + 16., heading, pal.muted, end);
     }
@@ -89,7 +79,7 @@ pub(super) fn paint(
             fonts,
             left,
             area.y + 48.,
-            "Пока нет запросов",
+            s.net_empty,
             pal.muted,
             false,
         );
@@ -114,7 +104,7 @@ pub(super) fn paint(
             _ if entry.from_cache => pal.link,
             _ => pal.ok_green,
         };
-        let (code, size, time) = columns(entry);
+        let (code, size, time) = columns(entry, lang);
         let raw = entry.url.split(['?', '#']).next().unwrap_or_default();
         let name = raw
             .trim_end_matches('/')
@@ -122,8 +112,8 @@ pub(super) fn paint(
             .next()
             .unwrap_or_default();
         let name = crate::storage::links::text(name, 180);
-        let name = address::elide(&name, false, |s| {
-            fonts.measure_text(s, FONT_MONO, 11., 400, false, 0.) <= name_width
+        let name = address::elide(&name, false, |text| {
+            fonts.measure_text(text, FONT_MONO, 11., 400, false, 0.) <= name_width
         });
         let line = y + row_h * 0.5 + 4.;
         label(p, fonts, left, line, &code, color, false);
@@ -142,28 +132,28 @@ pub(super) fn paint(
     }
     if details && let Some(entry) = selected.or_else(|| entries.last()) {
         p.fill_rect(area.x, bottom + 2., area.width, 1., pal.border);
-        let name = crate::storage::links::display_address(&entry.url);
+        let name = crate::storage::links::display_address(&entry.url, lang);
         let opaque = entry.status == 0 && entry.content_type.is_empty();
         let origin = match (entry.from_cache, entry.transfer_size) {
-            _ if opaque => "Непрозрачный ответ",
-            (true, 0) => "Локальная копия",
-            (true, _) => "Копия подтверждена сервером",
+            _ if opaque => s.net_opaque_response,
+            (true, 0) => s.net_local_copy,
+            (true, _) => s.net_revalidated,
             _ => entry.content_type.split(';').next().unwrap_or_default(),
         };
         let info = [
             format!("{} {}", entry.method, name),
             crate::storage::links::text(origin, 120),
             if opaque {
-                "Статус и размер ответа скрыты".to_owned()
+                s.net_opaque_hidden.to_owned()
             } else if entry.status == 0 {
-                "Запрос не завершён".to_owned()
+                s.net_incomplete.to_owned()
             } else {
-                format!("После декодирования · {}", bytes(entry.size_bytes))
+                s.net_after_decoding_label(&format_bytes(lang, entry.size_bytes as u64))
             },
         ];
         for (i, text) in info.iter().enumerate() {
-            let value = address::elide(text, false, |s| {
-                fonts.measure_text(s, FONT_MONO, 11., 400, false, 0.) <= right - left
+            let value = address::elide(text, false, |v| {
+                fonts.measure_text(v, FONT_MONO, 11., 400, false, 0.) <= right - left
             });
             label(
                 p,

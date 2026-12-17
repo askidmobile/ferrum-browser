@@ -53,10 +53,17 @@ pub(super) fn convert(rt: &mut JsRuntime, t: JsVal, a: &[JsVal], upper: bool) ->
     }
     let s = rt.checked_text(&t)?;
     let locales = locales::requested(rt, a.first())?;
+    let default_lang = rt
+        .default_locale()
+        .split(['-', '_'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en")
+        .to_ascii_lowercase();
     let lang = locales
         .first()
         .and_then(|tag| tag.split('-').next())
-        .unwrap_or("ru");
+        .unwrap_or(&default_lang);
     s.transform(|part| Ok(special(part, lang, upper)))
         .map(JsVal::Str)
         .map_err(|e| rt.throw_str(format!("RangeError: {e}")))

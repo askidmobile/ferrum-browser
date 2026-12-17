@@ -15,6 +15,7 @@ use crate::security::{
 };
 use crate::url::{percent_decode, Url};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -59,6 +60,9 @@ impl CacheMode {
 /// Full Chrome build version reported in User-Agent Client Hints. The
 /// reduced User-Agent carries only the major version, matching Chromium.
 pub const CHROME_FULL_VERSION: &str = "158.0.8127.108";
+
+/// Default `Accept-Language` header value used by a fresh [`HttpClient`].
+pub const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -269,6 +273,7 @@ pub struct HttpClient {
     pub cache: HttpCache,
     pub hsts: HstsStore,
     pub user_agent: String,
+    pub accept_language: Arc<RwLock<String>>,
     /// Set for protocol tests or servers requiring a specific version.
     pub force_version: Option<HttpVersion>,
     pub resolver: crate::Resolver,
@@ -292,6 +297,7 @@ impl Default for HttpClient {
             user_agent: String::from(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
             ),
+            accept_language: Arc::new(RwLock::new(String::from(DEFAULT_ACCEPT_LANGUAGE))),
             force_version: None,
             resolver: Default::default(),
             http1: crate::Http1Pool::default(),
@@ -307,8 +313,40 @@ impl Default for HttpClient {
 }
 
 impl HttpClient {
+    pub const DEFAULT_ACCEPT_LANGUAGE: &str = DEFAULT_ACCEPT_LANGUAGE;
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the active default `Accept-Language` header value shared across
+    /// all clones of this client.
+    pub fn accept_language(&self) -> String {
+        self.accept_language
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Updates the default `Accept-Language` header value for this client and
+    /// all its clones. Returns `false` without mutating if the value is empty
+    /// or contains invalid HTTP header / control / non-ASCII bytes.
+    pub fn set_accept_language(&self, value: impl Into<String>) -> bool {
+        let raw = value.into();
+        if !is_valid_header_value(&raw) || !raw.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return false;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .accept_language
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.push_str(trimmed);
+        true
     }
 
     /// Creates a production persistent `HttpClient` storing cookies, cache, and HSTS inside `data_dir`.

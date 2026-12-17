@@ -1,7 +1,7 @@
 //! Exercise persistence in separate test processes. Never change the working
 //! directory of a test runner that may be running other tests in parallel.
 
-use ferrum_browser::storage::BrowserStorage;
+use ferrum_browser::{i18n::Language, storage::BrowserStorage};
 use std::{
     fs,
     process::Command,
@@ -26,11 +26,21 @@ fn reload_storage_in_a_fresh_process() {
         let mut storage = BrowserStorage::load();
         let lookup = "https://search.example/index?q={query}";
         if phase == "write" {
+            let detected_file = fs::read_to_string("browser_data/settings.tsv").unwrap();
+            assert!(
+                detected_file.lines().any(|line| {
+                    line.strip_prefix("language\t")
+                        .and_then(Language::from_tag)
+                        .is_some()
+                }),
+                "first-run load must persist detected language in settings.tsv: {detected_file:?}"
+            );
             assert!(storage.settings.show_bookmark_bar);
             storage.settings.search_template = lookup.into();
             storage.settings.show_bookmark_bar = false;
             storage.settings.js_enabled = false;
             storage.settings.default_zoom = 1.25;
+            storage.settings.language = Language::RoMd;
             assert!(storage.save_settings());
             storage.settings.dark_mode = false;
             assert!(storage.save_settings());
@@ -39,6 +49,7 @@ fn reload_storage_in_a_fresh_process() {
             assert!(!storage.settings.show_bookmark_bar);
             assert!(!storage.settings.dark_mode && !storage.settings.js_enabled);
             assert_eq!(storage.settings.default_zoom, 1.25);
+            assert_eq!(storage.settings.language, Language::RoMd);
         }
         let mut local = storage.load_origin_local_storage(ORIGIN);
         let other = "https://unrelated.example";

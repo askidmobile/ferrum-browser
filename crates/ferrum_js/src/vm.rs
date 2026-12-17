@@ -290,6 +290,10 @@ pub struct JsRuntime {
     pub focus_changed: bool,
     pub dark_mode: bool,
     pub reduced_motion: bool,
+    /// Ordered BCP-47 language preference tags backing `navigator.language`,
+    /// `navigator.languages`, and ECMA-402 `Intl` defaults.
+    pub languages: Vec<String>,
+    pub(crate) navigator_languages_obj: Option<ObjId>,
     pub csp: Option<ferrum_net::CspPolicy>,
     pub scripting_enabled: bool,
 
@@ -603,6 +607,8 @@ impl JsRuntime {
             focus_changed: false,
             dark_mode: false,
             reduced_motion: ferrum_platform::reduced_motion().unwrap_or(false),
+            languages: vec![String::from("en-US"), String::from("en")],
+            navigator_languages_obj: None,
             csp: None,
             scripting_enabled: true,
             step_budget: 1_500_000,
@@ -670,6 +676,40 @@ impl JsRuntime {
         arguments::install(&mut rt);
         crate::web_apis::install_web_apis(&mut rt);
         rt
+    }
+
+    /// Returns the primary BCP-47 locale tag for `navigator.language` and
+    /// ECMA-402 `Intl` defaults (falling back to `"en-US"` if empty).
+    pub fn default_locale(&self) -> &str {
+        self.languages
+            .first()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en-US")
+    }
+
+    /// Updates the ordered BCP-47 language preference list exposed through
+    /// `navigator.language`, `navigator.languages`, and `Intl` defaults.
+    /// Empty entries are filtered out; an empty list falls back to
+    /// `["en-US", "en"]`. Invalidates the cached `navigator.languages` array
+    /// only when the effective list changes.
+    pub fn set_languages(&mut self, languages: Vec<String>) {
+        let mut cleaned = Vec::with_capacity(languages.len());
+        for tag in languages {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|existing| existing == trimmed) {
+                cleaned.push(trimmed.to_owned());
+            }
+        }
+        if cleaned.is_empty() {
+            cleaned.push(String::from("en-US"));
+            cleaned.push(String::from("en"));
+        }
+        if self.languages != cleaned {
+            self.languages = cleaned;
+            self.navigator_languages_obj = None;
+            self.workers.set_languages(&self.languages);
+        }
     }
 
     pub fn now_ms(&self) -> f64 {
@@ -963,6 +1003,9 @@ impl JsRuntime {
         });
         for &proto in self.dom_interfaces.values() {
             mark_obj(proto, &mut obj_marked, &mut obj_work);
+        }
+        if let Some(langs_obj) = self.navigator_languages_obj {
+            mark_obj(langs_obj, &mut obj_marked, &mut obj_work);
         }
         self.modules.trace(
             |obj| mark_obj(obj, &mut obj_marked, &mut obj_work),

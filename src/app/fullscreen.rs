@@ -13,6 +13,7 @@ pub(super) struct Session {
     manual: bool,
     element: Option<NodeId>,
     saved_scroll: Option<(f32, f32)>,
+    exit_width: f32,
 }
 
 impl BrowserApp {
@@ -81,6 +82,7 @@ impl BrowserApp {
             manual,
             element,
             saved_scroll,
+            exit_width: EXIT_WIDTH,
         });
         tab.fullscreen_layout();
         tab.cancel_pointer_drag();
@@ -187,9 +189,11 @@ impl BrowserApp {
         window.set_caption_drag_region(0., 0., 0.);
     }
     pub(super) fn over_exit(&self, x: f32, y: f32) -> bool {
-        self.is_fullscreen()
-            && (0.0..STRIP).contains(&y)
-            && x >= self.chrome_layout.webpage_viewport.width - EXIT_WIDTH
+        let Some(session) = &self.fullscreen else {
+            return false;
+        };
+        (0.0..STRIP).contains(&y)
+            && x >= self.chrome_layout.webpage_viewport.width - session.exit_width
     }
     pub(super) fn fullscreen_click(
         &mut self,
@@ -218,13 +222,25 @@ impl BrowserApp {
         let _ = tab.take_frame_dirty_rows();
         tab.paint(&mut self.painter, &mut self.fonts, vp, caret);
         tab.needs_repaint = false;
+        let lang = self.storage.settings.language;
+        let s = lang.strings();
+        let exit_label = s.fullscreen_exit_label();
+        let exit_text_w =
+            self.fonts
+                .measure_text(&exit_label, crate::assets::FONT_UI, 13., 600, false, 0.);
+        let exit_width = (exit_text_w + 28.)
+            .max(EXIT_WIDTH)
+            .min((vp.width * 0.45).max(EXIT_WIDTH));
+        if let Some(session) = &mut self.fullscreen {
+            session.exit_width = exit_width;
+        }
         let mut origin = match tab.url.scheme.as_str() {
             "https" | "http" => tab.url.web_origin(),
-            "file" => "Локальный файл".into(),
-            "about" => "Внутренняя страница".into(),
-            _ => "Документ без домена".into(),
+            "file" => s.address_local_file.into(),
+            "about" => s.address_internal_page.into(),
+            _ => s.address_no_domain.into(),
         };
-        let available = (vp.width - EXIT_WIDTH - 104.).max(0.);
+        let available = (vp.width - exit_width - 104.).max(0.);
         // Always retain the rightmost domain labels. Never display a page
         // title, user info, path, or script-supplied URL in this strip.
         origin = crate::ui::address::suffix(&origin, &mut self.fonts, 13., 500, available);
@@ -259,20 +275,21 @@ impl BrowserApp {
             0.,
             pal.text,
         );
-        let x = vp.width - EXIT_WIDTH;
+        let x = vp.width - exit_width;
+        let btn_w = (exit_width - 6.).max(1.);
         painter.fill_rounded_rect(
             x,
             4.,
-            EXIT_WIDTH - 6.,
+            btn_w,
             24.,
             [6.; 4],
             if hot { pal.btn_hover } else { pal.primary },
         );
         painter.draw_text(
             fonts,
-            x + 14.,
+            x + (btn_w - exit_text_w) * 0.5,
             21.,
-            "Выйти   Esc",
+            &exit_label,
             crate::assets::FONT_UI,
             13.,
             600,

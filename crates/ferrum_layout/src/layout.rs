@@ -292,7 +292,10 @@ impl LayoutTree {
             for run in &mut node.text_runs {
                 if let Some(st) = changed.get(&run.style_node) {
                     let bg_changed = run.style.background_color != st.background_color;
+                    // Preserve the line-resolved bidi direction assigned during layout.
+                    let keep_rtl = run.style.direction_rtl;
                     run.style = st.clone();
+                    run.style.direction_rtl = keep_rtl;
                     if bg_changed && Some(run.style_node) != node.dom_node {
                         run.inline_bg = if st.background_color.a > 0 {
                             Some(st.background_color.to_rgba_array())
@@ -1578,18 +1581,22 @@ fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred
     let mut width = 0_f32;
     for before in [true, false] {
         if let Some((pseudo, text)) = generated::part(&style, before) {
-            for word in apply_text_transform(text, pseudo.text_transform).split_ascii_whitespace() {
-                width = width.max(ctx.fonts.measure_style(word, pseudo));
-            }
+            width = width.max(min_content_text_width(
+                ctx.fonts,
+                &apply_text_transform(text, pseudo.text_transform),
+                pseudo,
+            ));
         }
     }
     let mut row_sum = 0_f32;
     ctx.depth += 1;
     for child in ctx.doc.flat_children(id) {
         let part = match &ctx.ctx.doc.nodes[child.0].kind {
-            NodeKind::Text(text) => apply_text_transform(text, style.text_transform).split_ascii_whitespace().map(|word| {
-                ctx.ctx.fonts.measure_style(word, &style)
-            }).fold(0_f32, f32::max),
+            NodeKind::Text(text) => min_content_text_width(
+                ctx.ctx.fonts,
+                &apply_text_transform(text, style.text_transform),
+                &style,
+            ),
             NodeKind::Element(_) => min_content_width(ctx, child),
             _ => continue,
         };
@@ -1963,6 +1970,7 @@ fn layout_positioned(
                     baseline_y: py + asc.min(ph),
                     text: ap.content.clone(),
                     inline_bg: None,
+                    space_before: false,
                 });
                 ln.children.push(pnode);
             }
@@ -2039,6 +2047,7 @@ fn layout_positioned(
                 generated.text_runs.push(TextRun{
                     text_node:owner,style_node:owner,style:style.clone(),rect,
                     baseline_y:rect.y+baseline,text:text.to_owned(),inline_bg:None,
+                    space_before:false,
                 });
             }
             if before {ln.children.insert(0,generated)}else{ln.children.push(generated)}
@@ -3148,6 +3157,128 @@ fn collect_inline_atoms(
     ctx.depth -= 1;
 }
 
+#[inline]
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x2FFF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF65..=0xFF9F
+            | 0x20000..=0x2FFFF
+    )
+}
+
+#[inline]
+fn is_thai_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x0E7F)
+}
+
+#[inline]
+fn is_thai_leading_vowel(ch: char) -> bool {
+    matches!(ch as u32, 0x0E40..=0x0E44)
+}
+
+#[inline]
+fn is_no_break_before(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、' | '，' | '．' | '：' | '；' | '！' | '？'
+            | '）' | '」' | '』' | '】' | '》' | '〉' | '〕' | '］' | '｝'
+            | '・' | 'ー' | '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'
+            | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ'
+            | 'ァ' | 'ィ' | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヶ'
+            | '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}' | '…' | 'ๆ' | 'ฯ'
+    )
+}
+
+#[inline]
+fn is_no_break_after(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '「' | '『' | '【' | '《' | '〈' | '〔' | '［' | '｛' | '(' | '[' | '{'
+    )
+}
+
+#[inline]
+fn is_nonbreaking_glue(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' // NO-BREAK SPACE
+            | '\u{2011}' // NON-BREAKING HYPHEN
+            | '\u{202F}' // NARROW NO-BREAK SPACE
+            | '\u{2060}' // WORD JOINER
+            | '\u{200D}' // ZERO WIDTH JOINER
+            | '\u{FEFF}' // ZERO WIDTH NO-BREAK SPACE
+    )
+}
+
+/// Splits a whitespace-delimited token into line-breakable units for CJK
+/// (per-ideograph/kana with kinsoku punctuation rules) and Thai (per Unicode
+/// extended grapheme cluster, keeping leading vowels attached to their base).
+/// Non-CJK/non-Thai tokens pass through intact as a single unit.
+pub(super) fn split_breakable_units(word: &str) -> Vec<&str> {
+    if !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
+        return vec![word];
+    }
+    let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(word).collect();
+    if bounds.len() <= 2 {
+        return vec![word];
+    }
+    let mut units = Vec::with_capacity(bounds.len());
+    let mut start = bounds[0];
+    for idx in 1..bounds.len() - 1 {
+        let prev_slice = &word[bounds[idx - 1]..bounds[idx]];
+        let next_slice = &word[bounds[idx]..bounds[idx + 1]];
+        let Some(p) = prev_slice.chars().next() else {
+            continue;
+        };
+        let Some(n) = next_slice.chars().next() else {
+            continue;
+        };
+        let break_here = !prev_slice.chars().any(is_nonbreaking_glue)
+            && !next_slice.chars().any(is_nonbreaking_glue)
+            && !is_no_break_after(p)
+            && !is_thai_leading_vowel(p)
+            && !is_no_break_before(n)
+            && (is_cjk_breakable(p)
+                || is_cjk_breakable(n)
+                || is_thai_char(p)
+                || is_thai_char(n));
+        if break_here {
+            units.push(&word[start..bounds[idx]]);
+            start = bounds[idx];
+        }
+    }
+    if start < word.len() {
+        units.push(&word[start..]);
+    }
+    units
+}
+
+pub(super) fn min_content_text_width(
+    fonts: &mut FontSystem,
+    text: &str,
+    style: &ComputedStyle,
+) -> f32 {
+    let mut max_w = 0.0f32;
+    let nowrap = style.white_space == WhiteSpace::Nowrap;
+    for word in text.split_ascii_whitespace() {
+        if nowrap || !word.chars().any(|c| is_cjk_breakable(c) || is_thai_char(c)) {
+            max_w = max_w.max(fonts.measure_style(word, style));
+        } else {
+            for unit in split_breakable_units(word) {
+                max_w = max_w.max(fonts.measure_style(unit, style));
+            }
+        }
+    }
+    max_w
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_wrappable_words(
     ctx: &mut LayoutContext<'_>,
@@ -3186,65 +3317,79 @@ fn push_wrappable_words(
         return;
     }
 
+    let allow_wrap = st.white_space != WhiteSpace::Nowrap;
     for (idx, word) in words.iter().enumerate() {
-        let lead = if idx > 0 || (starts_with_ws && !out.is_empty()) {
+        let word_lead = if idx > 0 || (starts_with_ws && !out.is_empty()) {
             sp_w
         } else {
             0.0
         };
-        let w = ctx.fonts.measure_style(word, &st);
+        let units = if allow_wrap {
+            split_breakable_units(word)
+        } else {
+            vec![*word]
+        };
 
-        // Break super-long unbroken tokens (like 150-char URLs) if wider than container
-        if w > max_line_w && max_line_w > st.font_size * 3.0 && st.white_space != WhiteSpace::Nowrap {
-            let mut chunk = String::new();
-            let mut first_chunk = true;
-            for ch in word.chars() {
-                chunk.push(ch);
-                let cw = ctx.fonts.measure_style(&chunk, &st);
-                if cw > max_line_w * 0.92 && chunk.chars().count() > 1 {
-                    let last = chunk.pop().unwrap();
-                    let w_fit = ctx.fonts.measure_style(&chunk, &st);
+        for (u_idx, unit) in units.into_iter().enumerate() {
+            let lead = if u_idx == 0 { word_lead } else { 0.0 };
+            let w = ctx.fonts.measure_style(unit, st);
+
+            // Break super-long unbroken tokens (like 150-char URLs) at grapheme boundaries.
+            if w > max_line_w && max_line_w > st.font_size * 3.0 && allow_wrap {
+                let bounds: Vec<usize> = ferrum_render::text::grapheme_boundaries(unit).collect();
+                let mut start = 0usize;
+                let mut first_chunk = true;
+                let mut prev = 0usize;
+                for &b in bounds.iter().skip(1) {
+                    let candidate = &unit[start..b];
+                    let cw = ctx.fonts.measure_style(candidate, st);
+                    if cw > max_line_w * 0.92 && prev > start {
+                        let fit = &unit[start..prev];
+                        let w_fit = ctx.fonts.measure_style(fit, st);
+                        out.push(InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style: st.clone(),
+                            text: fit.to_owned(),
+                            width: w_fit,
+                            ascent: asc,
+                            line_h: st.line_height,
+                            leading_space: if first_chunk { lead } else { 0.0 },
+                            inline_bg,
+                        });
+                        first_chunk = false;
+                        start = prev;
+                    }
+                    prev = b;
+                }
+                if start < unit.len() {
+                    let tail = &unit[start..];
+                    let cw = ctx.fonts.measure_style(tail, st);
                     out.push(InlineAtom::Word {
                         text_node,
                         style_node,
                         style: st.clone(),
-                        text: std::mem::take(&mut chunk),
-                        width: w_fit,
+                        text: tail.to_owned(),
+                        width: cw,
                         ascent: asc,
                         line_h: st.line_height,
                         leading_space: if first_chunk { lead } else { 0.0 },
                         inline_bg,
                     });
-                    first_chunk = false;
-                    chunk.push(last);
                 }
-            }
-            if !chunk.is_empty() {
-                let cw = ctx.fonts.measure_style(&chunk, &st);
+            } else {
                 out.push(InlineAtom::Word {
                     text_node,
                     style_node,
                     style: st.clone(),
-                    text: chunk,
-                    width: cw,
+                    text: unit.to_owned(),
+                    width: w,
                     ascent: asc,
                     line_h: st.line_height,
-                    leading_space: if first_chunk { lead } else { 0.0 },
+                    leading_space: lead,
                     inline_bg,
                 });
             }
-        } else {
-            out.push(InlineAtom::Word {
-                text_node,
-                style_node,
-                style: st.clone(),
-                text: (*word).to_owned(),
-                width: w,
-                ascent: asc,
-                line_h: st.line_height,
-                leading_space: lead,
-                inline_bg,
-            });
         }
     }
 
@@ -3330,6 +3475,8 @@ fn layout_inline_atoms(
         x_rel: f32,
         vertical: Placement,
         atom: InlineAtom,
+        space_before: bool,
+        rtl_level: bool,
     }
 
     let nowrap = parent.style.white_space == WhiteSpace::Nowrap;
@@ -3367,6 +3514,8 @@ fn layout_inline_atoms(
         ascent: f32,
         height: f32,
         area: (f32, f32, f32),
+        bidi_reordered: bool,
+        hard_break_after: bool,
     }
     let mut area = band(start_y, 1.);
     let mut lines = Vec::new();
@@ -3376,6 +3525,7 @@ fn layout_inline_atoms(
     let mut anchors = Vec::new();
     let mut pen_x = 0.0f32;
     let mut pending_space = 0.0f32;
+    let mut had_break = false;
     let strut = Strut::new(ctx.fonts, &parent.style);
     let mut metrics = strut.metrics();
 
@@ -3384,10 +3534,17 @@ fn layout_inline_atoms(
                        cur: &mut Vec<PlacedItem>,
                        pen_x: &mut f32,
                        pending_sp: &mut f32,
-                       metrics: &mut line_box::Metrics| {
+                       metrics: &mut line_box::Metrics,
+                       hard_break_after: bool| {
         let (ascent, height) = metrics.finish();
         lines.push(Line {
-            items: std::mem::take(cur), width: *pen_x, ascent, height, area: *area,
+            items: std::mem::take(cur),
+            width: *pen_x,
+            ascent,
+            height,
+            area: *area,
+            bidi_reordered: false,
+            hard_break_after,
         });
         *area = band(area.0 + height, 1.);
         *pen_x = 0.0;
@@ -3398,7 +3555,14 @@ fn layout_inline_atoms(
     for atom in atoms {
         match atom {
             InlineAtom::Anchor(anchor) => {
-                anchors.push((anchor, lines.len(), pen_x + pending_space, !cur_line.is_empty()));
+                anchors.push((
+                    anchor,
+                    lines.len(),
+                    cur_line.len(),
+                    pen_x + pending_space,
+                    pending_space,
+                    !cur_line.is_empty(),
+                ));
             }
             InlineAtom::LineBreak => {
                 finish_line(
@@ -3408,7 +3572,9 @@ fn layout_inline_atoms(
                     &mut pen_x,
                     &mut pending_space,
                     &mut metrics,
+                    true,
                 );
+                had_break = true;
             }
             InlineAtom::Word {
                 leading_space,
@@ -3426,6 +3592,8 @@ fn layout_inline_atoms(
                     }
                     continue;
                 }
+                let had_space = had_break || pending_space > 0.0 || leading_space > 0.0;
+                had_break = false;
                 let sp = if cur_line.is_empty() {
                     0.0
                 } else {
@@ -3439,6 +3607,7 @@ fn layout_inline_atoms(
                         &mut pen_x,
                         &mut pending_space,
                         &mut metrics,
+                        false,
                     );
                 } else {
                     pen_x += sp;
@@ -3455,9 +3624,17 @@ fn layout_inline_atoms(
                 metrics.include(vertical, line_h);
                 let x_rel = pen_x;
                 pen_x += width;
-                cur_line.push(PlacedItem { x_rel, vertical, atom });
+                cur_line.push(PlacedItem {
+                    x_rel,
+                    vertical,
+                    atom,
+                    space_before: had_space,
+                    rtl_level: false,
+                });
             }
             InlineAtom::AtomicBox(b) => {
+                let had_space = had_break || pending_space > 0.0;
+                had_break = false;
                 let mb = b.dims.margin_box();
                 let sp = if cur_line.is_empty() { 0.0 } else { pending_space };
                 if !nowrap && !cur_line.is_empty() && pen_x + sp + mb.width > area.2 + 0.5 {
@@ -3468,6 +3645,7 @@ fn layout_inline_atoms(
                         &mut pen_x,
                         &mut pending_space,
                         &mut metrics,
+                        false,
                     );
                 } else {
                     pen_x += sp;
@@ -3484,6 +3662,8 @@ fn layout_inline_atoms(
                     x_rel,
                     vertical,
                     atom: InlineAtom::AtomicBox(b),
+                    space_before: had_space,
+                    rtl_level: false,
                 });
             }
         }
@@ -3491,7 +3671,15 @@ fn layout_inline_atoms(
 
     if !cur_line.is_empty() {
         let (ascent, height) = metrics.finish();
-        lines.push(Line { items: cur_line, width: pen_x, ascent, height, area });
+        lines.push(Line {
+            items: cur_line,
+            width: pen_x,
+            ascent,
+            height,
+            area,
+            bidi_reordered: false,
+            hard_break_after: false,
+        });
     }
 
     let limit = parent.style.line_clamp.unwrap_or(usize::MAX);
@@ -3514,19 +3702,19 @@ fn layout_inline_atoms(
                 let room = line.area.2 - item.x_rel - dots;
                 if room >= 0. || only {
                     if *width > room {
-                        let mut lo = 0;
-                        let mut hi = text.len();
+                        let stops: Vec<usize> =
+                            ferrum_render::text::grapheme_boundaries(text).collect();
+                        let mut lo = 0usize;
+                        let mut hi = stops.len().saturating_sub(1);
                         while lo < hi {
-                            let mut mid = lo + (hi - lo).div_ceil(2);
-                            while !text.is_char_boundary(mid) { mid += 1; }
-                            if measure(&text[..mid]) <= room {
+                            let mid = lo + (hi - lo).div_ceil(2);
+                            if measure(&text[..stops[mid]]) <= room {
                                 lo = mid;
                             } else {
                                 hi = mid - 1;
-                                while !text.is_char_boundary(hi) { hi -= 1; }
                             }
                         }
-                        text.truncate(lo);
+                        text.truncate(stops[lo]);
                     }
                     text.push('\u{2026}');
                     *width = measure(text);
@@ -3546,18 +3734,385 @@ fn layout_inline_atoms(
         }
         (locations, height)
     });
-    let mut starts = HashMap::new();
     let align_offset = |avail_w: f32, line_w: f32| match align {
             TextAlign::Center => ((avail_w - line_w) * 0.5).max(0.0),
             TextAlign::Right => (avail_w - line_w).max(0.0),
             _ => 0.0,
     };
-    for (anchor, index, pen, follows_content) in anchors {
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LineDir {
+        L,
+        R,
+        Num,
+        Neutral,
+    }
+    let classify_text = |s: &str| -> LineDir {
+        let mut saw_digit = false;
+        for ch in s.chars() {
+            let cp = ch as u32;
+            if ch.is_ascii_digit() || matches!(cp, 0x0660..=0x0669 | 0x06F0..=0x06F9) {
+                saw_digit = true;
+                continue;
+            }
+            if matches!(
+                cp,
+                0x060C | 0x061B | 0x061F | 0x066A | 0x066B | 0x066C | 0xFD3E | 0xFD3F
+            ) {
+                continue;
+            }
+            if ferrum_render::text::is_rtl_char(ch) {
+                return LineDir::R;
+            }
+            if ch.is_alphabetic() {
+                return LineDir::L;
+            }
+        }
+        if saw_digit { LineDir::Num } else { LineDir::Neutral }
+    };
+    let classify_atom = |atom: &InlineAtom| -> LineDir {
+        match atom {
+            InlineAtom::Word { text, .. } => classify_text(text),
+            InlineAtom::AtomicBox(abox) => {
+                if !abox.style.direction_rtl {
+                    // Explicit `dir="ltr"` atomic inline (e.g. `<span dir="ltr">`).
+                    if parent.style.direction_rtl {
+                        return LineDir::L;
+                    }
+                }
+                for run in &abox.text_runs {
+                    let d = classify_text(&run.text);
+                    if d != LineDir::Neutral {
+                        return d;
+                    }
+                }
+                for child in &abox.children {
+                    for run in &child.text_runs {
+                        let d = classify_text(&run.text);
+                        if d != LineDir::Neutral {
+                            return d;
+                        }
+                    }
+                }
+                LineDir::Neutral
+            }
+            _ => LineDir::Neutral,
+        }
+    };
+    let atom_width = |atom: &InlineAtom| -> f32 {
+        match atom {
+            InlineAtom::Word { width, .. } => *width,
+            InlineAtom::AtomicBox(abox) => abox.dims.margin_box().width,
+            _ => 0.0,
+        }
+    };
+
+    // Resolve UAX #9 embedding levels across each bidi paragraph (spanning
+    // soft-wrapped lines, separated only by explicit `<br>` hard breaks), then
+    // apply UAX #9 L2 visual reordering per line BEFORE resolving inline anchors
+    // (`ctx.inline_containers`, `ctx.static_positions`) so positioned descendants
+    // align with the visual placement of their owners.
+    let para_rtl = parent.style.direction_rtl;
+    let para_level: u8 = if para_rtl { 1 } else { 0 };
+    let mut p_start = 0usize;
+    while p_start < lines.len() {
+        let mut p_end = p_start + 1;
+        while p_end < lines.len() && !lines[p_end - 1].hard_break_after {
+            p_end += 1;
+        }
+        let para_has_rtl = lines[p_start..p_end].iter().any(|line| {
+            line.items.iter().any(|p| match &p.atom {
+                InlineAtom::Word { text, .. } => text
+                    .chars()
+                    .any(|ch| ferrum_render::text::is_rtl_char(ch) || matches!(ch, '\u{0660}'..='\u{0669}')),
+                InlineAtom::AtomicBox(_) => classify_atom(&p.atom) == LineDir::R,
+                _ => false,
+            })
+        });
+        if !para_rtl && !para_has_rtl {
+            p_start = p_end;
+            continue;
+        }
+
+        // Build one logical character stream for the entire bidi paragraph so
+        // W1-W7 / N1-N2 / I1-I2 preserve directional context across soft wraps.
+        struct ItemSpan {
+            gap_before: Option<(f32, usize)>,
+            char_start: usize,
+            char_end: usize,
+        }
+        let mut para_text = String::new();
+        let mut char_pos = 0usize;
+        let mut line_spans: Vec<Vec<ItemSpan>> = Vec::with_capacity(p_end - p_start);
+        for li in p_start..p_end {
+            let line = &lines[li];
+            if li > p_start && line.items.first().is_some_and(|it| it.space_before) {
+                para_text.push(' ');
+                char_pos += 1;
+            }
+            let mut spans = Vec::with_capacity(line.items.len());
+            let mut prev_end = 0.0f32;
+            for (idx, placed) in line.items.iter().enumerate() {
+                let gap = (placed.x_rel - prev_end).max(0.0);
+                let gap_before = if idx > 0 && gap > 0.01 {
+                    let g_idx = char_pos;
+                    para_text.push(' ');
+                    char_pos += 1;
+                    Some((gap, g_idx))
+                } else {
+                    None
+                };
+                let char_start = char_pos;
+                match &placed.atom {
+                    InlineAtom::Word { text, .. } => {
+                        para_text.push_str(text);
+                        char_pos += text.chars().count();
+                    }
+                    _ => {
+                        let rep = match classify_atom(&placed.atom) {
+                            LineDir::L => 'A',
+                            LineDir::R => '\u{05D0}',
+                            LineDir::Num => '0',
+                            LineDir::Neutral => '\u{FFFC}',
+                        };
+                        para_text.push(rep);
+                        char_pos += 1;
+                    }
+                }
+                spans.push(ItemSpan {
+                    gap_before,
+                    char_start,
+                    char_end: char_pos,
+                });
+                prev_end = placed.x_rel + atom_width(&placed.atom);
+            }
+            line_spans.push(spans);
+        }
+
+        let para_levels = ferrum_render::text::resolve_bidi_levels(&para_text, Some(para_rtl));
+
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Item(usize),
+            Gap(f32),
+        }
+        for (offset, spans) in line_spans.into_iter().enumerate() {
+            let li = p_start + offset;
+            let line = &mut lines[li];
+            if line.items.is_empty() {
+                continue;
+            }
+            let needs_split = line.items.iter().zip(spans.iter()).any(|(p, sp)| {
+                matches!(&p.atom, InlineAtom::Word { .. })
+                    && sp.char_end.saturating_sub(sp.char_start) > 1
+                    && para_levels[sp.char_start..sp.char_end]
+                        .windows(2)
+                        .any(|w| w[0] != w[1])
+            });
+
+            let mut resolved_items: Vec<(Option<(f32, usize)>, u8)> =
+                Vec::with_capacity(line.items.len() + 2);
+            if needs_split {
+                let mut cursor_x = 0.0f32;
+                let mut prev_old_end = 0.0f32;
+                let mut new_items = Vec::with_capacity(line.items.len() + 2);
+                let mut boundary_map = Vec::with_capacity(line.items.len() + 1);
+                for (placed, sp) in std::mem::take(&mut line.items).into_iter().zip(spans) {
+                    boundary_map.push(new_items.len());
+                    let gap = (placed.x_rel - prev_old_end).max(0.0);
+                    cursor_x += gap;
+                    let old_w = atom_width(&placed.atom);
+                    prev_old_end = placed.x_rel + old_w;
+                    let item_lvls = &para_levels[sp.char_start..sp.char_end];
+                    let has_mixed_lvls =
+                        item_lvls.len() > 1 && item_lvls.windows(2).any(|w| w[0] != w[1]);
+                    if has_mixed_lvls
+                        && let InlineAtom::Word {
+                            text_node,
+                            style_node,
+                            style,
+                            text,
+                            ascent,
+                            line_h,
+                            leading_space,
+                            inline_bg,
+                            ..
+                        } = placed.atom
+                    {
+                        let mut parts: Vec<(&str, u8)> = Vec::new();
+                        let mut start_b = 0usize;
+                        let mut prev_lvl = item_lvls[0];
+                        for ((byte_idx, _), &lvl) in
+                            text.char_indices().zip(item_lvls.iter()).skip(1)
+                        {
+                            if lvl != prev_lvl {
+                                parts.push((&text[start_b..byte_idx], prev_lvl));
+                                start_b = byte_idx;
+                                prev_lvl = lvl;
+                            }
+                        }
+                        if start_b < text.len() {
+                            parts.push((&text[start_b..], prev_lvl));
+                        }
+                        for (pi, (part, lvl)) in parts.into_iter().enumerate() {
+                            let pw = ctx.fonts.measure_style(part, &style);
+                            new_items.push(PlacedItem {
+                                x_rel: cursor_x,
+                                vertical: placed.vertical,
+                                atom: InlineAtom::Word {
+                                    text_node,
+                                    style_node,
+                                    style: style.clone(),
+                                    text: part.to_owned(),
+                                    width: pw,
+                                    ascent,
+                                    line_h,
+                                    leading_space: if pi == 0 { leading_space } else { 0.0 },
+                                    inline_bg,
+                                },
+                                space_before: if pi == 0 { placed.space_before } else { false },
+                                rtl_level: false,
+                            });
+                            resolved_items.push((if pi == 0 { sp.gap_before } else { None }, lvl));
+                            cursor_x += pw;
+                        }
+                    } else {
+                        let lvl = item_lvls.first().copied().unwrap_or(para_level);
+                        new_items.push(PlacedItem { x_rel: cursor_x, ..placed });
+                        resolved_items.push((sp.gap_before, lvl));
+                        cursor_x += old_w;
+                    }
+                }
+                boundary_map.push(new_items.len());
+                line.items = new_items;
+                line.width = cursor_x;
+                for (_, a_line, a_item, _, _, _) in &mut anchors {
+                    if *a_line == li {
+                        let idx = (*a_item).min(boundary_map.len() - 1);
+                        *a_item = boundary_map[idx];
+                    }
+                }
+            } else {
+                for sp in spans {
+                    let lvl = para_levels
+                        .get(sp.char_start)
+                        .copied()
+                        .unwrap_or(para_level);
+                    resolved_items.push((sp.gap_before, lvl));
+                }
+            }
+
+            let mut slots = Vec::with_capacity(resolved_items.len() * 2);
+            let mut slot_levels = Vec::with_capacity(resolved_items.len() * 2);
+            for (idx, (gap_before, lvl)) in resolved_items.into_iter().enumerate() {
+                if let Some((g_w, g_char_idx)) = gap_before {
+                    slots.push(Slot::Gap(g_w));
+                    slot_levels.push(para_levels[g_char_idx]);
+                }
+                slots.push(Slot::Item(idx));
+                slot_levels.push(lvl);
+            }
+
+            let n = slots.len();
+            let max_level = slot_levels.iter().copied().max().unwrap_or(0);
+            if max_level > 0 {
+                let min_odd = slot_levels
+                    .iter()
+                    .copied()
+                    .filter(|&l| l % 2 == 1)
+                    .min()
+                    .unwrap_or(1);
+                let mut lvl = max_level;
+                while lvl >= min_odd {
+                    let mut j = 0;
+                    while j < n {
+                        if slot_levels[j] >= lvl {
+                            let s = j;
+                            while j < n && slot_levels[j] >= lvl {
+                                j += 1;
+                            }
+                            slots[s..j].reverse();
+                            slot_levels[s..j].reverse();
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if lvl == 0 {
+                        break;
+                    }
+                    lvl -= 1;
+                }
+                // Assign visual X offsets while keeping `line.items` (and thus
+                // `parent.text_runs` / `parent.children`) in logical DOM order for
+                // find-in-page, selection extraction, and CSS painting order.
+                let mut cursor = 0.0f32;
+                for (slot, level) in slots.into_iter().zip(slot_levels.into_iter()) {
+                    match slot {
+                        Slot::Gap(g) => cursor += g,
+                        Slot::Item(idx) => {
+                            line.items[idx].x_rel = cursor;
+                            line.items[idx].rtl_level = level % 2 == 1;
+                            cursor += atom_width(&line.items[idx].atom);
+                        }
+                    }
+                }
+                line.bidi_reordered = true;
+            }
+        }
+        p_start = p_end;
+    }
+
+    let visual_anchor_x = |line: &Line, item_idx: usize, logical_pen: f32, lead_gap: f32| -> f32 {
+        if !line.bidi_reordered {
+            return logical_pen;
+        }
+        let clamped = item_idx.min(line.items.len());
+        if clamped > 0 {
+            let prev = &line.items[clamped - 1];
+            if prev.rtl_level {
+                (prev.x_rel - lead_gap).max(0.0)
+            } else {
+                (prev.x_rel + atom_width(&prev.atom) + lead_gap).min(line.width)
+            }
+        } else if let Some(first) = line.items.first() {
+            if first.rtl_level {
+                first.x_rel + atom_width(&first.atom)
+            } else {
+                first.x_rel
+            }
+        } else if para_rtl {
+            line.width
+        } else {
+            0.0
+        }
+    };
+    let visual_span_bounds = |line: &Line, from: usize, to: usize| -> Option<(f32, f32)> {
+        let lo = from.min(line.items.len());
+        let hi = to.min(line.items.len());
+        if lo >= hi {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for item in &line.items[lo..hi] {
+            let left = item.x_rel;
+            let right = left + atom_width(&item.atom);
+            min_x = min_x.min(left);
+            max_x = max_x.max(right);
+        }
+        Some((min_x, max_x))
+    };
+
+    let mut starts: HashMap<NodeId, (usize, usize)> = HashMap::new();
+    for (anchor, index, item_idx, pen, lead_gap, follows_content) in anchors {
         let (y, x, width) = lines.get(index).map_or(area, |line| line.area);
         let line_width = lines.get(index).map_or(0., |line| line.width);
         let height = lines.get(index).map_or(parent.style.line_height, |line| line.height);
         let line_left = x + align_offset(width, line_width) - parent.dims.content.x;
-        let x = line_left + pen;
+        let vis_pen = lines
+            .get(index)
+            .map_or(pen, |line| visual_anchor_x(line, item_idx, pen, lead_gap));
+        let x = line_left + vis_pen;
         let y = y - parent.dims.content.y;
         match anchor {
             InlineAnchor::Empty(id) => {
@@ -3581,15 +4136,34 @@ fn layout_inline_atoms(
                 ctx.static_positions.insert(id, pos);
             }
             InlineAnchor::Start(id) => {
-                if fragmented.is_some() { starts.insert(id, index); }
-                // Hold the start fragment's remaining width until the end
-                // marker tells us whether this inline crosses a line break.
-                ctx.inline_containers.insert(id, Rect { x, y, width: (line_width - pen).max(0.), height });
+                starts.insert(id, (index, item_idx));
+                let rect = if let Some(line) = lines.get(index)
+                    && line.bidi_reordered
+                {
+                    if let Some((min_x, max_x)) =
+                        visual_span_bounds(line, item_idx, line.items.len())
+                    {
+                        Rect {
+                            x: line_left + min_x,
+                            y,
+                            width: (max_x - min_x).max(0.),
+                            height,
+                        }
+                    } else {
+                        Rect { x, y, width: 0., height }
+                    }
+                } else {
+                    // Hold the start fragment's remaining width until the end
+                    // marker tells us whether this inline crosses a line break.
+                    Rect { x, y, width: (line_width - pen).max(0.), height }
+                };
+                ctx.inline_containers.insert(id, rect);
             }
             InlineAnchor::End(id) => {
                 let rtl = ctx.styles[&id].direction_rtl;
+                let start_info = starts.remove(&id);
                 if let Some((places, _)) = &fragmented
-                    && let Some(first) = starts.remove(&id)
+                    && let Some((first, _)) = start_info
                     && first < places.len()
                 {
                     let trailing_break = !follows_content && index > first;
@@ -3600,12 +4174,24 @@ fn layout_inline_atoms(
                     {
                         let start = ctx.inline_containers[&id];
                         let end = &lines[last];
-                        let pen = if trailing_break { end.width } else { pen.min(end.width) };
                         let end_left = start_x - parent.dims.content.x + align_offset(end.area.2, end.width);
                         let (left, right) = if rtl {
-                            (end_left, start.right() - places[first].x)
+                            let end_min = if !trailing_break && end.bidi_reordered {
+                                visual_span_bounds(end, 0, item_idx).map_or(0., |(min_x, _)| min_x)
+                            } else {
+                                0.
+                            };
+                            (end_left + end_min, start.right() - places[first].x)
                         } else {
-                            (start.x - places[first].x, end_left + pen)
+                            let end_pen = if trailing_break {
+                                end.width
+                            } else if end.bidi_reordered {
+                                visual_span_bounds(end, 0, item_idx)
+                                    .map_or(vis_pen.min(end.width), |(_, max_x)| max_x)
+                            } else {
+                                pen.min(end.width)
+                            };
+                            (start.x - places[first].x, end_left + end_pen)
                         };
                         let mut pieces = Vec::new();
                         let mut i = first;
@@ -3629,13 +4215,40 @@ fn layout_inline_atoms(
                     }
                 }
                 if let Some(rect) = ctx.inline_containers.get_mut(&id) {
-                    // A pending space at the end of the line collapses away.
-                    // For a fragmented RTL inline the logical start is the
-                    // right edge of its first fragment and the logical end
-                    // is the left edge of the last one.
-                    if rtl && y > rect.y {
-                        rect.width = (rect.right() - line_left).max(0.);
-                        rect.x = line_left;
+                    if let Some((start_line, start_item)) = start_info
+                        && start_line == index
+                        && let Some(line) = lines.get(index)
+                        && line.bidi_reordered
+                    {
+                        if let Some((min_x, max_x)) =
+                            visual_span_bounds(line, start_item, item_idx)
+                        {
+                            rect.x = line_left + min_x;
+                            rect.width = (max_x - min_x).max(0.);
+                        } else {
+                            rect.x = x;
+                            rect.width = 0.;
+                        }
+                    } else if rtl && y > rect.y {
+                        // A pending space at the end of the line collapses away.
+                        // For a fragmented RTL inline the logical start is the
+                        // right edge of its first fragment and the logical end
+                        // is the left edge of the last one.
+                        let end_x = if let Some(line) = lines.get(index)
+                            && line.bidi_reordered
+                            && let Some((min_x, _)) = visual_span_bounds(line, 0, item_idx)
+                        {
+                            line_left + min_x
+                        } else {
+                            line_left
+                        };
+                        rect.width = (rect.right() - end_x).max(0.);
+                        rect.x = end_x;
+                    } else if let Some(line) = lines.get(index)
+                        && line.bidi_reordered
+                        && let Some((_, max_x)) = visual_span_bounds(line, 0, item_idx)
+                    {
+                        rect.width = (line_left + max_x - rect.x).max(0.);
                     } else {
                         rect.width = (line_left + pen.min(line_width) - rect.x).max(0.);
                     }
@@ -3644,8 +4257,9 @@ fn layout_inline_atoms(
             }
         }
     }
+
     let mut line_y = start_y;
-    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w) } in lines {
+    for Line { items: items_in_line, width: line_w, ascent: line_asc, height: line_h, area: (y, start_x, avail_w), bidi_reordered, .. } in lines {
         line_y = y;
         let align_offset = align_offset(avail_w, line_w);
         parent.last_baseline = Some(line_y + line_asc - parent.dims.content.y);
@@ -3656,7 +4270,7 @@ fn layout_inline_atoms(
                 InlineAtom::Word {
                     text_node,
                     style_node,
-                    style,
+                    mut style,
                     text,
                     width,
                     ascent,
@@ -3664,6 +4278,9 @@ fn layout_inline_atoms(
                     inline_bg,
                     ..
                 } => {
+                    if bidi_reordered {
+                        style.direction_rtl = placed.rtl_level;
+                    }
                     // Generated inline text belongs to its owner's element,
                     // but its relative inset belongs to the pseudo-element.
                     let (dx, dy) = if text_node == style_node {
@@ -3685,6 +4302,7 @@ fn layout_inline_atoms(
                         baseline_y: top + ascent,
                         text,
                         inline_bg,
+                        space_before: placed.space_before,
                     });
                 }
                 InlineAtom::AtomicBox(mut abox) => {
@@ -4271,5 +4889,535 @@ mod overlay_and_scroll_tests {
         let dialog = tree.node_bounds[&doc.get_element_by_id("box").unwrap()];
         assert!((dialog.width - 380.0).abs() < 1.0, "dialog must shrink to min-width, got {dialog:?}");
         assert!((dialog.x - 210.0).abs() < 1.0, "dialog must be centered, got {dialog:?}");
+    }
+
+    #[test]
+    fn rtl_inline_layout_reorders_words_visually_and_keeps_ltr_runs_intact() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم</p>\
+             <p id='mix' dir='rtl'>اضغط Ctrl + D للبحث</p>",
+            "body{margin:0;width:500px;font-size:16px} p{margin:0}",
+            500.0,
+            300.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let ar_id = doc.get_element_by_id("ar").unwrap();
+        let ar_runs = runs_for(&tree.root, ar_id).expect("ar paragraph runs");
+        let w1 = ar_runs.iter().find(|r| r.text == "مرحبا").expect("first Arabic word");
+        let w2 = ar_runs.iter().find(|r| r.text == "بالعالم").expect("second Arabic word");
+        assert!(
+            w1.rect.x > w2.rect.x,
+            "first logical Arabic word must appear to the RIGHT of the second: w1={:?} w2={:?}",
+            w1.rect,
+            w2.rect
+        );
+
+        let mix_id = doc.get_element_by_id("mix").unwrap();
+        let mix_runs = runs_for(&tree.root, mix_id).expect("mixed paragraph runs");
+        let first_ar = mix_runs.iter().find(|r| r.text == "اضغط").unwrap();
+        let ctrl = mix_runs.iter().find(|r| r.text == "Ctrl").unwrap();
+        let plus = mix_runs.iter().find(|r| r.text == "+").unwrap();
+        let d_key = mix_runs.iter().find(|r| r.text == "D").unwrap();
+        let last_ar = mix_runs.iter().find(|r| r.text == "للبحث").unwrap();
+        // Visual Left-to-Right order: للبحث  Ctrl + D  اضغط
+        assert!(
+            last_ar.rect.x < ctrl.rect.x
+                && ctrl.rect.x < plus.rect.x
+                && plus.rect.x < d_key.rect.x
+                && d_key.rect.x < first_ar.rect.x,
+            "expected visual order [للبحث, Ctrl, +, D, اضغط], got xs: last={} ctrl={} plus={} d={} first={}",
+            last_ar.rect.x,
+            ctrl.rect.x,
+            plus.rect.x,
+            d_key.rect.x,
+            first_ar.rect.x
+        );
+    }
+
+    #[test]
+    fn cjk_and_thai_wrap_cleanly_without_splitting_combining_marks() {
+        // CJK sentence with kinsoku punctuation must wrap across multiple lines inside narrow box
+        // and never start a line with closing punctuation `。` or `，`.
+        let (doc, tree) = layout_for(
+            "<p id='zh'>点击地址栏左侧的图标，即可管理所有网站的数据。</p>\
+             <p id='ja'>ブックマークと履歴の設定を管理します。</p>\
+             <p id='th'>การตั้งค่าภาษาไทยและข้อมูลเว็บไซต์ทั้งหมดสำหรับการใช้งาน</p>",
+            "body{margin:0;width:120px;font-size:16px} p{margin:0;width:120px}",
+            200.0,
+            600.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        let zh_runs = runs_for(&tree.root, doc.get_element_by_id("zh").unwrap()).unwrap();
+        let zh_ys: std::collections::BTreeSet<i32> =
+            zh_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(zh_ys.len() >= 2, "Chinese paragraph must wrap onto multiple lines: {zh_ys:?}");
+        for run in zh_runs {
+            assert!(
+                !run.text.starts_with('，') && !run.text.starts_with('。'),
+                "kinsoku closing punctuation must not start a unit: {:?}",
+                run.text
+            );
+        }
+
+        let ja_runs = runs_for(&tree.root, doc.get_element_by_id("ja").unwrap()).unwrap();
+        let ja_ys: std::collections::BTreeSet<i32> =
+            ja_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(ja_ys.len() >= 2, "Japanese paragraph must wrap onto multiple lines: {ja_ys:?}");
+        for run in ja_runs {
+            assert!(
+                !run.text.starts_with('ッ') && !run.text.starts_with('ー') && !run.text.starts_with('。'),
+                "Japanese small kana / chouonpu / period must stay attached: {:?}",
+                run.text
+            );
+        }
+
+        let th_runs = runs_for(&tree.root, doc.get_element_by_id("th").unwrap()).unwrap();
+        let th_ys: std::collections::BTreeSet<i32> =
+            th_runs.iter().map(|r| r.rect.y.round() as i32).collect();
+        assert!(th_ys.len() >= 2, "Thai paragraph must wrap onto multiple lines: {th_ys:?}");
+        for run in th_runs {
+            let first = run.text.chars().next().unwrap();
+            let is_thai_mark = matches!(
+                first as u32,
+                0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0E33
+            );
+            assert!(
+                !is_thai_mark,
+                "Thai combining mark must never be split to the start of a run: {:?}",
+                run.text
+            );
+        }
+        // Leading vowel `แ` in `และ` must stay attached to its consonant cluster.
+        assert!(
+            th_runs.iter().all(|r| r.text != "แ" && r.text != "เ"),
+            "Thai leading vowels must not orphan from their base consonant"
+        );
+    }
+
+    #[test]
+    fn cjk_and_thai_min_content_width_does_not_blow_out_flex_or_table() {
+        let (doc, tree) = layout_for(
+            "<div id='flex'><div id='zh_item'>点击地址栏左侧的图标即可管理所有网站的数据</div></div>\
+             <table id='tbl'><tr><td id='th_cell'>การตั้งค่าภาษาไทยและข้อมูลเว็บไซต์ทั้งหมด</td></tr></table>",
+            "body{margin:0;width:160px;font-size:16px}\
+             #flex{display:flex;width:160px}\
+             #tbl{width:160px}",
+            160.0,
+            400.0,
+        );
+        let zh_item = tree.node_bounds[&doc.get_element_by_id("zh_item").unwrap()];
+        let th_cell = tree.node_bounds[&doc.get_element_by_id("th_cell").unwrap()];
+        assert!(
+            zh_item.width <= 161.0,
+            "Chinese flex item min-content must allow shrinking to container: {zh_item:?}"
+        );
+        assert!(
+            th_cell.width <= 161.0,
+            "Thai table cell min-content must allow wrapping inside container: {th_cell:?}"
+        );
+    }
+
+    #[test]
+    fn rtl_inline_classifies_arabic_indic_digits_as_num_and_arabic_punctuation_as_neutral() {
+        // UAX #9 verification in RTL paragraphs:
+        // 1. Arabic question mark `؟` is Neutral (ON): between two LTR runs (`HTTP 123` and `FTP`)
+        //    it takes L (level 2) rather than splitting the LTR sequence like a strong R character.
+        // 2. Arabic-Indic digits `١٢٣` are AN (level 2, LTR digit order `!direction_rtl`): unlike
+        //    European digits `EN`, W7 does not rewrite `AN` to `L`, and N1 treats `AN` as `R`, so
+        //    the space between `HTTP` (L) and `١٢٣` (AN) takes the RTL paragraph level (1),
+        //    producing visual order `مرحبا < ؟ < ١٢٣ < HTTP`.
+        let (doc, tree) = layout_for(
+            "<p id='en_q' dir='rtl'>HTTP 123 ؟ FTP</p>\
+             <p id='an_ar' dir='rtl'>HTTP ١٢٣ ؟ مرحبا</p>",
+            "body{margin:0;width:500px;font-size:16px} p{margin:0;width:500px}",
+            500.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        let en_runs = runs_for(&tree.root, doc.get_element_by_id("en_q").unwrap()).unwrap();
+        let e_http = en_runs.iter().find(|r| r.text == "HTTP").unwrap();
+        let e_num = en_runs.iter().find(|r| r.text == "123").unwrap();
+        let e_qmark = en_runs.iter().find(|r| r.text == "؟").unwrap();
+        let e_ftp = en_runs.iter().find(|r| r.text == "FTP").unwrap();
+        assert!(
+            e_http.rect.x < e_num.rect.x
+                && e_num.rect.x < e_qmark.rect.x
+                && e_qmark.rect.x < e_ftp.rect.x,
+            "neutral `؟` and W7 `EN` digits must stay in LTR order inside `HTTP 123 ؟ FTP`, got xs: http={} num={} qmark={} ftp={}",
+            e_http.rect.x,
+            e_num.rect.x,
+            e_qmark.rect.x,
+            e_ftp.rect.x
+        );
+        assert!(!e_qmark.style.direction_rtl);
+
+        let an_runs = runs_for(&tree.root, doc.get_element_by_id("an_ar").unwrap()).unwrap();
+        let http = an_runs.iter().find(|r| r.text == "HTTP").unwrap();
+        let digits = an_runs.iter().find(|r| r.text == "١٢٣").unwrap();
+        let qmark = an_runs.iter().find(|r| r.text == "؟").unwrap();
+        let arabic = an_runs.iter().find(|r| r.text == "مرحبا").unwrap();
+        assert!(
+            arabic.rect.x < qmark.rect.x
+                && qmark.rect.x < digits.rect.x
+                && digits.rect.x < http.rect.x,
+            "UAX #9 AN digits `١٢٣` must sit between `؟` and `HTTP` in RTL paragraph, got xs: arabic={} qmark={} digits={} http={}",
+            arabic.rect.x,
+            qmark.rect.x,
+            digits.rect.x,
+            http.rect.x
+        );
+        assert!(!digits.style.direction_rtl, "AN digits must keep level-2 LTR digit order");
+        assert!(arabic.style.direction_rtl && qmark.style.direction_rtl);
+    }
+
+    #[test]
+    fn cjk_and_thai_copy_and_find_preserve_unspaced_boundaries() {
+        let (doc, tree) = layout_for(
+            "<p id='zh'>中文测试</p>\
+             <p id='zhw' style='width:38px'>中文测试</p>\
+             <p id='th'>การตั้งค่าภาษาไทย</p>\
+             <p id='en'>hello world</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0 0 8px 0}",
+            400.0,
+            400.0,
+        );
+        let select_id = |id: &str| {
+            let b = tree.node_bounds[&doc.get_element_by_id(id).unwrap()];
+            tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.))
+                .0
+        };
+        assert_eq!(select_id("zh"), "中文测试");
+        assert_eq!(select_id("zhw"), "中文测试");
+        assert_eq!(select_id("th"), "การตั้งค่าภาษาไทย");
+        assert_eq!(select_id("en"), "hello world");
+
+        assert_eq!(tree.find_text_matches("中文测试").len(), 2);
+        assert_eq!(tree.find_text_matches("การตั้งค่าภาษาไทย").len(), 1);
+        assert_eq!(tree.find_text_matches("hello world").len(), 1);
+    }
+
+    #[test]
+    fn rtl_find_in_page_and_selection_preserve_logical_order_and_highlight_geometry() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        let b = tree.node_bounds[&doc.get_element_by_id("ar").unwrap()];
+        let (copied, _) = tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
+        assert_eq!(copied, "مرحبا بالعالم");
+
+        let full = tree.find_text_matches("مرحبا بالعالم");
+        assert_eq!(full.len(), 1, "RTL phrase must match in logical order");
+        assert!(
+            full[0].continuation.is_empty(),
+            "single-line RTL phrase match should merge into one rect: {:?}",
+            full[0]
+        );
+
+        let head = tree.find_text_matches("مر");
+        let tail = tree.find_text_matches("حبا");
+        assert_eq!(head.len(), 1);
+        assert_eq!(tail.len(), 1);
+        // Logical start of an RTL word ("مر") sits to the RIGHT of its logical end ("حبا").
+        assert!(
+            head[0].rect.x > tail[0].rect.x,
+            "expected RTL prefix 'مر' right of suffix 'حبا': head={:?} tail={:?}",
+            head[0].rect,
+            tail[0].rect
+        );
+    }
+
+    #[test]
+    fn rtl_inline_positioned_span_anchors_absolute_child_to_visual_text_position() {
+        let (doc, tree) = layout_for(
+            "<p id='p' dir='rtl'>\
+               <span style='position:relative'>مرحبا\
+                 <i id='left_abs' style='position:absolute;left:0;top:0;width:10px;height:10px'></i>\
+                 <i id='right_abs' style='position:absolute;right:0;top:0;width:10px;height:10px'></i>\
+                 <i id='auto_abs' style='position:absolute;width:10px;height:10px'></i>\
+               </span> بالعالم\
+             </p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let first = runs.iter().find(|r| r.text == "مرحبا").unwrap();
+        let second = runs.iter().find(|r| r.text == "بالعالم").unwrap();
+        assert!(
+            first.rect.x > second.rect.right(),
+            "first RTL word must sit visually right of second word: first={:?} second={:?}",
+            first.rect,
+            second.rect
+        );
+
+        let left_abs = tree.node_bounds[&doc.get_element_by_id("left_abs").unwrap()];
+        let right_abs = tree.node_bounds[&doc.get_element_by_id("right_abs").unwrap()];
+        let auto_abs = tree.node_bounds[&doc.get_element_by_id("auto_abs").unwrap()];
+        assert!(
+            (left_abs.x - first.rect.x).abs() < 1.5,
+            "left:0 absolute child must align with visual start of 'مرحبا': abs={left_abs:?} text={:?}",
+            first.rect
+        );
+        assert!(
+            (right_abs.right() - first.rect.right()).abs() < 1.5,
+            "right:0 absolute child must align with visual right of 'مرحبا': abs={right_abs:?} text={:?}",
+            first.rect
+        );
+        assert!(
+            (auto_abs.x - first.rect.x).abs() < 1.5,
+            "auto-positioned absolute child after 'مرحبا' must sit at its visual trailing edge: abs={auto_abs:?} text={:?}",
+            first.rect
+        );
+    }
+
+    #[test]
+    fn rtl_resolved_bidi_level_propagates_to_text_runs_for_shaping() {
+        let (doc, tree) = layout_for(
+            "<p id='ltr_in_rtl' dir='rtl'>one ( two ) three</p>\
+             <p id='ar_in_rtl' dir='rtl'>مرحبا ( بالعالم )</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        let ltr_runs = runs_for(&tree.root, doc.get_element_by_id("ltr_in_rtl").unwrap()).unwrap();
+        let one = ltr_runs.iter().find(|r| r.text == "one").unwrap();
+        let open = ltr_runs.iter().find(|r| r.text == "(").unwrap();
+        let two = ltr_runs.iter().find(|r| r.text == "two").unwrap();
+        let close = ltr_runs.iter().find(|r| r.text == ")").unwrap();
+        let three = ltr_runs.iter().find(|r| r.text == "three").unwrap();
+        assert!(
+            one.rect.x < open.rect.x
+                && open.rect.x < two.rect.x
+                && two.rect.x < close.rect.x
+                && close.rect.x < three.rect.x,
+            "expected LTR visual order `one ( two ) three`"
+        );
+        for run in [one, open, two, close, three] {
+            assert!(
+                !run.style.direction_rtl,
+                "standalone '{}' inside LTR segment of RTL paragraph must keep resolved LTR shaping",
+                run.text
+            );
+        }
+
+        let ar_runs = runs_for(&tree.root, doc.get_element_by_id("ar_in_rtl").unwrap()).unwrap();
+        for run in ar_runs {
+            assert!(
+                run.style.direction_rtl,
+                "token '{}' inside Arabic RTL segment must keep RTL shaping (mirroring brackets)",
+                run.text
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_and_thai_preserve_nonbreaking_spaces_and_word_joiners() {
+        assert_eq!(split_breakable_units("中\u{00A0}文"), vec!["中\u{00A0}文"]);
+        assert_eq!(split_breakable_units("中\u{2060}文"), vec!["中\u{2060}文"]);
+        assert_eq!(split_breakable_units("ก\u{00A0}ข"), vec!["ก\u{00A0}ข"]);
+        assert_eq!(
+            split_breakable_units("测中\u{00A0}文试"),
+            vec!["测", "中\u{00A0}文", "试"]
+        );
+
+        let (doc, tree) = layout_for(
+            "<p id='nbsp' style='width:24px'>中&nbsp;文</p>",
+            "body{margin:0;width:100px;font-size:16px} p{margin:0}",
+            100.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("nbsp").unwrap()).unwrap();
+        assert_eq!(runs.len(), 1, "中&nbsp;文 must stay one non-breakable run: {runs:?}");
+        assert_eq!(runs[0].text, "中\u{00A0}文");
+    }
+
+    #[test]
+    fn rtl_multiline_drag_selection_follows_rtl_line_direction() {
+        let (doc, tree) = layout_for(
+            "<p id='ar' dir='rtl'>مرحبا بالعالم<br>أهلا وسهلا</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("ar").unwrap()).unwrap();
+        assert_eq!(runs.len(), 4);
+        let l1_right = runs[0].rect.right();
+        let l1_y = runs[0].rect.y + runs[0].rect.height * 0.5;
+        let l2_left = runs[3].rect.x;
+        let l2_y = runs[3].rect.y + runs[3].rect.height * 0.5;
+
+        // Dragging from right edge of line 1 to left edge of line 2 selects the entire RTL paragraph.
+        let (copied, rects) = tree.extract_selected_text((l1_right, l1_y), (l2_left, l2_y));
+        assert_eq!(copied, "مرحبا بالعالم\nأهلا وسهلا");
+        assert_eq!(rects.len(), 4);
+
+        // Reverse drag (left edge of line 2 up to right edge of line 1) selects the same full text.
+        let (rev, rev_rects) = tree.extract_selected_text((l2_left, l2_y), (l1_right, l1_y));
+        assert_eq!(rev, "مرحبا بالعالم\nأهلا وسهلا");
+        assert_eq!(rev_rects.len(), 4);
+
+        // Partial multi-line RTL drag from the second word on line 1 to the first word on line 2.
+        let l1_w2_mid = runs[1].rect.x + runs[1].rect.width * 0.5;
+        let l2_w1_mid = runs[2].rect.x + runs[2].rect.width * 0.5;
+        let (part, _) = tree.extract_selected_text((l1_w2_mid, l1_y), (l2_w1_mid, l2_y));
+        assert_eq!(part, "بالعالم\nأهلا");
+
+        // Tight cross-line RTL drag (near bottom of line 1 to near top of line 2) must not collapse
+        // into a single-line box or invert start/end endpoints.
+        let (tight, _) = tree.extract_selected_text(
+            (l1_right, runs[0].rect.bottom() - 2.0),
+            (l2_left, runs[3].rect.y + 2.0),
+        );
+        assert_eq!(tight, "مرحبا بالعالم\nأهلا وسهلا");
+    }
+
+    #[test]
+    fn mixed_direction_word_splits_at_bidi_boundaries_before_line_reordering() {
+        let (doc, tree) = layout_for(
+            "<p id='p' dir='ltr'><span style='position:relative'>abcאבג\
+               <i id='pop' style='position:absolute;left:0;width:8px;height:8px'></i>\
+             </span> דהו</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:400px}",
+            400.0,
+            200.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+        let runs = runs_for(&tree.root, doc.get_element_by_id("p").unwrap()).unwrap();
+        let abc = runs.iter().find(|r| r.text == "abc").unwrap();
+        let heb1 = runs.iter().find(|r| r.text == "אבג").unwrap();
+        let heb2 = runs.iter().find(|r| r.text == "דהו").unwrap();
+        // Visual order left-to-right must be `abc`, then `דהו` (והד), then `אבג` (גבא).
+        assert!(
+            abc.rect.x < heb2.rect.x && heb2.rect.x < heb1.rect.x,
+            "expected visual order abc < דהו < אבג, got xs: abc={} heb2={} heb1={}",
+            abc.rect.x,
+            heb2.rect.x,
+            heb1.rect.x
+        );
+        assert!(!abc.style.direction_rtl);
+        assert!(heb1.style.direction_rtl && heb2.style.direction_rtl);
+
+        // Anchors for the positioned inline span must stay aligned after splitting `abcאבג`.
+        let pop = tree.node_bounds[&doc.get_element_by_id("pop").unwrap()];
+        assert!(
+            (pop.x - abc.rect.x).abs() <= 1.0,
+            "positioned child left:0 should align with span visual start: pop={pop:?} abc={:?}",
+            abc.rect
+        );
+
+        // Logical order & unspaced boundary between `abc` and `אבג` stay intact for find & copy.
+        assert_eq!(tree.find_text_matches("abcאבג דהו").len(), 1);
+        let b = tree.node_bounds[&doc.get_element_by_id("p").unwrap()];
+        let (copied, _) = tree.extract_selected_text((b.x, b.y), (b.right() + 2., b.bottom() - 1.));
+        assert_eq!(copied, "abcאבג דהו");
+    }
+
+    #[test]
+    fn wrapped_rtl_phrase_preserves_paragraph_bidi_context_across_soft_breaks_but_resets_on_br() {
+        let (doc, tree) = layout_for(
+            "<p id='soft' dir='ltr'>אבגדהוזחט 123 דהו</p>\
+             <p id='hard' dir='ltr'>אבגדהוזחט<br>123 דהו</p>\
+             <p id='nums' dir='ltr'>אבגדהוזחט 123 456</p>",
+            "body{margin:0;width:400px;font-size:16px} p{margin:0;width:96px}",
+            400.0,
+            300.0,
+        );
+        fn runs_for<'a>(node: &'a LayoutNode, id: NodeId) -> Option<&'a [TextRun]> {
+            if node.dom_node == Some(id) {
+                return Some(&node.text_runs);
+            }
+            node.children.iter().find_map(|c| runs_for(c, id))
+        }
+
+        // Soft wrap after `אבגדהוזחט`: `123` stays in the preceding RTL context (level 2),
+        // so line 2 visually places `דהו` to the LEFT of `123`.
+        let soft = runs_for(&tree.root, doc.get_element_by_id("soft").unwrap()).unwrap();
+        let w1 = soft.iter().find(|r| r.text == "אבגדהוזחט").unwrap();
+        let num = soft.iter().find(|r| r.text == "123").unwrap();
+        let w2 = soft.iter().find(|r| r.text == "דהו").unwrap();
+        assert!(num.rect.y > w1.rect.y + 4.0, "expected `123` to wrap onto line 2: {soft:?}");
+        assert!(
+            (num.rect.y - w2.rect.y).abs() < 2.0,
+            "expected `123` and `דהו` on the same wrapped line: {soft:?}"
+        );
+        assert!(
+            w2.rect.x < num.rect.x,
+            "soft-wrapped `123` must inherit line 1 RTL context (דהו left of 123), got w2={} num={}",
+            w2.rect.x,
+            num.rect.x
+        );
+        assert!(w2.style.direction_rtl && !num.style.direction_rtl);
+
+        // Explicit `<br>` starts a new UAX #9 bidi paragraph, so `123` resolves to LTR (level 0)
+        // and sits to the LEFT of `דהו`.
+        let hard = runs_for(&tree.root, doc.get_element_by_id("hard").unwrap()).unwrap();
+        let h_num = hard.iter().find(|r| r.text == "123").unwrap();
+        let h_w2 = hard.iter().find(|r| r.text == "דהו").unwrap();
+        assert!(
+            h_num.rect.x < h_w2.rect.x,
+            "after <br>, `123` must reset to LTR paragraph dir (123 left of דהו), got num={} w2={}",
+            h_num.rect.x,
+            h_w2.rect.x
+        );
+
+        // Soft-wrapped line with no RTL characters of its own (`123 456`) still inherits RTL
+        // paragraph context so `456` sits to the left of `123`.
+        let nums = runs_for(&tree.root, doc.get_element_by_id("nums").unwrap()).unwrap();
+        let n1 = nums.iter().find(|r| r.text == "123").unwrap();
+        let n2 = nums.iter().find(|r| r.text == "456").unwrap();
+        assert!(
+            (n1.rect.y - n2.rect.y).abs() < 2.0 && n2.rect.x < n1.rect.x,
+            "wrapped numeric pair after RTL word must order `456` left of `123`: {nums:?}"
+        );
     }
 }

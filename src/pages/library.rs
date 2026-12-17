@@ -2,17 +2,21 @@
 //! values never enter scripts or styles, and cannot select action handlers.
 use super::{BrowserStorage, HttpClient, escape_html as esc};
 use crate::assets::{icon_svg, short_logo_data_url};
+use crate::i18n::{Language, format_bytes_precise, format_download_size};
 use crate::storage::links::{destination, display_address, text};
 use ferrum_net::{SiteDataScope, Url};
 use std::fmt::Write;
 
-const SECTIONS: [(&str, &str); 5] = [
-    ("bookmarks", "Закладки"),
-    ("history", "История"),
-    ("downloads", "Загрузки"),
-    ("cache", "Данные сайтов"),
-    ("settings", "Настройки"),
-];
+fn sections(lang: Language) -> [(&'static str, &'static str); 5] {
+    let s = lang.strings();
+    [
+        ("bookmarks", s.bookmarks),
+        ("history", s.history),
+        ("downloads", s.downloads),
+        ("cache", s.site_data),
+        ("settings", s.settings),
+    ]
+}
 
 pub(super) fn view(
     name: &str,
@@ -20,137 +24,166 @@ pub(super) fn view(
     http: &HttpClient,
     dark: bool,
 ) -> (String, String) {
+    let lang = storage.settings.language;
+    let s = lang.strings();
     let mut nav = String::new();
     let mut title = "";
-    for (slug, label) in SECTIONS {
+    for (slug, label) in sections(lang) {
         let current = if slug == name {
             title = label;
             " aria-current=\"page\""
         } else {
             ""
         };
-        let _ = write!(nav, r#"<a href="about:{slug}"{current}>{label}</a>"#);
+        let _ = write!(
+            nav,
+            r#"<a href="about:{slug}"{current}>{}</a>"#,
+            esc(label)
+        );
     }
     let content = match name {
-        "settings" => preferences(storage, dark),
-        "cache" => cache(storage, http),
-        _ => listing(name, storage),
+        "settings" => preferences(storage, dark, lang),
+        "cache" => cache(storage, http, lang),
+        _ => listing(name, storage, lang),
     };
     let theme = if dark { "dark" } else { "light" };
     let logo = short_logo_data_url(dark);
     let html = format!(
-        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8">
-    <title>{title}</title><style>{css}</style></head>
+        r#"<!doctype html><html lang="{lang_code}" dir="{dir}"><head><meta charset="utf-8">
+    <title>{title_esc}</title><style>{css}</style></head>
     <body class="{theme}"><header><div class="bar">
-    <a class="brand" href="about:home" title="Новая вкладка"><img class="logo" src="{logo}" alt="Ferrum" width="146" height="34"></a>
-    <nav aria-label="Разделы">{nav}</nav></div></header>
-    <main><h1>{title}</h1>{content}</main></body></html>"#,
+    <a class="brand" href="about:home" title="{new_tab}"><img class="logo" src="{logo}" alt="Ferrum" width="146" height="34"></a>
+    <nav aria-label="{nav_aria}">{nav}</nav></div></header>
+    <main><h1>{title_esc}</h1>{content}</main></body></html>"#,
+        lang_code = lang.code(),
+        dir = lang.dir(),
+        title_esc = esc(title),
+        new_tab = esc(s.new_tab),
+        nav_aria = esc(s.lib_nav_aria),
         css = include_str!("library.css"),
     );
     (title.to_owned(), html)
 }
 
-fn value(label: &str, display: &str) -> String {
+fn value(label: &str, display: &str, ltr_value: bool) -> String {
+    if ltr_value {
+        format!(
+            r#"<div class="row"><span>{}</span><strong dir="ltr">{}</strong></div>"#,
+            esc(label),
+            esc(display)
+        )
+    } else {
+        format!(
+            r#"<div class="row"><span>{}</span><strong>{}</strong></div>"#,
+            esc(label),
+            esc(display)
+        )
+    }
+}
+
+fn link(label: &str, slug: &str, action: &str, lang: Language) -> String {
+    let chevron = if lang.is_rtl() { '‹' } else { '›' };
     format!(
-        r#"<div class="row"><span>{}</span><strong>{}</strong></div>"#,
+        r#"<a class="row link" href="about:{slug}"><span>{}</span><strong>{} {chevron}</strong></a>"#,
         esc(label),
-        esc(display)
+        esc(action)
     )
 }
-fn link(label: &str, slug: &str, action: &str) -> String {
-    format!(
-        r#"<a class="row link" href="about:{slug}"><span>{label}</span><strong>{action} ›</strong></a>"#
-    )
-}
-fn preferences(storage: &BrowserStorage, dark: bool) -> String {
+
+fn preferences(storage: &BrowserStorage, dark: bool, lang: Language) -> String {
     let s = &storage.settings;
-    let mut result = String::from(
-        r#"<div class="lead"><button type="button" id="edit-preferences" aria-haspopup="menu">Изменить настройки</button>
-        <kbd>Ctrl+,</kbd></div>
-    <h2>Браузер</h2><section class="panel">"#,
+    let t = lang.strings();
+    let mut result = format!(
+        r#"<div class="lead"><button type="button" id="edit-preferences" aria-haspopup="menu">{edit}</button>
+        <kbd dir="ltr">Ctrl+,</kbd></div>
+    <h2>{browser}</h2><section class="panel">"#,
+        edit = esc(t.settings_edit_btn),
+        browser = esc(t.settings_section_browser),
     );
     let provider = Url::parse_search_template(&s.search_template)
         .map(|u| {
             if s.custom_engine() == Some(&s.search_template) {
                 u.host_header()
             } else {
-                s.engine_name().to_owned()
+                s.engine_name(lang).to_owned()
             }
         })
-        .unwrap_or_else(|| "Проверьте шаблон поиска".to_owned());
-    for (label, display) in [
-        ("Поисковая система", provider),
-        ("Домашняя страница", display_address(&s.home().to_string())),
+        .unwrap_or_else(|| t.settings_check_search_template.to_owned());
+    let home_display = display_address(&s.home().to_string(), lang);
+    let home_is_url = destination(&s.home().to_string()).is_some();
+    for (label, display, ltr) in [
+        (t.settings_language_label, lang.native_name().to_owned(), false),
+        (t.settings_search_engine, provider, false),
+        (t.settings_home_page, home_display, home_is_url),
         (
-            "Тема",
-            if dark {
-                "Тёмная"
-            } else {
-                "Светлая"
-            }
-            .to_owned(),
+            t.theme,
+            if dark { t.theme_dark } else { t.theme_light }.to_owned(),
+            false,
         ),
         (
-            "Панель закладок",
+            t.bookmark_bar,
             if s.show_bookmark_bar {
-                "Показана"
+                t.settings_shown
             } else {
-                "Скрыта"
+                t.settings_hidden
             }
             .to_owned(),
+            false,
         ),
         (
-            "Масштаб новых вкладок",
+            t.settings_default_zoom,
             format!("{:.0}%", s.default_zoom * 100.),
+            true,
         ),
         (
-            "JavaScript в новых вкладках",
+            t.js_in_new_tabs,
             if s.js_enabled {
-                "Включён"
+                t.settings_enabled
             } else {
-                "Отключён"
+                t.settings_disabled
             }
             .to_owned(),
+            false,
         ),
     ] {
-        result.push_str(&value(label, &display));
+        result.push_str(&value(label, &display, ltr));
     }
-    result.push_str("</section><h2>Профиль</h2><section class=\"panel\">");
+    let _ = write!(
+        result,
+        "</section><h2>{}</h2><section class=\"panel\">",
+        esc(t.settings_section_profile)
+    );
+    result.push_str(&link(t.settings_link_cache, "cache", t.settings_action_open, lang));
+    result.push_str(&link(t.browsing_history, "history", t.settings_action_open, lang));
     result.push_str(&link(
-        "Кэш, cookie и локальное хранилище",
-        "cache",
-        "Открыть",
+        t.settings_link_downloads,
+        "downloads",
+        t.settings_action_open,
+        lang,
     ));
-    result.push_str(&link("История посещений", "history", "Открыть"));
-    result.push_str(&link("Загруженные файлы", "downloads", "Открыть"));
     result.push_str("</section>");
-    result.push_str(r#"<p class="lead">Чтобы очистить данные одного сайта, откройте его и нажмите значок слева от адреса. Здесь и на странице «Данные сайтов» этот значок управляет всем профилем.</p>"#);
+    let _ = write!(
+        result,
+        r#"<p class="lead">{}</p>"#,
+        esc(t.settings_site_data_hint)
+    );
     result
 }
 
-fn bytes(n: u64) -> String {
-    match n {
-        0..=1023 => format!("{n} Б"),
-        1024..=1048575 => format!("{:.1} КиБ", n as f64 / 1024.).replace('.', ","),
-        _ => format!("{:.2} МиБ", n as f64 / 1048576.).replace('.', ","),
-    }
-}
-
-/// Размер загруженного файла в десятичных единицах, как в макете.
-fn download_size(n: usize) -> String {
-    if n < 1024 {
-        format!("{n} Б")
-    } else if n < 1024 * 1024 {
-        format!("{} КБ", (n as f64 / 1024.0).round() as u64)
-    } else {
-        format!("{:.1} МБ", n as f64 / 1048576.0).replace('.', ",")
-    }
-}
-
-/// Сокращает длинное имя файла посередине, сохраняя расширение.
-fn middle_shorten(name: &str, max_chars: usize) -> String {
-    let count = name.chars().count();
-    if count <= max_chars {
+/// Shortens a long filename in the middle at grapheme cluster boundaries while preserving the extension.
+fn middle_shorten(name: &str, max_clusters: usize) -> String {
+    let clusters: Vec<&str> = {
+        let mut bounds = ferrum_render::text::grapheme_boundaries(name);
+        let mut out = Vec::new();
+        if let Some(mut prev) = bounds.next() {
+            for next in bounds {
+                out.push(&name[prev..next]);
+                prev = next;
+            }
+        }
+        out
+    };
+    if clusters.len() <= max_clusters {
         return name.to_owned();
     }
     let ext = match name.rfind('.') {
@@ -164,20 +197,36 @@ fn middle_shorten(name: &str, max_chars: usize) -> String {
         }
         _ => "",
     };
-    let ext_len = ext.chars().count();
-    let keep = max_chars.saturating_sub(ext_len + 1);
+    let ext_clusters = ferrum_render::text::grapheme_boundaries(ext)
+        .count()
+        .saturating_sub(1);
+    let keep = max_clusters.saturating_sub(ext_clusters + 1);
     if keep < 4 {
-        return format!(
-            "{}…",
-            name.chars().take(max_chars.saturating_sub(1)).collect::<String>()
-        );
+        let take = max_clusters.saturating_sub(1);
+        let prefix: String = clusters.into_iter().take(take).collect();
+        return format!("{prefix}…");
     }
     let stem = &name[..name.len() - ext.len()];
-    let stem_count = stem.chars().count();
+    let stem_clusters: Vec<&str> = {
+        let mut bounds = ferrum_render::text::grapheme_boundaries(stem);
+        let mut out = Vec::new();
+        if let Some(mut prev) = bounds.next() {
+            for next in bounds {
+                out.push(&stem[prev..next]);
+                prev = next;
+            }
+        }
+        out
+    };
+    let stem_count = stem_clusters.len();
     let left = keep.div_ceil(2);
     let right = keep - left;
-    let prefix: String = stem.chars().take(left).collect();
-    let suffix: String = stem.chars().skip(stem_count.saturating_sub(right)).collect();
+    let prefix: String = stem_clusters.iter().take(left).copied().collect();
+    let suffix: String = stem_clusters
+        .iter()
+        .skip(stem_count.saturating_sub(right))
+        .copied()
+        .collect();
     format!("{prefix}…{suffix}{ext}")
 }
 
@@ -194,103 +243,150 @@ fn file_icon(name: &str) -> &'static str {
     }
 }
 
-fn meter(label: &str, n: usize, limit: usize, count: usize) -> String {
+fn meter(label: &str, n: usize, limit: usize, count: usize, lang: Language) -> String {
+    let t = lang.strings();
     let percent = if limit == 0 {
         0.
     } else {
         (100. * n as f64 / limit as f64).clamp(0., 100.)
     };
+    let sub = t.cache_meter_sub_label(limit >> 20, count);
     format!(
-        r#"<div class="meter"><div>{label}</div><div class="amount">{used}</div>
+        r#"<div class="meter"><div>{label}</div><div class="amount" dir="ltr">{used}</div>
        <div class="track"><div class="used" style="width:{percent:.2}%"></div></div>
-       <div class="sub">Лимит {max} МиБ · Записей {count}</div></div>"#,
-        used = bytes(n as u64),
-        max = limit >> 20
+       <div class="sub">{sub}</div></div>"#,
+        label = esc(label),
+        used = esc(&format_bytes_precise(lang, n as u64)),
+        sub = esc(&sub),
     )
 }
-fn cache(storage: &BrowserStorage, http: &HttpClient) -> String {
+
+fn cache(storage: &BrowserStorage, http: &HttpClient, lang: Language) -> String {
+    let t = lang.strings();
     let stats = http.cache.stats();
     let local = storage.origin_storage.scope_bytes(&SiteDataScope::all());
-    let mut out = String::from(
-        r#"<p class="lead"><span>Данные на момент открытия страницы</span><a class="refresh" href="about:cache">Обновить</a><kbd>F5</kbd></p>
+    let mut out = format!(
+        r#"<p class="lead"><span>{lead}</span><a class="refresh" href="about:cache">{refresh}</a><kbd dir="ltr">F5</kbd></p>
     <div class="meters">"#,
+        lead = esc(t.cache_snapshot_lead),
+        refresh = esc(t.reload),
     );
     out.push_str(&meter(
-        "HTTP-кэш в памяти",
+        t.cache_http_memory,
         stats.total_bytes,
         stats.memory_limit,
         stats.entries,
+        lang,
     ));
     out.push_str(&meter(
-        "HTTP-кэш на диске",
+        t.cache_http_disk,
         stats.disk_bytes,
         stats.disk_limit,
         stats.disk_entries,
+        lang,
     ));
-    out.push_str(r#"</div><h2>Запросы за сеанс</h2><section class="panel cache-counts">"#);
+    let _ = write!(
+        out,
+        r#"</div><h2>{}</h2><section class="panel cache-counts">"#,
+        esc(t.cache_section_requests)
+    );
     for (label, n) in [
-        ("Из кэша без сети", stats.hits),
-        ("Подтверждено сервером", stats.revalidations),
-        ("Промахи кэша", stats.misses),
+        (t.cache_hits, stats.hits),
+        (t.cache_revalidations, stats.revalidations),
+        (t.cache_misses, stats.misses),
     ] {
-        let _ = write!(out, r#"<div class="counter"><strong>{n}</strong><span>{label}</span></div>"#);
+        let _ = write!(
+            out,
+            r#"<div class="counter"><strong dir="ltr">{n}</strong><span>{}</span></div>"#,
+            esc(label)
+        );
     }
-    out.push_str(r#"</section><p>При ответе 304 браузер использует сохранённую копию. Если в кэше нет подходящей записи, браузер запрашивает ресурс у сервера.</p>
-    <h2>Хранилище сайтов</h2><section class="panel">"#);
+    let _ = write!(
+        out,
+        r#"</section><p>{}</p>
+    <h2>{}</h2><section class="panel">"#,
+        esc(t.cache_requests_note),
+        esc(t.cache_section_storage),
+    );
     out.push_str(&value(
-        "Файлы cookie",
+        t.cache_cookies,
         &http.cookies.total_count().to_string(),
+        true,
     ));
-    out.push_str(&value("localStorage во всём профиле", &bytes(local as u64)));
-    out.push_str(r#"</section><p>Для localStorage действует лимит 5 МиБ на область хранения. Кэш страниц и видеобуферы учитываются отдельно.</p>
-    <p class="note">Чтобы очистить кэш или данные всех сайтов, нажмите значок Ferrum слева от адреса. Чтобы выбрать один сайт, откройте его и нажмите значок рядом с адресом.</p>
-    <h2>Видео и аудио</h2><section class="panel">"#);
+    out.push_str(&value(
+        t.cache_local_storage,
+        &format_bytes_precise(lang, local as u64),
+        true,
+    ));
+    let _ = write!(
+        out,
+        r#"</section><p>{}</p>
+    <p class="note">{}</p>
+    <h2>{}</h2><section class="panel">"#,
+        esc(t.cache_storage_note),
+        esc(t.cache_clear_note),
+        esc(t.cache_section_media),
+    );
     for (label, display) in [
         (
-            "В активных буферах Media Source Extensions",
-            bytes(stats.mse_retained as u64),
-        ),
-        ("Передано в буферы за сеанс", bytes(stats.mse_appended)),
-        (
-            "Фрагменты HTTP Range в памяти",
-            bytes(stats.range_bytes as u64),
+            t.cache_mse_active,
+            format_bytes_precise(lang, stats.mse_retained as u64),
         ),
         (
-            "Фрагменты HTTP Range на диске",
-            bytes(stats.disk_range_bytes as u64),
+            t.cache_mse_appended,
+            format_bytes_precise(lang, stats.mse_appended),
         ),
-        ("Диапазонов получено из кэша", stats.range_hits.to_string()),
+        (
+            t.cache_range_memory,
+            format_bytes_precise(lang, stats.range_bytes as u64),
+        ),
+        (
+            t.cache_range_disk,
+            format_bytes_precise(lang, stats.disk_range_bytes as u64),
+        ),
+        (t.cache_range_hits, stats.range_hits.to_string()),
     ] {
-        out.push_str(&value(label, &display));
+        out.push_str(&value(label, &display, true));
     }
-    out.push_str(r#"</section><p>Фрагменты входят в объём HTTP-кэша. Буферы плеера освобождаются при закрытии страницы. При повторном открытии сайт может запросить видео заново.</p>
-    <h2>Ресурсы в памяти</h2><p class="lead">До 60 записей без параметров запроса и фрагментов адресов.</p><section class="panel resources">"#);
+    let _ = write!(
+        out,
+        r#"</section><p>{}</p>
+    <h2>{}</h2><p class="lead">{}</p><section class="panel resources">"#,
+        esc(t.cache_media_note),
+        esc(t.cache_section_memory),
+        esc(t.cache_memory_lead),
+    );
     let items = http.cache.list_entries();
     if items.is_empty() {
-        out.push_str(r#"<div class="empty">Кэш в памяти пока пуст</div>"#);
+        let _ = write!(
+            out,
+            r#"<div class="empty">{}</div>"#,
+            esc(t.cache_memory_empty)
+        );
     }
     for (address, size, tag, fresh) in items.into_iter().take(60) {
-        let address = esc(&display_address(&address));
+        let address = esc(&display_address(&address, lang));
         let status = if fresh {
-            "Готов"
+            t.cache_entry_fresh
         } else {
-            "Нужна проверка"
+            t.cache_entry_stale
         };
         let validator = if tag.is_some() { " · ETag" } else { "" };
         let _ = write!(
             out,
-            r#"<div class="entry"><div class="badge">{}</div><div class="info"><div class="title">{address}</div>
-          <div class="sub">{status}{validator}</div></div><div class="minor">{}</div></div>"#,
+            r#"<div class="entry"><div class="badge">{}</div><div class="info"><div class="title" dir="ltr">{address}</div>
+          <div class="sub">{}{validator}</div></div><div class="minor" dir="ltr">{}</div></div>"#,
             icon_svg("file", 20),
-            bytes(size as u64)
+            esc(status),
+            esc(&format_bytes_precise(lang, size as u64))
         );
     }
     out.push_str("</section>");
     out
 }
 
-/// Короткий адрес источника для списка загрузок: `хост / каталог`.
-fn source_label(raw: &str) -> String {
+/// Short source label for downloads list: `host / directory`.
+fn source_label(raw: &str, lang: Language) -> String {
     if let Ok(url) = Url::parse_web(raw, None) {
         let host = url.host_header();
         let path = url.path.trim_matches('/');
@@ -301,17 +397,24 @@ fn source_label(raw: &str) -> String {
             format!("{host} / {dir}")
         }
     } else {
-        display_address(raw)
+        display_address(raw, lang)
     }
 }
 
-fn entry(out: &mut String, raw: &str, name: &str, download: Option<usize>, kind: &str) {
+fn entry(
+    out: &mut String,
+    raw: &str,
+    name: &str,
+    download: Option<usize>,
+    kind: &str,
+    lang: Language,
+) {
     let link = if download.is_none() {
         destination(raw)
     } else {
         None
     };
-    let address = display_address(raw);
+    let address = display_address(raw, lang);
     let title = if download.is_some() {
         let base = if name.is_empty() || raw == name {
             text(&address, 128)
@@ -325,11 +428,13 @@ fn entry(out: &mut String, raw: &str, name: &str, download: Option<usize>, kind:
         text(name, 220)
     };
     let sub = if download.is_some() {
-        source_label(raw)
+        source_label(raw, lang)
     } else {
         address
     };
-    let minor = download.map(download_size).unwrap_or_default();
+    let minor = download
+        .map(|sz| format_download_size(lang, sz as u64))
+        .unwrap_or_default();
     let icon_name = if download.is_some() {
         file_icon(&title)
     } else if kind == "bookmarks" {
@@ -350,45 +455,52 @@ fn entry(out: &mut String, raw: &str, name: &str, download: Option<usize>, kind:
     let _ = write!(
         out,
         r#"<div class="badge">{badge}</div><div class="info"><div class="title">{}</div>
-       <div class="sub">{}</div></div><div class="minor">{minor}</div>"#,
+       <div class="sub" dir="ltr">{}</div></div><div class="minor" dir="ltr">{}</div>"#,
         esc(&title),
-        esc(&sub)
+        esc(&sub),
+        esc(&minor)
     );
     out.push_str(if link.is_some() { "</a>" } else { "</div>" });
 }
 
-fn listing(name: &str, storage: &BrowserStorage) -> String {
+fn listing(name: &str, storage: &BrowserStorage, lang: Language) -> String {
+    let t = lang.strings();
     let (count, desc, empty) = match name {
         "bookmarks" => (
             storage.bookmarks.len(),
-            "Чтобы добавить или убрать закладку на открытой странице, нажмите Ctrl + D.".to_owned(),
-            "Пока нет закладок",
+            esc(t.bookmarks_desc),
+            t.bookmarks_empty,
         ),
         "history" => (
             storage.history.len(),
-            "Последние посещения в этом профиле. Новые записи вверху.".to_owned(),
-            "История посещений пуста",
+            esc(t.history_desc),
+            t.history_empty,
         ),
         _ => (
             storage.downloads.len(),
-            r#"Папка для файлов <span class="mono">browser_data/downloads</span>"#.to_owned(),
-            "Загруженных файлов пока нет",
+            format!(
+                r#"{} <span class="mono" dir="ltr">browser_data/downloads</span>"#,
+                esc(t.downloads_folder_label)
+            ),
+            t.downloads_empty,
         ),
     };
     let mut out = format!(r#"<p class="lead">{desc}</p>"#);
     if count == 0 {
-        let _ = write!(out, r#"<div class="panel empty">{empty}</div>"#);
+        let _ = write!(out, r#"<div class="panel empty">{}</div>"#, esc(empty));
         return out;
     }
     let filter = storage.settings.js_enabled;
     if filter {
         let _ = write!(
             out,
-            r#"<div class="search">{}<input type="search" id="filter" placeholder="Поиск по названию или адресу" aria-label="Поиск в списке" autocomplete="off"></div>"#,
-            icon_svg("search", 18)
+            r#"<div class="search">{}<input type="search" id="filter" placeholder="{}" aria-label="{}" autocomplete="off"></div>"#,
+            icon_svg("search", 18),
+            esc(t.list_filter_placeholder),
+            esc(t.list_filter_aria),
         );
     } else {
-        out.push_str("<p>Для поиска по странице нажмите Ctrl + F.</p>");
+        let _ = write!(out, "<p>{}</p>", esc(t.list_no_js_find_hint));
     }
     out.push_str(r#"<section id="items" class="panel">"#);
     let mut n = 0;
@@ -397,7 +509,7 @@ fn listing(name: &str, storage: &BrowserStorage) -> String {
         if out.len() > 4 * 1024 * 1024 || n >= 1000 {
             return false;
         }
-        entry(&mut out, url, title, size, kind);
+        entry(&mut out, url, title, size, kind, lang);
         n += 1;
         true
     };
@@ -424,9 +536,13 @@ fn listing(name: &str, storage: &BrowserStorage) -> String {
             }
         }
     }
-    out.push_str(r#"<div id="no-results" class="empty" hidden>Ничего не найдено. Попробуйте другой запрос</div></section>"#);
+    let _ = write!(
+        out,
+        r#"<div id="no-results" class="empty" hidden>{}</div></section>"#,
+        esc(t.list_no_results)
+    );
     if n < count {
-        let _ = write!(out, "<p>Показано {n} из {count}</p>");
+        let _ = write!(out, "<p>{}</p>", esc(&t.list_showing_of_label(n, count)));
     }
     if filter {
         out.push_str(
@@ -464,13 +580,22 @@ mod tests {
         assert!(short.contains('…'));
         assert!(short.chars().count() <= 24);
         assert_eq!(middle_shorten("short.txt", 24), "short.txt");
+
+        // Thai grapheme clusters (consonant + vowel + tone mark) are never split mid-cluster.
+        let thai = "น้ำดื่มสะอาดสำหรับการใช้งานประจำวัน-2026.pdf";
+        let shortened = middle_shorten(thai, 16);
+        assert!(shortened.ends_with(".pdf"));
+        assert!(!shortened.contains("…\u{0E49}") && !shortened.contains("…\u{0E33}"));
     }
 
     #[test]
     fn download_size_and_icons_match_design() {
-        assert_eq!(download_size(390), "390 Б");
-        assert_eq!(download_size(486 * 1024), "486 КБ");
-        assert_eq!(download_size(7_760_000), "7,4 МБ");
+        assert_eq!(format_download_size(Language::Ru, 390), "390 Б");
+        assert_eq!(format_download_size(Language::Ru, 486 * 1024), "486 КБ");
+        assert_eq!(format_download_size(Language::Ru, 7_760_000), "7,4 МБ");
+        assert_eq!(format_download_size(Language::En, 390), "390 B");
+        assert_eq!(format_download_size(Language::En, 486 * 1024), "486 KB");
+        assert_eq!(format_download_size(Language::En, 7_760_000), "7.4 MB");
         assert_eq!(file_icon("summits.png"), "photo");
         assert_eq!(file_icon("icons.zip"), "archive");
         assert_eq!(file_icon("brandbook.pdf"), "file");

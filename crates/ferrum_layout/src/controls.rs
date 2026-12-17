@@ -16,6 +16,9 @@ impl Line {
             .count();
         self.xs[column]
     }
+    fn width(&self) -> f32 {
+        self.xs.iter().copied().fold(0.0f32, f32::max)
+    }
 }
 struct TextLayout {
     lines: Vec<Line>,
@@ -65,20 +68,31 @@ impl TextLayout {
                 raw.to_owned()
             };
             let xs = fonts.styled_positions(&display, &node.style, zoom);
+            let monotonic = xs.windows(2).all(|w| w[1] >= w[0]);
             let mut first = 0;
             let mut begin = 0;
             if wrap && width > 0. {
                 let mut stops = ferrum_render::text::caret_stops(raw).peekable();
                 while let Some((column, idx)) = stops.next() {
-                    let Some(&(after, _)) = stops.peek() else {
+                    let Some(&(after, after_idx)) = stops.peek() else {
                         break;
                     };
-                    if column > first && xs[after] - xs[first] > width {
+                    let seg_w = if monotonic {
+                        xs[after] - xs[first]
+                    } else {
+                        fonts.measure_style(&raw[begin..after_idx], &node.style) * zoom
+                    };
+                    if column > first && seg_w > width {
+                        let slice_xs = if monotonic {
+                            xs[first..=column].iter().map(|x| x - xs[first]).collect()
+                        } else {
+                            fonts.styled_positions(&raw[begin..idx], &node.style, zoom)
+                        };
                         lines.push(Line {
                             start: offset + begin,
                             end: offset + idx,
                             text: raw[begin..idx].into(),
-                            xs: xs[first..=column].iter().map(|x| x - xs[first]).collect(),
+                            xs: slice_xs,
                         });
                         first = column;
                         begin = idx;
@@ -92,8 +106,10 @@ impl TextLayout {
             };
             let xs = if first == 0 {
                 xs
-            } else {
+            } else if monotonic {
                 xs[first..].iter().map(|x| x - xs[first]).collect()
+            } else {
+                fonts.styled_positions(&text, &node.style, zoom)
             };
             lines.push(Line {
                 start: offset + begin,
@@ -144,7 +160,7 @@ pub fn measure_text_control(
     let w = text
         .lines
         .iter()
-        .filter_map(|l| l.xs.last().copied())
+        .map(Line::width)
         .fold(0., f32::max);
     (w, text.lines.len() as f32 * text.line_height)
 }
@@ -214,18 +230,23 @@ pub(crate) fn paint(
         if y >= rect.y + rect.height {
             break;
         }
-        let width = line.xs.last().copied().unwrap_or(0.);
+        let width = line.width();
         let x = rect.x + align(node, params.zoom, width) - metrics.scroll_x;
         if focused && !range.is_empty() && range.start <= line.end && range.end > line.start {
-            let start = line.x(&el.input_value, range.start);
-            let end = line.x(&el.input_value, range.end);
-            painter.fill_rect(
-                x + start,
-                y + pad,
-                (end - start).max(2.),
-                metrics.height,
-                [81, 151, 255, 115],
-            );
+            let s = range.start.clamp(line.start, line.end);
+            let e = range.end.clamp(line.start, line.end);
+            let c0 = el.input_value[line.start..s].chars().count();
+            let c1 = el.input_value[line.start..e].chars().count();
+            for (lo, hi) in fonts.styled_selection_spans(&line.text, c0..c1, &node.style, params.zoom)
+            {
+                painter.fill_rect(
+                    x + lo,
+                    y + pad,
+                    (hi - lo).max(2.),
+                    metrics.height,
+                    [81, 151, 255, 115],
+                );
+            }
         }
         if !line.text.is_empty() {
             painter.draw_styled_text(
@@ -286,16 +307,19 @@ pub fn text_control_offset(
         let y = (offset.1 + bb.y - content.y) * zoom + layout.scroll_y;
         let row = (y / layout.line_height).floor() as usize;
         let line = &layout.lines[row.min(layout.lines.len() - 1)];
-        let x = x - align(node, zoom, line.xs.last().copied().unwrap_or(0.));
-        let mut last = 0;
+        let x = x - align(node, zoom, line.width());
         let mut best = line.start;
+        let mut best_dist = f32::INFINITY;
         let raw = &el.input_value[line.start..line.end];
-        for (column, offset) in ferrum_render::text::caret_stops(raw).skip(1) {
-            if x <= (line.xs[last] + line.xs[column]) * 0.5 {
+        for (column, offset) in ferrum_render::text::caret_stops(raw) {
+            let Some(&cx) = line.xs.get(column) else {
                 break;
+            };
+            let dist = (cx - x).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = line.start + offset;
             }
-            last = column;
-            best = line.start + offset;
         }
         return Some(best);
     }
