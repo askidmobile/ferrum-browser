@@ -994,4 +994,66 @@ mod stop_loading_tests {
         assert!(tab.needs_repaint);
         assert!(tab.video_only_nodes.is_empty());
     }
+
+    #[test]
+    fn paint_only_hover_background_activates_and_pauses_preloaded_animated_image() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/hover_anim.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'><style>#box{width:32px;height:32px}#box:hover{background-image:url(https://example.test/hover.gif)}</style></head><body style='margin:0'><div id='box'></div><script>window.__preload = new Image(); window.__preload.src = 'https://example.test/hover.gif';</script></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(64, 64);
+        let vp = Rect { x: 0., y: 0., width: 64., height: 64. };
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        let frames = vec![
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [255, 0, 0, 255]),
+                delay_ms: 100,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [0, 255, 0, 255]),
+                delay_ms: 100,
+            },
+        ];
+        let anim = ImageResource::from_frames(frames, 0).unwrap();
+        tab.decoded_image("https://example.test/hover.gif".into(), Some(anim));
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+
+        // Preloaded via detached `new Image()` and not hovered yet -> stays paused.
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+
+        // Hover applies style changes (via `apply_hover_styles` + `ensure_layout`) and activates animation.
+        let box_id = tab.doc().unwrap().get_element_by_id("box").unwrap();
+        tab.interaction.hovered.insert(box_id);
+        tab.hover_style_dirty = true;
+        tab.hover_changed_nodes.push(box_id);
+        tab.apply_hover_styles();
+        tab.ensure_layout(&mut fonts);
+        assert!(tab.has_active_image_animations(), "hover background must activate animation");
+        let d0 = tab.next_image_animation_deadline().expect("active deadline on hover");
+        tab.needs_repaint = false;
+        assert!(tab.advance_animated_images_at(d0));
+        assert!(tab.needs_repaint);
+        assert_eq!(tab.images["https://example.test/hover.gif"].frame_index(), 1);
+
+        // Leaving hover pauses the animation again.
+        tab.interaction.hovered.clear();
+        tab.hover_style_dirty = true;
+        tab.hover_changed_nodes.push(box_id);
+        tab.apply_hover_styles();
+        tab.ensure_layout(&mut fonts);
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+    }
 }

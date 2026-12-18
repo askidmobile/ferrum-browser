@@ -2669,6 +2669,7 @@ impl Tab {
         view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.layout = Some(Rc::clone(tree));
         self.bump_paint_epoch();
+        self.sync_rendered_image_animations(std::time::Instant::now());
         true
     }
 
@@ -2970,6 +2971,7 @@ impl Tab {
             self.bump_paint_epoch();
         }
         self.needs_repaint = true;
+        self.sync_rendered_image_animations(std::time::Instant::now());
     }
 
     pub fn ensure_layout(&mut self, _fonts: &mut FontSystem) {
