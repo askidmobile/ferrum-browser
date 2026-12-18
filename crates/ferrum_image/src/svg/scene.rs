@@ -7,6 +7,7 @@ mod css;
 mod effects;
 mod foreign;
 mod geometry;
+mod hit;
 mod image;
 pub(super) mod inline;
 mod paint;
@@ -18,6 +19,7 @@ type Attrs = Vec<(String, String)>;
 type Paths = Vec<(Vec<(f32, f32)>, bool)>;
 
 struct Element {
+    dom_id: Option<ferrum_html::NodeId>,
     name: String,
     attrs: Attrs,
     text: String,
@@ -123,6 +125,7 @@ impl Scene {
                     let index = nodes.len();
                     let cost = before.len();
                     nodes.push(Element {
+                        dom_id: None,
                         name: String::from("#text"),
                         attrs: Vec::new(),
                         text: content,
@@ -158,6 +161,7 @@ impl Scene {
                         }
                         let index = nodes.len();
                         nodes.push(Element {
+                            dom_id: None,
                             name: String::from("#text"),
                             attrs: Vec::new(),
                             text: cdata.to_owned(),
@@ -229,6 +233,7 @@ impl Scene {
             }
             let is_style_elem = name == "style";
             nodes.push(Element {
+                dom_id: None,
                 name,
                 attrs,
                 text: String::new(),
@@ -355,6 +360,34 @@ fn rasterize(scene: &Scene, width: Option<u32>, height: Option<u32>, color: [u8;
     out
 }
 
+fn transform_paths(paths: &mut Paths, transform: Affine2D) {
+    for (pts, _) in paths.iter_mut() {
+        for p in pts.iter_mut() {
+            *p = transform.apply(p.0, p.1);
+        }
+        pts.retain(|p| p.0.is_finite() && p.1.is_finite());
+    }
+    paths.retain(|(pts, _)| pts.len() >= 2);
+}
+
+fn transformed_shape_paths(e: &Element, state: &SvgStyle) -> Option<(Paths, [f32; 4])> {
+    let mut paths = geometry::shape(e, state);
+    if paths.is_empty() {
+        return None;
+    }
+    let bounds = geometry::bounds(&paths);
+    transform_paths(&mut paths, state.transform);
+    if paths.is_empty() {
+        None
+    } else {
+        Some((paths, bounds))
+    }
+}
+
+fn transformed_stroke_width(state: &SvgStyle) -> f32 {
+    (state.stroke_width * state.transform.avg_scale()).max(0.75)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Normal,
@@ -390,6 +423,7 @@ impl Scene {
             return;
         }
         let (w, h) = state.viewport;
+        let mut vp_clip: Option<(Affine2D, f32, f32)> = None;
         if e.name == "svg" && id != 0 {
             state.transform = state
                 .transform
@@ -397,6 +431,9 @@ impl Scene {
             let (nw, nh) = (e.length("width", w, w), e.length("height", h, h));
             if nw <= 0. || nh <= 0. {
                 return;
+            }
+            if hit::nested_svg_clips_viewport(e) {
+                vp_clip = Some((state.transform, nw, nh));
             }
             let vb = geometry::view_box(e).unwrap_or([0., 0., nw, nh]);
             state.transform = state.transform.then(geometry::viewport(e, vb, nw, nh));
@@ -408,7 +445,7 @@ impl Scene {
         let opacity = state.opacity;
         state.opacity = 1.;
         b.active.push(key);
-        if clip.is_none() && mask.is_none() && blur.is_none() && opacity >= 1. {
+        if clip.is_none() && mask.is_none() && blur.is_none() && vp_clip.is_none() && opacity >= 1. {
             self.content(id, &state, dst, b, mode);
         } else {
             let n = (dst.width * dst.height) as usize;
@@ -451,6 +488,19 @@ impl Scene {
                         let lum = stencil == Mode::Mask
                             && self.nodes[ref_id].attr("mask-type") != Some("alpha");
                         effects::mask(&mut layer, &mat, lum);
+                    }
+                }
+                if let Some((vp_xf, nw, nh)) = vp_clip
+                    && let Some(inv) = vp_xf.inverse()
+                {
+                    for py in 0..layer.height {
+                        for px in 0..layer.width {
+                            let (lx, ly) = inv.apply(px as f32 + 0.5, py as f32 + 0.5);
+                            if lx < 0.0 || lx > nw || ly < 0.0 || ly > nh {
+                                let off = ((py * layer.width + px) * 4) as usize;
+                                layer.data[off..off + 4].fill(0);
+                            }
+                        }
                     }
                 }
                 effects::composite(dst, &layer, opacity);
@@ -553,24 +603,12 @@ impl Scene {
                 state.stroke_dashoffset,
                 state.stroke_linecap != StrokeLineCap::Butt,
             );
-            for (pts, _) in &mut segs {
-                for p in pts.iter_mut() {
-                    *p = state.transform.apply(p.0, p.1);
-                }
-                pts.retain(|p| p.0.is_finite() && p.1.is_finite());
-            }
-            segs.retain(|(pts, _)| pts.len() >= 2);
+            transform_paths(&mut segs, state.transform);
             Some(segs)
         } else {
             None
         };
-        for (pts, _) in &mut paths {
-            for p in pts.iter_mut() {
-                *p = state.transform.apply(p.0, p.1);
-            }
-            pts.retain(|p| p.0.is_finite() && p.1.is_finite());
-        }
-        paths.retain(|(pts, _)| pts.len() >= 2);
+        transform_paths(&mut paths, state.transform);
         if paths.is_empty() {
             return;
         }
@@ -605,8 +643,7 @@ impl Scene {
             }
         }
         if need_stroke {
-            let avg_scale = state.transform.avg_scale();
-            let sw = (state.stroke_width * avg_scale).max(0.75);
+            let sw = transformed_stroke_width(state);
             let diagonal =
                 (dx + sw + 3.).min(dst.width as f32) * (dy + sw + 3.).min(dst.height as f32);
             if !b.spend(diagonal as usize) {

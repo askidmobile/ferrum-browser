@@ -352,6 +352,62 @@ impl Tab {
             );
             return true;
         }
+        self.sync_select_popup();
+        if self.select_popup.is_some() {
+            match key {
+                Key::Escape => {
+                    self.select_popup = None;
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                    return true;
+                }
+                Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
+                    let vis = self.select_popup_visible_count();
+                    let page = (vis as isize).max(1);
+                    let delta = match key {
+                        Key::Down => 1,
+                        Key::Up => -1,
+                        Key::PageDown => page,
+                        _ => -page,
+                    };
+                    if let Some(popup) = &mut self.select_popup
+                        && popup.move_highlight(delta, vis)
+                    {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                    return true;
+                }
+                Key::Home | Key::End => {
+                    let vis = self.select_popup_visible_count();
+                    if let Some(popup) = &mut self.select_popup
+                        && popup.highlight_edge(key == Key::End, vis)
+                    {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                    return true;
+                }
+                Key::Enter | Key::Space => {
+                    if let Some(popup) = self.select_popup.take() {
+                        if let Some(opt_id) = popup.highlighted_option() {
+                            self.commit_select_option(popup.select_node, opt_id);
+                        } else {
+                            self.bump_paint_epoch();
+                            self.needs_repaint = true;
+                        }
+                    }
+                    self.suppress_char = key == Key::Space;
+                    return true;
+                }
+                Key::Tab => {
+                    self.select_popup = None;
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                _ => {}
+            }
+        }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
             self.needs_repaint=true;
@@ -373,7 +429,8 @@ impl Tab {
         }
         if let Some(id) = self.interaction.focused
             && let Some(js) = &mut self.js
-            && let Some(el) = js.doc.as_element_mut(id).filter(|e| !e.disabled)
+            && !ferrum_js::forms::disabled(&js.doc, id)
+            && let Some(el) = js.doc.as_element_mut(id)
         {
             if key == Key::Escape {
                 move_focus(js, None, &mut self.edited_field);
@@ -478,30 +535,94 @@ impl Tab {
                         _ => {}
                     }
                 }
+            } else if el.is_range_control()
+                && !mods.ctrl
+                && !mods.alt
+                && matches!(
+                    key,
+                    Key::Left
+                        | Key::Right
+                        | Key::Up
+                        | Key::Down
+                        | Key::Home
+                        | Key::End
+                        | Key::PageUp
+                        | Key::PageDown
+                )
+            {
+                let spec = el.range_spec();
+                let cur = el.range_value();
+                let old_str = el.range_value_string();
+                let rtl = self.styles.get(&id).is_some_and(|s| s.direction_rtl);
+                let next_val = match key {
+                    Key::Home => spec.min,
+                    Key::End => spec.max,
+                    Key::Left => spec.step_by(cur, if rtl { spec.step_delta() } else { -spec.step_delta() }),
+                    Key::Right => spec.step_by(cur, if rtl { -spec.step_delta() } else { spec.step_delta() }),
+                    Key::Down => spec.step_by(cur, -spec.step_delta()),
+                    Key::Up => spec.step_by(cur, spec.step_delta()),
+                    Key::PageDown => spec.step_by(cur, -spec.page_delta()),
+                    Key::PageUp => spec.step_by(cur, spec.page_delta()),
+                    _ => cur,
+                };
+                let new_str = spec.format(next_val);
+                if new_str != old_str {
+                    el.assign_value(new_str);
+                    ferrum_js::forms::changed(js, id);
+                    self.sync_input();
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                return true;
+            } else if el.tag_name == "select"
+                && !mods.ctrl
+                && (matches!(key, Key::Space | Key::Enter) || (mods.alt && key == Key::Down))
+            {
+                self.open_select_popup(id);
+                self.suppress_char = key == Key::Space;
+                return true;
             } else if el.tag_name == "select"
                 && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
             {
-                let choices: Vec<_> = ferrum_js::forms::options(&js.doc, id)
-                    .into_iter()
-                    .filter(|&n| !ferrum_js::forms::disabled(&js.doc, n))
-                    .collect();
-                let current = ferrum_js::forms::selected(&js.doc, id);
-                let idx = choices
-                    .iter()
-                    .position(|n| current.contains(n))
-                    .unwrap_or(0);
-                let at = match key {
-                    Key::Home => 0,
-                    Key::End => choices.len().saturating_sub(1),
-                    Key::Up => idx.saturating_sub(1),
-                    _ => idx + 1,
+                let is_hidden = |node: NodeId| {
+                    self.styles.get(&node).map_or_else(
+                        || js.doc.as_element(node).is_some_and(|e| e.get_attr("hidden").is_some()),
+                        |st| st.display == ferrum_css::Display::None,
+                    )
                 };
-                if let Some(&choice) = choices.get(at)
+                let all_opts = ferrum_js::forms::options(&js.doc, id);
+                let is_eligible = |n: NodeId| {
+                    !ferrum_js::forms::disabled(&js.doc, n)
+                        && !is_hidden(n)
+                        && !js.doc.ancestors(n).into_iter().take_while(|&a| a != id).any(|a| {
+                            js.doc
+                                .as_element(a)
+                                .is_some_and(|e| e.tag_name == "optgroup")
+                                && is_hidden(a)
+                        })
+                };
+                let current = ferrum_js::forms::selected(&js.doc, id);
+                let cur_pos = all_opts.iter().position(|n| current.contains(n));
+                let choice = match key {
+                    Key::Home => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    Key::End => all_opts.iter().rev().copied().find(|&n| is_eligible(n)),
+                    Key::Up => match cur_pos {
+                        Some(pos) => all_opts[..pos].iter().rev().copied().find(|&n| is_eligible(n)),
+                        None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    },
+                    _ => match cur_pos {
+                        Some(pos) => all_opts[pos + 1..].iter().copied().find(|&n| is_eligible(n)),
+                        None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    },
+                };
+                if let Some(choice) = choice
                     && !current.contains(&choice)
                 {
                     ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
                     ferrum_js::forms::changed(js, id);
                     self.sync_input();
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
                 }
                 return true;
             } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {

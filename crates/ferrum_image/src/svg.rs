@@ -47,6 +47,53 @@ impl Affine2D {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum PointerEvents {
+    #[default]
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+    None,
+}
+
+impl PointerEvents {
+    fn from_css(pe: ferrum_css::PointerEvents) -> Self {
+        match pe {
+            ferrum_css::PointerEvents::None => Self::None,
+            ferrum_css::PointerEvents::Auto | ferrum_css::PointerEvents::VisiblePainted => {
+                Self::VisiblePainted
+            }
+            ferrum_css::PointerEvents::VisibleFill => Self::VisibleFill,
+            ferrum_css::PointerEvents::VisibleStroke => Self::VisibleStroke,
+            ferrum_css::PointerEvents::Visible => Self::Visible,
+            ferrum_css::PointerEvents::Painted => Self::Painted,
+            ferrum_css::PointerEvents::Fill => Self::Fill,
+            ferrum_css::PointerEvents::Stroke => Self::Stroke,
+            ferrum_css::PointerEvents::All => Self::All,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "auto" | "visiblepainted" => Some(Self::VisiblePainted),
+            "visiblefill" => Some(Self::VisibleFill),
+            "visiblestroke" => Some(Self::VisibleStroke),
+            "visible" => Some(Self::Visible),
+            "painted" => Some(Self::Painted),
+            "fill" => Some(Self::Fill),
+            "stroke" => Some(Self::Stroke),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum StrokeLineCap {
     #[default]
@@ -83,6 +130,8 @@ struct SvgStyle {
     stroke_dasharray: Vec<f32>,
     stroke_dashoffset: f32,
     opacity: f32,
+    visible: bool,
+    pointer_events: PointerEvents,
     transform: Affine2D,
     font_size: f32,
     text_anchor: u8,
@@ -106,6 +155,8 @@ impl Default for SvgStyle {
             stroke_dasharray: Vec::new(),
             stroke_dashoffset: 0.0,
             opacity: 1.0,
+            visible: true,
+            pointer_events: PointerEvents::VisiblePainted,
             transform: Affine2D::default(),
             font_size: 16.0,
             text_anchor: 0,
@@ -367,8 +418,23 @@ fn apply_style_attrs(
             "dominant-baseline" | "alignment-baseline" => {
                 st.dominant_baseline = baseline(value, st.dominant_baseline);
             }
-            "display" if value.eq_ignore_ascii_case("none") => hidden = true,
-            "visibility" if value.eq_ignore_ascii_case("hidden") => hidden = true,
+            "display" if value.eq_ignore_ascii_case("none") => {
+                hidden = true;
+                st.visible = false;
+            }
+            "visibility" => {
+                if value.eq_ignore_ascii_case("hidden") || value.eq_ignore_ascii_case("collapse") {
+                    hidden = true;
+                    st.visible = false;
+                } else if value.eq_ignore_ascii_case("visible") {
+                    st.visible = true;
+                }
+            }
+            "pointer-events" => {
+                if let Some(pe) = PointerEvents::parse(value) {
+                    st.pointer_events = pe;
+                }
+            }
             "transform" => transform = Some(parse_svg_transform(value)),
             _ => {}
         }
@@ -379,6 +445,16 @@ fn apply_style_attrs(
     if let Some(style) = &css.box_style {
         // CSS opacity on an inline root is applied by the layout painter.
         st.opacity = if css.inline_root { 1. } else { style.opacity };
+        if style.display == ferrum_css::Display::None || style.visibility_hidden {
+            st.visible = false;
+        } else if !hidden {
+            st.visible = true;
+        }
+        if let Some(pe) = style.pointer_events {
+            st.pointer_events = PointerEvents::from_css(pe);
+        } else if style.pointer_events_none {
+            st.pointer_events = PointerEvents::None;
+        }
         // Presentation attributes participate in the cascade with zero
         // specificity. Author rules and inline style win over those attributes.
         if let Some(v) = &style.vector {
@@ -414,7 +490,8 @@ fn apply_style_attrs(
         }
     }
     if hidden {
-        st.opacity = 0.
+        st.opacity = 0.;
+        st.visible = false;
     }
     st
 }
@@ -1236,6 +1313,58 @@ fn dash_subpaths(
     out
 }
 
+/// Signed distance from `(fx, fy)` to a stroked segment `(a, b)` with half-width `half_w`
+/// and `linecap` (shared between `rasterize_stroke` and SVG stroke hit-testing).
+#[inline]
+fn stroke_segment_sd(
+    fx: f32,
+    fy: f32,
+    a: (f32, f32),
+    ux: f32,
+    uy: f32,
+    ab_len: f32,
+    half_w: f32,
+    linecap: StrokeLineCap,
+    open_start: bool,
+    open_end: bool,
+) -> f32 {
+    let rx = fx - a.0;
+    let ry = fy - a.1;
+    let s = rx * ux + ry * uy;
+    let d_perp = (rx * uy - ry * ux).abs();
+    if s < 0.0 {
+        if !open_start || linecap == StrokeLineCap::Round {
+            (-s).hypot(d_perp) - half_w
+        } else if linecap == StrokeLineCap::Butt {
+            (-s).hypot((d_perp - half_w).max(0.0))
+        } else {
+            let ex = -s - half_w;
+            let ey = d_perp - half_w;
+            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+        }
+    } else if s > ab_len {
+        let past = s - ab_len;
+        if !open_end || linecap == StrokeLineCap::Round {
+            past.hypot(d_perp) - half_w
+        } else if linecap == StrokeLineCap::Butt {
+            past.hypot((d_perp - half_w).max(0.0))
+        } else {
+            let ex = past - half_w;
+            let ey = d_perp - half_w;
+            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+        }
+    } else {
+        let mut sd = d_perp - half_w;
+        if open_start && linecap == StrokeLineCap::Butt {
+            sd = sd.max(-s);
+        }
+        if open_end && linecap == StrokeLineCap::Butt {
+            sd = sd.max(s - ab_len);
+        }
+        sd
+    }
+}
+
 /// Anti-aliased SDF stroke rasterizer supporting butt, round, and square linecaps.
 fn rasterize_stroke(
     img: &mut RgbaImage,
@@ -1326,41 +1455,9 @@ fn rasterize_stroke(
                 let fy = py as f32 + 0.5;
                 for px in x0..x1 {
                     let fx = px as f32 + 0.5;
-                    let rx = fx - a.0;
-                    let ry = fy - a.1;
-                    let s = rx * ux + ry * uy;
-                    let d_perp = (rx * uy - ry * ux).abs();
-                    let sd = if s < 0.0 {
-                        if !open_start || linecap == StrokeLineCap::Round {
-                            (-s).hypot(d_perp) - half_w
-                        } else if linecap == StrokeLineCap::Butt {
-                            (-s).hypot((d_perp - half_w).max(0.0))
-                        } else {
-                            let ex = -s - half_w;
-                            let ey = d_perp - half_w;
-                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
-                        }
-                    } else if s > ab_len {
-                        let past = s - ab_len;
-                        if !open_end || linecap == StrokeLineCap::Round {
-                            past.hypot(d_perp) - half_w
-                        } else if linecap == StrokeLineCap::Butt {
-                            past.hypot((d_perp - half_w).max(0.0))
-                        } else {
-                            let ex = past - half_w;
-                            let ey = d_perp - half_w;
-                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
-                        }
-                    } else {
-                        let mut sd = d_perp - half_w;
-                        if open_start && linecap == StrokeLineCap::Butt {
-                            sd = sd.max(-s);
-                        }
-                        if open_end && linecap == StrokeLineCap::Butt {
-                            sd = sd.max(s - ab_len);
-                        }
-                        sd
-                    };
+                    let sd = stroke_segment_sd(
+                        fx, fy, a, ux, uy, ab_len, half_w, linecap, open_start, open_end,
+                    );
                     let cov = (0.5 - sd).clamp(0.0, 1.0);
                     if cov > 0.002 {
                         blend_pixel(img, px, py, col(fx, fy), cov);

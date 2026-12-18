@@ -192,4 +192,14 @@ input[type="image"] {
     background-color: transparent;
     cursor: pointer;
 }
+input[type="range"] {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background-color: transparent;
+    cursor: pointer;
+}
+select {
+    cursor: pointer;
+}
 "#;

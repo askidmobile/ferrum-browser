@@ -14,7 +14,11 @@ mod stacking;
 pub use stacking::ClientBox;
 mod find;
 mod flex;
-pub use controls::{text_control_offset, measure_text_control};
+pub use controls::{
+    measure_text_control, paint_select_popup, range_fraction_at_point, range_hit_at_point,
+    select_popup_geometry,
+    select_popup_hit_item, text_control_offset, SelectPopup, SelectPopupEntry, SelectPopupGeometry,
+};
 pub mod layout;
 pub mod paint_and_hit;
 
@@ -23,8 +27,8 @@ pub use box_model::{
 };
 pub use layout::{build_layout_tree, is_paint_only_change, LayoutContext};
 pub use paint_and_hit::{
-    find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled, paint_webpage,
-    paint_webpage_clipped, HitResult, PaintWebpageParams,
+    find_scrollable_container_at, hit_test_webpage, hit_test_webpage_scrolled,
+    hit_test_webpage_styled, paint_webpage, paint_webpage_clipped, HitResult, PaintWebpageParams,
 };
 
 /// Extracts the first candidate URL from an HTML `srcset` attribute (handling `data:` URIs safely).

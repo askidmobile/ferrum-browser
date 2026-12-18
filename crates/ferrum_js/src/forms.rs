@@ -113,6 +113,7 @@ pub fn value(doc: &Document, id: NodeId) -> String {
                 .join(" ")
         }),
         "checkbox" | "radio" if e.get_attr("value").is_none() && !e.dirty_value => "on".into(),
+        "range" => e.range_value_string(),
         _ => e.input_value.clone(),
     }
 }
@@ -391,6 +392,7 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
             e.selection = None;
             e.checked = e.default_checked;
             e.dirty_checked = false;
+            e.sanitize_range_value();
         }
         for opt in opts {
             if let Some(e) = rt.doc.as_element_mut(opt) {

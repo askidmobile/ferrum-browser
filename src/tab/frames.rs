@@ -116,6 +116,11 @@ impl Host {
     pub(super) fn has_child(&self, id: NodeId) -> bool {
         self.children.contains_key(&id)
     }
+    pub(super) fn child_is_capturing(&self, id: NodeId) -> bool {
+        self.children
+            .get(&id)
+            .is_some_and(|child| !child.tab.frames.denied && child.tab.is_capturing_pointer())
+    }
     pub(super) fn keyboard_target(&mut self) -> Option<&mut Tab> {
         let child = self.children.get_mut(&self.focus?)?;
         (!child.tab.frames.denied).then_some(&mut child.tab)
@@ -687,6 +692,33 @@ impl Tab {
             hit.offset_x * self.zoom,
             hit.offset_y * self.zoom,
         ))
+    }
+    pub(super) fn frame_coords(&self, id: NodeId, vp: Rect, sx: f32, sy: f32) -> Option<(Rect, f32, f32)> {
+        let frame = self.frames.children.get(&id)?;
+        if frame.tab.frames.denied || !self.frames.surfaces.contains_key(&id) {
+            return None;
+        }
+        let layout = self.layout.as_ref()?;
+        let rect = layout.node_bounds.get(&id)?;
+        let scale = self.zoom.max(0.1);
+        let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+        let vx = (sx - vp.x) / scale;
+        let vy = (sy - vp.y) / scale;
+        let (offset_x, offset_y) = layout.viewport_point_to_node_offset(
+            id,
+            vx,
+            vy,
+            self.scroll_x / scale,
+            self.scroll_y / scale,
+            Some(&offsets),
+        )?;
+        let viewport = Rect {
+            x: 0.,
+            y: 0.,
+            width: rect.width * self.zoom,
+            height: rect.height * self.zoom,
+        };
+        Some((viewport, offset_x * self.zoom, offset_y * self.zoom))
     }
     pub(super) fn child(&mut self, id: NodeId) -> &mut Tab {
         &mut self.frames.children.get_mut(&id).unwrap().tab

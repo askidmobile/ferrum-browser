@@ -38,6 +38,7 @@ pub struct View {
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
+    pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
     pub offsets_x: HashMap<NodeId, f32>,
     pub offsets: HashMap<NodeId, f32>,
@@ -525,7 +526,10 @@ fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVa
         .layout
         .as_ref()
         .map(|tree| {
-            tree.elements_from_point(
+            tree.elements_from_point_in_doc(
+                &rt.doc,
+                &rt.view.styles,
+                Some(&rt.view.svg_sprites),
                 x.to_number() as f32,
                 y.to_number() as f32,
                 rt.scroll_pos,

@@ -69,7 +69,13 @@ impl Location {
     }
 }
 
-fn boundaries(js: &mut JsRuntime, before: &[NodeId], after: &[NodeId], init: &DomEventInit) {
+fn boundaries(
+    js: &mut JsRuntime,
+    before: &[NodeId],
+    after: &[NodeId],
+    init: &DomEventInit,
+    offset_for: impl Fn(&JsRuntime, NodeId, f32, f32) -> Option<(f32, f32)>,
+) {
     let from = before.first().copied();
     let to = after.first().copied();
     let shared = before
@@ -101,10 +107,10 @@ fn boundaries(js: &mut JsRuntime, before: &[NodeId], after: &[NodeId], init: &Do
                 ..init.clone()
             };
             if Some(id) != to
-                && let Some((left, top, _, _)) = js.client_box(id)
+                && let Some((ox, oy)) = offset_for(js, id, event.client_x, event.client_y)
             {
-                event.offset_x = event.client_x - left;
-                event.offset_y = event.client_y - top;
+                event.offset_x = ox;
+                event.offset_y = oy;
             }
             dispatch_dom_event(js, Some(id), event);
         };
@@ -156,13 +162,32 @@ impl Tab {
             }
             self.hover_style_dirty = true;
         }
+        let layout = self.layout.as_deref();
+        let scroll_x = self.scroll_x;
+        let scroll_y = self.scroll_y;
+        let zoom = self.zoom;
+        let elem_scroll_x = &self.elem_scroll_x;
+        let elem_scroll_y = &self.elem_scroll_y;
         let js = self.js.as_mut().unwrap();
         js.view
             .sources
             .interaction
             .hovered
             .clone_from(&self.interaction.hovered);
-        boundaries(js, &old, &self.pointer.path, event);
+        boundaries(js, &old, &self.pointer.path, event, |rt, nid, cx, cy| {
+            Self::local_offset_for_node(
+                layout,
+                scroll_x,
+                scroll_y,
+                zoom,
+                elem_scroll_x,
+                elem_scroll_y,
+                rt,
+                nid,
+                cx,
+                cy,
+            )
+        });
         if js.dom_mutated {
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
@@ -181,9 +206,15 @@ impl Tab {
 
     pub(super) fn leave_pointer(&mut self) {
         self.leave_child(None);
+        self.set_active_node(None);
         if let Some(last) = self.pointer.last.take() {
             // Never expose the pointer's location in browser controls to a document.
             self.update_path(None, &last.init(self, None));
+        }
+        if let Some(js) = &mut self.js
+            && !js.has_any_pointer_capture(1)
+        {
+            js.set_pointer_active(1, false, self.mouse_buttons_mask != 0);
         }
         self.pointer.retest = false;
         self.pointer.retest_after = None;
@@ -202,26 +233,56 @@ impl Tab {
         child: Option<NodeId>,
         moving: bool,
     ) {
-        self.leave_child(child);
+        let mut event = loc.init(self, hit);
+        let captured = if let Some(js) = &mut self.js {
+            js.set_pointer_active(1, true, self.mouse_buttons_mask != 0);
+            js.process_pending_pointer_capture(1, &event)
+        } else {
+            None
+        };
+        let eff_child = if captured.is_some() { None } else { child };
+        self.leave_child(eff_child);
         let previous = self.pointer.last.replace(loc);
         self.pointer.retest = false;
         self.pointer.retest_after = None;
         let Some(js) = self.js.as_ref() else { return };
-        let target = hit.map(|h| h.node).or_else(|| js.doc.document_element());
-        let mut event = loc.init(self, hit);
+        if let Some(cap) = captured
+            && let Some((ox, oy)) = Self::local_offset_for_node(
+                self.layout.as_deref(),
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                &self.elem_scroll_x,
+                &self.elem_scroll_y,
+                js,
+                cap,
+                event.client_x,
+                event.client_y,
+            )
+        {
+            event.offset_x = ox;
+            event.offset_y = oy;
+        }
+        let target = captured
+            .or_else(|| hit.map(|h| h.node))
+            .or_else(|| js.doc.document_element());
         self.update_path(target, &event);
-        if child.is_some() {
+        if eff_child.is_some() {
             if self.hover_style_dirty && !self.needs_style_and_layout {
                 self.apply_hover_styles();
             }
             return;
         }
-        let next_link = hit.and_then(|h| h.link_href.as_ref()).map(|href| {
-            self.resolve_base_url
-                .join(href)
-                .map(|url| url.to_string())
-                .unwrap_or_else(|_| href.clone())
-        });
+        let next_link = if captured.is_some() {
+            None
+        } else {
+            hit.and_then(|h| h.link_href.as_ref()).map(|href| {
+                self.resolve_base_url
+                    .join(href)
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|_| href.clone())
+            })
+        };
         if next_link != self.hovered_link {
             self.hovered_link = next_link;
             self.needs_repaint = true;

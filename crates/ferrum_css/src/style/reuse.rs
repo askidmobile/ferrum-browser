@@ -587,6 +587,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.outline_color != new.outline_color
         || old.outline_offset != new.outline_offset
         || old.pointer_events_none != new.pointer_events_none
+        || old.pointer_events != new.pointer_events
         || old.dark_color_scheme != new.dark_color_scheme
         || old.text_shadow != new.text_shadow
         || old.box_shadows != new.box_shadows
@@ -698,6 +699,11 @@ impl Elements {
             .into_iter()
             .flat_map(|id| doc.ancestors(id))
             .collect();
+        let active_chain: HashSet<_> = interaction
+            .active
+            .into_iter()
+            .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
+            .collect();
         let mut count = 0;
         let mut bytes = 0usize;
         let mut visit = vec![root];
@@ -741,7 +747,7 @@ impl Elements {
                     empty,
                     doc.fullscreen.contains(&node),
                     interaction.focused == Some(node),
-                    interaction.active == Some(node),
+                    active_chain.contains(&node),
                     interaction.hovered.contains(&node),
                     within.contains(&node),
                     el.tag_name == "a"

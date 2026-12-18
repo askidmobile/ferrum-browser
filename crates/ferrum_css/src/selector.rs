@@ -874,6 +874,25 @@ fn matches_attr(el: &ElementData, m: &AttrMatcher) -> bool {
     }
 }
 
+fn is_active_or_ancestor(doc: &Document, node: NodeId, active: NodeId) -> bool {
+    let mut cur = Some(active);
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        if id == node {
+            return true;
+        }
+        hops += 1;
+        if hops > doc.nodes.len() {
+            break;
+        }
+        cur = doc
+            .assigned_slot(id)
+            .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(id).map(|s| s.host));
+    }
+    false
+}
+
 fn matches_pseudo(
     doc: &Document,
     node: NodeId,
@@ -894,7 +913,9 @@ fn matches_pseudo(
                     .is_some_and(|p| matches!(doc.nodes[p.0].kind, NodeKind::Document))
         }
         PseudoClass::Hover => state.hovered.contains(&node),
-        PseudoClass::Active => state.active == Some(node),
+        PseudoClass::Active => state
+            .active
+            .is_some_and(|active| is_active_or_ancestor(doc, node, active)),
         PseudoClass::Focus => state.focused == Some(node),
         PseudoClass::Fullscreen => doc.fullscreen.contains(&node)
             || doc.shadow_root(node).is_some() && doc.fullscreen.last()
@@ -1315,5 +1336,48 @@ impl InteractionState {
         selector: &str,
     ) -> Result<Option<NodeId>, String> {
         Ok(DomQuery::parse(selector)?.closest(doc, node, self))
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    use super::*;
+    use crate::{parse_stylesheet, style::StyleCache, CssColor, MediaViewport};
+    use ferrum_html::parse_html;
+    use std::rc::Rc;
+
+    #[test]
+    fn active_matches_descendant_ancestors_and_invalidates_style_cache() {
+        let doc = parse_html(
+            r#"<div id="wrap"><button id="btn"><span id="lbl">Go</span></button><button id="other">No</button></div>"#,
+        );
+        let sheet = Rc::new(parse_stylesheet(
+            "button { background: rgb(10, 20, 30); } button:active { background: rgb(220, 40, 50); }",
+        ));
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let btn = doc.get_element_by_id("btn").unwrap();
+        let lbl = doc.get_element_by_id("lbl").unwrap();
+        let other = doc.get_element_by_id("other").unwrap();
+
+        let mut cache = StyleCache::default();
+        let vp = MediaViewport::default();
+        let mut state = InteractionState::default();
+
+        let s0 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s0[&btn].background_color, CssColor::rgb(10, 20, 30));
+
+        state.active = Some(lbl);
+        assert!(state.element_matches_selector(&doc, lbl, "span:active").unwrap());
+        assert!(state.element_matches_selector(&doc, btn, "button:active").unwrap());
+        assert!(state.element_matches_selector(&doc, wrap, "div:active").unwrap());
+        assert!(!state.element_matches_selector(&doc, other, "button:active").unwrap());
+
+        let s1 = cache.compute(&doc, &[Rc::clone(&sheet)], vp, &state);
+        assert_eq!(s1[&btn].background_color, CssColor::rgb(220, 40, 50));
+        assert_eq!(s1[&other].background_color, CssColor::rgb(10, 20, 30));
+
+        state.active = None;
+        let s2 = cache.compute(&doc, &[sheet], vp, &state);
+        assert_eq!(s2[&btn].background_color, CssColor::rgb(10, 20, 30));
     }
 }

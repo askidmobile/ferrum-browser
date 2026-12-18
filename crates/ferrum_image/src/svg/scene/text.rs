@@ -201,6 +201,7 @@ fn first_length(e: &Element, key: &str, basis: f32) -> Option<f32> {
 }
 
 struct TextSpan {
+    dom_id: Option<ferrum_html::NodeId>,
     text: String,
     style: SvgStyle,
     opacity: f32,
@@ -249,6 +250,7 @@ impl Scene {
             state,
             1.0,
             preserve,
+            true,
             &mut prev_space,
             &mut spans,
             b,
@@ -481,6 +483,7 @@ impl Scene {
         parent: &SvgStyle,
         parent_opacity: f32,
         preserve: bool,
+        filter_invisible: bool,
         prev_space: &mut bool,
         out: &mut Vec<TextSpan>,
         b: &mut Budget,
@@ -499,6 +502,7 @@ impl Scene {
                 let text = normalize_ws(&child.text, preserve, prev_space);
                 if !text.is_empty() {
                     out.push(TextSpan {
+                        dom_id: self.nodes[id].dom_id,
                         text,
                         style: parent.clone(),
                         opacity: parent_opacity,
@@ -510,13 +514,17 @@ impl Scene {
                 }
             } else if child.name == "tspan" {
                 b.commands -= 1;
-                if child.css.hidden {
+                if filter_invisible {
+                    if child.css.hidden {
+                        continue;
+                    }
+                } else if hit::is_display_none(child) {
                     continue;
                 }
                 let mut child_style = apply_style_attrs(parent, &child.attrs, &child.css);
                 let op = (parent_opacity * child_style.opacity).clamp(0.0, 1.0);
                 child_style.opacity = 1.0;
-                if op <= 0.0 {
+                if filter_invisible && op <= 0.0 {
                     continue;
                 }
                 let child_preserve = match child.attr("xml:space") {
@@ -534,6 +542,7 @@ impl Scene {
                     &child_style,
                     op,
                     child_preserve,
+                    filter_invisible,
                     prev_space,
                     out,
                     b,
@@ -551,5 +560,174 @@ impl Scene {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn hit_test_text(
+        &self,
+        id: usize,
+        state: &SvgStyle,
+        px: f32,
+        py: f32,
+        b: &mut Budget,
+        clip_mode: bool,
+        mut out: Option<&mut Vec<ferrum_html::NodeId>>,
+    ) -> Option<hit::SvgHit> {
+        let root = &self.nodes[id];
+        let (vw, vh) = state.viewport;
+        let preserve = root.attr("xml:space") == Some("preserve");
+
+        let mut spans = Vec::new();
+        let mut prev_space = true;
+        self.collect_text_spans(
+            id,
+            state,
+            1.0,
+            preserve,
+            clip_mode,
+            &mut prev_space,
+            &mut spans,
+            b,
+            0,
+        );
+        if !preserve {
+            for span in spans.iter_mut().rev() {
+                if !span.text.is_empty() {
+                    if span.text.ends_with(' ') {
+                        span.text.pop();
+                    }
+                    break;
+                }
+            }
+        }
+        if spans.is_empty() {
+            return None;
+        }
+
+        let start_x = first_length(root, "x", vw).unwrap_or(0.)
+            + first_length(root, "dx", vw).unwrap_or(0.);
+        let start_y = first_length(root, "y", vh).unwrap_or(0.)
+            + first_length(root, "dy", vh).unwrap_or(0.);
+
+        let mut chunks: Vec<(f32, f32, u8, Vec<usize>)> = Vec::new();
+        let mut cur_x = start_x;
+        let mut cur_y = start_y;
+        for (idx, span) in spans.iter().enumerate() {
+            let starts_chunk = idx == 0 || span.abs_x.is_some() || span.abs_y.is_some();
+            if starts_chunk {
+                if let Some(ax) = span.abs_x {
+                    cur_x = ax;
+                }
+                if let Some(ay) = span.abs_y {
+                    cur_y = ay;
+                }
+                chunks.push((cur_x, cur_y, span.style.text_anchor, vec![idx]));
+            } else if let Some(last) = chunks.last_mut() {
+                last.3.push(idx);
+            }
+        }
+
+        let mut hit: Option<hit::SvgHit> = None;
+        let mut span_hits: Vec<ferrum_html::NodeId> = Vec::new();
+        for (chunk_x, chunk_y, anchor, indices) in chunks {
+            let mut chunk_width = 0.0f32;
+            for &si in &indices {
+                let sp = &spans[si];
+                let adv = sp.style.font_size * 0.62;
+                chunk_width += sp.dx + (sp.text.chars().count() as f32) * adv;
+            }
+            let anchor_shift = match anchor {
+                1 => -chunk_width * 0.5,
+                2 => -chunk_width,
+                _ => 0.0,
+            };
+            let mut pen_x = chunk_x + anchor_shift;
+            let mut pen_y = chunk_y;
+
+            for si in indices {
+                let sp = &spans[si];
+                pen_x += sp.dx;
+                pen_y += sp.dy;
+                let fs = sp.style.font_size;
+                let gw = fs * 0.56;
+                let gh = fs * 0.72;
+                let adv = fs * 0.62;
+                let base_gy = match sp.style.dominant_baseline {
+                    1 => pen_y - gh * 0.5,
+                    2 => pen_y,
+                    3 => pen_y - gh * 0.62,
+                    _ => pen_y - gh,
+                };
+                let span_w = (sp.text.chars().count() as f32) * adv;
+                if clip_mode {
+                    if span_w > 0.0
+                        && let Some(inv) = sp.style.transform.inverse()
+                    {
+                        let (ux, uy) = inv.apply(px, py);
+                        let inv_gw = 1.0 / gw.max(1e-6);
+                        let inv_gh = 1.0 / gh.max(1e-6);
+                        let mut gx = pen_x;
+                        for ch in sp.text.chars() {
+                            if ch != ' ' {
+                                let desc = if is_descender(ch) { gh * (1.5 / 7.0) } else { 0.0 };
+                                let gy = base_gy + desc;
+                                let u = (ux - gx) * inv_gw;
+                                let v = (uy - gy) * inv_gh;
+                                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                                    let bitmap = glyph_for_char(ch);
+                                    let col = ((u * 5.0) as usize).min(4);
+                                    let row = ((v * 7.0) as usize).min(6);
+                                    if (bitmap[row] & (1u8 << (4 - col))) != 0 {
+                                        return Some(hit::SvgHit::Geometry);
+                                    }
+                                }
+                            }
+                            gx += adv;
+                        }
+                    }
+                    pen_x += span_w;
+                    continue;
+                }
+                let desc_pad = gh * (1.5 / 7.0);
+                let has_fill = sp.style.fill.is_some() || sp.style.fill_link.is_some();
+                let has_stroke = sp.style.stroke_width > 0.0
+                    && (sp.style.stroke.is_some() || sp.style.stroke_link.is_some());
+                let can_hit = match sp.style.pointer_events {
+                    PointerEvents::None => false,
+                    PointerEvents::VisiblePainted => sp.style.visible && (has_fill || has_stroke),
+                    PointerEvents::Painted => has_fill || has_stroke,
+                    PointerEvents::VisibleFill
+                    | PointerEvents::VisibleStroke
+                    | PointerEvents::Visible => sp.style.visible,
+                    PointerEvents::Fill | PointerEvents::Stroke | PointerEvents::All => true,
+                };
+                if can_hit
+                    && span_w > 0.0
+                    && let Some(inv) = sp.style.transform.inverse()
+                {
+                    let (ux, uy) = inv.apply(px, py);
+                    if ux >= pen_x
+                        && ux <= pen_x + span_w
+                        && uy >= base_gy
+                        && uy <= base_gy + gh + desc_pad
+                    {
+                        let resolved = sp.dom_id.or(root.dom_id);
+                        if out.is_some()
+                            && let Some(nid) = resolved
+                        {
+                            span_hits.push(nid);
+                        }
+                        hit = Some(resolved.map_or(hit::SvgHit::Geometry, hit::SvgHit::Dom));
+                    }
+                }
+                pen_x += span_w;
+            }
+        }
+        if let Some(vec) = out.as_deref_mut() {
+            for nid in span_hits.into_iter().rev() {
+                vec.push(nid);
+            }
+        }
+        hit
     }
 }

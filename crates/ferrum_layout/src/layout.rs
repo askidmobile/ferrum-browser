@@ -1089,6 +1089,16 @@ fn intrinsic_replaced_size(
             let itype = el.get_attr("type").unwrap_or("text").to_ascii_lowercase();
             match itype.as_str() {
                 "checkbox" | "radio" => (16.0, 16.0),
+                "range" => {
+                    if el
+                        .get_attr("orient")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("vertical"))
+                    {
+                        (20.0, 129.0)
+                    } else {
+                        (129.0, 20.0)
+                    }
+                }
                 "image" => {
                     let src = el.get_attr("src").unwrap_or("");
                     if let Some(img) = ctx.images.get(src) {
