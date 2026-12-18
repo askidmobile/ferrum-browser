@@ -485,6 +485,7 @@ impl Document {
             self.set_attribute(id, "open", "");
             self.modal_dialogs.retain(|&n| n != id);
             self.modal_dialogs.push(id);
+            self.mark_tree_mutated(id);
             self.mark_dirty();
         }
     }
@@ -493,6 +494,7 @@ impl Document {
         let before = self.modal_dialogs.len();
         self.modal_dialogs.retain(|&n| n != id);
         if self.modal_dialogs.len() != before {
+            self.mark_tree_mutated(id);
             self.mark_dirty();
         }
     }
@@ -1195,6 +1197,11 @@ impl Document {
         map.insert(new_id, other_id);
         if let Some(surface) = other.canvas_surfaces.get(&other_id) {
             self.canvas_surfaces.insert(new_id, surface.clone());
+        }
+        if let Some(surface) = other.media_surfaces.get(&other_id) {
+            let mut copy = surface.clone();
+            copy.gpu_overlay = false;
+            self.media_surfaces.insert(new_id, copy);
         }
         if let Some(root) = other.shadow_root(other_id)
             && let Some(config) = other.shadow(root)

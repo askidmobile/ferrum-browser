@@ -320,6 +320,74 @@ pub(crate) fn is_event(rt: &JsRuntime, id: ObjId) -> bool {
     rt.events.events.contains(&id)
 }
 
+/// WHATWG HTML §7.5.1 `document.open()`: erase all event listeners and
+/// event-handler registrations on the reopened document, its descendants,
+/// and its associated Window so previous document callbacks do not fire
+/// against the replacement tree.
+pub(crate) fn clear_reopened_document_listeners(
+    rt: &mut JsRuntime,
+    doc_nid: NodeId,
+    realm: Option<crate::realms::RealmId>,
+) {
+    let mut sub_nodes: HashSet<NodeId> = HashSet::new();
+    sub_nodes.insert(doc_nid);
+    for nid in rt.doc.descendant_ids(doc_nid) {
+        sub_nodes.insert(nid);
+    }
+    rt.node_listeners.retain(|(nid, _), _| !sub_nodes.contains(nid));
+
+    let mut targets: Vec<ObjId> = Vec::new();
+    if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid)
+        && doc_obj.0 != 0
+    {
+        targets.push(doc_obj);
+    }
+    if let Some(&doc_wrap) = rt.dom_wrappers.get(&doc_nid)
+        && !targets.contains(&doc_wrap)
+    {
+        targets.push(doc_wrap);
+    }
+    if let Some(r) = realm
+        && let Some(meta) = rt.realms.meta(r)
+        && meta.global_obj.0 != 0
+        && !targets.contains(&meta.global_obj)
+    {
+        targets.push(meta.global_obj);
+    }
+    for nid in &sub_nodes {
+        if let Some(&w) = rt.dom_wrappers.get(nid)
+            && !targets.contains(&w)
+        {
+            targets.push(w);
+        }
+    }
+    for obj in targets {
+        rt.events.other.remove(&obj);
+        let removed_handlers = rt.events.handlers.remove(&obj);
+        let mut keys_to_clear: Vec<String> = Vec::new();
+        if let Some(handlers) = removed_handlers {
+            for name in handlers.into_keys() {
+                keys_to_clear.push(format!("on{name}"));
+            }
+        }
+        if let Some(heap_obj) = rt.heap.get(obj.0) {
+            for k in heap_obj.props.keys() {
+                let name: &str = k;
+                if crate::trusted::handler(name)
+                    && !keys_to_clear.iter().any(|existing| existing == name)
+                {
+                    keys_to_clear.push(name.to_owned());
+                }
+            }
+        }
+        if let Some(heap_obj) = rt.heap.get_mut(obj.0) {
+            for k in keys_to_clear {
+                heap_obj.props.remove(k.as_str());
+            }
+        }
+    }
+}
+
 impl JsRuntime {
     /// Fast check for whether any `wheel` or `mousewheel` listener (capture or bubble,
     /// on window/document/any element) or `onwheel`/`onmousewheel` property/attribute

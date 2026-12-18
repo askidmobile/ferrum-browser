@@ -762,12 +762,49 @@ impl Tab {
         let mut waiting = 0;
         let mut loaded: Vec<(NodeId, u16)> = Vec::new();
         let mut dirty_mirrors: Vec<NodeId> = Vec::new();
+        let mut loading_mirror_realms: HashSet<u16> = HashSet::new();
+        let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         for (&id, child) in &mut self.frames.children {
             let visual_mirror = child.is_visual_mirror();
             let parent_realm = child.parent_realm;
             let mirror_host = child.mirror_host;
-            let tab = &mut child.tab;
             let focused = self.page_focused && self.frames.focus == Some(id);
+            if visual_mirror {
+                child.tab.set_page_activity(self.page_visible, focused);
+                tick_visual_mirror_recursive(child, storage);
+                let js = self.js.as_mut().unwrap();
+                sync_mirror_images_recursive(js, child);
+                if sync_mirror_stylesheets_recursive(js, child, &mut mirror_link_events) {
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
+                if sync_mirror_media_recursive(js, child) {
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
+                if apply_mirror_pending_scrolls(js, child) {
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
+                collect_loading_mirror_realms_recursive(child, &mut loading_mirror_realms);
+                if !child.tab.frames.denied
+                    && child.tab.js.is_some()
+                    && (visual_mirror_needs_repaint(child)
+                        || !self.frames.surfaces.contains_key(&id))
+                    && self.layout.as_ref().is_none_or(|layout| {
+                        layout
+                            .node_bounds
+                            .get(&id)
+                            .and_then(|r| surface_size(r, self.zoom))
+                            .is_some()
+                    })
+                {
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
+                continue;
+            }
+            let tab = &mut child.tab;
             tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                 child.set_page_activity(self.page_visible,focused);
                 child.tick(storage)
@@ -803,14 +840,6 @@ impl Tab {
                     }
                 }
             }
-            if visual_mirror {
-                sync_mirror_images_recursive(js, child);
-                if apply_mirror_pending_scrolls(js, child) {
-                    self.video_only_nodes.clear();
-                    self.needs_repaint = true;
-                }
-                continue;
-            }
             if child.loaded == Some(tab.nav_generation) {
                 if let Some(rt) = &tab.js {
                     bridge::refresh_child(js, id, rt);
@@ -843,7 +872,33 @@ impl Tab {
             }
         }
         let js = self.js.as_mut().unwrap();
+        for (realm, link_nid, event_type) in mirror_link_events {
+            let href = js
+                .doc
+                .get_attribute(link_nid, "href")
+                .unwrap_or_default();
+            if js.record_fired_mirror_link(realm, link_nid, href)
+                && let Some(prev) = js.enter_active_realm(realm)
+            {
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(link_nid),
+                    DomEventInit {
+                        event_type: String::from(event_type),
+                        bubbles: false,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                js.leave_realm(prev);
+            }
+        }
         js.flush_image_events();
+        js.reconcile_mirror_resources(&loading_mirror_realms);
+        if js.dom_mutated {
+            self.needs_style_and_layout = true;
+            self.needs_repaint = true;
+        }
         js.frames.waiting = waiting;
         if !loaded.is_empty() || !inbox.is_empty() {
             self.frames.with_children(js, |js| {
@@ -1181,6 +1236,12 @@ impl Tab {
             }
             js.doc.mark_dirty();
             js.leave_realm(prev);
+            js.focus_changed = false;
+            let next_main_focus = js.focused_node_in_main_doc();
+            if self.interaction.focused != next_main_focus {
+                self.interaction.focused = next_main_focus;
+                self.needs_style_and_layout = true;
+            }
         }
         self.needs_repaint = true;
     }
@@ -1383,6 +1444,13 @@ impl Tab {
                         let focus_target = resolve_live_focus_target(&js.doc, live_node);
                         let prev_focused = js.focused_node;
                         input::move_focus(js, focus_target, &mut self.frames.mirror_edited_field);
+                        if focus_target.is_none()
+                            && js.focused_node.is_none()
+                            && let Some(frame_node) = js.realm_frame_node(realm)
+                        {
+                            js.focused_node = Some(frame_node);
+                            js.focus_changed = true;
+                        }
                         if prev_focused != js.focused_node {
                             if let Some(pid) = prev_focused {
                                 js.doc.mark_tree_mutated(pid);
@@ -1416,6 +1484,11 @@ impl Tab {
                     }
                     js.doc.mark_dirty();
                     js.leave_realm(prev);
+                    let next_main_focus = js.focused_node_in_main_doc();
+                    if self.interaction.focused != next_main_focus {
+                        self.interaction.focused = next_main_focus;
+                        self.needs_style_and_layout = true;
+                    }
                 }
                 self.needs_repaint = true;
             }
@@ -1546,20 +1619,45 @@ impl Tab {
                                     .flatten()
                             })
                         {
-                            if link_target
-                                .as_deref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case("_blank"))
-                            {
-                                if let Ok(u) = js.document_base_url.join(href.trim())
+                            let target_str = link_target.as_deref().unwrap_or("").trim();
+                            if target_str.eq_ignore_ascii_case("_blank") {
+                                if js.realm_sandbox_allows(realm, "allow-popups")
+                                    && let Ok(u) = js.document_base_url.join(href.trim())
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
                                     tab_action = TabAction::OpenNewTab(u);
                                 }
-                            } else if link_target
-                                .as_deref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case("_top"))
-                            {
-                                js.navigate_child_realm(0, href);
+                            } else if target_str.eq_ignore_ascii_case("_top") {
+                                if js.realm_sandbox_allows_top_nav(realm, true) {
+                                    let resolved = js
+                                        .document_base_url
+                                        .join(href.trim())
+                                        .map(|u| u.to_string())
+                                        .unwrap_or(href);
+                                    js.navigate_child_realm(0, resolved);
+                                }
+                            } else if target_str.eq_ignore_ascii_case("_parent") {
+                                match js.realm_parent(realm) {
+                                    Some(0) => {
+                                        if js.realm_sandbox_allows_top_nav(realm, true) {
+                                            let resolved = js
+                                                .document_base_url
+                                                .join(href.trim())
+                                                .map(|u| u.to_string())
+                                                .unwrap_or(href);
+                                            js.navigate_child_realm(0, resolved);
+                                        }
+                                    }
+                                    Some(pr) => {
+                                        let resolved = js
+                                            .document_base_url
+                                            .join(href.trim())
+                                            .map(|u| u.to_string())
+                                            .unwrap_or(href);
+                                        js.navigate_child_realm(pr, resolved);
+                                    }
+                                    None => {}
+                                }
                             } else {
                                 js.navigate_child_realm(realm, href);
                             }
@@ -1758,6 +1856,141 @@ fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
     }
 }
 
+fn tick_visual_mirror_recursive(child: &mut Child, storage: &mut BrowserStorage) {
+    child.tab.tick(storage);
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() {
+            tick_visual_mirror_recursive(nested, storage);
+        }
+    }
+}
+
+fn visual_mirror_needs_repaint(child: &Child) -> bool {
+    if child.tab.needs_repaint || child.tab.needs_style_and_layout {
+        return true;
+    }
+    child
+        .tab
+        .frames
+        .children
+        .values()
+        .any(|n| n.is_visual_mirror() && visual_mirror_needs_repaint(n))
+}
+
+fn collect_loading_mirror_realms_recursive(child: &Child, out: &mut HashSet<u16>) {
+    if child.tab.pending_requests > 0 {
+        out.insert(child.mirror_realm);
+    }
+    for nested in child.tab.frames.children.values() {
+        if nested.is_visual_mirror() {
+            collect_loading_mirror_realms_recursive(nested, out);
+        }
+    }
+}
+
+fn sync_mirror_stylesheets_recursive(
+    js: &mut JsRuntime,
+    child: &mut Child,
+    link_events: &mut Vec<(u16, NodeId, &'static str)>,
+) -> bool {
+    let mut changed = false;
+    let mirror_loading = child.tab.pending_requests > 0;
+    if let Some(mirror_js) = child.tab.js.as_ref() {
+        changed |= js.sync_mirror_stylesheets(
+            child.mirror_realm,
+            &child.mirror_to_live,
+            &mirror_js.view.sources.external,
+            mirror_loading,
+        );
+    }
+    if !child.tab.pending_link_events.is_empty() {
+        let events = std::mem::take(&mut child.tab.pending_link_events);
+        for (mirror_nid, event_type, expected_key) in events {
+            if expected_key.is_some() {
+                continue;
+            }
+            if let Some(&live_nid) = child.mirror_to_live.get(&mirror_nid) {
+                link_events.push((child.mirror_realm, live_nid, event_type));
+            }
+        }
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() {
+            changed |= sync_mirror_stylesheets_recursive(js, nested, link_events);
+        }
+    }
+    changed
+}
+
+fn media_surface_changed(
+    live: &ferrum_html::dom::MediaSurface,
+    mirror: Option<&ferrum_html::dom::MediaSurface>,
+) -> bool {
+    let Some(m) = mirror else {
+        return true;
+    };
+    if live.width != m.width
+        || live.height != m.height
+        || live.playing != m.playing
+        || live.muted != m.muted
+        || live.failed != m.failed
+        || live.tainted != m.tainted
+        || live.time.to_bits() != m.time.to_bits()
+        || live.duration.to_bits() != m.duration.to_bits()
+        || live.buffered.to_bits() != m.buffered.to_bits()
+    {
+        return true;
+    }
+    match (&live.rgba, &m.rgba) {
+        (None, None) => false,
+        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+        _ => true,
+    }
+}
+
+fn sync_mirror_media_recursive(js: &JsRuntime, child: &mut Child) -> bool {
+    let mut changed = false;
+    if let Some(mirror_js) = child.tab.js.as_mut() {
+        let mut size_changed = false;
+        let mut present = HashSet::new();
+        for (&mirror_id, &live_id) in &child.mirror_to_live {
+            if let Some(live_surf) = js.doc.media_surfaces.get(&live_id) {
+                present.insert(mirror_id);
+                let prev = mirror_js.doc.media_surfaces.get(&mirror_id);
+                if media_surface_changed(live_surf, prev) {
+                    if prev.is_none_or(|p| p.width != live_surf.width || p.height != live_surf.height)
+                    {
+                        size_changed = true;
+                    }
+                    let mut copy = live_surf.clone();
+                    copy.gpu_overlay = false;
+                    mirror_js.doc.media_surfaces.insert(mirror_id, copy);
+                    changed = true;
+                }
+            }
+        }
+        let before = mirror_js.doc.media_surfaces.len();
+        mirror_js.doc.media_surfaces.retain(|id, _| present.contains(id));
+        if mirror_js.doc.media_surfaces.len() != before {
+            size_changed = true;
+            changed = true;
+        }
+        if size_changed {
+            child.tab.needs_style_and_layout = true;
+        }
+        if changed {
+            child.tab.needs_repaint = true;
+        }
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() && sync_mirror_media_recursive(js, nested) {
+            child.tab.needs_repaint = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn sync_mirror_images_recursive(js: &mut JsRuntime, child: &Child) {
     if let Some(mirror_js) = child.tab.js.as_ref() {
         js.sync_mirror_images(
@@ -1779,7 +2012,7 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
     sync_mirror_images_recursive(js, child);
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
-        let mirror_loading = child.tab.is_loading();
+        let mirror_loading = child.tab.pending_requests > 0;
         if let Some(mirror_js) = child.tab.js.as_ref() {
             js.publish_mirror_layout(
                 child.mirror_realm,

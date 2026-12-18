@@ -85,22 +85,21 @@ pub(crate) fn set(rt: &mut JsRuntime, o: ObjId, k: &str, v: &JsVal) -> Result<bo
     }
     Ok(true)
 }
-pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> bool {
+pub(crate) fn location_target(rt: &mut JsRuntime, k: &str, v: &JsVal) -> Result<bool, JsVal> {
     if !supported(k) || k == "origin" {
-        return false;
+        return Ok(false);
     }
     let s = rt.val_to_string(v);
     let mut u = rt.base_url.clone();
     if k == "href" {
-        rt.pending_navigation = Some(s);
+        crate::realms::navigate_location(rt, 0, s, false)?;
     } else {
         update(&mut u, k, &s);
         if u != rt.base_url {
-            rt.pending_navigation = Some(u.to_string());
+            crate::realms::navigate_location(rt, 0, u.to_string(), false)?;
         }
     }
-    rt.replace_navigation = false;
-    true
+    Ok(true)
 }
 fn hyperlink(rt: &JsRuntime, id: NodeId, k: &str) -> bool {
     k != "href"

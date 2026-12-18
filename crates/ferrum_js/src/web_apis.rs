@@ -1443,16 +1443,16 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
         rt.set_prop_raw(loc, "port", JsVal::str(port));
         rt.set_native_method(loc, "toString", |rt, this, _| rt.get_prop(&this, "href"));
         rt.set_native_method(loc, "assign", |rt, _, args| {
-            rt.replace_navigation = false;
             if let Some(u) = args.first() {
-                rt.pending_navigation = Some(rt.val_to_string(u));
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, 0, raw, false)?;
             }
             Ok(JsVal::Undefined)
         });
         rt.set_native_method(loc, "replace", |rt, _, args| {
-            rt.replace_navigation = true;
             if let Some(u) = args.first() {
-                rt.pending_navigation = Some(rt.val_to_string(u));
+                let raw = rt.val_to_string(u);
+                crate::realms::navigate_location(rt, 0, raw, true)?;
             }
             Ok(JsVal::Undefined)
         });
@@ -1741,6 +1741,25 @@ pub fn wrap_dom_node(rt: &mut JsRuntime, node_id: NodeId) -> JsVal {
         rt.dom_wrappers.insert(node_id, oid);
         JsVal::Object(oid)
     })
+}
+
+fn reopen_child_document(rt: &mut JsRuntime, doc_nid: NodeId) {
+    let realm = rt.realms.active_realm_for_doc(doc_nid);
+    crate::events::clear_reopened_document_listeners(rt, doc_nid, realm);
+    for c in rt.doc.children(doc_nid) {
+        crate::realms::detach_subtree(rt, c);
+    }
+    if let Some(realm) = realm {
+        rt.realms.mark_lifecycle_open(realm);
+        if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
+            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
+        }
+    }
+    rt.open_doc_buffers.insert(doc_nid, String::new());
+    rt.doc.clear_children(doc_nid);
+    if let Some(realm) = realm {
+        crate::realms::update_child_csp_and_base_url(rt, realm);
+    }
 }
 
 pub(crate) fn unwrap_dom_node(rt: &JsRuntime, val: &JsVal) -> Option<NodeId> {
@@ -2221,13 +2240,17 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         if let Some(result) = crate::frames::live::method(rt, nid, "blur", &[]) {
             return result;
         }
-        if rt.focused_node == Some(nid) {
+        let owner_doc = rt.doc.nodes[nid.0].owner_doc;
+        let matching_focused = rt.focused_node.filter(|&cur| {
+            cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
+        });
+        if let Some(cur) = matching_focused {
             rt.focused_node = None;
             rt.focus_changed = true;
             rt.dom_mutated = true;
             let _ = dispatch_dom_event(
                 rt,
-                Some(nid),
+                Some(cur),
                 DomEventInit {
                     event_type: String::from("blur"),
                     bubbles: false,
@@ -2236,7 +2259,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             );
             let _ = dispatch_dom_event(
                 rt,
-                Some(nid),
+                Some(cur),
                 DomEventInit {
                     event_type: String::from("focusout"),
                     bubbles: true,
@@ -2278,7 +2301,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "a")
             && let Some(url) = rt.doc.get_attribute(nid, "href")
         {
-            rt.pending_navigation = Some(url);
+            let _ = crate::realms::navigate_location(rt, 0, url, false);
         }
         Ok(JsVal::Undefined)
     });
@@ -2810,10 +2833,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 return Ok(JsVal::Undefined);
             }
             if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                for c in rt.doc.children(doc_nid) {
-                    crate::realms::detach_subtree(rt, c);
-                }
-                rt.doc.clear_children(doc_nid);
+                reopen_child_document(rt, doc_nid);
             }
             rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
             rt.dom_mutated = true;
@@ -2870,10 +2890,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 return Ok(JsVal::Undefined);
             }
             if !rt.open_doc_buffers.contains_key(&doc_nid) {
-                for c in rt.doc.children(doc_nid) {
-                    crate::realms::detach_subtree(rt, c);
-                }
-                rt.doc.clear_children(doc_nid);
+                reopen_child_document(rt, doc_nid);
             }
             rt.open_doc_buffers.entry(doc_nid).or_default().push_str(&html);
             rt.dom_mutated = true;
@@ -2891,20 +2908,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     rt.set_native_method(doc_obj, "open", |rt, this, _| {
         let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         if doc_nid != rt.doc.root() {
-            for c in rt.doc.children(doc_nid) {
-                crate::realms::detach_subtree(rt, c);
-            }
-            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                rt.realms.mark_lifecycle_open(realm);
-                if let Some(doc_obj) = rt.realms.doc_obj_for_root(doc_nid) {
-                    rt.set_prop_raw(doc_obj, "readyState", JsVal::str("loading"));
-                }
-            }
-            rt.open_doc_buffers.insert(doc_nid, String::new());
-            rt.doc.clear_children(doc_nid);
-            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                crate::realms::update_child_csp_and_base_url(rt, realm);
-            }
+            reopen_child_document(rt, doc_nid);
             rt.dom_mutated = true;
             return Ok(this);
         }
@@ -3314,7 +3318,7 @@ pub(crate) fn compute_element_style_for_js(
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
         }
-        rt.view.sources.interaction.focused = rt.focused_node;
+        rt.view.sources.interaction.focused = rt.focused_node_in_main_doc();
         if !rt.pending_layout() && rt.view.cascade.has_viewport() {
             return rt.view.cascade.compute_one_with_current(
                 &rt.doc,
@@ -4394,7 +4398,7 @@ pub fn get_dom_node_prop(
                 if let Some(id) = crate::frames::live::focused(rt, nid) {
                     return Some(Ok(wrap_dom_node(rt, id)));
                 }
-                let active = rt.focused_node.and_then(|n|rt.doc.retarget(n,Some(nid))).filter(|&n|rt.doc.tree_root(n)==nid).or_else(|| {
+                let active = crate::realms::focused_node_for_root(rt, nid).or_else(|| {
                     doc_el.and_then(|de| {
                         rt.doc.element_children(de).into_iter().find(|&c| {
                             rt.doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("body")
@@ -4959,8 +4963,8 @@ pub fn set_dom_node_prop(
     if nid == rt.doc.root() {
         match key {
             "location" => {
-                rt.pending_navigation = Some(rt.val_to_string(&val));
-                rt.replace_navigation = false;
+                let raw = rt.val_to_string(&val);
+                crate::realms::navigate_location(rt, 0, raw, false)?;
                 return Ok(true);
             }
             "title" => {

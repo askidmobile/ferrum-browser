@@ -110,7 +110,7 @@ impl Tab {
     fn sync_input(&mut self) {
         if let Some(js) = &mut self.js {
             if js.focus_changed {
-                self.interaction.focused = js.focused_node;
+                self.interaction.focused = js.focused_node_in_main_doc();
                 js.focus_changed = false;
                 self.needs_style_and_layout = true;
                 self.needs_repaint = true;

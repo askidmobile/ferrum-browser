@@ -109,10 +109,7 @@ fn access(rt: &mut JsRuntime, this: JsVal, key: &str) -> ResultVal {
         "delegatesFocus" => JsVal::Bool(info.delegates_focus),
         "clonable" => JsVal::Bool(info.clonable),
         "serializable" => JsVal::Bool(info.serializable),
-        "activeElement" => rt
-            .focused_node
-            .and_then(|n| rt.doc.retarget(n, Some(id)))
-            .filter(|&n| rt.doc.tree_root(n) == id)
+        "activeElement" => crate::realms::focused_node_for_root(rt, id)
             .map_or(JsVal::Null, |n| wrap_dom_node(rt, n)),
         _ => JsVal::Undefined,
     })

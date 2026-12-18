@@ -853,7 +853,47 @@ impl JsRuntime {
 
     /// Navigates an in-heap child browsing context via a user link activation (`<a href>`).
     pub fn navigate_child_realm(&mut self, realm: u16, raw_url: String) {
-        let _ = crate::realms::navigate_location(self, realm, raw_url, false);
+        let _ = crate::realms::navigate_location_inner(self, realm, raw_url, false, true);
+    }
+
+    /// Returns whether `realm` and all enclosing in-heap iframes allow sandbox `token`.
+    pub fn realm_sandbox_allows(&self, realm: u16, token: &str) -> bool {
+        crate::realms::sandbox_allows_chain(self, realm, token)
+    }
+
+    /// Returns whether `realm` and all enclosing in-heap iframes allow top-level navigation.
+    pub fn realm_sandbox_allows_top_nav(&self, realm: u16, user_activation: bool) -> bool {
+        crate::realms::sandbox_allows_top_nav(self, realm, user_activation)
+    }
+
+    /// Returns the parent realm ID of an active in-heap child realm.
+    pub fn realm_parent(&self, realm: u16) -> Option<u16> {
+        self.realms.meta(realm).and_then(|m| m.parent_realm)
+    }
+
+    /// Returns the embedding `<iframe>` node ID for an active in-heap child realm.
+    pub fn realm_frame_node(&self, realm: u16) -> Option<NodeId> {
+        self.realms.meta(realm).and_then(|m| m.frame_node)
+    }
+
+    /// Resolves `self.focused_node` into the top-level main document (retargeting
+    /// focus inside any descendant in-heap iframe to its embedding `<iframe>` element).
+    pub fn focused_node_in_main_doc(&self) -> Option<NodeId> {
+        crate::realms::focused_node_for_root(self, self.doc.root())
+    }
+
+    /// Resumes any in-heap child realms waiting on load-blocking visual mirror
+    /// images or stylesheets once their mirrors settle.
+    pub fn reconcile_mirror_resources(
+        &mut self,
+        loading_mirror_realms: &std::collections::HashSet<u16>,
+    ) {
+        crate::realms::reconcile_mirror_resources(self, loading_mirror_realms);
+    }
+
+    /// Returns `true` the first time a mirrored `<link>` element settles for `(link_nid, href)`.
+    pub fn record_fired_mirror_link(&mut self, realm: u16, link_nid: NodeId, href: String) -> bool {
+        self.realms.record_fired_mirror_link(realm, link_nid, href)
     }
 
     /// Takes a pending programmatic window scroll request (`scrollTo`/`scrollBy`)
@@ -4304,7 +4344,7 @@ impl JsRuntime {
         }
         if let Some(loc_realm) = self.realms.realm_for_location(obj_id) {
             if loc_realm == 0 {
-                if crate::url_api::location_target(self, key, &val) {
+                if crate::url_api::location_target(self, key, &val)? {
                     return Ok(());
                 }
             } else if crate::realms::location_set_prop(self, loc_realm, key, &val)? {
@@ -4314,13 +4354,8 @@ impl JsRuntime {
         if key == "location"
             && let Some(win_realm) = self.realms.realm_for_global(obj_id)
         {
-            if win_realm == 0 {
-                self.pending_navigation = Some(self.val_to_string(&val));
-                self.replace_navigation = false;
-            } else {
-                let raw = self.val_to_string(&val);
-                crate::realms::navigate_location(self, win_realm, raw, false)?;
-            }
+            let raw = self.val_to_string(&val);
+            crate::realms::navigate_location(self, win_realm, raw, false)?;
             return Ok(());
         }
         if !self.can_set(obj_id,key){

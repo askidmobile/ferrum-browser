@@ -3634,3 +3634,645 @@ fn child_range_and_select_controls_preserve_native_keyboard_actions() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn sandboxed_in_heap_iframe_blocks_top_navigation_link_click() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /allowed-top ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body><div id='dest'>reached-top</div></body>",
+            );
+        }
+        if req.starts_with("GET /hijacked ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body><div id='dest'>hijacked</div></body>",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="blocked" sandbox="allow-same-origin" style="display:block;width:160px;height:60px;border:0"></iframe>
+            <iframe id="nestedOuter" sandbox="allow-same-origin" style="display:block;width:160px;height:60px;border:0"></iframe>
+            <iframe id="scriptBlocked" sandbox="allow-same-origin allow-scripts" style="display:block;width:160px;height:20px;border:0"></iframe>
+            <iframe id="allowed" sandbox="allow-same-origin allow-top-navigation-by-user-activation" style="display:block;width:160px;height:60px;border:0"></iframe>
+            <script>
+              document.getElementById('blocked').srcdoc =
+                '<!doctype html><body style="margin:0"><a target="_top" href="/hijacked" style="display:block;width:160px;height:60px;background:#cc2222">B</a></body>';
+              document.getElementById('nestedOuter').srcdoc =
+                '<!doctype html><body style="margin:0"><iframe sandbox="allow-same-origin allow-top-navigation" style="display:block;width:160px;height:60px;border:0" srcdoc=\'<!doctype html><body style="margin:0"><a target="_top" href="/hijacked" style="display:block;width:160px;height:60px;background:#cc6622">N</a></body>\'></iframe></body>';
+              document.getElementById('scriptBlocked').srcdoc =
+                '<!doctype html><script>try { top.location.href = "/hijacked"; top.__scriptTopNav = "allowed"; } catch (e) { top.__scriptTopNav = e.name || "err"; }<\/script>';
+              document.getElementById('allowed').srcdoc =
+                '<!doctype html><body style="margin:0"><a target="_top" href="/allowed-top" style="display:block;width:160px;height:60px;background:#22aa55">A</a></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(
+        page.eval("window.__scriptTopNav"),
+        "SecurityError",
+        "sandboxed child without allow-top-navigation must not navigate top via script"
+    );
+
+    // 1. Click <a target="_top"> in sandbox="allow-same-origin" (scripts disabled): must be blocked.
+    let (bx, by) = page.frame_point("blocked", 40.0, 30.0);
+    page.click_at(bx, by);
+    for _ in 0..8 {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        page.app.cur_tab().url.path == "/" || page.app.cur_tab().url.path.is_empty(),
+        "sandboxed iframe without allow-top-navigation must block <a target=_top> (url={})",
+        page.app.cur_tab().url
+    );
+
+    // 2. Click <a target="_top"> in nested iframe whose outer ancestor denies top navigation: must be blocked.
+    let (nx, ny) = page.frame_point("nestedOuter", 40.0, 30.0);
+    page.click_at(nx, ny);
+    for _ in 0..8 {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        page.app.cur_tab().url.path == "/" || page.app.cur_tab().url.path.is_empty(),
+        "ancestor sandbox without allow-top-navigation must block nested <a target=_top> (url={})",
+        page.app.cur_tab().url
+    );
+
+    // 3. Click <a target="_top"> with allow-top-navigation-by-user-activation: must succeed.
+    let (ax, ay) = page.frame_point("allowed", 40.0, 30.0);
+    page.click_at(ax, ay);
+    let start = Instant::now();
+    while page.app.cur_tab().url.path != "/allowed-top" && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(page.app.cur_tab().url.path, "/allowed-top");
+    drop(root_srv);
+}
+
+#[test]
+fn child_srcdoc_waits_for_load_blocking_images_and_stylesheets_before_load() {
+    let (base, root_srv) = server(6, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /slow.css ") {
+            std::thread::sleep(Duration::from_millis(30));
+            return response(
+                "200 OK",
+                "Content-Type: text/css; charset=utf-8\r\n",
+                "#box { width: 175px; height: 40px; background: #11aa55; }",
+            );
+        }
+        if req.starts_with("GET /slow.svg ") {
+            std::thread::sleep(Duration::from_millis(30));
+            return response(
+                "200 OK",
+                "Content-Type: image/svg+xml\r\n",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="18"><rect width="24" height="18" fill="#3366cc"/></svg>"##,
+            );
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              window.__log = [];
+              window.__done = false;
+              const f = document.getElementById('f');
+              f.addEventListener('load', () => {
+                  const cd = f.contentDocument;
+                  const im = cd.getElementById('im');
+                  const box = cd.getElementById('box');
+                  window.__log.push(
+                      'iframe-load:' + im.complete + ':' + im.naturalWidth + 'x' + im.naturalHeight + ':' + box.offsetWidth
+                  );
+                  window.__done = true;
+              });
+              f.srcdoc = `<!doctype html><head>
+                <link rel="stylesheet" href="/slow.css">
+                <script>
+                  document.addEventListener('DOMContentLoaded', () => top.__log.push('dcl'));
+                  window.addEventListener('load', () => {
+                      const im = document.getElementById('im');
+                      const box = document.getElementById('box');
+                      const w = getComputedStyle(box).width;
+                      top.__log.push(
+                          'win-load:' + im.complete + ':' + im.naturalWidth + 'x' + im.naturalHeight + ':' + w + ':' + box.offsetWidth
+                      );
+                  });
+                <\/script>
+              </head><body style="margin:0">
+                <div id="box"></div>
+                <img id="im" src="/slow.svg">
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("window.__done") != "true" && start.elapsed() < Duration::from_secs(5) {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__log.join('|')"),
+        "dcl|win-load:true:24x18:175px:175|iframe-load:true:24x18:175",
+        "child window.load and iframe.load must wait for parser-inserted images and external stylesheets to finish loading"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn visual_mirror_transfers_and_updates_live_video_surfaces() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:120px;height:90px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = '<!doctype html><body style="margin:0"><video id="v" style="display:block;width:100px;height:80px"></video></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Locate the live `<video id="v">` node inside the in-heap child document and
+    // publish an advancing video frame directly into `doc.media_surfaces` (as `play()` does).
+    let (frame_nid, video_nid) = {
+        let js = page.app.cur_tab().js.as_ref().unwrap();
+        let frame_nid = js
+            .doc
+            .nodes
+            .iter()
+            .find_map(|n| {
+                js.doc
+                    .as_element(n.id)
+                    .filter(|e| e.tag_name == "iframe" && e.get_attr("id") == Some("f"))
+                    .map(|_| n.id)
+            })
+            .unwrap();
+        let video_nid = js
+            .doc
+            .nodes
+            .iter()
+            .find_map(|n| {
+                js.doc
+                    .as_element(n.id)
+                    .filter(|e| e.tag_name == "video" && e.get_attr("id") == Some("v"))
+                    .map(|_| n.id)
+            })
+            .unwrap();
+        (frame_nid, video_nid)
+    };
+
+    let solid_rgba = |r: u8, g: u8, b: u8| -> std::sync::Arc<[u8]> {
+        let mut buf = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            buf.extend_from_slice(&[r, g, b, 255]);
+        }
+        std::sync::Arc::from(buf)
+    };
+
+    let ver_before = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .in_heap_frame_live_version(frame_nid)
+        .unwrap()
+        .1;
+    {
+        let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+        js.doc.media_surfaces.insert(
+            video_nid,
+            ferrum_html::dom::MediaSurface {
+                width: 16,
+                height: 16,
+                rgba: Some(solid_rgba(0x22, 0xbb, 0x44)),
+                gpu_overlay: true,
+                duration: 10.0,
+                time: 0.5,
+                buffered: 5.0,
+                playing: true,
+                muted: false,
+                failed: false,
+                tainted: false,
+            },
+        );
+    }
+    let ver_after_frame1 = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .in_heap_frame_live_version(frame_nid)
+        .unwrap()
+        .1;
+    assert_ne!(
+        ver_before, ver_after_frame1,
+        "live_subdoc_version must invalidate when a child video's MediaSurface updates"
+    );
+    let snap = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .clone_in_heap_frame_doc(frame_nid)
+        .unwrap();
+    assert_eq!(snap.doc.media_surfaces.len(), 1);
+    assert!(
+        !snap.doc.media_surfaces.values().next().unwrap().gpu_overlay,
+        "cloned mirror MediaSurface must clear gpu_overlay for CPU surface painting"
+    );
+
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 40.0),
+        0x22bb44,
+        "visual mirror must display live child video frames"
+    );
+
+    // Advance to a second video frame WITHOUT any DOM mutation and verify mirror updates.
+    {
+        let js = page.app.cur_tab_mut().js.as_mut().unwrap();
+        js.doc.media_surfaces.insert(
+            video_nid,
+            ferrum_html::dom::MediaSurface {
+                width: 16,
+                height: 16,
+                rgba: Some(solid_rgba(0x22, 0x66, 0xdd)),
+                gpu_overlay: false,
+                duration: 10.0,
+                time: 1.5,
+                buffered: 5.0,
+                playing: true,
+                muted: false,
+                failed: false,
+                tainted: false,
+            },
+        );
+    }
+    let ver_after_frame2 = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .in_heap_frame_live_version(frame_nid)
+        .unwrap()
+        .1;
+    assert_ne!(ver_after_frame1, ver_after_frame2);
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 40.0),
+        0x2266dd,
+        "visual mirror must repaint subsequent live child video frames"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn clicking_inside_in_heap_iframe_focuses_embedding_iframe_in_parent_document() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <input id="pin" style="display:block;width:120px;height:30px;margin:0">
+            <iframe id="outer" style="display:block;width:200px;height:120px;border:0"></iframe>
+            <script>
+              const outer = document.getElementById('outer');
+              outer.srcdoc = `<!doctype html><body style="margin:0">
+                <iframe id="inner" style="display:block;width:180px;height:100px;border:0"
+                  srcdoc='<!doctype html><body style="margin:0"><input id="cin" style="display:block;width:140px;height:36px;margin:0"></body>'></iframe>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Click the nested child <input id="cin"> inside outer -> inner.
+    let (cx, cy) = page.frame_point("outer", 60.0, 18.0);
+    page.click_at(cx, cy);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const outer = document.getElementById('outer');
+                const inner = outer.contentDocument.getElementById('inner');
+                const cin = inner.contentDocument.getElementById('cin');
+                return [
+                    inner.contentDocument.activeElement === cin,
+                    outer.contentDocument.activeElement === inner,
+                    document.activeElement === outer,
+                    document.querySelector('iframe:focus') === outer,
+                    outer.contentDocument.querySelector('iframe:focus') === inner,
+                    inner.contentDocument.querySelector('input:focus') === cin,
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|true|true|true|true",
+        "focusing an input inside nested in-heap iframes must expose each enclosing iframe as activeElement and :focus"
+    );
+
+    // Click parent <input id="pin"> to move focus out of the iframe chain.
+    let (px, py) = page.frame_point("pin", 40.0, 15.0);
+    page.click_at(px, py);
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const pin = document.getElementById('pin');
+                const outer = document.getElementById('outer');
+                const inner = outer.contentDocument.getElementById('inner');
+                return [
+                    document.activeElement === pin,
+                    outer.contentDocument.activeElement === outer.contentDocument.body,
+                    inner.contentDocument.activeElement === inner.contentDocument.body,
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|true",
+        "moving focus to the parent document must clear descendant iframe focus"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn document_open_erases_previous_document_and_window_event_listeners() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            const cd = f.contentDocument;
+
+            let oldDcl = 0;
+            let oldWinLoad = 0;
+            let oldOnLoad = 0;
+            let oldDocClick = 0;
+            cd.addEventListener('DOMContentLoaded', () => { oldDcl++; });
+            cw.addEventListener('load', () => { oldWinLoad++; });
+            cw.onload = () => { oldOnLoad++; };
+            cd.onclick = () => { oldDocClick++; };
+
+            // Explicit document.open() must erase all prior document & window listeners/handlers.
+            cd.open();
+            let newDcl = 0;
+            let newWinLoad = 0;
+            cd.addEventListener('DOMContentLoaded', () => { newDcl++; });
+            cw.addEventListener('load', () => { newWinLoad++; });
+            cd.write('<p id="v1">first</p>');
+            cd.close();
+            cd.dispatchEvent(new cw.Event('click'));
+
+            // Implicit document.open() via write() on a closed document must erase those too.
+            cd.write('<p id="v2">second</p>');
+            cd.close();
+
+            return [
+                oldDcl,
+                oldWinLoad,
+                oldOnLoad,
+                oldDocClick,
+                newDcl,
+                newWinLoad,
+                cd.getElementById('v2') !== null,
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "0|0|0|0|1|1|true",
+        "document.open() must clear previous document and window event listeners and on* handlers"
+    );
+}
+
+#[test]
+fn child_mutation_observer_delivers_records_with_child_realm_prototypes() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let _ = eval(
+        &mut rt,
+        r#"
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        const cw = f.contentWindow;
+        const cd = f.contentDocument;
+        window.__moResult = 'pending';
+
+        const obs = new cw.MutationObserver((records, observer) => {
+            window.__moResult = [
+                records instanceof cw.Array,
+                !(records instanceof window.Array),
+                records.length === 1,
+                records[0] instanceof cw.MutationRecord,
+                !(records[0] instanceof window.MutationRecord),
+                records[0].addedNodes instanceof cw.NodeList,
+                !(records[0].addedNodes instanceof window.NodeList),
+                records[0].removedNodes instanceof cw.NodeList,
+                observer === obs,
+                observer instanceof cw.MutationObserver,
+            ].join('|');
+        });
+        obs.observe(cd.body, { childList: true });
+        cd.body.appendChild(cd.createElement('span'));
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "window.__moResult"),
+        "true|true|true|true|true|true|true|true|true|true",
+        "MutationObserver delivery must allocate records, MutationRecord, and NodeList in the observer's realm"
+    );
+}
+
+#[test]
+fn child_modal_dialog_stack_is_preserved_in_visual_mirror_and_paints_top_layer() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:160px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><head><style>
+                body { margin: 0; background: #eeeeee; }
+                .clip { width: 20px; height: 20px; overflow: hidden; }
+                dialog { width: 160px; height: 120px; background: #cc2222; border: 0; padding: 0; margin: 0; }
+                dialog:modal { background: #22aa44; }
+              </style></head><body>
+                <div class="clip"><dialog id="dlg">hi</dialog></div>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.frame_pixel("f", 100.0, 80.0), 0xeeeeee);
+
+    // Open modal dialog in child realm -> mirror must preserve `modal_dialogs` stack,
+    // match `:modal`, and paint in the top layer unclipped by `.clip`.
+    page.eval("document.getElementById('f').contentDocument.getElementById('dlg').showModal()");
+    let frame_nid = {
+        let js = page.app.cur_tab().js.as_ref().unwrap();
+        js.doc
+            .nodes
+            .iter()
+            .find_map(|n| {
+                js.doc
+                    .as_element(n.id)
+                    .filter(|e| e.tag_name == "iframe" && e.get_attr("id") == Some("f"))
+                    .map(|_| n.id)
+            })
+            .unwrap()
+    };
+    let snap = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .clone_in_heap_frame_doc(frame_nid)
+        .unwrap();
+    assert_eq!(
+        snap.doc.modal_dialogs.len(),
+        1,
+        "visual mirror snapshot must copy and remap the child's modal_dialogs stack"
+    );
+
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 100.0, 80.0),
+        0x22aa44,
+        "child showModal() dialog must match :modal and escape ancestor overflow:hidden in visual mirror"
+    );
+
+    // Close modal dialog -> mirror must remove it from modal_dialogs and repaint background.
+    page.eval("document.getElementById('f').contentDocument.getElementById('dlg').close()");
+    let snap_closed = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .clone_in_heap_frame_doc(frame_nid)
+        .unwrap();
+    assert!(snap_closed.doc.modal_dialogs.is_empty());
+    page.tick();
+    assert_eq!(page.frame_pixel("f", 100.0, 80.0), 0xeeeeee);
+    drop(root_srv);
+}
+
+#[test]
+fn slow_child_external_script_does_not_block_unrelated_parent_ordered_scripts() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let srv_gate = Arc::clone(&gate);
+    let (base, root_srv) = server(5, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /slow-child.js ") {
+            let (lock, cvar) = &*srv_gate;
+            let open = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(open, Duration::from_secs(4), |flag| !*flag);
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "top.__order.push('slow-child');",
+            );
+        }
+        if req.starts_with("GET /fast-parent.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.__order.push('fast-parent');",
+            );
+        }
+        if req.starts_with("GET /fast-sib.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "top.__order.push('fast-sib');",
+            );
+        }
+        let html = r#"<!doctype html><body>
+            <iframe id="slow"></iframe>
+            <iframe id="sib"></iframe>
+            <script>window.__order = [];</script>
+            </body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.eval(
+        r#"
+        (() => {
+            document.getElementById('slow').srcdoc =
+                '<!doctype html><script src="/slow-child.js"><\/script>';
+            document.getElementById('sib').srcdoc =
+                '<!doctype html><script src="/fast-sib.js"><\/script>';
+            const ps = document.createElement('script');
+            ps.async = false;
+            ps.src = '/fast-parent.js';
+            document.body.appendChild(ps);
+        })()
+        "#,
+    );
+    // Tick one step at a time (without waiting for overall `is_loading()` to settle)
+    // so we observe parent & sibling ordered scripts running while `/slow-child.js` is still blocked.
+    let start = Instant::now();
+    while page.eval("window.__order.includes('fast-parent') && window.__order.includes('fast-sib')")
+        != "true"
+        && start.elapsed() < Duration::from_secs(2)
+    {
+        page.app.tick(&mut page.win);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__order.includes('fast-parent') + '|' + window.__order.includes('fast-sib') + '|' + window.__order.includes('slow-child')"),
+        "true|true|false",
+        "a slow child external script must not head-of-line block ordered scripts in parent or sibling documents"
+    );
+
+    // Release slow-child.js and confirm it still finishes cleanly.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    page.tick();
+    assert_eq!(page.eval("window.__order.includes('slow-child')"), "true");
+    drop(root_srv);
+}

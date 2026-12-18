@@ -304,6 +304,9 @@ pub(crate) struct RealmMeta {
     pub pending_async_scripts: HashSet<NodeId>,
     pub pending_remote_frames: HashSet<NodeId>,
     pub pending_in_heap_children: HashSet<NodeId>,
+    pub awaiting_mirror_resources: bool,
+    pub mirror_resources_checked: bool,
+    pub fired_mirror_links: HashMap<NodeId, String>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
 }
 
@@ -405,6 +408,9 @@ impl RealmTable {
                 pending_async_scripts: HashSet::new(),
                 pending_remote_frames: HashSet::new(),
                 pending_in_heap_children: HashSet::new(),
+                awaiting_mirror_resources: false,
+                mirror_resources_checked: false,
+                fired_mirror_links: HashMap::new(),
                 defer_finish_frame: None,
             },
             saved: None,
@@ -601,7 +607,8 @@ impl RealmTable {
                     || !s.meta.pending_parser_scripts.is_empty()
                     || !s.meta.pending_async_scripts.is_empty()
                     || !s.meta.pending_remote_frames.is_empty()
-                    || !s.meta.pending_in_heap_children.is_empty())
+                    || !s.meta.pending_in_heap_children.is_empty()
+                    || s.meta.awaiting_mirror_resources)
         })
     }
 
@@ -658,6 +665,31 @@ impl RealmTable {
         if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
             slot.meta.external_stylesheets = sheets;
         }
+    }
+
+    pub(crate) fn invalidate_layout(&mut self, realm: RealmId) {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
+            slot.meta.layout_version = None;
+        }
+    }
+
+    pub(crate) fn record_fired_mirror_link(
+        &mut self,
+        realm: RealmId,
+        link_nid: NodeId,
+        href: String,
+    ) -> bool {
+        let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
+            return false;
+        };
+        if !slot.meta.active {
+            return false;
+        }
+        if slot.meta.fired_mirror_links.get(&link_nid) == Some(&href) {
+            return false;
+        }
+        slot.meta.fired_mirror_links.insert(link_nid, href);
+        true
     }
 
     #[inline]
@@ -885,7 +917,16 @@ impl RealmTable {
         if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
             slot.meta.dcl_completed = false;
             slot.meta.load_completed = false;
+            slot.meta.pending_parser_scripts.clear();
+            slot.meta.awaiting_script = None;
+            slot.meta.pending_async_scripts.clear();
             slot.meta.pending_remote_frames.clear();
+            slot.meta.pending_in_heap_children.clear();
+            slot.meta.awaiting_mirror_resources = false;
+            slot.meta.mirror_resources_checked = false;
+            slot.meta.fired_mirror_links.clear();
+            slot.meta.external_stylesheets.clear();
+            slot.meta.layout_version = None;
         }
     }
 
@@ -1020,6 +1061,57 @@ pub(crate) fn sandbox_allows_chain(rt: &JsRuntime, mut realm: RealmId, token: &s
         }
     }
     false
+}
+
+/// Returns whether `realm` and every enclosing in-heap iframe allow top-level
+/// navigation (`allow-top-navigation`, or `allow-top-navigation-by-user-activation`
+/// when `user_activation` is true).
+pub(crate) fn sandbox_allows_top_nav(
+    rt: &JsRuntime,
+    mut realm: RealmId,
+    user_activation: bool,
+) -> bool {
+    for _ in 0..=MAX_REALM_DEPTH {
+        if realm == 0 {
+            return true;
+        }
+        let Some(meta) = rt.realms.meta(realm) else {
+            return false;
+        };
+        if let Some(frame) = meta.frame_node
+            && !sandbox_allows(&rt.doc, frame, "allow-top-navigation")
+            && !(user_activation
+                && sandbox_allows(&rt.doc, frame, "allow-top-navigation-by-user-activation"))
+        {
+            return false;
+        }
+        match meta.parent_realm {
+            Some(parent) => realm = parent,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Resolves `rt.focused_node` into `target_root` (a `Document` root or `ShadowRoot`),
+/// walking up enclosing in-heap iframe elements when focus resides inside a
+/// descendant in-heap browsing context.
+pub(crate) fn focused_node_for_root(rt: &JsRuntime, target_root: NodeId) -> Option<NodeId> {
+    let mut cur = rt.focused_node?;
+    for _ in 0..=MAX_REALM_DEPTH + 1 {
+        if let Some(retargeted) = rt.doc.retarget(cur, Some(target_root))
+            && rt.doc.tree_root(retargeted) == target_root
+        {
+            return Some(retargeted);
+        }
+        let owner_doc = rt.doc.nodes.get(cur.0)?.owner_doc;
+        if owner_doc == rt.doc.root() {
+            return None;
+        }
+        let realm = rt.realms.active_realm_for_doc(owner_doc)?;
+        cur = rt.realms.meta(realm)?.frame_node?;
+    }
+    None
 }
 
 /// Returns `true` if `frame` is an `<iframe>` that MUST NOT grant same-origin
@@ -1474,6 +1566,9 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         slot.meta.pending_async_scripts.clear();
         slot.meta.pending_remote_frames.clear();
         slot.meta.pending_in_heap_children.clear();
+        slot.meta.awaiting_mirror_resources = false;
+        slot.meta.mirror_resources_checked = false;
+        slot.meta.fired_mirror_links.clear();
         slot.meta.external_stylesheets.clear();
         slot.meta.defer_finish_frame = None;
         rt.realms.active_child_count = rt.realms.active_child_count.saturating_sub(1);
@@ -1851,6 +1946,9 @@ fn create_child_realm(
             pending_async_scripts: HashSet::new(),
             pending_remote_frames: HashSet::new(),
             pending_in_heap_children: HashSet::new(),
+            awaiting_mirror_resources: false,
+            mirror_resources_checked: false,
+            fired_mirror_links: HashMap::new(),
             defer_finish_frame: None,
         },
         saved: Some(Box::new(RealmIntrinsics::empty(child_base, initial_vp, child_csp))),
@@ -2071,6 +2169,108 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
     }
 }
 
+fn subdoc_has_load_blocking_resources(doc: &Document, sub_doc: NodeId, skip_noscript: bool) -> bool {
+    for nid in doc.descendant_ids(sub_doc) {
+        let Some(el) = doc.as_element(nid) else {
+            continue;
+        };
+        if doc.ancestors(nid).iter().any(|&a| {
+            doc.as_element(a).is_some_and(|ae| {
+                ae.tag_name == "template" || (skip_noscript && ae.tag_name == "noscript")
+            })
+        }) {
+            continue;
+        }
+        match el.tag_name.as_str() {
+            "link" => {
+                if el.get_attr("disabled").is_none()
+                    && el.get_attr("href").is_some_and(|h| !h.trim().is_empty())
+                    && el.get_attr("rel").is_some_and(|rel| {
+                        rel.split_ascii_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                    })
+                {
+                    return true;
+                }
+            }
+            "img" => {
+                if el
+                    .get_attr("loading")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
+                {
+                    continue;
+                }
+                if el.get_attr("src").is_some_and(|s| !s.trim().is_empty())
+                    || el.get_attr("srcset").is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+                if let Some(parent) = doc.nodes.get(nid.0).and_then(|n| n.parent)
+                    && doc.as_element(parent).is_some_and(|p| p.tag_name == "picture")
+                    && doc.element_children(parent).into_iter().any(|c| {
+                        doc.as_element(c).is_some_and(|ce| {
+                            ce.tag_name == "source"
+                                && ce.get_attr("srcset").is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
+                {
+                    return true;
+                }
+            }
+            "style" => {
+                if doc.text_content(nid).to_ascii_lowercase().contains("@import") {
+                    return true;
+                }
+            }
+            "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                if el
+                    .get_attr("href")
+                    .or_else(|| el.get_attr("xlink:href"))
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            "object" => {
+                if el.get_attr("data").is_some_and(|s| !s.trim().is_empty()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Resumes in-heap child realms waiting on visual-mirror load-blocking resources
+/// (parser-inserted images and external stylesheets) once their mirror `Tab`
+/// has settled all `pending_requests`.
+pub(crate) fn reconcile_mirror_resources(
+    rt: &mut JsRuntime,
+    loading_mirror_realms: &HashSet<RealmId>,
+) {
+    let mut ready_realms = Vec::new();
+    for realm_idx in 1..rt.realms.slots.len() {
+        let realm = realm_idx as RealmId;
+        if let Some(Some(slot)) = rt.realms.slots.get_mut(realm_idx)
+            && slot.meta.active
+            && slot.meta.awaiting_mirror_resources
+            && !loading_mirror_realms.contains(&realm)
+        {
+            slot.meta.awaiting_mirror_resources = false;
+            ready_realms.push(realm);
+        }
+    }
+    for realm in ready_realms {
+        let parser_done = rt.realms.meta(realm).is_some_and(|m| {
+            m.awaiting_script.is_none() && m.pending_parser_scripts.is_empty()
+        });
+        if parser_done {
+            let _ = finish_child_document_lifecycle(rt, realm);
+        }
+    }
+}
+
 fn notify_parent_in_heap_child_done(rt: &mut JsRuntime, parent_realm: RealmId, frame: NodeId) {
     if parent_realm == 0 {
         return;
@@ -2140,6 +2340,30 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         }
     }
 
+    let check_mirror_resources = {
+        let Some(Some(slot)) = rt.realms.slots.get(realm as usize) else {
+            return false;
+        };
+        if !slot.meta.active || slot.meta.load_completed {
+            return true;
+        }
+        (rt.frames.host_managed && !slot.meta.mirror_resources_checked)
+            .then_some((slot.meta.document_root, rt.scripting_enabled && slot.meta.scripts_allowed))
+    };
+    if let Some((doc_root, skip_noscript)) = check_mirror_resources {
+        let has_blocking = subdoc_has_load_blocking_resources(&rt.doc, doc_root, skip_noscript);
+        if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+            slot.meta.mirror_resources_checked = true;
+            if has_blocking {
+                slot.meta.awaiting_mirror_resources = true;
+            }
+        }
+        if has_blocking {
+            rt.doc.mark_dirty();
+            return false;
+        }
+    }
+
     let load_target = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return false;
@@ -2152,6 +2376,7 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
             || !slot.meta.pending_in_heap_children.is_empty()
             || slot.meta.awaiting_script.is_some()
             || !slot.meta.pending_parser_scripts.is_empty()
+            || slot.meta.awaiting_mirror_resources
         {
             return false;
         }
@@ -2410,7 +2635,29 @@ pub(crate) fn navigate_location(
     raw_url: String,
     replace: bool,
 ) -> Result<(), JsVal> {
+    navigate_location_inner(rt, realm, raw_url, replace, false)
+}
+
+pub(crate) fn navigate_location_inner(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    raw_url: String,
+    replace: bool,
+    user_activation: bool,
+) -> Result<(), JsVal> {
     if realm == 0 {
+        let initiator = if rt.realms.current != 0 {
+            rt.realms.current
+        } else {
+            rt.realms.caller
+        };
+        if initiator != 0 && !sandbox_allows_top_nav(rt, initiator, user_activation) {
+            return Err(crate::web_apis::throw_dom_exception(
+                rt,
+                18,
+                "SecurityError",
+            ));
+        }
         rt.pending_navigation = Some(raw_url);
         rt.replace_navigation = replace;
         return Ok(());
@@ -2615,6 +2862,45 @@ pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) ->
             }
         }
     }
+    if !rt.doc.media_surfaces.is_empty() {
+        for (&nid, surf) in &rt.doc.media_surfaces {
+            if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                h ^= (nid.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h = h.wrapping_mul(0x100_0000_01b3)
+                    ^ ((u64::from(surf.width) << 32) | u64::from(surf.height));
+                let flags = u64::from(surf.playing)
+                    | (u64::from(surf.muted) << 1)
+                    | (u64::from(surf.failed) << 2)
+                    | (u64::from(surf.tainted) << 3);
+                h = h.wrapping_mul(0x100_0000_01b3) ^ flags;
+                h = h.wrapping_mul(0x100_0000_01b3) ^ surf.time.to_bits();
+                h = h.wrapping_mul(0x100_0000_01b3) ^ surf.duration.to_bits();
+                h = h.wrapping_mul(0x100_0000_01b3) ^ surf.buffered.to_bits();
+                if let Some(rgba) = &surf.rgba {
+                    h = h.wrapping_mul(0x100_0000_01b3)
+                        ^ (std::sync::Arc::as_ptr(rgba) as *const u8 as usize as u64);
+                    h = h.wrapping_mul(0x100_0000_01b3) ^ (rgba.len() as u64);
+                    if !rgba.is_empty() {
+                        let step = (rgba.len() / 8).max(1);
+                        for idx in (0..rgba.len()).step_by(step).take(8) {
+                            h = h.wrapping_mul(0x100_0000_01b3) ^ u64::from(rgba[idx]);
+                        }
+                    }
+                }
+                hash ^= h;
+            }
+        }
+    }
+    if !rt.doc.modal_dialogs.is_empty() {
+        for (idx, &nid) in rt.doc.modal_dialogs.iter().enumerate() {
+            if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
+                hash = hash.rotate_left(3)
+                    ^ ((nid.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ ((idx as u64 + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+            }
+        }
+    }
     // Fold adopted constructable stylesheets (on both the document root and connected
     // shadow roots) plus their live text content so `adoptedStyleSheets = ...` and
     // `sheet.replaceSync()` / `insertRule()` / `deleteRule()` always invalidate snapshots.
@@ -2694,6 +2980,20 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         out.append_child(out.root(), imp);
     }
     out.import_adopted_stylesheets(&rt.doc, meta.document_root, out.root());
+    if !rt.doc.modal_dialogs.is_empty() {
+        for &live_dialog in &rt.doc.modal_dialogs {
+            if rt
+                .doc
+                .nodes
+                .get(live_dialog.0)
+                .is_some_and(|n| n.owner_doc == meta.document_root)
+                && let Some((&mirror_dialog, _)) =
+                    mirror_to_live.iter().find(|(_, l)| **l == live_dialog)
+            {
+                out.modal_dialogs.push(mirror_dialog);
+            }
+        }
+    }
     // Strip `src`/`srcdoc` on all cloned child iframes so the scriptless visual
     // mirror never parses or fetches them independently; instead preserve exact
     // recursive `nested_mirrors` (for nested in-heap realms) and `remote_slots`
@@ -2727,7 +3027,7 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             out.detach(nid);
         }
     }
-    let focused = rt.focused_node.and_then(|live| {
+    let focused = focused_node_for_root(rt, meta.document_root).and_then(|live| {
         mirror_to_live
             .iter()
             .find_map(|(&m, &l)| (l == live).then_some(m))

@@ -391,6 +391,51 @@ impl JsRuntime {
         }
     }
 
+    /// Remaps and stores loaded external stylesheets from a visual mirror `Tab`
+    /// onto an active in-heap child realm so `getComputedStyle()` and synchronous
+    /// child reflows see the fetched CSS immediately (even before the mirror paints).
+    pub fn sync_mirror_stylesheets(
+        &mut self,
+        realm: u16,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+        external_sheets: &[(usize, Rc<Stylesheet>)],
+        mirror_loading: bool,
+    ) -> bool {
+        if !self.realms.is_active(realm) {
+            return false;
+        }
+        if external_sheets.is_empty() && mirror_loading {
+            return false;
+        }
+        let remapped: Vec<(usize, Rc<Stylesheet>)> = external_sheets
+            .iter()
+            .filter_map(|(order, sheet)| {
+                let (mirror_nid, href) = sheet.owner.as_ref()?;
+                let &live_nid = mirror_to_live.get(mirror_nid)?;
+                let mut copy = sheet.as_ref().clone();
+                copy.owner = Some((live_nid, href.clone()));
+                if let Some(scope) = copy.scope {
+                    copy.scope = mirror_to_live.get(&scope).copied();
+                }
+                Some((*order, Rc::new(copy)))
+            })
+            .collect();
+        let prev = self.realms.external_stylesheets_for(realm);
+        let changed = prev.len() != remapped.len()
+            || prev.iter().zip(remapped.iter()).any(|((ao, as_), (bo, bs_))| {
+                ao != bo
+                    || as_.owner != bs_.owner
+                    || as_.scope != bs_.scope
+                    || as_.rules.len() != bs_.rules.len()
+                    || as_.font_faces.len() != bs_.font_faces.len()
+            });
+        if changed {
+            self.realms.set_external_stylesheets(realm, remapped);
+            self.realms.invalidate_layout(realm);
+        }
+        changed
+    }
+
     /// Publishes layout metrics and loaded external stylesheets computed by a
     /// visual mirror `Tab` back onto the corresponding live nodes of an active
     /// in-heap child realm.
@@ -412,22 +457,7 @@ impl JsRuntime {
         else {
             return;
         };
-        if !external_sheets.is_empty() || !mirror_loading {
-            let remapped: Vec<(usize, Rc<Stylesheet>)> = external_sheets
-                .iter()
-                .filter_map(|(order, sheet)| {
-                    let (mirror_nid, href) = sheet.owner.as_ref()?;
-                    let &live_nid = mirror_to_live.get(mirror_nid)?;
-                    let mut copy = sheet.as_ref().clone();
-                    copy.owner = Some((live_nid, href.clone()));
-                    if let Some(scope) = copy.scope {
-                        copy.scope = mirror_to_live.get(&scope).copied();
-                    }
-                    Some((*order, Rc::new(copy)))
-                })
-                .collect();
-            self.realms.set_external_stylesheets(realm, remapped);
-        }
+        let _ = self.sync_mirror_stylesheets(realm, mirror_to_live, external_sheets, mirror_loading);
         let vp = self.realms.viewport_size_resolved(realm, self.viewport_size);
         let ver = self.child_layout_version(sub_doc, vp);
         self.publish_mirror_layout_inner(realm, mirror_doc, mirror_to_live, tree, styles, Some(ver));
@@ -685,7 +715,7 @@ impl JsRuntime {
         let sheets = self.view.sources.collect_at(
             &self.doc, self.scripting_enabled, self.csp.as_ref(), vp,
         );
-        self.view.sources.interaction.focused = self.focused_node;
+        self.view.sources.interaction.focused = self.focused_node_in_main_doc();
         let mut styles =
             self.view
                 .cascade

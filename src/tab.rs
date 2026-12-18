@@ -382,7 +382,7 @@ pub struct Tab {
     ordered_scripts: VecDeque<PendingScript>,
     blocking_styles: Vec<(usize, NodeId)>,
     defer_scripts: VecDeque<(usize, NodeId)>,
-    dynamic_ordered_scripts: VecDeque<(usize, NodeId)>,
+    dynamic_ordered_scripts: std::collections::BTreeMap<usize, VecDeque<(usize, NodeId)>>,
     scripts_ready: HashMap<usize, ReadyScript>,
     next_script_seq: usize,
     dom_load_events_fired: bool,
@@ -535,7 +535,7 @@ impl Tab {
             ordered_scripts: VecDeque::new(),
             blocking_styles: Vec::new(),
             defer_scripts: VecDeque::new(),
-            dynamic_ordered_scripts: VecDeque::new(),
+            dynamic_ordered_scripts: std::collections::BTreeMap::new(),
             scripts_ready: HashMap::new(),
             next_script_seq: 1,
             dom_load_events_fired: false,
@@ -2455,7 +2455,11 @@ impl Tab {
                     || js.focus_changed
                     || js.pending_scroll.is_some()
                     || !js.view.pending_elements.is_empty();
-                let media_ran = js.tick_media_only();
+                let media_ran = if self.frames.is_visual_mirror {
+                    false
+                } else {
+                    js.tick_media_only()
+                };
                 let canvas_changed = std::mem::take(&mut js.canvas_dirty);
                 let dirty_media = js.take_dirty_media_nodes();
                 if !dirty_media.is_empty()
@@ -2810,7 +2814,7 @@ impl Tab {
                             Self::run_external_script(js, script_nid, ready_script);
                             if js.focus_changed {
                                 js.focus_changed = false;
-                                self.interaction.focused = js.focused_node;
+                                self.interaction.focused = js.focused_node_in_main_doc();
                                 self.needs_style_and_layout = true;
                                 self.needs_repaint = true;
                             }
@@ -3167,8 +3171,9 @@ impl Tab {
             storage.flush_local_storage();
             if js.focus_changed {
                 js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
+                let main_focused = js.focused_node_in_main_doc();
+                if self.interaction.focused != main_focused {
+                    self.interaction.focused = main_focused;
                     self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                     self.video_only_nodes.clear();
@@ -3373,8 +3378,9 @@ impl Tab {
             storage.flush_local_storage();
             if js.focus_changed {
                 js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
+                let main_focused = js.focused_node_in_main_doc();
+                if self.interaction.focused != main_focused {
+                    self.interaction.focused = main_focused;
                     self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                     self.video_only_nodes.clear();
@@ -4411,9 +4417,17 @@ impl Tab {
             .unwrap_or_default();
         for pending in dynamic {
             let order_id = if pending.ordered {
+                let owner_doc = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.doc.nodes.get(pending.node.0))
+                    .map_or(0, |n| n.owner_doc.0);
                 let seq = self.next_script_seq;
                 self.next_script_seq += 1;
-                self.dynamic_ordered_scripts.push_back((seq, pending.node));
+                self.dynamic_ordered_scripts
+                    .entry(owner_doc)
+                    .or_default()
+                    .push_back((seq, pending.node));
                 Some(seq)
             } else {
                 None
@@ -4584,21 +4598,56 @@ impl Tab {
             }
         }
 
-        while let Some(&(seq, _)) = self.dynamic_ordered_scripts.front() {
-            if ferrum_js::Interrupt::requested() {
-                return;
+        loop {
+            let mut progressed = false;
+            let doc_keys: Vec<usize> = self.dynamic_ordered_scripts.keys().copied().collect();
+            for doc_key in doc_keys {
+                if ferrum_js::Interrupt::requested() {
+                    return;
+                }
+                while let Some(&(seq, _)) = self
+                    .dynamic_ordered_scripts
+                    .get(&doc_key)
+                    .and_then(VecDeque::front)
+                {
+                    if ferrum_js::Interrupt::requested() {
+                        return;
+                    }
+                    if !self.scripts_ready.contains_key(&seq) {
+                        break;
+                    }
+                    if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        self.deferred_tick_work = true;
+                        break;
+                    }
+                    let (seq, nid) = self
+                        .dynamic_ordered_scripts
+                        .get_mut(&doc_key)
+                        .unwrap()
+                        .pop_front()
+                        .unwrap();
+                    let ready = self
+                        .scripts_ready
+                        .remove(&seq)
+                        .unwrap_or(ReadyScript::Failed);
+                    Self::run_external_script(js, nid, ready);
+                    ran_any = true;
+                    progressed = true;
+                }
+                if self
+                    .dynamic_ordered_scripts
+                    .get(&doc_key)
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    self.dynamic_ordered_scripts.remove(&doc_key);
+                }
+                if self.deferred_tick_work {
+                    break;
+                }
             }
-            if !self.scripts_ready.contains_key(&seq) {
+            if !progressed || self.deferred_tick_work {
                 break;
             }
-            if ran_any && deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                self.deferred_tick_work = true;
-                break;
-            }
-            let (seq, nid) = self.dynamic_ordered_scripts.pop_front().unwrap();
-            let ready = self.scripts_ready.remove(&seq).unwrap_or(ReadyScript::Failed);
-            Self::run_external_script(js, nid, ready);
-            ran_any = true;
         }
 
         if ferrum_js::Interrupt::requested() {
@@ -4652,7 +4701,7 @@ impl Tab {
         if ran_any {
             if js.focus_changed {
                 js.focus_changed = false;
-                self.interaction.focused = js.focused_node;
+                self.interaction.focused = js.focused_node_in_main_doc();
             }
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
@@ -5857,8 +5906,9 @@ impl Tab {
         }
         if js.focus_changed {
             js.focus_changed = false;
-            if self.interaction.focused != js.focused_node {
-                self.interaction.focused = js.focused_node;
+            let main_focused = js.focused_node_in_main_doc();
+            if self.interaction.focused != main_focused {
+                self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
@@ -5922,8 +5972,9 @@ impl Tab {
         );
         if js.focus_changed {
             js.focus_changed = false;
-            if self.interaction.focused != js.focused_node {
-                self.interaction.focused = js.focused_node;
+            let main_focused = js.focused_node_in_main_doc();
+            if self.interaction.focused != main_focused {
+                self.interaction.focused = main_focused;
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
             }
@@ -6272,14 +6323,16 @@ impl Tab {
             if self.frames.is_visual_mirror(id) {
                 if let Some(js) = &mut self.js
                     && js.focused_node.is_some_and(|n| {
-                        js.doc
-                            .nodes
-                            .get(n.0)
-                            .is_some_and(|nd| nd.owner_doc == js.doc.root())
+                        n != id
+                            && js.doc
+                                .nodes
+                                .get(n.0)
+                                .is_some_and(|nd| nd.owner_doc == js.doc.root())
                     })
                 {
                     input::move_focus(js, None, &mut self.edited_field);
-                    self.interaction.focused = js.focused_node;
+                    js.focus_changed = false;
+                    self.interaction.focused = js.focused_node_in_main_doc();
                 }
                 self.mirror_mouse_down(id, vp, button, x, y, mods, fonts);
                 self.needs_repaint = true;
@@ -6462,8 +6515,9 @@ impl Tab {
             }
             if js.focus_changed {
                 js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
+                let main_focused = js.focused_node_in_main_doc();
+                if self.interaction.focused != main_focused {
+                    self.interaction.focused = main_focused;
                     self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                 }
@@ -6970,8 +7024,9 @@ impl Tab {
             }
             if js.focus_changed {
                 js.focus_changed = false;
-                if self.interaction.focused != js.focused_node {
-                    self.interaction.focused = js.focused_node;
+                let main_focused = js.focused_node_in_main_doc();
+                if self.interaction.focused != main_focused {
+                    self.interaction.focused = main_focused;
                     self.layout_deferrable = false;
                     self.needs_style_and_layout = true;
                 }
