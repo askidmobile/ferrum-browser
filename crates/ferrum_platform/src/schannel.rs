@@ -4,10 +4,14 @@
 //! Uses `secur32.dll` (`Microsoft Unified Security Protocol Provider`) to establish
 //! real HTTPS connections with SNI and OS root certificate chain verification.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub(crate) mod quic;
 type DWORD = u32;
@@ -209,15 +213,153 @@ unsafe extern "system" {
     fn FreeCredentialsHandle(phCredential: *mut SecHandle) -> SECURITY_STATUS;
 }
 
+pub(crate) struct SharedCred {
+    handle: SecHandle,
+}
+// SAFETY: Outbound Schannel CredHandles are thread-safe for concurrent
+// InitializeSecurityContextW calls and are freed exactly once when the last
+// Arc<SharedCred> drops.
+unsafe impl Send for SharedCred {}
+unsafe impl Sync for SharedCred {}
+
+impl SharedCred {
+    #[inline]
+    pub(crate) fn raw(&self) -> SecHandle {
+        self.handle
+    }
+}
+
+impl Drop for SharedCred {
+    fn drop(&mut self) {
+        // SAFETY: Owned exclusively by this SharedCred; freed once on last drop.
+        unsafe {
+            let _ = FreeCredentialsHandle(&mut self.handle);
+        }
+    }
+}
+
+const MAX_CACHED_CREDS: usize = 64;
+const CRED_CACHE_TTL: Duration = Duration::from_secs(3600);
+
+struct CachedCred {
+    cred: Arc<SharedCred>,
+    created: Instant,
+    used: u64,
+}
+
+#[derive(Default)]
+struct CredCache {
+    entries: HashMap<(bool, String), CachedCred>,
+    seq: u64,
+}
+
+impl CredCache {
+    #[cfg(test)]
+    fn get_or_acquire(&mut self, tls13_only: bool, partition: &str) -> io::Result<Arc<SharedCred>> {
+        let now = Instant::now();
+        let key = (tls13_only, partition.to_owned());
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.created) < CRED_CACHE_TTL {
+                self.seq += 1;
+                entry.used = self.seq;
+                return Ok(Arc::clone(&entry.cred));
+            }
+            self.entries.remove(&key);
+        }
+        let handle = credentials(tls13_only)?;
+        let cred = Arc::new(SharedCred { handle });
+        if self.entries.len() >= MAX_CACHED_CREDS
+            && let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&victim);
+        }
+        self.seq += 1;
+        self.entries.insert(
+            key,
+            CachedCred {
+                cred: Arc::clone(&cred),
+                created: now,
+                used: self.seq,
+            },
+        );
+        Ok(cred)
+    }
+}
+
+pub(crate) fn shared_credentials(tls13_only: bool, partition: &str) -> io::Result<Arc<SharedCred>> {
+    if partition.is_empty() {
+        // Unpartitioned / opaque-origin connections must never share a
+        // process-global Schannel credential handle or TLS session ticket cache.
+        return Ok(Arc::new(SharedCred {
+            handle: credentials(tls13_only)?,
+        }));
+    }
+    static CACHE: OnceLock<Mutex<CredCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(CredCache::default()));
+    let now = Instant::now();
+    let key = (tls13_only, partition.to_owned());
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let next_seq = guard.seq + 1;
+        if let Some(entry) = guard.entries.get_mut(&key) {
+            if now.saturating_duration_since(entry.created) < CRED_CACHE_TTL {
+                entry.used = next_seq;
+                let cred = Arc::clone(&entry.cred);
+                guard.seq = next_seq;
+                return Ok(cred);
+            }
+            guard.entries.remove(&key);
+        }
+    }
+    // Acquire outside the lock so SSPI never blocks other threads.
+    let handle = credentials(tls13_only)?;
+    let fresh = Arc::new(SharedCred { handle });
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let next_seq = guard.seq + 1;
+    if let Some(entry) = guard.entries.get_mut(&key)
+        && now.saturating_duration_since(entry.created) < CRED_CACHE_TTL
+    {
+        entry.used = next_seq;
+        let cred = Arc::clone(&entry.cred);
+        guard.seq = next_seq;
+        return Ok(cred);
+    }
+    if guard.entries.len() >= MAX_CACHED_CREDS
+        && let Some(victim) = guard
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.used)
+            .map(|(k, _)| k.clone())
+    {
+        guard.entries.remove(&victim);
+    }
+    guard.seq += 1;
+    let seq = guard.seq;
+    guard.entries.insert(
+        key,
+        CachedCred {
+            cred: Arc::clone(&fresh),
+            created: now,
+            used: seq,
+        },
+    );
+    Ok(fresh)
+}
+
 pub struct SchannelStream {
     tcp: TcpStream,
-    cred: SecHandle,
+    cred: Arc<SharedCred>,
     ctx: SecHandle,
-    has_cred: bool,
     has_ctx: bool,
     sizes: SecPkgContextStreamSizes,
     conn_info: TlsConnectionInfo,
     enc_in: Vec<u8>,
+    enc_in_needs_more: bool,
+    nonblocking: AtomicBool,
     dec_out: Vec<u8>,
     dec_pos: usize,
     eof: bool,
@@ -292,22 +434,34 @@ fn credentials(tls13_only:bool)->io::Result<SecHandle>{
 
 impl SchannelStream {
     pub fn connect(host: &str, tcp: TcpStream) -> io::Result<Self> {
-        Self::connect_alpn(host, tcp, &[])
+        Self::connect_alpn_partitioned(host, tcp, &[], "")
+    }
+
+    pub fn connect_partitioned(host: &str, tcp: TcpStream, partition: &str) -> io::Result<Self> {
+        Self::connect_alpn_partitioned(host, tcp, &[], partition)
     }
 
     pub fn connect_alpn(host: &str, tcp: TcpStream, protocols: &[&[u8]]) -> io::Result<Self> {
+        Self::connect_alpn_partitioned(host, tcp, protocols, "")
+    }
+
+    pub fn connect_alpn_partitioned(
+        host: &str,
+        tcp: TcpStream,
+        protocols: &[&[u8]],
+        partition: &str,
+    ) -> io::Result<Self> {
         let mut offer = application_protocols(protocols)?;
         if host.is_empty() || host.contains('\0') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput,"Invalid TLS host"));
         }
         let host_wide: Vec<u16> = host.encode_utf16().chain(std::iter::once(0)).collect();
-        let cred = credentials(false)?;
+        let cred = shared_credentials(false, partition)?;
 
         let mut stream = Self {
             tcp,
             cred,
             ctx: SecHandle::default(),
-            has_cred: true,
             has_ctx: false,
             sizes: SecPkgContextStreamSizes::default(),
             conn_info: TlsConnectionInfo {
@@ -315,6 +469,8 @@ impl SchannelStream {
                 cipher_bits: 0,
             },
             enc_in: Vec::with_capacity(16 * 1024),
+            enc_in_needs_more: false,
+            nonblocking: AtomicBool::new(false),
             dec_out: Vec::with_capacity(16 * 1024),
             dec_pos: 0,
             eof: false,
@@ -351,6 +507,22 @@ impl SchannelStream {
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.tcp.set_read_timeout(timeout)
+    }
+
+    pub(super) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.tcp.set_nonblocking(nonblocking)?;
+        self.nonblocking.store(nonblocking, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn tcp_ref(&self) -> &TcpStream {
+        &self.tcp
+    }
+
+    pub(super) fn has_buffered_data(&self) -> bool {
+        self.eof
+            || self.dec_pos < self.dec_out.len()
+            || (!self.enc_in.is_empty() && !self.enc_in_needs_more)
     }
 
     pub(super) fn is_idle(&mut self) -> io::Result<bool> {
@@ -422,9 +594,10 @@ impl SchannelStream {
             let mut attrs: DWORD = 0;
             let mut expiry = SecurityInteger::default();
 
+            let mut cred = self.cred.raw();
             let status = unsafe {
                 InitializeSecurityContextW(
-                    &mut self.cred,
+                    &mut cred,
                     if first { null_mut() } else { &mut self.ctx },
                     self.host_wide.as_ptr(),
                     flags,
@@ -592,7 +765,7 @@ impl Read for SchannelStream {
                 return Ok(0);
             }
 
-            if self.enc_in.is_empty() {
+            if self.enc_in.is_empty() || self.enc_in_needs_more {
                 let mut scratch = [0u8; 16 * 1024];
                 let n = self.tcp.read(&mut scratch)?;
                 if n == 0 {
@@ -600,6 +773,7 @@ impl Read for SchannelStream {
                     return Ok(0);
                 }
                 self.enc_in.extend_from_slice(&scratch[..n]);
+                self.enc_in_needs_more = false;
             }
 
             let mut bufs = [
@@ -633,6 +807,7 @@ impl Read for SchannelStream {
             let status = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, null_mut()) };
 
             if status == SEC_E_INCOMPLETE_MESSAGE {
+                self.enc_in_needs_more = true;
                 if self.enc_in.len() > 256 * 1024 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -646,6 +821,7 @@ impl Read for SchannelStream {
                     return Ok(0);
                 }
                 self.enc_in.extend_from_slice(&scratch[..n]);
+                self.enc_in_needs_more = false;
                 continue;
             }
 
@@ -671,11 +847,14 @@ impl Read for SchannelStream {
                 if offset.checked_add(len).is_some_and(|end| end <= self.enc_in.len()) {
                     self.enc_in.copy_within(offset..offset + len, 0);
                     self.enc_in.truncate(len);
+                    self.enc_in_needs_more = false;
                 } else {
                     self.enc_in.clear();
+                    self.enc_in_needs_more = false;
                 }
             } else {
                 self.enc_in.clear();
+                self.enc_in_needs_more = false;
             }
 
             match status {
@@ -684,7 +863,18 @@ impl Read for SchannelStream {
                     self.eof = true;
                 }
                 SEC_I_RENEGOTIATE => {
-                    self.perform_handshake(&mut [])?;
+                    // TLS 1.3 NewSessionTicket / KeyUpdate triggers SEC_I_RENEGOTIATE.
+                    // Run perform_handshake in blocking mode, then restore the caller's
+                    // non-blocking mode so the next loop iteration never stalls for SO_RCVTIMEO.
+                    let was_nb = self.nonblocking.load(Ordering::Acquire);
+                    if was_nb {
+                        let _ = self.tcp.set_nonblocking(false);
+                    }
+                    let res = self.perform_handshake(&mut []);
+                    if was_nb {
+                        let _ = self.tcp.set_nonblocking(true);
+                    }
+                    res?;
                 }
                 err => {
                     return Err(io::Error::other(format!(
@@ -766,9 +956,6 @@ impl Drop for SchannelStream {
             if self.has_ctx {
                 let _ = DeleteSecurityContext(&mut self.ctx);
             }
-            if self.has_cred {
-                let _ = FreeCredentialsHandle(&mut self.cred);
-            }
         }
     }
 }
@@ -784,6 +971,33 @@ mod tests {
         assert_eq!(std::mem::size_of::<SecBufferDesc>(), 16);
         assert_eq!(std::mem::size_of::<SecPkgContextStreamSizes>(), 20);
         assert_eq!(std::mem::size_of::<SchannelCred>(), 80);
+    }
+
+    #[test]
+    fn shared_credentials_reuse_per_partition_and_isolate_across_partitions() {
+        let a1 = shared_credentials(false, "site-a.test").unwrap();
+        let a2 = shared_credentials(false, "site-a.test").unwrap();
+        let b = shared_credentials(false, "site-b.test").unwrap();
+        let unpart1 = shared_credentials(false, "").unwrap();
+        let unpart2 = shared_credentials(false, "").unwrap();
+        assert!(Arc::ptr_eq(&a1, &a2), "same partition must reuse CredHandle");
+        assert!(
+            !Arc::ptr_eq(&a1, &b),
+            "different top-level partitions must not share TLS session cache"
+        );
+        assert!(
+            !Arc::ptr_eq(&unpart1, &unpart2),
+            "empty/opaque partition must never share TLS session cache"
+        );
+        // Verify bounded LRU eviction in a private cache instance without leaking handles.
+        let mut local = CredCache::default();
+        let first = local.get_or_acquire(false, "p0").unwrap();
+        for i in 1..=(MAX_CACHED_CREDS + 8) {
+            let _ = local.get_or_acquire(false, &format!("p{i}")).unwrap();
+        }
+        assert!(local.entries.len() <= MAX_CACHED_CREDS);
+        // Existing live Arc remains valid until dropped.
+        assert_ne!(first.raw().dw_lower | first.raw().dw_upper, 0);
     }
 }
 
