@@ -29,6 +29,7 @@ pub struct View {
     pub sources: StyleSources,
     pub cascade: ferrum_css::style::StyleCache,
     generation: Option<u64>,
+    pub(crate) capture_epoch: u64,
     prepared: bool,
     layout_cost: std::time::Duration,
     pending_measurements: u8,
@@ -150,15 +151,47 @@ struct Projection {
     offsets_x: HashMap<NodeId, f32>,
     boxes: HashMap<NodeId, ferrum_layout::ClientBox>,
 }
+fn node_realm(rt: &JsRuntime, id: NodeId) -> u16 {
+    let owner = rt
+        .doc
+        .nodes
+        .get(id.0)
+        .map_or(rt.doc.root(), |n| n.owner_doc);
+    if owner == rt.doc.root() {
+        0
+    } else {
+        rt.realms.active_realm_for_doc(owner).unwrap_or(0)
+    }
+}
+fn document_element_of(doc: &ferrum_html::Document, id: NodeId) -> Option<NodeId> {
+    let owner = doc.nodes.get(id.0)?.owner_doc;
+    doc.child_ids(owner).find(|&c| doc.as_element(c).is_some())
+}
+fn is_document_element(doc: &ferrum_html::Document, id: NodeId) -> bool {
+    let Some(owner) = doc.nodes.get(id.0).map(|n| n.owner_doc) else {
+        return false;
+    };
+    doc.nodes[id.0].parent == Some(owner) && document_element_of(doc, id) == Some(id)
+}
+fn is_document_body(doc: &ferrum_html::Document, id: NodeId) -> bool {
+    doc.as_element(id).is_some_and(|e| e.tag_name == "body")
+        && doc.nodes[id.0]
+            .parent
+            .is_some_and(|p| is_document_element(doc, p))
+}
 pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let &(mut x, mut y, w, h) = rt.node_bounds.get(&id)?;
+    let realm = node_realm(rt, id);
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
     // An absolute descendant can skip a DOM ancestor's scrollport when
     // its containing block is outside that ancestor. Use actual placements
     // for this case and retain the direct path for ordinary flow boxes.
     let has_x = !rt.view.offsets_x.is_empty();
     let projected = |s: &ComputedStyle| {
-        s.position == Position::Sticky || s.transforms.active()
-            || (has_x && s.position == Position::Absolute)
+        realm == 0
+            && (s.position == Position::Sticky
+                || s.transforms.active()
+                || (has_x && s.position == Position::Absolute))
     };
     if rt.view.styles.get(&id).is_some_and(projected) {
         return projected_rect(rt, id);
@@ -178,8 +211,8 @@ pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
             }
             cur = rt.doc.nodes[n.0].parent;
         }
-        x -= rt.scroll_pos.0;
-        y -= rt.scroll_pos.1;
+        x -= scroll.0;
+        y -= scroll.1;
     }
     Some((x, y, w, h))
 }
@@ -202,7 +235,7 @@ fn projected_rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     Some((b.x, b.y, b.width, b.height))
 }
 fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
-    if fixed(rt, id) || !rt.node_bounds.contains_key(&id) || Some(id) == rt.doc.body() {
+    if fixed(rt, id) || !rt.node_bounds.contains_key(&id) || is_document_body(&rt.doc, id) {
         return None;
     }
     rt.doc.ancestors(id).into_iter().find(|p| {
@@ -217,12 +250,19 @@ fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
     })
 }
 fn metrics(rt: &JsRuntime, id: NodeId) -> BoxMetrics {
-    if rt.doc.document_element() == Some(id) {
+    if is_document_element(&rt.doc, id) {
+        let realm = node_realm(rt, id);
+        let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+        let content = if realm == 0 {
+            rt.view.content_size
+        } else {
+            rt.realms.content_size_for(realm)
+        };
         return BoxMetrics {
-            client_width: rt.viewport_size.0,
-            client_height: rt.viewport_size.1,
-            scroll_width: rt.view.content_size.0.max(rt.viewport_size.0),
-            scroll_height: rt.view.content_size.1.max(rt.viewport_size.1),
+            client_width: vp.0,
+            client_height: vp.1,
+            scroll_width: content.0.max(vp.0),
+            scroll_height: content.1.max(vp.1),
             ..BoxMetrics::default()
         };
     }
@@ -301,11 +341,14 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     Some(JsVal::Number(val.round() as f64))
 }
 fn position(rt: &JsRuntime, id: Option<NodeId>) -> (f32, f32) {
-    if let Some(id) = id
-        && Some(id) != rt.doc.document_element()
-    {
-        (rt.view.offsets_x.get(&id).copied().unwrap_or_default(),
-         rt.view.offsets.get(&id).copied().unwrap_or_default())
+    if let Some(id) = id {
+        if is_document_element(&rt.doc, id) {
+            return rt.realms.scroll_pos_for(node_realm(rt, id), rt.scroll_pos);
+        }
+        (
+            rt.view.offsets_x.get(&id).copied().unwrap_or_default(),
+            rt.view.offsets.get(&id).copied().unwrap_or_default(),
+        )
     } else {
         rt.scroll_pos
     }
@@ -329,7 +372,7 @@ fn update_offset(map: &mut HashMap<NodeId, f32>, id: NodeId, value: f32) -> bool
 fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
     rt.view_changed();
     if let Some(id) = id
-        && Some(id) != rt.doc.document_element()
+        && !is_document_element(&rt.doc, id)
     {
         // Inline scripts can scroll before the first paint or immediately
         // after a resize. Clamp against the same snapshot as scrollHeight.
@@ -341,14 +384,26 @@ fn scroll_to(rt: &mut JsRuntime, id: Option<NodeId>, x: f32, y: f32) {
             rt.view.pending_elements.insert(id);
         }
     } else {
+        let target_realm = id.map_or(rt.realms.current, |nid| node_realm(rt, nid));
+        if target_realm != 0 {
+            rt.flush_child_realm_layout(target_realm);
+        }
+        let vp = rt.realms.viewport_size_resolved(target_realm, rt.viewport_size);
+        let content = if target_realm == 0 {
+            rt.view.content_size
+        } else {
+            rt.realms.content_size_for(target_realm)
+        };
         let mut x = x.max(0.);
         let mut y = y.max(0.);
-        if rt.view.content_size.1 > 0. {
-            x = x.min((rt.view.content_size.0 - rt.viewport_size.0).max(0.));
-            y = y.min((rt.view.content_size.1 - rt.viewport_size.1).max(0.));
+        if content.1 > 0. {
+            x = x.min((content.0 - vp.0).max(0.));
+            y = y.min((content.1 - vp.1).max(0.));
         }
-        rt.scroll_pos = (x, y);
-        rt.pending_scroll = Some((x, y));
+        rt.realms
+            .set_scroll_pos_for(target_realm, (x, y), &mut rt.scroll_pos);
+        rt.realms
+            .set_pending_scroll_for(target_realm, Some((x, y)), &mut rt.pending_scroll);
     }
 }
 pub(crate) fn set(rt: &mut JsRuntime, id: NodeId, key: &str, v: &JsVal) -> bool {
@@ -409,7 +464,7 @@ fn reveal(rt: &mut JsRuntime, id: NodeId, alignment: Alignment) {
         return;
     }
     for p in rt.doc.ancestors(id) {
-        if Some(p) == rt.doc.document_element() {
+        if is_document_element(&rt.doc, p) {
             break;
         }
         if rt
@@ -442,11 +497,15 @@ fn reveal(rt: &mut JsRuntime, id: NodeId, alignment: Alignment) {
             return;
         }
     }
-    let left = x - rt.scroll_pos.0;
-    let top = y - rt.scroll_pos.1;
-    let dx = alignment.inline.delta(left, left + w, rt.viewport_size.0);
-    let dy = alignment.block.delta(top, top + h, rt.viewport_size.1);
-    scroll_to(rt, None, rt.scroll_pos.0 + dx, rt.scroll_pos.1 + dy);
+    let realm = node_realm(rt, id);
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+    let left = x - scroll.0;
+    let top = y - scroll.1;
+    let dx = alignment.inline.delta(left, left + w, vp.0);
+    let dy = alignment.block.delta(top, top + h, vp.1);
+    let target = if realm == 0 { None } else { document_element_of(&rt.doc, id) };
+    scroll_to(rt, target, scroll.0 + dx, scroll.1 + dy);
 }
 impl JsRuntime {
     /// DOM mutations and viewport changes are independent. A resize

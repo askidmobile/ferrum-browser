@@ -750,6 +750,8 @@ impl JsRuntime {
         std::mem::swap(&mut self.visual_viewport, &mut other.visual_viewport);
         std::mem::swap(&mut self.navigator_languages_obj, &mut other.navigator_languages_obj);
         std::mem::swap(&mut self.viewport_size, &mut other.viewport_size);
+        std::mem::swap(&mut self.scroll_pos, &mut other.scroll_pos);
+        std::mem::swap(&mut self.pending_scroll, &mut other.pending_scroll);
         std::mem::swap(&mut self.document_base_url, &mut other.document_base_url);
         std::mem::swap(&mut self.csp, &mut other.csp);
         self.streams.swap_realm_handles(&mut other.streams_sizes);
@@ -851,6 +853,29 @@ impl JsRuntime {
     /// Navigates an in-heap child browsing context via a user link activation (`<a href>`).
     pub fn navigate_child_realm(&mut self, realm: u16, raw_url: String) {
         let _ = crate::realms::navigate_location(self, realm, raw_url, false);
+    }
+
+    /// Takes a pending programmatic window scroll request (`scrollTo`/`scrollBy`)
+    /// queued inside an active in-heap child realm.
+    pub fn take_child_pending_scroll(&mut self, realm: u16) -> Option<(f32, f32)> {
+        self.realms
+            .take_pending_scroll_for(realm, &mut self.pending_scroll)
+    }
+
+    /// Returns the last known CSS-pixel scroll offset for an in-heap child realm.
+    pub fn child_scroll_pos(&self, realm: u16) -> (f32, f32) {
+        self.realms.scroll_pos_for(realm, self.scroll_pos)
+    }
+
+    /// Updates the CSS-pixel scroll offset observed on a child realm's visual mirror.
+    pub fn set_child_scroll_pos(&mut self, realm: u16, pos: (f32, f32)) {
+        self.realms
+            .set_scroll_pos_for(realm, pos, &mut self.scroll_pos);
+    }
+
+    /// Returns `true` when any active in-heap child realm has an unapplied window scroll.
+    pub fn has_pending_child_scroll(&self) -> bool {
+        self.realms.has_pending_child_scroll(self.pending_scroll)
     }
 
     /// Returns all host-backed (non-in-heap) `<iframe>` descendants inside active
@@ -3563,10 +3588,9 @@ impl JsRuntime {
                 .unwrap_or(self.viewport_size),
             _ => self.viewport_size,
         };
-        let scroll = if obj_realm == Some(0) || obj_realm.is_none() {
-            self.scroll_pos
-        } else {
-            (0.0, 0.0)
+        let scroll = match obj_realm {
+            Some(r) => self.realms.scroll_pos_for(r, self.scroll_pos),
+            None => self.scroll_pos,
         };
         let n = match key {
             "innerWidth" => vp.0,

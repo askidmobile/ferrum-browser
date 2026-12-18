@@ -2550,3 +2550,328 @@ fn child_indexeddb_results_and_databases_use_child_realm_prototypes() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn child_layout_metrics_work_synchronously_and_after_paint() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:320px;height:180px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="box" style="width:140px;height:64px;padding:10px;border:5px solid #000"></div>
+                <script>
+                  const b = document.getElementById('box');
+                  const r = b.getBoundingClientRect();
+                  window.__syncMetrics = [
+                    b.offsetWidth,
+                    b.offsetHeight,
+                    b.clientWidth,
+                    b.clientHeight,
+                    Math.round(r.width),
+                    Math.round(r.height),
+                  ].join('|');
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // 1. Synchronous metrics read inside child inline script before first paint.
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.__syncMetrics"),
+        "170|94|160|84|170|94",
+        "child layout metrics must work synchronously before first paint"
+    );
+
+    // 2. Post-paint metrics published from visual mirror + dynamic style resize.
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const b = document.getElementById('f').contentDocument.getElementById('box');
+                const afterPaint = [b.offsetWidth, b.offsetHeight, b.clientWidth, b.clientHeight].join(',');
+                b.style.width = '200px';
+                const afterResize = [b.offsetWidth, b.clientWidth, Math.round(b.getBoundingClientRect().width)].join(',');
+                return afterPaint + '|' + afterResize;
+            })()
+            "#
+        ),
+        "170,94,160,84|230,220,230",
+        "child layout metrics must remain published after paint and update synchronously on resize"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn programmatic_form_state_changes_invalidate_visual_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0;background:#ffffff">
+                <input id="inp" type="text" style="display:block;width:180px;height:36px;margin:0;padding:4px;border:1px solid #444;color:#000;background:#fff">
+                <input id="cb" type="checkbox" style="display:block;width:28px;height:28px;margin:8px">
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let snapshot_region = |page: &Page, y0: usize, y1: usize| -> Vec<u32> {
+        let (x0, base_y) = page.frame_point("f", 0.0, 0.0);
+        let x0 = x0 as usize;
+        let base_y = base_y as usize;
+        let stride = page.app.painter.width as usize;
+        let mut out = Vec::new();
+        for dy in y0..y1 {
+            let row = (base_y + dy) * stride;
+            for dx in 0..180 {
+                out.push(page.app.painter.pixels[row + x0 + dx] & 0xffffff);
+            }
+        }
+        out
+    };
+
+    let before_inp = snapshot_region(&page, 4, 34);
+    let before_cb = snapshot_region(&page, 44, 82);
+
+    // Assign .value and .checked programmatically WITHOUT mutating attributes or text nodes.
+    page.eval(
+        r#"
+        (() => {
+            const d = document.getElementById('f').contentDocument;
+            d.getElementById('inp').value = 'MMMMMMMM';
+            d.getElementById('cb').checked = true;
+        })()
+        "#,
+    );
+    page.tick();
+
+    let after_inp = snapshot_region(&page, 4, 34);
+    let after_cb = snapshot_region(&page, 44, 82);
+    assert_ne!(
+        before_inp, after_inp,
+        "programmatic input.value assignment must invalidate and repaint visual mirror"
+    );
+    assert_ne!(
+        before_cb, after_cb,
+        "programmatic checkbox.checked assignment must invalidate and repaint visual mirror"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_adopted_stylesheets_render_and_update_in_visual_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:160px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="host"></div>
+                <script>
+                  const docSheet = new CSSStyleSheet();
+                  docSheet.replaceSync('body { margin: 0; background: #1488cc; }');
+                  document.adoptedStyleSheets = [docSheet];
+                  window.__docSheet = docSheet;
+
+                  const host = document.getElementById('host');
+                  const sr = host.attachShadow({ mode: 'open' });
+                  sr.innerHTML = '<div class="box"></div>';
+                  const shadowSheet = new CSSStyleSheet();
+                  shadowSheet.replaceSync('.box { width: 80px; height: 80px; background: #ee6622; }');
+                  sr.adoptedStyleSheets = [shadowSheet];
+                  window.__shadowSheet = shadowSheet;
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.frame_pixel("f", 150.0, 100.0),
+        0x1488cc,
+        "document.adoptedStyleSheets in child realm must render in visual mirror"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 40.0, 40.0),
+        0xee6622,
+        "shadowRoot.adoptedStyleSheets in child realm must render in visual mirror"
+    );
+
+    // Mutate constructed sheets in place without any DOM tree edits.
+    page.eval(
+        r##"
+        (() => {
+            const cw = document.getElementById('f').contentWindow;
+            cw.__docSheet.replaceSync('body { margin: 0; background: #22aa55; }');
+            cw.__shadowSheet.replaceSync('.box { width: 80px; height: 80px; background: #9933cc; }');
+        })()
+        "##,
+    );
+    page.tick();
+
+    assert_eq!(
+        page.frame_pixel("f", 150.0, 100.0),
+        0x22aa55,
+        "replaceSync on child document adopted stylesheet must invalidate and repaint visual mirror"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 40.0, 40.0),
+        0x9933cc,
+        "replaceSync on child shadowRoot adopted stylesheet must invalidate and repaint visual mirror"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_window_scroll_routes_to_child_mirror_without_scrolling_parent() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0;height:2400px">
+            <iframe id="f" style="display:block;width:200px;height:120px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div style="height:200px;background:#cc2233"></div>
+                <div style="height:200px;background:#22bb55"></div>
+                <div style="height:200px;background:#3355dd"></div>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.frame_pixel("f", 50.0, 50.0), 0xcc2233);
+
+    // 1. Child scrollTo must scroll ONLY the child iframe surface, NOT the scrollable parent page.
+    page.eval("document.getElementById('f').contentWindow.scrollTo(0, 220);");
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                return [
+                    Math.round(window.scrollY),
+                    Math.round(f.contentWindow.scrollY),
+                    Math.round(f.contentDocument.documentElement.scrollTop),
+                ].join('|');
+            })()
+            "#
+        ),
+        "0|220|220",
+        "child window.scrollTo must update child scrollY/scrollTop while keeping parent scrollY at 0"
+    );
+    assert_eq!(page.app.cur_tab().scroll_y, 0.0);
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0x22bb55,
+        "child window.scrollTo must repaint visual mirror at the child's new scroll offset"
+    );
+
+    // 2. Child scrollBy must advance the child scroll further without moving the parent.
+    page.eval("document.getElementById('f').contentWindow.scrollBy(0, 200);");
+    page.tick();
+    assert_eq!(
+        page.eval("Math.round(window.scrollY) + '|' + Math.round(document.getElementById('f').contentWindow.scrollY)"),
+        "0|420"
+    );
+    assert_eq!(page.app.cur_tab().scroll_y, 0.0);
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0x3355dd,
+        "child window.scrollBy must advance visual mirror to the third band"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_document_cookie_assignment_updates_shared_cookie_jar_and_requests() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /echo-cookie ") {
+            let cookie_hdr = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l[7..].trim())
+                .unwrap_or("");
+            return response(
+                "200 OK",
+                "Content-Type: text/plain; charset=utf-8\r\n",
+                cookie_hdr,
+            );
+        }
+        let html = r#"<!doctype html><body>
+            <iframe id="blank"></iframe>
+            <iframe id="sd"></iframe>
+            <script>
+              window.__cookieDone = false;
+              window.__cookieRes = 'pending';
+              const fBlank = document.getElementById('blank');
+              const fSd = document.getElementById('sd');
+              fSd.srcdoc = '<!doctype html><script>document.cookie = "from_srcdoc=xyz789; path=/";<\/script>';
+              fBlank.contentDocument.cookie = 'from_blank=abc123; path=/';
+
+              // Detached iframe document must neither read nor write cookies.
+              const tmp = document.createElement('iframe');
+              document.body.appendChild(tmp);
+              const deadDoc = tmp.contentDocument;
+              tmp.remove();
+              deadDoc.cookie = 'ghost=bad; path=/';
+              window.__deadCookie = deadDoc.cookie;
+
+              fSd.addEventListener('load', async () => {
+                  const hasBoth = s => s.includes('from_blank=abc123') && s.includes('from_srcdoc=xyz789') && !s.includes('ghost=bad');
+                  const resp = await fBlank.contentWindow.fetch('/echo-cookie');
+                  const wire = await resp.text();
+                  window.__cookieRes = [
+                      hasBoth(document.cookie),
+                      hasBoth(fBlank.contentDocument.cookie),
+                      hasBoth(fSd.contentDocument.cookie),
+                      hasBoth(wire),
+                      window.__deadCookie === '',
+                  ].join('|');
+                  window.__cookieDone = true;
+              });
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("window.__cookieDone") != "true" && start.elapsed() < Duration::from_secs(5) {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__cookieRes"),
+        "true|true|true|true|true",
+        "in-heap child document.cookie assignments must update the shared same-origin cookie jar and wire requests"
+    );
+    drop(root_srv);
+}

@@ -460,9 +460,17 @@ impl Document {
     }
 
     pub(crate) fn mark_node_mutated(&mut self, node: NodeId) {
-        let root = self.tree_root_id(node);
-        let entry = self.tree_mutations.entry(root).or_insert(0);
-        *entry = entry.wrapping_add(1);
+        let mut cur = node;
+        loop {
+            let root = self.tree_root_id(cur);
+            let entry = self.tree_mutations.entry(root).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            if let Some(host) = self.shadow(root).map(|s| s.host) {
+                cur = host;
+            } else {
+                break;
+            }
+        }
     }
 
     /// Per-tree mutation generation for `node`'s root tree (unaffected by
@@ -1136,9 +1144,32 @@ impl Document {
         new_id
     }
 
+    /// Copies adopted constructable stylesheets from `src_root` in `other` onto
+    /// `dst_root` in `self`, cloning each detached `<style>` node so the mirror
+    /// document's `StyleSources::collect_at` sees the exact same rules.
+    pub fn import_adopted_stylesheets(
+        &mut self,
+        other: &Document,
+        src_root: NodeId,
+        dst_root: NodeId,
+    ) {
+        let src_sheets = other.adopted_stylesheets(src_root);
+        if src_sheets.is_empty() {
+            return;
+        }
+        let mut dst_sheets = Vec::with_capacity(src_sheets.len());
+        let mut ignored = HashMap::new();
+        for &snid in src_sheets {
+            let cloned = self.import_mirror_subtree(other, snid, &mut ignored);
+            dst_sheets.push(cloned);
+        }
+        self.set_adopted_stylesheets(dst_root, dst_sheets);
+    }
+
     /// Deep-copies `other_id` into `self` for live visual mirroring, preserving
     /// live form-control state (`input_value`, `checked`, `selected`, `selection`),
-    /// copying `canvas_surfaces`, and recording `mirror_node -> live_node` in `map`.
+    /// copying `canvas_surfaces` and `adopted_sheets`, and recording
+    /// `mirror_node -> live_node` in `map`.
     pub fn import_mirror_subtree(
         &mut self,
         other: &Document,
@@ -1173,6 +1204,7 @@ impl Document {
             })
         {
             map.insert(target, root);
+            self.import_adopted_stylesheets(other, root, target);
             for c in other.children(root) {
                 let imported = self.import_mirror_subtree(other, c, map);
                 self.append_child(target, imported);

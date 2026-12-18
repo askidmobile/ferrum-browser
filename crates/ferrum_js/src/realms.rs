@@ -71,6 +71,8 @@ pub(crate) struct RealmIntrinsics {
     pub visual_viewport: Option<ObjId>,
     pub navigator_languages_obj: Option<ObjId>,
     pub viewport_size: (f32, f32),
+    pub scroll_pos: (f32, f32),
+    pub pending_scroll: Option<(f32, f32)>,
     pub document_base_url: Url,
     pub csp: Option<CspPolicy>,
     pub streams_sizes: Option<(ObjId, ObjId)>,
@@ -130,6 +132,8 @@ impl RealmIntrinsics {
             visual_viewport: None,
             navigator_languages_obj: None,
             viewport_size,
+            scroll_pos: (0.0, 0.0),
+            pending_scroll: None,
             document_base_url,
             csp,
             streams_sizes: None,
@@ -247,6 +251,7 @@ pub struct MirrorDoc {
     pub doc: Document,
     pub csp: Option<CspPolicy>,
     pub focused: Option<NodeId>,
+    pub scroll_pos: (f32, f32),
     pub mirror_to_live: HashMap<NodeId, NodeId>,
     pub nested_mirrors: Vec<(NodeId, NodeId, MirrorDoc)>,
     pub remote_slots: Vec<(NodeId, NodeId)>,
@@ -282,6 +287,9 @@ pub(crate) struct RealmMeta {
     pub load_completed: bool,
     pub initial_doc_gen: u64,
     pub viewport_size: (f32, f32),
+    pub content_size: (f32, f32),
+    pub layout_version: Option<u64>,
+    pub layout_nodes: Vec<NodeId>,
     pub doc_url: String,
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
     pub awaiting_script: Option<NodeId>,
@@ -376,6 +384,9 @@ impl RealmTable {
                 load_completed: true,
                 initial_doc_gen: 0,
                 viewport_size: (1280.0, 720.0),
+                content_size: (0.0, 0.0),
+                layout_version: None,
+                layout_nodes: Vec::new(),
                 doc_url: String::new(),
                 pending_parser_scripts: VecDeque::new(),
                 awaiting_script: None,
@@ -531,12 +542,19 @@ impl RealmTable {
     }
 
     #[inline]
-    pub(crate) fn is_connected_node(&self, doc: &Document, node: NodeId) -> bool {
+    pub(crate) fn connected_realm_for_node(&self, doc: &Document, node: NodeId) -> Option<RealmId> {
         if !self.has_children() {
-            return false;
+            return None;
         }
         let root = doc.host_including_root(node);
-        root != doc.root() && self.is_connected_doc(root)
+        (root != doc.root())
+            .then(|| self.active_realm_for_doc(root))
+            .flatten()
+    }
+
+    #[inline]
+    pub(crate) fn is_connected_node(&self, doc: &Document, node: NodeId) -> bool {
+        self.connected_realm_for_node(doc, node).is_some()
     }
 
     #[inline]
@@ -634,6 +652,119 @@ impl RealmTable {
             .saved
             .as_ref()
             .map(|s| s.viewport_size)
+    }
+
+    #[inline]
+    pub(crate) fn viewport_size_resolved(&self, realm: RealmId, current_vp: (f32, f32)) -> (f32, f32) {
+        if realm == self.current {
+            return current_vp;
+        }
+        self.viewport_size_for(realm)
+            .or_else(|| self.meta(realm).map(|m| m.viewport_size))
+            .unwrap_or(current_vp)
+    }
+
+    #[inline]
+    pub(crate) fn content_size_for(&self, realm: RealmId) -> (f32, f32) {
+        self.meta(realm).map_or((0.0, 0.0), |m| m.content_size)
+    }
+
+    #[inline]
+    pub(crate) fn layout_version_for(&self, realm: RealmId) -> Option<u64> {
+        self.meta(realm).and_then(|m| m.layout_version)
+    }
+
+    pub(crate) fn update_layout_cache(
+        &mut self,
+        realm: RealmId,
+        version: Option<u64>,
+        content_size: (f32, f32),
+        nodes: Vec<NodeId>,
+    ) -> Vec<NodeId> {
+        let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
+            return Vec::new();
+        };
+        slot.meta.layout_version = version;
+        slot.meta.content_size = content_size;
+        std::mem::replace(&mut slot.meta.layout_nodes, nodes)
+    }
+
+    pub(crate) fn take_layout_nodes(&mut self, realm: RealmId) -> Vec<NodeId> {
+        let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
+            return Vec::new();
+        };
+        slot.meta.layout_version = None;
+        slot.meta.content_size = (0.0, 0.0);
+        std::mem::take(&mut slot.meta.layout_nodes)
+    }
+
+    #[inline]
+    pub(crate) fn scroll_pos_for(&self, realm: RealmId, current_scroll: (f32, f32)) -> (f32, f32) {
+        if realm == self.current {
+            return current_scroll;
+        }
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .map_or((0.0, 0.0), |i| i.scroll_pos)
+    }
+
+    pub(crate) fn set_scroll_pos_for(
+        &mut self,
+        realm: RealmId,
+        pos: (f32, f32),
+        current_scroll: &mut (f32, f32),
+    ) {
+        if realm == self.current {
+            *current_scroll = pos;
+        } else if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && let Some(saved) = slot.saved.as_mut()
+        {
+            saved.scroll_pos = pos;
+        }
+    }
+
+    pub(crate) fn set_pending_scroll_for(
+        &mut self,
+        realm: RealmId,
+        pos: Option<(f32, f32)>,
+        current_pending: &mut Option<(f32, f32)>,
+    ) {
+        if realm == self.current {
+            *current_pending = pos;
+        } else if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && let Some(saved) = slot.saved.as_mut()
+        {
+            saved.pending_scroll = pos;
+        }
+    }
+
+    pub(crate) fn take_pending_scroll_for(
+        &mut self,
+        realm: RealmId,
+        current_pending: &mut Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
+        if realm == self.current {
+            return current_pending.take();
+        }
+        self.slots
+            .get_mut(realm as usize)
+            .and_then(|s| s.as_mut())
+            .and_then(|s| s.saved.as_mut())
+            .and_then(|i| i.pending_scroll.take())
+    }
+
+    pub(crate) fn has_pending_child_scroll(&self, current_pending: Option<(f32, f32)>) -> bool {
+        if self.current != 0 && current_pending.is_some() {
+            return true;
+        }
+        self.slots.iter().skip(1).flatten().any(|s| {
+            s.meta.active
+                && s.saved
+                    .as_ref()
+                    .is_some_and(|i| i.pending_scroll.is_some())
+        })
     }
 
     pub(crate) fn track_async_script(&mut self, realm: RealmId, nid: NodeId) {
@@ -1276,6 +1407,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
     {
         rt.iframe_docs.remove(&f);
     }
+    rt.clear_child_layout_metrics(realm);
     // Mark window.closed = true and document.defaultView = null.
     rt.set_prop_raw(global_obj, "closed", JsVal::Bool(true));
     if let Some(env) = rt.realms.meta(realm).map(|m| m.global_env) {
@@ -1611,6 +1743,9 @@ fn create_child_realm(
             load_completed: false,
             initial_doc_gen,
             viewport_size: initial_vp,
+            content_size: (0.0, 0.0),
+            layout_version: None,
+            layout_nodes: Vec::new(),
             doc_url: doc_url.to_owned(),
             pending_parser_scripts: VecDeque::new(),
             awaiting_script: None,
@@ -2312,7 +2447,7 @@ pub(crate) fn location_set_prop(
     Ok(true)
 }
 
-fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
+pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
     let mut hash = rt.doc.tree_mutation_generation(sub_doc);
     if !rt.doc.canvas_versions.is_empty() {
         for (&nid, &ver) in &rt.doc.canvas_versions {
@@ -2321,6 +2456,22 @@ fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
                     ^ ver.wrapping_mul(0x94d0_49bb_1331_11eb);
             }
         }
+    }
+    // Fold adopted constructable stylesheets (on both the document root and connected
+    // shadow roots) plus their live text content so `adoptedStyleSheets = ...` and
+    // `sheet.replaceSync()` / `insertRule()` / `deleteRule()` always invalidate snapshots.
+    for (style_nid, scope) in rt.doc.adopted_stylesheets_in(sub_doc) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h ^= style_nid.0 as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+        h ^= scope.map_or(0, |s| s.0 as u64 + 1);
+        h = h.wrapping_mul(0x100_0000_01b3);
+        let text = rt.doc.text_content(style_nid);
+        for b in text.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        hash = hash.rotate_left(5) ^ h;
     }
     if depth >= MAX_REALM_DEPTH {
         return hash;
@@ -2380,6 +2531,7 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         let imp = out.import_mirror_subtree(&rt.doc, c, &mut mirror_to_live);
         out.append_child(out.root(), imp);
     }
+    out.import_adopted_stylesheets(&rt.doc, meta.document_root, out.root());
     // Strip `src`/`srcdoc` on all cloned child iframes so the scriptless visual
     // mirror never parses or fetches them independently; instead preserve exact
     // recursive `nested_mirrors` (for nested in-heap realms) and `remote_slots`
@@ -2415,11 +2567,13 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             .iter()
             .find_map(|(&m, &l)| (l == live).then_some(m))
     });
+    let scroll_pos = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
     Some(MirrorDoc {
         realm,
         doc: out,
         csp,
         focused,
+        scroll_pos,
         mirror_to_live,
         nested_mirrors,
         remote_slots,

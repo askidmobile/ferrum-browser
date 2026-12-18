@@ -229,11 +229,11 @@ impl Document {
     pub fn set_adopted_stylesheets(&mut self, root: NodeId, style_nodes: Vec<NodeId>) {
         if style_nodes.is_empty() {
             if self.components.adopted_sheets.remove(&root).is_some() {
-                self.mark_dirty();
+                self.mark_tree_mutated(root);
             }
         } else if self.components.adopted_sheets.get(&root) != Some(&style_nodes) {
             self.components.adopted_sheets.insert(root, style_nodes);
-            self.mark_dirty();
+            self.mark_tree_mutated(root);
         }
     }
     pub fn adopted_stylesheets(&self, root: NodeId) -> &[NodeId] {
@@ -243,22 +243,24 @@ impl Document {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
-    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on the
-    /// document root (`scope = None`) and connected shadow roots (`scope = Some(root)`),
+    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on `doc_root`
+    /// (`scope = None`) and shadow roots connected beneath `doc_root` (`scope = Some(root)`),
     /// in shadow-including tree order.
-    pub fn all_adopted_stylesheets(&self) -> Vec<(NodeId, Option<NodeId>)> {
+    pub fn adopted_stylesheets_in(&self, doc_root: NodeId) -> Vec<(NodeId, Option<NodeId>)> {
         if self.components.adopted_sheets.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Some(doc_sheets) = self.components.adopted_sheets.get(&self.root()) {
+        if let Some(doc_sheets) = self.components.adopted_sheets.get(&doc_root) {
             out.extend(doc_sheets.iter().copied().map(|id| (id, None)));
         }
         if self.has_shadow_trees() {
-            let mut pending = vec![self.root()];
+            let mut pending = vec![doc_root];
             while let Some(id) = pending.pop() {
                 let node = &self.nodes[id.0];
-                if let Some(next) = node.next_sibling {
+                if id != doc_root
+                    && let Some(next) = node.next_sibling
+                {
                     pending.push(next);
                 }
                 if let NodeKind::Element(el) = &node.kind
@@ -278,6 +280,12 @@ impl Document {
             }
         }
         out
+    }
+    /// Returns `(style_node, shadow_scope)` for all adopted stylesheets on the
+    /// document root (`scope = None`) and connected shadow roots (`scope = Some(root)`),
+    /// in shadow-including tree order.
+    pub fn all_adopted_stylesheets(&self) -> Vec<(NodeId, Option<NodeId>)> {
+        self.adopted_stylesheets_in(self.root())
     }
     pub fn is_defined_element(&self, id: NodeId) -> bool {
         let Some(el) = self.as_element(id) else {

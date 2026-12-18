@@ -3071,6 +3071,7 @@ impl Tab {
                 || js.dom_mutated
                 || js.focus_changed
                 || js.pending_scroll.is_some()
+                || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty();
             let old_fs_len = js.doc.fullscreen.len();
             let before_dirty_gen = js.doc.dirty_generation;
@@ -3115,6 +3116,7 @@ impl Tab {
                 || fs_changed
                 || js.doc.dirty_generation != before_dirty_gen
                 || js.pending_scroll.is_some()
+                || js.has_pending_child_scroll()
                 || !js.view.pending_elements.is_empty()
                 || canvas_changed;
             let defer_hydration_dom = js.dom_mutated
@@ -3137,6 +3139,7 @@ impl Tab {
                 && !js.focus_changed
                 && !fs_changed
                 && js.pending_scroll.is_none()
+                && !js.has_pending_child_scroll()
                 && js.view.pending_elements.is_empty()
             {
                 for nid in dirty_media {
@@ -3344,6 +3347,7 @@ impl Tab {
                 && !fs_changed
                 && !dom_changed
                 && js.pending_scroll.is_none()
+                && !js.has_pending_child_scroll()
                 && js.view.pending_elements.is_empty()
                 && !self.needs_style_and_layout
                 && !self.hover_style_dirty;
@@ -4754,6 +4758,9 @@ impl Tab {
                 return true;
             }
             if moved {
+                if self.frames.is_visual_mirror(id) {
+                    self.sync_mirror_scroll_to_js(id);
+                }
                 self.needs_repaint = true;
                 return false;
             }

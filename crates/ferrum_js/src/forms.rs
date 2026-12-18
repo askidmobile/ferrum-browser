@@ -126,6 +126,7 @@ pub fn select_option(doc: &mut Document, id: NodeId, choice: Option<NodeId>) {
     if let Some(el) = doc.as_element_mut(id) {
         el.dirty_value = true;
     }
+    doc.mark_tree_mutated(id);
 }
 pub(crate) fn named_control(rt: &mut JsRuntime, id: NodeId, name: &str) -> Option<JsVal> {
     let nodes: Vec<_> = controls(&rt.doc, id)
@@ -451,6 +452,7 @@ fn reset(rt: &mut JsRuntime, form: NodeId) {
                 e.selected = e.default_selected;
             }
         }
+        rt.doc.mark_tree_mutated(n);
     }
     rt.view.invalidate();
     rt.dom_mutated = true;

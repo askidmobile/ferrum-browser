@@ -1877,6 +1877,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             el.set_selection_utf16(start, end, backward);
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1897,6 +1898,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 if let Some(el) = rt.doc.as_element_mut(nid) {
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
         }
@@ -1918,6 +1920,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 if let Some(el) = rt.doc.as_element_mut(nid) {
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
         }
@@ -1928,6 +1931,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             && let Some(el) = rt.doc.as_element_mut(nid).filter(|el| el.is_text_control())
         {
             el.selection = Some((0, el.input_value.len()));
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -1957,6 +1961,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 "select" => (start, after), "start" => (start, start), "end" => (after, after),
                 _ => (adjust(old.start, start), adjust(old.end, after)),
             });
+            rt.doc.mark_tree_mutated(nid);
             rt.dom_mutated = true;
         }
         Ok(JsVal::Undefined)
@@ -3234,6 +3239,7 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
         el.checked = checked;
         el.dirty_checked = true;
     }
+    rt.doc.mark_tree_mutated(nid);
     if is_radio && checked && !radio_name.is_empty() {
         // Scope radio group to enclosing `<form>` or root of its tree (document/detached subtree)
         let form_anc = rt
@@ -3285,6 +3291,7 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
                 pel.checked = false;
                 pel.dirty_checked = true;
             }
+            rt.doc.mark_tree_mutated(peer);
         }
     }
 }
@@ -3297,6 +3304,12 @@ pub(crate) fn compute_element_style_for_js(
         return Some(style.clone());
     }
     let owner = rt.doc.nodes.get(nid.0)?.owner_doc;
+    if owner != rt.doc.root() && rt.realms.connected_realm_for_node(&rt.doc, nid).is_some() {
+        rt.flush_element_layout(nid);
+        if let Some(style) = rt.view.styles.get(&nid) {
+            return Some(style.clone());
+        }
+    }
     if owner == rt.doc.root() {
         if rt.doc.composed_root(nid) != rt.doc.root() {
             return None;
@@ -3351,6 +3364,14 @@ pub(crate) fn compute_element_style_for_js(
             if !css.trim().is_empty() {
                 sheets.push(ferrum_css::parse_stylesheet(&css));
             }
+        }
+    }
+    for (style_nid, scope) in rt.doc.adopted_stylesheets_in(owner_root) {
+        let css = rt.doc.text_content(style_nid);
+        if !css.trim().is_empty() {
+            let mut sheet = ferrum_css::parse_stylesheet(&css);
+            sheet.scope = scope;
+            sheets.push(sheet);
         }
     }
     let (mut vp_w, mut vp_h) = (rt.viewport_size.0, rt.viewport_size.1);
@@ -4421,8 +4442,13 @@ pub fn get_dom_node_prop(
             }
             "cookie" => {
                 // RFC 6265: strictly hide `HttpOnly` cookies from JavaScript!
-                let c = rt.http_client.cookies.cookie_header_for_js(&rt.base_url);
-                return Some(Ok(JsVal::str(c)));
+                // Active same-origin in-heap child documents inherit the creator's cookie URL;
+                // detached/document-less documents return empty string.
+                if nid == rt.doc.root() || rt.realms.active_realm_for_doc(nid).is_some() {
+                    let c = rt.http_client.cookies.cookie_header_for_js(&rt.base_url);
+                    return Some(Ok(JsVal::str(c)));
+                }
+                return Some(Ok(JsVal::str("")));
             }
             _ => {}
         }
@@ -4955,6 +4981,13 @@ pub fn set_dom_node_prop(
             }
             return Ok(true);
         }
+        if key == "cookie" {
+            if rt.realms.active_realm_for_doc(nid).is_some() {
+                let s = rt.val_to_string(&val);
+                let _ = rt.http_client.cookies.store_from_js(&rt.base_url, &s);
+            }
+            return Ok(true);
+        }
         if key == "title" {
             let s = rt.val_to_string(&val);
             let title_el = rt
@@ -5081,6 +5114,7 @@ pub fn set_dom_node_prop(
                     "selectionEnd" => el.set_selection_utf16(start.min(pos), pos, false),
                     _ => el.set_selection_utf16(start, end, backward),
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
             Ok(true)
@@ -5145,6 +5179,7 @@ pub fn set_dom_node_prop(
                     }
                     el.assign_value(s);
                 }
+                rt.doc.mark_tree_mutated(nid);
             }
             rt.dom_mutated = true;
             Ok(true)
@@ -5165,6 +5200,7 @@ pub fn set_dom_node_prop(
                     let next = if n.is_finite() { format!("{n}") } else { String::new() };
                     el.assign_value(next);
                 }
+                rt.doc.mark_tree_mutated(nid);
                 rt.dom_mutated = true;
             }
             Ok(true)
@@ -5316,6 +5352,7 @@ pub fn set_dom_node_prop(
                 crate::forms::select_option(&mut rt.doc, id, Some(nid));
             } else if let Some(el) = rt.doc.as_element_mut(nid) {
                 el.selected = selected;
+                rt.doc.mark_tree_mutated(nid);
             }
             rt.dom_mutated = true;
             Ok(true)
