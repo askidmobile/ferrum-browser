@@ -421,6 +421,14 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
         });
         p1.then(function(buf) {
             resolvedBuf = buf;
+            var ch0Data = buf.getChannelData(0);
+            var ch1Data = buf.getChannelData(1);
+            var maxAbs0 = 0, maxAbs1 = 0, allFinite = true;
+            for (var i = 0; i < ch0Data.length; i++) {
+                if (!Number.isFinite(ch0Data[i]) || !Number.isFinite(ch1Data[i])) allFinite = false;
+                if (Math.abs(ch0Data[i]) > maxAbs0) maxAbs0 = Math.abs(ch0Data[i]);
+                if (Math.abs(ch1Data[i]) > maxAbs1) maxAbs1 = Math.abs(ch1Data[i]);
+            }
             log.afterRender = [
                 buf instanceof AudioBuffer,
                 buf === log.oncompleteBuf,
@@ -429,11 +437,15 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
                 buf.sampleRate,
                 off1.state,
                 chained,
-                buf.getChannelData(0) instanceof Float32Array,
-                buf.getChannelData(0).length,
-                buf.getChannelData(0) === buf.getChannelData(0),
-                buf.getChannelData(0) !== buf.getChannelData(1),
-                completeEvents.length
+                ch0Data instanceof Float32Array,
+                ch0Data.length,
+                ch0Data === buf.getChannelData(0),
+                ch0Data !== ch1Data,
+                completeEvents.length,
+                allFinite,
+                maxAbs0 > 0.001 && maxAbs0 < 0.1,
+                maxAbs1 > 0.001 && maxAbs1 < 0.1,
+                comp.reduction < -20
             ].join('|');
         });
         off1.startRendering().then(
@@ -495,13 +507,14 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
     assert_eq!(eval(&mut rt, "log.stateWhileRunning"), "running");
     assert_eq!(
         eval(&mut rt, "log.afterRender"),
-        "true|true|2|128|48000|closed|true|true|128|true|true|2"
+        "true|true|2|128|48000|closed|true|true|128|true|true|2|true|true|true|true"
     );
     assert_eq!(eval(&mut rt, "secondReject"), "true,InvalidStateError,11");
     assert_eq!(
         eval(&mut rt, "log.buffer"),
         "true|true|0.25|0.25|-0.5|0.75|-0.5|0.75|1|0|0.125|0.375|0.625|0.125|0.375|0.625|IndexSizeError|IndexSizeError|IndexSizeError|TypeError"
     );
+    // Verify GC retains AudioBuffer channel Float32Arrays without losing identity or data.
     assert_eq!(
         eval(
             &mut rt,
@@ -509,6 +522,121 @@ fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
         ),
         "true"
     );
+}
+
+#[test]
+fn offline_audio_graph_dsp_renders_buffers_gain_ramps_filters_and_rejects_unsupported_nodes() {
+    let mut rt = page("https://audio-dsp.test/");
+    eval(
+        &mut rt,
+        r#"
+        var dsp = {};
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+
+        // 1. Populated AudioBufferSourceNode -> GainNode -> destination renders exact scaled samples.
+        var ctx1 = new OfflineAudioContext(2, 4, 44100);
+        var srcBuf = ctx1.createBuffer(2, 4, 44100);
+        srcBuf.getChannelData(0).set([0.5, -0.25, 0.75, 1.0]);
+        srcBuf.getChannelData(1).set([-0.5, 0.25, -0.75, -1.0]);
+        var src = ctx1.createBufferSource();
+        src.buffer = srcBuf;
+        var gain = ctx1.createGain();
+        gain.gain.value = 0.5;
+        src.connect(gain).connect(ctx1.destination);
+        src.start(0);
+        ctx1.startRendering().then(function(out) {
+            var c0 = Array.from(out.getChannelData(0));
+            var c1 = Array.from(out.getChannelData(1));
+            dsp.bufGain = c0.join(',') + '|' + c1.join(',');
+        });
+
+        // 2. OscillatorNode + AudioParam linearRamp + BiquadFilterNode renders real filtered ramp.
+        var ctx2 = new OfflineAudioContext(1, 128, 44100);
+        var osc = ctx2.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(1000, 0);
+        var env = ctx2.createGain();
+        env.gain.setValueAtTime(0.0, 0.0);
+        env.gain.linearRampToValueAtTime(1.0, 128 / 44100);
+        var lpf = ctx2.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.value = 2000;
+        osc.connect(env).connect(lpf).connect(ctx2.destination);
+        osc.start(0);
+        dsp.doubleStart = errName(() => osc.start(0));
+        dsp.crossCtx = errName(() => osc.connect(ctx1.destination));
+        ctx2.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var earlyMax = 0, lateMax = 0;
+            for (var i = 0; i < 16; i++) earlyMax = Math.max(earlyMax, Math.abs(d[i]));
+            for (var i = 64; i < 128; i++) lateMax = Math.max(lateMax, Math.abs(d[i]));
+            dsp.rampFilter = [Math.abs(d[0]) < 1e-6, lateMax > earlyMax && lateMax > 0.1].join('|');
+        });
+
+        // 3. Disconnecting a source stops it from contributing to destination.
+        var ctx3 = new OfflineAudioContext(1, 32, 44100);
+        var osc3 = ctx3.createOscillator();
+        osc3.connect(ctx3.destination);
+        osc3.start(0);
+        osc3.disconnect(ctx3.destination);
+        ctx3.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var sum = 0;
+            for (var i = 0; i < d.length; i++) sum += Math.abs(d[i]);
+            dsp.disconnectedSilence = (sum === 0);
+        });
+
+        // 4. Unsupported live node connected into offline graph rejects with NotSupportedError.
+        var ctx4 = new OfflineAudioContext(1, 32, 44100);
+        var sp = ctx4.createScriptProcessor();
+        sp.connect(ctx4.destination);
+        var ctx4CompleteFired = false;
+        ctx4.oncomplete = function() { ctx4CompleteFired = true; };
+        ctx4.startRendering().then(
+            () => { dsp.unsupportedNode = 'resolved'; },
+            e => { dsp.unsupportedNode = [e instanceof DOMException, e.name, e.code, ctx4CompleteFired].join(','); }
+        );
+
+        // 5. Connected node stays GC-reachable through destination even if JS drops local ref.
+        globalThis._gcCtx = new OfflineAudioContext(1, 64, 44100);
+        (function() {
+            var o = _gcCtx.createOscillator();
+            o.frequency.value = 440;
+            o.connect(_gcCtx.destination);
+            o.start(0);
+        })();
+        "#,
+    );
+    // Force GC before starting render on `_gcCtx` to verify graph edges retain upstream nodes.
+    rt.collect_garbage();
+    eval(
+        &mut rt,
+        r#"
+        _gcCtx.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var peak = 0;
+            for (var i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+            dsp.gcGraphAlive = peak > 0.5;
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(
+        eval(&mut rt, "dsp.bufGain"),
+        "0.25,-0.125,0.375,0.5|-0.25,0.125,-0.375,-0.5"
+    );
+    assert_eq!(eval(&mut rt, "dsp.doubleStart"), "InvalidStateError");
+    assert_eq!(eval(&mut rt, "dsp.crossCtx"), "InvalidAccessError");
+    assert_eq!(eval(&mut rt, "dsp.rampFilter"), "true|true");
+    assert_eq!(eval(&mut rt, "dsp.disconnectedSilence"), "true");
+    assert_eq!(
+        eval(&mut rt, "dsp.unsupportedNode"),
+        "true,NotSupportedError,9,false"
+    );
+    assert_eq!(eval(&mut rt, "dsp.gcGraphAlive"), "true");
 }
 
 #[test]

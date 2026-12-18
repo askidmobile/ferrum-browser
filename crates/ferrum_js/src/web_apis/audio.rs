@@ -1,16 +1,24 @@
 //! W3C Web Audio API (`BaseAudioContext`, `AudioContext`, `OfflineAudioContext`,
-//! `AudioBuffer` with genuine `Float32Array` channels, and `OfflineAudioCompletionEvent`).
+//! `AudioBuffer` with genuine `Float32Array` channels, `OfflineAudioCompletionEvent`,
+//! and real pure-Rust DSP offline graph rendering).
+mod dsp;
+
 use super::{idl, native_getter_enum, throw_dom_exception};
 use crate::value::{
     BufferView, JsVal, ObjId, ObjectKind, PropSlot, PromiseState, TypedKind, integer_bits,
 };
 use crate::vm::JsRuntime;
-use std::collections::{HashMap, VecDeque};
+use dsp::{
+    BufferSnapshot, FilterType, GraphNode, GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES,
+    ParamEvent, ParamSnapshot, Waveform, eval_param_events, render_graph,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_AUDIO_CHANNELS: u32 = 32;
 const MIN_SAMPLE_RATE: f64 = 3_000.0;
 const MAX_SAMPLE_RATE: f64 = 768_000.0;
 const MAX_AUDIO_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PARAM_EVENTS: usize = 16_384;
 
 pub(crate) struct AudioBufferData {
     channels: Vec<ObjId>,
@@ -32,6 +40,87 @@ pub(crate) struct ContextData {
     offline: Option<OfflineData>,
 }
 
+struct AudioParamData {
+    ctx: ObjId,
+    default_value: f64,
+    events: Vec<ParamEvent>,
+    inputs: Vec<ObjId>,
+}
+
+enum NodeKind {
+    Destination,
+    Oscillator {
+        frequency: ObjId,
+        detune: ObjId,
+        start_time: Option<f64>,
+        stop_time: Option<f64>,
+    },
+    BufferSource {
+        playback_rate: ObjId,
+        detune: ObjId,
+        start_time: Option<f64>,
+        start_offset: f64,
+        start_duration: Option<f64>,
+        stop_time: Option<f64>,
+    },
+    Gain {
+        gain: ObjId,
+    },
+    BiquadFilter {
+        frequency: ObjId,
+        detune: ObjId,
+        q: ObjId,
+        gain: ObjId,
+    },
+    DynamicsCompressor {
+        threshold: ObjId,
+        knee: ObjId,
+        ratio: ObjId,
+        attack: ObjId,
+        release: ObjId,
+    },
+    Analyser,
+    Unsupported,
+}
+
+struct AudioNodeData {
+    ctx: ObjId,
+    kind: NodeKind,
+    outputs: Vec<ObjId>,
+    param_outputs: Vec<ObjId>,
+    inputs: Vec<ObjId>,
+}
+
+impl AudioNodeData {
+    fn param_ids(&self) -> Vec<ObjId> {
+        match self.kind {
+            NodeKind::Oscillator {
+                frequency, detune, ..
+            } => vec![frequency, detune],
+            NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                ..
+            } => vec![playback_rate, detune],
+            NodeKind::Gain { gain } => vec![gain],
+            NodeKind::BiquadFilter {
+                frequency,
+                detune,
+                q,
+                gain,
+            } => vec![frequency, detune, q, gain],
+            NodeKind::DynamicsCompressor {
+                threshold,
+                knee,
+                ratio,
+                attack,
+                release,
+            } => vec![threshold, knee, ratio, attack, release],
+            NodeKind::Destination | NodeKind::Analyser | NodeKind::Unsupported => Vec::new(),
+        }
+    }
+}
+
 struct PendingRender {
     ctx: ObjId,
     buffer: ObjId,
@@ -42,6 +131,8 @@ struct PendingRender {
 pub(crate) struct State {
     buffers: HashMap<ObjId, AudioBufferData>,
     contexts: HashMap<ObjId, ContextData>,
+    nodes: HashMap<ObjId, AudioNodeData>,
+    params: HashMap<ObjId, AudioParamData>,
     pending_renders: VecDeque<PendingRender>,
 }
 
@@ -55,7 +146,12 @@ impl State {
     }
 
     pub(crate) fn owners(&self) -> impl Iterator<Item = ObjId> + '_ {
-        self.buffers.keys().copied().chain(self.contexts.keys().copied())
+        self.buffers
+            .keys()
+            .copied()
+            .chain(self.contexts.keys().copied())
+            .chain(self.nodes.keys().copied())
+            .chain(self.params.keys().copied())
     }
 
     pub(crate) fn edges(&self, id: ObjId) -> Vec<ObjId> {
@@ -66,12 +162,34 @@ impl State {
         if let Some(ctx) = self.contexts.get(&id) {
             out.push(ctx.destination);
         }
+        if let Some(node) = self.nodes.get(&id) {
+            out.push(node.ctx);
+            out.extend_from_slice(&node.outputs);
+            out.extend_from_slice(&node.param_outputs);
+            out.extend_from_slice(&node.inputs);
+            out.extend(node.param_ids());
+        }
+        if let Some(param) = self.params.get(&id) {
+            out.push(param.ctx);
+            out.extend_from_slice(&param.inputs);
+        }
         out
     }
 
     pub(crate) fn sweep(&mut self, marked: &[bool]) {
-        self.buffers.retain(|id, _| marked.get(id.0) == Some(&true));
-        self.contexts.retain(|id, _| marked.get(id.0) == Some(&true));
+        let is_live = |id: &ObjId| marked.get(id.0) == Some(&true);
+        self.buffers.retain(|id, _| is_live(id));
+        self.contexts.retain(|id, _| is_live(id));
+        self.nodes.retain(|id, _| is_live(id));
+        for node in self.nodes.values_mut() {
+            node.outputs.retain(is_live);
+            node.param_outputs.retain(is_live);
+            node.inputs.retain(is_live);
+        }
+        self.params.retain(|id, _| is_live(id));
+        for param in self.params.values_mut() {
+            param.inputs.retain(is_live);
+        }
     }
 }
 
@@ -133,6 +251,7 @@ fn alloc_audio_buffer(
     channels: u32,
     length: u32,
     sample_rate: f32,
+    rendered: Option<&[Vec<f32>]>,
 ) -> ObjId {
     let buf = match target {
         Some(id) => id,
@@ -148,12 +267,18 @@ fn alloc_audio_buffer(
         .unwrap_or(rt.typed_array_proto);
     let byte_len = (length as usize) * 4;
     let mut channel_arrays = Vec::with_capacity(channels as usize);
-    for _ in 0..channels {
+    for ch_idx in 0..(channels as usize) {
+        let mut bytes = vec![0u8; byte_len];
+        if let Some(samples) = rendered.and_then(|all| all.get(ch_idx)) {
+            for (slot, &sample) in bytes.chunks_exact_mut(4).zip(samples.iter()) {
+                slot.copy_from_slice(&sample.to_le_bytes());
+            }
+        }
         let ta = rt.alloc_obj(
             Some(f32_proto),
             ObjectKind::TypedArray {
                 kind: TypedKind::Float32,
-                view: BufferView::fixed(vec![0u8; byte_len]),
+                view: BufferView::fixed(bytes),
             },
         );
         channel_arrays.push(ta);
@@ -207,6 +332,24 @@ fn require_offline_context(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, Js
             .contexts
             .get(id)
             .is_some_and(|c| c.offline.is_some())
+    {
+        return Ok(*id);
+    }
+    Err(rt.throw_str("TypeError: Illegal invocation"))
+}
+
+fn require_node(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = this
+        && rt.web_audio.nodes.contains_key(id)
+    {
+        return Ok(*id);
+    }
+    Err(rt.throw_str("TypeError: Illegal invocation"))
+}
+
+fn require_param(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
+    if let JsVal::Object(id) = this
+        && rt.web_audio.params.contains_key(id)
     {
         return Ok(*id);
     }
@@ -270,27 +413,150 @@ fn copy_channel(
     Ok(JsVal::Undefined)
 }
 
-fn make_audio_param(rt: &mut JsRuntime, value: f64) -> ObjId {
-    let param = rt.alloc_plain_obj();
+fn read_finite_arg(rt: &mut JsRuntime, args: &[JsVal], idx: usize, name: &str) -> Result<f64, JsVal> {
+    let Some(val) = args.get(idx) else {
+        return Err(rt.throw_str(format!("TypeError: Missing required argument '{name}'")));
+    };
+    let n = rt.number_checked(val)?;
+    if !n.is_finite() {
+        return Err(rt.throw_str(format!("TypeError: Non-finite '{name}'")));
+    }
+    Ok(n)
+}
+
+fn read_non_negative_time(rt: &mut JsRuntime, args: &[JsVal], idx: usize, name: &str) -> Result<f64, JsVal> {
+    let n = read_finite_arg(rt, args, idx, name)?;
+    if n < 0.0 {
+        return Err(rt.throw_str(format!("RangeError: '{name}' must be non-negative")));
+    }
+    Ok(n)
+}
+
+fn insert_param_event(rt: &mut JsRuntime, param_id: ObjId, ev: ParamEvent) -> Result<(), JsVal> {
+    let events = &mut rt.web_audio.params.get_mut(&param_id).unwrap().events;
+    if events.len() >= MAX_PARAM_EVENTS {
+        return Err(rt.throw_str("RangeError: AudioParam automation event limit exceeded"));
+    }
+    let t = ev.time();
+    let pos = events.partition_point(|existing| existing.time() <= t);
+    events.insert(pos, ev);
+    Ok(())
+}
+
+fn param_base_value(rt: &JsRuntime, param_id: ObjId) -> f64 {
+    let default_val = rt
+        .web_audio
+        .params
+        .get(&param_id)
+        .map_or(0.0, |p| p.default_value);
+    rt.heap[param_id.0]
+        .props
+        .get("value")
+        .map(|slot| slot.value.to_number())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default_val)
+}
+
+fn make_audio_param(rt: &mut JsRuntime, ctx_id: ObjId, value: f64, min: f64, max: f64) -> ObjId {
+    let proto = rt.dom_interfaces.get("AudioParam").copied();
+    let param = rt.alloc_obj(proto, ObjectKind::Ordinary);
     rt.set_prop_raw(param, "value", JsVal::Number(value));
     rt.set_prop_raw(param, "defaultValue", JsVal::Number(value));
-    rt.set_prop_raw(param, "minValue", JsVal::Number(-3.4028235e38));
-    rt.set_prop_raw(param, "maxValue", JsVal::Number(3.4028235e38));
-    for name in [
-        "setValueAtTime",
-        "linearRampToValueAtTime",
-        "exponentialRampToValueAtTime",
-        "setTargetAtTime",
-        "setValueCurveAtTime",
-        "cancelScheduledValues",
-        "cancelAndHoldAtTime",
-    ] {
-        rt.set_native_method(param, name, |_, this, _| Ok(this));
-    }
+    rt.set_prop_raw(param, "minValue", JsVal::Number(min));
+    rt.set_prop_raw(param, "maxValue", JsVal::Number(max));
+    rt.web_audio.params.insert(
+        param,
+        AudioParamData {
+            ctx: ctx_id,
+            default_value: value,
+            events: Vec::new(),
+            inputs: Vec::new(),
+        },
+    );
     param
 }
 
-fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, iface: &str) -> ObjId {
+fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
+    let (iface, kind, num_inputs, num_outputs) = match method {
+        "createGain" => {
+            let gain = make_audio_param(rt, ctx_id, 1.0, -3.4028235e38, 3.4028235e38);
+            ("GainNode", NodeKind::Gain { gain }, 1.0, 1.0)
+        }
+        "createAnalyser" => ("AnalyserNode", NodeKind::Analyser, 1.0, 1.0),
+        "createBufferSource" => {
+            let playback_rate = make_audio_param(rt, ctx_id, 1.0, -3.4028235e38, 3.4028235e38);
+            let detune = make_audio_param(rt, ctx_id, 0.0, -3.4028235e38, 3.4028235e38);
+            (
+                "AudioBufferSourceNode",
+                NodeKind::BufferSource {
+                    playback_rate,
+                    detune,
+                    start_time: None,
+                    start_offset: 0.0,
+                    start_duration: None,
+                    stop_time: None,
+                },
+                0.0,
+                1.0,
+            )
+        }
+        "createOscillator" => {
+            let frequency = make_audio_param(rt, ctx_id, 440.0, -24000.0, 24000.0);
+            let detune = make_audio_param(rt, ctx_id, 0.0, -153600.0, 153600.0);
+            (
+                "OscillatorNode",
+                NodeKind::Oscillator {
+                    frequency,
+                    detune,
+                    start_time: None,
+                    stop_time: None,
+                },
+                0.0,
+                1.0,
+            )
+        }
+        "createBiquadFilter" => {
+            let frequency = make_audio_param(rt, ctx_id, 350.0, 0.0, 24000.0);
+            let detune = make_audio_param(rt, ctx_id, 0.0, -153600.0, 153600.0);
+            let q = make_audio_param(rt, ctx_id, 1.0, -3.4028235e38, 3.4028235e38);
+            let gain = make_audio_param(rt, ctx_id, 0.0, -40.0, 40.0);
+            (
+                "BiquadFilterNode",
+                NodeKind::BiquadFilter {
+                    frequency,
+                    detune,
+                    q,
+                    gain,
+                },
+                1.0,
+                1.0,
+            )
+        }
+        "createDynamicsCompressor" => {
+            let threshold = make_audio_param(rt, ctx_id, -24.0, -100.0, 0.0);
+            let knee = make_audio_param(rt, ctx_id, 30.0, 0.0, 40.0);
+            let ratio = make_audio_param(rt, ctx_id, 12.0, 1.0, 20.0);
+            let attack = make_audio_param(rt, ctx_id, 0.003, 0.0, 1.0);
+            let release = make_audio_param(rt, ctx_id, 0.25, 0.0, 1.0);
+            (
+                "DynamicsCompressorNode",
+                NodeKind::DynamicsCompressor {
+                    threshold,
+                    knee,
+                    ratio,
+                    attack,
+                    release,
+                },
+                1.0,
+                1.0,
+            )
+        }
+        "createMediaStreamSource" | "createMediaElementSource" => {
+            ("AudioNode", NodeKind::Unsupported, 0.0, 1.0)
+        }
+        _ => ("AudioNode", NodeKind::Unsupported, 1.0, 1.0),
+    };
+
     let proto = rt
         .dom_interfaces
         .get(iface)
@@ -298,41 +564,82 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, iface: &str) -> ObjId {
         .copied();
     let node = rt.alloc_obj(proto, ObjectKind::Ordinary);
     rt.set_prop_raw(node, "context", JsVal::Object(ctx_id));
-    let gain = make_audio_param(rt, 1.0);
-    let frequency = make_audio_param(rt, 440.0);
-    let detune = make_audio_param(rt, 0.0);
-    let playback_rate = make_audio_param(rt, 1.0);
-    let q = make_audio_param(rt, 1.0);
-    let threshold = make_audio_param(rt, -24.0);
-    let knee = make_audio_param(rt, 30.0);
-    let ratio = make_audio_param(rt, 12.0);
-    let attack = make_audio_param(rt, 0.003);
-    let release = make_audio_param(rt, 0.25);
-    rt.set_prop_raw(node, "gain", JsVal::Object(gain));
-    rt.set_prop_raw(node, "frequency", JsVal::Object(frequency));
-    rt.set_prop_raw(node, "detune", JsVal::Object(detune));
-    rt.set_prop_raw(node, "playbackRate", JsVal::Object(playback_rate));
-    rt.set_prop_raw(node, "Q", JsVal::Object(q));
-    rt.set_prop_raw(node, "threshold", JsVal::Object(threshold));
-    rt.set_prop_raw(node, "knee", JsVal::Object(knee));
-    rt.set_prop_raw(node, "ratio", JsVal::Object(ratio));
-    rt.set_prop_raw(node, "attack", JsVal::Object(attack));
-    rt.set_prop_raw(node, "release", JsVal::Object(release));
-    rt.set_prop_raw(node, "reduction", JsVal::Number(0.0));
-    rt.set_prop_raw(node, "type", JsVal::str("sine"));
-    rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
-    rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
     rt.set_prop_raw(node, "channelCount", JsVal::Number(2.0));
-    rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(1.0));
-    rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(1.0));
-    rt.set_prop_raw(node, "buffer", JsVal::Null);
-    rt.set_prop_raw(node, "onended", JsVal::Null);
-    rt.set_native_method(node, "start", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(node, "stop", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(node, "getFloatTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(node, "getFloatFrequencyData", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(num_inputs));
+    rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(num_outputs));
+
+    match kind {
+        NodeKind::Gain { gain } => {
+            rt.set_prop_raw(node, "gain", JsVal::Object(gain));
+        }
+        NodeKind::Analyser => {
+            rt.set_prop_raw(node, "fftSize", JsVal::Number(2048.0));
+            rt.set_prop_raw(node, "frequencyBinCount", JsVal::Number(1024.0));
+            rt.set_native_method(node, "getByteTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getByteFrequencyData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getFloatTimeDomainData", |_, _, _| Ok(JsVal::Undefined));
+            rt.set_native_method(node, "getFloatFrequencyData", |_, _, _| Ok(JsVal::Undefined));
+        }
+        NodeKind::BufferSource {
+            playback_rate,
+            detune,
+            ..
+        } => {
+            rt.set_prop_raw(node, "buffer", JsVal::Null);
+            rt.set_prop_raw(node, "loop", JsVal::Bool(false));
+            rt.set_prop_raw(node, "loopStart", JsVal::Number(0.0));
+            rt.set_prop_raw(node, "loopEnd", JsVal::Number(0.0));
+            rt.set_prop_raw(node, "playbackRate", JsVal::Object(playback_rate));
+            rt.set_prop_raw(node, "detune", JsVal::Object(detune));
+            rt.set_prop_raw(node, "onended", JsVal::Null);
+        }
+        NodeKind::Oscillator {
+            frequency, detune, ..
+        } => {
+            rt.set_prop_raw(node, "type", JsVal::str("sine"));
+            rt.set_prop_raw(node, "frequency", JsVal::Object(frequency));
+            rt.set_prop_raw(node, "detune", JsVal::Object(detune));
+            rt.set_prop_raw(node, "onended", JsVal::Null);
+        }
+        NodeKind::BiquadFilter {
+            frequency,
+            detune,
+            q,
+            gain,
+        } => {
+            rt.set_prop_raw(node, "type", JsVal::str("lowpass"));
+            rt.set_prop_raw(node, "frequency", JsVal::Object(frequency));
+            rt.set_prop_raw(node, "detune", JsVal::Object(detune));
+            rt.set_prop_raw(node, "Q", JsVal::Object(q));
+            rt.set_prop_raw(node, "gain", JsVal::Object(gain));
+        }
+        NodeKind::DynamicsCompressor {
+            threshold,
+            knee,
+            ratio,
+            attack,
+            release,
+        } => {
+            rt.set_prop_raw(node, "threshold", JsVal::Object(threshold));
+            rt.set_prop_raw(node, "knee", JsVal::Object(knee));
+            rt.set_prop_raw(node, "ratio", JsVal::Object(ratio));
+            rt.set_prop_raw(node, "attack", JsVal::Object(attack));
+            rt.set_prop_raw(node, "release", JsVal::Object(release));
+            rt.set_prop_raw(node, "reduction", JsVal::Number(0.0));
+        }
+        NodeKind::Destination | NodeKind::Unsupported => {}
+    }
+
+    rt.web_audio.nodes.insert(
+        node,
+        AudioNodeData {
+            ctx: ctx_id,
+            kind,
+            outputs: Vec::new(),
+            param_outputs: Vec::new(),
+            inputs: Vec::new(),
+        },
+    );
     node
 }
 
@@ -348,7 +655,284 @@ fn make_destination(rt: &mut JsRuntime, ctx_id: ObjId, max_channels: u32) -> Obj
     rt.set_prop_raw(dest, "channelCount", JsVal::Number(max_channels as f64));
     rt.set_prop_raw(dest, "numberOfInputs", JsVal::Number(1.0));
     rt.set_prop_raw(dest, "numberOfOutputs", JsVal::Number(0.0));
+    rt.web_audio.nodes.insert(
+        dest,
+        AudioNodeData {
+            ctx: ctx_id,
+            kind: NodeKind::Destination,
+            outputs: Vec::new(),
+            param_outputs: Vec::new(),
+            inputs: Vec::new(),
+        },
+    );
     dest
+}
+
+fn snapshot_param(rt: &JsRuntime, param_id: ObjId) -> ParamSnapshot {
+    let base_value = param_base_value(rt, param_id);
+    if let Some(p) = rt.web_audio.params.get(&param_id) {
+        ParamSnapshot {
+            base_value,
+            events: p.events.clone(),
+            mod_inputs: p.inputs.clone(),
+        }
+    } else {
+        ParamSnapshot {
+            base_value,
+            events: Vec::new(),
+            mod_inputs: Vec::new(),
+        }
+    }
+}
+
+fn snapshot_buffer(rt: &JsRuntime, buf_id: ObjId) -> Option<BufferSnapshot> {
+    let data = rt.web_audio.buffers.get(&buf_id)?;
+    let mut channels = Vec::with_capacity(data.channels.len());
+    for &ta_id in &data.channels {
+        let (_, storage, offset, len) = rt.typed_info(ta_id)?;
+        let bytes = storage.copy(offset..offset + len * 4);
+        let mut samples = Vec::with_capacity(len);
+        for chunk in bytes.chunks_exact(4) {
+            samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        channels.push(samples);
+    }
+    Some(BufferSnapshot {
+        channels,
+        sample_rate: f64::from(data.sample_rate),
+    })
+}
+
+fn read_prop_string(rt: &JsRuntime, id: ObjId, key: &str, default: &str) -> String {
+    match rt.heap[id.0].props.get(key).map(|s| &s.value) {
+        Some(JsVal::Str(s)) => s.to_string(),
+        _ => default.to_owned(),
+    }
+}
+
+fn read_prop_f64(rt: &JsRuntime, id: ObjId, key: &str, default: f64) -> f64 {
+    rt.heap[id.0]
+        .props
+        .get(key)
+        .map(|s| s.value.to_number())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+fn read_prop_bool(rt: &JsRuntime, id: ObjId, key: &str) -> bool {
+    rt.heap[id.0]
+        .props
+        .get(key)
+        .is_some_and(|s| s.value.to_bool())
+}
+
+fn build_and_render_offline_graph(
+    rt: &mut JsRuntime,
+    destination: ObjId,
+    channels: u32,
+    length: u32,
+    sample_rate: f32,
+) -> Result<Vec<Vec<f32>>, JsVal> {
+    // Discover all upstream nodes reachable from `destination` (including AudioParam modulators).
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(destination);
+    queue.push_back(destination);
+
+    let mut graph: HashMap<ObjId, GraphNode> = HashMap::new();
+    while let Some(node_id) = queue.pop_front() {
+        if graph.len() >= MAX_RENDER_NODES {
+            return Err(rt.throw_str(
+                "RangeError: OfflineAudioContext graph exceeds maximum supported node count",
+            ));
+        }
+        let Some(node) = rt.web_audio.nodes.get(&node_id) else {
+            continue;
+        };
+        let inputs = node.inputs.clone();
+        let kind = match node.kind {
+            NodeKind::Destination => GraphNodeKind::Destination,
+            NodeKind::Oscillator {
+                frequency,
+                detune,
+                start_time,
+                stop_time,
+            } => {
+                let wf_str = read_prop_string(rt, node_id, "type", "sine");
+                let waveform = match wf_str.as_str() {
+                    "sine" => Waveform::Sine,
+                    "square" => Waveform::Square,
+                    "sawtooth" => Waveform::Sawtooth,
+                    "triangle" => Waveform::Triangle,
+                    _ => return Err(throw_dom_exception(rt, 9, "NotSupportedError")),
+                };
+                GraphNodeKind::Oscillator {
+                    waveform,
+                    start_time,
+                    stop_time,
+                    frequency: snapshot_param(rt, frequency),
+                    detune: snapshot_param(rt, detune),
+                }
+            }
+            NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                start_time,
+                start_offset,
+                start_duration,
+                stop_time,
+            } => {
+                let buffer = match rt.heap[node_id.0].props.get("buffer").map(|s| &s.value) {
+                    Some(JsVal::Object(buf_id)) => snapshot_buffer(rt, *buf_id),
+                    _ => None,
+                };
+                GraphNodeKind::BufferSource {
+                    buffer,
+                    loop_playback: read_prop_bool(rt, node_id, "loop"),
+                    loop_start: read_prop_f64(rt, node_id, "loopStart", 0.0),
+                    loop_end: read_prop_f64(rt, node_id, "loopEnd", 0.0),
+                    start_time,
+                    start_offset,
+                    start_duration,
+                    stop_time,
+                    playback_rate: snapshot_param(rt, playback_rate),
+                    detune: snapshot_param(rt, detune),
+                }
+            }
+            NodeKind::Gain { gain } => GraphNodeKind::Gain {
+                gain: snapshot_param(rt, gain),
+            },
+            NodeKind::BiquadFilter {
+                frequency,
+                detune,
+                q,
+                gain,
+            } => {
+                let ty_str = read_prop_string(rt, node_id, "type", "lowpass");
+                let filter_type = match ty_str.as_str() {
+                    "lowpass" => FilterType::Lowpass,
+                    "highpass" => FilterType::Highpass,
+                    "bandpass" => FilterType::Bandpass,
+                    "lowshelf" => FilterType::Lowshelf,
+                    "highshelf" => FilterType::Highshelf,
+                    "peaking" => FilterType::Peaking,
+                    "notch" => FilterType::Notch,
+                    "allpass" => FilterType::Allpass,
+                    _ => return Err(throw_dom_exception(rt, 9, "NotSupportedError")),
+                };
+                GraphNodeKind::BiquadFilter {
+                    filter_type,
+                    frequency: snapshot_param(rt, frequency),
+                    detune: snapshot_param(rt, detune),
+                    q: snapshot_param(rt, q),
+                    gain: snapshot_param(rt, gain),
+                }
+            }
+            NodeKind::DynamicsCompressor {
+                threshold,
+                knee,
+                ratio,
+                attack,
+                release,
+            } => GraphNodeKind::DynamicsCompressor {
+                threshold: snapshot_param(rt, threshold),
+                knee: snapshot_param(rt, knee),
+                ratio: snapshot_param(rt, ratio),
+                attack: snapshot_param(rt, attack),
+                release: snapshot_param(rt, release),
+            },
+            NodeKind::Analyser => GraphNodeKind::Analyser,
+            NodeKind::Unsupported => {
+                return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+            }
+        };
+
+        for &dep in &inputs {
+            if visited.insert(dep) {
+                queue.push_back(dep);
+            }
+        }
+        let param_deps: Vec<ObjId> = match &kind {
+            GraphNodeKind::Oscillator {
+                frequency, detune, ..
+            } => frequency
+                .mod_inputs
+                .iter()
+                .chain(&detune.mod_inputs)
+                .copied()
+                .collect(),
+            GraphNodeKind::BufferSource {
+                playback_rate,
+                detune,
+                ..
+            } => playback_rate
+                .mod_inputs
+                .iter()
+                .chain(&detune.mod_inputs)
+                .copied()
+                .collect(),
+            GraphNodeKind::Gain { gain } => gain.mod_inputs.clone(),
+            GraphNodeKind::BiquadFilter {
+                frequency,
+                detune,
+                q,
+                gain,
+                ..
+            } => frequency
+                .mod_inputs
+                .iter()
+                .chain(&detune.mod_inputs)
+                .chain(&q.mod_inputs)
+                .chain(&gain.mod_inputs)
+                .copied()
+                .collect(),
+            GraphNodeKind::DynamicsCompressor {
+                threshold,
+                knee,
+                ratio,
+                attack,
+                release,
+            } => threshold
+                .mod_inputs
+                .iter()
+                .chain(&knee.mod_inputs)
+                .chain(&ratio.mod_inputs)
+                .chain(&attack.mod_inputs)
+                .chain(&release.mod_inputs)
+                .copied()
+                .collect(),
+            GraphNodeKind::Destination | GraphNodeKind::Analyser => Vec::new(),
+        };
+        for dep in param_deps {
+            if visited.insert(dep) {
+                queue.push_back(dep);
+            }
+        }
+
+        graph.insert(node_id, GraphNode { inputs, kind });
+    }
+
+    let work_bytes = (graph.len() as u64)
+        .saturating_mul(u64::from(channels))
+        .saturating_mul(u64::from(length))
+        .saturating_mul(4);
+    if work_bytes > MAX_RENDER_WORK_BYTES {
+        return Err(rt.throw_str(
+            "RangeError: OfflineAudioContext render graph exceeds memory limit",
+        ));
+    }
+
+    let output = render_graph(
+        &graph,
+        destination,
+        channels as usize,
+        length as usize,
+        f64::from(sample_rate),
+    );
+    for (comp_id, reduction) in output.compressor_reductions {
+        rt.set_prop_raw(comp_id, "reduction", JsVal::Number(reduction));
+    }
+    Ok(output.channels)
 }
 
 fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
@@ -385,26 +969,320 @@ pub(super) fn install(rt: &mut JsRuntime) {
     let illegal: crate::value::NativeFn =
         |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor"));
 
+    // `AudioParam`
+    let (_, param_proto) = crate::channels::interface(rt, "AudioParam", illegal, false);
+    rt.set_native_method(param_proto, "setValueAtTime", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let value = read_finite_arg(rt, args, 0, "value")?;
+        let time = read_non_negative_time(rt, args, 1, "startTime")?;
+        insert_param_event(rt, id, ParamEvent::SetValue { time, value })?;
+        Ok(this)
+    });
+    rt.set_native_method(param_proto, "linearRampToValueAtTime", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let value = read_finite_arg(rt, args, 0, "value")?;
+        let end_time = read_non_negative_time(rt, args, 1, "endTime")?;
+        insert_param_event(rt, id, ParamEvent::LinearRamp { end_time, value })?;
+        Ok(this)
+    });
+    rt.set_native_method(
+        param_proto,
+        "exponentialRampToValueAtTime",
+        |rt, this, args| {
+            let id = require_param(rt, &this)?;
+            let value = read_finite_arg(rt, args, 0, "value")?;
+            if value == 0.0 {
+                return Err(rt.throw_str(
+                    "RangeError: exponentialRampToValueAtTime value must be non-zero",
+                ));
+            }
+            let end_time = read_non_negative_time(rt, args, 1, "endTime")?;
+            insert_param_event(rt, id, ParamEvent::ExponentialRamp { end_time, value })?;
+            Ok(this)
+        },
+    );
+    rt.set_native_method(param_proto, "setTargetAtTime", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let target = read_finite_arg(rt, args, 0, "target")?;
+        let start_time = read_non_negative_time(rt, args, 1, "startTime")?;
+        let time_constant = read_non_negative_time(rt, args, 2, "timeConstant")?;
+        insert_param_event(
+            rt,
+            id,
+            ParamEvent::SetTarget {
+                start_time,
+                target,
+                time_constant,
+            },
+        )?;
+        Ok(this)
+    });
+    rt.set_native_method(param_proto, "setValueCurveAtTime", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let Some(seq @ JsVal::Object(_)) = args.first() else {
+            return Err(rt.throw_str("TypeError: Expected sequence of curve values"));
+        };
+        let values = rt.collect_iterated_with(seq, |rt, item| {
+            let n = rt.number_checked(&item)?;
+            if !n.is_finite() {
+                return Err(rt.throw_str("TypeError: Non-finite value in curve"));
+            }
+            Ok(n)
+        })?;
+        if values.len() < 2 {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        let start_time = read_non_negative_time(rt, args, 1, "startTime")?;
+        let duration = read_finite_arg(rt, args, 2, "duration")?;
+        if duration <= 0.0 {
+            return Err(rt.throw_str("RangeError: 'duration' must be positive"));
+        }
+        insert_param_event(
+            rt,
+            id,
+            ParamEvent::SetValueCurve {
+                start_time,
+                duration,
+                values,
+            },
+        )?;
+        Ok(this)
+    });
+    rt.set_native_method(param_proto, "cancelScheduledValues", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let cancel_time = read_non_negative_time(rt, args, 0, "cancelTime")?;
+        rt.web_audio
+            .params
+            .get_mut(&id)
+            .unwrap()
+            .events
+            .retain(|ev| ev.time() < cancel_time);
+        Ok(this)
+    });
+    rt.set_native_method(param_proto, "cancelAndHoldAtTime", |rt, this, args| {
+        let id = require_param(rt, &this)?;
+        let cancel_time = read_non_negative_time(rt, args, 0, "cancelTime")?;
+        let base = param_base_value(rt, id);
+        let held = {
+            let events = &rt.web_audio.params[&id].events;
+            eval_param_events(base, events, cancel_time)
+        };
+        let events = &mut rt.web_audio.params.get_mut(&id).unwrap().events;
+        events.retain(|ev| ev.time() < cancel_time);
+        events.push(ParamEvent::SetValue {
+            time: cancel_time,
+            value: held,
+        });
+        Ok(this)
+    });
+    idl::finish(
+        rt,
+        "AudioParam",
+        None,
+        0,
+        "cancelScheduledValues cancelAndHoldAtTime",
+        "setValueAtTime linearRampToValueAtTime exponentialRampToValueAtTime",
+    );
+
     // `AudioNode` hierarchy (inherits `EventTarget`)
     let (_, node_proto) = crate::channels::interface(rt, "AudioNode", illegal, true);
-    rt.set_native_method(node_proto, "connect", |_, _, args| {
-        Ok(args.first().cloned().unwrap_or(JsVal::Undefined))
+    rt.set_native_method(node_proto, "connect", |rt, this, args| {
+        let src_id = require_node(rt, &this)?;
+        let Some(&JsVal::Object(dst_id)) = args.first() else {
+            return Err(rt.throw_str(
+                "TypeError: Failed to execute 'connect' on 'AudioNode': destination must be an AudioNode or AudioParam.",
+            ));
+        };
+        let src_ctx = rt.web_audio.nodes[&src_id].ctx;
+        if let Some(dst_ctx) = rt.web_audio.nodes.get(&dst_id).map(|n| n.ctx) {
+            if src_ctx != dst_ctx {
+                return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
+            }
+            let src_outputs = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().outputs;
+            if !src_outputs.contains(&dst_id) {
+                src_outputs.push(dst_id);
+            }
+            let dst_inputs = &mut rt.web_audio.nodes.get_mut(&dst_id).unwrap().inputs;
+            if !dst_inputs.contains(&src_id) {
+                dst_inputs.push(src_id);
+            }
+            return Ok(JsVal::Object(dst_id));
+        }
+        if let Some(param_ctx) = rt.web_audio.params.get(&dst_id).map(|p| p.ctx) {
+            if src_ctx != param_ctx {
+                return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
+            }
+            let src_pouts = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().param_outputs;
+            if !src_pouts.contains(&dst_id) {
+                src_pouts.push(dst_id);
+            }
+            let param_inputs = &mut rt.web_audio.params.get_mut(&dst_id).unwrap().inputs;
+            if !param_inputs.contains(&src_id) {
+                param_inputs.push(src_id);
+            }
+            return Ok(JsVal::Undefined);
+        }
+        Err(rt.throw_str(
+            "TypeError: Failed to execute 'connect' on 'AudioNode': destination must be an AudioNode or AudioParam.",
+        ))
     });
-    rt.set_native_method(node_proto, "disconnect", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_native_method(node_proto, "disconnect", |rt, this, args| {
+        let src_id = require_node(rt, &this)?;
+        match args.first() {
+            None | Some(JsVal::Undefined) => {
+                let (outs, pouts) = {
+                    let node = rt.web_audio.nodes.get_mut(&src_id).unwrap();
+                    (
+                        std::mem::take(&mut node.outputs),
+                        std::mem::take(&mut node.param_outputs),
+                    )
+                };
+                for dst in outs {
+                    if let Some(n) = rt.web_audio.nodes.get_mut(&dst) {
+                        n.inputs.retain(|&id| id != src_id);
+                    }
+                }
+                for p in pouts {
+                    if let Some(param) = rt.web_audio.params.get_mut(&p) {
+                        param.inputs.retain(|&id| id != src_id);
+                    }
+                }
+                Ok(JsVal::Undefined)
+            }
+            Some(&JsVal::Object(dst_id)) => {
+                let removed_node = {
+                    let outs = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().outputs;
+                    if let Some(pos) = outs.iter().position(|&id| id == dst_id) {
+                        outs.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed_node {
+                    if let Some(n) = rt.web_audio.nodes.get_mut(&dst_id) {
+                        n.inputs.retain(|&id| id != src_id);
+                    }
+                    return Ok(JsVal::Undefined);
+                }
+                let removed_param = {
+                    let pouts = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().param_outputs;
+                    if let Some(pos) = pouts.iter().position(|&id| id == dst_id) {
+                        pouts.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed_param {
+                    if let Some(param) = rt.web_audio.params.get_mut(&dst_id) {
+                        param.inputs.retain(|&id| id != src_id);
+                    }
+                    return Ok(JsVal::Undefined);
+                }
+                Err(throw_dom_exception(rt, 15, "InvalidAccessError"))
+            }
+            _ => Err(rt.throw_str(
+                "TypeError: Failed to execute 'disconnect' on 'AudioNode': invalid destination.",
+            )),
+        }
+    });
     idl::finish(rt, "AudioNode", Some("EventTarget"), 0, "connect", "");
 
     for sub in [
         "AnalyserNode",
         "GainNode",
-        "AudioBufferSourceNode",
         "AudioDestinationNode",
         "DynamicsCompressorNode",
-        "OscillatorNode",
         "BiquadFilterNode",
     ] {
         let _ = crate::channels::interface(rt, sub, illegal, false);
         idl::finish(rt, sub, Some("AudioNode"), 0, "", "");
     }
+
+    // `OscillatorNode` (inherits `AudioNode`)
+    let (_, osc_proto) = crate::channels::interface(rt, "OscillatorNode", illegal, false);
+    rt.set_native_method(osc_proto, "start", |rt, this, args| {
+        let id = require_node(rt, &this)?;
+        let when = match args.first() {
+            None | Some(JsVal::Undefined) => 0.0,
+            Some(_) => read_non_negative_time(rt, args, 0, "when")?,
+        };
+        let NodeKind::Oscillator { start_time, .. } =
+            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        if start_time.is_some() {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        *start_time = Some(when);
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(osc_proto, "stop", |rt, this, args| {
+        let id = require_node(rt, &this)?;
+        let when = match args.first() {
+            None | Some(JsVal::Undefined) => 0.0,
+            Some(_) => read_non_negative_time(rt, args, 0, "when")?,
+        };
+        let NodeKind::Oscillator { stop_time, .. } =
+            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        *stop_time = Some(when);
+        Ok(JsVal::Undefined)
+    });
+    idl::finish(rt, "OscillatorNode", Some("AudioNode"), 0, "", "");
+
+    // `AudioBufferSourceNode` (inherits `AudioNode`)
+    let (_, src_proto) = crate::channels::interface(rt, "AudioBufferSourceNode", illegal, false);
+    rt.set_native_method(src_proto, "start", |rt, this, args| {
+        let id = require_node(rt, &this)?;
+        let when = match args.first() {
+            None | Some(JsVal::Undefined) => 0.0,
+            Some(_) => read_non_negative_time(rt, args, 0, "when")?,
+        };
+        let offset = match args.get(1) {
+            None | Some(JsVal::Undefined) => 0.0,
+            Some(_) => read_non_negative_time(rt, args, 1, "offset")?,
+        };
+        let duration = match args.get(2) {
+            None | Some(JsVal::Undefined) => None,
+            Some(_) => Some(read_non_negative_time(rt, args, 2, "duration")?),
+        };
+        let NodeKind::BufferSource {
+            start_time,
+            start_offset,
+            start_duration,
+            ..
+        } = &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        if start_time.is_some() {
+            return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+        }
+        *start_time = Some(when);
+        *start_offset = offset;
+        *start_duration = duration;
+        Ok(JsVal::Undefined)
+    });
+    rt.set_native_method(src_proto, "stop", |rt, this, args| {
+        let id = require_node(rt, &this)?;
+        let when = match args.first() {
+            None | Some(JsVal::Undefined) => 0.0,
+            Some(_) => read_non_negative_time(rt, args, 0, "when")?,
+        };
+        let NodeKind::BufferSource { stop_time, .. } =
+            &mut rt.web_audio.nodes.get_mut(&id).unwrap().kind
+        else {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        };
+        *stop_time = Some(when);
+        Ok(JsVal::Undefined)
+    });
+    idl::finish(rt, "AudioBufferSourceNode", Some("AudioNode"), 0, "", "");
 
     for iface in ["MediaStream", "MediaStreamTrack"] {
         let p = rt.alloc_plain_obj();
@@ -440,7 +1318,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let rate_val = rt.get_prop(opts, "sampleRate")?;
             let (channels, length, sample_rate) =
                 validate_audio_params(rt, Some(&ch_val), Some(1), &len_val, &rate_val)?;
-            let buf = alloc_audio_buffer(rt, Some(id), channels, length, sample_rate);
+            let buf = alloc_audio_buffer(rt, Some(id), channels, length, sample_rate, None);
             Ok(JsVal::Object(buf))
         },
         false,
@@ -594,25 +1472,25 @@ pub(super) fn install(rt: &mut JsRuntime) {
     );
 
     macro_rules! node_factory {
-        ($($method:literal => $iface:literal),+ $(,)?) => {
+        ($($method:literal),+ $(,)?) => {
             $(
                 rt.set_native_method(base_proto, $method, |rt, this, _| {
                     let ctx_id = require_context(rt, &this)?;
-                    Ok(JsVal::Object(make_audio_node(rt, ctx_id, $iface)))
+                    Ok(JsVal::Object(make_audio_node(rt, ctx_id, $method)))
                 });
             )+
         };
     }
     node_factory!(
-        "createGain" => "GainNode",
-        "createAnalyser" => "AnalyserNode",
-        "createBufferSource" => "AudioBufferSourceNode",
-        "createMediaStreamSource" => "AudioNode",
-        "createMediaElementSource" => "AudioNode",
-        "createOscillator" => "OscillatorNode",
-        "createBiquadFilter" => "BiquadFilterNode",
-        "createDynamicsCompressor" => "DynamicsCompressorNode",
-        "createScriptProcessor" => "AudioNode",
+        "createGain",
+        "createAnalyser",
+        "createBufferSource",
+        "createMediaStreamSource",
+        "createMediaElementSource",
+        "createOscillator",
+        "createBiquadFilter",
+        "createDynamicsCompressor",
+        "createScriptProcessor",
     );
 
     rt.set_native_method(base_proto, "createBuffer", |rt, this, args| {
@@ -630,6 +1508,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             channels,
             length,
             sample_rate,
+            None,
         )))
     });
 
@@ -638,7 +1517,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         }
-        let buf = alloc_audio_buffer(rt, None, 1, 1, 48_000.0);
+        let buf = alloc_audio_buffer(rt, None, 1, 1, 48_000.0, None);
         if let Some(JsVal::Object(cb)) = args.get(1)
             && rt.is_callable(*cb)
         {
@@ -816,7 +1695,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             let err = rt.throw_str("TypeError: Illegal invocation");
             return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
         };
-        let (channels, length, sample_rate) = {
+        let (destination, channels, length, sample_rate) = {
             let ctx = rt.web_audio.contexts.get_mut(&id).unwrap();
             let off = ctx.offline.as_mut().unwrap();
             if off.rendering_started {
@@ -825,9 +1704,31 @@ pub(super) fn install(rt: &mut JsRuntime) {
             }
             off.rendering_started = true;
             ctx.state = "running";
-            (off.number_of_channels, off.length, ctx.sample_rate)
+            (
+                ctx.destination,
+                off.number_of_channels,
+                off.length,
+                ctx.sample_rate,
+            )
         };
-        let buffer = alloc_audio_buffer(rt, None, channels, length, sample_rate);
+        let rendered_channels =
+            match build_and_render_offline_graph(rt, destination, channels, length, sample_rate) {
+                Ok(ch) => ch,
+                Err(err) => {
+                    if let Some(ctx) = rt.web_audio.contexts.get_mut(&id) {
+                        ctx.state = "closed";
+                    }
+                    return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+                }
+            };
+        let buffer = alloc_audio_buffer(
+            rt,
+            None,
+            channels,
+            length,
+            sample_rate,
+            Some(&rendered_channels),
+        );
         let promise = rt.create_promise(PromiseState::Pending);
         rt.web_audio.pending_renders.push_back(PendingRender {
             ctx: id,
