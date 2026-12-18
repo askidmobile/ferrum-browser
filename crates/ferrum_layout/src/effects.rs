@@ -7,7 +7,10 @@ use crate::{
 };
 use ferrum_css::effects::{Effect, Filters};
 use ferrum_css::matrix::Affine;
-use ferrum_render::{ClipRect, Painter, canvas::RoundedClip};
+use ferrum_render::{
+    ClipRect, Painter,
+    canvas::{ClipShape, RoundedClip},
+};
 mod filter;
 mod surface;
 
@@ -22,7 +25,7 @@ struct Layer {
     dest: ClipRect,
     parent: Painter,
     inverse: Affine,
-    curves: Vec<RoundedClip>,
+    curves: Vec<ClipShape>,
     vp: Rect,
     opacity: f32,
     absolute_opacity: f32,
@@ -233,15 +236,28 @@ impl Layers {
             while let Some(index) = ancestor {
                 let parent = placed.get(index);
                 let (r, radii) = parent.overflow_curve();
-                curves.push(RoundedClip::new(
+                curves.push(ClipShape::Rounded(RoundedClip::new(
                     vp.x + r.x * z,
                     vp.y + r.y * z,
                     r.width * z,
                     r.height * z,
                     radii.map(|v| v * z),
-                ));
+                )));
                 ancestor = parent.curved_parent;
             }
+        }
+        if transformed || p.shape_parent.is_some() {
+            let mut shape_anc = p.shape_parent;
+            while let Some(index) = shape_anc {
+                let parent = placed.get(index);
+                if let Some((_, shape)) = parent.clip_path_shape() {
+                    curves.push(shape.mapped(vp.x, vp.y, z));
+                }
+                shape_anc = parent.shape_parent;
+            }
+        }
+        if !transformed && let Some((_, shape)) = p.clip_path_shape() {
+            curves.push(shape.mapped(vp.x, vp.y, z));
         }
         inverse.e -= area.x0 as f32;
         inverse.f -= area.y0 as f32;

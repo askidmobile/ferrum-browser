@@ -884,16 +884,29 @@ pub fn sample(
     }
     let mut result = Vec::with_capacity(tracks.len());
     for (name, track) in tracks {
-        let Some(base) = Value::read(name, style) else {
-            continue;
-        };
         let index = track.partition_point(|(o, _, _)| *o <= progress);
+        let needs_start = index == 0;
+        let needs_end = index == track.len() && track[index - 1].0 < 1.0;
+        let base = if needs_start || needs_end {
+            match Value::read(name, style) {
+                Some(v) => Some(v),
+                None => continue,
+            }
+        } else {
+            None
+        };
         let (start, a, easing) = if index > 0 {
             track[index - 1].clone()
         } else {
-            (0., base.clone(), "linear")
+            (0., base.clone().unwrap(), "linear")
         };
-        let (end, b, _) = track.get(index).cloned().unwrap_or((1., base, "linear"));
+        let (end, b, _) = if let Some(next) = track.get(index) {
+            next.clone()
+        } else if let Some(base) = base {
+            (1., base, "linear")
+        } else {
+            (start, a.clone(), "linear")
+        };
         let ratio = if end <= start {
             0.
         } else {
@@ -1087,6 +1100,33 @@ impl List {
         }
         out
     }
+    fn resolved_field_values(&self, field: &str) -> Option<Vec<String>> {
+        if let Some(raw_items) = self.fields.get(field)
+            && !raw_items.is_empty()
+        {
+            return Some(raw_items.clone());
+        }
+        if !self.base.is_empty() {
+            let values: Vec<String> = self
+                .base
+                .iter()
+                .map(|spec| match field {
+                    "-name" => spec.name.clone(),
+                    "-property" => spec.name.to_ascii_lowercase(),
+                    "-duration" => format_seconds(spec.timing.duration),
+                    "-delay" => format_seconds(spec.timing.delay),
+                    "-timing-function" => spec.timing.easing.to_ascii_lowercase(),
+                    "-iteration-count" => format_iterations(spec.timing.iterations),
+                    "-direction" => spec.timing.direction.clone(),
+                    "-fill-mode" => spec.timing.fill.clone(),
+                    "-play-state" => if spec.paused { "paused" } else { "running" }.into(),
+                    _ => String::new(),
+                })
+                .collect();
+            return Some(values);
+        }
+        None
+    }
     fn serialize_field(&self, field: &str, transition: bool) -> Option<String> {
         if let Some(raw_items) = self.fields.get(field)
             && !raw_items.is_empty()
@@ -1230,12 +1270,8 @@ impl Declarations {
                     dst.base.clear();
                     dst.fields.clear();
                 }
-            } else if let Some(s) = src {
-                if let Some(vals) = s.fields.get(field) {
-                    dst.fields.insert(field.into(), vals.clone());
-                } else {
-                    dst.fields.remove(field);
-                }
+            } else if let Some(vals) = src.and_then(|s| s.resolved_field_values(field)) {
+                dst.fields.insert(field.into(), vals);
             } else {
                 dst.fields.remove(field);
                 if !dst.base.is_empty() {
@@ -1560,5 +1596,98 @@ mod tests {
                 BgPos::Ratio(1.0),
             ]
         );
+    }
+
+    #[test]
+    fn inherited_motion_longhands_copy_from_parent_shorthand() {
+        let mut parent = Declarations::default();
+        parent.set("animation", "pulse 2s ease-in 100ms infinite alternate both paused");
+        parent.set("transition", "opacity 400ms linear 50ms, transform 600ms ease-out");
+
+        let mut child = Declarations::default();
+        child.set("animation", "spin 1s linear");
+        child.reset_property("animation-duration", Some(&parent));
+        child.reset_property("animation-timing-function", Some(&parent));
+        child.reset_property("animation-delay", Some(&parent));
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "animation-duration").as_deref(),
+            Some("2s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "animation-timing-function").as_deref(),
+            Some("ease-in")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "animation-delay").as_deref(),
+            Some("0.1s")
+        );
+        assert_eq!(child.animations()[0].timing.duration, 2000.0);
+
+        child.set("transition", "color 1s ease");
+        child.reset_property("transition-duration", Some(&parent));
+        child.reset_property("transition-delay", Some(&parent));
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "transition-duration").as_deref(),
+            Some("0.4s, 0.6s")
+        );
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "transition-delay").as_deref(),
+            Some("0.05s, 0s")
+        );
+
+        // Inheriting from an empty parent resets child shorthand-derived longhand to CSS initial.
+        let empty_parent = Declarations::default();
+        child.reset_property("animation-duration", Some(&empty_parent));
+        assert_eq!(
+            Declarations::computed_property(Some(&child), "animation-duration").as_deref(),
+            Some("0s")
+        );
+    }
+
+    #[test]
+    fn explicit_paint_keyframes_sample_over_paint_server_base() {
+        let mut st = ComputedStyle::default();
+        st.set_fill_url(Some("url(#g)".into()));
+        st.set_stroke_url(Some("url(#s)".into()));
+        let ctx = UnitContext::default();
+        let frames = vec![
+            Frame {
+                offset: 0.0,
+                easing: "linear".into(),
+                values: vec![
+                    ("fill".into(), "rgb(255, 0, 0)".into()),
+                    ("stroke".into(), "rgb(0, 255, 0)".into()),
+                ],
+            },
+            Frame {
+                offset: 1.0,
+                easing: "linear".into(),
+                values: vec![
+                    ("fill".into(), "rgb(0, 0, 255)".into()),
+                    ("stroke".into(), "rgb(0, 0, 255)".into()),
+                ],
+            },
+        ];
+
+        for (t, exp_fill, exp_stroke) in [
+            (0.0, CssColor::rgb(255, 0, 0), CssColor::rgb(0, 255, 0)),
+            (0.5, CssColor::rgb(128, 0, 128), CssColor::rgb(0, 128, 128)),
+            (1.0, CssColor::rgb(0, 0, 255), CssColor::rgb(0, 0, 255)),
+        ] {
+            let sampled = sample(&frames, t, &st, ctx, Some("linear"));
+            let fill = sampled.iter().find(|(k, _)| k == "fill").map(|(_, v)| v.clone());
+            let stroke = sampled.iter().find(|(k, _)| k == "stroke").map(|(_, v)| v.clone());
+            assert_eq!(fill, Some(Value::Color(exp_fill)), "fill at t={t}");
+            assert_eq!(stroke, Some(Value::Color(exp_stroke)), "stroke at t={t}");
+        }
+
+        // Missing endpoint still skips non-interpolable paint-server base cleanly.
+        let partial = vec![Frame {
+            offset: 1.0,
+            easing: "linear".into(),
+            values: vec![("fill".into(), "rgb(0, 0, 255)".into())],
+        }];
+        let mid = sample(&partial, 0.5, &st, ctx, Some("linear"));
+        assert!(mid.iter().all(|(k, _)| k != "fill"));
     }
 }

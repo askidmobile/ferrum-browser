@@ -41,6 +41,7 @@ pub(crate) struct StaticNode {
     pub has_overflow_hidden: bool,
     pub has_curved_overflow: bool,
     pub has_self_clip: bool,
+    pub has_shape_clip: bool,
     pub is_top_layer: bool,
     pub has_children: bool,
     pub dom_node: Option<NodeId>,
@@ -140,6 +141,16 @@ impl Planner<'_> {
             || style.clip_path.is_some()
             || (style.clip_rect.is_some()
                 && matches!(style.position, Position::Absolute | Position::Fixed));
+        let has_shape_clip = match &style.clip_path {
+            Some(ferrum_css::ClipPath::Circle { .. } | ferrum_css::ClipPath::Polygon(_)) => true,
+            Some(ferrum_css::ClipPath::Inset { round, .. }) => round.iter().any(|r| {
+                !matches!(
+                    r,
+                    ferrum_css::LengthVal::Px(v) | ferrum_css::LengthVal::Percent(v) if *v <= 0.0
+                )
+            }),
+            None => false,
+        };
         let top_layer_order = node
             .dom_node
             .and_then(|id| self.modal_dialogs.iter().position(|&m| m == id));
@@ -220,6 +231,7 @@ impl Planner<'_> {
             has_overflow_hidden,
             has_curved_overflow,
             has_self_clip,
+            has_shape_clip,
             is_top_layer,
             has_children: !node.children.is_empty(),
             dom_node: node.dom_node,
@@ -463,6 +475,8 @@ pub(crate) struct Placement<'a> {
     /// Nearest ancestor with a curved overflow clip. Each link points back
     /// into the same flat placement array, avoiding a per-node allocation.
     pub curved_parent: Option<usize>,
+    /// Nearest ancestor with a non-rectangular `clip-path` shape in this plane.
+    pub shape_parent: Option<usize>,
     /// Local plane -> parent plane, then local plane -> viewport.
     /// Translation has already shifted layout coordinates.
     pub local: Affine,
@@ -531,6 +545,115 @@ impl Placement<'_> {
         (self.client_rect(dims.padding_box()), radii)
     }
 
+    pub fn clip_path_shape(&self) -> Option<(Rect, ferrum_render::canvas::ClipShape)> {
+        let cp = self.node.style.clip_path.as_ref()?;
+        let bb = self.client_rect(self.node.dims.border_box());
+        match cp {
+            ferrum_css::ClipPath::Inset { edges, round } => {
+                let t = edges[0].resolve_or(bb.height, 0.0);
+                let r = edges[1].resolve_or(bb.width, 0.0);
+                let b = edges[2].resolve_or(bb.height, 0.0);
+                let l = edges[3].resolve_or(bb.width, 0.0);
+                let rect = Rect {
+                    x: bb.x + l,
+                    y: bb.y + t,
+                    width: (bb.width - l - r).max(0.0),
+                    height: (bb.height - t - b).max(0.0),
+                };
+                let basis = rect.width.min(rect.height).max(0.0);
+                let radii = [
+                    round[0].resolve_or(basis, 0.0).max(0.0),
+                    round[1].resolve_or(basis, 0.0).max(0.0),
+                    round[2].resolve_or(basis, 0.0).max(0.0),
+                    round[3].resolve_or(basis, 0.0).max(0.0),
+                ];
+                if radii.iter().any(|&v| v > 0.0) {
+                    Some((
+                        rect,
+                        ferrum_render::canvas::ClipShape::Rounded(
+                            ferrum_render::canvas::RoundedClip::new(
+                                rect.x,
+                                rect.y,
+                                rect.width,
+                                rect.height,
+                                radii,
+                            ),
+                        ),
+                    ))
+                } else {
+                    None
+                }
+            }
+            ferrum_css::ClipPath::Circle { radius, cx, cy } => {
+                let cx_px = cx.resolve_or(bb.width, bb.width * 0.5);
+                let cy_px = cy.resolve_or(bb.height, bb.height * 0.5);
+                let r_px = match radius {
+                    ferrum_css::LengthVal::Auto => cx_px
+                        .abs()
+                        .min((bb.width - cx_px).abs())
+                        .min(cy_px.abs())
+                        .min((bb.height - cy_px).abs()),
+                    ferrum_css::LengthVal::None => cx_px
+                        .abs()
+                        .max((bb.width - cx_px).abs())
+                        .max(cy_px.abs())
+                        .max((bb.height - cy_px).abs()),
+                    other => {
+                        let ref_len =
+                            bb.width.hypot(bb.height) * std::f32::consts::FRAC_1_SQRT_2;
+                        other.resolve_or(ref_len, bb.width.min(bb.height) * 0.5)
+                    }
+                }
+                .max(0.0);
+                let abs_cx = bb.x + cx_px;
+                let abs_cy = bb.y + cy_px;
+                let bounds = Rect {
+                    x: abs_cx - r_px,
+                    y: abs_cy - r_px,
+                    width: 2.0 * r_px,
+                    height: 2.0 * r_px,
+                };
+                Some((
+                    bounds,
+                    ferrum_render::canvas::ClipShape::Circle {
+                        cx: abs_cx,
+                        cy: abs_cy,
+                        r: r_px,
+                    },
+                ))
+            }
+            ferrum_css::ClipPath::Polygon(pts) => {
+                if pts.len() < 3 {
+                    return Some((
+                        Rect::default(),
+                        ferrum_render::canvas::ClipShape::Polygon(Vec::new()),
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(pts.len());
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for (px, py) in pts {
+                    let x = bb.x + px.resolve_or(bb.width, 0.0);
+                    let y = bb.y + py.resolve_or(bb.height, 0.0);
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    resolved.push((x, y));
+                }
+                let bounds = Rect {
+                    x: min_x,
+                    y: min_y,
+                    width: (max_x - min_x).max(0.0),
+                    height: (max_y - min_y).max(0.0),
+                };
+                Some((bounds, ferrum_render::canvas::ClipShape::Polygon(resolved)))
+            }
+        }
+    }
+
     pub fn client_rect(&self, mut rect: Rect) -> Rect {
         rect.x -= self.x_scroll;
         rect.y -= self.y_scroll;
@@ -548,6 +671,7 @@ pub(crate) struct PlacedItem {
     pub opacity: f32,
     pub clip: Rect,
     pub curved_parent: Option<usize>,
+    pub shape_parent: Option<usize>,
     pub local: Affine,
     pub world: Affine,
     pub plane_parent: Option<usize>,
@@ -606,6 +730,7 @@ impl<'a> PlacedView<'a> {
             opacity: it.opacity,
             clip: it.clip,
             curved_parent: it.curved_parent,
+            shape_parent: it.shape_parent,
             local: it.local,
             world: it.world,
             x_scroll: it.x_scroll,
@@ -619,6 +744,7 @@ struct View {
     plane_parent: Option<usize>,
     clip: Rect,
     curved_parent: Option<usize>,
+    shape_parent: Option<usize>,
     scrollport: Rect,
     fixed: bool,
     extra_y: f32,
@@ -701,6 +827,7 @@ impl LayoutTree {
                     plane_parent: None,
                     clip: viewport,
                     curved_parent: None,
+                    shape_parent: None,
                     scrollport: viewport,
                     fixed: false,
                     extra_y: 0.,
@@ -735,6 +862,7 @@ impl LayoutTree {
                             v.opacity = sn.opacity;
                             v.clip = viewport;
                             v.curved_parent = None;
+                            v.shape_parent = None;
                             v.extra_y = 0.;
                             v.scroll_x = if v.fixed { 0. } else { x };
                             v.scrollport = viewport;
@@ -759,6 +887,7 @@ impl LayoutTree {
                         view.scroll_x = 0.;
                         view.clip = viewport;
                         view.curved_parent = None;
+                        view.shape_parent = None;
                         view.extra_y = 0.;
                         view.scrollport = viewport;
                     } else if sn.node_is_fixed {
@@ -766,6 +895,7 @@ impl LayoutTree {
                         view.scroll_x = 0.;
                         view.clip = viewport;
                         view.curved_parent = None;
+                        view.shape_parent = None;
                         view.extra_y = 0.;
                         view.scrollport = viewport;
                     }
@@ -963,6 +1093,7 @@ impl LayoutTree {
                         opacity: view.opacity,
                         clip: view.clip,
                         curved_parent: view.curved_parent,
+                        shape_parent: view.shape_parent,
                         x_scroll,
                         y_scroll,
                     };
@@ -979,6 +1110,10 @@ impl LayoutTree {
                             }
                             view.plane_parent = Some(index);
                             view.curved_parent = None;
+                            view.shape_parent = None;
+                        }
+                        if sn.has_shape_clip {
+                            view.shape_parent = Some(index);
                         }
                         if sn.has_overflow_hidden {
                             let style = &nodes[index].style;
@@ -1735,5 +1870,93 @@ mod tests {
             (0x16, 0xa3, 0x4a),
             "accent-color checkbox must paint green"
         );
+    }
+
+    #[test]
+    fn clip_path_circle_polygon_and_rounded_inset_clip_paint_and_hit_testing() {
+        let html = r#"<html><body style="margin:0;background:#ffffff">
+            <div id="circ" style="position:absolute;left:0;top:0;width:100px;height:100px;background:#ff0000;clip-path:circle(50% at 50% 50%)"></div>
+            <div id="poly" style="position:absolute;left:100px;top:0;width:100px;height:100px;background:#0000ff;clip-path:polygon(0 0, 100% 0, 0 100%)"></div>
+            <div id="parent_clip" style="position:absolute;left:0;top:100px;width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
+                <div id="child_fill" style="width:100px;height:100px;background:#00ff00"></div>
+            </div>
+            <div id="inset_round" style="position:absolute;left:100px;top:100px;width:100px;height:100px;background:#ff00ff;clip-path:inset(10px round 30px)"></div>
+        </body></html>"#;
+        let doc = parse_html(html);
+        let styles = compute_styles(
+            &doc,
+            &[parse_stylesheet("")],
+            MediaViewport { width: 200.0, height: 200.0, dark_mode: false, reduced_motion: false },
+            &InteractionState::default(),
+        );
+        let images = HashMap::new();
+        let mut fonts = FontSystem::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 200.0,
+            viewport_h: 200.0,
+        });
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
+        let mut painter = Painter::new(200, 200);
+        let mut svg_cache = HashMap::new();
+        paint_webpage(
+            &mut painter,
+            &mut fonts,
+            PaintWebpageParams {
+                doc: &doc,
+                styles: &styles,
+                layout: &tree,
+                images: &images,
+                frame_surfaces: None,
+                svg_cache: &mut svg_cache,
+                viewport_rect: vp,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                zoom: 1.0,
+                focused_node: None,
+                caret_visible: false,
+                search_matches: &[],
+                active_match_idx: None,
+                selection_rects: &[],
+                inspected_node: None,
+                elem_scroll_y: None,
+            },
+        );
+        let hit_at = |x: f32, y: f32| {
+            hit_test_webpage(&doc, &tree, vp, x, y, 0.0, 0.0, 1.0).map(|h| h.node)
+        };
+        let circ = doc.get_element_by_id("circ").unwrap();
+        let poly = doc.get_element_by_id("poly").unwrap();
+        let parent_clip = doc.get_element_by_id("parent_clip").unwrap();
+        let child_fill = doc.get_element_by_id("child_fill").unwrap();
+        let inset_round = doc.get_element_by_id("inset_round").unwrap();
+
+        // 1. circle(50% at 50% 50%): center (50,50) painted & hit; corner (95,95) excluded.
+        assert_eq!(rgb_at(&painter, 50, 50), (255, 0, 0));
+        assert_eq!(rgb_at(&painter, 95, 95), (255, 255, 255));
+        assert_eq!(hit_at(50.0, 50.0), Some(circ));
+        assert_ne!(hit_at(95.0, 95.0), Some(circ));
+
+        // 2. polygon(0 0, 100% 0, 0 100%): upper-left (120,20) painted & hit; lower-right (180,80) excluded.
+        assert_eq!(rgb_at(&painter, 120, 20), (0, 0, 255));
+        assert_eq!(rgb_at(&painter, 180, 80), (255, 255, 255));
+        assert_eq!(hit_at(120.0, 20.0), Some(poly));
+        assert_ne!(hit_at(180.0, 80.0), Some(poly));
+
+        // 3. Descendant clipped by ancestor circle: center (50,150) green & hits child; corner (95,195) white & misses both.
+        assert_eq!(rgb_at(&painter, 50, 150), (0, 255, 0));
+        assert_eq!(rgb_at(&painter, 95, 195), (255, 255, 255));
+        assert_eq!(hit_at(50.0, 150.0), Some(child_fill));
+        assert_ne!(hit_at(95.0, 195.0), Some(child_fill));
+        assert_ne!(hit_at(95.0, 195.0), Some(parent_clip));
+
+        // 4. inset(10px round 30px): center (150,150) magenta & hits; rounded corner cutout (112,112) white & misses.
+        assert_eq!(rgb_at(&painter, 150, 150), (255, 0, 255));
+        assert_eq!(rgb_at(&painter, 112, 112), (255, 255, 255));
+        assert_eq!(hit_at(150.0, 150.0), Some(inset_round));
+        assert_ne!(hit_at(112.0, 112.0), Some(inset_round));
     }
 }

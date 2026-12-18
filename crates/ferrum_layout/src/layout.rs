@@ -277,6 +277,8 @@ impl LayoutTree {
                 if (node.style.opacity - st.opacity).abs() > 1e-4
                     || node.style.border_radius != st.border_radius
                     || node.style.border_radius_len != st.border_radius_len
+                    || node.style.clip_path != st.clip_path
+                    || node.style.clip_inset != st.clip_inset
                     || node.style.box_shadows.len() != st.box_shadows.len()
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {

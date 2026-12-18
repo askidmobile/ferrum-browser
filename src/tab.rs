@@ -2695,6 +2695,8 @@ impl Tab {
             || old.border_left_color != new.border_left_color
             || old.border_radius != new.border_radius
             || old.border_radius_len != new.border_radius_len
+            || old.clip_path != new.clip_path
+            || old.clip_inset != new.clip_inset
             || old.opacity != new.opacity
             || old.visibility_hidden != new.visibility_hidden
             || old.underline != new.underline
