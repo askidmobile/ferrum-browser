@@ -2664,7 +2664,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         let Some(&buttons_active) = rt.events.pointer_capture.active_pointers.get(&pid) else {
             return Err(throw_dom_exception(rt, 8, "NotFoundError"));
         };
-        if !is_connected_to_main_doc(&rt.doc, nid) {
+        if !crate::realms::is_connected_in_active_doc(rt, nid) {
             return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
         }
         if !buttons_active {
@@ -2698,7 +2698,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             return Ok(JsVal::Bool(false));
         };
         let has = rt.events.pointer_capture.pending.get(&pid) == Some(&nid)
-            && is_connected_to_main_doc(&rt.doc, nid);
+            && crate::realms::is_connected_in_active_doc(rt, nid);
         Ok(JsVal::Bool(has))
     });
     // Standard DOM `Node` type constants on prototype & standard DOM interface constructors
@@ -2961,8 +2961,8 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(doc_obj, "hasFocus", |rt, this, _| {
         let doc_nid = unwrap_dom_node(rt, &this);
-        let active = doc_nid.is_some_and(|n| n == rt.doc.root() || rt.realms.is_connected_doc(n));
-        Ok(JsVal::Bool(rt.page_focused && active))
+        let active = doc_nid.is_some_and(|n| crate::realms::document_has_focus(rt, n));
+        Ok(JsVal::Bool(active))
     });
     rt.set_native_method(doc_obj, "getElementById", selectors::get_by_id);
     rt.set_native_method(doc_obj, "createElement", |rt, this, args| {

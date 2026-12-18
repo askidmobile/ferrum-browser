@@ -1934,24 +1934,37 @@ impl JsRuntime {
             .capture
             .get(&pointer_id)
             .copied()
-            .filter(|&n| crate::web_apis::is_connected_to_main_doc(&self.doc, n))
+            .filter(|&n| crate::realms::is_connected_in_active_doc(self, n))
+    }
+
+    /// Returns `(realm, node)` for an active or pending pointer capture target,
+    /// if the capturing node is connected to the main document or an active child realm.
+    pub fn pointer_capture_realm(&self, pointer_id: i32) -> Option<(u16, NodeId)> {
+        let node = self
+            .events
+            .pointer_capture
+            .capture
+            .get(&pointer_id)
+            .or_else(|| self.events.pointer_capture.pending.get(&pointer_id))
+            .copied()?;
+        let realm = crate::realms::active_realm_for_node(self, node)?;
+        Some((realm, node))
     }
 
     pub fn has_any_pointer_capture(&self, pointer_id: i32) -> bool {
-        let connected = |id: NodeId| crate::web_apis::is_connected_to_main_doc(&self.doc, id);
         self.events
             .pointer_capture
             .capture
             .get(&pointer_id)
             .copied()
-            .is_some_and(connected)
+            .is_some_and(|id| crate::realms::is_connected_in_active_doc(self, id))
             || self
                 .events
                 .pointer_capture
                 .pending
                 .get(&pointer_id)
                 .copied()
-                .is_some_and(connected)
+                .is_some_and(|id| crate::realms::is_connected_in_active_doc(self, id))
     }
 
     /// Runs W3C Pointer Events §10.1 "Process Pending Pointer Capture", firing
@@ -1966,13 +1979,13 @@ impl JsRuntime {
             let active = self.events.pointer_capture.capture.get(&pointer_id).copied();
             let mut pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
             if let Some(p) = pend
-                && !crate::web_apis::is_connected_to_main_doc(&self.doc, p)
+                && !crate::realms::is_connected_in_active_doc(self, p)
             {
                 self.events.pointer_capture.pending.remove(&pointer_id);
                 pend = None;
             }
             let active_connected = active
-                .is_some_and(|a| crate::web_apis::is_connected_to_main_doc(&self.doc, a));
+                .is_some_and(|a| crate::realms::is_connected_in_active_doc(self, a));
             if active == pend && (active.is_none() || active_connected) {
                 break;
             }
@@ -1983,56 +1996,74 @@ impl JsRuntime {
                 {
                     self.events.pointer_capture.pending.remove(&pointer_id);
                 }
-                let lost_target = if active_connected {
-                    Some(old)
+                let owner_doc = self
+                    .doc
+                    .nodes
+                    .get(old.0)
+                    .map_or_else(|| self.doc.root(), |n| n.owner_doc);
+                let lost_realm = if active_connected {
+                    crate::realms::active_realm_for_node(self, old)
+                } else if owner_doc == self.doc.root() {
+                    Some(0)
                 } else {
-                    Some(self.doc.root())
+                    self.realms.active_realm_for_doc(owner_doc)
                 };
-                let (ox, oy) = if active_connected
-                    && let Some((left, top, _, _)) = self.client_box(old)
-                {
-                    (base_init.client_x - left, base_init.client_y - top)
-                } else {
-                    (base_init.offset_x, base_init.offset_y)
-                };
-                crate::dispatch_dom_event(
-                    self,
-                    lost_target,
-                    crate::DomEventInit {
-                        event_type: String::from("lostpointercapture"),
-                        bubbles: true,
-                        cancelable: false,
-                        button: 0,
-                        offset_x: ox,
-                        offset_y: oy,
-                        pointer_id: Some(pointer_id),
-                        ..base_init.clone()
-                    },
-                );
+                if let Some(target_realm) = lost_realm {
+                    let lost_target = if active_connected {
+                        Some(old)
+                    } else {
+                        Some(owner_doc)
+                    };
+                    let (ox, oy) = if active_connected
+                        && let Some((left, top, _, _)) = self.client_box(old)
+                    {
+                        (base_init.client_x - left, base_init.client_y - top)
+                    } else {
+                        (base_init.offset_x, base_init.offset_y)
+                    };
+                    self.with_realm(target_realm, |rt| {
+                        crate::dispatch_dom_event(
+                            rt,
+                            lost_target,
+                            crate::DomEventInit {
+                                event_type: String::from("lostpointercapture"),
+                                bubbles: true,
+                                cancelable: false,
+                                button: 0,
+                                offset_x: ox,
+                                offset_y: oy,
+                                pointer_id: Some(pointer_id),
+                                ..base_init.clone()
+                            },
+                        );
+                    });
+                }
             }
             let next_pend = self.events.pointer_capture.pending.get(&pointer_id).copied();
             if let Some(new_node) = next_pend {
-                if crate::web_apis::is_connected_to_main_doc(&self.doc, new_node) {
+                if let Some(target_realm) = crate::realms::active_realm_for_node(self, new_node) {
                     self.events.pointer_capture.capture.insert(pointer_id, new_node);
                     let (ox, oy) = if let Some((left, top, _, _)) = self.client_box(new_node) {
                         (base_init.client_x - left, base_init.client_y - top)
                     } else {
                         (base_init.offset_x, base_init.offset_y)
                     };
-                    crate::dispatch_dom_event(
-                        self,
-                        Some(new_node),
-                        crate::DomEventInit {
-                            event_type: String::from("gotpointercapture"),
-                            bubbles: true,
-                            cancelable: false,
-                            button: 0,
-                            offset_x: ox,
-                            offset_y: oy,
-                            pointer_id: Some(pointer_id),
-                            ..base_init.clone()
-                        },
-                    );
+                    self.with_realm(target_realm, |rt| {
+                        crate::dispatch_dom_event(
+                            rt,
+                            Some(new_node),
+                            crate::DomEventInit {
+                                event_type: String::from("gotpointercapture"),
+                                bubbles: true,
+                                cancelable: false,
+                                button: 0,
+                                offset_x: ox,
+                                offset_y: oy,
+                                pointer_id: Some(pointer_id),
+                                ..base_init.clone()
+                            },
+                        );
+                    });
                 } else {
                     self.events.pointer_capture.pending.remove(&pointer_id);
                 }
@@ -2059,7 +2090,7 @@ impl JsRuntime {
             .capture
             .iter()
             .filter_map(|(&pid, &node)| {
-                (!crate::web_apis::is_connected_to_main_doc(&self.doc, node)).then_some(pid)
+                (!crate::realms::is_connected_in_active_doc(self, node)).then_some(pid)
             })
             .collect();
         for pid in disconnected {
@@ -2069,11 +2100,18 @@ impl JsRuntime {
             };
             let _ = self.process_pending_pointer_capture(pid, &init);
         }
-        let doc = &self.doc;
-        self.events
+        let stale_pending: Vec<i32> = self
+            .events
             .pointer_capture
             .pending
-            .retain(|_, &mut node| crate::web_apis::is_connected_to_main_doc(doc, node));
+            .iter()
+            .filter_map(|(&pid, &node)| {
+                (!crate::realms::is_connected_in_active_doc(self, node)).then_some(pid)
+            })
+            .collect();
+        for pid in stale_pending {
+            self.events.pointer_capture.pending.remove(&pid);
+        }
     }
 }
 

@@ -1114,6 +1114,96 @@ pub(crate) fn focused_node_for_root(rt: &JsRuntime, target_root: NodeId) -> Opti
     None
 }
 
+/// WHATWG HTML §6.6.4 "has focus steps": `doc_nid` has focus iff the top-level
+/// window has focus and `doc_nid` is an inclusive ancestor of the focused
+/// browsing context.
+pub(crate) fn document_has_focus(rt: &JsRuntime, doc_nid: NodeId) -> bool {
+    if !rt.page_focused {
+        return false;
+    }
+    if doc_nid == rt.doc.root() {
+        return true;
+    }
+    let Some(target_realm) = rt.realms.active_realm_for_doc(doc_nid) else {
+        return false;
+    };
+    let Some(focused) = rt.focused_node else {
+        return false;
+    };
+    if rt.realms.meta(target_realm).and_then(|m| m.frame_node) == Some(focused) {
+        return true;
+    }
+    focused_node_for_root(rt, doc_nid).is_some()
+}
+
+/// Returns whether `nid` is connected to either the main document or an active
+/// in-heap child document (piercing shadow boundaries).
+pub(crate) fn is_connected_in_active_doc(rt: &JsRuntime, nid: NodeId) -> bool {
+    active_realm_for_node(rt, nid).is_some()
+}
+
+/// Returns the active realm ID owning `nid` if `nid` is connected to either the
+/// main document (`Some(0)`) or an active in-heap child document (`Some(r)`).
+pub(crate) fn active_realm_for_node(rt: &JsRuntime, nid: NodeId) -> Option<RealmId> {
+    if nid.0 >= rt.doc.nodes.len() {
+        return None;
+    }
+    let root = rt.doc.composed_root(nid);
+    if root == rt.doc.root() {
+        Some(0)
+    } else {
+        rt.realms.active_realm_for_doc(root)
+    }
+}
+
+/// Returns whether `doc_nid` is an active document allowed to enter fullscreen.
+pub(crate) fn document_allows_fullscreen(rt: &JsRuntime, doc_nid: NodeId) -> bool {
+    if doc_nid == rt.doc.root() {
+        return true;
+    }
+    let Some(mut realm) = rt.realms.active_realm_for_doc(doc_nid) else {
+        return false;
+    };
+    for _ in 0..=MAX_REALM_DEPTH {
+        if realm == 0 {
+            return true;
+        }
+        let Some(meta) = rt.realms.meta(realm) else {
+            return false;
+        };
+        if let Some(frame) = meta.frame_node
+            && let Some(allow_attr) = rt.doc.get_attribute(frame, "allow")
+        {
+            let self_origin = rt.base_url.web_origin();
+            for directive in allow_attr.split(';') {
+                let mut parts = directive.split_ascii_whitespace();
+                if let Some(feat) = parts.next()
+                    && feat.eq_ignore_ascii_case("fullscreen")
+                {
+                    let tokens: Vec<&str> = parts.collect();
+                    if !tokens.is_empty() {
+                        let allowed = !tokens.iter().any(|t| t.eq_ignore_ascii_case("'none'"))
+                            && tokens.iter().any(|t| {
+                                *t == "*"
+                                    || t.eq_ignore_ascii_case("'self'")
+                                    || t.eq_ignore_ascii_case("'src'")
+                                    || t.trim_matches(|c| c == '"' || c == '\'') == self_origin
+                            });
+                        if !allowed {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        match meta.parent_realm {
+            Some(parent) => realm = parent,
+            None => return true,
+        }
+    }
+    false
+}
+
 /// Returns `true` if `frame` is an `<iframe>` that MUST NOT grant same-origin
 /// DOM/Window access (either opaque sandbox, opaque parent, or cross-origin `src`).
 pub(crate) fn is_restricted_iframe(rt: &JsRuntime, frame: NodeId) -> bool {
@@ -1553,6 +1643,15 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         detach_realm_by_id(rt, child_realm, Some(child_frame));
     }
 
+    if let Some(doc_root) = rt
+        .realms
+        .meta(realm)
+        .filter(|m| m.active)
+        .map(|m| m.document_root)
+    {
+        crate::fullscreen::on_realm_detached(rt, doc_root);
+    }
+
     let (global_obj, doc_obj, doc_root, parent_realm, frame_node) = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return;
@@ -1600,7 +1699,8 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         }
     }
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
-    // Cancel pending timers, rAF, idle, and history tasks belonging to the discarded context.
+    // Cancel pending timers, rAF, idle, pointer capture, and history tasks belonging to the discarded context.
+    rt.release_disconnected_pointer_captures();
     rt.discard_realm_tasks(realm);
     rt.realms.pending_history.retain(|(r, _)| *r != realm);
 }
@@ -2901,6 +3001,19 @@ pub(crate) fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) ->
             }
         }
     }
+    if !rt.doc.fullscreen.is_empty() {
+        for (idx, &nid) in rt.doc.fullscreen.iter().enumerate() {
+            if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
+                hash = hash.rotate_left(9)
+                    ^ ((nid.0 as u64 + 1).wrapping_mul(0x94d0_49bb_1331_11eb))
+                    ^ ((idx as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            }
+        }
+    }
+    let defined_hash = rt.doc.defined_elements_hash(sub_doc);
+    if defined_hash != 0 {
+        hash = hash.rotate_left(13) ^ defined_hash;
+    }
     // Fold adopted constructable stylesheets (on both the document root and connected
     // shadow roots) plus their live text content so `adoptedStyleSheets = ...` and
     // `sheet.replaceSync()` / `insertRule()` / `deleteRule()` always invalidate snapshots.
@@ -2991,6 +3104,21 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
                     mirror_to_live.iter().find(|(_, l)| **l == live_dialog)
             {
                 out.modal_dialogs.push(mirror_dialog);
+            }
+        }
+    }
+    if !rt.doc.fullscreen.is_empty() {
+        for &live_fs in &rt.doc.fullscreen {
+            if rt
+                .doc
+                .nodes
+                .get(live_fs.0)
+                .is_some_and(|n| n.owner_doc == meta.document_root)
+                && let Some((&mirror_fs, _)) =
+                    mirror_to_live.iter().find(|(_, l)| **l == live_fs)
+                && !out.fullscreen.contains(&mirror_fs)
+            {
+                out.fullscreen.push(mirror_fs);
             }
         }
     }

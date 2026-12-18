@@ -4276,3 +4276,352 @@ fn slow_child_external_script_does_not_block_unrelated_parent_ordered_scripts() 
     assert_eq!(page.eval("window.__order.includes('slow-child')"), "true");
     drop(root_srv);
 }
+
+#[test]
+fn child_document_has_focus_tracks_active_browsing_context_chain() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <input id="pin" style="display:block;width:120px;height:30px;margin:0">
+            <iframe id="a" style="display:block;width:200px;height:90px;border:0"></iframe>
+            <iframe id="b" style="display:block;width:200px;height:60px;border:0"></iframe>
+            <script>
+              document.getElementById('a').srcdoc = `<!doctype html><body style="margin:0">
+                <iframe id="a2" style="display:block;width:180px;height:70px;border:0"
+                  srcdoc='<!doctype html><body style="margin:0"><input id="a2in" style="display:block;width:140px;height:36px;margin:0"></body>'></iframe>
+              </body>`;
+              document.getElementById('b').srcdoc =
+                '<!doctype html><body style="margin:0"><input id="bin" style="display:block;width:140px;height:36px;margin:0"></body>';
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let state = |page: &mut Page| {
+        page.eval(
+            r#"
+            (() => {
+                const a = document.getElementById('a');
+                const a2 = a.contentDocument.getElementById('a2');
+                const b = document.getElementById('b');
+                return [
+                    document.hasFocus(),
+                    a.contentDocument.hasFocus(),
+                    a2.contentDocument.hasFocus(),
+                    b.contentDocument.hasFocus(),
+                ].join('|');
+            })()
+            "#,
+        )
+    };
+
+    // Initial state: top-level document has focus, none of the iframes do.
+    assert_eq!(
+        state(&mut page),
+        "true|false|false|false",
+        "unfocused child iframes must report document.hasFocus() === false"
+    );
+
+    // Click inside nested grandchild a -> a2: main, a, and a2 have focus; sibling b does not.
+    let (ax, ay) = page.frame_point("a", 50.0, 18.0);
+    page.click_at(ax, ay);
+    page.tick();
+    assert_eq!(
+        state(&mut page),
+        "true|true|true|false",
+        "focusing a grandchild iframe must grant hasFocus() along its ancestor chain only"
+    );
+
+    // Click inside sibling b: main and b have focus; a and a2 lose focus.
+    let (bx, by) = page.frame_point("b", 50.0, 18.0);
+    page.click_at(bx, by);
+    page.tick();
+    assert_eq!(
+        state(&mut page),
+        "true|false|false|true",
+        "moving focus to a sibling iframe must clear hasFocus() on the previous iframe chain"
+    );
+
+    // Click parent input: only main has focus.
+    let (px, py) = page.frame_point("pin", 40.0, 15.0);
+    page.click_at(px, py);
+    page.tick();
+    assert_eq!(state(&mut page), "true|false|false|false");
+    drop(root_srv);
+}
+
+#[test]
+fn child_element_request_fullscreen_and_exit_work_with_host_and_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:140px;border:0"></iframe>
+            <iframe id="denied" allow="fullscreen 'none'" style="display:block;width:40px;height:20px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><head><style>
+                body { margin: 0; background: #eeeeee; }
+                #fsbox { width: 140px; height: 90px; background: #cc2222; }
+                #fsbox:fullscreen { background: #22aa55; }
+              </style></head><body>
+                <div id="fsbox"></div>
+                <script>
+                  window.__fsStatus = 'init';
+                  window.__fsEvents = 0;
+                  document.addEventListener('fullscreenchange', () => { window.__fsEvents++; });
+                  document.getElementById('fsbox').addEventListener('click', () => {
+                      document.getElementById('fsbox').requestFullscreen()
+                          .then(() => { window.__fsStatus = 'ok'; })
+                          .catch(e => { window.__fsStatus = 'err:' + e; });
+                  });
+                <\/script>
+              </body>`;
+              document.getElementById('denied').srcdoc = '<!doctype html><body></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.fullscreenEnabled + '|' + document.getElementById('denied').contentDocument.fullscreenEnabled"),
+        "true|false",
+        "fullscreenEnabled must recognize active child documents and honor allow=\"fullscreen 'none'\""
+    );
+
+    // Trusted click on `#fsbox` inside the visual mirror triggers `requestFullscreen()`.
+    let (fx, fy) = page.frame_point("f", 50.0, 40.0);
+    page.click_at(fx, fy);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const cd = f.contentDocument;
+                const box = cd.getElementById('fsbox');
+                return [
+                    f.contentWindow.__fsStatus,
+                    cd.fullscreenElement === box,
+                    cd.fullscreen,
+                    document.fullscreenElement === f,
+                    document.fullscreen,
+                    f.contentWindow.__fsEvents >= 1,
+                ].join('|');
+            })()
+            "#
+        ),
+        "ok|true|true|true|true|true",
+        "child requestFullscreen() must resolve, populate child & parent fullscreenElement, and fire fullscreenchange"
+    );
+    assert!(
+        page.app
+            .cur_tab()
+            .js
+            .as_ref()
+            .unwrap()
+            .fullscreen_element()
+            .is_some(),
+        "host Tab runtime must see the embedding iframe as fullscreen_element()"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('fsbox').matches(':fullscreen') + '|' + document.getElementById('f').matches(':fullscreen')"),
+        "true|true",
+        ":fullscreen selector must match both the fullscreen child element and its embedding iframe"
+    );
+    assert_eq!(
+        page.eval("getComputedStyle(document.getElementById('f').contentDocument.getElementById('fsbox')).backgroundColor"),
+        "rgb(34, 170, 85)"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 40.0),
+        0x22aa55,
+        "visual mirror must preserve child fullscreen state and match :fullscreen CSS"
+    );
+
+    // Exit fullscreen from the child document.
+    page.eval(
+        "window.__exitStatus = 'pending'; document.getElementById('f').contentDocument.exitFullscreen().then(() => { window.__exitStatus = 'ok'; });",
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                return [
+                    window.__exitStatus,
+                    f.contentDocument.fullscreenElement === null,
+                    document.fullscreenElement === null,
+                ].join('|');
+            })()
+            "#
+        ),
+        "ok|true|true"
+    );
+    assert!(
+        page.app
+            .cur_tab()
+            .js
+            .as_ref()
+            .unwrap()
+            .fullscreen_element()
+            .is_none()
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_pointer_capture_routes_moves_and_release_outside_iframe() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:160px;height:120px;border:0"></iframe>
+            <div id="outside" style="width:400px;height:200px;background:#dddddd"></div>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="drag" style="width:120px;height:90px;background:#4477cc"></div>
+                <script>
+                  window.__pcLog = [];
+                  const drag = document.getElementById('drag');
+                  drag.addEventListener('pointerdown', e => {
+                      try {
+                          drag.setPointerCapture(e.pointerId);
+                          window.__pcLog.push('down:' + e.pointerId + ':' + drag.hasPointerCapture(e.pointerId));
+                      } catch (err) {
+                          window.__pcLog.push('err:' + (err.name || err));
+                      }
+                  });
+                  drag.addEventListener('gotpointercapture', e => {
+                      window.__pcLog.push('got:' + e.pointerId + ':' + (e instanceof window.Event));
+                  });
+                  drag.addEventListener('pointermove', e => {
+                      if (e.clientX > 160) {
+                          window.__pcLog.push('move-out:' + Math.round(e.clientX));
+                      }
+                  });
+                  drag.addEventListener('pointerup', e => {
+                      window.__pcLog.push('up:' + Math.round(e.clientX));
+                  });
+                  drag.addEventListener('lostpointercapture', e => {
+                      window.__pcLog.push('lost:' + e.pointerId + ':' + drag.hasPointerCapture(e.pointerId));
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let (dx, dy) = page.frame_point("f", 50.0, 40.0);
+    let (ox, oy) = page.frame_point("f", 260.0, 180.0);
+    let modifiers = Modifiers::default();
+    for ev in [
+        WindowEvent::MouseMove { x: dx, y: dy, modifiers },
+        WindowEvent::MouseDown { button: MouseButton::Left, x: dx, y: dy, modifiers },
+        WindowEvent::MouseMove { x: ox, y: oy, modifiers },
+        WindowEvent::MouseUp { button: MouseButton::Left, x: ox, y: oy, modifiers },
+    ] {
+        page.app.handle_event(ev, &mut page.win);
+    }
+    page.tick();
+
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.__pcLog.join('|')"),
+        "down:1:true|got:1:true|move-out:260|up:260|lost:1:false",
+        "child setPointerCapture must succeed on pointerdown and route outside moves & release back to the capturing child element"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_custom_element_defined_state_preserved_and_invalidated_in_visual_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <x-widget id="parentW"></x-widget>
+            <iframe id="f" style="display:block;width:160px;height:120px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><head><style>
+                body { margin: 0; background: #eeeeee; }
+                x-widget { display: block; width: 120px; height: 80px; background: #22aa55; }
+                x-widget:not(:defined) { display: none; }
+              </style></head><body>
+                <x-widget id="w"></x-widget>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Before customElements.define: x-widget matches `:not(:defined)` and is hidden.
+    assert_eq!(
+        page.frame_pixel("f", 40.0, 40.0),
+        0xeeeeee,
+        "undefined child custom element must remain hidden under :not(:defined)"
+    );
+
+    // Define <x-widget> inside the child realm -> visual mirror must invalidate & match :defined!
+    page.eval(
+        "(() => { const cw = document.getElementById('f').contentWindow; cw.customElements.define('x-widget', class extends cw.HTMLElement {}); })()",
+    );
+    let frame_nid = {
+        let js = page.app.cur_tab().js.as_ref().unwrap();
+        js.doc
+            .nodes
+            .iter()
+            .find_map(|n| {
+                js.doc
+                    .as_element(n.id)
+                    .filter(|e| e.tag_name == "iframe" && e.get_attr("id") == Some("f"))
+                    .map(|_| n.id)
+            })
+            .unwrap()
+    };
+    let snap = page
+        .app
+        .cur_tab()
+        .js
+        .as_ref()
+        .unwrap()
+        .clone_in_heap_frame_doc(frame_nid)
+        .unwrap();
+    let mirror_w = snap.doc.get_element_by_id("w").unwrap();
+    assert!(
+        snap.doc.is_defined_element(mirror_w),
+        "cloned mirror snapshot must preserve :defined state of upgraded child custom elements"
+    );
+
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 40.0, 40.0),
+        0x22aa55,
+        "defining a custom element in a child realm must invalidate the visual mirror and show :defined styling"
+    );
+
+    // Parent's own <x-widget> must remain undefined since parent never defined it.
+    assert_eq!(
+        page.eval("document.getElementById('parentW').matches(':defined')"),
+        "false",
+        "child customElements.define must not mark parent custom elements as :defined"
+    );
+    drop(root_srv);
+}

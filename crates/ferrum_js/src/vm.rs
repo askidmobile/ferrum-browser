@@ -495,6 +495,7 @@ impl JsRuntime {
 
     pub(crate) fn new_realm(doc: Document, base_url: Url, http_client: HttpClient, workers:crate::workers::State) -> Self {
         let (frame_tx, frame_rx) = std::sync::mpsc::channel();
+        let initial_fullscreen = doc.fullscreen.clone();
         let mut rt = Self {
             heap: Vec::with_capacity(512),
             envs: Vec::with_capacity(128),
@@ -572,7 +573,7 @@ impl JsRuntime {
             modules: modules::ModuleMap::default(),
             channels: Default::default(),
             realtime: Default::default(),
-            fullscreen: Default::default(),
+            fullscreen: crate::fullscreen::State::with_initial(&initial_fullscreen),
             media: Default::default(),
             crypto_jobs: Default::default(),
             custom: Default::default(),

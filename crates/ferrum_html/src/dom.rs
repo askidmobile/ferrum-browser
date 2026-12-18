@@ -1195,6 +1195,13 @@ impl Document {
             NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
         };
         map.insert(new_id, other_id);
+        if let NodeKind::Element(el) = &node.kind
+            && el.namespace == Namespace::Html
+            && crate::valid_custom_element_name(&el.tag_name)
+            && other.is_defined_element(other_id)
+        {
+            self.mark_defined_element_silent(new_id);
+        }
         if let Some(surface) = other.canvas_surfaces.get(&other_id) {
             self.canvas_surfaces.insert(new_id, surface.clone());
         }

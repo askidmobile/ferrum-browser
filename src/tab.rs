@@ -2212,7 +2212,9 @@ impl Tab {
         rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
-        rt.restrict_fullscreen(self.allow_fullscreen);
+        if !self.frames.is_visual_mirror {
+            rt.restrict_fullscreen(self.allow_fullscreen);
+        }
         rt.images.clone_from(&self.images);
         let opaque_frame = self.frames.context.as_ref().is_some_and(|ctx| ctx.opaque);
         let top = self.frames.context.as_ref()
@@ -2239,7 +2241,9 @@ impl Tab {
         rt.scripting_enabled = self.js_enabled;
         rt.document_base_url = self.resolve_base_url.clone();
         self.initialize_history(&mut rt);
-        if let Some(context) = &self.frames.context {
+        if !self.frames.is_visual_mirror
+            && let Some(context) = &self.frames.context
+        {
             ferrum_js::frames::embedded(&mut rt, context.policy.ancestors.len(), context.opaque, context.no_forms);
             ferrum_js::frames::link_parent(&mut rt, &self.frames.parent);
         }
@@ -6138,6 +6142,15 @@ impl Tab {
             self.needs_repaint = true;
             return (cursor, None);
         }
+        if let Some((cap_realm, _)) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.pointer_capture_realm(1))
+            .filter(|&(r, _)| r != 0)
+            && self.mirror_captured_pointer_move(cap_realm, vp_rect, sx, sy, mods)
+        {
+            return (CursorIcon::Default, None);
+        }
         let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
         let range_drag = (self.mouse_buttons_mask & 1 != 0)
             .then(|| self.active_range.as_ref().map(|r| (r.node, r.grab_offset_frac)))
@@ -6785,9 +6798,44 @@ impl Tab {
                 {
                     return TabAction::OpenNewTab(url);
                 }
+            } else if self.frames.is_visual_mirror(id) {
+                let handled = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.pointer_capture_realm(1))
+                    .filter(|&(r, _)| r != 0)
+                    .is_some_and(|(cap_realm, _)| {
+                        self.mirror_captured_pointer_up(cap_realm, button, vp_rect, sx, sy, mods)
+                    });
+                if handled {
+                    if self.mouse_buttons_mask != 0 {
+                        self.frames.pressed = Some(id);
+                    }
+                    return TabAction::None;
+                }
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 4,
+                };
+                self.mouse_buttons_mask &= !bit;
+                self.frames.mirror_press = None;
+                if let Some(js) = &mut self.js {
+                    js.set_pointer_active(1, vp_rect.contains(sx, sy), self.mouse_buttons_mask != 0);
+                }
+                return TabAction::None;
             } else if self.frames.has_child(id) {
                 self.child(id).cancel_pointer_drag();
             }
+            return TabAction::None;
+        }
+        if let Some((cap_realm, _)) = self
+            .js
+            .as_ref()
+            .and_then(|js| js.pointer_capture_realm(1))
+            .filter(|&(r, _)| r != 0)
+            && self.mirror_captured_pointer_up(cap_realm, button, vp_rect, sx, sy, mods)
+        {
             return TabAction::None;
         }
         let bit = match button {

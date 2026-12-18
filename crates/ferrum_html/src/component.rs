@@ -13,6 +13,8 @@ pub(crate) struct Components {
     hosts: HashMap<NodeId, NodeId>,
     inert: Option<NodeId>,
     registered: std::collections::HashSet<String>,
+    registered_by_doc: HashMap<NodeId, std::collections::HashSet<String>>,
+    defined_nodes: std::collections::HashSet<NodeId>,
     changes: Vec<Reaction>,
     observed: HashMap<NodeId, std::collections::HashSet<String>>,
     adopted_sheets: HashMap<NodeId, Vec<NodeId>>,
@@ -72,6 +74,49 @@ pub enum Reaction {
 impl Document {
     pub fn register_custom(&mut self, name: String) {
         self.components.registered.insert(name);
+    }
+    pub fn register_custom_in_doc(&mut self, doc_root: NodeId, name: String) {
+        self.components.registered.insert(name.clone());
+        let inserted = self
+            .components
+            .registered_by_doc
+            .entry(doc_root)
+            .or_default()
+            .insert(name);
+        if inserted {
+            self.mark_tree_mutated(doc_root);
+            self.mark_dirty();
+        }
+    }
+    pub fn mark_defined_element(&mut self, id: NodeId) {
+        if self.components.defined_nodes.insert(id) {
+            self.mark_tree_mutated(id);
+            self.mark_dirty();
+        }
+    }
+    pub(crate) fn mark_defined_element_silent(&mut self, id: NodeId) {
+        self.components.defined_nodes.insert(id);
+    }
+    /// Stable hash of custom-element registrations and defined nodes belonging
+    /// to `doc_root` (used to invalidate visual mirrors on `customElements.define`).
+    pub fn defined_elements_hash(&self, doc_root: NodeId) -> u64 {
+        let mut hash: u64 = 0;
+        if let Some(names) = self.components.registered_by_doc.get(&doc_root) {
+            for name in names {
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in name.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                hash ^= h;
+            }
+        }
+        for &nid in &self.components.defined_nodes {
+            if self.nodes.get(nid.0).is_some_and(|n| n.owner_doc == doc_root) {
+                hash ^= (nid.0 as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        hash
     }
     pub fn observe_custom(&mut self, node: NodeId, names: &[String]) {
         self.components
@@ -293,6 +338,16 @@ impl Document {
         };
         if el.namespace != crate::Namespace::Html || !valid_custom_element_name(&el.tag_name) {
             return true;
+        }
+        if self.components.defined_nodes.contains(&id) {
+            return true;
+        }
+        let owner = self.nodes[id.0].owner_doc;
+        if let Some(by_doc) = self.components.registered_by_doc.get(&owner) {
+            return by_doc.contains(&el.tag_name);
+        }
+        if !self.components.registered_by_doc.is_empty() {
+            return false;
         }
         self.components.registered.contains(&el.tag_name)
     }

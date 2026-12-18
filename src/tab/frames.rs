@@ -1246,6 +1246,196 @@ impl Tab {
         self.needs_repaint = true;
     }
 
+    fn mirror_client_coords(&self, realm: u16, vp_rect: Rect, sx: f32, sy: f32) -> (f32, f32) {
+        let scale = self.zoom.max(0.1);
+        let vx = (sx - vp_rect.x) / scale;
+        let vy = (sy - vp_rect.y) / scale;
+        let Some(js) = &self.js else {
+            return (vx, vy);
+        };
+        let mut chain = Vec::new();
+        let mut cur = realm;
+        for _ in 0..=16 {
+            if cur == 0 {
+                break;
+            }
+            let Some(frame) = js.realm_frame_node(cur) else {
+                break;
+            };
+            chain.push((cur, frame));
+            match js.realm_parent(cur) {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        chain.reverse();
+        let Some(&(_, top_frame)) = chain.first() else {
+            return (vx, vy);
+        };
+        let offsets = ScrollAxes {
+            x: &self.elem_scroll_x,
+            y: &self.elem_scroll_y,
+        };
+        let Some((mut cx, mut cy)) = self.layout.as_ref().and_then(|l| {
+            l.viewport_point_to_node_offset(
+                top_frame,
+                vx,
+                vy,
+                self.scroll_x / scale,
+                self.scroll_y / scale,
+                Some(&offsets),
+            )
+        }) else {
+            return (vx, vy);
+        };
+        let mut cur_child = self.frames.children.get(&top_frame);
+        for &(_, nested_live_frame) in chain.iter().skip(1) {
+            let Some(child) = cur_child else {
+                break;
+            };
+            let Some((&dst_f, _)) = child
+                .mirror_to_live
+                .iter()
+                .find(|(_, l)| **l == nested_live_frame)
+            else {
+                break;
+            };
+            if let Some(rect) = child
+                .tab
+                .layout
+                .as_ref()
+                .and_then(|l| l.node_bounds.get(&dst_f))
+            {
+                let c_zoom = child.tab.zoom.max(0.1);
+                cx = cx + child.tab.scroll_x / c_zoom - rect.x;
+                cy = cy + child.tab.scroll_y / c_zoom - rect.y;
+            }
+            cur_child = child.tab.frames.children.get(&dst_f);
+        }
+        (cx, cy)
+    }
+
+    pub(super) fn mirror_captured_pointer_move(
+        &mut self,
+        realm: u16,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+    ) -> bool {
+        let (client_x, client_y) = self.mirror_client_coords(realm, vp_rect, sx, sy);
+        let buttons = self.mouse_buttons_mask;
+        let inside = vp_rect.contains(sx, sy);
+        let mut dispatched = false;
+        if let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            js.set_pointer_active(1, inside || buttons != 0, buttons != 0);
+            let base_init = DomEventInit {
+                buttons,
+                client_x,
+                client_y,
+                bubbles: true,
+                cancelable: true,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            if let Some(cap_node) = js.process_pending_pointer_capture(1, &base_init) {
+                dispatched = true;
+                let target_realm = js.pointer_capture_realm(1).map_or(realm, |(r, _)| r);
+                if let Some(prev_cap) = js.enter_active_realm(target_realm) {
+                    for kind in ["pointermove", "mousemove"] {
+                        dispatch_dom_event(
+                            js,
+                            Some(cap_node),
+                            DomEventInit {
+                                event_type: kind.into(),
+                                ..base_init.clone()
+                            },
+                        );
+                    }
+                    js.leave_realm(prev_cap);
+                }
+            }
+            js.leave_realm(prev);
+        }
+        self.needs_repaint = true;
+        dispatched
+    }
+
+    pub(super) fn mirror_captured_pointer_up(
+        &mut self,
+        realm: u16,
+        button: MouseButton,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+    ) -> bool {
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+        };
+        let btn_num = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+        };
+        let next_buttons = self.mouse_buttons_mask & !bit;
+        let inside = vp_rect.contains(sx, sy);
+        let (client_x, client_y) = self.mirror_client_coords(realm, vp_rect, sx, sy);
+        let mut handled = false;
+        if let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let base_init = DomEventInit {
+                button: btn_num,
+                buttons: next_buttons,
+                client_x,
+                client_y,
+                bubbles: true,
+                cancelable: true,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            if let Some(cap_node) = js.process_pending_pointer_capture(1, &base_init) {
+                handled = true;
+                self.mouse_buttons_mask = next_buttons;
+                self.frames.mirror_press = None;
+                let target_realm = js.pointer_capture_realm(1).map_or(realm, |(r, _)| r);
+                if let Some(prev_cap) = js.enter_active_realm(target_realm) {
+                    for kind in ["pointerup", "mouseup"] {
+                        dispatch_dom_event(
+                            js,
+                            Some(cap_node),
+                            DomEventInit {
+                                event_type: kind.into(),
+                                ..base_init.clone()
+                            },
+                        );
+                    }
+                    js.leave_realm(prev_cap);
+                }
+                if next_buttons == 0 {
+                    js.set_pointer_active(1, true, false);
+                    js.implicit_release_pointer_capture(1, &base_init);
+                    js.set_pointer_active(1, inside, false);
+                }
+            }
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+        }
+        self.needs_repaint = true;
+        handled
+    }
+
     pub(super) fn mirror_mouse_move(
         &mut self,
         id: NodeId,
@@ -1309,7 +1499,23 @@ impl Tab {
                         js.leave_realm(prev);
                     }
                     if let Some(prev) = js.enter_active_realm(realm) {
-                        if prev_hover != Some((realm, live_node)) {
+                        let buttons = self.mouse_buttons_mask;
+                        js.set_pointer_active(1, true, buttons != 0);
+                        let base_init = DomEventInit {
+                            buttons,
+                            client_x,
+                            client_y,
+                            bubbles: true,
+                            cancelable: true,
+                            ctrl_key: mods.ctrl,
+                            shift_key: mods.shift,
+                            alt_key: mods.alt,
+                            pointer_id: Some(1),
+                            ..Default::default()
+                        };
+                        let captured = js.process_pending_pointer_capture(1, &base_init);
+                        let target = captured.unwrap_or(live_node);
+                        if captured.is_none() && prev_hover != Some((realm, live_node)) {
                             dispatch_dom_event(
                                 js,
                                 Some(live_node),
@@ -1329,17 +1535,10 @@ impl Tab {
                         for kind in ["pointermove", "mousemove"] {
                             dispatch_dom_event(
                                 js,
-                                Some(live_node),
+                                Some(target),
                                 DomEventInit {
                                     event_type: kind.into(),
-                                    client_x,
-                                    client_y,
-                                    bubbles: true,
-                                    cancelable: true,
-                                    ctrl_key: mods.ctrl,
-                                    shift_key: mods.shift,
-                                    alt_key: mods.alt,
-                                    ..Default::default()
+                                    ..base_init.clone()
                                 },
                             );
                         }
@@ -1409,34 +1608,45 @@ impl Tab {
                     MouseButton::Middle => 1,
                     MouseButton::Right => 2,
                 };
-                let buttons = match button {
+                let buttons_bit = match button {
                     MouseButton::Left => 1,
                     MouseButton::Right => 2,
                     MouseButton::Middle => 4,
                 };
+                self.mouse_buttons_mask |= buttons_bit;
+                let buttons = self.mouse_buttons_mask;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
                     if button == MouseButton::Left {
                         js.note_user_input();
                     }
+                    js.set_pointer_active(1, true, buttons != 0);
+                    let base_init = DomEventInit {
+                        button: btn_num,
+                        buttons,
+                        client_x,
+                        client_y,
+                        offset_x,
+                        offset_y,
+                        bubbles: true,
+                        cancelable: true,
+                        ctrl_key: mods.ctrl,
+                        shift_key: mods.shift,
+                        alt_key: mods.alt,
+                        pointer_id: Some(1),
+                        ..Default::default()
+                    };
+                    let captured = js.process_pending_pointer_capture(1, &base_init);
+                    let target = captured.unwrap_or(live_node);
                     let mut prevented = false;
                     for kind in ["pointerdown", "mousedown"] {
                         prevented |= dispatch_dom_event(
                             js,
-                            Some(live_node),
+                            Some(target),
                             DomEventInit {
                                 event_type: kind.into(),
-                                button: btn_num,
-                                buttons,
-                                client_x,
-                                client_y,
-                                bubbles: true,
-                                cancelable: true,
-                                ctrl_key: mods.ctrl,
-                                shift_key: mods.shift,
-                                alt_key: mods.alt,
-                                ..Default::default()
+                                ..base_init.clone()
                             },
                         );
                     }
@@ -1553,6 +1763,13 @@ impl Tab {
                     return action;
                 }
                 let mut tab_action = TabAction::None;
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 4,
+                };
+                self.mouse_buttons_mask &= !bit;
+                let buttons = self.mouse_buttons_mask;
                 let btn_num = match button {
                     MouseButton::Left => 0,
                     MouseButton::Middle => 1,
@@ -1561,24 +1778,42 @@ impl Tab {
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
-                    for kind in ["pointerup", "mouseup"] {
-                        dispatch_dom_event(
-                            js,
-                            Some(live_node),
-                            DomEventInit {
-                                event_type: kind.into(),
-                                button: btn_num,
-                                buttons: 0,
-                                client_x,
-                                client_y,
-                                bubbles: true,
-                                cancelable: true,
-                                ctrl_key: mods.ctrl,
-                                shift_key: mods.shift,
-                                alt_key: mods.alt,
-                                ..Default::default()
-                            },
-                        );
+                    let base_init = DomEventInit {
+                        button: btn_num,
+                        buttons,
+                        client_x,
+                        client_y,
+                        bubbles: true,
+                        cancelable: true,
+                        ctrl_key: mods.ctrl,
+                        shift_key: mods.shift,
+                        alt_key: mods.alt,
+                        pointer_id: Some(1),
+                        ..Default::default()
+                    };
+                    let captured = js.process_pending_pointer_capture(1, &base_init);
+                    let up_target = captured.unwrap_or(live_node);
+                    let up_realm = if captured.is_some() {
+                        js.pointer_capture_realm(1).map_or(realm, |(r, _)| r)
+                    } else {
+                        realm
+                    };
+                    if let Some(prev_up) = js.enter_active_realm(up_realm) {
+                        for kind in ["pointerup", "mouseup"] {
+                            dispatch_dom_event(
+                                js,
+                                Some(up_target),
+                                DomEventInit {
+                                    event_type: kind.into(),
+                                    ..base_init.clone()
+                                },
+                            );
+                        }
+                        js.leave_realm(prev_up);
+                    }
+                    if buttons == 0 {
+                        js.set_pointer_active(1, true, false);
+                        js.implicit_release_pointer_capture(1, &base_init);
                     }
                     if button == MouseButton::Left
                         && let Some((press_realm, press_node, MouseButton::Left)) = press
@@ -1681,6 +1916,7 @@ fn install_mirror_doc(
     storage: &mut BrowserStorage,
 ) -> (u16, HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
     let csp = mirror.csp.or_else(|| fallback_csp.cloned());
+    tab.frames.is_visual_mirror = true;
     tab.install_document(
         url.clone(),
         String::new(),
@@ -1689,7 +1925,6 @@ fn install_mirror_doc(
         csp.clone(),
         storage,
     );
-    tab.frames.is_visual_mirror = true;
     tab.interaction.focused = mirror.focused;
     if let Some(js) = tab.js.as_mut() {
         js.set_mirrored_animations(mirror.animations);

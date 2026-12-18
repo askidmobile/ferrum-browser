@@ -261,10 +261,10 @@ fn define(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultVal {
     let info = definition(rt, name.clone(), local, ctor);
     rt.custom.defining = false;
     let info = Rc::new(info?);
-    rt.doc.register_custom(name.clone());
+    let doc_root = rt.current_doc_root();
+    rt.doc.register_custom_in_doc(doc_root, name.clone());
     rt.custom.names.insert(ctor, name.clone());
     rt.custom.definitions.insert(name.clone(), info.clone());
-    let doc_root = rt.current_doc_root();
     let nodes = rt.doc.including_shadow(doc_root);
     for id in nodes {
         if rt.doc.custom_name(id) == Some(&name) {
@@ -434,6 +434,7 @@ fn initialize(rt: &mut JsRuntime, id: NodeId, def: &Rc<Definition>, args: &[JsVa
     rt.custom
         .elements
         .insert(id, (rt.realms.current, def.clone()));
+    rt.doc.mark_defined_element(id);
     rt.doc.observe_custom(id, &def.observed);
     Ok(JsVal::Object(wrapper))
 }
