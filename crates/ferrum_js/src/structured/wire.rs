@@ -16,7 +16,7 @@ wire_enum!(Node {
     0=>Record(p),1=>Array(length,p),2=>Map(items),3=>Set(items),4=>Regex(pattern,flags),5=>Date(ms),
     6=>Error(name,message),7=>File(bytes,mime,file),8=>Bytes(index),9=>Typed(i,kind,off,len),
     10=>View(i,off,len),11=>Boxed(v),12=>Geometry(g),13=>Image(w,h,i),14=>FileList(files),15=>DomError(detail),16=>FileSystem(handle),
-    17=>WasmMemory(index,max_pages),18=>WasmModule(index),19=>DomQuad(p1,p2,p3,p4)
+    17=>WasmMemory(index,max_pages),18=>WasmModule(index),19=>DomQuad(p1,p2,p3,p4),20=>CryptoKey(key)
 });
 
 impl Snapshot {
@@ -139,6 +139,10 @@ impl Snapshot {
                             )
                     })
                 }
+                Node::CryptoKey(k) => {
+                    size = size.saturating_add(k.material.len());
+                    k.to_key().is_some()
+                }
                 Node::WasmMemory(..) | Node::WasmModule(..) => false,
                 Node::Geometry(_)
                 | Node::File(..)
@@ -228,5 +232,72 @@ mod tests {
         };
         let bytes = forged.to_packet().unwrap();
         assert!(Snapshot::from_packet(&bytes, 65536).is_err());
+    }
+
+    #[test]
+    fn forged_crypto_key_packets_are_rejected() {
+        use crate::webcrypto::SerializedCryptoKey;
+        for bad in [
+            // Invalid AES key length (15 bytes for 128-bit AES-GCM).
+            SerializedCryptoKey {
+                key_type: 0,
+                extractable: true,
+                usages: 1,
+                alg_kind: 7,
+                alg_param: 128,
+                material: vec![1; 15],
+            },
+            // Extractable PBKDF2 key is illegal.
+            SerializedCryptoKey {
+                key_type: 0,
+                extractable: true,
+                usages: 1 << 5,
+                alg_kind: 9,
+                alg_param: 0,
+                material: vec![1; 16],
+            },
+            // Off-curve P-256 public key.
+            SerializedCryptoKey {
+                key_type: 1,
+                extractable: true,
+                usages: 1 << 3,
+                alg_kind: 11,
+                alg_param: 0,
+                material: {
+                    let mut v = vec![0u8; 65];
+                    v[0] = 4;
+                    v
+                },
+            },
+            // Zero P-256 private scalar.
+            SerializedCryptoKey {
+                key_type: 2,
+                extractable: false,
+                usages: 1 << 2,
+                alg_kind: 11,
+                alg_param: 0,
+                material: vec![0; 32],
+            },
+            // Non-byte-aligned HMAC key with unmasked trailing low bits.
+            SerializedCryptoKey {
+                key_type: 0,
+                extractable: true,
+                usages: 1 << 2,
+                alg_kind: 2,
+                alg_param: 1,
+                material: vec![0xff],
+            },
+        ] {
+            let forged = Snapshot {
+                root: Value::Ref(0),
+                objects: vec![Node::CryptoKey(bad)],
+                shared: Default::default(),
+                modules: Default::default(),
+                buffers: vec![],
+                size: 0,
+            };
+            let bytes = forged.to_packet().unwrap();
+            assert!(Snapshot::from_packet(&bytes, 65536).is_err());
+        }
     }
 }

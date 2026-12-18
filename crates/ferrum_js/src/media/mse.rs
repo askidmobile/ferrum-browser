@@ -745,9 +745,17 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
             duration(rt, id, d.max(highest));
         }
     }
-    if res.is_err() || rt.media.mse.publish(id).is_err() {
-        trace_buffer(rt, sb, event, if res.is_err() { "parse_error" } else { "publish_error" },
-            Some((serial, appended)));
+    let failure = match res {
+        Err(err) => Some(("parse_error", err)),
+        Ok(()) => rt
+            .media
+            .mse
+            .publish(id)
+            .err()
+            .map(|err| ("publish_error", err)),
+    };
+    if let Some((cause, detail)) = failure {
+        trace_buffer(rt, sb, event, cause, Some((serial, appended)));
         let reg = &mut rt.media.mse;
         let slot = reg.buffers.get_mut(&sb).unwrap();
         slot.buffer.abort();
@@ -757,8 +765,14 @@ fn complete(rt: &mut JsRuntime, sb: ObjId, serial: u64) {
         reg.post(sb, "updateend");
         reg.sources.get_mut(&id).unwrap().ended = true;
         reg.post(id, "sourceended");
+        let msg = super::sanitize_media_error(&detail, "Invalid media segment", false);
         if let Some(n) = node {
-            fail(rt, n, 3, "Invalid media segment");
+            fail(rt, n, 3, &msg);
+        } else {
+            rt.console.push(crate::value::ConsoleEntry {
+                level: crate::value::LogLevel::Warn,
+                text: format!("MSE {cause}: {msg}"),
+            });
         }
         return;
     }

@@ -1,5 +1,7 @@
 //! DOM-to-player integration. The mandatory tests use only generated PCM
 //! silence. The optional WPT fixture additionally exercises real codecs.
+#[allow(dead_code)]
+mod common;
 use ferrum_html::parse_html;
 use ferrum_js::JsRuntime;
 use ferrum_net::{HttpClient, Url, base64};
@@ -1010,4 +1012,186 @@ fn no_controls_media_skips_20hz_repaints_and_note_user_input_unlocks_autoplay() 
     run(&mut hook_rt, "h.pause();");
     hook_rt.tick_timers_and_raf();
     assert!(!hook_rt.has_playing_media());
+}
+
+#[test]
+fn media_error_surfaces_real_ferrum_media_and_mse_diagnostics() {
+    // 1. MSE parse failure: invalid MP4 box size surfaces real ferrum_media error with code 3.
+    let mut rt = runtime("<video id='p' muted></video>");
+    run(
+        &mut rt,
+        r#"
+        var ms = new MediaSource();
+        var sb = null;
+        var mseErrs = 0;
+        p.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', () => {
+            sb = ms.addSourceBuffer('video/mp4');
+            sb.addEventListener('error', () => mseErrs++);
+            // Box header declaring size 3 (< 8 minimum MP4 box size).
+            sb.appendBuffer(new Uint8Array([0, 0, 0, 3, 0x66, 0x74, 0x79, 0x70]));
+        });
+        "#,
+    );
+    wait(&mut rt, "mseErrs===1 && p.error!==null");
+    let mse_state = run(
+        &mut rt,
+        "[p.error.code, p.error.MEDIA_ERR_ABORTED, p.error.MEDIA_ERR_NETWORK, p.error.MEDIA_ERR_DECODE, p.error.MEDIA_ERR_SRC_NOT_SUPPORTED, p.error.message].join('|')",
+    );
+    assert_eq!(mse_state, "3|1|2|3|4|Invalid MP4 box size");
+    assert!(
+        rt.console
+            .iter()
+            .any(|e| e.text.contains("Invalid MP4 box size")),
+        "expected diagnostic warning in console, got {:?}",
+        rt.console
+    );
+
+    // 2. MSE WebM parse failure: non-WebM bytes surface actual WebM parser error.
+    let mut webm_rt = runtime("<video id='p' muted></video>");
+    run(
+        &mut webm_rt,
+        r#"
+        var ms = new MediaSource();
+        p.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', () => {
+            var sb = ms.addSourceBuffer('video/webm');
+            sb.appendBuffer(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
+        });
+        "#,
+    );
+    wait(&mut webm_rt, "p.error!==null");
+    assert_eq!(run(&mut webm_rt, "p.error.code"), "3");
+    let webm_msg = run(&mut webm_rt, "p.error.message");
+    assert_ne!(webm_msg, "Invalid media segment");
+    assert!(!webm_msg.is_empty());
+
+    // 3. Direct playback failure: corrupt data URL surfaces real ferrum_media error with code 4.
+    let bad_mp4 = base64::encode(&[0u8, 0, 0, 3, b'f', b't', b'y', b'p']);
+    let mut direct_rt = runtime(&format!(
+        "<!doctype html><body><video id='p' muted src='data:video/mp4;base64,{bad_mp4}'></video>"
+    ));
+    wait(&mut direct_rt, "p.error!==null");
+    assert_eq!(run(&mut direct_rt, "p.error.code"), "4");
+    let direct_msg = run(&mut direct_rt, "p.error.message");
+    assert_ne!(direct_msg, "Could not load or decode media");
+    assert!(!direct_msg.is_empty(), "expected real ferrum_media error");
+    assert!(
+        direct_rt
+            .console
+            .iter()
+            .any(|e| e.text.contains(&direct_msg)),
+        "expected diagnostic warning in console, got {:?}",
+        direct_rt.console
+    );
+
+    // 4. Direct open failure: unsupported URL scheme surfaces real error with code 4.
+    let mut scheme_rt = runtime("<!doctype html><body><audio id='p' muted src='ftp://example.invalid/a.wav'></audio>");
+    wait(&mut scheme_rt, "p.error!==null");
+    assert_eq!(
+        run(&mut scheme_rt, "[p.error.code, p.error.message].join('|')"),
+        "4|Unavailable URL"
+    );
+}
+
+#[test]
+fn media_error_hides_diagnostics_for_cross_origin_tainted_init_failures() {
+    let corrupt_mp4: Vec<u8> = vec![0, 0, 0, 3, b'f', b't', b'y', b'p'];
+
+    // Cross-origin server (3 requests: no-CORS direct, redirect target, CORS-enabled).
+    let body_cross = corrupt_mp4.clone();
+    let (cross_base, cross_handle) = common::server_bytes(3, move |head, _| {
+        let mut resp = if head.starts_with("GET /cors.mp4 ") {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_cross.len()
+            )
+            .into_bytes()
+        } else {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_cross.len()
+            )
+            .into_bytes()
+        };
+        resp.extend_from_slice(&body_cross);
+        resp
+    });
+
+    // Same-origin server (2 requests: direct corrupt MP4 + redirect to cross-origin no-CORS).
+    let body_same = corrupt_mp4.clone();
+    let redirect_target = format!("{cross_base}/redirected.mp4");
+    let (same_base, same_handle) = common::server_bytes(2, move |head, _| {
+        if head.starts_with("GET /redir.mp4 ") {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        } else {
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_same.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(&body_same);
+            resp
+        }
+    });
+
+    let page_url = Url::parse(&format!("{same_base}/page.html")).unwrap();
+
+    // 1. Same-origin corrupt MP4 surfaces real diagnostic.
+    let mut rt_same = JsRuntime::new(
+        parse_html("<!doctype html><body><video id='p' muted src='/same.mp4'></video>"),
+        page_url.clone(),
+        HttpClient::new(),
+    );
+    wait(&mut rt_same, "p.error!==null");
+    assert_eq!(
+        run(&mut rt_same, "[p.error.code, p.error.message].join('|')"),
+        "4|Invalid MP4 box size"
+    );
+
+    // 2. Cross-origin no-CORS corrupt MP4 must NOT leak init-parse diagnostic.
+    let mut rt_cross = JsRuntime::new(
+        parse_html(&format!(
+            "<!doctype html><body><video id='p' muted src='{cross_base}/nocors.mp4'></video>"
+        )),
+        page_url.clone(),
+        HttpClient::new(),
+    );
+    wait(&mut rt_cross, "p.error!==null");
+    assert_eq!(
+        run(&mut rt_cross, "[p.error.code, p.error.message].join('|')"),
+        "4|Could not load or decode media"
+    );
+
+    // 3. Same-origin redirect to cross-origin no-CORS must also stay tainted on init failure.
+    let mut rt_redir = JsRuntime::new(
+        parse_html("<!doctype html><body><video id='p' muted src='/redir.mp4'></video>"),
+        page_url.clone(),
+        HttpClient::new(),
+    );
+    wait(&mut rt_redir, "p.error!==null");
+    assert_eq!(
+        run(&mut rt_redir, "[p.error.code, p.error.message].join('|')"),
+        "4|Could not load or decode media"
+    );
+
+    // 4. Cross-origin WITH CORS (ACAO: *) surfaces real diagnostic.
+    let mut rt_cors = JsRuntime::new(
+        parse_html(&format!(
+            "<!doctype html><body><video id='p' muted crossorigin='anonymous' src='{cross_base}/cors.mp4'></video>"
+        )),
+        page_url,
+        HttpClient::new(),
+    );
+    wait(&mut rt_cors, "p.error!==null");
+    assert_eq!(
+        run(&mut rt_cors, "[p.error.code, p.error.message].join('|')"),
+        "4|Invalid MP4 box size"
+    );
+
+    same_handle.join().unwrap();
+    cross_handle.join().unwrap();
 }

@@ -861,9 +861,104 @@ fn reset(rt: &mut JsRuntime, id: NodeId, cause: &'static str) {
         rt.media.post(id, "emptied");
     }
 }
+const MEDIA_ERROR_MAX_CHARS: usize = 256;
+
+fn is_sensitive_token(raw: &str) -> bool {
+    let token = raw.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '.')
+    });
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.starts_with("file:")
+        || lower.starts_with("data:")
+        || lower.starts_with("\\\\")
+    {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return true;
+    }
+    if token.starts_with('/') && token[1..].contains('/') {
+        return true;
+    }
+    if let Some((lhs, _)) = lower.split_once('=') {
+        let key = lhs.rsplit(['&', '?', ';']).next().unwrap_or(lhs);
+        if matches!(
+            key,
+            "token"
+                | "access_token"
+                | "auth"
+                | "authorization"
+                | "key"
+                | "api_key"
+                | "apikey"
+                | "secret"
+                | "sig"
+                | "signature"
+                | "password"
+                | "passwd"
+                | "cookie"
+                | "session"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Keeps real `ferrum_media` / MSE diagnostic messages while preventing
+/// cross-origin response leaks, control characters, local paths, URLs, or
+/// credential query tokens from surfacing in `MediaError.message` or logs.
+pub(super) fn sanitize_media_error(detail: &str, fallback: &str, tainted: bool) -> String {
+    if tainted {
+        return fallback.to_owned();
+    }
+    let mut out = String::new();
+    let mut has_plain = false;
+    for raw in detail
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if is_sensitive_token(raw) {
+            out.push_str("[redacted]");
+        } else {
+            has_plain = true;
+            out.push_str(raw);
+        }
+    }
+    if !has_plain || out.is_empty() {
+        return fallback.to_owned();
+    }
+    if out.chars().count() > MEDIA_ERROR_MAX_CHARS {
+        let keep = MEDIA_ERROR_MAX_CHARS.saturating_sub(3);
+        let cut = out
+            .char_indices()
+            .nth(keep)
+            .map_or(out.len(), |(idx, _)| idx);
+        out.truncate(cut);
+        out.push_str("...");
+    }
+    out
+}
+
 fn fail(rt: &mut JsRuntime, id: NodeId, code: u32, message: &str) {
     trace_element(rt, id, "element_error", match code {
         1 => "aborted", 2 => "network", 3 => "decode", _ => "unsupported",
+    });
+    rt.console.push(ConsoleEntry {
+        level: LogLevel::Warn,
+        text: format!("Media error (code {code}): {message}"),
     });
     let error = rt.alloc_plain_obj();
     for (n, label) in [
@@ -992,9 +1087,13 @@ fn select(rt: &mut JsRuntime, id: NodeId, attached: bool) {
     e.awaiting = true;
     let automatic = autoplay && !e.paused_by_user;
     rt.media.post(id, "loadstart");
-    let Ok(player) = open(rt, id, &src, object) else {
-        fail(rt, id, 4, "Unsupported media source");
-        return;
+    let player = match open(rt, id, &src, object) {
+        Ok(player) => player,
+        Err(detail) => {
+            let msg = sanitize_media_error(&detail, "Unsupported media source", false);
+            fail(rt, id, 4, &msg);
+            return;
+        }
     };
     if let Some(waker) = &rt.media.frame_waker {
         player.set_frame_waker(Arc::clone(waker));
@@ -1042,14 +1141,11 @@ fn present(rt: &mut JsRuntime, id: NodeId, now: f64) -> bool {
             e.rate,
         );
         let next = player.snapshot();
-        if next.failed.is_some() {
+        if let Some(detail) = next.failed.as_deref() {
             let ready = e.snap.ready;
-            fail(
-                rt,
-                id,
-                if ready { 3 } else { 4 },
-                "Could not load or decode media",
-            );
+            let tainted = next.origin_tainted || e.snap.origin_tainted;
+            let msg = sanitize_media_error(detail, "Could not load or decode media", tainted);
+            fail(rt, id, if ready { 3 } else { 4 }, &msg);
             return true;
         }
         if next.audio_error != e.last_audio_error {
@@ -1528,5 +1624,50 @@ impl JsRuntime {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::sanitize_media_error;
+
+    #[test]
+    fn sanitize_preserves_media_diagnostics_and_redacts_sensitive_data() {
+        assert_eq!(
+            sanitize_media_error("Invalid MP4 box size", "fallback", false),
+            "Invalid MP4 box size"
+        );
+        assert_eq!(
+            sanitize_media_error("IMFTransform::ProcessInput: HRESULT 0xc00d36b4", "fallback", false),
+            "IMFTransform::ProcessInput: HRESULT 0xc00d36b4"
+        );
+        assert_eq!(
+            sanitize_media_error("Failed loading https://user:pass@cdn.example/v.mp4?token=abc", "fallback", false),
+            "Failed loading [redacted]"
+        );
+        assert_eq!(
+            sanitize_media_error("Cannot open C:\\Users\\Alice\\secret.mp4", "fallback", false),
+            "Cannot open [redacted]"
+        );
+        assert_eq!(
+            sanitize_media_error("Query failed token=supersecret123", "fallback", false),
+            "Query failed [redacted]"
+        );
+        assert_eq!(
+            sanitize_media_error("Encrypted media\n\tis unsupported", "fallback", false),
+            "Encrypted media is unsupported"
+        );
+        assert_eq!(
+            sanitize_media_error("   ", "fallback", false),
+            "fallback"
+        );
+        assert_eq!(
+            sanitize_media_error("Invalid MP4 box size", "Could not load or decode media", true),
+            "Could not load or decode media"
+        );
+        let long = "A".repeat(400);
+        let truncated = sanitize_media_error(&long, "fallback", false);
+        assert_eq!(truncated.chars().count(), 256);
+        assert!(truncated.ends_with("..."));
     }
 }

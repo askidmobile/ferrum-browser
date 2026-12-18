@@ -623,6 +623,13 @@ pub enum ObjectKind {
     WasmMemory(WasmMemory),
     WasmGlobal(WasmGlobal),
     WasmTable(WasmTable),
+    Crypto(Option<ObjId>),
+    SubtleCrypto,
+    CryptoKey {
+        data: std::sync::Arc<crate::webcrypto::CryptoKeyData>,
+        algorithm: ObjId,
+        usages: ObjId,
+    },
 }
 
 impl std::fmt::Debug for ObjectKind {
