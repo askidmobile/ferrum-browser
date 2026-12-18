@@ -118,7 +118,7 @@ pub(crate) struct GlyphCacheKey {
 /// placements can be borrowed immutably while rasterizing glyphs mutably with
 /// zero `Arc::clone` refcount traffic per word.
 pub(crate) struct GlyphStore {
-    pub(super) fonts: Vec<TrueTypeFont>,
+    pub(super) fonts: Vec<Arc<TrueTypeFont>>,
     glyph_bytes: usize,
     pub(super) glyph_cache: FxMap<GlyphCacheKey, Arc<RasterizedGlyph>>,
 }
@@ -275,6 +275,13 @@ impl FontSystem {
     }
 
     pub fn add_font(&mut self, font: TrueTypeFont) -> Option<u16> {
+        self.add_shared_font(Arc::new(font))
+    }
+
+    pub fn add_shared_font(&mut self, font: Arc<TrueTypeFont>) -> Option<u16> {
+        if let Some(pos) = self.store.fonts.iter().position(|f| Arc::ptr_eq(f, &font)) {
+            return Some(pos as u16);
+        }
         if self.store.fonts.len() >= 512 {
             return None;
         }
@@ -283,8 +290,30 @@ impl FontSystem {
         Some(slot)
     }
 
+    pub fn font_at(&self, slot: u16) -> Option<Arc<TrueTypeFont>> {
+        self.store.fonts.get(slot as usize).cloned()
+    }
+
     pub fn web_faces(&self) -> &HashMap<String, Vec<WebFace>> {
         &self.custom_fonts
+    }
+
+    pub fn swap_web_faces(&mut self, other: &mut HashMap<String, Vec<WebFace>>) {
+        if !self.custom_fonts.is_empty() || !other.is_empty() {
+            if self.custom_fonts != *other {
+                self.shaping.invalidate();
+            }
+            std::mem::swap(&mut self.custom_fonts, other);
+        }
+    }
+
+    pub fn set_web_faces(&mut self, faces: HashMap<String, Vec<WebFace>>) -> bool {
+        if self.custom_fonts == faces {
+            return false;
+        }
+        self.shaping.invalidate();
+        self.custom_fonts = faces;
+        true
     }
 
     pub fn clear_web_faces(&mut self) {
@@ -346,7 +375,7 @@ impl FontSystem {
             && let Ok(ttf) = TrueTypeFont::from_bytes(bytes)
         {
             let slot = self.store.fonts.len() as u16;
-            self.store.fonts.push(ttf);
+            self.store.fonts.push(Arc::new(ttf));
             loaded = Some(slot);
         }
         self.named_slot_map.insert(key, loaded);

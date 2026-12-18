@@ -8009,3 +8009,497 @@ fn child_scroll_into_view_and_get_animations_flush_child_layout_without_prior_re
         "Element.scrollIntoView() inside a child iframe must flush child layout immediately and after mutations"
     );
 }
+
+#[test]
+fn child_focused_media_controls_handle_keyboard_shortcuts_in_child_realm() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:360px;height:200px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body style="margin:0">
+                <video id="v" controls style="width:240px;height:120px"></video>
+                <div style="height:1200px"></div>
+                <script>
+                  window.__volEvents = 0;
+                  window.__volRealmOk = true;
+                  const v = document.getElementById('v');
+                  v.addEventListener('volumechange', (e) => {
+                    window.__volEvents++;
+                    if (!(e instanceof Event) || (e instanceof parent.Event)) {
+                      window.__volRealmOk = false;
+                    }
+                  });
+                  v.focus();
+                <\/script>
+              </body>`;
+            </script>
+        </body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Ensure child video has focus, then press M (mute), ArrowDown (volume -0.05), ArrowUp (volume +0.05).
+    page.eval("document.getElementById('f').contentDocument.getElementById('v').focus()");
+    page.tick();
+    let mods = Modifiers::default();
+    for (key, code, key_code) in [
+        (Key::Char('m'), "KeyM", 77u32),
+        (Key::Down, "ArrowDown", 40u32),
+        (Key::Down, "ArrowDown", 40u32),
+        (Key::Up, "ArrowUp", 38u32),
+    ] {
+        page.app.handle_event(
+            WindowEvent::KeyDown {
+                key,
+                code: code.to_owned(),
+                key_code,
+                modifiers: mods,
+                repeat: false,
+            },
+            &mut page.win,
+        );
+        page.tick();
+    }
+
+    let state = page.eval(
+        r#"(() => {
+            const cw = document.getElementById('f').contentWindow;
+            const v = cw.document.getElementById('v');
+            return [
+                v.muted,
+                Math.round(v.volume * 100),
+                cw.scrollY,
+                cw.__volEvents >= 4,
+                cw.__volRealmOk,
+            ].join('|');
+        })()"#,
+    );
+    assert_eq!(
+        state, "true|95|0|true|true",
+        "focused <video controls> in a child iframe must handle M/Arrow keys via media_key in child realm without scrolling"
+    );
+
+    // preventDefault() on keydown must cancel media_key.
+    page.eval(
+        r#"
+        const cw = document.getElementById('f').contentWindow;
+        cw.document.getElementById('v').addEventListener('keydown', e => e.preventDefault());
+        "#,
+    );
+    page.app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Char('m'),
+            code: "KeyM".to_owned(),
+            key_code: 77,
+            modifiers: mods,
+            repeat: false,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("String(document.getElementById('f').contentDocument.getElementById('v').muted)"),
+        "true",
+        "preventDefault() on keydown must prevent native media_key toggle"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_visual_mirror_supports_ordinary_text_selection_highlight_and_copy() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <div id="outer" style="height:24px">outer</div>
+            <iframe id="f" style="display:block;width:400px;height:140px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body style="margin:0;padding:8px;font:16px sans-serif">
+                <p id="p" style="margin:0;line-height:24px">Hello selectable child text</p>
+                <script>
+                  window.__clicks = 0;
+                  document.getElementById('p').addEventListener('click', () => { window.__clicks++; });
+                <\/script>
+              </body>`;
+            </script>
+        </body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let mods = Modifiers::default();
+    let (x0, y0) = page.frame_point("f", 10.0, 18.0);
+    let (x1, y1) = page.frame_point("f", 260.0, 18.0);
+
+    page.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: x0,
+            y: y0,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x1,
+            y: y1,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    page.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: x1,
+            y: y1,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+
+    let tab = &page.app.tabs[page.app.active_tab];
+    let selected = tab.active_selected_text().to_owned();
+    let rect_count = tab.active_selection_rect_count();
+    let has_sel = tab.has_selection();
+    assert!(
+        has_sel && rect_count > 0 && selected.contains("Hello") && selected.contains("selectable"),
+        "dragging across ordinary text inside an in-heap visual mirror must select text and produce highlight rects, got has_sel={has_sel} rects={rect_count} text={selected:?}"
+    );
+    assert_eq!(
+        page.eval("String(document.getElementById('f').contentWindow.__clicks)"),
+        "0",
+        "releasing a text-selection drag in a child visual mirror must not fire a spurious click"
+    );
+
+    // Clicking outside the iframe clears the child visual mirror selection.
+    let (ox, oy) = page.frame_point("f", 10.0, -12.0);
+    page.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: ox,
+            y: oy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: ox,
+            y: oy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let tab = &page.app.tabs[page.app.active_tab];
+    assert!(
+        !tab.has_selection() && tab.active_selected_text().is_empty(),
+        "clicking outside the iframe must clear the child mirror selection"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_web_fonts_synchronize_to_owning_realm_canvas_without_leaking_to_parent() {
+    fn words(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+    fn triangle_woff2() -> Vec<u8> {
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0; 36];
+        hhea[4..8].copy_from_slice(&words(&[800, (-200i16) as u16]));
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+        let maxp = words(&[1, 0, 2]);
+        let cmap = words(&[
+            0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1, 0, 65, 0, 65, 0, 1,
+        ]);
+        let hmtx = vec![3, 1, 244, 1, 244];
+        let mut glyf = words(&[0, 0, 2, 0]);
+        for len in [4u32, 1, 3, 5, 0, 4, 0] {
+            glyf.extend(len.to_be_bytes());
+        }
+        glyf.extend(words(&[0, 1]));
+        glyf.extend([3, 0, 13, 94, 0, 144, 199, 187, 0, 0, 0, 0, 0]);
+        let mut fvar = words(&[1, 0, 16, 2, 1, 20, 0, 8]);
+        fvar.extend(b"wght");
+        fvar.extend(words(&[400, 0, 400, 0, 800, 0, 0, 256]));
+        let mut gvar = words(&[1, 0, 1, 0, 0, 26, 2, 0, 0, 26, 0, 0, 10]);
+        gvar.extend(words(&[1, 10, 9, 0x8000, 0x4000]));
+        gvar.extend([6, 0, 100, 50, 0, 100, 0, 0, 0x86, 0]);
+
+        let mut bytes = vec![0; 48];
+        bytes[..4].copy_from_slice(b"wOF2");
+        bytes[4..8].copy_from_slice(&65536u32.to_be_bytes());
+        bytes[12..14].copy_from_slice(&9u16.to_be_bytes());
+        let mut raw = Vec::new();
+        let mut total = 12 + 16 * 9;
+        for (code, table, transformed) in [
+            (0, cmap, None),
+            (1, head, None),
+            (2, hhea, None),
+            (67, hmtx, Some(8)),
+            (4, maxp, None),
+            (10, glyf, Some(22)),
+            (11, vec![], Some(6)),
+            (47, fvar, None),
+            (48, gvar, None),
+        ] {
+            let len = transformed.unwrap_or(table.len());
+            total += len.next_multiple_of(4);
+            bytes.extend([code, len as u8]);
+            if transformed.is_some() {
+                bytes.push(table.len() as u8);
+            }
+            raw.extend(table);
+        }
+        let block = (((raw.len() as u32 - 1) << 4) | (1 << 20)).to_le_bytes();
+        bytes[16..20].copy_from_slice(&(total as u32).to_be_bytes());
+        bytes[20..24].copy_from_slice(&(raw.len() as u32 + 4).to_be_bytes());
+        bytes.extend_from_slice(&block[..3]);
+        bytes.extend(raw);
+        bytes.push(3);
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        let size = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&size.to_be_bytes());
+        bytes
+    }
+
+    let font_bytes = triangle_woff2();
+    let (base, root_srv) = common::server_bytes(4, move |req, _| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "").into_bytes();
+        }
+        if req.starts_with("GET /child-tri.woff2 ") {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: font/woff2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                font_bytes.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&font_bytes);
+            return out;
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <canvas id="pc" width="120" height="40"></canvas>
+            <iframe id="f" style="display:block;width:300px;height:120px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><head><style>
+                @font-face { font-family: "ChildTri"; font-weight: 400 800; src: url("/child-tri.woff2"); }
+                #s { display: inline-block; font: 400 20px "ChildTri"; }
+              </style></head><body style="margin:0">
+                <span id="s">AAA</span>
+                <canvas id="cc" width="120" height="40"></canvas>
+              </body>`;
+            </script>
+        </body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html).into_bytes()
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    loop {
+        page.tick();
+        let w = page.eval(
+            r#"(() => {
+                const cd = document.getElementById('f').contentDocument;
+                const c = cd && cd.getElementById('cc');
+                if (!c) return '0';
+                const ctx = c.getContext('2d');
+                ctx.font = '400 20px "ChildTri"';
+                return String(Math.round(ctx.measureText('AAA').width * 100) / 100);
+            })()"#,
+        );
+        if w == "30" || start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let res = page.eval(
+        r#"(() => {
+            const cw = document.getElementById('f').contentWindow;
+            const cd = cw.document;
+            const domW = Math.round(cd.getElementById('s').getBoundingClientRect().width * 100) / 100;
+
+            const cctx = cd.getElementById('cc').getContext('2d');
+            cctx.font = '400 20px "ChildTri"';
+            const childCanvasW = Math.round(cctx.measureText('AAA').width * 100) / 100;
+            // Cross-realm method invocation via parent prototype must still use child canvas realm fonts.
+            const crossCanvasW = Math.round(CanvasRenderingContext2D.prototype.measureText.call(cctx, 'AAA').width * 100) / 100;
+            cctx.fillStyle = '#000';
+            cctx.fillText('AAA', 0, 20);
+            const ink = cctx.getImageData(0, 0, 40, 25).data.some((v, i) => i % 4 === 3 && v > 0);
+
+            const pctx = document.getElementById('pc').getContext('2d');
+            pctx.font = '400 20px "ChildTri"';
+            const parentCanvasW = Math.round(pctx.measureText('AAA').width * 100) / 100;
+
+            return [domW === 30, childCanvasW === 30, crossCanvasW === 30, ink, parentCanvasW !== 30].join('|');
+        })()"#,
+    );
+    assert_eq!(
+        res, "true|true|true|true|true",
+        "child @font-face must synchronize to the child realm's canvas/text metrics without leaking to the parent realm"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn window_focus_blur_activity_events_notify_only_focused_child_chain() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+            <input id="main-in">
+            <iframe id="f1"></iframe>
+            <iframe id="f2"></iframe>
+        </body>"#,
+    );
+    rt.initialize_visibility(true, true);
+
+    rt.eval_script(
+        r#"
+        window.__log = [];
+        const record = (tag, win) => {
+            win.addEventListener('blur', () => window.__log.push(tag + ':blur:' + win.document.hasFocus()));
+            win.addEventListener('focus', () => window.__log.push(tag + ':focus:' + win.document.hasFocus()));
+        };
+        record('main', window);
+
+        const f1 = document.getElementById('f1');
+        const f2 = document.getElementById('f2');
+        record('f1', f1.contentWindow);
+        record('f2', f2.contentWindow);
+
+        const c1In = f1.contentDocument.createElement('input');
+        c1In.id = 'c1-in';
+        f1.contentDocument.body.appendChild(c1In);
+
+        const nested = f1.contentDocument.createElement('iframe');
+        nested.id = 'nested';
+        f1.contentDocument.body.appendChild(nested);
+        record('nested', nested.contentWindow);
+
+        const nIn = nested.contentDocument.createElement('input');
+        nIn.id = 'n-in';
+        nested.contentDocument.body.appendChild(nIn);
+
+        // 1. Focus an input in the main document: children must NOT receive blur/focus.
+        document.getElementById('main-in').focus();
+        "#,
+    )
+    .unwrap();
+
+    rt.update_visibility(true, false);
+    rt.update_visibility(true, true);
+    assert_eq!(
+        eval(&mut rt, "window.__log.join(',')"),
+        "main:blur:false,main:focus:true",
+        "browser focus loss/gain while main document has focus must not broadcast blur/focus to unfocused child windows"
+    );
+
+    // 2. Focus an input inside nested iframe (main -> f1 -> nested); sibling f2 remains unfocused.
+    rt.eval_script(
+        r#"
+        document.getElementById('f1').contentDocument.getElementById('nested').contentDocument.getElementById('n-in').focus();
+        window.__log.length = 0;
+        "#,
+    )
+    .unwrap();
+    rt.update_visibility(true, false);
+    rt.update_visibility(true, true);
+    assert_eq!(
+        eval(&mut rt, "window.__log.join(',')"),
+        "main:blur:false,nested:blur:false,f1:blur:false,main:focus:true,f1:focus:true,nested:focus:true",
+        "browser focus loss/gain while a nested child has focus must notify only the focused child-realm chain, not unfocused sibling iframes"
+    );
+}
+
+#[test]
+fn discarding_child_iframe_revokes_child_created_blob_urls_and_reclaims_realm() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f1\"></iframe><iframe id=\"f2\"></iframe></body>");
+
+    rt.eval_script(
+        r#"
+        (() => {
+            const parentBlob = new Blob(['from-parent']);
+
+            // f1: child creates two Blob URLs (one from child Blob, one from parent Blob).
+            const f1 = document.getElementById('f1');
+            const cw1 = f1.contentWindow;
+            window.__uChildBlob = cw1.URL.createObjectURL(new cw1.Blob(['from-child']));
+            window.__uParentBlobByChild = cw1.URL.createObjectURL(parentBlob);
+
+            // f2: parent creates a Blob URL from a child Blob — owned by parent document!
+            const f2 = document.getElementById('f2');
+            const cw2 = f2.contentWindow;
+            window.__uChildBlobByParent = URL.createObjectURL(new cw2.Blob(['held-by-parent']));
+
+            window.__before = '';
+            Promise.all([
+                fetch(window.__uChildBlob).then(r => r.text()),
+                fetch(window.__uParentBlobByChild).then(r => r.text()),
+                fetch(window.__uChildBlobByParent).then(r => r.text()),
+            ]).then(vals => { window.__before = vals.join('|'); });
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(
+        eval(&mut rt, "window.__before"),
+        "from-child|from-parent|held-by-parent",
+        "blob URLs must resolve before iframe teardown"
+    );
+
+    // Detach f1 with zero retained references to cw1/f1: both URLs created by f1 must be revoked and f1's realm reclaimed!
+    rt.eval_script("document.getElementById('f1').remove();").unwrap();
+    rt.collect_garbage();
+    assert_eq!(
+        rt.active_child_realm_count(),
+        1,
+        "only f2 should remain active after removing f1"
+    );
+    assert_eq!(
+        rt.live_realm_count(),
+        2,
+        "discarded f1 realm must be reclaimed by GC once its child-created Blob URLs are revoked (main + f2 only)"
+    );
+
+    // Detach f2: parent-created URL referencing f2's Blob must STILL resolve!
+    rt.eval_script(
+        r#"
+        document.getElementById('f2').remove();
+        window.__after = ['', '', ''];
+        fetch(window.__uChildBlob).then(() => { window.__after[0] = 'ok'; }, () => { window.__after[0] = 'revoked'; });
+        fetch(window.__uParentBlobByChild).then(() => { window.__after[1] = 'ok'; }, () => { window.__after[1] = 'revoked'; });
+        fetch(window.__uChildBlobByParent).then(r => r.text()).then(t => { window.__after[2] = t; }, () => { window.__after[2] = 'revoked'; });
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(
+        eval(&mut rt, "window.__after.join('|')"),
+        "revoked|revoked|held-by-parent",
+        "tearing down a child iframe must revoke URLs created by that child (even for parent Blobs) while preserving parent-created URLs"
+    );
+
+    // Explicitly revoking parent's URL releases f2's Blob and allows GC to reclaim f2's realm too.
+    rt.eval_script("URL.revokeObjectURL(window.__uChildBlobByParent);").unwrap();
+    rt.collect_garbage();
+    assert_eq!(
+        rt.live_realm_count(),
+        1,
+        "revoking the remaining parent-owned Blob URL must allow GC to reclaim f2's realm"
+    );
+}

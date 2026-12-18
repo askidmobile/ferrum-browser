@@ -39,10 +39,16 @@ impl JsRuntime {
         }
         if old_focus != self.page_focused {
             let name = if self.page_focused { "focus" } else { "blur" };
+            let mut focused_children = self
+                .focused_node
+                .map(|nid| crate::realms::focused_child_realm_chain(self, nid))
+                .unwrap_or_default();
+            if !self.page_focused {
+                focused_children.reverse();
+            }
             let ev = events::create(self, name, true);
             events::dispatch(self, self.global_obj, ev);
-            let child_realms = self.realms.active_child_realms();
-            for realm in child_realms {
+            for realm in focused_children {
                 if !self.realms.is_active(realm) {
                     continue;
                 }

@@ -1045,6 +1045,25 @@ impl Tab {
             self.selected_text.clear();
             self.needs_repaint = true;
         }
+        self.clear_mirror_selections();
+    }
+
+    pub(crate) fn selected_text_str(&self) -> &str {
+        if !self.selected_text.is_empty() {
+            return self.selected_text.as_str();
+        }
+        self.mirror_selected_text().unwrap_or("")
+    }
+
+    pub fn active_selected_text(&self) -> &str {
+        self.selected_text_str()
+    }
+
+    pub fn active_selection_rect_count(&self) -> usize {
+        if !self.sel_rects.is_empty() {
+            return self.sel_rects.len();
+        }
+        self.mirror_selection_rect_count()
     }
 
     pub fn copy_selected_text(&self) -> bool {
@@ -1052,8 +1071,9 @@ impl Tab {
             w.post(Command::Copy);
             return w.selected;
         }
-        if !self.selected_text.is_empty() {
-            set_clipboard(&self.http,&self.selected_text)
+        let text = self.selected_text_str();
+        if !text.is_empty() {
+            set_clipboard(&self.http, text)
         } else {
             false
         }
@@ -6506,6 +6526,15 @@ impl Tab {
             self.needs_repaint = true;
             return (cursor, hit);
         }
+        if self.mouse_buttons_mask & 1 != 0
+            && let Some(pid) = self.frames.pressed
+            && self.frames.is_visual_mirror(pid)
+            && self.mirror_is_selecting()
+            && let Some((vp, x, y)) = self.frame_coords(pid, vp_rect, sx, sy)
+            && self.mirror_drag_select(pid, vp, x, y)
+        {
+            return (CursorIcon::Text, hit);
+        }
         // Handle webpage drag text selection
         if self.selecting_text
             && let (Some(anchor), Some(lt)) = (self.sel_anchor_page, &self.layout)
@@ -6661,6 +6690,9 @@ impl Tab {
                 }
                 self.needs_repaint = true;
                 return;
+            }
+            if button == MouseButton::Left {
+                self.clear_selection();
             }
             self.mirror_blur();
             self.frames.focus = Some(id);
@@ -7210,6 +7242,7 @@ impl Tab {
         if button == MouseButton::Left {
             self.set_active_node(None);
             self.selecting_text = false;
+            self.end_mirror_selecting();
             finished_range = self.active_range.take();
         }
         if let Some(mut drag) = finished_range {

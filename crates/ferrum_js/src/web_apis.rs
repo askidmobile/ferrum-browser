@@ -6019,9 +6019,15 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
             let max_width = a.get(3)
                 .filter(|v| !matches!(v, JsVal::Undefined))
                 .map(|v| v.to_number() as f32);
-            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.fill_text_fitted(&mut rt.fonts, &txt, x, y, max_width);
-            }
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                    c.fill_text_fitted(&mut rt.fonts, &txt, x, y, max_width);
+                }
+            });
             sync_canvas2d_to_dom(rt, nid);
         }
         Ok(JsVal::Undefined)
@@ -6038,26 +6044,40 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
                     Some(v.to_number() as f32)
                 }
             });
-            if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
-                c.stroke_text(&mut rt.fonts, &txt, x, y, max_width);
-            }
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get_mut(&nid) {
+                    c.stroke_text(&mut rt.fonts, &txt, x, y, max_width);
+                }
+            });
             sync_canvas2d_to_dom(rt, nid);
         }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(cp, "measureText", |rt, this, a| {
         let txt = a.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
-        let w = if let Some(nid) = unwrap_c2d(rt, &this)
-            && let Some(c) = rt.canvas2d_map.get(&nid)
-        {
-            rt.fonts.measure_text(
-                &txt,
-                &c.state.font_family,
-                c.state.font_size,
-                c.state.font_weight,
-                c.state.font_italic,
-                0.0,
-            )
+        let w = if let Some(nid) = unwrap_c2d(rt, &this) {
+            let canvas_realm = rt
+                .realms
+                .realm_for_doc(rt.doc.nodes[nid.0].owner_doc)
+                .unwrap_or(rt.realms.current);
+            rt.with_realm(canvas_realm, |rt| {
+                if let Some(c) = rt.canvas2d_map.get(&nid) {
+                    rt.fonts.measure_text(
+                        &txt,
+                        &c.state.font_family,
+                        c.state.font_size,
+                        c.state.font_weight,
+                        c.state.font_italic,
+                        0.0,
+                    )
+                } else {
+                    0.0
+                }
+            })
         } else {
             0.0
         };

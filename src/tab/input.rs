@@ -718,7 +718,7 @@ impl Tab {
             self.needs_repaint=true;
             return true;
         }
-        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text.is_empty() {
+        if mods.ctrl && !mods.alt && key == Key::Char('c') && !self.selected_text_str().is_empty() {
             self.copy_selected_text();
             return true;
         }
@@ -1167,6 +1167,33 @@ impl Tab {
             return true;
         }
         if self.handle_select_popup_key_down(key) {
+            return true;
+        }
+        if !mods.ctrl
+            && !mods.alt
+            && let Some(js) = &mut self.js
+            && Self::mirror_focused_node(js, realm).is_some()
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let handled = js.media_key(code);
+            js.leave_realm(prev);
+            if handled {
+                self.suppress_char = matches!(key, Key::Char(_) | Key::Space);
+                self.needs_repaint = true;
+                return true;
+            }
+        }
+        if mods.ctrl
+            && !mods.alt
+            && key == Key::Char('c')
+            && !self.selected_text_str().is_empty()
+            && !self.js.as_ref().is_some_and(|js| {
+                Self::mirror_focused_node(js, realm)
+                    .and_then(|id| js.doc.as_element(id))
+                    .is_some_and(|el| el.is_text_control() && !el.selection_range().is_empty())
+            })
+        {
+            self.copy_selected_text();
             return true;
         }
         if key == Key::Tab && !mods.ctrl && !mods.alt {

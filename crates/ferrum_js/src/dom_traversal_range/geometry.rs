@@ -182,38 +182,39 @@ fn measure_in_realm(rt: &mut JsRuntime, r: &RangeState, realm: u16) -> Vec<Rect>
             off_y,
         )
     };
-    // Text editors frequently ask about a single character or caret.
-    // Keep that path free of per-document maps and subtree scans.
-    if start == end
-        && let NodeKind::Text(text) = &rt.doc.nodes[start.0].kind
-    {
-        let match_node = match live_to_mirror.as_ref() {
-            Some(map) => match map.get(&start) {
-                Some(&m) => m,
-                None => return Vec::new(),
-            },
-            None => start,
-        };
-        let mut span = TextSpan::new(text, r.start_offset, r.end_offset);
-        let mut out = Vec::new();
-        let axes = if realm == 0 {
-            rt.view.scroll_axes()
-        } else {
-            ferrum_layout::ScrollAxes {
-                x: &child_off_x,
-                y: &child_off_y,
+    rt.with_realm(realm, |rt| {
+        // Text editors frequently ask about a single character or caret.
+        // Keep that path free of per-document maps and subtree scans.
+        if start == end
+            && let NodeKind::Text(text) = &rt.doc.nodes[start.0].kind
+        {
+            let match_node = match live_to_mirror.as_ref() {
+                Some(map) => match map.get(&start) {
+                    Some(&m) => m,
+                    None => return Vec::new(),
+                },
+                None => start,
+            };
+            let mut span = TextSpan::new(text, r.start_offset, r.end_offset);
+            let mut out = Vec::new();
+            let axes = if realm == 0 {
+                rt.view.scroll_axes()
+            } else {
+                ferrum_layout::ScrollAxes {
+                    x: &child_off_x,
+                    y: &child_off_y,
+                }
+            };
+            for (_, rect) in layout.selected_text_rects(scroll, &axes, |run| {
+                if run.text_node != match_node {
+                    return None;
+                }
+                span.fragment(run, &mut rt.fonts)
+            }) {
+                append(&mut out, rect);
             }
-        };
-        for (_, rect) in layout.selected_text_rects(scroll, &axes, |run| {
-            if run.text_node != match_node {
-                return None;
-            }
-            span.fragment(run, &mut rt.fonts)
-        }) {
-            append(&mut out, rect);
+            return out;
         }
-        return out;
-    }
 
     let root = common_ancestor(&rt.doc, start, end);
     let partial: HashSet<_> = ancestor_chain_from_root(&rt.doc, start)
@@ -298,6 +299,7 @@ fn measure_in_realm(rt: &mut JsRuntime, r: &RangeState, realm: u16) -> Vec<Rect>
         }
     }
     out
+    })
 }
 
 // Inline layout emits one run per word. Return a single contiguous rect

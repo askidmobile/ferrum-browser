@@ -2082,6 +2082,7 @@ impl Tab {
                 client_y,
                 offset_x,
                 offset_y,
+                page_pt,
                 cursor,
                 link_url,
                 layout,
@@ -2113,6 +2114,11 @@ impl Tab {
                     el.selection = Some((el.selection_ends().0, pos));
                     js.doc.mark_tree_mutated(live_node);
                     js.doc.mark_dirty();
+                } else if self.mouse_buttons_mask & 1 != 0
+                    && self.update_mirror_text_selection(realm, page_pt)
+                {
+                    self.needs_repaint = true;
+                    return CursorIcon::Text;
                 }
                 self.needs_repaint = true;
                 cursor
@@ -2255,11 +2261,16 @@ impl Tab {
                 client_y,
                 offset_x,
                 offset_y,
+                page_pt,
+                is_interactive,
                 layout,
                 zoom,
                 ..
             } => {
                 self.leave_child(Some(id));
+                if button == MouseButton::Left {
+                    self.clear_selection();
+                }
                 self.mirror_update_live_pointer(
                     realm, live_node, client_x, client_y, offset_x, offset_y, mods, false,
                 );
@@ -2283,6 +2294,7 @@ impl Tab {
                 let mut open_select_node = None;
                 let mut start_range_node: Option<(u16, NodeId, String)> = None;
                 let mut active_target = None;
+                let mut start_text_selection = false;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -2400,6 +2412,9 @@ impl Tab {
                         {
                             start_range_node = Some((realm, target, el.range_value_string()));
                         }
+                        if !is_interactive && captured.is_none() && start_range_node.is_none() {
+                            start_text_selection = true;
+                        }
                     }
                     js.doc.mark_dirty();
                     js.leave_realm(prev);
@@ -2407,6 +2422,9 @@ impl Tab {
                 let _ = self.sync_focus_from_js();
                 if button == MouseButton::Left {
                     self.set_mirror_active_node(active_target);
+                    if start_text_selection {
+                        self.begin_mirror_text_selection(realm, page_pt);
+                    }
                 }
                 if let Some((range_realm, range_id, initial_value)) = start_range_node {
                     let thumb_grab = self.js.as_ref().and_then(|js| {
@@ -2461,6 +2479,9 @@ impl Tab {
     ) -> TabAction {
         let press = self.frames.mirror_press.take();
         let press_remote = self.frames.mirror_press_remote.take();
+        if button == MouseButton::Left {
+            self.end_mirror_selecting();
+        }
         let mut finished_range = if button == MouseButton::Left {
             self.active_range.take()
         } else {
@@ -2603,6 +2624,8 @@ impl Tab {
                     pressed && button == MouseButton::Right && outer_vp.contains(sx, sy);
                 let mut allow_menu = right_click;
                 let mut context_link: Option<String> = None;
+                let mirror_has_selection = find_mirror_child(&self.frames.children, realm)
+                    .is_some_and(|c| !c.tab.selected_text.is_empty());
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -2744,6 +2767,7 @@ impl Tab {
                         tab_action = TabAction::OpenNewTab(u);
                     }
                     if button == MouseButton::Left
+                        && !mirror_has_selection
                         && let Some((press_realm, press_node, MouseButton::Left)) = press
                         && press_realm == realm
                         && let Some(target) = if let Some(cap) = captured {
@@ -2894,6 +2918,7 @@ impl Tab {
 struct PreservedMirrorTree {
     realm: u16,
     scroll_notified: (f32, f32),
+    selection: (bool, Option<(f32, f32)>, Vec<Rect>, String),
     css: Option<ferrum_js::PreservedMirrorCssState>,
     stylesheets: HashMap<String, Rc<Stylesheet>>,
     font_set: fonts::FontSet,
@@ -2904,6 +2929,12 @@ struct PreservedMirrorTree {
 fn snapshot_mirror_css_tree(child: &mut Child) -> PreservedMirrorTree {
     let realm = child.mirror_realm;
     let scroll_notified = child.mirror_scroll_notified;
+    let selection = (
+        child.tab.selecting_text,
+        child.tab.sel_anchor_page,
+        std::mem::take(&mut child.tab.sel_rects),
+        std::mem::take(&mut child.tab.selected_text),
+    );
     let css = child
         .tab
         .js
@@ -2935,6 +2966,7 @@ fn snapshot_mirror_css_tree(child: &mut Child) -> PreservedMirrorTree {
     PreservedMirrorTree {
         realm,
         scroll_notified,
+        selection,
         css,
         stylesheets,
         font_set,
@@ -2978,6 +3010,7 @@ fn install_mirror_doc(
 ) -> (u16, u64, (f32, f32), HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
     let (
         scroll_notified,
+        preserved_selection,
         preserved_css,
         preserved_sheets,
         preserved_font_set,
@@ -2990,13 +3023,26 @@ fn install_mirror_doc(
             } else {
                 (0.0, 0.0)
             },
+            if p.realm == mirror.realm {
+                Some(p.selection)
+            } else {
+                None
+            },
             p.css,
             p.stylesheets,
             Some(p.font_set),
             p.fonts,
             p.children,
         ),
-        None => ((0.0, 0.0), None, HashMap::new(), None, None, HashMap::new()),
+        None => (
+            (0.0, 0.0),
+            None,
+            None,
+            HashMap::new(),
+            None,
+            None,
+            HashMap::new(),
+        ),
     };
     let csp = mirror.csp.or_else(|| fallback_csp.cloned());
     let mirror_url = mirror.base_url;
@@ -3011,6 +3057,12 @@ fn install_mirror_doc(
         storage,
     );
     tab.preserved_mirror_css.clear();
+    if let Some((selecting, anchor, rects, text)) = preserved_selection {
+        tab.selecting_text = selecting;
+        tab.sel_anchor_page = anchor;
+        tab.sel_rects = rects;
+        tab.selected_text = text;
+    }
     if let Some(fs) = preserved_font_set {
         tab.font_set = fs;
     }
@@ -3407,6 +3459,9 @@ fn sync_mirror_images_recursive(js: &mut JsRuntime, child: &Child) {
 fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) -> bool {
     let mut notified = false;
     sync_mirror_images_recursive(js, child);
+    if let Some(mirror_js) = child.tab.js.as_ref() {
+        js.sync_mirror_fonts(child.mirror_realm, &mirror_js.fonts);
+    }
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
         let mirror_loading = child.tab.pending_css_requests > 0;
@@ -3512,6 +3567,8 @@ enum MirrorHit {
         client_y: f32,
         offset_x: f32,
         offset_y: f32,
+        page_pt: (f32, f32),
+        is_interactive: bool,
         cursor: CursorIcon,
         link_url: Option<String>,
         media_action: Option<ferrum_layout::MediaAction>,
@@ -3620,7 +3677,21 @@ fn resolve_mirror_hit(
     let zoom = child.tab.zoom.max(0.1);
     let client_x = (x - vp.x) / zoom;
     let client_y = (y - vp.y) / zoom;
+    let page_pt = (
+        (x - vp.x + child.tab.scroll_x) / zoom,
+        (y - vp.y + child.tab.scroll_y) / zoom,
+    );
+    let is_canvas = hit
+        .as_ref()
+        .and_then(|h| child.tab.js.as_ref()?.doc.as_element(h.node))
+        .is_some_and(|e| e.tag_name == "canvas");
     let media_action = hit.as_ref().and_then(|h| h.media_action);
+    let is_interactive = hit.as_ref().is_some_and(|h| {
+        h.form_input.is_some()
+            || h.link_href.is_some()
+            || is_canvas
+            || h.media_action.is_some()
+    });
     Some(MirrorHit::Live {
         realm: child.mirror_realm,
         live_node,
@@ -3629,12 +3700,220 @@ fn resolve_mirror_hit(
         client_y,
         offset_x: hit.as_ref().map_or(client_x, |h| h.offset_x),
         offset_y: hit.as_ref().map_or(client_y, |h| h.offset_y),
+        page_pt,
+        is_interactive,
         cursor,
         link_url: hit.and_then(|h| h.link_href),
         media_action,
         layout: child.tab.layout.clone(),
         zoom: child.tab.zoom,
     })
+}
+
+fn find_mirror_child<'a>(children: &'a HashMap<NodeId, Child>, realm: u16) -> Option<&'a Child> {
+    for child in children.values() {
+        if !child.is_visual_mirror() {
+            continue;
+        }
+        if child.mirror_realm == realm {
+            return Some(child);
+        }
+        if let Some(found) = find_mirror_child(&child.tab.frames.children, realm) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn with_mirror_child_mut(
+    children: &mut HashMap<NodeId, Child>,
+    realm: u16,
+    f: &mut impl FnMut(&mut Child) -> bool,
+) -> bool {
+    for child in children.values_mut() {
+        if !child.is_visual_mirror() {
+            continue;
+        }
+        if child.mirror_realm == realm {
+            return f(child);
+        }
+        if with_mirror_child_mut(&mut child.tab.frames.children, realm, f) {
+            child.tab.needs_repaint = true;
+            return true;
+        }
+    }
+    false
+}
+
+fn clear_mirror_selection_recursive(child: &mut Child) -> bool {
+    let mut cleared = false;
+    child.tab.selecting_text = false;
+    child.tab.sel_anchor_page = None;
+    if !child.tab.sel_rects.is_empty() || !child.tab.selected_text.is_empty() {
+        child.tab.sel_rects.clear();
+        child.tab.selected_text.clear();
+        child.tab.needs_repaint = true;
+        cleared = true;
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() && clear_mirror_selection_recursive(nested) {
+            child.tab.needs_repaint = true;
+            cleared = true;
+        }
+    }
+    cleared
+}
+
+fn end_mirror_selecting_recursive(child: &mut Child) {
+    child.tab.selecting_text = false;
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() {
+            end_mirror_selecting_recursive(nested);
+        }
+    }
+}
+
+fn find_mirror_selected_text_recursive(child: &Child) -> Option<&str> {
+    if !child.tab.selected_text.is_empty() {
+        return Some(child.tab.selected_text.as_str());
+    }
+    for nested in child.tab.frames.children.values() {
+        if nested.is_visual_mirror()
+            && let Some(text) = find_mirror_selected_text_recursive(nested)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn mirror_is_selecting_recursive(child: &Child) -> bool {
+    if child.tab.selecting_text {
+        return true;
+    }
+    child
+        .tab
+        .frames
+        .children
+        .values()
+        .any(|nested| nested.is_visual_mirror() && mirror_is_selecting_recursive(nested))
+}
+
+impl Tab {
+    fn begin_mirror_text_selection(&mut self, realm: u16, page_pt: (f32, f32)) {
+        with_mirror_child_mut(&mut self.frames.children, realm, &mut |child| {
+            child.tab.selecting_text = true;
+            child.tab.sel_anchor_page = Some(page_pt);
+            false
+        });
+    }
+
+    fn update_mirror_text_selection(&mut self, realm: u16, page_pt: (f32, f32)) -> bool {
+        with_mirror_child_mut(&mut self.frames.children, realm, &mut |child| {
+            if !child.tab.selecting_text {
+                return false;
+            }
+            if let (Some(anchor), Some(lt)) = (child.tab.sel_anchor_page, &child.tab.layout) {
+                let dist = ((page_pt.0 - anchor.0).powi(2) + (page_pt.1 - anchor.1).powi(2)).sqrt();
+                if dist > 6.0 {
+                    let (txt, rects) = lt.extract_selected_text(anchor, page_pt);
+                    child.tab.selected_text = txt;
+                    child.tab.sel_rects = rects;
+                    child.tab.needs_repaint = true;
+                }
+            }
+            true
+        })
+    }
+
+    pub(super) fn mirror_is_selecting(&self) -> bool {
+        self.frames
+            .children
+            .values()
+            .any(|c| c.is_visual_mirror() && mirror_is_selecting_recursive(c))
+    }
+
+    pub(super) fn mirror_drag_select(&mut self, id: NodeId, vp: Rect, x: f32, y: f32) -> bool {
+        let clamped_x = x.clamp(vp.x, vp.x + vp.width.max(1.0) - 1.0);
+        let clamped_y = y.clamp(vp.y, vp.y + vp.height.max(1.0) - 1.0);
+        let resolved = self
+            .frames
+            .children
+            .get_mut(&id)
+            .and_then(|c| resolve_mirror_hit(c, vp, clamped_x, clamped_y, false));
+        if let Some(MirrorHit::Live { realm, page_pt, .. }) = resolved {
+            if self.update_mirror_text_selection(realm, page_pt) {
+                self.needs_repaint = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn clear_mirror_selections(&mut self) -> bool {
+        let mut cleared = false;
+        for child in self.frames.children.values_mut() {
+            if child.is_visual_mirror() && clear_mirror_selection_recursive(child) {
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.needs_repaint = true;
+        }
+        cleared
+    }
+
+    pub(super) fn end_mirror_selecting(&mut self) {
+        for child in self.frames.children.values_mut() {
+            if child.is_visual_mirror() {
+                end_mirror_selecting_recursive(child);
+            }
+        }
+    }
+
+    pub(super) fn mirror_selected_text(&self) -> Option<&str> {
+        for child in self.frames.children.values() {
+            if child.is_visual_mirror()
+                && let Some(text) = find_mirror_selected_text_recursive(child)
+            {
+                return Some(text);
+            }
+        }
+        if let Some(id) = self.frames.focus
+            && let Some(child) = self.frames.children.get(&id)
+            && !child.is_visual_mirror()
+            && !child.tab.selected_text.is_empty()
+        {
+            return Some(child.tab.selected_text.as_str());
+        }
+        None
+    }
+
+    pub(super) fn mirror_selection_rect_count(&self) -> usize {
+        fn count_recursive(child: &Child) -> usize {
+            if !child.tab.sel_rects.is_empty() {
+                return child.tab.sel_rects.len();
+            }
+            for nested in child.tab.frames.children.values() {
+                if nested.is_visual_mirror() {
+                    let n = count_recursive(nested);
+                    if n > 0 {
+                        return n;
+                    }
+                }
+            }
+            0
+        }
+        for child in self.frames.children.values() {
+            if child.is_visual_mirror() {
+                let n = count_recursive(child);
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+        0
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

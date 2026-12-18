@@ -196,7 +196,7 @@ pub(crate) struct State {
     queue: VecDeque<MediaTask>,
     dispatching: Vec<ObjId>,
     ranges: HashMap<ObjId, Vec<(i64, i64)>>,
-    urls: HashMap<String, ObjId>,
+    urls: HashMap<String, (u16, ObjId)>,
     dirty_nodes: Vec<NodeId>,
     frame_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     gpu_video_overlay: bool,
@@ -211,7 +211,7 @@ impl State {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.urls
             .values()
-            .copied()
+            .map(|&(_, id)| id)
             .chain(self.items.values().flat_map(|e| {
                 e.promises
                     .iter()
@@ -234,6 +234,20 @@ impl State {
     pub fn sweep(&mut self, marked: &[bool]) {
         self.mse.sweep(marked);
         self.ranges.retain(|id, _| marked.get(id.0) == Some(&true));
+    }
+    pub(crate) fn discard_realm(
+        &mut self,
+        realm: u16,
+        doc: &ferrum_html::Document,
+        doc_root: Option<NodeId>,
+    ) {
+        self.urls.retain(|_, (owner_realm, _)| *owner_realm != realm);
+        if let Some(root) = doc_root {
+            let belongs = |nid: NodeId| doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == root);
+            self.items.retain(|&nid, _| !belongs(nid));
+            self.queue.retain(|t| !belongs(t.id));
+            self.dirty_nodes.retain(|&nid| !belongs(nid));
+        }
     }
     fn post(&mut self, id: NodeId, event: &'static str) {
         let generation = self.items.get(&id).map_or(0, |e| e.generation);
@@ -459,11 +473,11 @@ fn object_url(rt: &mut JsRuntime, value: &JsVal) -> ResultVal {
         &uuid[16..20],
         &uuid[20..]
     );
-    rt.media.urls.insert(url.clone(), id);
+    rt.media.urls.insert(url.clone(), (rt.realms.current, id));
     Ok(JsVal::str(url))
 }
 pub(crate) fn lookup_blob(rt: &JsRuntime, url: &str) -> Option<std::rc::Rc<crate::blob::Blob>> {
-    let id = *rt.media.urls.get(url.split('#').next()?)?;
+    let (_, id) = *rt.media.urls.get(url.split('#').next()?)?;
     crate::blob::read(rt, &JsVal::Object(id))
 }
 pub(crate) fn install_urls(rt:&mut JsRuntime) {
@@ -1016,8 +1030,8 @@ fn open(
     src: &str,
     object: Option<ObjId>,
 ) -> Result<Player, String> {
-    let url = Url::parse_web(src, Some(&rt.document_base_url))?;
-    if let Some(object) = object.or_else(|| rt.media.urls.get(src).copied()) {
+    let url = Url::parse_web(src, Some(rt.node_base_url(id)))?;
+    if let Some(object) = object.or_else(|| rt.media.urls.get(src).map(|&(_, id)| id)) {
         if rt
             .csp
             .as_ref()

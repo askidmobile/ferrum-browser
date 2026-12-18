@@ -90,6 +90,7 @@ pub(crate) struct RealmIntrinsics {
     pub queries_orientation: Option<ObjId>,
     pub queries_landscape: Option<bool>,
     pub timeline: crate::performance::Timeline,
+    pub web_faces: HashMap<String, Vec<ferrum_render::text::WebFace>>,
 }
 
 impl RealmIntrinsics {
@@ -152,6 +153,7 @@ impl RealmIntrinsics {
             queries_orientation: None,
             queries_landscape: None,
             timeline: Default::default(),
+            web_faces: HashMap::new(),
         }
     }
 
@@ -795,6 +797,23 @@ impl RealmTable {
         {
             saved.document_base_url = url;
         }
+    }
+
+    pub(crate) fn set_web_faces_for(
+        &mut self,
+        realm: RealmId,
+        faces: HashMap<String, Vec<ferrum_render::text::WebFace>>,
+    ) -> bool {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && let Some(saved) = slot.saved.as_mut()
+        {
+            if saved.web_faces == faces {
+                return false;
+            }
+            saved.web_faces = faces;
+            return true;
+        }
+        false
     }
 
     #[inline]
@@ -1897,6 +1916,13 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
     // Cancel pending timers, rAF, idle, pointer capture, resize, and history tasks belonging to the discarded context.
     rt.release_disconnected_pointer_captures();
     rt.discard_realm_tasks(realm);
+    if realm == rt.realms.current {
+        rt.fonts.clear_web_faces();
+    } else if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize)
+        && let Some(saved) = slot.saved.as_mut()
+    {
+        saved.web_faces.clear();
+    }
     rt.realms.pending_history.retain(|(r, _)| *r != realm);
     rt.realms.pending_resizes.retain(|&r| r != realm);
 }

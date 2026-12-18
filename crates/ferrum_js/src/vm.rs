@@ -776,6 +776,7 @@ impl JsRuntime {
         self.queries
             .swap_realm_handles(&mut other.queries_orientation, &mut other.queries_landscape);
         std::mem::swap(&mut self.timeline, &mut other.timeline);
+        self.fonts.swap_web_faces(&mut other.web_faces);
     }
 
     #[inline]
@@ -821,6 +822,43 @@ impl JsRuntime {
     /// renderable or mutated DOM content that needs live visual mirroring in `Tab`.
     pub fn in_heap_frame_live_version(&self, frame: NodeId) -> Option<(NodeId, u64)> {
         crate::realms::in_heap_frame_live_version(self, frame)
+    }
+
+    /// Synchronizes decoded `@font-face` web fonts from a visual mirror's `FontSystem`
+    /// into the owning live child realm without leaking family mappings across realms.
+    pub fn sync_mirror_fonts(&mut self, realm: u16, mirror_fonts: &ferrum_render::FontSystem) {
+        if realm == 0 || !self.realms.is_active(realm) {
+            return;
+        }
+        let mut remapped: HashMap<String, Vec<ferrum_render::text::WebFace>> = HashMap::new();
+        for (family, faces) in mirror_fonts.web_faces() {
+            let mut out = Vec::with_capacity(faces.len());
+            for face in faces {
+                let Some(font) = mirror_fonts.font_at(face.slot) else {
+                    continue;
+                };
+                let Some(local_slot) = self.fonts.add_shared_font(font) else {
+                    continue;
+                };
+                out.push(ferrum_render::text::WebFace {
+                    slot: local_slot,
+                    weights: face.weights,
+                    italic: face.italic,
+                    ranges: face.ranges.clone(),
+                });
+            }
+            if !out.is_empty() {
+                remapped.insert(family.clone(), out);
+            }
+        }
+        let changed = if realm == self.realms.current {
+            self.fonts.set_web_faces(remapped)
+        } else {
+            self.realms.set_web_faces_for(realm, remapped)
+        };
+        if changed {
+            self.realms.invalidate_layout(realm);
+        }
     }
 
     /// Returns the effective base URL of `nid`'s owning document realm.

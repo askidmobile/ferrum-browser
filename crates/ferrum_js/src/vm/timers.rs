@@ -64,6 +64,8 @@ impl JsRuntime {
         crate::file_reader::discard_realm(self, realm);
         crate::events::discard_realm_signals(self, realm);
         self.discard_realm_waiters(realm);
+        let doc_root = self.realms.meta(realm).map(|m| m.document_root);
+        self.media.discard_realm(realm, &self.doc, doc_root);
     }
     pub(crate) fn install_timers(&mut self) {
         install(self);
