@@ -159,7 +159,7 @@ fn stringify(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
     {
         Ok(JsVal::str(url.parsed.to_string()))
     } else {
-        Err(rt.throw_str("TypeError: Expected a URL"))
+        Err(rt.throw_str("TypeError: Illegal invocation"))
     }
 }
 
@@ -243,6 +243,8 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     });
     rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
     rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
+    rt.set_hidden(proto, "@@toStringTag", JsVal::str("URL"));
+    rt.dom_interfaces.insert("URL", proto);
     rt.set_native_method(proto, "toString", stringify);
     rt.set_native_method(proto, "toJSON", stringify);
     rt.set_native_method(ctor, "parse", |rt, _, args| {
@@ -254,6 +256,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         Ok(JsVal::Bool(parse(rt, args).is_some()))
     });
     rt.set_global("URL", JsVal::Object(ctor));
+    crate::web_apis::idl::finish(rt, "URL", None, 1, "parse canParse", "");
 }
 
 // These are ECMAScript globals. Register them before the standard property

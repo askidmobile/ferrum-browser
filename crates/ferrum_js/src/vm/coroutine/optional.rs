@@ -35,23 +35,18 @@ impl Compiler {
             return (Undefined, Undefined);
         }
         match &mut expr {
-            Member {
-                object,
-                prop,
-                optional,
-                ..
-            } => {
-                let obj = std::mem::replace(&mut **object, Undefined);
-                let prop = std::mem::take(prop);
-                let optional = *optional;
+            Member(m) => {
+                let obj = std::mem::replace(&mut m.object, Undefined);
+                let prop = std::mem::take(&mut m.prop);
+                let optional = m.optional;
                 let (base, receiver) = self.chain_base(obj, optional, exits);
                 (
-                    Member {
-                        object: Box::new(base),
+                    Member(Box::new(MemberExpr {
+                        object: base,
                         prop,
                         optional: false,
                         ic: MemberIc::new(),
-                    },
+                    })),
                     receiver,
                 )
             }
@@ -74,20 +69,16 @@ impl Compiler {
                     receiver,
                 )
             }
-            Call {
-                callee,
-                args,
-                optional,
-            } if !matches!(**callee, Super) => {
-                let callee = std::mem::replace(&mut **callee, Undefined);
-                let args = std::mem::take(args);
-                let optional = *optional;
+            Call(call) if !matches!(call.callee, Super) => {
+                let callee = std::mem::replace(&mut call.callee, Undefined);
+                let args = std::mem::take(&mut call.args);
+                let optional = call.optional;
                 let (target, receiver) = self.chain_segment(callee, exits);
                 let target = self.store(target);
                 if optional {
                     exits.push(self.emit(Op::Branch(Test::Nullish, target.clone(), 0)));
                 }
-                let args = self.args(args);
+                let args = self.args(args.into_vec());
                 let result = self.temp();
                 self.emit(Op::Invoke(result.clone(), target, receiver, args));
                 (Ident(result), Undefined)

@@ -38,17 +38,12 @@ impl JsRuntime {
     ) -> Result<Option<(JsVal, JsVal)>, JsVal> {
         Ok(Some(match callee {
             method if classes::special(method) => self.read_method(method, env, this_val)?,
-            JsExpr::Member {
-                object,
-                prop,
-                optional,
-                ic,
-            } => {
-                let recv = self.eval_expr(object, env, this_val)?;
-                if *optional && recv.is_nullish() {
+            JsExpr::Member(m) => {
+                let recv = self.eval_expr(&m.object, env, this_val)?;
+                if m.optional && recv.is_nullish() {
                     return Ok(None);
                 }
-                (self.get_member_ic(&recv, prop, ic)?, recv)
+                (self.get_member_ic(&recv, &m.prop, &m.ic)?, recv)
             }
             JsExpr::Index {
                 object,
@@ -121,7 +116,7 @@ impl JsRuntime {
     pub(super) fn not_callable(&mut self, callee: &JsExpr) -> JsVal {
         let hint = match callee {
             JsExpr::Ident(n) => n.clone(),
-            JsExpr::Member { prop, .. } => format!(".{prop}"),
+            JsExpr::Member(m) => format!(".{}", m.prop),
             _ => String::from("<expr>"),
         };
         self.throw_str(format!("TypeError: {hint} is not a function"))
@@ -187,33 +182,25 @@ impl JsRuntime {
         // operands, conditions, earlier comma operands) run normally.
         loop {
             let prepared = match expr {
-                JsExpr::Call {
-                    callee,
-                    args,
-                    optional,
-                } => {
+                JsExpr::Call(call) => {
                     self.check_budget()?;
-                    self.prepare_call(callee, args, *optional, env, this)?
+                    self.prepare_call(&call.callee, &call.args, call.optional, env, this)?
                 }
-                JsExpr::OptionalChain(chain) if matches!(&**chain, JsExpr::Call { .. }) => {
+                JsExpr::OptionalChain(chain) if matches!(&**chain, JsExpr::Call(_)) => {
                     self.check_budget()?;
-                    let JsExpr::Call {
-                        callee,
-                        args,
-                        optional,
-                    } = &**chain
-                    else {
+                    let JsExpr::Call(call) = &**chain else {
                         unreachable!()
                     };
-                    let Some((f, receiver)) = self.eval_chain(callee, env, this, false)? else {
+                    let Some((f, receiver)) = self.eval_chain(&call.callee, env, this, false)?
+                    else {
                         return Ok(StmtFlow::Return(JsVal::Undefined));
                     };
-                    if *optional && f.is_nullish() {
+                    if call.optional && f.is_nullish() {
                         return Ok(StmtFlow::Return(JsVal::Undefined));
                     }
-                    let args = self.eval_arg_list(args, env, this)?;
+                    let args = self.eval_arg_list(&call.args, env, this)?;
                     let JsVal::Object(function) = f else {
-                        return Err(self.not_callable(callee));
+                        return Err(self.not_callable(&call.callee));
                     };
                     Prepared::Invoke(Call {
                         function,
@@ -221,9 +208,9 @@ impl JsRuntime {
                         args,
                     })
                 }
-                JsExpr::TaggedTemplate { tag, parts, exprs } => {
+                JsExpr::TaggedTemplate(tt) => {
                     self.check_budget()?;
-                    self.prepare_tag(tag, parts, exprs, env, this)?
+                    self.prepare_tag(&tt.tag, &tt.parts, &tt.exprs, env, this)?
                 }
                 JsExpr::Ternary(cond, yes, no) => {
                     self.check_budget()?;

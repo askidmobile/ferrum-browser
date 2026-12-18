@@ -18,19 +18,26 @@ impl JsRuntime {
         let mut base = expr;
         loop {
             match base {
-                JsExpr::Member { object, .. } | JsExpr::Index { object, .. } => {
+                JsExpr::Member(m) => {
+                    if matches!(m.object, JsExpr::Super) {
+                        break;
+                    }
+                    spine.push(base);
+                    base = &m.object;
+                }
+                JsExpr::Index { object, .. } => {
                     if matches!(**object, JsExpr::Super) {
                         break;
                     }
                     spine.push(base);
                     base = object;
                 }
-                JsExpr::Call { callee, .. } => {
-                    if matches!(**callee, JsExpr::Super) {
+                JsExpr::Call(call) => {
+                    if matches!(call.callee, JsExpr::Super) {
                         break;
                     }
                     spine.push(base);
-                    base = callee;
+                    base = &call.callee;
                 }
                 _ => break,
             }
@@ -45,7 +52,7 @@ impl JsRuntime {
                 self.eval_chain(inner, env, this, false)?
                     .unwrap_or((JsVal::Undefined, JsVal::Undefined))
             }
-            JsExpr::Call { callee, .. } if matches!(**callee, JsExpr::Super) => {
+            JsExpr::Call(call) if matches!(call.callee, JsExpr::Super) => {
                 (self.eval_expr(base, env, this)?, JsVal::Undefined)
             }
             JsExpr::Ident(name) => {
@@ -53,9 +60,10 @@ impl JsRuntime {
                 let value = self.lookup_receiver(env, name, &mut base_obj, false)?;
                 (value, base_obj.map_or(JsVal::Undefined, JsVal::Object))
             }
-            JsExpr::Member { object, .. } | JsExpr::Index { object, .. }
-                if matches!(**object, JsExpr::Super) =>
-            {
+            JsExpr::Member(m) if matches!(m.object, JsExpr::Super) => {
+                self.read_method(base, env, this)?
+            }
+            JsExpr::Index { object, .. } if matches!(**object, JsExpr::Super) => {
                 self.read_method(base, env, this)?
             }
             _ => (self.eval_expr(base, env, this)?, JsVal::Undefined),
@@ -67,28 +75,23 @@ impl JsRuntime {
             self.check_budget()?;
             let is_last = i + 1 == total;
             match step {
-                JsExpr::Member {
-                    prop,
-                    optional,
-                    ic,
-                    ..
-                } => {
-                    if *optional && val.is_nullish() {
+                JsExpr::Member(m) => {
+                    if m.optional && val.is_nullish() {
                         return Ok(None);
                     }
-                    if prop.starts_with('#') {
-                        let next = self.private_get(env, prop, &val)?;
+                    if m.prop.starts_with('#') {
+                        let next = self.private_get(env, &m.prop, &val)?;
                         receiver = val;
                         val = next;
                         continue;
                     }
                     if delete && is_last {
                         if let JsVal::Object(id) = val {
-                            let del = self.delete_reference(env, id, prop)?;
+                            let del = self.delete_reference(env, id, &m.prop)?;
                             return Ok(Some((del, val)));
                         }
                     }
-                    let next = self.get_member_ic(&val, prop, ic)?;
+                    let next = self.get_member_ic(&val, &m.prop, &m.ic)?;
                     receiver = val;
                     val = next;
                 }
@@ -113,11 +116,11 @@ impl JsRuntime {
                     receiver = val;
                     val = next;
                 }
-                JsExpr::Call { args, optional, .. } => {
-                    if *optional && val.is_nullish() {
+                JsExpr::Call(call) => {
+                    if call.optional && val.is_nullish() {
                         return Ok(None);
                     }
-                    let arg_vals = self.eval_arg_list(args, env, this)?;
+                    let arg_vals = self.eval_arg_list(&call.args, env, this)?;
                     let JsVal::Object(id) = val else {
                         self.recycle_args(arg_vals);
                         return Err(self.throw_str("TypeError: not a function"));

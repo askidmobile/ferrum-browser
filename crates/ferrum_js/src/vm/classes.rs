@@ -100,9 +100,7 @@ impl State {
 
 pub(super) fn special(expr: &JsExpr) -> bool {
     match expr {
-        JsExpr::Member { object, prop, .. } => {
-            prop.starts_with('#') || matches!(**object, JsExpr::Super)
-        }
+        JsExpr::Member(m) => m.prop.starts_with('#') || matches!(m.object, JsExpr::Super),
         JsExpr::Index { object, .. } => matches!(**object, JsExpr::Super),
         _ => false,
     }
@@ -229,11 +227,11 @@ impl JsRuntime {
         env: EnvId,
         this: &JsVal,
     ) -> Result<Access, JsVal> {
-        if let JsExpr::Member { object, prop, .. } = expr
-            && prop.starts_with('#')
+        if let JsExpr::Member(m) = expr
+            && m.prop.starts_with('#')
         {
-            let receiver = self.eval_expr(object, env, this)?;
-            let brand = self.private_brand(env, prop)?;
+            let receiver = self.eval_expr(&m.object, env, this)?;
+            let brand = self.private_brand(env, &m.prop)?;
             return Ok(Access::Private { brand, receiver });
         }
         let receiver = self.resolve_this(this)?;
@@ -249,10 +247,10 @@ impl JsRuntime {
         let key = match computed {
             Some(v) => v,
             None => {
-                let JsExpr::Member { prop, .. } = expr else {
+                let JsExpr::Member(m) = expr else {
                     unreachable!()
                 };
-                JsVal::str(prop.as_str())
+                JsVal::str(m.prop.as_str())
             }
         };
         Ok(Access::Super {
@@ -480,12 +478,12 @@ impl JsRuntime {
         }
         for kind in [MethodKind::Getter, MethodKind::Setter] {
             let getter = kind == MethodKind::Getter;
-            let access = JsExpr::Member {
-                object: Box::new(JsExpr::This),
+            let access = JsExpr::Member(Box::new(MemberExpr {
+                object: JsExpr::This,
                 prop: internal.clone(),
                 optional: false,
                 ic: MemberIc::new(),
-            };
+            }));
             let mut params = Vec::new();
             let statement = if getter {
                 JsStmt::Return(Some(access))

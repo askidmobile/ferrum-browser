@@ -1,7 +1,7 @@
 //! Static semantics shared by assignment, for-in/of, and update expressions.
 use super::*;
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn finish_cover(&self) -> Result<(), String> {
         if !self.private_refs.is_empty(){return Err("SyntaxError: undeclared private name".into())}
         if self.cover_inits == 0 {
@@ -31,9 +31,9 @@ impl Parser {
 
     pub(super) fn interpolation(&mut self, source: &str) -> Result<JsExpr, String> {
         let mut p = Parser {
-            source: Arc::from(source),
-            tokens: tokenize_expr(source)?,
-            pos: 0,
+            source_arc: None,
+            source,
+            stream: TokenStream::new(source, false, true)?,
             depth: self.depth,
             in_async: self.in_async,
             in_generator: self.in_generator,
@@ -42,75 +42,112 @@ impl Parser {
             module_goal: self.module_goal,
             cover_inits: 0,
             allow_target: self.allow_target,
-            home:self.home, private_refs:Vec::new(),allow_return:false,
-            speculative:0,
-            nodes: self.nodes,
+            home: self.home,
+            private_refs: Vec::new(),
+            allow_return: false,
+            ast_bytes: self.ast_bytes,
+            max_ast_bytes: self.max_ast_bytes,
             no_in: false,
         };
-        let expr = p.parse_expr()?;
-        p.expect(&JsTok::Eof)?;
-        self.nodes = p.nodes;
-        self.private_refs.append(&mut p.private_refs);
-        p.finish_cover()?;
+        let result = (|| {
+            let expr = p.parse_expr()?;
+            p.expect(&LexTok::Eof)?;
+            // Transfer private references to the enclosing parser BEFORE `finish_cover()`
+            // so class bodies resolve `#x` inside template substitutions while still
+            // validating cover initializers (`cover_inits == 0`) inside the interpolation.
+            self.private_refs.append(&mut p.private_refs);
+            p.finish_cover()?;
+            Ok(expr)
+        })();
+        let expr = p.finish_stream(result)?;
+        self.ast_bytes = p.ast_bytes;
         Ok(expr)
     }
 
-    pub(super) fn let_before_block(&self) -> bool {
-        if self.strict
-            || self.peek_at(1) != &JsTok::LBrace
-            || !self.tokens[self.pos + 1].had_newline_before
-        {
+    pub(super) fn let_before_block(&mut self) -> bool {
+        if self.strict || self.peek_at(1) != &LexTok::LBrace || !self.had_newline_at(1) {
             return false;
         }
-        let mut depth = 0;
-        for (i, t) in self.tokens[self.pos + 1..].iter().enumerate() {
-            match t.tok {
-                JsTok::LBrace => depth += 1,
-                JsTok::RBrace => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return self.peek_at(i + 2) != &JsTok::Eq;
-                    }
+        let mut depth = 0usize;
+        let mut awaiting_after = false;
+        self.stream
+            .scan_forward(1, |t| {
+                if awaiting_after {
+                    return std::ops::ControlFlow::Break(t.tok != LexTok::Eq);
                 }
-                _ => {}
-            }
-        }
-        false
+                match t.tok {
+                    LexTok::LBrace => depth += 1,
+                    LexTok::RBrace => {
+                        depth -= 1;
+                        if depth == 0 {
+                            awaiting_after = true;
+                        }
+                    }
+                    _ => {}
+                }
+                std::ops::ControlFlow::Continue(())
+            })
+            .unwrap_or(false)
     }
-    pub(super) fn use_strict(&self, mut pos: usize) -> bool {
-        while let Some(t) = self.tokens.get(pos) {
-            if !matches!(t.tok, JsTok::Str(_)) {
-                break;
-            }
-            let Some(next) = self.tokens.get(pos + 1) else {
-                break;
-            };
-            if !matches!(next.tok, JsTok::Semi | JsTok::RBrace | JsTok::Eof)
-                && (!next.had_newline_before
-                    || matches!(
-                        next.tok,
-                        JsTok::LParen
-                            | JsTok::LBracket
-                            | JsTok::Dot
-                            | JsTok::QuestionDot
-                            | JsTok::Plus
-                            | JsTok::Minus
-                            | JsTok::Slash
-                            | JsTok::Star
-                            | JsTok::Template(_)
-                    ))
-            {
-                break;
-            }
-            if matches!(
-                &self.source[t.start as usize..t.end as usize],
-                "\"use strict\"" | "'use strict'"
-            ) {
-                return true;
-            }
-            pos += 1 + usize::from(next.tok == JsTok::Semi);
+    pub(super) fn use_strict(&mut self, start_offset: usize) -> bool {
+        let source = self.source;
+        enum State {
+            Str,
+            AfterStr { is_use_strict: bool },
         }
-        false
+        let mut state = State::Str;
+        self.stream
+            .scan_forward(start_offset, |t| match state {
+                State::Str => {
+                    if !t.is_str() {
+                        return std::ops::ControlFlow::Break(false);
+                    }
+                    let is_use_strict = matches!(
+                        &source[t.start as usize..t.end as usize],
+                        "\"use strict\"" | "'use strict'"
+                    );
+                    state = State::AfterStr { is_use_strict };
+                    std::ops::ControlFlow::Continue(())
+                }
+                State::AfterStr { is_use_strict } => {
+                    if !matches!(t.tok, LexTok::Semi | LexTok::RBrace | LexTok::Eof)
+                        && (!t.had_newline()
+                            || matches!(
+                                t.tok,
+                                LexTok::LParen
+                                    | LexTok::LBracket
+                                    | LexTok::Dot
+                                    | LexTok::QuestionDot
+                                    | LexTok::Plus
+                                    | LexTok::Minus
+                                    | LexTok::Slash
+                                    | LexTok::Star
+                                    | LexTok::Template(_)
+                            ))
+                    {
+                        return std::ops::ControlFlow::Break(false);
+                    }
+                    if is_use_strict {
+                        return std::ops::ControlFlow::Break(true);
+                    }
+                    if t.tok == LexTok::Semi {
+                        state = State::Str;
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    if !t.is_str() {
+                        return std::ops::ControlFlow::Break(false);
+                    }
+                    let next_strict = matches!(
+                        &source[t.start as usize..t.end as usize],
+                        "\"use strict\"" | "'use strict'"
+                    );
+                    state = State::AfterStr {
+                        is_use_strict: next_strict,
+                    };
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .unwrap_or(false)
     }
     pub(super) fn function_body(
         &mut self,
@@ -121,7 +158,7 @@ impl Parser {
         arrow: bool,
     ) -> Result<Vec<JsStmt>, String> {
         let outer = self.strict;
-        let directive = self.use_strict(self.pos + 1);
+        let directive = self.use_strict(1);
         let simple = params.iter().all(|p| {
             !p.is_rest && p.default.is_none() && matches!(p.pattern, BindingPattern::Ident(_))
         });
@@ -249,9 +286,9 @@ impl Parser {
     pub(super) fn assignment_pattern(
         &self,
         expr: &JsExpr,
-        start: usize,
+        started_with_lparen: bool,
     ) -> Result<BindingPattern, String> {
-        if self.tokens[start].tok == JsTok::LParen
+        if started_with_lparen
             && matches!(expr, JsExpr::Object(_) | JsExpr::Array(_))
         {
             return Err("SyntaxError: parenthesized destructuring pattern".into());
@@ -260,8 +297,7 @@ impl Parser {
         if matches!(
             pat,
             BindingPattern::Array(_, Some(_)) | BindingPattern::Object(_, Some(_))
-        ) && self.pos >= 2
-            && self.tokens[self.pos - 2].tok == JsTok::Comma
+        ) && self.stream.prev_2_was_comma()
         {
             return Err("SyntaxError: rest must be last".into());
         }
@@ -272,24 +308,22 @@ impl Parser {
     pub(super) fn check_target(&self, expr: &JsExpr) -> Result<(), String> {
         match expr {
             JsExpr::Ident(n) if !self.bad_name(n) => Ok(()),
-            JsExpr::Member {
-                object,
-                prop,
-                optional: false,
-                ..
-            } if !matches!(&**object,JsExpr::Ident(n) if n=="import" && prop=="meta") => Ok(()),
+            JsExpr::Member(m)
+                if !m.optional
+                    && !matches!(&m.object, JsExpr::Ident(n) if n == "import" && m.prop == "meta") =>
+            {
+                Ok(())
+            }
             JsExpr::Index {
                 optional: false, ..
             } => Ok(()),
             // Annex B permits a call to be evaluated for its side effects,
             // then fail with ReferenceError, only in non-strict scripts.
-            JsExpr::Call {
-                callee,
-                optional: false,
-                ..
-            } if !self.strict
-                && !matches!(&**callee,JsExpr::Ident(n) if n=="import")
-                && !matches!(&**callee,JsExpr::Member{object,..} if matches!(&**object,JsExpr::Ident(n) if n=="import")) =>
+            JsExpr::Call(c)
+                if !c.optional
+                    && !self.strict
+                    && !matches!(&c.callee, JsExpr::Ident(n) if n == "import")
+                    && !matches!(&c.callee, JsExpr::Member(m) if matches!(&m.object, JsExpr::Ident(n) if n == "import")) =>
             {
                 Ok(())
             }
@@ -301,7 +335,7 @@ impl Parser {
         while let JsExpr::OptionalChain(target) = end {
             end = target
         }
-        if matches!(end,JsExpr::Member{prop,..} if prop.starts_with('#')) {
+        if matches!(end, JsExpr::Member(m) if m.prop.starts_with('#')) {
             return Err("SyntaxError: cannot delete a private field".into());
         }
         if self.strict && matches!(end, JsExpr::Ident(_)) {
@@ -310,54 +344,51 @@ impl Parser {
         Ok(JsExpr::Delete(Box::new(expr)))
     }
     pub(super) fn import_expression(&mut self) -> Result<JsExpr, String> {
-        let token = &self.tokens[self.pos];
-        if &self.source[token.start as usize..token.end as usize] != "import" {
+        if !self.plain_keyword(Keyword::Import) {
             return Err("SyntaxError: escaped import keyword".into());
         }
         self.bump();
         let mut import = JsExpr::Ident("import".into());
-        if self.eat(&JsTok::Dot) {
+        if self.eat(&LexTok::Dot) {
+            let plain = !self.current_escaped();
             let name = self.expect_ident()?;
-            let token = &self.tokens[self.pos - 1];
-            if self.source[token.start as usize..token.end as usize] != name {
+            if !plain {
                 return Err("SyntaxError: invalid import phase".into());
             }
             let meta = name == "meta" && self.module_goal;
             if !meta && !matches!(name.as_str(), "source" | "defer") {
                 return Err("SyntaxError: expected import() or module import.meta".into());
             }
-            import = JsExpr::Member {
-                object: Box::new(import),
+            import = JsExpr::Member(Box::new(MemberExpr {
+                object: import,
                 prop: name,
                 optional: false,
                 ic: MemberIc::new(),
-            };
+            }));
             if meta {
                 return Ok(import);
             }
         }
-        self.expect(&JsTok::LParen)?;
+        self.expect(&LexTok::LParen)?;
         let specifier = self.with_in(true, Self::parse_assign_expr)?;
         let mut args = vec![ArrayElem::Single(specifier)];
-        if self.eat(&JsTok::Comma) && self.peek() != &JsTok::RParen {
+        if self.eat(&LexTok::Comma) && self.peek() != &LexTok::RParen {
             args.push(ArrayElem::Single(self.with_in(true, Self::parse_assign_expr)?));
-            self.eat(&JsTok::Comma);
+            self.eat(&LexTok::Comma);
         }
-        self.expect(&JsTok::RParen)?;
-        Ok(JsExpr::Call {
-            callee: Box::new(import),
-            args,
+        self.expect(&LexTok::RParen)?;
+        Ok(JsExpr::Call(Box::new(CallExpr {
+            callee: import,
+            args: args.into_boxed_slice(),
             optional: false,
-        })
+        })))
     }
 }
 fn simple(expr: &JsExpr) -> Option<BindingPattern> {
     match expr {
         JsExpr::Ident(name) => Some(BindingPattern::Ident(name.clone())),
-        JsExpr::Member {
-            optional: false, ..
-        }
-        | JsExpr::Index {
+        JsExpr::Member(m) if !m.optional => Some(BindingPattern::Target(Box::new(expr.clone()))),
+        JsExpr::Index {
             optional: false, ..
         } => Some(BindingPattern::Target(Box::new(expr.clone()))),
         _ => None,

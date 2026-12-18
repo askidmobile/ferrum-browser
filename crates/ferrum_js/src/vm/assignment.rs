@@ -83,15 +83,15 @@ impl JsRuntime {
                 self.access(expr, env, this).map(Special)
             }
             BindingPattern::Target(expr) => match &**expr {
-                JsExpr::Member { object, prop, .. } => {
-                    Ok(Property(self.eval_expr(object, env, this)?, prop))
+                JsExpr::Member(m) => {
+                    Ok(Property(self.eval_expr(&m.object, env, this)?, &m.prop))
                 }
                 JsExpr::Index { object, index, .. } => {
                     let receiver = self.eval_expr(object, env, this)?;
                     let key = self.eval_expr(index, env, this)?;
                     Ok(Computed(receiver, key))
                 }
-                JsExpr::Call { .. } => {
+                JsExpr::Call(_) => {
                     self.eval_expr(expr, env, this)?;
                     Err(self.throw_str("ReferenceError: invalid assignment left-hand side"))
                 }

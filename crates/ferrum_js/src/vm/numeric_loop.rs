@@ -738,7 +738,7 @@ impl JsRuntime {
         body: &JsStmt,
         step: Option<&JsExpr>,
         this_val: &JsVal,
-        loop_key: usize,
+        hot: &crate::ast::LoopHot,
         last: &mut JsVal,
         warm: &mut u8,
     ) -> Result<bool, JsVal> {
@@ -749,10 +749,7 @@ impl JsRuntime {
         let Some(mut plan) = Plan::compile(self, env, test, body, step, this_val) else {
             return Ok(false);
         };
-        if self.hot_loops.len() >= 4096 {
-            self.hot_loops.clear();
-        }
-        self.hot_loops.insert(loop_key);
+        hot.mark_hot(self.runtime_id);
         let owned_buffers = std::mem::take(&mut plan.buffers);
         let mut bufs = Vec::with_capacity(owned_buffers.len());
         for (buf, &written) in owned_buffers.iter().zip(&plan.buffer_written) {
@@ -1076,19 +1073,16 @@ mod tests {
                 "for (; i < 4; i++) { arr[i] = i + 100; s += i; }",
             )
             .unwrap();
-            let JsStmt::For {
-                cond: Some(test),
-                step,
-                body,
-                ..
-            } = &loop_ast[0]
-            else {
+            let JsStmt::For(for_stmt) = &loop_ast[0] else {
                 panic!("expected for loop");
+            };
+            let Some(test) = &for_stmt.cond else {
+                panic!("expected for cond");
             };
             let env = rt.global_env;
             let this_val = JsVal::Object(rt.global_obj);
             let mut plan =
-                Plan::compile(&mut rt, env, test, body, step.as_deref(), &this_val)
+                Plan::compile(&mut rt, env, test, &for_stmt.body, for_stmt.step.as_ref(), &this_val)
                     .expect("loop must compile to Plan");
             let mut bufs = Vec::new();
             let mut last = JsVal::Number(987.5);

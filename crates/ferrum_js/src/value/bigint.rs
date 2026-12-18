@@ -107,6 +107,11 @@ fn shr(a: &[u32], n: usize) -> Vec<u32> {
 }
 
 impl BigInt {
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        // Arc header + Vec<u32> struct + limb backing capacity + allocator overhead.
+        64usize.saturating_add(self.words.capacity().saturating_mul(std::mem::size_of::<u32>()))
+    }
+
     fn new(negative: bool, mut words: Vec<u32>) -> Self {
         trim(&mut words);
         if words.capacity() > words.len().saturating_mul(2).max(8) {

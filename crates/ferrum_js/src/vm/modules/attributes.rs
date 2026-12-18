@@ -99,10 +99,7 @@ impl JsRuntime {
         let value = match self.modules.entries[id].options.kind {
             ModuleType::JavaScript => {
                 let program = parser::parse(text).map_err(|msg| {
-                    self.throw_str(format!(
-                        "SyntaxError: {}",
-                        msg.trim_start_matches("SyntaxError: ")
-                    ))
+                    self.throw_str(crate::parser::format_compile_error(&msg).into_owned())
                 })?;
                 return Ok((program, None));
             }
