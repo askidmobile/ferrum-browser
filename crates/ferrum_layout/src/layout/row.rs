@@ -186,7 +186,7 @@ pub(super) fn arrange(
                             &cst,
                             cst.max_width_intrinsic,
                             avail_c,
-                            !cst.width.is_auto(),
+                            true,
                         ) + pb_m
                     })
                 })
@@ -200,7 +200,7 @@ pub(super) fn arrange(
                     &cst,
                     cst.min_width_intrinsic,
                     avail_c,
-                    !cst.width.is_auto(),
+                    true,
                 ) + pb_m
             } else if cst.overflow_hidden || cst.overflow_y_scrollable {
                 pb_m

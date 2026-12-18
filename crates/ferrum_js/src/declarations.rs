@@ -478,8 +478,28 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 format!("{} {}", bg_pos(s.background_pos_x), bg_pos(s.background_pos_y))
             }
         }
-        "background-position-x" => bg_pos(s.background_pos_x),
-        "background-position-y" => bg_pos(s.background_pos_y),
+        "background-position-x" => {
+            if !s.background_layers.is_empty() {
+                s.background_layers
+                    .iter()
+                    .map(|l| bg_pos(l.pos_x))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                bg_pos(s.background_pos_x)
+            }
+        }
+        "background-position-y" => {
+            if !s.background_layers.is_empty() {
+                s.background_layers
+                    .iter()
+                    .map(|l| bg_pos(l.pos_y))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                bg_pos(s.background_pos_y)
+            }
+        }
         "box-shadow" | "-webkit-box-shadow" | "webkit-box-shadow" => box_shadows(&s.box_shadows),
         "filter" | "-webkit-filter" | "webkit-filter" => {
             ferrum_css::effects::css_text(s.filters.as_ref())

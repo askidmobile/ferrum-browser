@@ -187,7 +187,7 @@ pub enum Value {
     Color4([CssColor; 4]),
     Radii([f32; 4]),
     Length(LengthVal),
-    BgPos(BgPos),
+    BgPosAxis(Vec<BgPos>),
     BgPosList(Vec<(BgPos, BgPos)>),
     BoxShadows(Vec<BoxShadow>),
     Filter(Option<crate::effects::Filters>),
@@ -427,8 +427,20 @@ impl Value {
                     Self::BgPosList(vec![(s.background_pos_x, s.background_pos_y)])
                 }
             }
-            "background-position-x" => Self::BgPos(s.background_pos_x),
-            "background-position-y" => Self::BgPos(s.background_pos_y),
+            "background-position-x" => {
+                if !s.background_layers.is_empty() {
+                    Self::BgPosAxis(s.background_layers.iter().map(|l| l.pos_x).collect())
+                } else {
+                    Self::BgPosAxis(vec![s.background_pos_x])
+                }
+            }
+            "background-position-y" => {
+                if !s.background_layers.is_empty() {
+                    Self::BgPosAxis(s.background_layers.iter().map(|l| l.pos_y).collect())
+                } else {
+                    Self::BgPosAxis(vec![s.background_pos_y])
+                }
+            }
             "box-shadow" => Self::BoxShadows(s.box_shadows.clone()),
             "filter" => Self::Filter(s.filters.clone()),
             "clip-path" => Self::ClipPath(s.clip_path.clone()),
@@ -500,8 +512,28 @@ impl Value {
                 }
                 Self::BgPosList(pairs)
             }
-            "background-position-x" => Self::BgPos(parse_background_pos_single(v, ctx, true)?),
-            "background-position-y" => Self::BgPos(parse_background_pos_single(v, ctx, false)?),
+            "background-position-x" => {
+                let parts = split_top_level_commas(v);
+                if parts.is_empty() {
+                    return None;
+                }
+                let mut vals = Vec::with_capacity(parts.len());
+                for part in parts {
+                    vals.push(parse_background_pos_single(part, ctx, true)?);
+                }
+                Self::BgPosAxis(vals)
+            }
+            "background-position-y" => {
+                let parts = split_top_level_commas(v);
+                if parts.is_empty() {
+                    return None;
+                }
+                let mut vals = Vec::with_capacity(parts.len());
+                for part in parts {
+                    vals.push(parse_background_pos_single(part, ctx, false)?);
+                }
+                Self::BgPosAxis(vals)
+            }
             "box-shadow" => {
                 if v.eq_ignore_ascii_case("none") {
                     Self::BoxShadows(Vec::new())
@@ -561,7 +593,22 @@ impl Value {
                 mix(a[3], b[3], p).max(0.0),
             ]),
             (Self::Length(x), Self::Length(y)) => Self::Length(length(x, y, p)),
-            (Self::BgPos(a), Self::BgPos(b)) => Self::BgPos(mix_bg_pos(a, b, p)),
+            (Self::BgPosAxis(a), Self::BgPosAxis(b)) => {
+                if a.is_empty() || b.is_empty() {
+                    if p < 0.5 {
+                        Self::BgPosAxis(a)
+                    } else {
+                        Self::BgPosAxis(b)
+                    }
+                } else {
+                    let len = a.len().max(b.len());
+                    let mut out = Vec::with_capacity(len);
+                    for i in 0..len {
+                        out.push(mix_bg_pos(a[i % a.len()], b[i % b.len()], p));
+                    }
+                    Self::BgPosAxis(out)
+                }
+            }
             (Self::BgPosList(a), Self::BgPosList(b)) => {
                 if a.is_empty() || b.is_empty() {
                     if p < 0.5 {
@@ -661,16 +708,20 @@ impl Value {
                     }
                 }
             }
-            ("background-position-x", Self::BgPos(x)) => {
-                s.background_pos_x = x;
-                for layer in &mut s.background_layers {
-                    layer.pos_x = x;
+            ("background-position-x", Self::BgPosAxis(vals)) => {
+                if let Some(&first) = vals.first() {
+                    s.background_pos_x = first;
+                    for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                        layer.pos_x = vals[i % vals.len()];
+                    }
                 }
             }
-            ("background-position-y", Self::BgPos(y)) => {
-                s.background_pos_y = y;
-                for layer in &mut s.background_layers {
-                    layer.pos_y = y;
+            ("background-position-y", Self::BgPosAxis(vals)) => {
+                if let Some(&first) = vals.first() {
+                    s.background_pos_y = first;
+                    for (i, layer) in s.background_layers.iter_mut().enumerate() {
+                        layer.pos_y = vals[i % vals.len()];
+                    }
                 }
             }
             ("box-shadow", Self::BoxShadows(list)) => s.box_shadows = list,
@@ -694,12 +745,10 @@ impl Value {
         }
     }
 }
-fn push_frame_property<'a>(
-    tracks: &mut std::collections::BTreeMap<&'a str, Vec<(f64, Value, &'a str)>>,
+fn insert_frame_property<'a>(
+    frame_vals: &mut std::collections::BTreeMap<&'a str, Value>,
     name: &'a str,
     raw: &str,
-    offset: f64,
-    easing: &'a str,
     style: &ComputedStyle,
     ctx: UnitContext,
 ) {
@@ -720,10 +769,7 @@ fn push_frame_property<'a>(
                     _ => ["top", "right", "bottom", "left"],
                 };
                 for (k, val) in keys.into_iter().zip([t, r, b, l]) {
-                    tracks
-                        .entry(k)
-                        .or_default()
-                        .push((offset, Value::Length(val), easing));
+                    frame_vals.insert(k, Value::Length(val));
                 }
             }
         }
@@ -735,16 +781,33 @@ fn push_frame_property<'a>(
                     ("border-bottom-color", b),
                     ("border-left-color", l),
                 ] {
-                    tracks
-                        .entry(k)
-                        .or_default()
-                        .push((offset, Value::Color(c), easing));
+                    frame_vals.insert(k, Value::Color(c));
                 }
+            }
+        }
+        "border-radius" => {
+            if let Some(Value::Radii([tl, tr, br, bl])) = Value::parse(name, &resolved, style, ctx) {
+                for (k, r) in [
+                    ("border-top-left-radius", tl),
+                    ("border-top-right-radius", tr),
+                    ("border-bottom-right-radius", br),
+                    ("border-bottom-left-radius", bl),
+                ] {
+                    frame_vals.insert(k, Value::Scalar(r));
+                }
+            }
+        }
+        "background-position" => {
+            if let Some(Value::BgPosList(pairs)) = Value::parse(name, &resolved, style, ctx) {
+                let xs: Vec<BgPos> = pairs.iter().map(|&(x, _)| x).collect();
+                let ys: Vec<BgPos> = pairs.iter().map(|&(_, y)| y).collect();
+                frame_vals.insert("background-position-x", Value::BgPosAxis(xs));
+                frame_vals.insert("background-position-y", Value::BgPosAxis(ys));
             }
         }
         _ => {
             if let Some(v) = Value::parse(name, &resolved, style, ctx) {
-                tracks.entry(name).or_default().push((offset, v, easing));
+                frame_vals.insert(name, v);
             }
         }
     }
@@ -765,8 +828,12 @@ pub fn sample(
         } else {
             &f.easing
         };
+        let mut frame_vals = std::collections::BTreeMap::<&str, Value>::new();
         for (name, raw) in &f.values {
-            push_frame_property(&mut tracks, name, raw, f.offset, easing, style, ctx);
+            insert_frame_property(&mut frame_vals, name, raw, style, ctx);
+        }
+        for (k, v) in frame_vals {
+            tracks.entry(k).or_default().push((f.offset, v, easing));
         }
     }
     let mut result = Vec::with_capacity(tracks.len());
@@ -1309,5 +1376,60 @@ mod tests {
         let fill_b = Value::parse("fill", "#00ff00", &st, ctx).unwrap();
         fill_a.interpolate(fill_b, 0.5).apply("fill", &mut st);
         assert_eq!(st.fill, SvgPaint::Color(CssColor::rgb(0, 128, 0)));
+    }
+
+    #[test]
+    fn multilayer_background_position_axis_preserves_per_layer_positions() {
+        let mut st = ComputedStyle::default();
+        st.background_layers = vec![
+            crate::BackgroundLayer {
+                pos_x: BgPos::Ratio(0.0),
+                pos_y: BgPos::Ratio(0.0),
+                ..Default::default()
+            },
+            crate::BackgroundLayer {
+                pos_x: BgPos::Ratio(1.0),
+                pos_y: BgPos::Ratio(0.0),
+                ..Default::default()
+            },
+        ];
+        let mut end = st.clone();
+        end.background_layers[0].pos_x = BgPos::Ratio(0.5);
+        end.background_layers[1].pos_x = BgPos::Ratio(1.0);
+
+        let from = Value::read("background-position-x", &st).unwrap();
+        let to = Value::read("background-position-x", &end).unwrap();
+        assert_ne!(from, to);
+        from.interpolate(to, 0.5)
+            .apply("background-position-x", &mut st);
+        assert_eq!(st.background_layers[0].pos_x, BgPos::Ratio(0.25));
+        assert_eq!(st.background_layers[1].pos_x, BgPos::Ratio(1.0));
+    }
+
+    #[test]
+    fn keyframe_shorthand_overridden_by_longhand_resolves_once_per_frame() {
+        let st = ComputedStyle::default();
+        let ctx = UnitContext::default();
+        let frames = vec![
+            Frame {
+                offset: 0.0,
+                easing: "linear".into(),
+                values: vec![("margin-left".into(), "0px".into())],
+            },
+            Frame {
+                offset: 1.0,
+                easing: "linear".into(),
+                values: vec![
+                    ("margin".into(), "100px".into()),
+                    ("margin-left".into(), "200px".into()),
+                ],
+            },
+        ];
+        let sampled = sample(&frames, 0.5, &st, ctx, Some("linear"));
+        let ml = sampled
+            .iter()
+            .find(|(k, _)| k == "margin-left")
+            .map(|(_, v)| v.clone());
+        assert_eq!(ml, Some(Value::Length(LengthVal::Px(100.0))));
     }
 }

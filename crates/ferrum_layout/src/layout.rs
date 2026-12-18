@@ -1864,7 +1864,7 @@ fn layout_normal_flow(
                     &ln.style,
                     ln.style.min_width_intrinsic,
                     avail_content,
-                    !ln.style.width.is_auto(),
+                    true,
                 )
             })
         } else {
@@ -1880,7 +1880,7 @@ fn layout_normal_flow(
                     &ln.style,
                     ln.style.max_width_intrinsic,
                     avail_content,
-                    !ln.style.width.is_auto(),
+                    true,
                 )
             })
         } else {

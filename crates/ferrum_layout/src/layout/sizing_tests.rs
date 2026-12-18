@@ -234,4 +234,30 @@ fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
         "max-width: min-content must cap 400px box to 90px: {:?}",
         b[1]
     );
+
+    // Intrinsic min-width must be measured independently of smaller max-width on auto-width boxes & flex items.
+    let c = boxes(
+        r#"
+        <div id="blk"><div class="wide"></div></div>
+        <div id="row"><div id="flex_item"><div class="wide"></div></div></div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #blk { width: auto; min-width: max-content; max-width: 100px; }
+        #row { display: flex; width: 500px; }
+        #flex_item { width: auto; min-width: max-content; max-width: 100px; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["blk", "flex_item"],
+    );
+    assert!(
+        (c[0].width - 300.0).abs() < 0.5,
+        "min-width: max-content must override smaller max-width on block: {:?}",
+        c[0]
+    );
+    assert!(
+        (c[1].width - 300.0).abs() < 0.5,
+        "min-width: max-content must override smaller max-width on flex item: {:?}",
+        c[1]
+    );
 }

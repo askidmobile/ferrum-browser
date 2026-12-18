@@ -1100,7 +1100,9 @@ fn dash_subpaths(
     }
     let start_offset = dashoffset.rem_euclid(period);
     const MAX_DASH_SEGMENTS: usize = 8192;
+    const MAX_DASH_STEPS: usize = 32_768;
     let mut out = Vec::new();
+    let mut total_steps = 0usize;
 
     for (pts, closed) in subpaths {
         if pts.len() < 2 {
@@ -1109,7 +1111,10 @@ fn dash_subpaths(
         let mut pat_idx = 0usize;
         let mut rem_in_pat = pattern[0];
         let mut advance = start_offset;
-        while advance > 0.0 {
+        for _ in 0..pattern.len() {
+            if advance <= 0.0 {
+                break;
+            }
             if advance < rem_in_pat {
                 rem_in_pat -= advance;
                 break;
@@ -1135,10 +1140,14 @@ fn dash_subpaths(
                 cur.push(a);
             }
             while seg_len > 1e-5 {
-                if out.len() >= MAX_DASH_SEGMENTS {
+                if out.len() >= MAX_DASH_SEGMENTS || total_steps >= MAX_DASH_STEPS {
+                    if drawing && cur.len() >= 2 {
+                        out.push((cur, false));
+                    }
                     return out;
                 }
-                if rem_in_pat <= 1e-5 {
+                total_steps += 1;
+                if rem_in_pat <= 0.0 {
                     if drawing && cur.len() >= 2 {
                         out.push((std::mem::take(&mut cur), false));
                     } else {
@@ -1153,7 +1162,7 @@ fn dash_subpaths(
                     continue;
                 }
                 let step = seg_len.min(rem_in_pat);
-                let next = if (seg_len - step).abs() <= 1e-5 {
+                let next = if seg_len - step <= 1e-5 {
                     b
                 } else {
                     (a.0 + dir_x * step, a.1 + dir_y * step)
@@ -1164,7 +1173,7 @@ fn dash_subpaths(
                 a = next;
                 seg_len -= step;
                 rem_in_pat -= step;
-                if rem_in_pat <= 1e-5 {
+                if rem_in_pat <= 0.0 {
                     if drawing && cur.len() >= 2 {
                         out.push((std::mem::take(&mut cur), false));
                     } else {
@@ -1265,5 +1274,14 @@ mod dash_tests {
         // At offset 10: [0..10] is gap, [10..20] is red dash.
         assert_eq!(px(&img_b, 5, 5)[3], 0);
         assert!(px(&img_b, 15, 5)[3] > 200 && px(&img_b, 15, 5)[0] > 200);
+    }
+
+    #[test]
+    fn tiny_dash_pattern_entries_terminate_boundedly() {
+        let tiny = vec![0.000009f32; 128];
+        let paths = vec![(vec![(0.0, 5.0), (40.0, 5.0)], false)];
+        let dashed = dash_subpaths(&paths, &tiny, 0.0);
+        assert!(!dashed.is_empty());
+        assert!(dashed.len() <= 8192);
     }
 }
