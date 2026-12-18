@@ -562,6 +562,7 @@ impl Scene {
         px: f32,
         py: f32,
         b: &mut Budget,
+        clip_mode: bool,
     ) -> Option<hit::SvgHit> {
         let root = &self.nodes[id];
         let (vw, vh) = state.viewport;
@@ -637,6 +638,7 @@ impl Scene {
                 pen_x += sp.dx;
                 pen_y += sp.dy;
                 let fs = sp.style.font_size;
+                let gw = fs * 0.56;
                 let gh = fs * 0.72;
                 let adv = fs * 0.62;
                 let base_gy = match sp.style.dominant_baseline {
@@ -646,16 +648,49 @@ impl Scene {
                     _ => pen_y - gh,
                 };
                 let span_w = (sp.text.chars().count() as f32) * adv;
+                if clip_mode {
+                    if span_w > 0.0
+                        && let Some(inv) = sp.style.transform.inverse()
+                    {
+                        let (ux, uy) = inv.apply(px, py);
+                        let inv_gw = 1.0 / gw.max(1e-6);
+                        let inv_gh = 1.0 / gh.max(1e-6);
+                        let mut gx = pen_x;
+                        for ch in sp.text.chars() {
+                            if ch != ' ' {
+                                let desc = if is_descender(ch) { gh * (1.5 / 7.0) } else { 0.0 };
+                                let gy = base_gy + desc;
+                                let u = (ux - gx) * inv_gw;
+                                let v = (uy - gy) * inv_gh;
+                                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                                    let bitmap = glyph_for_char(ch);
+                                    let col = ((u * 5.0) as usize).min(4);
+                                    let row = ((v * 7.0) as usize).min(6);
+                                    if (bitmap[row] & (1u8 << (4 - col))) != 0 {
+                                        return Some(hit::SvgHit::Geometry);
+                                    }
+                                }
+                            }
+                            gx += adv;
+                        }
+                    }
+                    pen_x += span_w;
+                    continue;
+                }
                 let desc_pad = gh * (1.5 / 7.0);
-                if sp.style.pointer_events != PointerEvents::None
-                    && (sp.style.visible
-                        || !matches!(
-                            sp.style.pointer_events,
-                            PointerEvents::VisiblePainted
-                                | PointerEvents::VisibleFill
-                                | PointerEvents::VisibleStroke
-                                | PointerEvents::Visible
-                        ))
+                let has_fill = sp.style.fill.is_some() || sp.style.fill_link.is_some();
+                let has_stroke = sp.style.stroke_width > 0.0
+                    && (sp.style.stroke.is_some() || sp.style.stroke_link.is_some());
+                let can_hit = match sp.style.pointer_events {
+                    PointerEvents::None => false,
+                    PointerEvents::VisiblePainted => sp.style.visible && (has_fill || has_stroke),
+                    PointerEvents::Painted => has_fill || has_stroke,
+                    PointerEvents::VisibleFill
+                    | PointerEvents::VisibleStroke
+                    | PointerEvents::Visible => sp.style.visible,
+                    PointerEvents::Fill | PointerEvents::Stroke | PointerEvents::All => true,
+                };
+                if can_hit
                     && span_w > 0.0
                     && let Some(inv) = sp.style.transform.inverse()
                 {

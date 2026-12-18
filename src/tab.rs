@@ -4846,6 +4846,7 @@ impl Tab {
             return false;
         };
         if js.doc.composed_root(select_id) != js.doc.root()
+            || js.focused_node != Some(select_id)
             || ferrum_js::forms::disabled(&js.doc, select_id)
         {
             self.select_popup = None;
@@ -4903,6 +4904,7 @@ impl Tab {
             return false;
         };
         if js.doc.composed_root(select_id) != js.doc.root()
+            || js.focused_node != Some(select_id)
             || ferrum_js::forms::disabled(&js.doc, select_id)
         {
             return false;
@@ -5779,22 +5781,28 @@ impl Tab {
             return TabAction::None;
         }
 
-        let Some(h) = hit else {
-            return TabAction::None;
-        };
-        let click_inside_link = button != MouseButton::Left
-            || resolved_click_target.is_some_and(|cid| {
-                h.link_node.is_some_and(|lid| {
-                    cid == lid
-                        || self
-                            .doc()
-                            .is_some_and(|doc| doc.ancestors(cid).contains(&lid))
+        let (link_node, link_href) = if button == MouseButton::Left {
+            resolved_click_target
+                .and_then(|cid| {
+                    let doc = self.doc()?;
+                    std::iter::once(cid).chain(doc.ancestors(cid)).find_map(|nid| {
+                        let el = doc.as_element(nid)?;
+                        if el.tag_name == "a" {
+                            let href = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))?;
+                            Some((nid, href.to_owned()))
+                        } else {
+                            None
+                        }
+                    })
                 })
-            });
+                .map_or((None, None), |(n, h)| (Some(n), Some(h)))
+        } else {
+            hit.as_ref()
+                .map_or((None, None), |h| (h.link_node, h.link_href.clone()))
+        };
 
         if (button == MouseButton::Middle || (button == MouseButton::Left && mods.ctrl))
-            && click_inside_link
-            && let Some(href) = &h.link_href
+            && let Some(href) = &link_href
             && let Ok(target_url) = self.resolve_base_url.join(href)
             && self.url.allows_navigation_to(&target_url)
             && target_url.scheme != "javascript"
@@ -5803,18 +5811,19 @@ impl Tab {
         }
 
         if button == MouseButton::Left {
-            if self.request_preferences(resolved_click_target.unwrap_or(h.node)) {
+            if let Some(target_id) = resolved_click_target.or_else(|| hit.as_ref().map(|h| h.node))
+                && self.request_preferences(target_id)
+            {
                 return TabAction::None;
             }
-            if click_inside_link
-                && let Some(href) = &h.link_href
+            if let Some(href) = &link_href
                 && let Ok(target_url) = self.resolve_base_url.join(href)
                 && self.url.allows_navigation_to(&target_url)
             {
                 self.interaction.visited_hrefs.insert(href.clone());
                 let mut request = HttpRequest::get(target_url);
                 request.initiator_url = Some(self.url.clone());
-                if let Some(anchor) = h.link_node.and_then(|id| self.doc()?.as_element(id)) {
+                if let Some(anchor) = link_node.and_then(|id| self.doc()?.as_element(id)) {
                     request.referrer_policy = if anchor.get_attr("rel").is_some_and(|v|
                         v.split_ascii_whitespace().any(|token|token.eq_ignore_ascii_case("noreferrer")))
                     {

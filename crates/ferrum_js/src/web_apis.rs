@@ -1823,29 +1823,43 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_native_method(dp, "stepUp", |rt, this, args| {
         let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && let Some(el) = rt.doc.as_element_mut(nid)
-            && el.is_range_control()
-        {
-            let spec = el.range_spec();
-            let cur = el.range_value();
-            let next = spec.format(spec.step_by(cur, n * spec.step_delta()));
-            el.assign_value(next);
-            rt.dom_mutated = true;
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let range = rt
+                .doc
+                .as_element(nid)
+                .filter(|el| el.is_range_control())
+                .map(|el| (el.range_spec(), el.range_value()));
+            if let Some((spec, cur)) = range {
+                let Some(step) = spec.step else {
+                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+                };
+                let next = spec.format(spec.step_by(cur, n * step));
+                if let Some(el) = rt.doc.as_element_mut(nid) {
+                    el.assign_value(next);
+                }
+                rt.dom_mutated = true;
+            }
         }
         Ok(JsVal::Undefined)
     });
     rt.set_native_method(dp, "stepDown", |rt, this, args| {
         let n = args.first().map(|v| v.to_i32()).unwrap_or(1) as f64;
-        if let Some(nid) = unwrap_dom_node(rt, &this)
-            && let Some(el) = rt.doc.as_element_mut(nid)
-            && el.is_range_control()
-        {
-            let spec = el.range_spec();
-            let cur = el.range_value();
-            let next = spec.format(spec.step_by(cur, -n * spec.step_delta()));
-            el.assign_value(next);
-            rt.dom_mutated = true;
+        if let Some(nid) = unwrap_dom_node(rt, &this) {
+            let range = rt
+                .doc
+                .as_element(nid)
+                .filter(|el| el.is_range_control())
+                .map(|el| (el.range_spec(), el.range_value()));
+            if let Some((spec, cur)) = range {
+                let Some(step) = spec.step else {
+                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+                };
+                let next = spec.format(spec.step_by(cur, -n * step));
+                if let Some(el) = rt.doc.as_element_mut(nid) {
+                    el.assign_value(next);
+                }
+                rt.dom_mutated = true;
+            }
         }
         Ok(JsVal::Undefined)
     });

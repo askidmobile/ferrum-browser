@@ -805,3 +805,67 @@ fn pointer_capture_cannot_be_reacquired_inside_lostpointercapture_on_release() {
     p.mouse_move(vp.x + 170.0, vp.y + 50.0);
     assert_eq!(p.eval("log.join('|')"), "lost:has=false|bmv");
 }
+
+#[test]
+fn captured_anchor_activates_link_when_released_over_sibling() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <a id="lnk" href="javascript:window.activated = (window.activated || 0) + 1"
+           style="position:absolute;left:20px;top:20px;width:100px;height:40px;display:block;background:#3b82f6">Go</a>
+        <div id="sib" style="position:absolute;left:160px;top:20px;width:100px;height:40px;background:#e2e8f0"></div>
+        <script>
+            window.activated = 0;
+            const lnk = document.getElementById('lnk');
+            lnk.addEventListener('pointerdown', e => lnk.setPointerCapture(e.pointerId));
+        </script></body>"#,
+    );
+    let vp = p.vp();
+    p.mouse_down(vp.x + 50.0, vp.y + 35.0);
+    p.mouse_move(vp.x + 200.0, vp.y + 35.0);
+    p.mouse_up(vp.x + 200.0, vp.y + 35.0);
+    assert_eq!(p.eval("String(window.activated)"), "1");
+}
+
+#[test]
+fn select_popup_dismisses_when_focus_moves_to_another_control() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <select id="sel" style="position:absolute;left:20px;top:20px;width:140px;height:30px">
+            <option value="a">A</option>
+            <option value="b">B</option>
+        </select>
+        <input id="txt" type="text" style="position:absolute;left:20px;top:120px;width:140px;height:28px">
+        </body>"#,
+    );
+    let vp = p.vp();
+    let sel_rect = p.elem_rect("sel");
+    p.mouse_down(vp.x + sel_rect.x + 20.0, vp.y + sel_rect.y + 15.0);
+    p.mouse_up(vp.x + sel_rect.x + 20.0, vp.y + sel_rect.y + 15.0);
+    assert!(p.app.cur_tab().select_popup.is_some());
+
+    // Script moves focus to text input while dropdown is open -> popup must dismiss and not consume keys.
+    p.eval("document.getElementById('txt').focus()");
+    assert!(p.app.cur_tab().select_popup.is_none());
+    p.key(Key::Down, 40);
+    p.key(Key::Enter, 13);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "a");
+    assert_eq!(p.eval("document.activeElement.id"), "txt");
+}
+
+#[test]
+fn range_step_any_rejects_scripted_step_up_and_step_down_with_invalid_state() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <input id="r" type="range" min="0" max="100" step="any" value="50">
+        <input id="neg" type="range" step="2" value="5">
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("(() => { const r = document.getElementById('r'); let out = []; for (const m of ['stepUp', 'stepDown']) { try { r[m](); out.push('ok'); } catch (e) { out.push(e.name); } } return out.join(',') + ':' + r.value; })()"),
+        "InvalidStateError,InvalidStateError:50"
+    );
+    assert_eq!(
+        p.eval("(() => { const r = document.getElementById('neg'); r.value = '2'; return r.value; })()"),
+        "3"
+    );
+}

@@ -18,6 +18,12 @@ fn parse_finite_f64(raw: Option<&str>) -> Option<f64> {
     raw?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Rounds halfway ties toward `+infinity` (HTML §4.10.5.1.13 chooses the greater valid step).
+fn round_half_up(x: f64) -> f64 {
+    let f = x.floor();
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
 fn decimal_places(raw: Option<&str>) -> u32 {
     let Some(s) = raw.map(str::trim) else {
         return 0;
@@ -82,7 +88,7 @@ impl RangeSpec {
                 let min_k = (min_q - 1e-12).ceil();
                 let max_k = (max_q + 1e-12).floor();
                 if min_k <= max_k {
-                    let n = val_q.round().clamp(min_k, max_k);
+                    let n = round_half_up(val_q).clamp(min_k, max_k);
                     let raw = self.step_base + n * step;
                     let mut v = if raw.is_finite() {
                         raw.clamp(self.min, self.max)
@@ -497,5 +503,19 @@ mod tests {
         let stepped = spec.step_by(tiny.range_value(), spec.step_delta());
         assert!((stepped - 4e-12).abs() <= 1e-24);
         assert_eq!(spec.format(stepped).parse::<f64>().unwrap(), 4e-12);
+    }
+
+    #[test]
+    fn range_spec_rounds_negative_half_step_ties_toward_larger_value() {
+        let doc = parse_html(r#"<input id="r" type="range" step="2" value="5">"#);
+        let r = doc.as_element(doc.get_element_by_id("r").unwrap()).unwrap();
+        let spec = r.range_spec();
+        assert_eq!(spec.step_base, 5.0);
+        // 2 is halfway between 1 and 3 (val_q = -1.5) -> must choose larger value 3, not 1.
+        assert_eq!(spec.format(2.0), "3");
+        // 4 is halfway between 3 and 5 (val_q = -0.5) -> must choose larger value 5, not 3.
+        assert_eq!(spec.format(4.0), "5");
+        // 1.9 is strictly closer to 1 -> must round to 1.
+        assert_eq!(spec.format(1.9), "1");
     }
 }

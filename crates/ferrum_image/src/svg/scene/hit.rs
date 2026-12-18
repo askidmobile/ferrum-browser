@@ -302,6 +302,10 @@ impl Scene {
                         return true;
                     }
                 }
+            } else if ce.name == "text" {
+                if self.hit_test_text(child, &st, px, py, b, true).is_some() {
+                    return true;
+                }
             } else if ce.name == "use" {
                 let target = ce
                     .href()
@@ -315,7 +319,11 @@ impl Scene {
                         .translated(ce.length("x", w, 0.0), ce.length("y", h, 0.0));
                     let te = &scene.nodes[next];
                     let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
-                    if let Some(inv) = tst.transform.inverse() {
+                    if te.name == "text" {
+                        if scene.hit_test_text(next, &tst, px, py, b, true).is_some() {
+                            return true;
+                        }
+                    } else if let Some(inv) = tst.transform.inverse() {
                         let (ux, uy) = inv.apply(px, py);
                         if hit_shape_local(te, &tst, ux, uy, true, false, true) {
                             return true;
@@ -431,7 +439,7 @@ impl Scene {
                     None
                 }
             }
-            "text" => self.hit_test_text(id, &state, px, py, b),
+            "text" => self.hit_test_text(id, &state, px, py, b, false),
             "image" | "foreignobject" => {
                 let can_hit = state.pointer_events != PointerEvents::None
                     && (state.visible
@@ -627,5 +635,47 @@ mod tests {
             svg.hit_test(root, 100.0, 100.0, 75.0, 50.0),
             doc.get_element_by_id("target")
         );
+    }
+
+    #[test]
+    fn hit_tests_text_paint_presence_and_text_clip_path() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100">
+                <defs>
+                    <clipPath id="txt-clip">
+                        <text x="10" y="90" font-size="60">A</text>
+                    </clipPath>
+                </defs>
+                <rect id="under" x="0" y="0" width="100" height="45" fill="#10b981"/>
+                <text id="unpainted" x="10" y="35" font-size="24" fill="none" stroke="none">HELLO</text>
+                <text id="pe-all" x="10" y="35" font-size="24" fill="none" stroke="none" pointer-events="all" visibility="hidden">X</text>
+                <rect id="clipped-rect" x="0" y="45" width="100" height="55" fill="#ef4444" clip-path="url(#txt-clip)"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        // Over #unpainted ("HELLO" at x=10..84, y=18..35): fill="none" stroke="none" under
+        // default visiblePainted must pass through to #under (away from "X" at x=10..25).
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 50.0, 28.0),
+            doc.get_element_by_id("under")
+        );
+        // Over #pe-all (pointer-events="all", visibility="hidden", fill="none") -> hits #pe-all.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 15.0, 28.0),
+            doc.get_element_by_id("pe-all")
+        );
+        // Inside glyph 'A' crossbar (font-size 60 -> gw=33.6, gh=43.2, base_gy=46.8; row 3 is solid bar
+        // around y = 46.8 + 3.5/7 * 43.2 = 68.4, x = 10 + 16.8 = 26.8) -> hits #clipped-rect!
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 26.8, 68.4),
+            doc.get_element_by_id("clipped-rect")
+        );
+        // Far to the right of 'A' (x=80, y=68.4) -> clipped out, returns None!
+        assert_eq!(svg.hit_test(root, 100.0, 100.0, 80.0, 68.4), None);
     }
 }
