@@ -14,7 +14,7 @@ use crate::values::{
     split_top_level_spaces, BoxShadow, CssColor, LengthVal, UnitContext,
 };
 use ferrum_html::{Document, NodeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 mod grid;
 pub use grid::{GridLine, GridPlacement};
@@ -336,14 +336,14 @@ pub enum BgSize {
     Dims(BgDim, BgDim),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundLayerImage {
     Url(String),
     Gradient(Gradient),
     None,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BackgroundLayer {
     pub image: BackgroundLayerImage,
     pub pos_x: BgPos,
@@ -366,7 +366,7 @@ impl Default for BackgroundLayer {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PositionedPseudo {
     pub content: String,
     pub top: Option<f32>,
@@ -500,6 +500,11 @@ impl SvgPaint {
 /// document threads.
 #[derive(Debug, Clone, Default)]
 pub struct ComputedStyle(std::rc::Rc<StyleData>);
+impl PartialEq for ComputedStyle {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
 impl std::ops::Deref for ComputedStyle {
     type Target = StyleData;
     fn deref(&self) -> &Self::Target { &self.0 }
@@ -508,7 +513,7 @@ impl std::ops::DerefMut for ComputedStyle {
     fn deref_mut(&mut self) -> &mut Self::Target { std::rc::Rc::make_mut(&mut self.0) }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StyleData {
     pub display: Display,
     pub box_sizing: BoxSizing,
@@ -1228,6 +1233,142 @@ pub fn compute_styles_from_root<'a>(
     cascade(doc, doc_root, &sheets, &index, viewport, interaction, None, &HashMap::new())
 }
 
+/// Computes `ComputedStyle` on demand for a single connected element along its
+/// flat-tree ancestor chain (including elements inside `display: none` subtrees).
+pub fn compute_element_style_from_root<'a>(
+    doc: &Document,
+    doc_root: NodeId,
+    target: NodeId,
+    author_sheets: impl IntoIterator<Item = &'a Stylesheet>,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+) -> Option<ComputedStyle> {
+    let sheets: Vec<_> = std::iter::once(ua_stylesheet()).chain(author_sheets).collect();
+    let index = RuleIndex::build(&sheets, viewport);
+    compute_element_style_with_index(
+        doc,
+        doc_root,
+        target,
+        &sheets,
+        &index,
+        viewport,
+        interaction,
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+}
+
+fn flat_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if !doc.has_shadow_trees() {
+        return doc.nodes.get(node.0).and_then(|n| n.parent);
+    }
+    if let Some(slot) = doc.assigned_slot(node) {
+        return Some(slot);
+    }
+    let parent = doc.nodes.get(node.0).and_then(|n| n.parent)?;
+    if doc.shadow_root(parent).is_some() {
+        return None;
+    }
+    if doc.is_slot(parent) && !doc.assigned_nodes(parent).is_empty() {
+        return None;
+    }
+    if let Some(shadow) = doc.shadow(parent) {
+        return Some(shadow.host);
+    }
+    Some(parent)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_element_style_with_index(
+    doc: &Document,
+    doc_root: NodeId,
+    target: NodeId,
+    sheets: &[&Stylesheet],
+    rule_index: &RuleIndex,
+    viewport: MediaViewport,
+    interaction: &InteractionState,
+    sizes: &crate::container::Sizes,
+    known_styles: &HashMap<NodeId, ComputedStyle>,
+) -> Option<ComputedStyle> {
+    doc.as_element(target)?;
+    let html_id = doc
+        .element_children(doc_root)
+        .into_iter()
+        .find(|&c| doc.as_element(c).map(|e| e.tag_name.as_str()) == Some("html"))
+        .or_else(|| doc.element_children(doc_root).into_iter().next())?;
+
+    let mut chain = Vec::with_capacity(16);
+    let mut cur = Some(target);
+    let mut depth = 0usize;
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            chain.push(id);
+        }
+        if id == html_id {
+            break;
+        }
+        depth += 1;
+        if depth > 512 {
+            return None;
+        }
+        cur = flat_parent(doc, id);
+    }
+    if chain.last().copied() != Some(html_id) {
+        return None;
+    }
+    chain.reverse();
+
+    let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
+    let mut containers = crate::container::Context::new(sizes, viewport);
+    let mut cand_buf = Vec::with_capacity(64);
+    let mut parent_style = ComputedStyle::default();
+    let mut root_font_size = 16.0f32;
+    let mut anc_filter = Filter::default();
+    let mut item = false;
+
+    for node in chain {
+        let is_root_html = node == html_id;
+        let filter = if filter_tree
+            && let Some(el) = doc.as_element(node)
+        {
+            Filter::element(anc_filter, el)
+        } else {
+            Filter::unrestricted()
+        };
+        let style = if let Some(existing) = known_styles.get(&node) {
+            if is_root_html {
+                root_font_size = existing.font_size.max(1.0);
+            }
+            existing.clone()
+        } else {
+            let mut computed = compute_node(
+                doc,
+                node,
+                &parent_style,
+                &mut root_font_size,
+                is_root_html,
+                rule_index,
+                viewport,
+                interaction,
+                filter,
+                &mut cand_buf,
+                sheets,
+                &containers,
+            );
+            adjust_box(doc, node, is_root_html, item, viewport, &mut computed);
+            computed
+        };
+        item = matches!(
+            style.display,
+            Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+        ) || (item && style.display == Display::Contents);
+        containers.enter(node, &style);
+        anc_filter = filter;
+        parent_style = style;
+    }
+    Some(parent_style)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cascade(
     doc: &Document,
@@ -1239,7 +1380,7 @@ fn cascade(
     mut cache: Option<&mut reuse::Elements>,
     sizes: &crate::container::Sizes,
 ) -> HashMap<NodeId, ComputedStyle> {
-    let mut styles = HashMap::<NodeId,ComputedStyle>::with_capacity(doc.nodes.len().min(65536));
+    let mut styles = HashMap::<NodeId, ComputedStyle>::with_capacity(doc.nodes.len().min(16384));
     let root_default = ComputedStyle::default();
     let mut root_font_size = 16.0f32;
     let mut cand_buf = Vec::with_capacity(64);
@@ -1255,8 +1396,14 @@ fn cascade(
     if let Some(html_id) = html_opt {
         let filter_tree = doc_root == doc.root() && !doc.has_shadow_trees();
         let mut containers = crate::container::Context::new(sizes, viewport);
-        let mut pending = vec![(html_id, None, 0, false, Filter::default())];
-        while let Some((node, parent, depth, item, ancestor_filter)) = pending.pop() {
+        // Descendants of a `display: none` element generate no boxes. Their
+        // styles are computed on demand (`StyleCache::compute_one`) instead
+        // of materializing one `StyleData` per hidden node. SVG content stays
+        // eagerly styled: `<use>`, paint servers, clip paths and masks can
+        // reference elements inside a hidden sprite sheet.
+        let mut svg_paths = HashSet::new();
+        let mut pending = vec![(html_id, None, 0, false, Filter::default(), false)];
+        while let Some((node, parent, depth, item, ancestor_filter, hidden)) = pending.pop() {
             // In a shadow tree the matching ancestors can differ from
             // inheritance and ::slotted/::part can change the subject.
             let filter = if filter_tree && let Some(el) = doc.as_element(node) {
@@ -1276,37 +1423,8 @@ fn cascade(
             };
             // The outer display of flex and grid items is blockified before
             // intrinsic sizing. A display:contents wrapper creates no box.
-            if reused.is_none() && node != html_id && doc.fullscreen.contains(&node) {
-                style.position = Position::Fixed;
-                style.box_sizing = BoxSizing::BorderBox;
-                style.transforms = Default::default();
-                style.margin_left = LengthVal::zero();
-                style.margin_right = LengthVal::zero();
-                style.margin_top = LengthVal::zero();
-                style.margin_bottom = LengthVal::zero();
-                style.left = LengthVal::zero();
-                style.right = LengthVal::zero();
-                style.top = LengthVal::zero();
-                style.bottom = LengthVal::zero();
-                style.width = LengthVal::Px(viewport.width);
-                style.height = LengthVal::Px(viewport.height);
-                style.width_intrinsic = IntrinsicSize::None;
-                style.min_width_intrinsic = IntrinsicSize::None;
-                style.max_width_intrinsic = IntrinsicSize::None;
-                style.height_intrinsic = IntrinsicSize::None;
-                style.min_width = LengthVal::zero();
-                style.min_height = LengthVal::zero();
-                style.max_width = LengthVal::None;
-                style.max_height = LengthVal::None;
-                if style.object_fit == ObjectFit::Fill { style.object_fit = ObjectFit::Contain; }
-            }
-            if reused.is_none() && (item || doc.fullscreen.contains(&node)) {
-                style.display = match style.display {
-                    Display::Inline | Display::InlineBlock => Display::Block,
-                    Display::InlineFlex => Display::Flex,
-                    Display::InlineGrid => Display::Grid,
-                    other => other,
-                };
+            if reused.is_none() {
+                adjust_box(doc, node, node == html_id, item, viewport, &mut style);
             }
             let items = matches!(
                 style.display,
@@ -1315,16 +1433,154 @@ fn cascade(
             if reused.is_none() && let Some(entries) = cache.as_mut() {
                 entries.store(node,&style);
             }
+            let hides = style.display == Display::None;
             containers.enter(node, &style);
             styles.insert(node, style);
             if depth < 512 {
-                pending.extend(doc.flat_elements(node).into_iter().rev()
-                    .map(|child| (child, Some(node), depth + 1, items,filter)));
+                let descend_hidden_svg = if hides && !hidden {
+                    if cache.as_ref().is_some_and(|c| c.known_no_svg(node)) {
+                        false
+                    } else {
+                        let found = mark_svg_paths(doc, node, &mut svg_paths);
+                        if let Some(entries) = cache.as_mut() {
+                            entries.set_has_svg(node, found);
+                        }
+                        found
+                    }
+                } else {
+                    hidden && !svg_paths.is_empty()
+                };
+                let inside = hidden || hides;
+                if !inside {
+                    pending.extend(doc.flat_elements(node).into_iter().rev()
+                        .map(|child| (child, Some(node), depth + 1, items, filter, false)));
+                } else if descend_hidden_svg {
+                    pending.extend(doc.flat_elements(node).into_iter().rev()
+                        .filter(|child| svg_paths.contains(child))
+                        .map(|child| (child, Some(node), depth + 1, items, filter, true)));
+                }
             }
         }
     }
 
     styles
+}
+
+/// Box adjustments which depend on the element's context rather than on
+/// matched declarations: the fullscreen element and blockified flex/grid items.
+fn adjust_box(
+    doc: &Document,
+    node: NodeId,
+    is_root_html: bool,
+    item: bool,
+    viewport: MediaViewport,
+    style: &mut ComputedStyle,
+) {
+    let fullscreen = doc.fullscreen.contains(&node);
+    if !is_root_html && fullscreen {
+        style.position = Position::Fixed;
+        style.box_sizing = BoxSizing::BorderBox;
+        style.transforms = Default::default();
+        style.margin_left = LengthVal::zero();
+        style.margin_right = LengthVal::zero();
+        style.margin_top = LengthVal::zero();
+        style.margin_bottom = LengthVal::zero();
+        style.left = LengthVal::zero();
+        style.right = LengthVal::zero();
+        style.top = LengthVal::zero();
+        style.bottom = LengthVal::zero();
+        style.width = LengthVal::Px(viewport.width);
+        style.height = LengthVal::Px(viewport.height);
+        style.width_intrinsic = IntrinsicSize::None;
+        style.min_width_intrinsic = IntrinsicSize::None;
+        style.max_width_intrinsic = IntrinsicSize::None;
+        style.height_intrinsic = IntrinsicSize::None;
+        style.min_width = LengthVal::zero();
+        style.min_height = LengthVal::zero();
+        style.max_width = LengthVal::None;
+        style.max_height = LengthVal::None;
+        if style.object_fit == ObjectFit::Fill { style.object_fit = ObjectFit::Contain; }
+    }
+    if item || fullscreen {
+        let display = match style.display {
+            Display::Inline | Display::InlineBlock => Display::Block,
+            Display::InlineFlex => Display::Flex,
+            Display::InlineGrid => Display::Grid,
+            other => other,
+        };
+        if display != style.display {
+            style.display = display;
+        }
+    }
+}
+
+/// Records every flat-tree descendant of the hidden `root` which is an SVG
+/// element or an ancestor of one. Uses O(depth) memory and avoids allocating
+/// child vectors for large flat lists such as `<datalist>` `<option>`s.
+fn mark_svg_paths(doc: &Document, root: NodeId, out: &mut HashSet<NodeId>) -> bool {
+    enum Frame {
+        Sibling(Option<NodeId>),
+        List(Vec<NodeId>),
+    }
+    let has_shadows = doc.has_shadow_trees();
+    let child_frame = |parent: NodeId| -> Option<Frame> {
+        if has_shadows && (doc.shadow_root(parent).is_some() || doc.is_slot(parent)) {
+            let mut list = doc.flat_elements(parent);
+            if list.is_empty() {
+                None
+            } else {
+                list.reverse();
+                Some(Frame::List(list))
+            }
+        } else {
+            doc.nodes
+                .get(parent.0)
+                .and_then(|n| n.first_child)
+                .map(|first| Frame::Sibling(Some(first)))
+        }
+    };
+    let Some(first_frame) = child_frame(root) else {
+        return false;
+    };
+    let mut found = false;
+    let mut path: Vec<NodeId> = Vec::new();
+    let mut frames = vec![first_frame];
+    while let Some(frame) = frames.last_mut() {
+        let next = match frame {
+            Frame::Sibling(cur) => {
+                let mut hit = None;
+                while let Some(id) = *cur {
+                    *cur = doc.nodes[id.0].next_sibling;
+                    if doc.as_element(id).is_some() {
+                        hit = Some(id);
+                        break;
+                    }
+                }
+                hit
+            }
+            Frame::List(list) => list.pop(),
+        };
+        let Some(node) = next else {
+            frames.pop();
+            path.pop();
+            continue;
+        };
+        if doc
+            .as_element(node)
+            .is_some_and(|e| e.namespace == ferrum_html::Namespace::Svg)
+        {
+            found = true;
+            out.insert(node);
+            out.extend(path.iter().copied());
+        }
+        if frames.len() < 512
+            && let Some(sub) = child_frame(node)
+        {
+            path.push(node);
+            frames.push(sub);
+        }
+    }
+    found
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3862,7 +4118,7 @@ fn parse_border_shorthand_full(
     (width, is_none, color)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum FontLineHeight {
     Normal,
     Ratio(f32),

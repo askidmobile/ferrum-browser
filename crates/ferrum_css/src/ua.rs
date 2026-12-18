@@ -2,7 +2,8 @@
 
 pub const USER_AGENT_CSS: &str = r#"
 slot { display: contents; }
-head, title, meta, link, style, script, noscript, noframes, template, [hidden], input[type="hidden"] {
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+script, style, template, title, noscript, [hidden], input[type="hidden"] {
     display: none;
 }
 

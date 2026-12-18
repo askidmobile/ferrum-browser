@@ -2781,56 +2781,15 @@ impl Tab {
             || old.object_fit != new.object_fit
             || old.object_position != new.object_position
             || old.dark_color_scheme != new.dark_color_scheme
-            || old.box_shadows.len() != new.box_shadows.len()
-            || old.placeholder.is_some() != new.placeholder.is_some()
+            || old.box_shadows != new.box_shadows
+            || old.background_gradient != new.background_gradient
+            || old.background_layers != new.background_layers
+            || old.mask_gradients != new.mask_gradients
+            || old.placeholder != new.placeholder
         {
             return true;
         }
-        let grad_same = match (&old.background_gradient, &new.background_gradient) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            _ => false,
-        };
-        if !grad_same {
-            return true;
-        }
-        for (a, b) in old.background_layers.iter().zip(&new.background_layers) {
-            if a.pattern != b.pattern
-                || a.fixed != b.fixed
-                || a.size != b.size
-                || a.pos_x != b.pos_x
-                || a.pos_y != b.pos_y
-            {
-                return true;
-            }
-            let img_same = match (&a.image, &b.image) {
-                (
-                    ferrum_css::BackgroundLayerImage::None,
-                    ferrum_css::BackgroundLayerImage::None,
-                ) => true,
-                (
-                    ferrum_css::BackgroundLayerImage::Url(u1),
-                    ferrum_css::BackgroundLayerImage::Url(u2),
-                ) => u1 == u2,
-                _ => false,
-            };
-            if !img_same {
-                return true;
-            }
-        }
-        for (a, b) in old.box_shadows.iter().zip(&new.box_shadows) {
-            if a.offset_x != b.offset_x
-                || a.offset_y != b.offset_y
-                || a.blur != b.blur
-                || a.spread != b.spread
-                || a.current_color != b.current_color
-                || a.color != b.color
-                || a.inset != b.inset
-            {
-                return true;
-            }
-        }
-        old.placeholder.is_some()
+        false
     }
 
     /// Fast path for `:hover`-only changes: runs O(|changed_path|) localized cascade
@@ -2918,31 +2877,56 @@ impl Tab {
             if std::ptr::eq(&**old_st, &**new_ref) {
                 continue;
             }
-            if new_st.has_normal_line_height() {
-                let lh = if old_st.has_normal_line_height()
-                    && old_st.font_family == new_st.font_family
-                    && old_st.font_size == new_st.font_size
-                    && old_st.font_weight == new_st.font_weight
-                    && old_st.italic == new_st.italic
+            let sync_normal_lh = |old_s: Option<&ComputedStyle>, new_s: &mut ComputedStyle, fonts: &mut FontSystem| {
+                if !new_s.has_normal_line_height() {
+                    return;
+                }
+                let lh = if let Some(o) = old_s
+                    && o.has_normal_line_height()
+                    && o.font_family == new_s.font_family
+                    && o.font_size == new_s.font_size
+                    && o.font_weight == new_s.font_weight
+                    && o.italic == new_s.italic
                 {
-                    old_st.line_height
+                    o.line_height
                 } else {
-                    js.fonts.normal_line_height(
-                        &new_st.font_family,
-                        new_st.font_size,
-                        new_st.font_weight,
-                        new_st.italic,
+                    fonts.normal_line_height(
+                        &new_s.font_family,
+                        new_s.font_size,
+                        new_s.font_weight,
+                        new_s.italic,
                     )
                 };
-                if new_st.line_height != lh {
-                    new_st.line_height = lh;
+                if new_s.line_height != lh {
+                    new_s.line_height = lh;
                 }
+            };
+            sync_normal_lh(Some(old_st), new_st, &mut js.fonts);
+            if new_st.before_block.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.before_block.as_deref(),
+                    new_st.before_block.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
+            }
+            if new_st.after_block.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.after_block.as_deref(),
+                    new_st.after_block.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
             }
             if !ferrum_layout::is_paint_only_change(old_st, new_st) {
                 need_full = true;
                 break;
             }
             if Self::paint_style_differs(old_st, new_st) {
+                if old_st.motion.is_some() || new_st.motion.is_some() {
+                    // Paint property changed on a motion-bearing node; run full
+                    // pass so `sample_animations` / `css::sync` creates transitions.
+                    need_full = true;
+                    break;
+                }
                 if old_st.color != new_st.color
                     || old_st.fill != new_st.fill
                     || old_st.stroke != new_st.stroke
@@ -3949,15 +3933,35 @@ impl Tab {
         mods: Modifiers,
         dispatch_wheel: bool,
     ) -> bool {
-        if dispatch_wheel {
-            let hit = self.hit_test(vp_rect, screen_x, screen_y);
+        let (mut dx, mut dy) = (dx, dy);
+        let needs_wheel_dispatch = dispatch_wheel
+            && self
+                .js
+                .as_mut()
+                .is_some_and(JsRuntime::has_wheel_listener);
+        let precomputed_targets = if needs_wheel_dispatch {
+            let (hit, targets) = if let (Some(js), Some(layout)) = (&self.js, &self.layout) {
+                let (hit, targets) = layout.wheel_hit_and_targets(
+                    &js.doc,
+                    &self.styles,
+                    Some(&self.svg_sprites),
+                    vp_rect,
+                    (screen_x, screen_y),
+                    (self.scroll_x, self.scroll_y),
+                    self.zoom,
+                    &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y },
+                    (dx, dy),
+                );
+                (hit, Some(targets))
+            } else {
+                (None, None)
+            };
             if let Some(js) = &mut self.js {
                 let zoom = self.zoom.max(0.1);
                 let client_x = (screen_x - vp_rect.x) / zoom;
                 let client_y = (screen_y - vp_rect.y) / zoom;
                 let target = hit
-                    .as_ref()
-                    .map(|h| h.node)
+                    .map(|(node, _, _)| node)
                     .or_else(|| js.doc.body())
                     .or_else(|| js.doc.document_element());
                 let cancelled = dispatch_dom_event(
@@ -3967,8 +3971,8 @@ impl Tab {
                         event_type: String::from("wheel"),
                         client_x,
                         client_y,
-                        offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
-                        offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
+                        offset_x: hit.map(|(_, ox, _)| ox).unwrap_or(client_x),
+                        offset_y: hit.map(|(_, _, oy)| oy).unwrap_or(client_y),
                         buttons: self.mouse_buttons_mask,
                         ctrl_key: mods.ctrl,
                         shift_key: mods.shift,
@@ -3986,13 +3990,21 @@ impl Tab {
                     return true;
                 }
             }
-        }
-        let (mut dx, mut dy) = (dx, dy);
+            targets
+        } else {
+            None
+        };
         if let Some(layout) = &self.layout {
-            let targets = layout.wheel_targets(
-                vp_rect, (screen_x, screen_y), (self.scroll_x, self.scroll_y), self.zoom,
-                &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }, (dx, dy),
-            );
+            let targets = precomputed_targets.unwrap_or_else(|| {
+                layout.wheel_targets(
+                    vp_rect,
+                    (screen_x, screen_y),
+                    (self.scroll_x, self.scroll_y),
+                    self.zoom,
+                    &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y },
+                    (dx, dy),
+                )
+            });
             let mut changed = [None, None];
             for (axis, target) in targets.into_iter().enumerate() {
                 let Some((id, next)) = target else { continue };
@@ -6710,6 +6722,45 @@ mod scroll_blit_tests {
         ref_tab.bump_paint_epoch();
         ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
         assert_eq!(fast_p.pixels, ref_p.pixels, "localized hover repaint must pixel-match full paint");
+    }
+
+    #[test]
+    fn hover_on_transition_link_synchronizes_css_transition_while_unrelated_hover_stays_fast() {
+        let html = r#"<!doctype html><html><head><style>
+            a { display: inline-block; color: rgb(0, 0, 255); }
+            #t { transition: color 1s linear; }
+            #t:hover { color: rgb(255, 0, 0); }
+            #plain:hover { color: rgb(0, 128, 0); }
+        </style></head><body><a id="t">T</a><a id="plain">P</a></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/transition-hover").unwrap();
+        let mut fonts = FontSystem::new();
+        let mut tab = Tab::empty(12, url.clone(), http, &storage, 320.0, 120.0);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        tab.ensure_layout(&mut fonts);
+        let t = tab.doc().unwrap().get_element_by_id("t").unwrap();
+        let plain = tab.doc().unwrap().get_element_by_id("plain").unwrap();
+
+        // 1. Hovering `#plain` does NOT touch `#t` -> stays on localized fast path (`needs_style_and_layout == false`).
+        tab.interaction.hovered.insert(plain);
+        tab.hover_changed_nodes.push(plain);
+        tab.hover_style_dirty = true;
+        tab.apply_hover_styles();
+        assert!(!tab.needs_style_and_layout, "unrelated hover must not trigger full layout");
+
+        // 2. Hovering `#t` (which has `transition: color 1s linear` and changes color)
+        //    must fall back to full sync so `sample_animations` registers the transition.
+        tab.interaction.hovered.clear();
+        tab.interaction.hovered.insert(t);
+        tab.hover_changed_nodes.extend([plain, t]);
+        tab.hover_style_dirty = true;
+        tab.apply_hover_styles();
+        assert!(tab.needs_style_and_layout, "changed paint property on transition node must sync animations");
+        tab.ensure_layout(&mut fonts);
+        let js = tab.js.as_mut().unwrap();
+        let count = js.eval_script("document.getAnimations().length").unwrap();
+        assert_eq!(js.val_to_string(&count), "1", "CSS transition must be registered on hover");
     }
     #[test]
     fn scroll_blit_with_filtered_fixed_header_matches_full_paint() {
