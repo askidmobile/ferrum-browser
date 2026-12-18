@@ -173,26 +173,35 @@ impl Sequence {
         match &self.elements {
             Elements::Dense(id) => {
                 let obj = &mut rt.heap[id.0];
-                let ObjectKind::Array(a) = &mut obj.kind else {
-                    unreachable!()
-                };
-                if i >= a.len() {
+                let (old_len, new_len) = {
+                    let ObjectKind::Array(a) = &mut obj.kind else {
+                        unreachable!()
+                    };
                     let old = a.len();
-                    a.resize(i + 1, JsVal::Undefined);
-                    for h in old..i {
-                        if let Err(at) = obj.array_holes.binary_search(&h) {
-                            obj.array_holes.insert(at, h);
+                    if i >= old {
+                        a.resize(i + 1, JsVal::Undefined);
+                    }
+                    a[i] = JsVal::Number(n);
+                    (old, a.len())
+                };
+                if i > old_len {
+                    let holes = obj.array_holes_mut();
+                    for h in old_len..i {
+                        if let Err(at) = holes.binary_search(&h) {
+                            holes.insert(at, h);
                         }
                     }
                 }
-                a[i] = JsVal::Number(n);
-                if !obj.array_holes.is_empty()
-                    && let Ok(at) = obj.array_holes.binary_search(&i)
-                {
-                    obj.array_holes.remove(at);
-                }
-                if a.len() >= obj.sparse_len as usize {
-                    obj.sparse_len = 0;
+                if let Some(s) = obj.sparse.as_deref_mut() {
+                    if let Ok(at) = s.holes.binary_search(&i) {
+                        s.holes.remove(at);
+                    }
+                    if new_len >= s.len as usize {
+                        s.len = 0;
+                    }
+                    if s.len == 0 && s.holes.is_empty() {
+                        obj.sparse = None;
+                    }
                 }
             }
             Elements::Typed(kind, _, offset, slot) => {
@@ -670,9 +679,11 @@ impl Plan<'_> {
                                 }
                             }
                             let len = items.len();
-                            rt.heap[id.0].array_holes.retain(|&h| {
-                                h >= len || bits[h >> 3] & (1 << (h & 7)) == 0
-                            });
+                            if let Some(s) = rt.heap[id.0].sparse.as_deref_mut() {
+                                s.holes.retain(|&h| {
+                                    h >= len || bits[h >> 3] & (1 << (h & 7)) == 0
+                                });
+                            }
                         }
                     }
                 }

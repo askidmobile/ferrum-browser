@@ -16,17 +16,49 @@ type ValueResult = Result<JsVal, JsVal>;
 
 #[derive(Clone)]
 pub(super) struct Record {
-    iter: ObjId,
-    next: JsVal,
+    state: RecordState,
     done: bool,
 }
 
+#[derive(Clone)]
+enum RecordState {
+    Object { iter: ObjId, next: JsVal },
+    /// Zero-allocation fast path for unmodified `Array.prototype[Symbol.iterator]`
+    /// when `ArrayIterator.prototype.next` is the built-in `array_next`.
+    FastArray { source: ObjId, index: usize },
+}
+
 impl Record {
+    pub(super) fn from_object(iter: ObjId, next: JsVal) -> Self {
+        Self {
+            state: RecordState::Object { iter, next },
+            done: false,
+        }
+    }
     pub(super) fn get(rt: &mut JsRuntime, value: &JsVal) -> Result<Self, JsVal> {
         let method = rt.get_prop(value, "@@iterator")?;
         Self::using(rt, value, method)
     }
     pub(super) fn using(rt: &mut JsRuntime, value: &JsVal, method: JsVal) -> Result<Self, JsVal> {
+        let JsVal::Object(method_id) = method else {
+            return Err(rt.throw_str("TypeError: value is not iterable"));
+        };
+        if method_id == rt.array_values
+            && let &JsVal::Object(source) = value
+            && array_iterator_next_is_default(rt)
+        {
+            return Ok(Self {
+                state: RecordState::FastArray { source, index: 0 },
+                done: false,
+            });
+        }
+        Self::using_object(rt, value, method)
+    }
+    pub(super) fn using_object(
+        rt: &mut JsRuntime,
+        value: &JsVal,
+        method: JsVal,
+    ) -> Result<Self, JsVal> {
         let JsVal::Object(method) = method else {
             return Err(rt.throw_str("TypeError: value is not iterable"));
         };
@@ -35,11 +67,34 @@ impl Record {
             return Err(rt.throw_str("TypeError: expected iterator object"));
         };
         let next = rt.get_prop(&iterator, "next")?;
-        Ok(Self {
-            iter,
-            next,
-            done: false,
-        })
+        Ok(Self::from_object(iter, next))
+    }
+    pub(super) fn materialize(&mut self, rt: &mut JsRuntime) -> (ObjId, JsVal) {
+        match &self.state {
+            RecordState::Object { iter, next } => (*iter, next.clone()),
+            RecordState::FastArray { source, index } => {
+                let iter = rt.alloc_obj(
+                    Some(rt.array_iterator_proto),
+                    ObjectKind::ArrayIterator {
+                        source: if self.done { None } else { Some(*source) },
+                        index: *index,
+                        mode: 1,
+                    },
+                );
+                let next = JsVal::Object(rt.array_next);
+                self.state = RecordState::Object {
+                    iter,
+                    next: next.clone(),
+                };
+                (iter, next)
+            }
+        }
+    }
+    pub(super) fn object_parts(&self) -> (ObjId, &JsVal) {
+        match &self.state {
+            RecordState::Object { iter, next } => (*iter, next),
+            RecordState::FastArray { .. } => unreachable!("expected materialized iterator record"),
+        }
     }
     // IteratorStepValue marks abrupt next/done/value as done. In particular,
     // a throwing next method must not trigger another user call to return.
@@ -53,22 +108,35 @@ impl Record {
         }
         self.done = true;
         rt.check_budget()?;
-        let JsVal::Object(next) = self.next else {
-            return Err(rt.throw_str("TypeError: iterator.next must be callable"));
-        };
-        let step = if next == rt.array_next {
-            array_step(rt, self.iter)?
-        } else {
-            let result = rt.call_function(next, JsVal::Object(self.iter), &[])?;
-            if !matches!(result, JsVal::Object(_)) {
-                return Err(rt.throw_str("TypeError: iterator result must be an object"));
+        let step = match &mut self.state {
+            RecordState::FastArray { source, index } => {
+                let src = *source;
+                let idx = *index;
+                let out = array_step_at(rt, src, idx, 1)?;
+                if out.is_some() {
+                    *index = idx + 1;
+                }
+                out
             }
-            if rt.get_prop(&result, "done")?.to_bool() {
-                None
-            } else if read_value {
-                Some(rt.get_prop(&result, "value")?)
-            } else {
-                Some(JsVal::Undefined)
+            RecordState::Object { iter, next } => {
+                let JsVal::Object(next_fn) = *next else {
+                    return Err(rt.throw_str("TypeError: iterator.next must be callable"));
+                };
+                if next_fn == rt.array_next {
+                    array_step(rt, *iter)?
+                } else {
+                    let result = rt.call_function(next_fn, JsVal::Object(*iter), &[])?;
+                    if !matches!(result, JsVal::Object(_)) {
+                        return Err(rt.throw_str("TypeError: iterator result must be an object"));
+                    }
+                    if rt.get_prop(&result, "done")?.to_bool() {
+                        None
+                    } else if read_value {
+                        Some(rt.get_prop(&result, "value")?)
+                    } else {
+                        Some(JsVal::Undefined)
+                    }
+                }
             }
         };
         self.done = step.is_none();
@@ -78,8 +146,18 @@ impl Record {
         if self.done {
             return Ok(());
         }
+        let iter = match self.state {
+            RecordState::FastArray { .. } => {
+                if !array_iterator_has_return(rt) {
+                    self.done = true;
+                    return Ok(());
+                }
+                self.materialize(rt).0
+            }
+            RecordState::Object { iter, .. } => iter,
+        };
         self.done = true;
-        let iterator = JsVal::Object(self.iter);
+        let iterator = JsVal::Object(iter);
         let method = rt.get_prop(&iterator, "return")?;
         if method.is_nullish() {
             return Ok(());
@@ -133,6 +211,76 @@ pub(super) fn array_iter(rt: &mut JsRuntime, this: JsVal, mode: u8) -> ValueResu
         },
     )))
 }
+#[inline]
+fn array_iterator_next_is_default(rt: &JsRuntime) -> bool {
+    rt.heap[rt.array_iterator_proto.0]
+        .props
+        .get("next")
+        .is_some_and(|slot| {
+            !slot.accessor && matches!(slot.value, JsVal::Object(id) if id == rt.array_next)
+        })
+}
+
+fn array_iterator_has_return(rt: &JsRuntime) -> bool {
+    let mut cur = Some(rt.array_iterator_proto);
+    for _ in 0..64 {
+        let Some(id) = cur else {
+            return false;
+        };
+        let obj = &rt.heap[id.0];
+        if matches!(obj.kind, ObjectKind::Proxy { .. } | ObjectKind::RevokedProxy { .. })
+            || obj.props.contains_key("return")
+        {
+            return true;
+        }
+        cur = obj.proto;
+    }
+    true
+}
+
+fn array_step_at(
+    rt: &mut JsRuntime,
+    source: ObjId,
+    index: usize,
+    mode: u8,
+) -> Result<Option<JsVal>, JsVal> {
+    let obj = JsVal::Object(source);
+    let len = match &rt.heap[source.0].kind {
+        ObjectKind::Array(items) => items.len().max(rt.heap[source.0].sparse_len() as usize),
+        ObjectKind::TypedArray { .. } => {
+            rt.typed_info(source)
+                .ok_or_else(|| rt.throw_str("TypeError: out-of-bounds typed array"))?
+                .3
+        }
+        _ => {
+            let n = rt.get_prop(&obj, "length")?;
+            rt.number_checked(&n)?.clamp(0., 9007199254740991.) as usize
+        }
+    };
+    if index >= len {
+        return Ok(None);
+    }
+    let key = JsVal::Number(index as f64);
+    if mode == 0 {
+        return Ok(Some(key));
+    }
+    let o = &rt.heap[source.0];
+    let v = if let ObjectKind::Array(a) = &o.kind
+        && o.props.is_empty()
+        && !o.has_holes()
+        && index < a.len()
+    {
+        a[index].clone()
+    } else {
+        rt.get_prop(&obj, &index.to_string())?
+    };
+    Ok(Some(if mode == 1 {
+        v
+    } else {
+        JsVal::Object(rt.alloc_array(vec![key, v]))
+    }))
+}
+
 fn array_step(rt: &mut JsRuntime, id: ObjId) -> Result<Option<JsVal>, JsVal> {
     let ObjectKind::ArrayIterator {
         source,
@@ -147,7 +295,7 @@ fn array_step(rt: &mut JsRuntime, id: ObjId) -> Result<Option<JsVal>, JsVal> {
     };
     let obj = JsVal::Object(source);
     let len = match &rt.heap[source.0].kind {
-        ObjectKind::Array(items) => items.len().max(rt.heap[source.0].sparse_len as usize),
+        ObjectKind::Array(items) => items.len().max(rt.heap[source.0].sparse_len() as usize),
         ObjectKind::TypedArray { .. } => {
             rt.typed_info(source)
                 .ok_or_else(|| rt.throw_str("TypeError: out-of-bounds typed array"))?
@@ -178,7 +326,7 @@ fn array_step(rt: &mut JsRuntime, id: ObjId) -> Result<Option<JsVal>, JsVal> {
     let o = &rt.heap[source.0];
     let v = if let ObjectKind::Array(a) = &o.kind
         && o.props.is_empty()
-        && o.array_holes.is_empty()
+        && !o.has_holes()
         && index<a.len()
     {
         a[index].clone()
@@ -215,6 +363,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
     rt.set_native_method(proto, "entries", |rt, t, _| array_iter(rt, t, 2));
     rt.set_native_method(proto, "values", |rt, t, _| array_iter(rt, t, 1));
     let values = rt.heap[proto.0].props["values"].value.clone();
+    if let JsVal::Object(id) = values {
+        rt.array_values = id;
+    }
     rt.set_hidden(proto, "@@iterator", values);
 }
 
@@ -272,7 +423,7 @@ impl JsRuntime {
         if let JsVal::Object(id) = v {
             let o = &self.heap[id.0];
             if let ObjectKind::Array(items) = &o.kind
-                && o.array_holes.is_empty() && o.sparse_len==0
+                && !o.has_holes() && o.sparse_len() == 0
                 && !o.props.iter().any(|(k, _)| array::index(k).is_some())
             {
                 return Ok(items.clone());

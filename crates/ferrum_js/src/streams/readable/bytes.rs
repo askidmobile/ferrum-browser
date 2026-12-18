@@ -131,11 +131,7 @@ fn view(rt: &mut JsRuntime, v: &JsVal) -> Result<(Span, Option<TypedKind>), JsVa
     ))
 }
 fn wrap(rt: &mut JsRuntime, span: Span, kind: Option<TypedKind>) -> JsVal {
-    let view = BufferView {
-        buffer: span.buffer,
-        byte_offset: span.start,
-        byte_length: Some(span.len),
-    };
+    let view = BufferView::new(span.buffer, span.start, Some(span.len));
     let slot = if let Some(kind) = kind {
         ObjectKind::TypedArray { kind, view }
     } else {

@@ -75,7 +75,10 @@ impl JsRuntime {
             });
         }
         if !crate::interrupt::requested() {
-            self.drain_microtasks();
+            self.drain_microtasks_reclaiming();
+            if self.allocs_since_gc >= 65_536 {
+                self.maybe_collect_garbage();
+            }
         }
     }
     // Leave time for rendering and input on a visible frame. Keep the
@@ -296,11 +299,11 @@ fn schedule(rt: &mut JsRuntime, _: JsVal, args: &[JsVal], repeat: bool) -> Resul
     } else {
         rt.alloc_obj(
             Some(rt.function_proto),
-            ObjectKind::Function(JsFunction::Bound {
+            ObjectKind::Function(JsFunction::bound(
                 target,
-                bound_this: JsVal::Object(rt.global_obj),
+                JsVal::Object(rt.global_obj),
                 bound_args,
-            }),
+            )),
         )
     };
     rt.timers.insert(
@@ -466,7 +469,10 @@ pub(super) fn pump_ready_tasks(rt: &mut JsRuntime, start: f64, frame_deadline: f
             return ran || did;
         }
         if did {
-            rt.drain_microtasks();
+            rt.drain_microtasks_reclaiming();
+            if rt.allocs_since_gc >= 65_536 {
+                rt.maybe_collect_garbage();
+            }
             ran = true;
         }
         if !did || rt.checkpoint_pending || crate::interrupt::requested() {

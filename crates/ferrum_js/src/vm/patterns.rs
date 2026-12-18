@@ -663,26 +663,26 @@ fn symbol_match_all(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Value {
     let id = object(rt, &matcher)?;
     let iter = rt.alloc_obj(
         Some(rt.regexp_iterator),
-        ObjectKind::RegExpIterator {
+        ObjectKind::RegExpIterator(Box::new(RegExpIteratorData {
             matcher: Some(id),
             input,
             global,
             unicode,
-        },
+        })),
     );
     Ok(JsVal::Object(iter))
 }
 fn next(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
     let id = object(rt, &this)?;
-    let ObjectKind::RegExpIterator {
+    let ObjectKind::RegExpIterator(data) = &rt.heap[id.0].kind else {
+        return Err(rt.throw_str("TypeError: incompatible RegExp String Iterator"));
+    };
+    let RegExpIteratorData {
         matcher,
         input,
         global,
         unicode,
-    } = rt.heap[id.0].kind.clone()
-    else {
-        return Err(rt.throw_str("TypeError: incompatible RegExp String Iterator"));
-    };
+    } = (**data).clone();
     let mut value = JsVal::Undefined;
     let mut done = true;
     if let Some(matcher) = matcher {
@@ -690,9 +690,9 @@ fn next(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Value {
         let m = exec(rt, &rx, &input, false)?;
         done = matches!(m, JsVal::Null);
         if !global || done {
-            if let ObjectKind::RegExpIterator { matcher, input, .. } = &mut rt.heap[id.0].kind {
-                *matcher = None;
-                *input = JsString::from("");
+            if let ObjectKind::RegExpIterator(data) = &mut rt.heap[id.0].kind {
+                data.matcher = None;
+                data.input = JsString::from("");
             }
         } else if string_property(rt, &m, "0")?.is_empty() {
             advance_empty(rt, &rx, &input, unicode)?

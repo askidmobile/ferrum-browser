@@ -87,7 +87,7 @@ impl JsRuntime {
             }
             ObjectKind::Array(a) => {
                 if k == "length" {
-                    let mut slot = PropSlot::data(JsVal::Number(a.len().max(o.sparse_len as usize) as f64));
+                    let mut slot = PropSlot::data(JsVal::Number(a.len().max(o.sparse_len() as usize) as f64));
                     slot.writable = !o.length_readonly;
                     slot.configurable = false;
                     slot.enumerable = false;
@@ -95,7 +95,7 @@ impl JsRuntime {
                 }
                 let i = array::index(k)?;
                 let mut slot = PropSlot::data(a.get(i)?.clone());
-                if o.array_holes.binary_search(&i).is_ok() {
+                if o.array_holes().binary_search(&i).is_ok() {
                     return None;
                 }
                 slot.writable = !o.frozen_elements;
@@ -190,7 +190,7 @@ impl JsRuntime {
         };
         if let Some(len) = indexed {
             for i in 0..len {
-                if o.array_holes.binary_search(&i).is_ok() {
+                if o.array_holes().binary_search(&i).is_ok() {
                     continue;
                 }
                 let k = i.to_string();
@@ -244,7 +244,7 @@ impl JsRuntime {
             let o = &self.heap[id.0];
             if let ObjectKind::Array(items) = &o.kind
                 && o.props.is_empty()
-                && o.array_holes.is_empty()
+                && !o.has_holes()
             {
                 let mut out = Vec::with_capacity(items.len() + usize::from(!enumerable));
                 out.extend((0..items.len()).map(|i| JsVal::Str(JsString::index(i as u32))));
@@ -302,7 +302,7 @@ impl JsRuntime {
         let o = &self.heap[id.0];
         if let ObjectKind::Array(a) = &o.kind
             && let Some(i) = array::index(key)
-            && i >= a.len().max(o.sparse_len as usize)
+            && i >= a.len().max(o.sparse_len() as usize)
             && o.length_readonly
         {
             return false;
@@ -407,7 +407,7 @@ impl JsRuntime {
         };
         if let ObjectKind::Array(a) = &obj.kind {
             if let Some(i) = array::index(k) {
-                if i >= a.len().max(obj.sparse_len as usize) && obj.length_readonly {
+                if i >= a.len().max(obj.sparse_len() as usize) && obj.length_readonly {
                     return Ok(false);
                 }
                 array::set_index(self, id, k, &slot.value)?;
@@ -491,14 +491,14 @@ impl JsRuntime {
                 return false;
             }
             if (!obj.sealed_elements || freeze && !obj.frozen_elements)
-                && a.len() > obj.array_holes.len()
+                && a.len() > obj.array_holes().len()
             {
                 let fixed = obj
                     .props
                     .keys()
                     .filter(|s| array::index(s).is_some())
                     .count();
-                if fixed < a.len() - obj.array_holes.len() {
+                if fixed < a.len() - obj.array_holes().len() {
                     return false;
                 }
             }

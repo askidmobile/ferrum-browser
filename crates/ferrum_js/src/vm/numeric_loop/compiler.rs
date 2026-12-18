@@ -313,7 +313,7 @@ impl<'a> Compiler<'_, 'a> {
             let o = &self.rt.heap[id.0];
             let normalize = match &o.kind {
                 ObjectKind::Array(a) => {
-                    let sp = o.sparse_len as usize;
+                    let sp = o.sparse_len() as usize;
                     sp > 0
                         && sp <= 8192
                         && a.len() < sp
@@ -324,25 +324,31 @@ impl<'a> Compiler<'_, 'a> {
             };
             if normalize {
                 let obj = &mut self.rt.heap[id.0];
-                let sp = obj.sparse_len as usize;
-                let ObjectKind::Array(a) = &mut obj.kind else {
-                    unreachable!()
+                let sp = obj.sparse_len() as usize;
+                let start = {
+                    let ObjectKind::Array(a) = &mut obj.kind else {
+                        unreachable!()
+                    };
+                    let start = a.len();
+                    a.resize(sp, JsVal::Undefined);
+                    start
                 };
-                let start = a.len();
-                a.resize(sp, JsVal::Undefined);
-                for h in start..sp {
-                    if let Err(at) = obj.array_holes.binary_search(&h) {
-                        obj.array_holes.insert(at, h);
+                if start < sp {
+                    let holes = obj.array_holes_mut();
+                    for h in start..sp {
+                        if let Err(at) = holes.binary_search(&h) {
+                            holes.insert(at, h);
+                        }
                     }
                 }
-                obj.sparse_len = 0;
+                obj.set_sparse_len(0);
             }
         }
         let rt = &*self.rt;
         let o = &rt.heap[id.0];
         let (elements, length, writable) = match &o.kind {
             ObjectKind::Array(a)
-                if o.sparse_len == 0
+                if o.sparse_len() == 0
                     && o.props.len() < 64
                     && !o.props.keys().any(|k| array::index(k).is_some()) =>
             {

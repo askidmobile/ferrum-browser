@@ -70,50 +70,53 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
         std::mem::take(&mut *batch)
     };
     if p.xhr {
-        let owner = p.owner;
         let mut changed = false;
-        if let Some(n) = uploaded {
+        if let Some(n) = uploaded
+            && let Some(owner) = rt.requests.pending.get(&id).map(|p| p.owner)
+        {
             rt.begin_task();
             crate::xhr::uploaded(rt, owner, id, n);
-            rt.drain_microtasks();
+            rt.drain_microtasks_reclaiming();
             changed = true;
         }
-        if let Some(mut head) = head {
+        if let Some(mut head) = head
+            && let Some(owner) = rt.requests.pending.get(&id).map(|p| p.owner)
+        {
             rt.begin_task();
             crate::xhr::headers(rt, owner, id, &mut head);
-            rt.drain_microtasks();
+            rt.drain_microtasks_reclaiming();
             changed = true;
         }
         for data in chunks {
             let Some(p) = rt.requests.pending.get_mut(&id) else {
                 break;
             };
+            let owner = p.owner;
             p.info.size_bytes += data.len();
             rt.begin_task();
             crate::xhr::append(rt, owner, id, data);
-            rt.drain_microtasks();
+            rt.drain_microtasks_reclaiming();
             changed = true;
         }
         return changed;
     }
     let mut changed = false;
-    let mut stream = p.stream;
     if let Some(head) = head {
         let (owner, initial, method) = (p.owner, p.info.url.clone(), p.info.method.clone());
         rt.begin_task();
-        stream = Some(byte_stream::incoming(rt));
+        let stream = Some(byte_stream::incoming(rt));
         rt.requests.pending.get_mut(&id).unwrap().stream = stream;
         let value = body::received(rt, head, &initial, &method, stream);
         rt.settle_promise(owner, value, false);
-        rt.drain_microtasks();
+        rt.drain_microtasks_reclaiming();
         changed = true;
     }
-    let Some(stream) = stream else {
-        return changed;
-    };
     let mut chunks = chunks.into_iter();
     loop {
         let Some(p) = rt.requests.pending.get(&id) else {
+            return changed;
+        };
+        let Some(stream) = p.stream else {
             return changed;
         };
         // A microtask may have aborted the request or cancelled the reader.
@@ -131,7 +134,7 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
         rt.begin_task();
         rt.requests.pending.get_mut(&id).unwrap().info.size_bytes += data.len();
         byte_stream::receive_network(rt, stream, data);
-        rt.drain_microtasks();
+        rt.drain_microtasks_reclaiming();
         changed = true;
     }
 }

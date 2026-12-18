@@ -127,6 +127,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
         let Some(v) = a.first().filter(|v| weak_key(v)) else {
             return Err(rt.throw_str("TypeError: invalid weak target"));
         };
+        if let JsVal::Object(target) = *v {
+            rt.kept_objects.push(target);
+        }
         Ok(JsVal::Object(rt.alloc_obj(
             Some(rt.dom_interfaces["WeakRef"]),
             ObjectKind::WeakRef(v.clone()),
@@ -136,7 +139,11 @@ pub(super) fn install(rt: &mut JsRuntime) {
         if let JsVal::Object(o) = t
             && let ObjectKind::WeakRef(target) = &rt.heap[o.0].kind
         {
-            Ok(target.clone())
+            let value = target.clone();
+            if let JsVal::Object(target_id) = value {
+                rt.kept_objects.push(target_id);
+            }
+            Ok(value)
         } else {
             Err(rt.throw_str("TypeError: invalid WeakRef receiver"))
         }
