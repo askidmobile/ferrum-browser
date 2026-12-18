@@ -137,14 +137,36 @@ enum PreloadCors {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreloadCspAuth {
+    nonce: Option<String>,
+    /// For scripts under CSP, `parser_inserted` (`'strict-dynamic'`) and
+    /// `integrity` (hash-source allowlist) affect per-hop authorization.
+    script_auth: Option<(bool, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PreloadKey {
     url: String,
     as_kind: PreloadAs,
     cors: PreloadCors,
+    /// Present when the document has CSP so a preload authorized by a nonce,
+    /// hash, or parser-inserted status cannot be reused across redirects by a
+    /// consumer lacking equivalent authorization.
+    csp_auth: Option<PreloadCspAuth>,
+    /// A no-CORS request carrying `integrity` rejects cross-origin redirect
+    /// hops in `ResourcePolicy::check`, so it must not share a no-integrity
+    /// preload.
+    no_cors_sri: bool,
 }
 
 impl PreloadKey {
-    fn from_request(url: String, as_kind: PreloadAs, req: &HttpRequest, is_webfont: bool) -> Self {
+    fn from_request(
+        url: String,
+        as_kind: PreloadAs,
+        req: &HttpRequest,
+        is_webfont: bool,
+        has_csp: bool,
+    ) -> Self {
         let cors = if is_webfont {
             // `HttpClient::fetch_font` always sends CORS with `Credentials::SameOrigin`.
             PreloadCors::Cors(PreloadCredentials::SameOrigin)
@@ -154,7 +176,25 @@ impl PreloadKey {
                 None => PreloadCors::NoCors,
             }
         };
-        Self { url, as_kind, cors }
+        let csp_auth = has_csp.then(|| {
+            let policy = req.resource.as_ref();
+            let nonce = policy.and_then(|p| p.nonce.clone());
+            let script_auth = (as_kind == PreloadAs::Script).then(|| {
+                (
+                    policy.is_none_or(|p| p.parser_inserted),
+                    req.integrity.clone(),
+                )
+            });
+            PreloadCspAuth { nonce, script_auth }
+        });
+        let no_cors_sri = matches!(cors, PreloadCors::NoCors) && !req.integrity.is_empty();
+        Self {
+            url,
+            as_kind,
+            cors,
+            csp_auth,
+            no_cors_sri,
+        }
     }
 }
 
@@ -1201,7 +1241,13 @@ impl Tab {
     }
 
     fn start_preload(&mut self, nid: NodeId, url: Url, as_kind: PreloadAs, req: HttpRequest) {
-        let key = PreloadKey::from_request(url.to_string(), as_kind, &req, false);
+        let key = PreloadKey::from_request(
+            url.to_string(),
+            as_kind,
+            &req,
+            false,
+            self.csp.is_some(),
+        );
         self.preload_links.insert(nid, key.clone());
         if let Some(policy) = &req.resource
             && policy.check(&req).is_err()
@@ -1248,18 +1294,36 @@ impl Tab {
             NetResourceKind::WebFont => (PreloadAs::Font, true),
             _ => return Err((req, kind)),
         };
-        let key = PreloadKey::from_request(req.url.to_string(), as_kind, &req, is_webfont);
+        let key = PreloadKey::from_request(
+            req.url.to_string(),
+            as_kind,
+            &req,
+            is_webfont,
+            self.csp.is_some(),
+        );
         if let Some(entry) = self.preloaded_resources.get_mut(&key)
             && entry.ok
             && let Some(resp) = &entry.response
         {
-            let policy_ok = match as_kind {
-                PreloadAs::Font => self
-                    .csp
-                    .as_ref()
-                    .is_none_or(|p| p.allows_url("font-src", &self.url, &req.url)),
-                _ => req.resource.as_ref().is_none_or(|p| p.check(&req).is_ok()),
+            let check_url = |target: &Url| -> bool {
+                match as_kind {
+                    PreloadAs::Font => self
+                        .csp
+                        .as_ref()
+                        .is_none_or(|p| p.allows_url("font-src", &self.url, target)),
+                    _ => req.resource.as_ref().is_none_or(|p| {
+                        if *target == req.url {
+                            p.check(&req).is_ok()
+                        } else {
+                            let mut hop_req = req.clone();
+                            hop_req.url = target.clone();
+                            p.check(&hop_req).is_ok()
+                        }
+                    }),
+                }
             };
+            let policy_ok = check_url(&req.url)
+                && (resp.final_url == req.url || check_url(&resp.final_url));
             let integrity_ok = req.integrity.is_empty()
                 || ferrum_net::verify_integrity(&req.integrity, &resp.body);
             if !policy_ok || !integrity_ok {
@@ -1410,7 +1474,13 @@ impl Tab {
                     && let Ok(u) = self.resolve_base_url.join(href_str)
                 {
                     let req = Self::build_preload_request(js, nid, u.clone(), as_kind, false);
-                    let key = PreloadKey::from_request(u.to_string(), as_kind, &req, false);
+                    let key = PreloadKey::from_request(
+                        u.to_string(),
+                        as_kind,
+                        &req,
+                        false,
+                        self.csp.is_some(),
+                    );
                     let already = self.preload_links.get(&nid) == Some(&key);
                     if !already {
                         pending_preloads.push((nid, u, as_kind, req));

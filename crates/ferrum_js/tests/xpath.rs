@@ -420,10 +420,14 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         // 4. createDocument (XML) + createNSResolver + namespaced attributes matched by URI (not literal prefix)
         const xdoc = document.implementation.createDocument('http://example.com/ns', 'ex:root', null);
         xdoc.documentElement.setAttribute('xmlns:a', 'urn:example');
+        xdoc.documentElement.setAttribute('id', 'r1');
         const child = xdoc.createElementNS('http://example.com/ns', 'ex:item');
         child.setAttribute('a:id', '42');
         child.textContent = 'xml-val';
         xdoc.documentElement.appendChild(child);
+        // XPath 1.0 §5.3: xmlns / xmlns:* declarations must NOT appear on the attribute axis
+        if (xdoc.evaluate('count(/*/@*)', xdoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
+            throw new Error('xmlns declarations must be excluded from @*');
         const nsr = xdoc.createNSResolver(xdoc.documentElement);
         if (nsr.lookupNamespaceURI('ex') !== 'http://example.com/ns') throw new Error('createNSResolver');
         const xItem = xdoc.evaluate('/ex:root/ex:item', xdoc, nsr, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;

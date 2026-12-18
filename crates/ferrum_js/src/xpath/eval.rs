@@ -444,6 +444,10 @@ impl<'a> EvalContext<'a> {
                     && let Some(el) = self.doc.as_element(id)
                 {
                     for (attr_name, _) in &el.attributes {
+                        // XPath 1.0 §5.3: namespace declarations are not attribute nodes.
+                        if attr_name == "xmlns" || attr_name.starts_with("xmlns:") {
+                            continue;
+                        }
                         self.tick(1)?;
                         let cand = XPathNode::Attr(id, attr_name.clone());
                         if self.matches_test(axis, &cand, test)? {

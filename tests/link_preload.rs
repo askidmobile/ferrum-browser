@@ -499,3 +499,58 @@ fn preload_does_not_share_response_across_mismatched_cors_or_credentials() {
     assert_eq!(cross.hits("/no-acao.css"), 2);
     assert_eq!(cross.hits("/acao-star.css"), 2);
 }
+
+#[test]
+fn preload_redirect_with_nonce_is_not_reused_by_nonceless_consumer() {
+    // A nonce-authorized preload redirects to a cross-origin stylesheet disallowed
+    // by `style-src 'self' 'nonce-allow1'`. A consumer <link rel="stylesheet">
+    // without that nonce must NOT reuse the preloaded response and must fail CSP
+    // at the redirect destination.
+    let cross = TestServer::start(|path, _| match path {
+        "/evil.css" => http_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+            "#target { color: rgb(200, 10, 10); }",
+        ),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+    let cross_base = cross.base.clone();
+
+    let main_srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: style-src 'self' 'nonce-allow1'; script-src 'unsafe-inline'\r\n",
+            r#"<!doctype html><html><head>
+                <script>
+                window.__events = [];
+                function onPreloadLoad() {
+                    window.__events.push('pre:load');
+                    const l = document.createElement('link');
+                    l.rel = 'stylesheet';
+                    l.href = '/redir.css';
+                    l.onload = () => window.__events.push('css:load');
+                    l.onerror = () => window.__events.push('css:error');
+                    document.head.appendChild(l);
+                }
+                </script>
+                <link rel="preload" as="style" nonce="allow1" href="/redir.css" onload="onPreloadLoad()" onerror="window.__events.push('pre:error')">
+                </head><body><div id="target">hello</div></body></html>"#,
+        ),
+        "/redir.css" => http_response(
+            "302 Found",
+            &format!("Location: {cross_base}/evil.css\r\nCache-Control: no-store\r\n"),
+            "",
+        ),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+
+    let mut page = TestPage::open(&format!("{}/", main_srv.base));
+    page.wait_until("String(window.__events.length)", "2", Duration::from_secs(5));
+    assert_eq!(page.eval("window.__events.join('|')"), "pre:load|css:error");
+    assert_ne!(
+        page.eval("getComputedStyle(document.getElementById('target')).color"),
+        "rgb(200, 10, 10)"
+    );
+    // The nonceless consumer was blocked at the redirect target before fetching /evil.css a second time.
+    assert_eq!(cross.hits("/evil.css"), 1);
+}
