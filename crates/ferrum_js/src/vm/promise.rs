@@ -31,11 +31,7 @@ fn internal(rt: &mut JsRuntime, f: NativeFn) -> ObjId {
 pub(super) fn closure(rt: &mut JsRuntime, target: ObjId, cell: ObjId, args: Vec<JsVal>, length: u8) -> ObjId {
     let id = rt.alloc_obj(
         Some(rt.function_proto),
-        ObjectKind::Function(JsFunction::Bound {
-            target,
-            bound_this: JsVal::Object(cell),
-            bound_args: args,
-        }),
+        ObjectKind::Function(JsFunction::bound(target, JsVal::Object(cell), args)),
     );
     rt.heap[id.0].native_length = length;
     rt.name_function(id, "", MethodKind::Method);
@@ -209,7 +205,7 @@ fn resolve_value(rt: &mut JsRuntime, ctor: JsVal, value: JsVal) -> ResultVal {
         return Err(rt.throw_str("TypeError: Promise.resolve receiver must be an object"));
     }
     if let JsVal::Object(id) = value
-        && matches!(rt.heap[id.0].kind, ObjectKind::Promise { .. })
+        && matches!(rt.heap[id.0].kind, ObjectKind::Promise(_))
         && rt.get_prop(&value, "constructor")?.strict_eq(&ctor)
     {
         return Ok(value);
@@ -242,7 +238,7 @@ fn then(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     let JsVal::Object(parent) = this else {
         return Err(rt.throw_str("TypeError: expected a Promise"));
     };
-    if !matches!(rt.heap[parent.0].kind, ObjectKind::Promise { .. }) {
+    if !matches!(rt.heap[parent.0].kind, ObjectKind::Promise(_)) {
         return Err(rt.throw_str("TypeError: expected a Promise"));
     }
     let ctor = species(rt, &this)?;

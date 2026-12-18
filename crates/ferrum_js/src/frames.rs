@@ -306,11 +306,7 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
 fn frame_function_wrapper(rt: &mut JsRuntime, target: ObjId) -> ObjId {
     let wrapper = rt.alloc_obj(
         Some(rt.function_proto),
-        ObjectKind::Function(JsFunction::Bound {
-            target,
-            bound_this: JsVal::Undefined,
-            bound_args: Vec::new(),
-        }),
+        ObjectKind::Function(JsFunction::bound(target, JsVal::Undefined, Vec::new())),
     );
     rt.heap[wrapper.0].constructible = rt.heap[target.0].constructible;
     for prop in ["name", "length", "prototype"] {
@@ -476,7 +472,7 @@ fn same_origin_parent(rt: &JsRuntime) -> Option<Rc<RefCell<JsRuntime>>> {
 fn callable(rt: &JsRuntime, id: ObjId) -> bool {
     matches!(
         rt.heap[id.0].kind,
-        ObjectKind::Function(JsFunction::User { .. } | JsFunction::Bound { .. })
+        ObjectKind::Function(JsFunction::User { .. } | JsFunction::Bound(_))
     )
 }
 
@@ -533,11 +529,7 @@ pub(crate) fn parent_property(rt: &mut JsRuntime, id: ObjId, key: &str) -> Optio
         let target = rt.alloc_native_fn("Window", call_parent);
         let bound = rt.alloc_obj(
             Some(rt.function_proto),
-            ObjectKind::Function(JsFunction::Bound {
-                target,
-                bound_this: JsVal::str(key),
-                bound_args: Vec::new(),
-            }),
+            ObjectKind::Function(JsFunction::bound(target, JsVal::str(key), Vec::new())),
         );
         rt.set_prop_raw(id, key, JsVal::Object(bound));
         return Some(JsVal::Object(bound));

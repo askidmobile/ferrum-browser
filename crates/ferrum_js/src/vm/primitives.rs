@@ -60,10 +60,10 @@ impl JsRuntime {
                 // newTarget.prototype. A getter may just have revoked it.
                 let mut id = target;
                 loop {
-                    match self.heap[id.0].kind {
+                    match &self.heap[id.0].kind {
                         ObjectKind::RevokedProxy { .. } => return Err(self.revoked()),
-                        ObjectKind::Function(JsFunction::Bound { target, .. })
-                        | ObjectKind::Proxy { target, .. } => id = target,
+                        ObjectKind::Function(JsFunction::Bound(b)) => id = b.target,
+                        ObjectKind::Proxy { target, .. } => id = *target,
                         _ => break,
                     }
                 }
@@ -86,12 +86,9 @@ impl JsRuntime {
             ObjectKind::RevokedProxy{..}=>return Err(self.revoked()),
             _=>{}
         }
-        if let ObjectKind::Function(JsFunction::Bound {
-            target: underlying,
-            mut bound_args,
-            ..
-        }) = self.heap[ctor.0].kind.clone()
-        {
+        if let ObjectKind::Function(JsFunction::Bound(b)) = &self.heap[ctor.0].kind {
+            let underlying = b.target;
+            let mut bound_args = b.bound_args.clone();
             if ferrum_platform::stack_is_low() {
                 return Err(self.throw_str("RangeError: constructor nesting limit"));
             }

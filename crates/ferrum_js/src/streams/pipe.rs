@@ -117,7 +117,7 @@ fn drain(rt: &mut JsRuntime, id: ObjId) {
 }
 fn observe(rt: &mut JsRuntime, result: ResultVal, id: ObjId, step: Step) {
     match result {
-        Ok(JsVal::Object(p)) if matches!(rt.heap[p.0].kind, ObjectKind::Promise { .. }) => {
+        Ok(JsVal::Object(p)) if matches!(rt.heap[p.0].kind, ObjectKind::Promise(_)) => {
             react_to(rt, p, id, step)
         }
         other => await_result(rt, other, id, step),

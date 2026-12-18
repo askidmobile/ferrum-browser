@@ -153,10 +153,11 @@ impl Output {
             if self.cursor + end - start > MAX_ELEMENTS {
                 return Err(rt.throw_str("RangeError: array element limit exceeded"));
             }
-            let left = o.array_holes.partition_point(|&v| v < start);
-            let right = o.array_holes.partition_point(|&v| v < end);
+            let holes = o.array_holes();
+            let left = holes.partition_point(|&v| v < start);
+            let right = holes.partition_point(|&v| v < end);
             self.holes.extend(
-                o.array_holes[left..right]
+                holes[left..right]
                     .iter()
                     .map(|i| self.cursor + (*i - start)),
             );

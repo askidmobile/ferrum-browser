@@ -164,7 +164,7 @@ impl JsRuntime {
                 .props
                 .iter()
                 .enumerate()
-                .any(|(i, (_, slot))| slot.accessor || slot.order != i as u64)
+                .any(|(i, (_, slot))| slot.accessor || slot.order != i as u32)
         {
             return false;
         }

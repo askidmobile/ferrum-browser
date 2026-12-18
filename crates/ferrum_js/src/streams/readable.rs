@@ -459,14 +459,11 @@ fn pair(rt: &mut JsRuntime, reader: ObjId, v: JsVal, done: bool) -> JsVal {
 pub(super) fn outcome(rt: &JsRuntime, r: ObjId) -> Option<ResultVal> {
     let p = closed(rt, r)?;
     match &rt.heap[p.0].kind {
-        ObjectKind::Promise {
-            state: PromiseState::Fulfilled(_),
-            ..
-        } => Some(Ok(JsVal::Undefined)),
-        ObjectKind::Promise {
-            state: PromiseState::Rejected(e),
-            ..
-        } => Some(Err(e.clone())),
+        ObjectKind::Promise(pr) => match &pr.state {
+            PromiseState::Fulfilled(_) => Some(Ok(JsVal::Undefined)),
+            PromiseState::Rejected(e) => Some(Err(e.clone())),
+            PromiseState::Pending => None,
+        },
         _ => None,
     }
 }

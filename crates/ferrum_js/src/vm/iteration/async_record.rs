@@ -25,11 +25,7 @@ fn close_rejected(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsV
     let JsVal::Object(iter) = this else {
         unreachable!()
     };
-    let mut record = Record {
-        iter,
-        next: JsVal::Undefined,
-        done: false,
-    };
+    let mut record = Record::from_object(iter, JsVal::Undefined);
     record.finish(rt, Err(args.first().cloned().unwrap_or(JsVal::Undefined)))
 }
 impl Cursor {
@@ -54,7 +50,7 @@ impl Cursor {
         from_sync: bool,
     ) -> Result<Self, JsVal> {
         Ok(Self {
-            record: Record::using(rt, value, method)?,
+            record: Record::using_object(rt, value, method)?,
             from_sync,
         })
     }
@@ -81,9 +77,10 @@ impl Cursor {
         name: &str,
         args: &[JsVal],
     ) -> Result<Option<JsVal>, JsVal> {
-        let obj = JsVal::Object(self.record.iter);
+        let (iter, next) = self.record.object_parts();
+        let obj = JsVal::Object(iter);
         let method = if name == "next" {
-            self.record.next.clone()
+            next.clone()
         } else {
             rt.get_prop(&obj, name)?
         };
@@ -117,11 +114,12 @@ impl Cursor {
             Err(e) if close => return self.record.finish(rt, Err(e)),
             Err(e) => return Err(e),
         };
+        let (iter, _) = self.record.object_parts();
         let handler = rt.alloc_native_fn("", unwrap_result);
-        let fulfill = promise::closure(rt, handler, self.record.iter, vec![JsVal::Bool(done)], 1);
+        let fulfill = promise::closure(rt, handler, iter, vec![JsVal::Bool(done)], 1);
         let reject = if close {
             let native = rt.alloc_native_fn("", close_rejected);
-            Some(promise::closure(rt, native, self.record.iter, vec![], 1))
+            Some(promise::closure(rt, native, iter, vec![], 1))
         } else {
             None
         };

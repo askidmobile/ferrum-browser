@@ -18,6 +18,11 @@
 
 ### Обработка страниц, сеть и мультимедиа
 
+- **Ограничение памяти JS-кучи, сборка мусора между микрозадачами и сжатие структур (`ferrum_js`)**:
+  - Добавлена безопасная сборка мусора между микрозадачами (`drain_microtasks_reclaiming` / `checkpoint_inner` с `gc_temp_roots` и `kept_objects` для `WeakRef`) и между фазами `dispatch_ready_tasks`, а также на проверенных top-level границах (`requests::drain`, `timers`, `modules`, `eval_script`) при `call_depth == 0`, чтобы длинные цепочки промисов и гидратация SPA не накапливали миллионы мёртвых временных объектов.
+  - В `collect_garbage()` добавлены обрезка хвостовых мёртвых слотов и гистерезисное сжатие (`shrink_to`) для `heap`, `envs`, `retained_scopes`, `free_objs`, `free_envs` и служебных буферов GC, реально возвращающие освобождённую память ОС.
+  - Добавлен zero-alloc быстрый путь для итерации обычных `Array` (`RecordState::FastArray`) при немодифицированных `Array.prototype[Symbol.iterator]` и `ArrayIterator.prototype.next` с полным соблюдением протокола `IteratorClose`/`return`.
+  - Уплотнены структуры `JsObject` (`168 B` -> `112 B`, -33.3%: боксинг редких крупных вариантов `ObjectKind`, `SparseArray` для `array_holes`/`sparse_len`, `next_order: u32`) и `PropSlot` (`48 B` -> `40 B`, `order: u32`), что совместно со сборкой мусора снижает пиковый commit RAM на `wpt.fyi` с `3.12–3.30 GiB` (OOM `0xC0000409`) до `1.89 GiB`; добавлены тесты (`crates/ferrum_js/tests/js_gc_memory.rs`).
 - **Оптимизация CSS/Layout/Observers/Scroll и диагностика падений рендерера (`ferrum_css`, `ferrum_layout`, `ferrum_js`, `ferrum_platform`, `src/tab.rs`, `src/tab/worker/process`)**:
   - В UA-таблицу стилей (`crates/ferrum_css/src/ua.rs`) добавлено `display: none` для скрытых элементов по HTML §15.3.1 (`datalist`, `area`, `base`, `basefont`, `noembed`, `param`, `rp`), что на `wpt.fyi` сокращает число боксов раскладки с `145 509` до `15 601` (9,3×).
   - В `ferrum_css::style` пропущена ранняя материализация `ComputedStyle` для потомков `display: none` (кроме SVG-спрайтов для `<use>`/paint-servers) с ленивым поцепочечным вычислением `StyleCache::compute_one`/`compute_element_style_from_root` для `getComputedStyle(...)` (`styles.len()` на `wpt.fyi`: `158 790` → `22 185`, `-224 МБ` живой памяти стилей).

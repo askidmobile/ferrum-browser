@@ -12,7 +12,7 @@ pub(in crate::vm) fn construct(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> 
             return Err(invalid(rt));
         }
         let id = rt.alloc_array(Vec::new());
-        rt.heap[id.0].sparse_len = *n as u32;
+        rt.heap[id.0].set_sparse_len(*n as u32);
         Ok(JsVal::Object(id))
     } else {
         Ok(JsVal::Object(rt.alloc_array(args.to_vec())))
@@ -64,20 +64,23 @@ pub(in crate::vm) fn assign_length(
 }
 
 fn resize_to(o: &mut JsObject, requested: usize) -> bool {
-    let ObjectKind::Array(items) = &mut o.kind else {
-        return false;
+    let items_len = match &o.kind {
+        ObjectKind::Array(items) => items.len(),
+        _ => return false,
     };
-    let old = items.len().max(o.sparse_len as usize);
+    let old = items_len.max(o.sparse_len() as usize);
     let mut end = requested;
     if requested < old {
         // Conceptually delete from the highest index down. If an index
         // cannot be removed the new length is exactly that index plus one.
-        if o.sealed_elements
-            && let Some(i) = (requested..items.len())
+        if o.sealed_elements {
+            let holes = o.array_holes();
+            if let Some(i) = (requested..items_len)
                 .rev()
-                .find(|i| o.array_holes.binary_search(i).is_err())
-        {
-            end = i + 1
+                .find(|i| holes.binary_search(i).is_err())
+            {
+                end = i + 1
+            }
         }
         for (key, slot) in &o.props {
             if !slot.configurable
@@ -88,11 +91,19 @@ fn resize_to(o: &mut JsObject, requested: usize) -> bool {
             }
         }
         o.props.retain(|key, _| index(key).is_none_or(|i| i < end));
-        o.array_holes
-            .truncate(o.array_holes.partition_point(|&i| i < end));
-        items.truncate(end);
+        if let Some(s) = o.sparse.as_deref_mut() {
+            let keep = s.holes.partition_point(|&i| i < end);
+            s.holes.truncate(keep);
+        }
+        if let ObjectKind::Array(items) = &mut o.kind {
+            items.truncate(end);
+        }
     }
-    o.sparse_len = if end > items.len() { end as u32 } else { 0 };
+    let final_len = match &o.kind {
+        ObjectKind::Array(items) => items.len(),
+        _ => 0,
+    };
+    o.set_sparse_len(if end > final_len { end as u32 } else { 0 });
     end == requested
 }
 
@@ -106,28 +117,44 @@ pub(in crate::vm) fn set_index(
         return Ok(false);
     };
     let o = &mut rt.heap[id.0];
-    let ObjectKind::Array(items) = &mut o.kind else {
-        return Ok(false);
+    let cur_len = match &o.kind {
+        ObjectKind::Array(items) => items.len(),
+        _ => return Ok(false),
     };
-    if i >= items.len() {
-        if i >= MAX_ELEMENTS || i - items.len() > 64 || i > items.len() && !o.props.is_empty() {
+    if i >= cur_len {
+        if i >= MAX_ELEMENTS || i - cur_len > 64 || i > cur_len && !o.props.is_empty() {
             if o.props.len() >= MAX_ELEMENTS && !o.props.contains_key(key) {
                 return Err(rt.throw_str("RangeError: array element limit exceeded"));
             }
-            o.sparse_len = o.sparse_len.max(i as u32 + 1);
+            let next_sparse = o.sparse_len().max(i as u32 + 1);
+            o.set_sparse_len(next_sparse);
             if !o.props.contains_key(key) {
                 o.put(key, PropSlot::data(value.clone()))
             }
             return Ok(true);
         }
-        o.array_holes.extend(items.len()..i);
-        items.resize(i + 1, JsVal::Undefined);
-        if items.len() >= o.sparse_len as usize {
-            o.sparse_len = 0
+        if cur_len < i {
+            o.array_holes_mut().extend(cur_len..i);
         }
-    } else if let Ok(at) = o.array_holes.binary_search(&i) {
-        o.array_holes.remove(at);
+        if let ObjectKind::Array(items) = &mut o.kind {
+            items.resize(i + 1, JsVal::Undefined);
+            items[i] = value.clone();
+        }
+        if i + 1 >= o.sparse_len() as usize {
+            o.set_sparse_len(0);
+        }
+        return Ok(true);
     }
-    items[i] = value.clone();
+    if let Some(s) = o.sparse.as_deref_mut()
+        && let Ok(at) = s.holes.binary_search(&i)
+    {
+        s.holes.remove(at);
+        if s.len == 0 && s.holes.is_empty() {
+            o.sparse = None;
+        }
+    }
+    if let ObjectKind::Array(items) = &mut o.kind {
+        items[i] = value.clone();
+    }
     Ok(true)
 }

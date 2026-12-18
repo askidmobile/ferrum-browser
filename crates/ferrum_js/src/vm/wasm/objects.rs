@@ -171,7 +171,7 @@ fn reference(rt: &mut JsRuntime, ty: ValType, val: Option<&JsVal>) -> Result<Opt
         if let Some(JsVal::Object(o)) = val
             && matches!(
                 rt.heap[o.0].kind,
-                ObjectKind::Function(JsFunction::WasmExport { .. })
+                ObjectKind::Function(JsFunction::WasmExport(_))
             )
         {
             return Ok(Some(o.0 as u32));

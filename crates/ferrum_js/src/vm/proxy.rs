@@ -50,11 +50,7 @@ pub(super) fn install(rt: &mut JsRuntime, reflect: ObjId) {
         rt.heap[target.0].constructible = false;
         let rev = rt.alloc_obj(
             Some(rt.function_proto),
-            ObjectKind::Function(JsFunction::Bound {
-                target,
-                bound_this: JsVal::Object(pid),
-                bound_args: Vec::new(),
-            }),
+            ObjectKind::Function(JsFunction::bound(target, JsVal::Object(pid), Vec::new())),
         );
         rt.name_function(rev, "", MethodKind::Method);
         let out = rt.alloc_plain_obj();
