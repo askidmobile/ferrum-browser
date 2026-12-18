@@ -273,7 +273,7 @@ fn request(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>) -> Optio
     let mut target = if action.trim().is_empty() {
         rt.base_url.clone()
     } else {
-        rt.document_base_url.join(&action).ok()?
+        rt.node_base_url(form).join(&action).ok()?
     };
     if !matches!(target.scheme.as_str(), "http" | "https") {
         return None;

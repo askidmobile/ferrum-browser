@@ -2897,6 +2897,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             }
             rt.open_doc_buffers.insert(doc_nid, String::new());
             rt.doc.clear_children(doc_nid);
+            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                crate::realms::update_child_base_url(rt, realm);
+            }
             rt.dom_mutated = true;
             return Ok(this);
         }
@@ -2918,6 +2921,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.append_child(doc_nid, imp);
             }
             if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                crate::realms::update_child_base_url(rt, realm);
                 crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
                 if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
                     crate::realms::finish_child_document_lifecycle(rt, realm);
@@ -3520,6 +3524,7 @@ pub(crate) fn stylesheet_insert_rule(
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
     }
     blocks.insert(idx, rule_txt);
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3539,6 +3544,7 @@ pub(crate) fn stylesheet_delete_rule(
         return Err(throw_dom_exception(rt, 1, "INDEX_SIZE_ERR"));
     }
     blocks.remove(idx);
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &blocks.join("\n"));
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3552,6 +3558,7 @@ pub(crate) fn stylesheet_replace_sync(
 ) -> Result<JsVal, JsVal> {
     let snid = stylesheet_node(rt, this)?;
     let css = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
+    crate::realms::detach_children(rt, snid);
     rt.doc.set_text_content(snid, &css);
     rt.doc.dirty_generation = rt.doc.dirty_generation.wrapping_add(1);
     rt.dom_mutated = true;
@@ -3654,19 +3661,25 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
     let Some(el) = rt.doc.as_element(nid) else { return };
     let kind = el.get_attr("type").unwrap_or("").trim().to_ascii_lowercase();
     if kind == "module" {
-        if target_realm != 0 {
-            return;
-        }
-        let source = el.get_attr("src").map(|s|rt.document_base_url.join(s)).transpose();
+        let src_attr = el.get_attr("src").map(str::to_owned);
         let code = rt.doc.text_content(nid);
-        if el.get_attr("src").is_none() && code.trim().is_empty() { return; }
+        if src_attr.is_none() && code.trim().is_empty() { return; }
+        let base = rt.with_realm(target_realm, |rt| rt.document_base_url.clone());
+        let source = src_attr.map(|s| base.join(s.trim())).transpose();
         rt.created_scripts.remove(&nid);
         if let Ok(url) = source {
-            let code=if url.is_none(){
-                let Ok(code)=crate::trusted::prepare(rt,nid,code) else{return};
-                code
-            }else{String::new()};
-            rt.queue_module(nid, url, &code, false);
+            let queued = rt.with_realm(target_realm, |rt| {
+                let code = if url.is_none() {
+                    let Ok(code) = crate::trusted::prepare(rt, nid, code) else { return false };
+                    code
+                } else {
+                    String::new()
+                };
+                rt.queue_module_inner(nid, url, &code, false, false)
+            });
+            if queued && target_realm != 0 {
+                rt.realms.track_async_script(target_realm, nid);
+            }
         }
         return;
     }
@@ -3699,10 +3712,10 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         let code = rt.doc.text_content(nid);
         if code.trim().is_empty() { return; }
         rt.created_scripts.remove(&nid);
-        let Ok(code)=crate::trusted::prepare(rt,nid,code) else{return};
-        let nonce=rt.doc.get_attribute(nid,"nonce");
-        if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) { return; }
+        let nonce = rt.doc.get_attribute(nid, "nonce");
         rt.with_realm(target_realm, |rt| {
+            let Ok(code) = crate::trusted::prepare(rt, nid, code) else { return };
+            if rt.csp.as_ref().is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code)) { return; }
             let previous = rt.current_script.replace(nid);
             let _ = rt.eval_script(&code);
             rt.current_script = previous;
@@ -3734,6 +3747,14 @@ pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId)
                 crate::realms::connect_dynamic_iframe(rt, id, frame_parent_realm);
             }
             continue;
+        }
+        if target_realm != 0
+            && rt
+                .doc
+                .as_element(id)
+                .is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == "base")
+        {
+            crate::realms::update_child_base_url(rt, target_realm);
         }
         if !rt.created_scripts.is_empty() {
             prepare_created_script(rt, id);
@@ -3978,9 +3999,6 @@ pub(crate) fn iframe_content_window(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
             .unwrap_or(JsVal::Null),
         crate::realms::BlankOutcome::DepthBlocked => JsVal::Null,
         crate::realms::BlankOutcome::NotInHeap => {
-            if parent_realm != 0 {
-                return JsVal::Null;
-            }
             crate::frames::proxy(rt, crate::frames::Endpoint::Child(nid))
         }
     }
@@ -4005,9 +4023,6 @@ fn iframe_content_document(rt: &mut JsRuntime, nid: NodeId) -> JsVal {
             }
             crate::realms::BlankOutcome::DepthBlocked => return JsVal::Null,
             crate::realms::BlankOutcome::NotInHeap => {
-                if parent_realm != 0 {
-                    return JsVal::Null;
-                }
                 let Some(&sub_id) = rt.iframe_docs.get(&nid) else {
                     return JsVal::Null;
                 };
@@ -4126,6 +4141,7 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     });
     rt.set_native_method(obj, "open", |rt, this, _| {
         if let Some(doc_nid) = unwrap_dom_node(rt, &this) {
+            crate::realms::detach_children(rt, doc_nid);
             rt.open_doc_buffers.insert(doc_nid, String::new());
             rt.doc.clear_children(doc_nid);
             rt.dom_mutated = true;
@@ -4146,6 +4162,7 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
         if let Some(doc_nid) = unwrap_dom_node(rt, &this)
             && let Some(buf) = rt.open_doc_buffers.remove(&doc_nid)
         {
+            crate::realms::detach_children(rt, doc_nid);
             let parsed = ferrum_html::parse_html(&buf);
             rt.doc.clear_children(doc_nid);
             for child in parsed.children(parsed.root()) {
@@ -4252,7 +4269,7 @@ pub fn get_dom_node_prop(
         return Some(result);
     }
     if key == "content" && let Some(fragment)=rt.doc.template_contents(nid) {return Some(Ok(wrap_dom_node(rt,fragment)));}
-    if key == "baseURI" { return Some(Ok(JsVal::str(rt.document_base_url.to_string()))); }
+    if key == "baseURI" { return Some(Ok(JsVal::str(rt.node_base_url(nid).to_string()))); }
     if matches!(key, "URL" | "documentURI") {
         if nid == rt.doc.root() {
             return Some(Ok(JsVal::str(rt.base_url.to_string())));
@@ -4755,7 +4772,7 @@ pub fn get_dom_node_prop(
                 None if key != "action" => String::new(),
                 _ => {
                     let value = raw.unwrap_or_default();
-                    rt.document_base_url.join(&value).map(|u| u.to_string()).unwrap_or(value)
+                    rt.node_base_url(nid).join(&value).map(|u| u.to_string()).unwrap_or(value)
                 }
             };
             Some(Ok(JsVal::str(href)))
@@ -4924,6 +4941,7 @@ pub fn set_dom_node_prop(
                 .descendant_ids(nid)
                 .find(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "title"));
             if let Some(title_el) = title_el {
+                crate::realms::detach_children(rt, title_el);
                 rt.doc.set_text_content(title_el, &s);
             } else {
                 let head_el = rt
@@ -5194,6 +5212,7 @@ pub fn set_dom_node_prop(
                     crate::dom_traversal_range::notify_dom_pre_remove(rt, new_cap);
                     let first = rt.doc.nodes[nid.0].first_child;
                     rt.doc.insert_before(nid, new_cap, first);
+                    process_connected_nodes(rt, new_cap);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);
@@ -5223,6 +5242,7 @@ pub fn set_dom_node_prop(
                         )
                     });
                     rt.doc.insert_before(nid, new_th, insert_ref);
+                    process_connected_nodes(rt, new_th);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);
@@ -5246,6 +5266,7 @@ pub fn set_dom_node_prop(
                     }
                     crate::dom_traversal_range::notify_dom_pre_remove(rt, new_tf);
                     rt.doc.append_child(nid, new_tf);
+                    process_connected_nodes(rt, new_tf);
                 }
                 rt.dom_mutated = true;
                 return Ok(true);

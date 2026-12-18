@@ -154,8 +154,14 @@ fn set_html_unsafe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal
         "Element setHTMLUnsafe"
     };
     let text = crate::trusted::html(rt, value, sink)?;
+    crate::realms::detach_children(rt, id);
     rt.doc.set_inner_html(id, &text);
     rt.doc.materialize_declarative(id);
+    if crate::realms::connected_active_realm(rt, id).is_some() {
+        for c in rt.doc.children(id) {
+            crate::web_apis::process_connected_nodes(rt, c);
+        }
+    }
     rt.dom_mutated = true;
     Ok(JsVal::Undefined)
 }

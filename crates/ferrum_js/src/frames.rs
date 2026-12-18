@@ -308,7 +308,19 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     };
     match key.as_str() {
         "window" | "self" | "frames" => return Ok(proxy_val),
-        "top" | "parent" => return Ok(JsVal::Object(rt.global_obj)),
+        "parent" => {
+            let parent_obj = crate::realms::connected_active_realm(rt, frame)
+                .and_then(|r| rt.realms.meta(r))
+                .map_or(rt.global_obj, |m| m.global_obj);
+            return Ok(JsVal::Object(parent_obj));
+        }
+        "top" => {
+            let top_val = rt.with_realm(0, |rt| {
+                rt.get_prop(&JsVal::Object(rt.global_obj), "top")
+                    .unwrap_or(JsVal::Object(rt.global_obj))
+            });
+            return Ok(top_val);
+        }
         "closed" => return Ok(JsVal::Bool(false)),
         "postMessage" => {
             if let JsVal::Object(id) = rt.get_prop(&JsVal::Object(handler), "__post")? {

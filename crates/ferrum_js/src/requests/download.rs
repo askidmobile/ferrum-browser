@@ -69,21 +69,29 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
         }
         std::mem::take(&mut *batch)
     };
+    let realm = p.realm;
     if p.xhr {
+        if realm != 0 && !rt.realms.is_active(realm) {
+            return false;
+        }
         let mut changed = false;
         if let Some(n) = uploaded
             && let Some(owner) = rt.requests.pending.get(&id).map(|p| p.owner)
         {
-            rt.begin_task();
-            crate::xhr::uploaded(rt, owner, id, n);
+            rt.with_realm(realm, |rt| {
+                rt.begin_task();
+                crate::xhr::uploaded(rt, owner, id, n);
+            });
             rt.drain_microtasks_reclaiming();
             changed = true;
         }
         if let Some(mut head) = head
             && let Some(owner) = rt.requests.pending.get(&id).map(|p| p.owner)
         {
-            rt.begin_task();
-            crate::xhr::headers(rt, owner, id, &mut head);
+            rt.with_realm(realm, |rt| {
+                rt.begin_task();
+                crate::xhr::headers(rt, owner, id, &mut head);
+            });
             rt.drain_microtasks_reclaiming();
             changed = true;
         }
@@ -93,8 +101,10 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
             };
             let owner = p.owner;
             p.info.size_bytes += data.len();
-            rt.begin_task();
-            crate::xhr::append(rt, owner, id, data);
+            rt.with_realm(realm, |rt| {
+                rt.begin_task();
+                crate::xhr::append(rt, owner, id, data);
+            });
             rt.drain_microtasks_reclaiming();
             changed = true;
         }
@@ -103,11 +113,13 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
     let mut changed = false;
     if let Some(head) = head {
         let (owner, initial, method) = (p.owner, p.info.url.clone(), p.info.method.clone());
-        rt.begin_task();
-        let stream = Some(byte_stream::incoming(rt));
-        rt.requests.pending.get_mut(&id).unwrap().stream = stream;
-        let value = body::received(rt, head, &initial, &method, stream);
-        rt.settle_promise(owner, value, false);
+        rt.with_realm(realm, |rt| {
+            rt.begin_task();
+            let stream = Some(byte_stream::incoming(rt));
+            rt.requests.pending.get_mut(&id).unwrap().stream = stream;
+            let value = body::received(rt, head, &initial, &method, stream);
+            rt.settle_promise(owner, value, false);
+        });
         rt.drain_microtasks_reclaiming();
         changed = true;
     }
@@ -131,9 +143,11 @@ pub(super) fn drain(rt: &mut JsRuntime, id: u64) -> bool {
         let Some(data) = chunks.next() else {
             return changed;
         };
-        rt.begin_task();
         rt.requests.pending.get_mut(&id).unwrap().info.size_bytes += data.len();
-        byte_stream::receive_network(rt, stream, data);
+        rt.with_realm(realm, |rt| {
+            rt.begin_task();
+            byte_stream::receive_network(rt, stream, data);
+        });
         rt.drain_microtasks_reclaiming();
         changed = true;
     }

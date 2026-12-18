@@ -142,6 +142,9 @@ impl Host {
             if uncommitted && !mirror {
                 if let Some(js) = parent_js.as_deref_mut() {
                     bridge::set_document(js, id, None);
+                    if child.parent_realm != 0 {
+                        js.on_nested_remote_frame_done(id);
+                    }
                 }
                 child.loaded = Some(child.tab.nav_generation);
             }
@@ -152,12 +155,38 @@ pub(super) struct Context {
     pub policy: EmbedPolicy,
     pub opaque: bool,
     pub no_forms: bool,
+    pub extra_depth: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InheritPolicy {
+    parent_realm: u16,
+    mirror_host: Option<NodeId>,
+    extra_depth: usize,
+    scripts_allowed: bool,
+    opaque: bool,
+    no_forms: bool,
+}
+impl Default for InheritPolicy {
+    fn default() -> Self {
+        Self {
+            parent_realm: 0,
+            mirror_host: None,
+            extra_depth: 0,
+            scripts_allowed: true,
+            opaque: false,
+            no_forms: false,
+        }
+    }
 }
 struct Child {
     spec: Spec,
+    inherit: InheritPolicy,
     tab: Box<Tab>,
     loaded: Option<u64>,
     caret: bool,
+    parent_realm: u16,
+    mirror_host: Option<NodeId>,
+    mirror_remote_slots: Vec<(NodeId, NodeId)>,
 }
 impl Child {
     fn is_visual_mirror(&self) -> bool {
@@ -260,7 +289,7 @@ impl Tab {
                 && self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
                 && tab.frames.context.as_ref().is_some_and(|ctx| !ctx.opaque)
                 && parent.iframe_docs.contains_key(&id)
-                && parent.doc.composed_root(id) == parent.doc.root()
+                && parent.is_connected_frame_node(id)
                 && matches!(self.url.scheme.as_str(), "http" | "https")
                 && self.url.same_origin(&tab.url)
                 && parent.base_url.same_origin(&inner.base_url))
@@ -273,11 +302,25 @@ impl Tab {
         outer: &mut Option<JsRuntime>,
         f: impl FnOnce(&mut Tab) -> T,
     ) -> T {
+        self.with_parent_in_realm(0, outer, f)
+    }
+
+    pub(super) fn with_parent_in_realm<T>(
+        &mut self,
+        parent_realm: u16,
+        outer: &mut Option<JsRuntime>,
+        f: impl FnOnce(&mut Tab) -> T,
+    ) -> T {
         if self.frames.context.as_ref().is_none_or(|c| c.opaque) {
             return f(self);
         }
-        let Some(vm) = outer.take() else {
+        let Some(mut vm) = outer.take() else {
             return f(self);
+        };
+        let prev_realm = if parent_realm != 0 {
+            vm.enter_active_realm(parent_realm)
+        } else {
+            None
         };
         let parent = Rc::new(std::cell::RefCell::new(vm));
         self.frames.parent = Rc::downgrade(&parent);
@@ -286,20 +329,29 @@ impl Tab {
         }
         let result = f(self);
         self.frames.parent = bridge::Parent::new();
-        *outer = Rc::into_inner(parent).map(|p| p.into_inner());
+        *outer = Rc::into_inner(parent).map(|p| {
+            let mut vm = p.into_inner();
+            if let Some(prev) = prev_realm {
+                vm.leave_realm(prev);
+            }
+            vm
+        });
         result
     }
 
     pub(super) fn in_frame<T>(&mut self, id: NodeId, f: impl FnOnce(&mut Tab) -> T) -> T {
-        self.frames
-            .children
-            .get_mut(&id)
-            .unwrap()
-            .tab
-            .with_parent(&mut self.js, f)
+        let child = self.frames.children.get_mut(&id).unwrap();
+        let parent_realm = child.parent_realm;
+        child.tab.with_parent_in_realm(parent_realm, &mut self.js, f)
     }
 
-    fn embed(&mut self, id: NodeId, spec: Spec, storage: &mut BrowserStorage) {
+    fn embed(
+        &mut self,
+        id: NodeId,
+        spec: Spec,
+        inherit: InheritPolicy,
+        storage: &mut BrowserStorage,
+    ) {
         let mut ancestors = self
             .frames
             .context
@@ -307,13 +359,19 @@ impl Tab {
             .map(|c| c.policy.ancestors.clone())
             .unwrap_or_default();
         ancestors.push(self.url.clone());
+        let parent_extra_depth = self
+            .frames
+            .context
+            .as_ref()
+            .map_or(0, |c| c.extra_depth);
+        let extra_depth = parent_extra_depth.saturating_add(inherit.extra_depth);
         let policy = EmbedPolicy {
             ancestors,
             parent_policy: self.csp.clone(),
             object: false,
         };
         let is_visual_mirror = matches!(spec.source, Source::VisualMirror(..));
-        let allowed = policy.ancestors.len() <= MAX_DEPTH
+        let allowed = policy.ancestors.len().saturating_add(extra_depth) <= MAX_DEPTH
             && Rc::strong_count(&self.frames.tree) <= MAX_FRAMES
             && !ferrum_platform::stack_is_low();
         if !allowed {
@@ -324,10 +382,12 @@ impl Tab {
             }
             return;
         }
-        let opaque = !spec.allows("allow-same-origin")
+        let opaque = inherit.opaque
+            || !spec.allows("allow-same-origin")
             || self.frames.context.as_ref().is_some_and(|p| p.opaque);
-        let no_forms =
-            !spec.allows("allow-forms") || self.frames.context.as_ref().is_some_and(|p| p.no_forms);
+        let no_forms = inherit.no_forms
+            || !spec.allows("allow-forms")
+            || self.frames.context.as_ref().is_some_and(|p| p.no_forms);
         let mut client = self.http.clone();
         if opaque {
             client.cookies = ferrum_net::CookieJar::new();
@@ -354,12 +414,16 @@ impl Tab {
             policy,
             opaque,
             no_forms,
+            extra_depth,
         });
         tab.frames.tree = self.frames.tree.clone();
         // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
         // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
         // safely execute scripts inside the frame.
-        tab.js_enabled = !is_visual_mirror && self.js_enabled && spec.allows("allow-scripts");
+        tab.js_enabled = !is_visual_mirror
+            && self.js_enabled
+            && inherit.scripts_allowed
+            && spec.allows("allow-scripts");
         tab.zoom = self.zoom;
         tab.dark_mode = self.dark_mode;
         tab.reduced_motion = self.reduced_motion;
@@ -369,13 +433,15 @@ impl Tab {
         {
             bridge::set_document(js, id, None);
         }
+        let mut mirror_remote_slots = Vec::new();
         match &spec.source {
             Source::VisualMirror(_, _) => {
-                let doc = self
+                let (doc, remote_slots) = self
                     .js
                     .as_ref()
                     .and_then(|js| js.clone_in_heap_frame_doc(id))
                     .unwrap_or_default();
+                mirror_remote_slots = remote_slots;
                 tab.install_document(
                     self.url.clone(),
                     String::new(),
@@ -386,7 +452,7 @@ impl Tab {
                 );
             }
             Source::Inline(contents) | Source::Written(_, contents) => {
-                tab.with_parent(&mut self.js, |frame| {
+                tab.with_parent_in_realm(inherit.parent_realm, &mut self.js, |frame| {
                     frame.install_html_document(
                         self.url.clone(),
                         contents.clone(),
@@ -464,9 +530,13 @@ impl Tab {
             id,
             Child {
                 spec,
+                inherit,
                 tab,
                 loaded,
                 caret: false,
+                parent_realm: inherit.parent_realm,
+                mirror_host: inherit.mirror_host,
+                mirror_remote_slots,
             },
         );
         if !is_visual_mirror
@@ -483,7 +553,7 @@ impl Tab {
         if self.frames.scanned == Some(js.doc.dirty_generation) {
             return;
         }
-        let mut specs = Vec::new();
+        let mut specs: Vec<(NodeId, Spec, InheritPolicy)> = Vec::new();
         for (id,_) in js.doc.active_elements(self.js_enabled) {
             if !js.doc.as_element(id).is_some_and(|el| el.tag_name=="iframe") {
                 continue;
@@ -503,21 +573,50 @@ impl Tab {
                 js.frames.nav_overrides.get(&id),
                 js.owns_in_heap_frame(id),
             ) {
-                specs.push((id, spec));
+                specs.push((id, spec, InheritPolicy::default()));
             }
         }
-        let mut mirror_updates: Vec<(NodeId, Spec, Document)> = Vec::new();
+        for info in js.in_heap_remote_frames() {
+            if specs.len() >= MAX_FRAMES {
+                bridge::set_document(js, info.frame, None);
+                continue;
+            }
+            if let Some(spec) = Spec::read(
+                &js.doc,
+                info.frame,
+                &info.base_url,
+                js.frames.written_docs.get(&info.frame),
+                None,
+                js.frames.nav_overrides.get(&info.frame),
+                false,
+            ) {
+                specs.push((
+                    info.frame,
+                    spec,
+                    InheritPolicy {
+                        parent_realm: info.parent_realm,
+                        mirror_host: Some(info.root_in_heap_frame),
+                        extra_depth: usize::from(info.depth),
+                        scripts_allowed: info.scripts_allowed,
+                        opaque: info.opaque,
+                        no_forms: info.no_forms,
+                    },
+                ));
+            }
+        }
+        let mut mirror_updates: Vec<(NodeId, Spec, Document, Vec<(NodeId, NodeId)>)> = Vec::new();
         let mut stale = Vec::new();
         for (&id, child) in &self.frames.children {
-            if let Some((_, new_spec)) = specs.iter().find(|(n, _)| *n == id) {
-                if *new_spec == child.spec {
+            if let Some((_, new_spec, inherit)) = specs.iter().find(|(n, _, _)| *n == id) {
+                if *new_spec == child.spec && child.inherit == *inherit {
                     continue;
                 }
                 if child.is_visual_mirror()
                     && matches!(new_spec.source, Source::VisualMirror(..))
                     && child.spec.sandbox == new_spec.sandbox
                     && child.spec.referrer == new_spec.referrer
-                    && let Some(live_doc) = js.clone_in_heap_frame_doc(id)
+                    && child.inherit == *inherit
+                    && let Some((live_doc, remote_slots)) = js.clone_in_heap_frame_doc(id)
                 {
                     mirror_updates.push((
                         id,
@@ -530,6 +629,7 @@ impl Tab {
                             referrer: new_spec.referrer,
                         },
                         live_doc,
+                        remote_slots,
                     ));
                     continue;
                 }
@@ -545,7 +645,7 @@ impl Tab {
             if self.frames.pressed == Some(id) {
                 self.frames.pressed = None;
             }
-            if !specs.iter().any(|(n, _)| *n == id) && !js.owns_in_heap_frame(id) {
+            if !specs.iter().any(|(n, _, _)| *n == id) && !js.owns_in_heap_frame(id) {
                 js.frames.written_docs.remove(&id);
             }
             if !was_mirror && !js.owns_in_heap_frame(id) {
@@ -560,9 +660,10 @@ impl Tab {
             .filter(|f| f.loaded.is_none())
             .count();
         let mirror_updated = !mirror_updates.is_empty();
-        for (id, spec, live_doc) in mirror_updates {
+        for (id, spec, live_doc, remote_slots) in mirror_updates {
             if let Some(child) = self.frames.children.get_mut(&id) {
                 child.spec = spec;
+                child.mirror_remote_slots = remote_slots;
                 child.tab.install_document(
                     self.url.clone(),
                     String::new(),
@@ -578,10 +679,19 @@ impl Tab {
             self.needs_repaint = true;
             self.bump_paint_epoch();
         }
-        for (id, spec) in specs {
+        for (id, spec, inherit) in specs {
             if !self.frames.children.contains_key(&id) {
-                self.embed(id, spec, storage);
+                self.embed(id, spec, inherit, storage);
             }
+        }
+        let active_pending: HashSet<NodeId> = self
+            .frames
+            .children
+            .iter()
+            .filter_map(|(&id, c)| (!c.is_visual_mirror() && c.loaded.is_none()).then_some(id))
+            .collect();
+        if let Some(js) = self.js.as_mut() {
+            js.reconcile_pending_remote_frames(&active_pending);
         }
     }
 
@@ -592,16 +702,17 @@ impl Tab {
         };
         // Drain only the current batch. Messages sent from listeners are tasks
         // for a later turn and must not recursively invoke the receiver.
-        let mut inbox: Vec<(Endpoint, Message)> = Vec::new();
+        let mut inbox: Vec<(u16, Endpoint, Message)> = Vec::new();
         for message in std::mem::take(&mut js.frames.outbox) {
             match message.to {
-                Endpoint::Local => inbox.push((Endpoint::Local, message)),
+                Endpoint::Local => inbox.push((0, Endpoint::Local, message)),
                 Endpoint::Parent | Endpoint::Top => {
                     self.js.as_mut().unwrap().frames.outbox.push_back(message)
                 }
                 Endpoint::Child(id) => {
                     if let Some(child) = self.frames.children.get_mut(&id) {
-                        child.tab.with_parent(&mut self.js, |tab| {
+                        let parent_realm = child.parent_realm;
+                        child.tab.with_parent_in_realm(parent_realm, &mut self.js, |tab| {
                             if let Some(rt) = &mut tab.js {
                                 bridge::deliver(rt, Endpoint::Parent, message);
                             }
@@ -611,12 +722,15 @@ impl Tab {
             }
         }
         let mut waiting = 0;
-        let mut loaded = Vec::new();
+        let mut loaded: Vec<(NodeId, u16)> = Vec::new();
+        let mut dirty_mirrors: Vec<NodeId> = Vec::new();
         for (&id, child) in &mut self.frames.children {
             let visual_mirror = child.is_visual_mirror();
+            let parent_realm = child.parent_realm;
+            let mirror_host = child.mirror_host;
             let tab = &mut child.tab;
             let focused = self.page_focused && self.frames.focus == Some(id);
-            tab.with_parent(&mut self.js, |child| {
+            tab.with_parent_in_realm(parent_realm, &mut self.js, |child| {
                 child.set_page_activity(self.page_visible,focused);
                 child.tick(storage)
             });
@@ -626,20 +740,25 @@ impl Tab {
                 && (tab.needs_repaint
                     || tab.needs_style_and_layout
                     || !self.frames.surfaces.contains_key(&id))
-                && self.layout.as_ref().is_none_or(|layout| {
-                    layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
-                })
             {
-                self.video_only_nodes.clear();
-                self.needs_repaint = true;
+                if let Some(host_id) = mirror_host {
+                    dirty_mirrors.push(host_id);
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                } else if self.layout.as_ref().is_none_or(|layout| {
+                    layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
+                }) {
+                    self.video_only_nodes.clear();
+                    self.needs_repaint = true;
+                }
             }
             if let Some(rt) = &mut tab.js {
                 let batch = std::mem::take(&mut rt.frames.outbox);
                 for m in batch {
                     match m.to {
-                        Endpoint::Parent => inbox.push((Endpoint::Child(id), m)),
+                        Endpoint::Parent => inbox.push((parent_realm, Endpoint::Child(id), m)),
                         Endpoint::Top if self.frames.context.is_none() => {
-                            inbox.push((Endpoint::Child(id), m))
+                            inbox.push((0, Endpoint::Child(id), m))
                         }
                         Endpoint::Top => js.frames.outbox.push_back(m),
                         _ => rt.frames.outbox.push_back(m),
@@ -669,25 +788,42 @@ impl Tab {
                 && !tab.frames.context.as_ref().unwrap().opaque
                 && self.url.same_origin(&tab.url);
             bridge::set_document(js, id, if same_origin { tab.doc() } else { None });
-            loaded.push(id);
+            loaded.push((id, parent_realm));
+            if let Some(host_id) = mirror_host {
+                dirty_mirrors.push(host_id);
+            }
             self.needs_repaint = true;
+        }
+        for host_id in dirty_mirrors {
+            if let Some(host) = self.frames.children.get_mut(&host_id) {
+                host.tab.needs_repaint = true;
+            }
         }
         let js = self.js.as_mut().unwrap();
         js.frames.waiting = waiting;
         if !loaded.is_empty() || !inbox.is_empty() {
             self.frames.with_children(js, |js| {
-                for id in loaded {
-                    dispatch_dom_event(
-                        js,
-                        Some(id),
-                        DomEventInit {
-                            event_type: "load".into(),
-                            ..Default::default()
-                        },
-                    );
+                for (id, parent_realm) in loaded {
+                    if let Some(prev) = js.enter_active_realm(parent_realm) {
+                        dispatch_dom_event(
+                            js,
+                            Some(id),
+                            DomEventInit {
+                                event_type: "load".into(),
+                                ..Default::default()
+                            },
+                        );
+                        js.leave_realm(prev);
+                    }
+                    if parent_realm != 0 {
+                        js.on_nested_remote_frame_done(id);
+                    }
                 }
-                for (source, msg) in inbox {
-                    bridge::deliver(js, source, msg);
+                for (target_realm, source, msg) in inbox {
+                    if let Some(prev) = js.enter_active_realm(target_realm) {
+                        bridge::deliver(js, source, msg);
+                        js.leave_realm(prev);
+                    }
                 }
             });
         }
@@ -718,10 +854,102 @@ impl Tab {
     }
 
     pub(super) fn render_frames(&mut self, fonts: &mut FontSystem, caret: bool) {
-        let Some(layout) = &self.layout else {
+        let Some(layout) = self.layout.clone() else {
             return;
         };
+        // Precompute bounding rects for nested remote frames hosted inside visual mirrors.
+        let mut nested_rects: HashMap<NodeId, Rect> = HashMap::new();
+        for host in self.frames.children.values() {
+            if !host.is_visual_mirror() || host.mirror_remote_slots.is_empty() {
+                continue;
+            }
+            for &(dst_f, src_f) in &host.mirror_remote_slots {
+                let rect = host
+                    .tab
+                    .layout
+                    .as_ref()
+                    .and_then(|l| l.node_bounds.get(&dst_f).copied())
+                    .unwrap_or(Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 300.,
+                        height: 150.,
+                    });
+                nested_rects.insert(src_f, rect);
+            }
+        }
+        let mut mirror_ids = Vec::new();
+        // Pass 1: render non-mirror frames (including nested remote descendants).
         for (&id, child) in &mut self.frames.children {
+            if child.is_visual_mirror() {
+                mirror_ids.push(id);
+                continue;
+            }
+            let rect = if child.mirror_host.is_some() {
+                nested_rects.get(&id).copied()
+            } else {
+                layout.node_bounds.get(&id).copied()
+            };
+            let Some(rect) = rect else {
+                self.frames.surfaces.remove(&id);
+                continue;
+            };
+            if child.tab.frames.denied || child.tab.js.is_none() {
+                self.frames.surfaces.remove(&id);
+                child.tab.needs_repaint = false;
+                child.tab.needs_style_and_layout = false;
+                continue;
+            }
+            let Some((width, height)) = surface_size(&rect, self.zoom) else {
+                self.frames.surfaces.remove(&id);
+                continue;
+            };
+            let visible_caret = caret && self.frames.focus == Some(id);
+            let tab = &mut child.tab;
+            if self
+                .frames
+                .surfaces
+                .get(&id)
+                .is_some_and(|img| img.width == width && img.height == height)
+                && !tab.needs_repaint
+                && !tab.needs_style_and_layout
+                && child.caret == visible_caret
+                && tab.zoom == self.zoom
+                && tab.dark_mode == self.dark_mode
+                && tab.reduced_motion == self.reduced_motion
+                && tab.language == self.language
+            {
+                continue;
+            }
+            child.caret = visible_caret;
+            tab.zoom = self.zoom;
+            tab.dark_mode = self.dark_mode;
+            if tab.reduced_motion != self.reduced_motion {
+                tab.set_reduced_motion(self.reduced_motion);
+            }
+            if tab.language != self.language {
+                tab.set_language(self.language);
+            }
+            let mut painter = Painter::new(width, height);
+            let vp = Rect {
+                x: 0.,
+                y: 0.,
+                width: width as f32,
+                height: height as f32,
+            };
+            tab.paint(&mut painter, fonts, vp, visible_caret);
+            let mut image = RgbaImage::new(width, height);
+            for (rgba, pixel) in image.data.chunks_exact_mut(4).zip(painter.pixels) {
+                rgba.copy_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8, 255]);
+            }
+            tab.needs_repaint = false;
+            self.frames.surfaces.insert(id, image);
+        }
+        // Pass 2: composite nested remote surfaces into each visual mirror, then paint mirrors.
+        for id in mirror_ids {
+            let Some(child) = self.frames.children.get_mut(&id) else {
+                continue;
+            };
             let Some(rect) = layout.node_bounds.get(&id) else {
                 self.frames.surfaces.remove(&id);
                 continue;
@@ -736,6 +964,13 @@ impl Tab {
                 self.frames.surfaces.remove(&id);
                 continue;
             };
+            for &(dst_f, src_f) in &child.mirror_remote_slots {
+                if let Some(surface) = self.frames.surfaces.get(&src_f) {
+                    child.tab.frames.surfaces.insert(dst_f, surface.clone());
+                } else {
+                    child.tab.frames.surfaces.remove(&dst_f);
+                }
+            }
             let visible_caret = caret && self.frames.focus == Some(id);
             let tab = &mut child.tab;
             if self

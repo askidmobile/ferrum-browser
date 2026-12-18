@@ -114,10 +114,11 @@ pub(crate) fn link_get(rt: &JsRuntime, id: NodeId, k: &str) -> Option<JsVal> {
     if !hyperlink(rt, id, k) {
         return None;
     }
+    let base = rt.node_base_url(id);
     Some(
         rt.doc
             .get_attribute(id, "href")
-            .and_then(|href| Url::parse_web(&href, Some(&rt.document_base_url)).ok())
+            .and_then(|href| Url::parse_web(&href, Some(base)).ok())
             .map(|url| field(&url, k))
             .unwrap_or_else(|| JsVal::str(if k == "protocol" { ":" } else { "" })),
     )
@@ -126,8 +127,9 @@ pub(crate) fn link_set(rt: &mut JsRuntime, id: NodeId, k: &str, v: &JsVal) -> bo
     if !hyperlink(rt, id, k) {
         return false;
     }
+    let base = rt.node_base_url(id).clone();
     if let Some(href) = rt.doc.get_attribute(id, "href")
-        && let Ok(mut url) = Url::parse_web(&href, Some(&rt.document_base_url))
+        && let Ok(mut url) = Url::parse_web(&href, Some(&base))
     {
         let value = rt.val_to_string(v);
         update(&mut url, k, &value);

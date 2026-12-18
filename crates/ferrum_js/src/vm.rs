@@ -816,10 +816,67 @@ impl JsRuntime {
         crate::realms::in_heap_frame_live_version(self, frame)
     }
 
+    /// Returns the effective base URL of `nid`'s owning document realm.
+    pub(crate) fn node_base_url(&self, nid: NodeId) -> &Url {
+        let doc_root = if matches!(self.doc.nodes[nid.0].kind, ferrum_html::NodeKind::Document) {
+            nid
+        } else {
+            self.doc.nodes[nid.0].owner_doc
+        };
+        if let Some(realm) = self.realms.realm_for_doc(doc_root) {
+            self.realms.document_base_url_for(realm, &self.document_base_url)
+        } else {
+            &self.document_base_url
+        }
+    }
+
     /// Clones the live DOM tree of an active in-heap iframe for scriptless
-    /// visual rendering in `Tab`.
-    pub fn clone_in_heap_frame_doc(&self, frame: NodeId) -> Option<Document> {
+    /// visual rendering in `Tab`, alongside `(mirror_node, live_node)` pairs for
+    /// nested host-backed frames whose surfaces are composited into the mirror.
+    pub fn clone_in_heap_frame_doc(
+        &self,
+        frame: NodeId,
+    ) -> Option<(Document, Vec<(NodeId, NodeId)>)> {
         crate::realms::clone_in_heap_frame_doc(self, frame)
+    }
+
+    /// Returns all host-backed (non-in-heap) `<iframe>` descendants inside active
+    /// in-heap child realms so `Tab::discover_frames()` can embed them as live Tabs.
+    pub fn in_heap_remote_frames(&self) -> Vec<crate::realms::InHeapRemoteFrame> {
+        crate::realms::in_heap_remote_frames(self)
+    }
+
+    /// Notifies the owning in-heap child realm that a nested host-backed `<iframe>`
+    /// finished loading (or failed/denied), allowing its `window.load` to proceed.
+    pub fn on_nested_remote_frame_done(&mut self, frame: NodeId) {
+        crate::realms::on_nested_remote_frame_done(self, frame);
+    }
+
+    /// Reconciles `pending_remote_frames` in active child realms against the set
+    /// of currently uncommitted host children.
+    pub fn reconcile_pending_remote_frames(
+        &mut self,
+        active_pending: &std::collections::HashSet<NodeId>,
+    ) {
+        crate::realms::reconcile_pending_remote_frames(self, active_pending);
+    }
+
+    /// Returns `true` if `frame` is connected to the main document or an active
+    /// in-heap child document.
+    pub fn is_connected_frame_node(&self, frame: NodeId) -> bool {
+        crate::realms::connected_active_realm(self, frame).is_some()
+    }
+
+    /// Enters `realm` if active (returning the previous realm ID for `leave_realm`).
+    pub fn enter_active_realm(&mut self, realm: u16) -> Option<u16> {
+        if realm != 0 && !self.realms.is_active(realm) {
+            return None;
+        }
+        let prev = self.realms.current;
+        if prev != realm {
+            self.switch_realm(realm);
+        }
+        Some(prev)
     }
 
     /// Returns `true` if any in-heap iframe navigation, external child script,
@@ -1242,6 +1299,11 @@ impl JsRuntime {
                     |o| mark_obj(o, &mut obj_marked, &mut obj_work),
                     |e| mark_env(e, &mut env_marked, &mut env_work),
                 );
+                self.modules.trace_realm(
+                    realm,
+                    |o| mark_obj(o, &mut obj_marked, &mut obj_work),
+                    |e| mark_env(e, &mut env_marked, &mut env_work),
+                );
             }
         }
         // Connected trees own their wrappers, including template contents.
@@ -1384,6 +1446,11 @@ impl JsRuntime {
                 if obj_realm < realm_marked.len() && !realm_marked[obj_realm] {
                     realm_marked[obj_realm] = true;
                     self.realms.trace_realm(
+                        obj_realm as u16,
+                        |o| mark_obj(o, &mut obj_marked, &mut obj_work),
+                        |e| mark_env(e, &mut env_marked, &mut env_work),
+                    );
+                    self.modules.trace_realm(
                         obj_realm as u16,
                         |o| mark_obj(o, &mut obj_marked, &mut obj_work),
                         |e| mark_env(e, &mut env_marked, &mut env_work),
@@ -1616,6 +1683,7 @@ impl JsRuntime {
                 || self.realms.is_connected_node(&self.doc, *nid)
                 || self.dom_wrappers.get(nid).is_some_and(|id| obj_marked[id.0])
         });
+        self.modules.sweep_realms(&realm_marked);
         self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);

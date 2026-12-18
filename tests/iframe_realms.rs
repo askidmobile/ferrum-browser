@@ -1603,3 +1603,464 @@ fn reflect_construct_maps_all_intrinsic_fallback_prototypes_to_new_target_realm(
     );
     assert_eq!(res, "all-ok");
 }
+
+#[test]
+fn module_scripts_execute_in_owning_child_realm() {
+    let (base, root_srv) = server(8, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /dep.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/javascript; charset=utf-8\r\n",
+                "export const label = 'dep-ok'; export const makeArr = () => [10, 20];",
+            );
+        }
+        if req.starts_with("GET /mod.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/javascript; charset=utf-8\r\n",
+                "import { label, makeArr } from 'my-dep'; window.fromMod = label; window.modArr = makeArr(); parent.__order.push('ext-mod');",
+            );
+        }
+        if req.starts_with("GET /dyn-mod.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/javascript; charset=utf-8\r\n",
+                "window.fromDynMod = 'dyn-mod-ok'; window.dynModArr = [99];",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__order = [];
+            window.__done = false;
+            const fr = document.createElement('iframe');
+            fr.addEventListener('load', () => {
+                window.__order.push('iframe-load');
+                window.__done = true;
+            });
+            document.body.appendChild(fr);
+            window.__fr = fr;
+            fr.srcdoc =
+                '<!doctype html><body>' +
+                '<script type="importmap">{"imports":{"my-dep":"/dep.js"}}<\/script>' +
+                '<script>parent.__order.push("classic"); document.addEventListener("DOMContentLoaded", () => parent.__order.push("child-dcl"));<\/script>' +
+                '<script type="module" src="/mod.js"><\/script>' +
+                '<script type="module">window.inlineMod = [1, 2]; parent.__order.push("inline-mod:" + window.fromMod);<\/script>' +
+                '</body>';
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(page.eval("window.__done"), "true");
+    assert_eq!(
+        page.eval("window.__order.join(',')"),
+        "classic,ext-mod,inline-mod:dep-ok,child-dcl,iframe-load"
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = window.__fr.contentWindow;
+                return [
+                    cw.fromMod,
+                    window.fromMod === undefined,
+                    cw.modArr instanceof cw.Array,
+                    !(cw.modArr instanceof window.Array),
+                    cw.inlineMod instanceof cw.Array,
+                    !(cw.inlineMod instanceof window.Array)
+                ].join('|');
+            })()
+            "#
+        ),
+        "dep-ok|true|true|true|true|true"
+    );
+
+    // Dynamically appended inline & external <script type="module"> inside a blank iframe.
+    page.eval(
+        r#"
+        (() => {
+            window.__dynModLoaded = false;
+            const b = document.createElement('iframe');
+            document.body.appendChild(b);
+            window.__b = b;
+            const s1 = b.contentDocument.createElement('script');
+            s1.type = 'module';
+            s1.textContent = 'window.dynInline = [7];';
+            b.contentDocument.body.appendChild(s1);
+            const s2 = b.contentDocument.createElement('script');
+            s2.type = 'module';
+            s2.src = '/dyn-mod.js';
+            s2.addEventListener('load', () => { window.__dynModLoaded = true; });
+            b.contentDocument.body.appendChild(s2);
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = window.__b.contentWindow;
+                return [
+                    window.__dynModLoaded,
+                    cw.fromDynMod,
+                    window.fromDynMod === undefined,
+                    cw.dynInline instanceof cw.Array,
+                    !(cw.dynInline instanceof window.Array),
+                    cw.dynModArr instanceof cw.Array,
+                    !(cw.dynModArr instanceof window.Array)
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|dyn-mod-ok|true|true|true|true|true"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn remote_http_descendant_of_in_heap_frame_runs_scripts_and_honors_sandbox() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let app_hits = Arc::new(AtomicUsize::new(0));
+    let app_hits_srv = Arc::clone(&app_hits);
+    let (base, root_srv) = server(8, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /remote-app.html ") {
+            app_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let html = r#"<!doctype html><body><p id="msg">initial</p><script>
+                document.getElementById('msg').textContent = 'remote-js-ran';
+                window.parent.postMessage('hello-from-remote', '*');
+            </script></body>"#;
+            return response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html);
+        }
+        if req.starts_with("GET /sandboxed-app.html ") {
+            let html = r#"<!doctype html><body><p id="smsg">no-js</p><script>
+                document.getElementById('smsg').textContent = 'ESCAPED';
+            </script></body>"#;
+            return response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html);
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__outerLoaded = false;
+            window.__fromRemote = '';
+            const outer = document.createElement('iframe');
+            outer.addEventListener('load', () => { window.__outerLoaded = true; });
+            document.body.appendChild(outer);
+            window.__outer = outer;
+            outer.srcdoc =
+                '<!doctype html><body>' +
+                '<script>window.addEventListener("message", e => { parent.__fromRemote = e.data; });<\/script>' +
+                '<iframe id="remote" src="/remote-app.html"></iframe>' +
+                '</body>';
+
+            const blocked = document.createElement('iframe');
+            blocked.setAttribute('sandbox', 'allow-same-origin');
+            document.body.appendChild(blocked);
+            window.__blocked = blocked;
+            blocked.srcdoc =
+                '<!doctype html><body><iframe id="sremote" src="/sandboxed-app.html"></iframe></body>';
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    // Tick once more so postMessage from remote child to in-heap parent is delivered.
+    page.tick();
+
+    assert_eq!(
+        app_hits.load(Ordering::SeqCst),
+        1,
+        "remote descendant inside in-heap srcdoc must be fetched once (never duplicated by VisualMirror)"
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const remote = window.__outer.contentDocument.getElementById('remote');
+                const sremote = window.__blocked.contentDocument.getElementById('sremote');
+                return [
+                    window.__outerLoaded,
+                    window.__fromRemote,
+                    remote !== null,
+                    remote.contentWindow !== null,
+                    remote.contentDocument !== null,
+                    remote.contentDocument && remote.contentDocument.getElementById('msg').textContent,
+                    sremote !== null,
+                    sremote.contentDocument && sremote.contentDocument.getElementById('smsg').textContent
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|hello-from-remote|true|true|true|remote-js-ran|true|no-js"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_srcdoc_and_written_document_apply_base_element_and_csp() {
+    let (base, root_srv) = server(6, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /assets/app.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.loadedFrom = 'assets';",
+            );
+        }
+        if req.starts_with("GET /app.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.loadedFrom = 'root-WRONG';",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__done = false;
+            const f = document.createElement('iframe');
+            f.addEventListener('load', () => { window.__done = true; });
+            document.body.appendChild(f);
+            window.__f = f;
+            f.srcdoc =
+                '<!doctype html><head><base href="/assets/"></head><body>' +
+                '<a id="lnk" href="item.html">go</a>' +
+                '<script src="app.js"><\/script>' +
+                '<script>window.innerBase = document.baseURI;<\/script>' +
+                '</body>';
+
+            const w = document.createElement('iframe');
+            document.body.appendChild(w);
+            window.__w = w;
+            w.contentDocument.open();
+            w.contentDocument.write('<!doctype html><head><base href="/written/"></head><body><a id="wl" href="x.html"></a></body>');
+            w.contentDocument.close();
+
+            const blocked = document.createElement('iframe');
+            document.body.appendChild(blocked);
+            window.__cspBlocked = blocked;
+            blocked.srcdoc = '<!doctype html><head><base href="https://evil.example/hijack/"></head><body></body>';
+        </script></body>"#;
+        response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\nContent-Security-Policy: base-uri 'self'\r\n",
+            html,
+        )
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let expected_assets = format!("{base}/assets/");
+    let expected_link = format!("{base}/assets/item.html");
+    let expected_written = format!("{base}/written/x.html");
+    let expected_root = format!("{base}/");
+    assert_eq!(page.eval("window.__done"), "true");
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = window.__f;
+                const w = window.__w;
+                const b = window.__cspBlocked;
+                return [
+                    f.contentWindow.loadedFrom,
+                    f.contentWindow.innerBase,
+                    f.contentDocument.baseURI,
+                    f.contentDocument.getElementById('lnk').href,
+                    w.contentDocument.getElementById('wl').href,
+                    b.contentDocument.baseURI
+                ].join('|');
+            })()
+            "#
+        ),
+        format!("assets|{expected_assets}|{expected_assets}|{expected_link}|{expected_written}|{expected_root}")
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_fetch_resolves_response_headers_body_and_errors_in_child_realm() {
+    let (base, root_srv) = server(5, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /data.txt ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/plain; charset=utf-8\r\nX-Test: child-ok\r\n",
+                "hello-child-fetch",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__fetchDone = false;
+            window.__fetchResult = 'pending';
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            (async () => {
+                const resp = await cw.fetch('/data.txt');
+                const respOk = (resp instanceof cw.Response) && !(resp instanceof window.Response);
+                const hdrsOk = (resp.headers instanceof cw.Headers) && !(resp.headers instanceof window.Headers);
+                const streamOk = (resp.body instanceof cw.ReadableStream) && !(resp.body instanceof window.ReadableStream);
+                const bytes = await resp.bytes();
+                const bytesOk = (bytes instanceof cw.Uint8Array) && !(bytes instanceof window.Uint8Array);
+                const text = new TextDecoder().decode(bytes);
+                let errOk = false;
+                try {
+                    await cw.fetch('http://127.0.0.1:1/unreachable');
+                } catch (e) {
+                    errOk = (e instanceof cw.TypeError) && !(e instanceof window.TypeError);
+                }
+                window.__fetchResult = [respOk, hdrsOk, streamOk, bytesOk, text, resp.headers.get('x-test'), errOk].join('|');
+                window.__fetchDone = true;
+            })();
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("window.__fetchDone") != "true" && start.elapsed() < Duration::from_secs(5) {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__fetchResult"),
+        "true|true|true|true|hello-child-fetch|child-ok|true"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn all_dom_removal_paths_tear_down_iframe_realms_immediately() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            function makeTrackedFrame() {
+                const f = document.createElement('iframe');
+                return f;
+            }
+            function arm(f) {
+                const w = f.contentWindow;
+                const d = f.contentDocument;
+                w.setInterval(() => { window.__leakedTicks = (window.__leakedTicks || 0) + 1; }, 0);
+                return { w, d };
+            }
+            window.__leakedTicks = 0;
+
+            // 1. table.deleteRow(0)
+            const t1 = document.createElement('table');
+            const r1 = t1.insertRow(0);
+            const c1 = r1.insertCell(0);
+            const f1 = makeTrackedFrame();
+            c1.appendChild(f1);
+            document.body.appendChild(t1);
+            const s1 = arm(f1);
+            t1.deleteRow(0);
+            const okDeleteRow = s1.w.closed && s1.d.defaultView === null && f1.contentWindow === null;
+
+            // 2. row.deleteCell(0)
+            const r2 = t1.insertRow(0);
+            const c2 = r2.insertCell(0);
+            const f2 = makeTrackedFrame();
+            c2.appendChild(f2);
+            const s2 = arm(f2);
+            r2.deleteCell(0);
+            const okDeleteCell = s2.w.closed && s2.d.defaultView === null && f2.contentWindow === null;
+
+            // 3. table.deleteCaption / deleteTHead / deleteTFoot
+            const cap = t1.createCaption();
+            const f3 = makeTrackedFrame();
+            cap.appendChild(f3);
+            const s3 = arm(f3);
+            t1.deleteCaption();
+            const okDeleteCap = s3.w.closed && s3.d.defaultView === null;
+
+            // 4. Range.extractContents()
+            const box4 = document.createElement('div');
+            const f4 = makeTrackedFrame();
+            box4.appendChild(f4);
+            document.body.appendChild(box4);
+            const s4 = arm(f4);
+            const rng4 = document.createRange();
+            rng4.selectNode(f4);
+            const extracted = rng4.extractContents();
+            const okExtract = s4.w.closed && s4.d.defaultView === null && extracted.firstChild === f4;
+
+            // 5. Range.deleteContents()
+            const box5 = document.createElement('div');
+            const f5 = makeTrackedFrame();
+            box5.appendChild(f5);
+            document.body.appendChild(box5);
+            const s5 = arm(f5);
+            const rng5 = document.createRange();
+            rng5.selectNode(f5);
+            rng5.deleteContents();
+            const okDeleteContents = s5.w.closed && s5.d.defaultView === null;
+
+            // 6. document.adoptNode(iframe)
+            const box6 = document.createElement('div');
+            const f6 = makeTrackedFrame();
+            box6.appendChild(f6);
+            document.body.appendChild(box6);
+            const s6 = arm(f6);
+            document.adoptNode(f6);
+            const okAdopt = s6.w.closed && s6.d.defaultView === null;
+
+            // 7. Element.setHTMLUnsafe('')
+            const box7 = document.createElement('div');
+            const f7 = makeTrackedFrame();
+            box7.appendChild(f7);
+            document.body.appendChild(box7);
+            const s7 = arm(f7);
+            box7.setHTMLUnsafe('');
+            const okSetHtmlUnsafe = s7.w.closed && s7.d.defaultView === null;
+
+            // 8. Stress > MAX_ACTIVE_REALMS (40 iterations) via deleteRow + extractContents
+            let allCreated = true;
+            for (let i = 0; i < 40; i++) {
+                const tr = t1.insertRow(0);
+                const td = tr.insertCell(0);
+                const fr = document.createElement('iframe');
+                td.appendChild(fr);
+                if (!fr.contentWindow) {
+                    allCreated = false;
+                    break;
+                }
+                if (i % 2 === 0) {
+                    t1.deleteRow(0);
+                } else {
+                    const rg = document.createRange();
+                    rg.selectNode(tr);
+                    rg.extractContents();
+                }
+            }
+            return [okDeleteRow, okDeleteCell, okDeleteCap, okExtract, okDeleteContents, okAdopt, okSetHtmlUnsafe, allCreated].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(res, "true|true|true|true|true|true|true|true");
+
+    // Verify no timers from any removed iframe fire after teardown, and GC reclaims all detached realms.
+    tick_rt(&mut rt, 5);
+    assert_eq!(eval(&mut rt, "window.__leakedTicks"), "0");
+    rt.collect_garbage();
+    assert_eq!(
+        rt.live_realm_count(),
+        1,
+        "all detached realms removed via table/Range/adoptNode/setHTMLUnsafe must be reclaimed by GC"
+    );
+}

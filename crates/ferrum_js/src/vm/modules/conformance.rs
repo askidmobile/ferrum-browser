@@ -44,11 +44,11 @@ impl JsRuntime {
         let url = self.document_base_url.clone();
         let root = self
             .modules
-            .allocate(url.clone(), Options::default(), true)
+            .allocate(0, url.clone(), Options::default(), true)
             .map_err(|e| self.throw_str(e))?;
         self.modules
             .by_url
-            .insert((url.to_string(), ModuleType::JavaScript), root);
+            .insert((0, url.to_string(), ModuleType::JavaScript), root);
         self.parse_module(root, text)?;
         self.pump_modules();
         if self.link_graph(root)?.is_none() {
