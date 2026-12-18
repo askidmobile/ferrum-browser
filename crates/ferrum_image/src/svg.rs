@@ -1299,10 +1299,18 @@ fn rasterize_stroke(
                 continue;
             }
 
-            let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as i32;
-            let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as i32;
-            let x1 = (a.0.max(b.0) + pad).ceil().min(img.width as f32) as i32;
-            let y1 = (a.1.max(b.1) + pad).ceil().min(img.height as f32) as i32;
+            let ab_len = ab_len2.sqrt();
+            let ux = abx / ab_len;
+            let uy = aby / ab_len;
+            let seg_pad = if linecap == StrokeLineCap::Square && (open_start || open_end) {
+                half_w * (ux.abs() + uy.abs()) + 1.2
+            } else {
+                pad
+            };
+            let x0 = (a.0.min(b.0) - seg_pad).floor().max(0.0) as i32;
+            let y0 = (a.1.min(b.1) - seg_pad).floor().max(0.0) as i32;
+            let x1 = (a.0.max(b.0) + seg_pad).ceil().min(img.width as f32) as i32;
+            let y1 = (a.1.max(b.1) + seg_pad).ceil().min(img.height as f32) as i32;
 
             if x1 <= x0 || y1 <= y0 {
                 continue;
@@ -1313,9 +1321,6 @@ fn rasterize_stroke(
                 return;
             }
             *remaining -= cost;
-            let ab_len = ab_len2.sqrt();
-            let ux = abx / ab_len;
-            let uy = aby / ab_len;
 
             for py in y0..y1 {
                 let fy = py as f32 + 0.5;
@@ -1467,6 +1472,21 @@ mod dash_tests {
         assert!(
             img_butt.data.chunks_exact(4).all(|px| px[3] == 0),
             "butt caps must leave zero-length dashes transparent"
+        );
+
+        // Diagonal strokes with square caps must expand raster bounds to include rotated cap corners.
+        let svg_diag = br##"<svg xmlns="http://www.w3.org/2000/svg" width="150" height="150" viewBox="0 0 150 150">
+            <line x1="50" y1="50" x2="100" y2="100" stroke="#ff0000" stroke-width="40" stroke-linecap="square"/>
+        </svg>"##;
+        let img_diag =
+            decode_svg_sized(svg_diag, Some(150), Some(150), [0, 0, 0, 255]).unwrap();
+        assert!(
+            alpha(&img_diag, 24, 50) > 200,
+            "rotated square cap corner at (24,50) must not be clipped by raster bounds"
+        );
+        assert!(
+            alpha(&img_diag, 125, 100) > 200,
+            "rotated square cap corner at (125,100) must not be clipped by raster bounds"
         );
     }
 
