@@ -39,6 +39,9 @@ pub(super) enum ParamEvent {
         start_time: f64,
         duration: f64,
         values: Vec<f64>,
+        /// Optional cancellation time from `cancelAndHoldAtTime()`, clamping
+        /// evaluation at `cancel_time` while preserving original breakpoints.
+        cancel_time: Option<f64>,
     },
 }
 
@@ -134,26 +137,31 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
                 start_time,
                 duration,
                 values,
+                cancel_time,
             } => {
                 if t < *start_time {
                     break;
                 }
                 active_target = None;
-                let end = *start_time + *duration;
-                if t <= end && !values.is_empty() {
-                    if values.len() == 1 || *duration <= 0.0 {
-                        return values[0];
+                let full_end = *start_time + *duration;
+                let eff_end = cancel_time.map_or(full_end, |ct| ct.min(full_end));
+                if !values.is_empty() {
+                    let eval_curve = |time: f64| -> f64 {
+                        if values.len() == 1 || *duration <= 0.0 {
+                            return values[0];
+                        }
+                        let pos = ((time - *start_time) / *duration).clamp(0.0, 1.0)
+                            * ((values.len() - 1) as f64);
+                        let idx = (pos.floor() as usize).min(values.len() - 1);
+                        let next = (idx + 1).min(values.len() - 1);
+                        let frac = pos - idx as f64;
+                        values[idx] + (values[next] - values[idx]) * frac
+                    };
+                    if t <= eff_end {
+                        return eval_curve(t);
                     }
-                    let pos = ((t - *start_time) / *duration).clamp(0.0, 1.0)
-                        * ((values.len() - 1) as f64);
-                    let idx = (pos.floor() as usize).min(values.len() - 1);
-                    let next = (idx + 1).min(values.len() - 1);
-                    let frac = pos - idx as f64;
-                    return values[idx] + (values[next] - values[idx]) * frac;
-                }
-                if let Some(&last) = values.last() {
-                    prev_t = end;
-                    prev_v = last;
+                    prev_t = eff_end;
+                    prev_v = eval_curve(eff_end);
                 }
             }
         }
@@ -200,31 +208,18 @@ pub(super) fn cancel_and_hold(base_value: f64, events: &mut Vec<ParamEvent>, can
     events.truncate(keep_len);
 
     // If a SetValueCurve started before `cancel_time` and spans past `cancel_time`,
-    // truncate its duration and resample its suffix boundary so pre-cancel values stay intact.
+    // record `cancel_time` on the curve so original breakpoints and timing before
+    // `cancel_time` remain exact without resampling.
     if let Some(ParamEvent::SetValueCurve {
         start_time,
         duration,
-        values,
+        cancel_time: curve_cancel,
+        ..
     }) = events.last_mut()
         && *start_time < cancel_time
         && *start_time + *duration > cancel_time
-        && values.len() >= 2
     {
-        let new_dur = cancel_time - *start_time;
-        let orig_dur = *duration;
-        let orig_vals = values.clone();
-        let n = orig_vals.len();
-        let mut resampled = Vec::with_capacity(n);
-        for i in 0..n {
-            let t_i = *start_time + new_dur * (i as f64) / ((n - 1) as f64);
-            let pos = ((t_i - *start_time) / orig_dur).clamp(0.0, 1.0) * ((n - 1) as f64);
-            let k = (pos.floor() as usize).min(n - 1);
-            let next = (k + 1).min(n - 1);
-            let frac = pos - k as f64;
-            resampled.push(orig_vals[k] + (orig_vals[next] - orig_vals[k]) * frac);
-        }
-        *values = resampled;
-        *duration = new_dur;
+        *curve_cancel = Some(curve_cancel.map_or(cancel_time, |prev| prev.min(cancel_time)));
     }
 
     if let Some((_, is_exp)) = interrupted_ramp {
@@ -317,8 +312,7 @@ impl ParamSnapshot {
                 if let Some(buf) = rendered.get(mod_id)
                     && !buf.is_empty()
                 {
-                    let sum: f64 = buf.iter().map(|ch| f64::from(ch[i])).sum();
-                    v += sum / (buf.len() as f64);
+                    v += sample_to_mono_speaker(buf, i);
                 }
             }
             out.push(v);
@@ -393,8 +387,60 @@ pub(super) enum GraphNodeKind {
     Analyser,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChannelCountMode {
+    Max,
+    ClampedMax,
+    Explicit,
+}
+
+impl ChannelCountMode {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Max => "max",
+            Self::ClampedMax => "clamped-max",
+            Self::Explicit => "explicit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChannelInterpretation {
+    Speakers,
+    Discrete,
+}
+
+impl ChannelInterpretation {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Speakers => "speakers",
+            Self::Discrete => "discrete",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ChannelConfig {
+    pub(super) count: usize,
+    pub(super) mode: ChannelCountMode,
+    pub(super) interpretation: ChannelInterpretation,
+}
+
+impl ChannelConfig {
+    #[inline]
+    fn computed_channels(self, max_input_channels: usize) -> usize {
+        let base = max_input_channels.max(1);
+        match self.mode {
+            ChannelCountMode::Max => base,
+            ChannelCountMode::ClampedMax => base.min(self.count.max(1)),
+            ChannelCountMode::Explicit => self.count.max(1),
+        }
+    }
+}
+
 pub(super) struct GraphNode {
     pub(super) inputs: Vec<ObjId>,
+    pub(super) channel_config: ChannelConfig,
     pub(super) kind: GraphNodeKind,
 }
 
@@ -753,22 +799,46 @@ fn sample_wavetable(table: &[f64], phase: f64) -> f64 {
     table[idx0] + (table[idx1] - table[idx0]) * frac
 }
 
-/// W3C Web Audio §1.27 speaker-layout up-mixing and down-mixing matrices
-/// for standard speaker layouts (1=mono, 2=stereo, 4=quad, 6=5.1), with
-/// discrete channel fallback for non-standard layouts.
-fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>]) {
+#[inline]
+fn sample_to_mono_speaker(buf: &[Vec<f32>], i: usize) -> f64 {
+    match buf.len() {
+        0 => 0.0,
+        1 => f64::from(buf[0][i]),
+        2 => 0.5 * (f64::from(buf[0][i]) + f64::from(buf[1][i])),
+        4 => {
+            0.25 * (f64::from(buf[0][i])
+                + f64::from(buf[1][i])
+                + f64::from(buf[2][i])
+                + f64::from(buf[3][i]))
+        }
+        6 => {
+            f64::from(FRAC_1_SQRT_2) * (f64::from(buf[0][i]) + f64::from(buf[1][i]))
+                + f64::from(buf[2][i])
+                + 0.5 * (f64::from(buf[4][i]) + f64::from(buf[5][i]))
+        }
+        _ => f64::from(buf[0][i]),
+    }
+}
+
+/// W3C Web Audio §1.27 channel up-mixing and down-mixing for both `speakers`
+/// (standard 1/2/4/6 layouts with discrete fallback) and `discrete` interpretations.
+fn mix_into(dst: &mut [Vec<f32>], src: &[Vec<f32>], interpretation: ChannelInterpretation) {
     if src.is_empty() || dst.is_empty() {
         return;
     }
     let len = dst[0].len();
-    match (src.len(), dst.len()) {
-        (s, d) if s == d => {
-            for (dst_ch, src_ch) in dst.iter_mut().zip(src.iter()) {
-                for i in 0..len {
-                    dst_ch[i] += src_ch[i];
-                }
+    if interpretation == ChannelInterpretation::Discrete || src.len() == dst.len() {
+        let count = src.len().min(dst.len());
+        for c in 0..count {
+            let dst_ch = &mut dst[c];
+            let src_ch = &src[c];
+            for i in 0..len {
+                dst_ch[i] += src_ch[i];
             }
         }
+        return;
+    }
+    match (src.len(), dst.len()) {
         // Up-mixing (speaker)
         (1, 2) => {
             let m = &src[0];
@@ -1137,13 +1207,15 @@ pub(super) fn render_graph(
             GraphNodeKind::Gain { .. }
             | GraphNodeKind::BiquadFilter { .. }
             | GraphNodeKind::DynamicsCompressor { .. }
-            | GraphNodeKind::Analyser => node
-                .inputs
-                .iter()
-                .filter_map(|src| planned_channels.get(src).copied())
-                .max()
-                .unwrap_or(1)
-                .max(1),
+            | GraphNodeKind::Analyser => {
+                let max_in = node
+                    .inputs
+                    .iter()
+                    .filter_map(|src| planned_channels.get(src).copied())
+                    .max()
+                    .unwrap_or(1);
+                node.channel_config.computed_channels(max_in)
+            }
         };
         planned_channels.insert(id, ch);
         let node_bytes = (ch as u64)
@@ -1189,7 +1261,7 @@ pub(super) fn render_graph(
                 let mut buf = vec![vec![0.0_f32; length]; ctx_channels];
                 for src_id in &node.inputs {
                     if let Some(src) = rendered.get(src_id) {
-                        mix_into(&mut buf, src);
+                        mix_into(&mut buf, src, node.channel_config.interpretation);
                     }
                 }
                 buf
@@ -1643,17 +1715,17 @@ fn mix_inputs(
     rendered: &HashMap<ObjId, Vec<Vec<f32>>>,
     length: usize,
 ) -> Vec<Vec<f32>> {
-    let ch_count = node
+    let max_in = node
         .inputs
         .iter()
         .filter_map(|src| rendered.get(src).map(Vec::len))
         .max()
-        .unwrap_or(1)
-        .max(1);
+        .unwrap_or(1);
+    let ch_count = node.channel_config.computed_channels(max_in);
     let mut buf = vec![vec![0.0_f32; length]; ch_count];
     for src_id in &node.inputs {
         if let Some(src) = rendered.get(src_id) {
-            mix_into(&mut buf, src);
+            mix_into(&mut buf, src, node.channel_config.interpretation);
         }
     }
     buf

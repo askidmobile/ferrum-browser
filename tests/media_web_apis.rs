@@ -1168,3 +1168,131 @@ fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_
     assert_eq!(eval(&mut rt, "r3.sqWavetable"), "true|true");
     assert_eq!(eval(&mut rt, "r3.sqNyquist"), "true");
 }
+
+#[test]
+fn offline_audio_dsp_curve_cancel_breakpoints_and_node_channel_config() {
+    let mut rt = page("https://audio-dsp-r4.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r4 = {};
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+
+        // 1. cancelAndHoldAtTime() on a SetValueCurve preserves exact breakpoints before cancelTime.
+        var ctxCurve = new OfflineAudioContext(1, 4000, 4000);
+        var oneBuf = ctxCurve.createBuffer(1, 4000, 4000);
+        oneBuf.getChannelData(0).fill(1.0);
+        var cSrc = ctxCurve.createBufferSource();
+        cSrc.buffer = oneBuf;
+        var cGain = ctxCurve.createGain();
+        cGain.gain.setValueCurveAtTime([0, 1, 0], 0, 1);
+        cGain.gain.cancelAndHoldAtTime(0.75);
+        cSrc.connect(cGain).connect(ctxCurve.destination);
+        cSrc.start(0);
+        ctxCurve.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r4.curveCancel = [
+                Math.abs(d[0] - 0.0) < 1e-5,
+                Math.abs(d[1000] - 0.5) < 1e-4,
+                Math.abs(d[2000] - 1.0) < 1e-4,
+                Math.abs(d[3000] - 0.5) < 1e-4,
+                Math.abs(d[3600] - 0.5) < 1e-4
+            ].join('|');
+        });
+
+        // 2. Stereo left-only [1, 0] -> GainNode(channelCount=1, channelCountMode='explicit') -> stereo dest
+        //    must speaker-downmix to mono 0.5 and then speaker-upmix to stereo [0.5, 0.5].
+        var ctxMono = new OfflineAudioContext(2, 4, 3000);
+        var stBuf = ctxMono.createBuffer(2, 4, 3000);
+        stBuf.getChannelData(0).fill(1.0);
+        stBuf.getChannelData(1).fill(0.0);
+        var stSrc = ctxMono.createBufferSource();
+        stSrc.buffer = stBuf;
+        var monoGain = ctxMono.createGain();
+        monoGain.channelCount = 1;
+        monoGain.channelCountMode = 'explicit';
+        stSrc.connect(monoGain).connect(ctxMono.destination);
+        stSrc.start(0);
+        ctxMono.startRendering().then(function(out) {
+            r4.explicitMono = [
+                Math.abs(out.getChannelData(0)[0] - 0.5) < 1e-5,
+                Math.abs(out.getChannelData(1)[0] - 0.5) < 1e-5
+            ].join('|');
+        });
+
+        // 3. Discrete channelInterpretation:
+        //    - Stereo [1, 0] -> GainNode(1, 'explicit', 'discrete') drops ch1 -> mono [1.0]
+        //    - -> stereo destination('discrete') pads ch1 with 0 -> [1.0, 0.0].
+        var ctxDisc = new OfflineAudioContext(2, 4, 3000);
+        var dBuf = ctxDisc.createBuffer(2, 4, 3000);
+        dBuf.getChannelData(0).fill(1.0);
+        dBuf.getChannelData(1).fill(0.25);
+        var dSrc = ctxDisc.createBufferSource();
+        dSrc.buffer = dBuf;
+        var dGain = ctxDisc.createGain();
+        dGain.channelCount = 1;
+        dGain.channelCountMode = 'explicit';
+        dGain.channelInterpretation = 'discrete';
+        ctxDisc.destination.channelInterpretation = 'discrete';
+        dSrc.connect(dGain).connect(ctxDisc.destination);
+        dSrc.start(0);
+        ctxDisc.startRendering().then(function(out) {
+            r4.discreteMix = [
+                Math.abs(out.getChannelData(0)[0] - 1.0) < 1e-5,
+                Math.abs(out.getChannelData(1)[0] - 0.0) < 1e-5
+            ].join('|');
+        });
+
+        // 4. clamped-max mode + accessor defaults & validation rules.
+        var ctxClamp = new OfflineAudioContext(2, 4, 3000);
+        var quadBuf = ctxClamp.createBuffer(4, 4, 3000);
+        quadBuf.getChannelData(0).fill(1.0); // FL = 1, FR = SL = SR = 0
+        var qSrc = ctxClamp.createBufferSource();
+        qSrc.buffer = quadBuf;
+        var clampGain = ctxClamp.createGain();
+        clampGain.channelCount = 2;
+        clampGain.channelCountMode = 'clamped-max';
+        qSrc.connect(clampGain).connect(ctxClamp.destination);
+        qSrc.start(0);
+        ctxClamp.startRendering().then(function(out) {
+            // 4 -> 2 speaker downmix: L = 0.5*(FL + SL) = 0.5, R = 0.5*(FR + SR) = 0.0
+            r4.clampedQuad = [
+                Math.abs(out.getChannelData(0)[0] - 0.5) < 1e-5,
+                Math.abs(out.getChannelData(1)[0] - 0.0) < 1e-5
+            ].join('|');
+        });
+
+        var g = ctxClamp.createGain();
+        var comp = ctxClamp.createDynamicsCompressor();
+        g.channelCountMode = 'bogus-mode';
+        g.channelInterpretation = 'bogus-interp';
+        r4.accessors = [
+            g.channelCount,
+            g.channelCountMode,
+            g.channelInterpretation,
+            comp.channelCount,
+            comp.channelCountMode,
+            ctxClamp.destination.channelCount,
+            ctxClamp.destination.channelCountMode,
+            errName(() => { g.channelCount = 0; }),
+            errName(() => { g.channelCount = 33; }),
+            errName(() => { comp.channelCount = 3; }),
+            errName(() => { comp.channelCountMode = 'max'; }),
+            errName(() => { ctxClamp.destination.channelCount = 1; }),
+            errName(() => { ctxClamp.destination.channelCountMode = 'max'; })
+        ].join('|');
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r4.curveCancel"), "true|true|true|true|true");
+    assert_eq!(eval(&mut rt, "r4.explicitMono"), "true|true");
+    assert_eq!(eval(&mut rt, "r4.discreteMix"), "true|true");
+    assert_eq!(eval(&mut rt, "r4.clampedQuad"), "true|true");
+    assert_eq!(
+        eval(&mut rt, "r4.accessors"),
+        "2|max|speakers|2|clamped-max|2|explicit|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|InvalidStateError|InvalidStateError"
+    );
+}

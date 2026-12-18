@@ -3,14 +3,16 @@
 //! and real pure-Rust DSP offline graph rendering).
 mod dsp;
 
+use super::media_session::native_accessor_enum;
 use super::{idl, native_getter_enum, throw_dom_exception};
 use crate::value::{
     BufferView, JsVal, ObjId, ObjectKind, PropSlot, PromiseState, TypedKind, integer_bits,
 };
 use crate::vm::JsRuntime;
 use dsp::{
-    BufferSnapshot, FilterType, GraphNode, GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES,
-    ParamEvent, ParamSnapshot, SAMPLE_TIME_EPS, Waveform, cancel_and_hold, render_graph,
+    BufferSnapshot, ChannelConfig, ChannelCountMode, ChannelInterpretation, FilterType, GraphNode,
+    GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES, ParamEvent, ParamSnapshot,
+    SAMPLE_TIME_EPS, Waveform, cancel_and_hold, render_graph,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -89,6 +91,10 @@ struct AudioNodeData {
     kind: NodeKind,
     num_inputs: u32,
     num_outputs: u32,
+    channel_count: u32,
+    max_channel_count: u32,
+    channel_count_mode: ChannelCountMode,
+    channel_interpretation: ChannelInterpretation,
     outputs: Vec<ObjId>,
     param_outputs: Vec<ObjId>,
     inputs: Vec<ObjId>,
@@ -572,9 +578,13 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         .copied();
     let node = rt.alloc_obj(proto, ObjectKind::Ordinary);
     rt.set_prop_raw(node, "context", JsVal::Object(ctx_id));
-    rt.set_prop_raw(node, "channelCount", JsVal::Number(2.0));
     rt.set_prop_raw(node, "numberOfInputs", JsVal::Number(num_inputs));
     rt.set_prop_raw(node, "numberOfOutputs", JsVal::Number(num_outputs));
+    let default_mode = if matches!(kind, NodeKind::DynamicsCompressor { .. }) {
+        ChannelCountMode::ClampedMax
+    } else {
+        ChannelCountMode::Max
+    };
 
     match kind {
         NodeKind::Gain { gain } => {
@@ -645,6 +655,10 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
             kind,
             num_inputs: num_inputs as u32,
             num_outputs: num_outputs as u32,
+            channel_count: 2,
+            max_channel_count: MAX_AUDIO_CHANNELS,
+            channel_count_mode: default_mode,
+            channel_interpretation: ChannelInterpretation::Speakers,
             outputs: Vec::new(),
             param_outputs: Vec::new(),
             inputs: Vec::new(),
@@ -662,7 +676,6 @@ fn make_destination(rt: &mut JsRuntime, ctx_id: ObjId, max_channels: u32) -> Obj
     let dest = rt.alloc_obj(proto, ObjectKind::Ordinary);
     rt.set_prop_raw(dest, "context", JsVal::Object(ctx_id));
     rt.set_prop_raw(dest, "maxChannelCount", JsVal::Number(max_channels as f64));
-    rt.set_prop_raw(dest, "channelCount", JsVal::Number(max_channels as f64));
     rt.set_prop_raw(dest, "numberOfInputs", JsVal::Number(1.0));
     rt.set_prop_raw(dest, "numberOfOutputs", JsVal::Number(0.0));
     rt.web_audio.nodes.insert(
@@ -672,6 +685,10 @@ fn make_destination(rt: &mut JsRuntime, ctx_id: ObjId, max_channels: u32) -> Obj
             kind: NodeKind::Destination,
             num_inputs: 1,
             num_outputs: 0,
+            channel_count: max_channels.max(1),
+            max_channel_count: max_channels.max(1),
+            channel_count_mode: ChannelCountMode::Explicit,
+            channel_interpretation: ChannelInterpretation::Speakers,
             outputs: Vec::new(),
             param_outputs: Vec::new(),
             inputs: Vec::new(),
@@ -765,6 +782,11 @@ fn build_and_render_offline_graph(
             continue;
         };
         let inputs = node.inputs.clone();
+        let channel_config = ChannelConfig {
+            count: node.channel_count.max(1) as usize,
+            mode: node.channel_count_mode,
+            interpretation: node.channel_interpretation,
+        };
         let kind = match node.kind {
             NodeKind::Destination => GraphNodeKind::Destination,
             NodeKind::Oscillator {
@@ -947,7 +969,14 @@ fn build_and_render_offline_graph(
             }
         }
 
-        graph.insert(node_id, GraphNode { inputs, kind });
+        graph.insert(
+            node_id,
+            GraphNode {
+                inputs,
+                channel_config,
+                kind,
+            },
+        );
     }
 
     let sr = f64::from(sample_rate);
@@ -1244,6 +1273,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
                 start_time,
                 duration,
                 values,
+                cancel_time: None,
             },
         )?;
         Ok(this)
@@ -1278,6 +1308,137 @@ pub(super) fn install(rt: &mut JsRuntime) {
 
     // `AudioNode` hierarchy (inherits `EventTarget`)
     let (_, node_proto) = crate::channels::interface(rt, "AudioNode", illegal, true);
+    native_accessor_enum(
+        rt,
+        node_proto,
+        "channelCount",
+        "get channelCount",
+        |rt, this, _| {
+            let id = require_node(rt, &this)?;
+            Ok(JsVal::Number(f64::from(
+                rt.web_audio.nodes[&id].channel_count,
+            )))
+        },
+        "set channelCount",
+        |rt, this, args| {
+            let id = require_node(rt, &this)?;
+            let val = args.first().unwrap_or(&JsVal::Undefined);
+            let n = integer_bits(rt.number_checked(val)?);
+            let (ctx_id, is_dest, is_comp, cur_ch, max_ch) = {
+                let node = &rt.web_audio.nodes[&id];
+                (
+                    node.ctx,
+                    matches!(node.kind, NodeKind::Destination),
+                    matches!(node.kind, NodeKind::DynamicsCompressor { .. }),
+                    node.channel_count,
+                    node.max_channel_count,
+                )
+            };
+            let is_offline = rt
+                .web_audio
+                .contexts
+                .get(&ctx_id)
+                .is_some_and(|c| c.offline.is_some());
+            if is_dest && is_offline {
+                if n != cur_ch {
+                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+                }
+                return Ok(JsVal::Undefined);
+            }
+            if n == 0 || n > MAX_AUDIO_CHANNELS {
+                return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+            }
+            if is_comp && n > 2 {
+                return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+            }
+            if is_dest && n > max_ch {
+                return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+            }
+            rt.web_audio.nodes.get_mut(&id).unwrap().channel_count = n;
+            Ok(JsVal::Undefined)
+        },
+    );
+    native_accessor_enum(
+        rt,
+        node_proto,
+        "channelCountMode",
+        "get channelCountMode",
+        |rt, this, _| {
+            let id = require_node(rt, &this)?;
+            Ok(JsVal::str(
+                rt.web_audio.nodes[&id].channel_count_mode.as_str(),
+            ))
+        },
+        "set channelCountMode",
+        |rt, this, args| {
+            let id = require_node(rt, &this)?;
+            let val = args.first().unwrap_or(&JsVal::Undefined);
+            let text = rt.checked_text(val)?;
+            let Some(mode) = (match &*text {
+                "max" => Some(ChannelCountMode::Max),
+                "clamped-max" => Some(ChannelCountMode::ClampedMax),
+                "explicit" => Some(ChannelCountMode::Explicit),
+                _ => None,
+            }) else {
+                return Ok(JsVal::Undefined);
+            };
+            let (ctx_id, is_dest, is_comp) = {
+                let node = &rt.web_audio.nodes[&id];
+                (
+                    node.ctx,
+                    matches!(node.kind, NodeKind::Destination),
+                    matches!(node.kind, NodeKind::DynamicsCompressor { .. }),
+                )
+            };
+            let is_offline = rt
+                .web_audio
+                .contexts
+                .get(&ctx_id)
+                .is_some_and(|c| c.offline.is_some());
+            if is_dest && is_offline {
+                if mode != ChannelCountMode::Explicit {
+                    return Err(throw_dom_exception(rt, 11, "InvalidStateError"));
+                }
+                return Ok(JsVal::Undefined);
+            }
+            if is_comp && mode == ChannelCountMode::Max {
+                return Err(throw_dom_exception(rt, 9, "NotSupportedError"));
+            }
+            rt.web_audio.nodes.get_mut(&id).unwrap().channel_count_mode = mode;
+            Ok(JsVal::Undefined)
+        },
+    );
+    native_accessor_enum(
+        rt,
+        node_proto,
+        "channelInterpretation",
+        "get channelInterpretation",
+        |rt, this, _| {
+            let id = require_node(rt, &this)?;
+            Ok(JsVal::str(
+                rt.web_audio.nodes[&id].channel_interpretation.as_str(),
+            ))
+        },
+        "set channelInterpretation",
+        |rt, this, args| {
+            let id = require_node(rt, &this)?;
+            let val = args.first().unwrap_or(&JsVal::Undefined);
+            let text = rt.checked_text(val)?;
+            let Some(interp) = (match &*text {
+                "speakers" => Some(ChannelInterpretation::Speakers),
+                "discrete" => Some(ChannelInterpretation::Discrete),
+                _ => None,
+            }) else {
+                return Ok(JsVal::Undefined);
+            };
+            rt.web_audio
+                .nodes
+                .get_mut(&id)
+                .unwrap()
+                .channel_interpretation = interp;
+            Ok(JsVal::Undefined)
+        },
+    );
     rt.set_native_method(node_proto, "connect", |rt, this, args| {
         let src_id = require_node(rt, &this)?;
         let Some(&JsVal::Object(dst_id)) = args.first() else {

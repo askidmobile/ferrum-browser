@@ -543,7 +543,7 @@ fn parse_action(action: &str) -> Option<&'static str> {
     }
 }
 
-fn native_accessor_enum(
+pub(super) fn native_accessor_enum(
     rt: &mut JsRuntime,
     proto: ObjId,
     key: &str,
