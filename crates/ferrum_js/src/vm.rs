@@ -285,6 +285,7 @@ pub struct JsRuntime {
     string_iterator_proto: ObjId,
     array_iterator_proto: ObjId,
     array_next: ObjId,
+    pub(crate) array_values: ObjId,
     string_index: strings::IndexCache,
     pub pending_reload: bool,
     pub pending_scroll: Option<(f32, f32)>,
@@ -331,6 +332,8 @@ pub struct JsRuntime {
     gc_edges: Vec<u8>,
     gc_obj_work: Vec<ObjId>,
     gc_env_work: Vec<EnvId>,
+    gc_temp_roots: Vec<ObjId>,
+    pub(crate) kept_objects: Vec<ObjId>,
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
     rng_state: u64,
@@ -611,6 +614,7 @@ impl JsRuntime {
             string_iterator_proto: ObjId::new(0),
             array_iterator_proto: ObjId::new(0),
             array_next: ObjId::new(0),
+            array_values: ObjId::new(0),
             string_index: Default::default(),
             pending_reload: false,
             pending_scroll: None,
@@ -647,6 +651,8 @@ impl JsRuntime {
             gc_edges: Vec::new(),
             gc_obj_work: Vec::new(),
             gc_env_work: Vec::new(),
+            gc_temp_roots: Vec::new(),
+            kept_objects: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
             ident_cache: IdentCache::new(),
@@ -901,8 +907,13 @@ impl JsRuntime {
             ObjectKind::DomNode(node) | ObjectKind::DomStyle(node)
             | ObjectKind::DomClassList(node) | ObjectKind::Dataset(node)
             | ObjectKind::NamedNodeMap(node) | ObjectKind::ValidityState(node)
-            | ObjectKind::Attribute(Some(node), _, _) | ObjectKind::ResolvedStyle(node, _) => {
+            | ObjectKind::ResolvedStyle(node, _) => {
                 visit(*node);
+            }
+            ObjectKind::Attribute(attr) => {
+                if let Some(node) = attr.0 {
+                    visit(node);
+                }
             }
             ObjectKind::NodeCollection(collection) => collection.trace_nodes(visit),
             ObjectKind::DomRange(index) => {
@@ -994,6 +1005,7 @@ impl JsRuntime {
             self.string_iterator_proto,
             self.array_iterator_proto,
             self.array_next,
+            self.array_values,
             self.location,
             self.number_proto,
             self.bigint_proto,
@@ -1007,6 +1019,9 @@ impl JsRuntime {
             self.canvas2d_proto,
             self.webgl_proto,
         ] {
+            mark_obj(root_o, &mut obj_marked, &mut obj_work);
+        }
+        for &root_o in self.gc_temp_roots.iter().chain(&self.kept_objects) {
             mark_obj(root_o, &mut obj_marked, &mut obj_work);
         }
         mark_env(self.global_env, &mut env_marked, &mut env_work);
@@ -1222,8 +1237,8 @@ impl JsRuntime {
                     mark_tree(node, &mut obj_marked, &mut obj_work);
                 });
                 match &obj.kind {
-                    ObjectKind::DerivedThis{owner,target,receiver,instance}=>{
-                        for id in [Some(*owner),Some(*target),*receiver,*instance].into_iter().flatten(){
+                    ObjectKind::DerivedThis(d)=>{
+                        for id in [Some(d.owner),Some(d.target),d.receiver,d.instance].into_iter().flatten(){
                             mark_obj(id,&mut obj_marked,&mut obj_work);
                         }
                     }
@@ -1289,20 +1304,20 @@ impl JsRuntime {
                             }
                         }
                     }
-                    ObjectKind::RegExpIterator{matcher:Some(id),..}=>{mark_obj(*id,&mut obj_marked,&mut obj_work);}
+                    ObjectKind::RegExpIterator(iter)=>{if let Some(id)=iter.matcher{mark_obj(id,&mut obj_marked,&mut obj_work);}}
                     ObjectKind::Proxy { target, handler } => {
                         mark_obj(*target, &mut obj_marked, &mut obj_work);
                         mark_obj(*handler, &mut obj_marked, &mut obj_work);
                     }
-                    ObjectKind::Promise { state, reactions } => {
-                        match state {
+                    ObjectKind::Promise(promise) => {
+                        match &promise.state {
                             PromiseState::Fulfilled(JsVal::Object(v))
                             | PromiseState::Rejected(JsVal::Object(v)) => {
                                 mark_obj(*v, &mut obj_marked, &mut obj_work);
                             }
                             _ => {}
                         }
-                        for r in reactions {
+                        for r in &promise.reactions {
                             if let Some(f) = r.on_fulfilled {
                                 mark_obj(f, &mut obj_marked, &mut obj_work);
                             }
@@ -1314,37 +1329,34 @@ impl JsRuntime {
                     }
                     ObjectKind::Function(JsFunction::User {
                         closure,
-                        lexical_this,
-                        home,
+                        extra,
                         ..
                     }) => {
                         mark_env(*closure, &mut env_marked, &mut env_work);
-                        if let Some(JsVal::Object(t)) = lexical_this {
-                            mark_obj(*t, &mut obj_marked, &mut obj_work);
-                        }
-                        if let Some(sc) = home {
-                            mark_obj(*sc, &mut obj_marked, &mut obj_work);
+                        if let Some(extra) = extra {
+                            if let Some(JsVal::Object(t)) = extra.lexical_this {
+                                mark_obj(t, &mut obj_marked, &mut obj_work);
+                            }
+                            if let Some(sc) = extra.home {
+                                mark_obj(sc, &mut obj_marked, &mut obj_work);
+                            }
                         }
                     }
                     ObjectKind::Intl(service) => {
                         if let Some(bound)=service.bound.get(){mark_obj(bound,&mut obj_marked,&mut obj_work);}
                     }
-                    ObjectKind::Function(JsFunction::WasmExport {instance,..}) =>
-                        mark_obj(*instance, &mut obj_marked, &mut obj_work),
+                    ObjectKind::Function(JsFunction::WasmExport(w)) =>
+                        mark_obj(w.instance, &mut obj_marked, &mut obj_work),
                     ObjectKind::WasmInstance(_) | ObjectKind::WasmTable(_) |
                     ObjectKind::WasmGlobal(_) | ObjectKind::WasmExtern(_) => {
                         wasm::trace(&obj.kind,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
                     }
-                    ObjectKind::Function(JsFunction::Bound {
-                        target,
-                        bound_this,
-                        bound_args,
-                    }) => {
-                        mark_obj(*target, &mut obj_marked, &mut obj_work);
-                        if let JsVal::Object(t) = bound_this {
-                            mark_obj(*t, &mut obj_marked, &mut obj_work);
+                    ObjectKind::Function(JsFunction::Bound(b)) => {
+                        mark_obj(b.target, &mut obj_marked, &mut obj_work);
+                        if let JsVal::Object(t) = b.bound_this {
+                            mark_obj(t, &mut obj_marked, &mut obj_work);
                         }
-                        for a in bound_args {
+                        for a in &b.bound_args {
                             if let JsVal::Object(ao) = *a {
                                 mark_obj(ao, &mut obj_marked, &mut obj_work);
                             }
@@ -1399,8 +1411,12 @@ impl JsRuntime {
         self.queries.sweep(&obj_marked);
         self.free_objs.clear();
         self.cleanups.clear();
+        let new_heap_len = obj_marked
+            .iter()
+            .rposition(|&m| m)
+            .map_or(0, |last| last + 1);
         let mut live_objs = 0usize;
-        for (i, &marked) in obj_marked.iter().enumerate() {
+        for (i, &marked) in obj_marked[..new_heap_len].iter().enumerate() {
             if !marked {
                 if self.heap[i].alive {
                     self.heap[i].recycle();
@@ -1414,12 +1430,23 @@ impl JsRuntime {
             }
         }
         self.free_objs.reverse();
+        if new_heap_len < self.heap.len() {
+            self.heap.truncate(new_heap_len);
+        }
+        Self::shrink_arena(&mut self.heap, 4096);
+        Self::shrink_arena(&mut self.free_objs, 4096);
+
         self.free_envs.clear();
+        let new_env_len = env_marked
+            .iter()
+            .rposition(|&m| m)
+            .map_or(0, |last| last + 1);
         let mut live_envs = 0usize;
-        for (i, &marked) in env_marked.iter().enumerate().rev() {
+        for (i, &marked) in env_marked[..new_env_len].iter().enumerate().rev() {
             if !marked {
                 let env = &mut self.envs[i];
                 env.live = false;
+                env.resources = None;
                 if env.parent.is_some() || !env.bindings.is_empty() {
                     env.parent = None;
                     if env.bindings.is_small() && env.bindings.capacity() <= 8 {
@@ -1433,6 +1460,23 @@ impl JsRuntime {
                 live_envs += 1;
             }
         }
+        if new_env_len < self.envs.len() {
+            self.envs.truncate(new_env_len);
+            self.retained_scopes.truncate(new_env_len);
+        }
+        Self::shrink_arena(&mut self.envs, 4096);
+        Self::shrink_arena(&mut self.retained_scopes, 4096);
+        Self::shrink_arena(&mut self.free_envs, 4096);
+
+        obj_marked.truncate(new_heap_len);
+        Self::shrink_scratch(&mut obj_marked, new_heap_len, 4096);
+        env_marked.truncate(new_env_len);
+        Self::shrink_scratch(&mut env_marked, new_env_len, 4096);
+        edges.truncate(new_heap_len);
+        Self::shrink_scratch(&mut edges, new_heap_len, 4096);
+        Self::shrink_scratch(&mut obj_work, new_heap_len / 4, 4096);
+        Self::shrink_scratch(&mut env_work, new_env_len / 4, 4096);
+
         self.allocs_since_gc = 0;
         self.gc_last_live = live_objs + live_envs;
         self.gc_last_time = Some(Instant::now());
@@ -1449,6 +1493,22 @@ impl JsRuntime {
         }
     }
 
+    fn shrink_arena<T>(buf: &mut Vec<T>, min_cap: usize) {
+        let floor = buf.len().max(min_cap);
+        if buf.capacity() > floor.saturating_mul(2) {
+            let target = floor.saturating_add(floor / 4);
+            buf.shrink_to(target);
+        }
+    }
+
+    fn shrink_scratch<T>(buf: &mut Vec<T>, live_len: usize, min_cap: usize) {
+        let floor = live_len.max(min_cap);
+        if buf.capacity() > floor.saturating_mul(2) {
+            let target = floor.saturating_add(floor / 4);
+            buf.shrink_to(target);
+        }
+    }
+
     pub fn maybe_collect_garbage(&mut self) {
         // A full cycle scans the entire heap. Amortize it on script-heavy
         // pages (e.g. YouTube playback) while keeping the threshold small for
@@ -1462,9 +1522,10 @@ impl JsRuntime {
         if self.allocs_since_gc < threshold {
             return;
         }
+        let burst_limit = self.gc_last_live.clamp(65_536, 524_288);
         if let Some(last) = self.gc_last_time
             && last.elapsed().as_millis() < 250
-            && self.allocs_since_gc < self.gc_last_live.max(65_536)
+            && self.allocs_since_gc < burst_limit
         {
             return;
         }
@@ -1663,7 +1724,7 @@ impl JsRuntime {
                         let o=&self.heap[id.0];
                         match &o.kind {
                             ObjectKind::Array(items) if o.props.is_empty() && i<items.len()
-                                && o.array_holes.binary_search(&i).is_err() =>
+                                && o.array_holes().binary_search(&i).is_err() =>
                                     return Ok(items[i].clone()),
                             ObjectKind::TypedArray {kind,view} => {
                                 return Ok(view.buffer.indexed(*kind,view.byte_offset,view.byte_length,i));
@@ -1756,7 +1817,7 @@ impl JsRuntime {
                     format!("function {label}() {{ [native code] }}")
                 }
                 ObjectKind::Function(_) => String::from("function () { [native code] }"),
-                ObjectKind::Error{dom:Some(details),..}=>details.text(),
+                ObjectKind::Error(err) if err.dom.is_some() => err.dom.as_ref().unwrap().text(),
                 _ => {
                     if let Some(slot) = self.heap[id.0].props.get("message") {
                         let msg = slot.value.clone();
@@ -1808,7 +1869,7 @@ impl JsRuntime {
                     }
                 }
                 ObjectKind::Ordinary => {
-                    if let ObjectKind::Error{dom:Some(details),..}=&self.heap[id.0].kind{return details.text()}
+                    if let ObjectKind::Error(err)=&self.heap[id.0].kind && let Some(details)=&err.dom{return details.text()}
                     if let Some(msg) = self.heap[id.0].props.get("message").map(|s| s.value.clone())
                         && let Some(nm) = self.heap[id.0].props.get("name").map(|s| s.value.clone())
                     {
@@ -2005,7 +2066,17 @@ impl JsRuntime {
             });
         self.envs[global_env.0].strict=previous;
         if self.call_depth == 0 {
-            self.drain_microtasks();
+            let rooted = match &res {
+                Ok(JsVal::Object(id)) | Err(JsVal::Object(id)) => {
+                    self.gc_temp_roots.push(*id);
+                    true
+                }
+                _ => false,
+            };
+            self.drain_microtasks_reclaiming();
+            if rooted {
+                self.gc_temp_roots.pop();
+            }
         }
         // The caller may drop this script's AST as soon as we return.
         self.ident_cache.clear();
@@ -2037,7 +2108,7 @@ impl JsRuntime {
             || !self.microtasks.is_empty()
             || self.doc.mutations.busy();
         if self.checkpoint_pending {
-            self.drain_microtasks();
+            self.drain_microtasks_reclaiming();
         }
         if !self.checkpoint_pending && !crate::interrupt::requested() {
             macro_rules! dispatch {
@@ -2063,7 +2134,7 @@ impl JsRuntime {
         }
         if ran_any {
             if !self.checkpoint_pending && !crate::interrupt::requested() {
-                self.drain_microtasks();
+                self.drain_microtasks_reclaiming();
             }
             if !crate::interrupt::requested() {
                 self.maybe_collect_garbage();
@@ -2084,14 +2155,14 @@ impl JsRuntime {
         // but later tasks must not overtake its remaining Promise jobs.
         let mut ran_any = self.checkpoint_pending;
         if self.checkpoint_pending {
-            self.drain_microtasks();
+            self.drain_microtasks_reclaiming();
         }
         if !self.checkpoint_pending && !crate::interrupt::requested() {
             ran_any |= self.dispatch_ready_tasks(now, frame_deadline);
         }
         if ran_any {
             if !self.checkpoint_pending && !crate::interrupt::requested() {
-                self.drain_microtasks();
+                self.drain_microtasks_reclaiming();
             }
             if !crate::interrupt::requested() {
                 self.maybe_collect_garbage();
@@ -2114,6 +2185,9 @@ impl JsRuntime {
                 if self.checkpoint_pending || crate::interrupt::requested() {
                     return true;
                 }
+                if self.allocs_since_gc >= 65_536 {
+                    self.maybe_collect_garbage();
+                }
             }};
         }
         dispatch!(crate::web_apis::drain_completed_frame_loads(self));
@@ -2126,6 +2200,9 @@ impl JsRuntime {
             if self.checkpoint_pending || crate::interrupt::requested() {
                 return true;
             }
+            if self.allocs_since_gc >= 65_536 {
+                self.maybe_collect_garbage();
+            }
         }
         dispatch!(crate::fullscreen::tick(self));
         dispatch!(crate::media_query::tick(self));
@@ -2133,7 +2210,7 @@ impl JsRuntime {
         dispatch!(crate::requests::drain(self));
         dispatch!(self.tick_modules());
 
-        self.drain_microtasks();
+        self.drain_microtasks_reclaiming();
         if self.checkpoint_pending || crate::interrupt::requested() {
             return true;
         }
@@ -2222,10 +2299,23 @@ impl JsRuntime {
 
     pub fn drain_microtasks(&mut self) {
         let limit = self.task_budget();
-        self.checkpoint(limit);
+        self.checkpoint_inner(limit, false);
     }
 
+    /// Drains pending microtasks at a verified top-level boundary where no
+    /// caller holds unrooted `ObjId`s on the Rust stack, allowing bounded
+    /// mark-and-sweep GC between microtask jobs when allocations surge.
+    pub(crate) fn drain_microtasks_reclaiming(&mut self) {
+        let limit = self.task_budget();
+        self.checkpoint_inner(limit, true);
+    }
+
+    #[cfg(test)]
     fn checkpoint(&mut self, limit: usize) {
+        self.checkpoint_inner(limit, false);
+    }
+
+    fn checkpoint_inner(&mut self, limit: usize, allow_gc: bool) {
         // A new job must not inherit an exhausted counter. Bound the total
         // work between checkpoints too, without popping an unstarted job.
         if self.call_depth != 0 || self.draining {
@@ -2266,6 +2356,9 @@ impl JsRuntime {
                 }
             }
             remaining = remaining.saturating_sub(limit.saturating_sub(self.step_budget));
+            if allow_gc && self.call_depth == 0 && self.allocs_since_gc >= 16_384 {
+                self.maybe_collect_garbage();
+            }
         }
         self.step_budget = outer;
         self.draining = false;
@@ -2274,24 +2367,26 @@ impl JsRuntime {
         self.checkpoint_pending = !self.microtasks.is_empty();
         if !self.checkpoint_pending {
             self.indexed.deactivate();
+            self.kept_objects.clear();
+            Self::shrink_arena(&mut self.kept_objects, 64);
         }
     }
 
     pub fn create_promise(&mut self, state: PromiseState) -> ObjId {
         self.alloc_obj(
             Some(self.promise_proto),
-            ObjectKind::Promise {
+            ObjectKind::Promise(Box::new(PromiseData {
                 state,
                 reactions: Vec::new(),
-            },
+            })),
         )
     }
 
     pub(crate) fn attach_reaction(&mut self, pid: ObjId, on_ful: Option<ObjId>, on_rej: Option<ObjId>, target: ReactionTarget) {
-        if let ObjectKind::Promise { state, reactions } = &mut self.heap[pid.0].kind {
-            match state.clone() {
+        if let ObjectKind::Promise(promise) = &mut self.heap[pid.0].kind {
+            match promise.state.clone() {
                 PromiseState::Pending => {
-                    reactions.push(PromiseReaction {
+                    promise.reactions.push(PromiseReaction {
                         on_fulfilled: on_ful,
                         on_rejected: on_rej,
                         target,
@@ -2318,7 +2413,7 @@ impl JsRuntime {
     }
 
     pub fn settle_promise(&mut self, promise_id: ObjId, val: JsVal, reject: bool) {
-        if !matches!(self.heap[promise_id.0].kind, ObjectKind::Promise { state: PromiseState::Pending, .. }) {
+        if !matches!(&self.heap[promise_id.0].kind, ObjectKind::Promise(p) if matches!(p.state, PromiseState::Pending)) {
             return;
         }
         if !reject && let JsVal::Object(inner) = val {
@@ -2330,18 +2425,18 @@ impl JsRuntime {
             if self.assimilate_thenable(promise_id, inner) { return; }
         }
 
-        let reactions = if let ObjectKind::Promise { state, reactions } =
+        let reactions = if let ObjectKind::Promise(promise) =
             &mut self.heap[promise_id.0].kind
         {
-            if !matches!(state, PromiseState::Pending) {
+            if !matches!(promise.state, PromiseState::Pending) {
                 return;
             }
-            *state = if reject {
+            promise.state = if reject {
                 PromiseState::Rejected(val.clone())
             } else {
                 PromiseState::Fulfilled(val.clone())
             };
-            std::mem::take(reactions)
+            std::mem::take(&mut promise.reactions)
         } else {
             return;
         };
@@ -3122,12 +3217,7 @@ impl JsRuntime {
         let has_prototype = !ast.is_arrow && (ast.is_generator || !ast.is_async && !ast.is_method);
         let fn_id = self.alloc_obj(
             Some(coroutine::generator::function_proto(self,&ast)),
-            ObjectKind::Function(JsFunction::User {
-                ast,
-                closure,
-                lexical_this,
-                home,
-            }),
+            ObjectKind::Function(JsFunction::user(ast, closure, lexical_this, home)),
         );
         if has_prototype {
             self.heap[fn_id.0].reserve_prototype();
@@ -3296,7 +3386,7 @@ impl JsRuntime {
                     if matches!(o.kind, ObjectKind::Array(_)) {
                         if key == "length" {
                             if let ObjectKind::Array(items) = &o.kind {
-                                return Ok(JsVal::Number(items.len().max(o.sparse_len as usize) as f64));
+                                return Ok(JsVal::Number(items.len().max(o.sparse_len() as usize) as f64));
                             }
                         }
                         if !o.props.contains_key(key) && o.proto == Some(self.array_proto) {
@@ -3528,12 +3618,12 @@ impl JsRuntime {
                 match &self.heap[obj_id.0].kind {
                     ObjectKind::Array(items) => {
                         if key == "length" {
-                            return Ok(JsVal::Number(items.len().max(self.heap[obj_id.0].sparse_len as usize) as f64));
+                            return Ok(JsVal::Number(items.len().max(self.heap[obj_id.0].sparse_len() as usize) as f64));
                         }
                         if let Some(idx) = array::index(key)
                             && !self.heap[obj_id.0].props.contains_key(key)
                             && let Some(value) = items.get(idx)
-                            && self.heap[obj_id.0].array_holes.binary_search(&idx).is_err()
+                            && self.heap[obj_id.0].array_holes().binary_search(&idx).is_err()
                         {
                             return Ok(value.clone());
                         }
@@ -3562,8 +3652,8 @@ impl JsRuntime {
                             return Ok(v);
                         }
                     }
-                    ObjectKind::Attribute(owner, name, value) => {
-                        let (node, name, value) = (*owner, name.clone(), value.clone());
+                    ObjectKind::Attribute(attr) => {
+                        let (node, name, value) = (attr.0, attr.1.clone(), attr.2.clone());
                         if let Some(v) = crate::attributes::get_attr(self, node, &name, value, key) {
                             return Ok(v);
                         }
@@ -3824,12 +3914,13 @@ impl JsRuntime {
             ObjectKind::NodeCollection(c) if key == "value" => {
                 if c.set_value(self, &val) { return Ok(()); }
             }
-            ObjectKind::Attribute(owner, name, _) if matches!(key, "value" | "nodeValue" | "textContent") => {
+            ObjectKind::Attribute(attr) if matches!(key, "value" | "nodeValue" | "textContent") => {
+                let (owner, name, _) = *attr;
                 let value = if let Some(node)=owner {
                     crate::trusted::attribute(self,node,&name,&val)?
                 }else{self.checked_text(&val)?.to_string()};
                 // A default policy or string conversion may detach or move the attribute.
-                if !matches!(&self.heap[obj_id.0].kind,ObjectKind::Attribute(now,_,_) if *now==owner){
+                if !matches!(&self.heap[obj_id.0].kind,ObjectKind::Attribute(now) if now.0==owner){
                     return Err(self.throw_str("TypeError: attribute owner changed"));
                 }
                 if let Some(node) = owner {
@@ -3837,7 +3928,7 @@ impl JsRuntime {
                     self.reset_canvas_buffers();
                     self.dom_mutated = true;
                 }
-                self.heap[obj_id.0].kind = ObjectKind::Attribute(owner, name, value);
+                self.heap[obj_id.0].kind = ObjectKind::Attribute(Box::new((owner, name, value)));
                 return Ok(());
             }
             ObjectKind::DomNode(nid) => {
@@ -4017,20 +4108,20 @@ impl JsRuntime {
         let dispatch = match &self.heap[fn_obj.0].kind {
             ObjectKind::Function(JsFunction::Forward(mode)) => DispatchFn::Forward(*mode),
             ObjectKind::Function(JsFunction::Native { func, name }) => DispatchFn::Native { name, func: *func },
-            ObjectKind::Function(JsFunction::Bound { target, bound_this, bound_args }) => DispatchFn::Bound {
-                target: *target,
-                bound_this: bound_this.clone(),
-                bound_args: bound_args.clone(),
+            ObjectKind::Function(JsFunction::Bound(b)) => DispatchFn::Bound {
+                target: b.target,
+                bound_this: b.bound_this.clone(),
+                bound_args: b.bound_args.clone(),
             },
-            ObjectKind::Function(JsFunction::WasmExport { instance, index, .. }) => DispatchFn::Wasm {
-                instance: *instance,
-                index: *index,
+            ObjectKind::Function(JsFunction::WasmExport(w)) => DispatchFn::Wasm {
+                instance: w.instance,
+                index: w.index,
             },
-            ObjectKind::Function(JsFunction::User { ast, closure, lexical_this, home }) => DispatchFn::User {
+            ObjectKind::Function(JsFunction::User { ast, closure, extra }) => DispatchFn::User {
                 ast: Arc::clone(ast),
                 closure: *closure,
-                lexical_this: lexical_this.clone(),
-                home: *home,
+                lexical_this: extra.as_ref().and_then(|e| e.lexical_this.clone()),
+                home: extra.as_ref().and_then(|e| e.home),
             },
             _ => return Err(self.throw_str("TypeError: Value is not a function")),
         };
@@ -4170,9 +4261,9 @@ impl JsRuntime {
                 let is_strict = ast.strict;
                 let effective_this = if derived {
                     let receiver=if let JsVal::Object(o)=this_val {Some(o)}else{None};
-                    JsVal::Object(self.alloc_obj(None,ObjectKind::DerivedThis{
+                    JsVal::Object(self.alloc_obj(None,ObjectKind::DerivedThis(Box::new(DerivedThisData{
                         owner:fn_obj,target:new_target.unwrap(),receiver,instance:None
-                    }))
+                    }))))
                 } else if let Some(lt) = lexical_this {
                     lt
                 } else if !is_strict && this_val.is_nullish() {
@@ -4616,7 +4707,7 @@ impl JsRuntime {
                         let o = &self.heap[id.0];
                         match &o.kind {
                             ObjectKind::Array(items) => {
-                                items.len().max(o.sparse_len as usize) as f64
+                                items.len().max(o.sparse_len() as usize) as f64
                             }
                             ObjectKind::NodeCollection(c) if o.props.is_empty() => {
                                 // Read on each iteration: HTMLCollection is live.
@@ -5256,7 +5347,7 @@ impl JsRuntime {
             }
         }
         let arr_id = self.alloc_array(out);
-        self.heap[arr_id.0].array_holes = holes;
+        self.heap[arr_id.0].set_array_holes(holes);
         Ok(JsVal::Object(arr_id))
     }
 
@@ -6197,9 +6288,9 @@ impl JsRuntime {
                 let v = self.eval_expr(inner, env, this_val)?;
                 self.drain_microtasks();
                 if let JsVal::Object(pid) = &v
-                    && let ObjectKind::Promise { state, .. } = &self.heap[pid.0].kind
+                    && let ObjectKind::Promise(promise) = &self.heap[pid.0].kind
                 {
-                    return match state.clone() {
+                    return match promise.state.clone() {
                         PromiseState::Fulfilled(res) => Ok(res),
                         PromiseState::Rejected(err) => Err(err),
                         PromiseState::Pending => Ok(JsVal::Undefined),
@@ -6958,11 +7049,7 @@ impl JsRuntime {
             let proto = rt.object_prototype(fn_id)?;
             let bid = rt.alloc_obj(
                 proto,
-                ObjectKind::Function(JsFunction::Bound {
-                    target: fn_id,
-                    bound_this,
-                    bound_args,
-                }),
+                ObjectKind::Function(JsFunction::bound(fn_id, bound_this, bound_args)),
             );
             rt.bind_metadata(bid,fn_id,args.len().saturating_sub(1))?;
             Ok(JsVal::Object(bid))
@@ -7148,7 +7235,7 @@ impl JsRuntime {
                     ObjectKind::Storage { .. } => "Storage",
                     ObjectKind::Function(_) => "Function",
                     ObjectKind::Regex{..} => "RegExp",
-                    ObjectKind::Error { .. } => "Error",
+                    ObjectKind::Error(_) => "Error",
                     ObjectKind::Body(b) => b.name(),
                     ObjectKind::Blob(b) => b.kind(),
                     ObjectKind::WebUrl(_) => "URL",

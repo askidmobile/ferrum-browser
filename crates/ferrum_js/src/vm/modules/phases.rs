@@ -259,14 +259,11 @@ impl JsRuntime {
             return Ok(false);
         };
         match &self.heap[p.0].kind {
-            ObjectKind::Promise {
-                state: PromiseState::Rejected(e),
-                ..
-            } => Err(e.clone()),
-            ObjectKind::Promise {
-                state: PromiseState::Fulfilled(_),
-                ..
-            } => Ok(true),
+            ObjectKind::Promise(pr) => match &pr.state {
+                PromiseState::Rejected(e) => Err(e.clone()),
+                PromiseState::Fulfilled(_) => Ok(true),
+                PromiseState::Pending => Ok(false),
+            },
             _ => Ok(false),
         }
     }

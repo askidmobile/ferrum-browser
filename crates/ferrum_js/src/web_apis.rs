@@ -5166,9 +5166,9 @@ pub fn set_canvas2d_prop(rt: &mut JsRuntime, nid: NodeId, key: &str, val: &JsVal
     match key {
         "fillStyle" | "strokeStyle" => {
             let paint = if let JsVal::Object(oid) = val
-                && let ObjectKind::CanvasGradient(grad) = rt.heap[oid.0].kind.clone()
+                && let ObjectKind::CanvasGradient(grad) = &rt.heap[oid.0].kind
             {
-                grad
+                (**grad).clone()
             } else {
                 let s = rt.val_to_string(val);
                 let c = parse_color(&s, CssColor::BLACK).unwrap_or(CssColor::BLACK);
@@ -5582,7 +5582,7 @@ fn install_canvas2d_prototype(rt: &mut JsRuntime) {
 }
 
 fn create_gradient_obj(rt: &mut JsRuntime, grad: PaintStyle) -> JsVal {
-    let gid = rt.alloc_obj(Some(rt.object_proto), ObjectKind::CanvasGradient(grad));
+    let gid = rt.alloc_obj(Some(rt.object_proto), ObjectKind::CanvasGradient(Box::new(grad)));
     rt.set_native_method(gid, "addColorStop", |rt, this, a| {
         let offset = (f_arg(a, 0)).clamp(0.0, 1.0);
         let col_str = a.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
@@ -5592,7 +5592,7 @@ fn create_gradient_obj(rt: &mut JsRuntime, grad: PaintStyle) -> JsVal {
         if let JsVal::Object(oid) = this
             && let ObjectKind::CanvasGradient(g) = &mut rt.heap[oid.0].kind
         {
-            match g {
+            match &mut **g {
                 PaintStyle::LinearGradient { stops, .. }
                 | PaintStyle::RadialGradient { stops, .. } => {
                     stops.push((offset, col));

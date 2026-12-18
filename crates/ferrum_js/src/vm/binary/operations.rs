@@ -55,7 +55,7 @@ fn subarray(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     let len = rt.view_bytes(&view).unwrap_or(0) / kind.bytes_per_element();
     let r = bounds(rt, args, len)?;
     let offset = view.byte_offset + r.start * kind.bytes_per_element();
-    let buffer = rt.alloc_obj(None, ObjectKind::ArrayBuffer(view.buffer));
+    let buffer = rt.alloc_obj(None, ObjectKind::ArrayBuffer(view.buffer.clone()));
     let track = view.byte_length.is_none() && matches!(args.get(1), None | Some(JsVal::Undefined));
     let a = [
         JsVal::Object(buffer),

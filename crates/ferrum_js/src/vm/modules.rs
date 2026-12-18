@@ -697,11 +697,7 @@ impl JsRuntime {
         let target = self.alloc_native_fn("import", dynamic_import);
         let f = self.alloc_obj(
             Some(self.function_proto),
-            ObjectKind::Function(JsFunction::Bound {
-                target,
-                bound_this: base.clone(),
-                bound_args: Vec::new(),
-            }),
+            ObjectKind::Function(JsFunction::bound(target, base.clone(), Vec::new())),
         );
         let meta = self.alloc_obj(None, ObjectKind::Ordinary);
         self.set_prop_raw(meta, "url", JsVal::str(url.to_string()));
@@ -713,11 +709,7 @@ impl JsRuntime {
             let handler = self.alloc_native_fn(name, handler);
             let wrapper = self.alloc_obj(
                 Some(self.function_proto),
-                ObjectKind::Function(JsFunction::Bound {
-                    target: handler,
-                    bound_this: base.clone(),
-                    bound_args: Vec::new(),
-                }),
+                ObjectKind::Function(JsFunction::bound(handler, base.clone(), Vec::new())),
             );
             self.set_prop_raw(f, name, JsVal::Object(wrapper));
         }
@@ -778,7 +770,10 @@ impl JsRuntime {
                 );
             }
         }
-        self.drain_microtasks();
+        self.drain_microtasks_reclaiming();
+        if self.allocs_since_gc >= 65_536 {
+            self.maybe_collect_garbage();
+        }
         true
     }
     pub fn module_is_deferred(&self, nid: NodeId) -> bool {

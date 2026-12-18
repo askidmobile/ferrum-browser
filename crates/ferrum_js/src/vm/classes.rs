@@ -349,9 +349,9 @@ impl JsRuntime {
     }
     pub(super) fn super_base(&mut self, binding: &JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Object(id) = binding
-            && let ObjectKind::DerivedThis { owner, .. } = self.heap[id.0].kind
+            && let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind
         {
-            return Ok(self.heap[owner.0].proto.map_or(JsVal::Null, JsVal::Object));
+            return Ok(self.heap[d.owner.0].proto.map_or(JsVal::Null, JsVal::Object));
         }
         Err(self.throw_str("ReferenceError: super outside derived constructor"))
     }
@@ -443,11 +443,12 @@ impl JsRuntime {
         };
         if let ObjectKind::Function(JsFunction::User {
             closure,
-            home: Some(home),
+            extra: Some(extra),
             ..
         }) = &self.heap[owner.0].kind
+            && let Some(home) = extra.home
         {
-            let (scope, home) = (*closure, *home);
+            let scope = *closure;
             self.initialize_elements(&plan, scope, home, *id)?;
         }
         Ok(())
@@ -727,9 +728,9 @@ impl JsRuntime {
 
     pub(super) fn resolve_this(&mut self, value: &JsVal) -> Result<JsVal, JsVal> {
         if let JsVal::Object(id) = value
-            && let ObjectKind::DerivedThis { instance, .. } = self.heap[id.0].kind
+            && let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind
         {
-            return instance.map(JsVal::Object).ok_or_else(|| {
+            return d.instance.map(JsVal::Object).ok_or_else(|| {
                 self.throw_str("ReferenceError: must call super() before accessing this")
             });
         }
@@ -745,15 +746,10 @@ impl JsRuntime {
         let JsVal::Object(id) = binding else {
             return Err(self.throw_str("ReferenceError: super outside derived constructor"));
         };
-        let ObjectKind::DerivedThis {
-            owner,
-            target,
-            receiver,
-            ..
-        } = self.heap[id.0].kind
-        else {
+        let ObjectKind::DerivedThis(d) = &self.heap[id.0].kind else {
             return Err(self.throw_str("ReferenceError: super outside derived constructor"));
         };
+        let (owner, target, receiver) = (d.owner, d.target, d.receiver);
         if !self.is_constructor(base) {
             return Err(self.throw_str("TypeError: parent is not a constructor"));
         }
@@ -772,14 +768,11 @@ impl JsRuntime {
             };
             inst
         };
-        if let ObjectKind::DerivedThis {
-            instance: prior, ..
-        } = &mut self.heap[id.0].kind
-        {
-            if prior.is_some() {
+        if let ObjectKind::DerivedThis(d) = &mut self.heap[id.0].kind {
+            if d.instance.is_some() {
                 return Err(self.throw_str("ReferenceError: super() already called"));
             }
-            *prior = Some(instance);
+            d.instance = Some(instance);
         }
         let value = JsVal::Object(instance);
         self.initialize_instance(owner, &value)?;

@@ -30,13 +30,20 @@ pub(crate) fn index(key: &str) -> Option<usize> {
 pub(crate) fn delete(rt: &mut JsRuntime, id: ObjId, key: &str) -> bool {
     let Some(i) = index(key) else { return false };
     let target = &mut rt.heap[id.0];
-    let ObjectKind::Array(items) = &mut target.kind else {
+    let cleared = if let ObjectKind::Array(items) = &mut target.kind {
+        if let Some(slot) = items.get_mut(i) {
+            *slot = JsVal::Undefined;
+            true
+        } else {
+            false
+        }
+    } else {
         return false;
     };
-    if let Some(slot) = items.get_mut(i) {
-        *slot = JsVal::Undefined;
-        if let Err(at) = target.array_holes.binary_search(&i) {
-            target.array_holes.insert(at, i);
+    if cleared {
+        let holes = target.array_holes_mut();
+        if let Err(at) = holes.binary_search(&i) {
+            holes.insert(at, i);
         }
     }
     true
@@ -137,12 +144,11 @@ fn fill(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
         && let o = &mut rt.heap[id.0]
         && o.extensible
         && o.props.is_empty()
+        && !o.has_holes()
         && let ObjectKind::Array(items) = &mut o.kind
         && end <= items.len()
-        && o.array_holes.is_empty()
     {
         items[start..end].fill(val);
-        o.array_holes.retain(|h| !(start..end).contains(h));
     } else {
         for i in start..end {
             rt.check_budget()?;
@@ -197,7 +203,7 @@ pub(super) fn to_length(rt: &mut JsRuntime, target: &JsVal) -> Result<usize, JsV
         && let ObjectKind::Array(items) = &o.kind
         && o.props.is_empty()
     {
-        return Ok(items.len().max(o.sparse_len as usize));
+        return Ok(items.len().max(o.sparse_len() as usize));
     }
     let value = rt.get_prop(target, "length")?;
     Ok(rt
@@ -213,7 +219,7 @@ fn element(rt: &mut JsRuntime, target: &JsVal, i: usize) -> Result<Option<JsVal>
     if let ObjectKind::Array(items) = &rt.heap[id.0].kind
         && rt.heap[id.0].props.is_empty()
     {
-        if i < items.len() && rt.heap[id.0].array_holes.binary_search(&i).is_err() {
+        if i < items.len() && rt.heap[id.0].array_holes().binary_search(&i).is_err() {
             return Ok(Some(items[i].clone()));
         }
     }
@@ -245,7 +251,7 @@ fn resize(rt: &mut JsRuntime, target: &JsVal, n: usize) -> Result<(), JsVal> {
 }
 fn sparse(rt: &mut JsRuntime, items: Vec<JsVal>, holes: Vec<usize>) -> JsVal {
     let id = rt.alloc_array(items);
-    rt.heap[id.0].array_holes = holes;
+    rt.heap[id.0].set_array_holes(holes);
     JsVal::Object(id)
 }
 fn slice(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResult {
@@ -324,7 +330,7 @@ fn move_items(
         && o.extensible
         && !o.length_readonly
         && o.props.is_empty()
-        && o.array_holes.is_empty()
+        && !o.has_holes()
         && add <= count
         && let ObjectKind::Array(a) = &mut o.kind
         && a.len() == n
@@ -386,15 +392,11 @@ fn reverse(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ValueResult {
         && let o = &mut rt.heap[id.0]
         && o.extensible
         && o.props.is_empty()
+        && !o.has_holes()
         && let ObjectKind::Array(a) = &mut o.kind
         && a.len() == n
-        && o.array_holes.is_empty()
     {
         a.reverse();
-        o.array_holes.reverse();
-        for i in &mut o.array_holes {
-            *i = n - 1 - *i;
-        }
     } else {
         for i in 0..n / 2 {
             rt.check_budget()?;
@@ -498,7 +500,7 @@ fn plain_search(rt: &JsRuntime, target: &JsVal, end: usize) -> Option<ObjId> {
     if end > items.len() || obj.props.iter().any(|(k, _)| index(k).is_some()) {
         return None;
     }
-    if obj.array_holes.is_empty() {
+    if !obj.has_holes() {
         return Some(id);
     }
     let mut parent = obj.proto;
@@ -554,7 +556,7 @@ fn search(
     if start < end
         && let Some(id) = plain_search(rt, &this, end)
     {
-        let holes = &rt.heap[id.0].array_holes;
+        let holes = rt.heap[id.0].array_holes();
         let mut cursor = holes.partition_point(|&k| k < if last { end } else { start });
         for offset in start..end {
             if offset & 255 == 0 {
@@ -565,14 +567,15 @@ fn search(
             let ObjectKind::Array(items) = &obj.kind else {
                 unreachable!()
             };
+            let holes = obj.array_holes();
             let hole = if last {
-                if cursor > 0 && obj.array_holes[cursor - 1] == i {
+                if cursor > 0 && holes[cursor - 1] == i {
                     cursor -= 1;
                     true
                 } else {
                     false
                 }
-            } else if obj.array_holes.get(cursor) == Some(&i) {
+            } else if holes.get(cursor) == Some(&i) {
                 cursor += 1;
                 true
             } else {

@@ -381,7 +381,7 @@ fn complete(rt: &mut JsRuntime, id: u64, result: Response, timed_out: bool, reas
             }
         }
     }
-    rt.drain_microtasks();
+    rt.drain_microtasks_reclaiming();
 }
 pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
     if !rt.requests.busy() {
@@ -399,11 +399,13 @@ pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
             let timeout = p
                 .deadline
                 .is_some_and(|d| d <= p.done.get().copied().unwrap_or(now));
-            (timeout || p.signal.is_some() || p.incoming.is_some())
-                .then_some((id, p.signal, timeout))
+            (timeout || p.signal.is_some() || p.incoming.is_some()).then_some((id, timeout))
         })
         .collect();
-    for (id, signal, timeout) in check {
+    for (id, timeout) in check {
+        let Some(signal) = rt.requests.pending.get(&id).map(|p| p.signal) else {
+            continue;
+        };
         let reason = signal.and_then(|s| aborted(rt, s));
         if timeout || reason.is_some() {
             rt.requests.queue.retain(|j| j.id != id);

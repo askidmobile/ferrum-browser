@@ -141,11 +141,7 @@ fn wrap(
     wrap_view(
         rt,
         kind,
-        BufferView {
-            buffer,
-            byte_offset,
-            byte_length: Some(len * kind.bytes_per_element()),
-        },
+        BufferView::new(buffer, byte_offset, Some(len * kind.bytes_per_element())),
     )
 }
 fn array_buffer_view(
@@ -188,11 +184,7 @@ fn array_buffer_view(
         None if available.is_multiple_of(width) => Some(available),
         None => return Err(rt.throw_str("RangeError: misaligned byteLength")),
     };
-    Ok(BufferView {
-        buffer,
-        byte_offset,
-        byte_length,
-    })
+    Ok(BufferView::new(buffer, byte_offset, byte_length))
 }
 
 #[inline]
@@ -618,7 +610,7 @@ impl JsRuntime {
             Ok(JsVal::Number(dimensions(rt, &t)?.0 as f64))
         });
         self.native_getter(tap, "buffer", "get buffer", |rt, t, _| {
-            let buffer = descriptor(rt, &t)?.1.buffer;
+            let buffer = descriptor(rt, &t)?.1.buffer.clone();
             Ok(JsVal::Object(
                 rt.alloc_obj(None, ObjectKind::ArrayBuffer(buffer)),
             ))
@@ -702,7 +694,7 @@ impl JsRuntime {
         self.native_getter(dvp, "buffer", "get buffer", |rt, t, _| {
             let view = data_descriptor(rt, &t)?;
             Ok(JsVal::Object(
-                rt.alloc_obj(None, ObjectKind::ArrayBuffer(view.buffer)),
+                rt.alloc_obj(None, ObjectKind::ArrayBuffer(view.buffer.clone())),
             ))
         });
         macro_rules! methods{

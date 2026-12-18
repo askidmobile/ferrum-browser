@@ -190,7 +190,7 @@ impl Encoder {
             }
             ObjectKind::Ordinary => Node::Record(self.fields(rt, id)?),
             ObjectKind::Array(_) => Node::Array(
-                count.max(rt.heap[id.0].sparse_len as usize),
+                count.max(rt.heap[id.0].sparse_len() as usize),
                 self.fields(rt, id)?,
             ),
             ObjectKind::Map(m) => {
@@ -211,19 +211,18 @@ impl Encoder {
                 self.account(rt, rx.source.len() + rx.flags.len())?;
                 Node::Regex(rx.source.clone(), rx.flags.clone())
             }
-            ObjectKind::Error {
-                dom: Some(details), ..
-            } => {
-                self.account(rt, details.name.len() + details.message.len())?;
-                Node::DomError(Box::new((*details).clone()))
-            }
-            ObjectKind::Error { .. } => {
-                let name = rt.get_prop(&JsVal::Object(id), "name")?;
-                let msg = rt.get_prop(&JsVal::Object(id), "message")?;
-                let msg = rt.val_to_string(&msg);
-                let name = rt.val_to_string(&name);
-                self.account(rt, name.len() + msg.len())?;
-                Node::Error(name, msg)
+            ObjectKind::Error(err) => {
+                if let Some(details) = &err.dom {
+                    self.account(rt, details.name.len() + details.message.len())?;
+                    Node::DomError(Box::new((**details).clone()))
+                } else {
+                    let name = rt.get_prop(&JsVal::Object(id), "name")?;
+                    let msg = rt.get_prop(&JsVal::Object(id), "message")?;
+                    let msg = rt.val_to_string(&msg);
+                    let name = rt.val_to_string(&name);
+                    self.account(rt, name.len() + msg.len())?;
+                    Node::Error(name, msg)
+                }
             }
             ObjectKind::Geometry(g) => Node::Geometry(g),
             ObjectKind::DomQuad => {
@@ -383,7 +382,7 @@ impl Snapshot {
                     let prefix = (*len).min(fields.len());
                     let id = rt.alloc_array(vec![JsVal::Undefined; prefix]);
                     if *len > prefix {
-                        rt.heap[id.0].sparse_len = *len as u32
+                        rt.heap[id.0].set_sparse_len(*len as u32)
                     }
                     id
                 }
@@ -422,21 +421,13 @@ impl Snapshot {
                     ),
                     ObjectKind::TypedArray {
                         kind: *kind,
-                        view: BufferView {
-                            buffer: buffers[*i].clone(),
-                            byte_offset: *off,
-                            byte_length: *len,
-                        },
+                        view: BufferView::new(buffers[*i].clone(), *off, *len),
                     },
                 ),
                 Node::View(i, off, len) => rt.alloc_obj(
                     Some(rt.dataview_proto),
                     ObjectKind::DataView {
-                        view: BufferView {
-                            buffer: buffers[*i].clone(),
-                            byte_offset: *off,
-                            byte_length: *len,
-                        },
+                        view: BufferView::new(buffers[*i].clone(), *off, *len),
                     },
                 ),
                 Node::Boxed(v) => rt.box_primitive(v.decode(&[])),
@@ -478,8 +469,12 @@ impl Snapshot {
                             && let Some(i) =
                                 crate::vm::array::index(key).filter(|&i| i < items.len())
                         {
-                            obj.array_holes.extend(next..i);
-                            items[i] = value;
+                            if next < i {
+                                obj.array_holes_mut().extend(next..i);
+                            }
+                            if let ObjectKind::Array(items) = &mut obj.kind {
+                                items[i] = value;
+                            }
                             next = i + 1;
                         } else {
                             rt.set_prop_raw(id, key, value);
@@ -487,7 +482,9 @@ impl Snapshot {
                     }
                     if let ObjectKind::Array(a) = &rt.heap[id.0].kind {
                         let prefix = a.len();
-                        rt.heap[id.0].array_holes.extend(next..prefix)
+                        if next < prefix {
+                            rt.heap[id.0].array_holes_mut().extend(next..prefix);
+                        }
                     }
                 }
                 Node::Map(entries) => {

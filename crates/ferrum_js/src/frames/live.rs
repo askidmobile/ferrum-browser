@@ -672,11 +672,11 @@ pub(super) fn window_get(
     rt.heap[target.0].constructible = false;
     let bound = rt.alloc_obj(
         Some(rt.function_proto),
-        ObjectKind::Function(JsFunction::Bound {
+        ObjectKind::Function(JsFunction::bound(
             target,
-            bound_this: JsVal::Number(sub.0 as f64),
-            bound_args: vec![JsVal::Number(f64::from(*ticket))],
-        }),
+            JsVal::Number(sub.0 as f64),
+            vec![JsVal::Number(f64::from(*ticket))],
+        )),
     );
     rt.heap[bound.0].constructible = false;
     rt.frames.mirrors.get_mut(&sub)?.methods.insert(*ticket, (bound, ticket));

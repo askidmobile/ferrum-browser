@@ -102,7 +102,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         let decoder = TextDecoder::new(encoding, fatal, ignore);
         let obj = rt.alloc_obj(
             Some(rt.dom_interfaces["TextDecoder"]),
-            ObjectKind::TextDecoder(decoder),
+            ObjectKind::TextDecoder(Box::new(decoder)),
         );
         rt.set_prop_raw(obj, "encoding", JsVal::str(encoding.name()));
         rt.set_prop_raw(obj, "fatal", JsVal::Bool(fatal));
