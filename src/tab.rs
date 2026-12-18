@@ -77,6 +77,141 @@ enum ReadyScript {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreloadAs {
+    Style,
+    Script,
+    Image,
+    Font,
+    Fetch,
+}
+
+impl PreloadAs {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "style" => Some(Self::Style),
+            "script" => Some(Self::Script),
+            "image" => Some(Self::Image),
+            "font" => Some(Self::Font),
+            "fetch" => Some(Self::Fetch),
+            _ => None,
+        }
+    }
+
+    fn resource_kind(self) -> ferrum_net::ResourceKind {
+        match self {
+            Self::Style => ferrum_net::ResourceKind::Style,
+            Self::Script => ferrum_net::ResourceKind::Script,
+            Self::Image => ferrum_net::ResourceKind::Image,
+            Self::Font => ferrum_net::ResourceKind::Font,
+            Self::Fetch => ferrum_net::ResourceKind::Fetch,
+        }
+    }
+
+    fn requires_cors(self) -> bool {
+        matches!(self, Self::Font | Self::Fetch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreloadCredentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+impl From<ferrum_net::Credentials> for PreloadCredentials {
+    fn from(c: ferrum_net::Credentials) -> Self {
+        match c {
+            ferrum_net::Credentials::Omit => Self::Omit,
+            ferrum_net::Credentials::SameOrigin => Self::SameOrigin,
+            ferrum_net::Credentials::Include => Self::Include,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreloadCors {
+    NoCors,
+    Cors(PreloadCredentials),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreloadCspAuth {
+    nonce: Option<String>,
+    /// For scripts under CSP, `parser_inserted` (`'strict-dynamic'`) and
+    /// `integrity` (hash-source allowlist) affect per-hop authorization.
+    script_auth: Option<(bool, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreloadKey {
+    url: String,
+    as_kind: PreloadAs,
+    cors: PreloadCors,
+    /// Present when the document has CSP so a preload authorized by a nonce,
+    /// hash, or parser-inserted status cannot be reused across redirects by a
+    /// consumer lacking equivalent authorization.
+    csp_auth: Option<PreloadCspAuth>,
+    /// A no-CORS request carrying `integrity` rejects cross-origin redirect
+    /// hops in `ResourcePolicy::check`, so it must not share a no-integrity
+    /// preload.
+    no_cors_sri: bool,
+}
+
+impl PreloadKey {
+    fn from_request(
+        url: String,
+        as_kind: PreloadAs,
+        req: &HttpRequest,
+        is_webfont: bool,
+        has_csp: bool,
+    ) -> Self {
+        let cors = if is_webfont {
+            // `HttpClient::fetch_font` always sends CORS with `Credentials::SameOrigin`.
+            PreloadCors::Cors(PreloadCredentials::SameOrigin)
+        } else {
+            match req.resource.as_ref().and_then(|p| p.cors) {
+                Some(creds) => PreloadCors::Cors(creds.into()),
+                None => PreloadCors::NoCors,
+            }
+        };
+        let csp_auth = has_csp.then(|| {
+            let policy = req.resource.as_ref();
+            let nonce = policy.and_then(|p| p.nonce.clone());
+            let script_auth = (as_kind == PreloadAs::Script).then(|| {
+                (
+                    policy.is_none_or(|p| p.parser_inserted),
+                    req.integrity.clone(),
+                )
+            });
+            PreloadCspAuth { nonce, script_auth }
+        });
+        let no_cors_sri = matches!(cors, PreloadCors::NoCors) && !req.integrity.is_empty();
+        Self {
+            url,
+            as_kind,
+            cors,
+            csp_auth,
+            no_cors_sri,
+        }
+    }
+}
+
+struct PreloadedResource {
+    response: Option<HttpResponse>,
+    stylesheet: Option<Stylesheet>,
+    decoded_image: Option<ImageResource>,
+    decoded_font: Option<ferrum_render::TrueTypeFont>,
+    parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
+    ok: bool,
+}
+
+fn rel_has_token(rel: &str, token: &str) -> bool {
+    rel.split_ascii_whitespace()
+        .any(|v| v.eq_ignore_ascii_case(token))
+}
+
 enum NetResourceKind {
     MainDocument,
     ViewSourceDocument { original_url: String },
@@ -88,6 +223,10 @@ enum NetResourceKind {
     ExternalScript {
         order_id: Option<usize>,
         script_nid: NodeId,
+    },
+    Preload {
+        key: PreloadKey,
+        integrity: String,
     },
     Image { raw_src: String },
     SvgSprite,
@@ -106,6 +245,7 @@ struct NetWorkerMsg {
     font: Option<ferrum_render::TrueTypeFont>,
     stylesheet: Option<Stylesheet>,
     parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
+    from_preload: bool,
 }
 
 pub enum TabAction {
@@ -210,6 +350,10 @@ pub struct Tab {
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
+    /// Standalone `<link rel="preload">` requests in flight. Tracked separately
+    /// from `pending_requests` so speculative preloads do not delay `window.onload`
+    /// or `document.readyState === "complete"` (HTML spec).
+    pending_preload_requests: usize,
     pub net_logs: Vec<NetLogEntry>,
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
@@ -225,6 +369,12 @@ pub struct Tab {
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
+    preloaded_resources: HashMap<PreloadKey, PreloadedResource>,
+    in_flight_preloads: HashMap<PreloadKey, Vec<(NodeId, HttpRequest)>>,
+    preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
+    preload_links: HashMap<NodeId, PreloadKey>,
+    pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
+    last_link_scan_gen: u64,
     image_queue: images::ImageQueue,
     image_animations: images::ImageAnimations,
     window_load_fired: bool,
@@ -296,6 +446,8 @@ pub struct Tab {
     last_js_tick_at: Option<std::time::Instant>,
     last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
+    last_img_scan_len: usize,
+    net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Tab {
@@ -355,6 +507,7 @@ impl Tab {
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
             pending_requests: 0,
+            pending_preload_requests: 0,
             net_logs: Vec::new(),
             external_stylesheets: Vec::new(),
             stylesheets: Vec::new(),
@@ -369,6 +522,12 @@ impl Tab {
             fetched_bg_urls: HashSet::new(),
             fetched_css_urls: HashSet::new(),
             fetched_img_urls: HashSet::new(),
+            preloaded_resources: HashMap::new(),
+            in_flight_preloads: HashMap::new(),
+            preload_consumers: HashMap::new(),
+            preload_links: HashMap::new(),
+            pending_link_events: VecDeque::new(),
+            last_link_scan_gen: u64::MAX,
             image_queue: Default::default(),
             image_animations: Default::default(),
             window_load_fired: false,
@@ -434,6 +593,37 @@ impl Tab {
             last_js_tick_at: None,
             last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
+            last_img_scan_len: 0,
+            net_waker: None,
+        }
+    }
+
+    pub(super) fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.net_waker = Some(waker);
+    }
+
+    fn scan_eager_images(&mut self) {
+        let (new_imgs, has_changed) = {
+            let Some(js) = self.js.as_ref() else {
+                return;
+            };
+            let len = js.doc.nodes.len();
+            let start = self.last_img_scan_len.min(len);
+            let mut imgs = Vec::new();
+            for idx in start..len {
+                let nid = NodeId(idx);
+                let Some(el) = js.doc.as_element(nid) else {
+                    continue;
+                };
+                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
+                    imgs.push(nid);
+                }
+            }
+            self.last_img_scan_len = len;
+            (imgs, js.has_changed_images())
+        };
+        if !new_imgs.is_empty() || has_changed {
+            self.select_images(new_imgs);
         }
     }
 
@@ -574,6 +764,7 @@ impl Tab {
 
     pub fn is_loading(&self) -> bool {
         self.pending_requests > 0
+            || self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
                 rt.frames.waiting > 0
@@ -588,6 +779,8 @@ impl Tab {
 
     pub(super) fn has_fast_active_work(&self) -> bool {
         self.is_loading()
+            || self.pending_preload_requests > 0
+            || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
             || (self.page_visible
                 && (self.pointer.has_pending_retest() || self.wheel_retest_after.is_some()))
@@ -693,11 +886,13 @@ impl Tab {
         if let Some(w) = &mut self.worker {
             w.stop();
             self.pending_requests = 0;
+            self.pending_preload_requests = 0;
             self.needs_repaint = true;
             return;
         }
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
@@ -706,6 +901,9 @@ impl Tab {
         self.defer_scripts.clear();
         self.dynamic_ordered_scripts.clear();
         self.scripts_ready.clear();
+        self.in_flight_preloads.clear();
+        self.preload_consumers.clear();
+        self.pending_link_events.clear();
         self.stop_image_loading();
         let was_complete = self.window_load_fired;
         self.document_interactive = true;
@@ -877,6 +1075,7 @@ impl Tab {
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
@@ -900,6 +1099,12 @@ impl Tab {
         self.net_logs.clear();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
+        self.preloaded_resources.clear();
+        self.in_flight_preloads.clear();
+        self.preload_consumers.clear();
+        self.preload_links.clear();
+        self.pending_link_events.clear();
+        self.last_link_scan_gen = u64::MAX;
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -914,6 +1119,7 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
+        self.last_img_scan_len = 0;
         self.bump_paint_epoch();
         self.styles = Rc::default();
         self.images.clear();
@@ -1023,6 +1229,350 @@ impl Tab {
         generate_internal_page(&url.to_string(),url.opaque.as_deref().unwrap_or("home"),storage,&self.http,self.dark_mode)
     }
 
+    fn link_media_matches(&self, el: &ferrum_html::ElementData) -> bool {
+        let viewport = MediaViewport {
+            width: (self.viewport_w / self.zoom).max(120.0),
+            height: (self.viewport_h / self.zoom).max(120.0),
+            dark_mode: self.dark_mode,
+            reduced_motion: self.js.as_ref().map_or(self.reduced_motion, |js| js.reduced_motion),
+        };
+        el.get_attr("media").is_none_or(|v| {
+            v.trim().is_empty() || ferrum_css::parser::matches_media_query(v, viewport)
+        })
+    }
+
+    fn build_preload_request(
+        rt: &JsRuntime,
+        nid: NodeId,
+        url: Url,
+        as_kind: PreloadAs,
+        parser_inserted: bool,
+    ) -> HttpRequest {
+        let mut req = rt.element_request(nid, url, as_kind.resource_kind(), parser_inserted);
+        if as_kind.requires_cors()
+            && let Some(policy) = &mut req.resource
+            && policy.cors.is_none()
+        {
+            policy.cors = Some(ferrum_net::Credentials::SameOrigin);
+        }
+        req
+    }
+
+    fn enqueue_cached_net_msg(
+        &mut self,
+        req_method: String,
+        req_url: String,
+        kind: NetResourceKind,
+        result: Result<HttpResponse, String>,
+        decoded: Option<ImageResource>,
+        font: Option<ferrum_render::TrueTypeFont>,
+        stylesheet: Option<Stylesheet>,
+        parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
+    ) {
+        if matches!(kind, NetResourceKind::Preload { .. }) {
+            self.pending_preload_requests += 1;
+        } else {
+            self.pending_requests += 1;
+        }
+        let _ = self.tx.send(NetWorkerMsg {
+            generation: self.fetch_generation,
+            kind,
+            req_method,
+            req_url,
+            result,
+            decoded,
+            favicon: None,
+            font,
+            stylesheet,
+            parsed_script,
+            from_preload: true,
+        });
+        if let Some(waker) = &self.net_waker {
+            waker();
+        }
+    }
+
+    fn start_preload(&mut self, nid: NodeId, url: Url, as_kind: PreloadAs, req: HttpRequest) {
+        let key = PreloadKey::from_request(
+            url.to_string(),
+            as_kind,
+            &req,
+            false,
+            self.csp.is_some(),
+        );
+        self.preload_links.insert(nid, key.clone());
+        if let Some(policy) = &req.resource
+            && policy.check(&req).is_err()
+        {
+            self.pending_link_events
+                .push_back((nid, "error", Some(key)));
+            return;
+        }
+        if let Some(entry) = self.preloaded_resources.get(&key) {
+            let ok = entry.ok
+                && (req.integrity.is_empty()
+                    || entry
+                        .response
+                        .as_ref()
+                        .is_some_and(|r| ferrum_net::verify_integrity(&req.integrity, &r.body)));
+            self.pending_link_events
+                .push_back((nid, if ok { "load" } else { "error" }, Some(key)));
+            return;
+        }
+        if let Some(waiters) = self.in_flight_preloads.get_mut(&key) {
+            if let Some(existing) = waiters.iter_mut().find(|(id, _)| *id == nid) {
+                existing.1 = req;
+            } else {
+                waiters.push((nid, req));
+            }
+            return;
+        }
+        if self.preloaded_resources.len() + self.in_flight_preloads.len() >= 160 {
+            return;
+        }
+        let integrity = req.integrity.clone();
+        self.in_flight_preloads
+            .insert(key.clone(), vec![(nid, req.clone())]);
+        self.spawn_net_task(req, NetResourceKind::Preload { key, integrity });
+    }
+
+    fn try_fulfill_from_preload(
+        &mut self,
+        req: HttpRequest,
+        kind: NetResourceKind,
+    ) -> Result<(), (HttpRequest, NetResourceKind)> {
+        if req.no_cors || req.same_origin_only {
+            return Err((req, kind));
+        }
+        let (as_kind, is_webfont) = match &kind {
+            NetResourceKind::Stylesheet { .. } => (PreloadAs::Style, false),
+            NetResourceKind::ExternalScript { .. } => (PreloadAs::Script, false),
+            NetResourceKind::Image { .. } => (PreloadAs::Image, false),
+            NetResourceKind::WebFont => (PreloadAs::Font, true),
+            _ => return Err((req, kind)),
+        };
+        let key = PreloadKey::from_request(
+            req.url.to_string(),
+            as_kind,
+            &req,
+            is_webfont,
+            self.csp.is_some(),
+        );
+        if let Some(entry) = self.preloaded_resources.get(&key)
+            && entry.ok
+            && let Some(resp) = &entry.response
+        {
+            let check_url = |target: &Url| -> bool {
+                match as_kind {
+                    PreloadAs::Font => self
+                        .csp
+                        .as_ref()
+                        .is_none_or(|p| p.allows_url("font-src", &self.url, target)),
+                    _ => req.resource.as_ref().is_none_or(|p| {
+                        if *target == req.url {
+                            p.check(&req).is_ok()
+                        } else {
+                            let mut hop_req = req.clone();
+                            hop_req.url = target.clone();
+                            p.check(&hop_req).is_ok()
+                        }
+                    }),
+                }
+            };
+            let policy_ok = check_url(&req.url)
+                && (resp.final_url == req.url || check_url(&resp.final_url));
+            let integrity_ok = req.integrity.is_empty()
+                || ferrum_net::verify_integrity(&req.integrity, &resp.body);
+            // HTML "consume a preloaded resource": remove the entry once claimed
+            // so later loads follow normal HTTP caching (e.g. `Cache-Control: no-store`).
+            let mut entry = self.preloaded_resources.remove(&key).unwrap();
+            if !policy_ok || !integrity_ok {
+                self.enqueue_cached_net_msg(
+                    req.method,
+                    req.url.to_string(),
+                    kind,
+                    Err("SecurityError: preloaded resource failed policy or integrity check".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                return Ok(());
+            }
+            let mut cached_resp = entry.response.take().unwrap();
+            cached_resp.from_cache = true;
+            let stylesheet = if as_kind == PreloadAs::Style {
+                entry.stylesheet.take()
+            } else {
+                None
+            };
+            let decoded = if as_kind == PreloadAs::Image {
+                entry.decoded_image.take()
+            } else {
+                None
+            };
+            let font = if as_kind == PreloadAs::Font {
+                entry.decoded_font.take()
+            } else {
+                None
+            };
+            let parsed_script = if as_kind == PreloadAs::Script {
+                entry.parsed_script.take()
+            } else {
+                None
+            };
+            self.enqueue_cached_net_msg(
+                req.method,
+                req.url.to_string(),
+                kind,
+                Ok(cached_resp),
+                decoded,
+                font,
+                stylesheet,
+                parsed_script,
+            );
+            return Ok(());
+        }
+        if self.in_flight_preloads.contains_key(&key) {
+            self.preload_consumers
+                .entry(key)
+                .or_default()
+                .push((req, kind));
+            self.pending_requests += 1;
+            return Ok(());
+        }
+        Err((req, kind))
+    }
+
+    fn drain_pending_link_events(&mut self) {
+        if self.pending_link_events.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut self.pending_link_events);
+        if !self.js_enabled {
+            return;
+        }
+        if let Some(js) = &mut self.js {
+            for (nid, event_type, expected_key) in events {
+                if ferrum_js::Interrupt::requested() {
+                    break;
+                }
+                if let Some(ref key) = expected_key
+                    && self.preload_links.get(&nid) != Some(key)
+                {
+                    continue;
+                }
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(nid),
+                    DomEventInit {
+                        event_type: String::from(event_type),
+                        bubbles: false,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                if js.dom_mutated {
+                    self.needs_style_and_layout = true;
+                    self.needs_repaint = true;
+                }
+            }
+        }
+    }
+
+    fn scan_dynamic_links(&mut self) {
+        let Some(js) = &self.js else {
+            return;
+        };
+        if js.doc.dirty_generation == self.last_link_scan_gen {
+            return;
+        }
+        self.last_link_scan_gen = js.doc.dirty_generation;
+
+        let mut pending_css: Vec<(usize, Url, NodeId, String, HttpRequest)> = Vec::new();
+        let mut pending_preloads: Vec<(NodeId, Url, PreloadAs, HttpRequest)> = Vec::new();
+        let mut blocked_links: Vec<NodeId> = Vec::new();
+        let mut active_preload_nodes: HashSet<NodeId> = HashSet::new();
+
+        for (nid, _) in js.doc.active_elements(self.js_enabled) {
+            let Some(el) = js.doc.as_element(nid) else {
+                continue;
+            };
+            if el.tag_name != "link" {
+                continue;
+            }
+            let Some(rel) = el.get_attr("rel") else {
+                continue;
+            };
+            let href = el.get_attr("href").map(str::trim).filter(|s| !s.is_empty());
+            if rel_has_token(rel, "stylesheet")
+                && let Some(href_str) = href
+                && let Ok(u) = self.resolve_base_url.join(href_str)
+            {
+                let key = u.to_string();
+                if self.fetched_css_urls.len() < 160 && self.fetched_css_urls.insert((nid, key)) {
+                    let allowed = self
+                        .csp
+                        .as_ref()
+                        .map(|p| p.allows_stylesheet(&self.url, &u, el.get_attr("nonce")))
+                        .unwrap_or(true);
+                    if allowed {
+                        self.next_dynamic_style_order += 1;
+                        let req = js.element_request(nid, u.clone(), ferrum_net::ResourceKind::Style, false);
+                        pending_css.push((
+                            self.next_dynamic_style_order,
+                            u,
+                            nid,
+                            href_str.to_owned(),
+                            req,
+                        ));
+                    } else {
+                        blocked_links.push(nid);
+                    }
+                }
+            }
+            if rel_has_token(rel, "preload") {
+                active_preload_nodes.insert(nid);
+                if let Some(href_str) = href
+                    && let Some(as_kind) = el.get_attr("as").and_then(PreloadAs::parse)
+                    && self.link_media_matches(el)
+                    && let Ok(u) = self.resolve_base_url.join(href_str)
+                {
+                    let req = Self::build_preload_request(js, nid, u.clone(), as_kind, false);
+                    let key = PreloadKey::from_request(
+                        u.to_string(),
+                        as_kind,
+                        &req,
+                        false,
+                        self.csp.is_some(),
+                    );
+                    let already = self.preload_links.get(&nid) == Some(&key);
+                    if !already {
+                        pending_preloads.push((nid, u, as_kind, req));
+                    }
+                }
+            }
+        }
+        self.preload_links
+            .retain(|nid, _| active_preload_nodes.contains(nid));
+        for nid in blocked_links {
+            self.pending_link_events.push_back((nid, "error", None));
+        }
+        for (nid, url, as_kind, req) in pending_preloads {
+            self.start_preload(nid, url, as_kind, req);
+        }
+        for (order_idx, _css_url, link_nid, href, req) in pending_css {
+            self.spawn_net_task(
+                req,
+                NetResourceKind::Stylesheet {
+                    order_idx,
+                    link_nid: Some(link_nid),
+                    owner: (link_nid, href),
+                },
+            );
+        }
+    }
+
     fn spawn_net_task(&mut self, mut req: HttpRequest, kind: NetResourceKind) {
         use ferrum_net::{ResourceKind,ResourcePolicy};
         match &kind {
@@ -1038,10 +1588,29 @@ impl Tab {
             }
             _=>{}
         }
-        self.pending_requests += 1;
+        let (req, kind) = match self.try_fulfill_from_preload(req, kind) {
+            Ok(()) => return,
+            Err(pair) => pair,
+        };
+        if matches!(kind, NetResourceKind::Preload { .. }) {
+            self.pending_preload_requests += 1;
+        } else {
+            self.pending_requests += 1;
+        }
         // Dynamic scripts and stylesheets should not get stuck behind a
         // document full of images. Execution order is tracked separately.
-        if matches!(kind, NetResourceKind::ExternalScript { .. } | NetResourceKind::Stylesheet { .. }) {
+        if matches!(
+            kind,
+            NetResourceKind::ExternalScript { .. }
+                | NetResourceKind::Stylesheet { .. }
+                | NetResourceKind::Preload {
+                    key: PreloadKey {
+                        as_kind: PreloadAs::Style | PreloadAs::Script,
+                        ..
+                    },
+                    ..
+                }
+        ) {
             self.queue.push_front((req, kind));
         } else {
             self.queue.push_back((req, kind));
@@ -1088,11 +1657,13 @@ impl Tab {
     }
 
     fn pump_network(&mut self) {
-        while self.active_downloads < 12 {
+        const MAX_ACTIVE_DOWNLOADS: usize = 28;
+        while self.active_downloads < MAX_ACTIVE_DOWNLOADS {
             let Some((req, kind)) = self.queue.pop_front() else { break; };
             self.active_downloads += 1;
             let generation = self.fetch_generation;
             let tx = self.tx.clone();
+            let net_waker = self.net_waker.clone();
             let client = self.http.clone();
             let req_method = req.method.clone();
             let req_url = req.url.to_string();
@@ -1123,6 +1694,16 @@ impl Tab {
                                 | NetResourceKind::WebFont
                                 | NetResourceKind::Stylesheet { .. }
                                 | NetResourceKind::ExternalScript { .. }
+                                | NetResourceKind::Preload {
+                                    key: PreloadKey {
+                                        as_kind: PreloadAs::Style
+                                            | PreloadAs::Script
+                                            | PreloadAs::Image
+                                            | PreloadAs::Font,
+                                        ..
+                                    },
+                                    ..
+                                }
                         );
                     if !needs_pool {
                         let _ = tx.send(NetWorkerMsg {
@@ -1136,7 +1717,11 @@ impl Tab {
                             font: None,
                             stylesheet: None,
                             parsed_script: None,
+                            from_preload: false,
                         });
+                        if let Some(waker) = &net_waker {
+                            waker();
+                        }
                         return;
                     }
                     // Free the HTTP transport worker immediately and run CPU-bound
@@ -1202,6 +1787,57 @@ impl Tab {
                                     })
                                     .ok();
                                 }
+                                NetResourceKind::Preload {
+                                    key: PreloadKey { as_kind, .. },
+                                    ..
+                                } if (200..300).contains(&resp.status) => {
+                                    match as_kind {
+                                        PreloadAs::Style if Self::css_response_allowed(resp) => {
+                                            stylesheet = std::panic::catch_unwind(|| {
+                                                let css_text = resp.text();
+                                                let mut sheet = parse_stylesheet(&css_text);
+                                                for face in &mut sheet.font_faces {
+                                                    face.sources = face
+                                                        .sources
+                                                        .iter()
+                                                        .filter_map(|src| {
+                                                            resp.final_url
+                                                                .join(src)
+                                                                .ok()
+                                                                .map(|url| url.to_string())
+                                                        })
+                                                        .collect();
+                                                }
+                                                rewrite_stylesheet_urls(&mut sheet, &resp.final_url);
+                                                sheet
+                                            })
+                                            .ok();
+                                        }
+                                        PreloadAs::Script
+                                            if js_enabled && Self::script_response_allowed(resp) =>
+                                        {
+                                            parsed_script = std::panic::catch_unwind(|| {
+                                                let code = resp.text();
+                                                ferrum_js::pre_parse_script(&code)
+                                            })
+                                            .ok();
+                                        }
+                                        PreloadAs::Image => {
+                                            decoded = std::panic::catch_unwind(|| {
+                                                decode_image_resource(&resp.body)
+                                            })
+                                            .ok()
+                                            .and_then(Result::ok)
+                                            .map(|image| image.with_origin_taint(resp.origin_tainted));
+                                        }
+                                        PreloadAs::Font => {
+                                            font = std::panic::catch_unwind(|| fonts::decode(resp))
+                                                .ok()
+                                                .flatten();
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1217,7 +1853,11 @@ impl Tab {
                                 font,
                                 stylesheet,
                                 parsed_script,
+                                from_preload: false,
                             });
+                            if let Some(waker) = &net_waker {
+                                waker();
+                            }
                         }
                     });
                 },
@@ -1263,6 +1903,12 @@ impl Tab {
         self.raw_html = html.clone();
         self.external_stylesheets.clear();
         self.stylesheets.clear();
+        self.preloaded_resources.clear();
+        self.in_flight_preloads.clear();
+        self.preload_consumers.clear();
+        self.preload_links.clear();
+        self.pending_link_events.clear();
+        self.last_link_scan_gen = u64::MAX;
         self.has_hover_rules = false;
         self.has_fixed_bg = false;
         self.hover_style_dirty = false;
@@ -1277,6 +1923,7 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
+        self.last_img_scan_len = 0;
         self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
@@ -1320,6 +1967,7 @@ impl Tab {
             Vec::new();
         let mut style_order = 0usize;
         let mut external_css = Vec::new();
+        let mut preloads: Vec<(NodeId, Url, PreloadAs)> = Vec::new();
         let mut scripts = Vec::new();
         let mut image_urls: Vec<(String, Url)> = Vec::new();
         let mut sprite_requests = Vec::new();
@@ -1347,9 +1995,11 @@ impl Tab {
                     }
                 }
                 "link" => {
-                    let rel = el.get_attr("rel").unwrap_or("").to_ascii_lowercase();
-                    if let Some(href) = el.get_attr("href") {
-                        if rel.split_ascii_whitespace().any(|value| value == "stylesheet") {
+                    let rel = el.get_attr("rel").unwrap_or("");
+                    if let Some(href) = el.get_attr("href").map(str::trim).filter(|s| !s.is_empty()) {
+                        let is_stylesheet = rel_has_token(rel, "stylesheet");
+                        let is_preload = rel_has_token(rel, "preload");
+                        if is_stylesheet {
                             if let Ok(u) = resolve_base.join(href) {
                                 let allowed = csp
                                     .as_ref()
@@ -1357,11 +2007,25 @@ impl Tab {
                                     .unwrap_or(true);
                                 if allowed {
                                     style_order += 1024;
-                                    self.fetched_css_urls.insert((nid,u.to_string()));
-                                    external_css.push((style_order, u, Some(nid),(nid,href.to_owned())));
+                                    self.fetched_css_urls.insert((nid, u.to_string()));
+                                    external_css.push((style_order, u, Some(nid), (nid, href.to_owned())));
+                                } else {
+                                    self.pending_link_events.push_back((nid, "error", None));
                                 }
                             }
-                        } else if rel.contains("icon") && favicon_url.is_none() {
+                        }
+                        if is_preload
+                            && let Some(as_kind) = el.get_attr("as").and_then(PreloadAs::parse)
+                            && self.link_media_matches(el)
+                            && let Ok(u) = resolve_base.join(href)
+                        {
+                            preloads.push((nid, u, as_kind));
+                        }
+                        if !is_stylesheet
+                            && !is_preload
+                            && rel.to_ascii_lowercase().contains("icon")
+                            && favicon_url.is_none()
+                        {
                             favicon_url = resolve_base.join(href).ok();
                         }
                     }
@@ -1581,6 +2245,13 @@ impl Tab {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
         }
 
+        // Start parser-inserted `<link rel="preload">` fetches before stylesheets
+        // and scripts so subsequent consumers of the same URL reuse them.
+        for (nid, preload_url, as_kind) in preloads {
+            let req = Self::build_preload_request(&rt, nid, preload_url.clone(), as_kind, true);
+            self.start_preload(nid, preload_url, as_kind, req);
+        }
+
         // Start the stylesheet requests before script evaluation. A parser
         // script waits only for preceding active sheets, never for images
         // or a later link. Archive the document order, not the arrival order.
@@ -1707,6 +2378,7 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
         self.select_images(image_nodes);
+        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
@@ -1844,6 +2516,25 @@ impl Tab {
             self.wheel_retest_after = None;
             self.retest_pointer();
         }
+        self.drain_net_rx(storage, tick_start, net_budget_ms, script_deadline, &mut action);
+        self.tick_after_net(
+            storage,
+            script_deadline,
+            recent_scroll,
+            playing_media,
+            image_anim_changed,
+            action,
+        )
+    }
+
+    fn drain_net_rx(
+        &mut self,
+        storage: &mut BrowserStorage,
+        tick_start: std::time::Instant,
+        net_budget_ms: Option<u128>,
+        script_deadline: Option<std::time::Instant>,
+        action: &mut TabAction,
+    ) {
         // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
         while let Ok(msg) = self.rx.try_recv() {
             if ferrum_js::Interrupt::requested() {
@@ -1852,8 +2543,14 @@ impl Tab {
             if msg.generation != self.fetch_generation {
                 continue;
             }
-            self.pending_requests = self.pending_requests.saturating_sub(1);
-            self.active_downloads = self.active_downloads.saturating_sub(1);
+            if matches!(msg.kind, NetResourceKind::Preload { .. }) {
+                self.pending_preload_requests = self.pending_preload_requests.saturating_sub(1);
+            } else {
+                self.pending_requests = self.pending_requests.saturating_sub(1);
+            }
+            if !msg.from_preload {
+                self.active_downloads = self.active_downloads.saturating_sub(1);
+            }
             self.pump_network();
             self.video_only_nodes.clear();
             self.bump_paint_epoch();
@@ -1862,7 +2559,7 @@ impl Tab {
             if let (Some(js), Ok(resp)) = (&mut self.js,&msg.result) {
                 let initiator=match &msg.kind {
                     NetResourceKind::ExternalScript{..}=>Some("script"),
-                    NetResourceKind::Stylesheet{..}=>Some("link"),
+                    NetResourceKind::Stylesheet{..}|NetResourceKind::Preload{..}=>Some("link"),
                     NetResourceKind::Image{..}|NetResourceKind::SvgSprite=>Some("img"),
                     NetResourceKind::WebFont=>Some("css"),
                     _=>None,
@@ -1924,7 +2621,7 @@ impl Tab {
                             let html = generate_download_failed_page(self.dark_mode, self.language);
                             self.install_html_document(final_url, html, None, None, storage);
                         }
-                        action = TabAction::TitleOrUrlChanged;
+                        *action = TabAction::TitleOrUrlChanged;
                         continue;
                     }
 
@@ -1965,7 +2662,7 @@ impl Tab {
                         } else { resp.text() };
                         self.install_html_document(final_url, html, None, resp.csp, storage);
                     }
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::MainDocument, Err(err)) => {
                     if self.frames.context.is_some() {
@@ -1995,7 +2692,7 @@ impl Tab {
                         None,
                         storage,
                     );
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Ok(resp)) => {
                     self.record_net_log(&msg.req_method, &resp);
@@ -2010,7 +2707,7 @@ impl Tab {
                         None,
                         storage,
                     );
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Err(err)) => {
                     let err_html =
@@ -2120,6 +2817,113 @@ impl Tab {
                         }
                     }
                 }
+                (NetResourceKind::Preload { key, integrity }, res) => {
+                    let (ok, resp_body, failed_res) = match res {
+                        Ok(resp) => {
+                            self.record_net_log(&msg.req_method, &resp);
+                            let ok = (200..300).contains(&resp.status);
+                            let resp_body = ok.then(|| resp.body.clone());
+                            let failed_res = (!ok).then(|| Ok(resp.clone()));
+                            if ok || integrity.is_empty() {
+                                self.preloaded_resources.insert(
+                                    key.clone(),
+                                    PreloadedResource {
+                                        response: Some(resp),
+                                        stylesheet: msg.stylesheet,
+                                        decoded_image: msg.decoded,
+                                        decoded_font: msg.font,
+                                        parsed_script: msg.parsed_script,
+                                        ok,
+                                    },
+                                );
+                            }
+                            (ok, resp_body, failed_res)
+                        }
+                        Err(err) => {
+                            self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
+                            // Do not poison the preload cache with integrity-specific failures;
+                            // another link or consumer with different integrity metadata must fetch independently.
+                            if integrity.is_empty() {
+                                self.preloaded_resources.insert(
+                                    key.clone(),
+                                    PreloadedResource {
+                                        response: None,
+                                        stylesheet: None,
+                                        decoded_image: None,
+                                        decoded_font: None,
+                                        parsed_script: None,
+                                        ok: false,
+                                    },
+                                );
+                            }
+                            (false, None, Some(Err(err)))
+                        }
+                    };
+                    let waiters = self.in_flight_preloads.remove(&key).unwrap_or_default();
+                    let consumers = self.preload_consumers.remove(&key).unwrap_or_default();
+                    let mut retry_waiters: Vec<(NodeId, HttpRequest)> = Vec::new();
+                    if self.js_enabled && let Some(js) = &mut self.js {
+                        for (lnid, waiter_req) in waiters {
+                            if ferrum_js::Interrupt::requested() {
+                                break;
+                            }
+                            // Suppress completion events for superseded preload operations
+                            // (e.g. `href`, `as`, `crossorigin`, or `rel` changed while in flight).
+                            if self.preload_links.get(&lnid) != Some(&key) {
+                                continue;
+                            }
+                            if !ok && waiter_req.integrity != integrity {
+                                // This waiter had different integrity metadata than the failed preload;
+                                // retry it independently rather than propagating an inapplicable SRI error.
+                                retry_waiters.push((lnid, waiter_req));
+                                continue;
+                            }
+                            let waiter_ok = ok
+                                && (waiter_req.integrity.is_empty()
+                                    || resp_body.as_deref().is_some_and(|b| {
+                                        ferrum_net::verify_integrity(&waiter_req.integrity, b)
+                                    }));
+                            let ev = if waiter_ok { "load" } else { "error" };
+                            let _ = dispatch_dom_event(
+                                js,
+                                Some(lnid),
+                                DomEventInit {
+                                    event_type: String::from(ev),
+                                    bubbles: false,
+                                    cancelable: false,
+                                    ..Default::default()
+                                },
+                            );
+                            if js.dom_mutated {
+                                self.needs_style_and_layout = true;
+                                self.needs_repaint = true;
+                            }
+                        }
+                    }
+                    for (lnid, waiter_req) in retry_waiters {
+                        let url = waiter_req.url.clone();
+                        self.start_preload(lnid, url, key.as_kind, waiter_req);
+                    }
+                    for (req, consumer_kind) in consumers {
+                        self.pending_requests = self.pending_requests.saturating_sub(1);
+                        if ok || req.integrity != integrity {
+                            // Either reuse the succeeded preload (with consumer's own integrity/policy checks)
+                            // or retry independently when the preload failed with different integrity metadata.
+                            self.spawn_net_task(req, consumer_kind);
+                        } else if let Some(ref res) = failed_res {
+                            self.enqueue_cached_net_msg(
+                                req.method,
+                                req.url.to_string(),
+                                consumer_kind,
+                                res.clone(),
+                                None,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
                 (NetResourceKind::SvgSprite, result) => match result {
                     Ok(resp) => {
                         self.record_net_log(&msg.req_method, &resp);
@@ -2206,11 +3010,23 @@ impl Tab {
                 break;
             }
         }
+    }
 
+    fn tick_after_net(
+        &mut self,
+        storage: &mut BrowserStorage,
+        script_deadline: Option<std::time::Instant>,
+        recent_scroll: bool,
+        playing_media: bool,
+        image_anim_changed: bool,
+        mut action: TabAction,
+    ) -> TabAction {
         if ferrum_js::Interrupt::requested() {
             return action;
         }
         self.nearby_images();
+        self.drain_pending_link_events();
+        self.scan_dynamic_links();
         if let Some(js) = &mut self.js { js.flush_image_events(); }
         self.tick_frames(storage);
         if ferrum_js::Interrupt::requested() {
@@ -2260,7 +3076,7 @@ impl Tab {
             let js_gap = if heavy_js && recent_scroll {
                 (self.last_js_tick_cost * 3).clamp(
                     std::time::Duration::from_millis(16),
-                    std::time::Duration::from_millis(400),
+                    std::time::Duration::from_millis(50),
                 )
             } else {
                 std::time::Duration::ZERO
@@ -2394,6 +3210,7 @@ impl Tab {
             }
         }
         if dom_mutated_in_tick {
+            self.scan_eager_images();
             self.sync_rendered_image_animations(std::time::Instant::now());
         }
         if ferrum_js::Interrupt::requested() {
@@ -2401,6 +3218,7 @@ impl Tab {
         }
         self.sync_select_popup();
         self.spawn_pending_dynamic_scripts();
+        self.scan_dynamic_links();
         if bump_epoch {
             self.bump_paint_epoch();
         }
@@ -2458,17 +3276,35 @@ impl Tab {
         }
         self.deferred_tick_work = false;
         let mut action = TabAction::None;
-        let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
+        let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
         let playing_media = self.has_playing_media();
         // A continuous stream of wheel events must still allow network
         // completions, timers and MediaSource appends to make progress.
-        let max_gap = if playing_media { 48 } else { 120 };
+        let max_gap = 48;
         if self.last_full_js_tick_at.is_none_or(|last| {
             last.elapsed() >= std::time::Duration::from_millis(max_gap)
         }) && (playing_media || self.is_loading() || self.js.as_ref().is_some_and(|js| js.has_pending_requests())) {
             return self.tick(storage);
         }
+        // Drain completed network/image deliveries with a tight budget so
+        // loaded images and subresources are never trapped in `self.rx`
+        // during scroll gestures.
+        self.drain_net_rx(
+            storage,
+            tick_start,
+            Some(4),
+            Some(tick_start + std::time::Duration::from_millis(4)),
+            &mut action,
+        );
+        if ferrum_js::Interrupt::requested() {
+            return action;
+        }
+        self.nearby_images();
+        if let Some(js) = &mut self.js {
+            js.flush_image_events();
+        }
+        let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
         let mut bump_epoch = false;
         let mut title_changed = false;
         let mut js_scroll = None;
@@ -2669,6 +3505,7 @@ impl Tab {
             self.dark_mode = dark_mode;
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            self.last_link_scan_gen = u64::MAX;
             self.bump_paint_epoch();
             self.needs_repaint = true;
 
@@ -2700,6 +3537,7 @@ impl Tab {
             }
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
+            self.last_link_scan_gen = u64::MAX;
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
@@ -2707,6 +3545,14 @@ impl Tab {
 
     fn refresh_animated_layers(&mut self) -> bool {
         let (Some(js), Some(tree)) = (&mut self.js, &mut self.layout) else { return false; };
+        if js.view.take_forked() && !js.dom_mutated {
+            // The script runtime applied animated layers to a copy-on-write fork of
+            // the snapshot (synchronous geometry reads / observers). Adopt it.
+            if let Some(forked) = js.view.layout.as_ref() {
+                *tree = Rc::clone(forked);
+                self.styles = Rc::clone(&js.view.styles);
+            }
+        }
         if js.dom_mutated || js.view.layout.as_ref().is_none_or(|previous| !Rc::ptr_eq(previous, tree))
             || !Rc::ptr_eq(&js.view.styles, &self.styles)
             || Rc::strong_count(tree) != 2 || Rc::strong_count(&self.styles) != 2
@@ -2720,7 +3566,11 @@ impl Tab {
         // Release the script snapshot while updating the same allocations.
         js.view.layout = None;
         js.view.styles = Rc::default();
-        if paint_only { Rc::make_mut(tree).update_layers(&layers); }
+        let bounds_changed = if paint_only {
+            Rc::make_mut(tree).update_layers(&layers)
+        } else {
+            true
+        };
         Rc::make_mut(&mut self.styles).extend(layers);
         if !paint_only {
             // Geometry changes need a new box tree, but the unchanged DOM,
@@ -2734,7 +3584,12 @@ impl Tab {
             }));
         }
         js.acknowledge_animation();
-        view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        if !paint_only || bounds_changed {
+            view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        } else {
+            js.view
+                .sync_paint_styles(Rc::clone(&self.styles), js.doc.dirty_generation);
+        }
         js.view.layout = Some(Rc::clone(tree));
         self.bump_paint_epoch();
         self.sync_rendered_image_animations(std::time::Instant::now());
@@ -3046,6 +3901,9 @@ impl Tab {
                 return;
             }
         }
+        // Kick off eager `<img>` downloads before the CSS cascade & layout pass
+        // so network fetches overlap with style/layout computation.
+        self.scan_eager_images();
         let Some(js) = &mut self.js else {
             return;
         };
@@ -3250,8 +4108,7 @@ impl Tab {
             }
         }
 
-        // Scan DOM for dynamically inserted `<link rel="stylesheet">`, `<img>`, `<object>`, and `<script src>` elements
-        let mut pending_css_fetches = Vec::new();
+        // Scan DOM for dynamically inserted `<img>`, `<object>`, and `<script src>` elements
         let mut pending_img_fetches: Vec<(String, Url)> = Vec::new();
         let mut pending_sprites = Vec::new();
         let mut image_nodes = Vec::new();
@@ -3260,27 +4117,6 @@ impl Tab {
                 continue;
             };
             match el.tag_name.as_str() {
-                "link" => {
-                    if el
-                        .get_attr("rel")
-                        .is_some_and(|r| r.to_ascii_lowercase().contains("stylesheet"))
-                        && let Some(href) = el.get_attr("href")
-                        && let Ok(u) = self.resolve_base_url.join(href)
-                    {
-                        let key = u.to_string();
-                        if self.fetched_css_urls.len() < 160 && self.fetched_css_urls.insert((nid,key)) {
-                            let allowed = self
-                                .csp
-                                .as_ref()
-                                .map(|p| p.allows_url("style-src", &self.url, &u))
-                                .unwrap_or(true);
-                            if allowed {
-                                self.next_dynamic_style_order += 1;
-                                pending_css_fetches.push((self.next_dynamic_style_order, u, nid, href.to_owned()));
-                            }
-                        }
-                    }
-                }
                 "img" => image_nodes.push(nid),
                 "input"
                     if el
@@ -3477,16 +4313,7 @@ impl Tab {
         for req in pending_sprites {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
-        for (order_idx, css_url, link_nid,href) in pending_css_fetches {
-            self.spawn_net_task(
-                HttpRequest::subresource_get(css_url, &referrer),
-                NetResourceKind::Stylesheet {
-                    order_idx,
-                    link_nid: Some(link_nid),
-                    owner: (link_nid,href),
-                },
-            );
-        }
+        self.scan_dynamic_links();
         for font_url in pending_font_fetches {
             self.spawn_net_task(
                 HttpRequest::subresource_get(font_url, &referrer),
@@ -3502,6 +4329,7 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
         self.select_images(image_nodes);
+        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in pending_img_fetches {
@@ -3755,7 +4583,9 @@ impl Tab {
         }
 
         if self.dom_load_events_fired && !self.window_load_fired
-            && self.pending_requests == 0 && js.pending_scripts.is_empty()
+            && self.pending_requests == 0
+            && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
+            && js.pending_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
         {

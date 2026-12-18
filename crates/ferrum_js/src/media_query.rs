@@ -1,5 +1,5 @@
 //! Live matchMedia results use the same CSS evaluator as style resolution.
-use crate::{JsRuntime, JsVal, ObjId, channels, events, value::ObjectKind};
+use crate::{JsRuntime, JsVal, ObjId, channels, events, value::{ObjectKind, PromiseState}};
 use ferrum_css::{MediaViewport, parser::matches_media_query};
 
 struct Query {
@@ -12,6 +12,13 @@ pub(crate) struct Queries {
     changes: Vec<Query>,
     viewport: Option<(f32, f32, bool, bool)>,
     last_preferences_check: Option<std::time::Instant>,
+    /// The realm's single `ScreenOrientation` instance (`screen.orientation`).
+    /// `screen` is `[Replaceable]`, so it is rooted here rather than relying
+    /// on reachability through the global object.
+    orientation: Option<ObjId>,
+    /// Last orientation reported to script (`true` = landscape), used to fire
+    /// `change` only when the viewport aspect actually flips.
+    landscape: Option<bool>,
 }
 impl Queries {
     pub fn roots(&self, rt: &JsRuntime) -> impl Iterator<Item = ObjId> + '_ {
@@ -26,6 +33,7 @@ impl Queries {
                     )
             })
             .map(|q| q.id)
+            .chain(self.orientation)
             .collect::<Vec<_>>();
         observed.into_iter()
     }
@@ -33,6 +41,9 @@ impl Queries {
         self.changes.retain(|q| marked.get(q.id.0) == Some(&true));
     }
     pub fn pending(&self, rt: &JsRuntime) -> bool {
+        if self.orientation_flip_pending(rt) {
+            return true;
+        }
         if self.changes.is_empty() {
             return false;
         }
@@ -44,6 +55,127 @@ impl Queries {
         )
     }
 }
+impl Queries {
+    fn orientation_flip_pending(&self, rt: &JsRuntime) -> bool {
+        self.orientation.is_some_and(|o| orientation_observed(rt, o))
+            && self.landscape.is_some_and(|l| l != is_landscape(rt))
+    }
+}
+
+fn orientation_observed(rt: &JsRuntime, id: ObjId) -> bool {
+    rt.events.observes_any(id)
+        || matches!(
+            rt.heap[id.0].props.get("onchange").map(|s| &s.value),
+            Some(JsVal::Object(_))
+        )
+}
+
+/// Ferrum reports the orientation of the browsing viewport, consistent with
+/// the CSS `orientation` media feature (a square viewport is landscape).
+fn is_landscape(rt: &JsRuntime) -> bool {
+    rt.viewport_size.0 >= rt.viewport_size.1
+}
+
+fn orientation_type(rt: &JsRuntime) -> &'static str {
+    if is_landscape(rt) {
+        "landscape-primary"
+    } else {
+        "portrait-primary"
+    }
+}
+
+/// Screen Orientation API: fires `change` at `screen.orientation` when the
+/// viewport flips between portrait and landscape. Returns whether it fired.
+fn tick_orientation(rt: &mut JsRuntime) -> bool {
+    let Some(id) = rt.queries.orientation else {
+        return false;
+    };
+    let now = is_landscape(rt);
+    let previous = rt.queries.landscape.replace(now);
+    if previous.is_none_or(|p| p == now) {
+        return false;
+    }
+    let ev = events::create_as(rt, "Event", "change", true);
+    events::dispatch(rt, id, ev);
+    rt.drain_microtasks();
+    true
+}
+
+fn orientation_receiver(rt: &mut JsRuntime, this: &JsVal) -> Result<ObjId, JsVal> {
+    match this {
+        JsVal::Object(id) if rt.queries.orientation == Some(*id) => Ok(*id),
+        _ => Err(rt.throw_str("TypeError: Illegal invocation")),
+    }
+}
+
+/// Installs `Screen` (inheriting `Object`) and `ScreenOrientation` (inheriting
+/// `EventTarget`) and reparents the existing `window.screen` object. Must run
+/// after `EventTarget.prototype` exists.
+pub(crate) fn install_screen(rt: &mut JsRuntime) {
+    let illegal: crate::value::NativeFn =
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor"));
+    let (_, screen_proto) = channels::interface(rt, "Screen", illegal, false);
+    let (orient_ctor, proto) = channels::interface(rt, "ScreenOrientation", illegal, true);
+    if let Some(&et_proto) = rt.dom_interfaces.get("EventTarget")
+        && let Some(JsVal::Object(et_ctor)) =
+            rt.heap[et_proto.0].props.get("constructor").map(|s| s.value.clone())
+    {
+        rt.heap[orient_ctor.0].proto = Some(et_ctor);
+    }
+    rt.set_hidden(proto, "onchange", JsVal::Null);
+    let ty = rt.alloc_native_fn("get type", |rt, this, _| {
+        orientation_receiver(rt, &this)?;
+        Ok(JsVal::str(orientation_type(rt)))
+    });
+    rt.heap[proto.0].accessor("type", ty, true, true);
+    let angle = rt.alloc_native_fn("get angle", |rt, this, _| {
+        orientation_receiver(rt, &this)?;
+        Ok(JsVal::Number(0.0))
+    });
+    rt.heap[proto.0].accessor("angle", angle, true, true);
+    rt.set_native_method(proto, "lock", |rt, this, _| {
+        // Promise-returning operations reject instead of throwing.
+        let reason = match orientation_receiver(rt, &this) {
+            Ok(_) => crate::errors::dom(
+                rt,
+                "NotSupportedError",
+                "screen.orientation.lock() is not available on this device.",
+                Some(9),
+            ),
+            Err(e) => e,
+        };
+        let promise = rt.create_promise(PromiseState::Rejected(reason));
+        Ok(JsVal::Object(promise))
+    });
+    rt.set_native_method(proto, "unlock", |rt, this, _| {
+        orientation_receiver(rt, &this)?;
+        Ok(JsVal::Undefined)
+    });
+    let orientation = rt.alloc_obj(Some(proto), ObjectKind::Ordinary);
+    rt.queries.orientation = Some(orientation);
+    rt.queries.landscape = Some(is_landscape(rt));
+    let global = JsVal::Object(rt.global_obj);
+    if let Ok(JsVal::Object(screen)) = rt.get_prop(&global, "screen") {
+        rt.heap[screen.0].proto = Some(screen_proto);
+        rt.heap[screen.0].props.remove("orientation");
+    }
+    let get = rt.alloc_native_fn("get orientation", |rt, this, _| {
+        let global = JsVal::Object(rt.global_obj);
+        let is_screen = matches!(
+            (&this, rt.get_prop(&global, "screen")),
+            (JsVal::Object(recv), Ok(JsVal::Object(scr))) if *recv == scr
+        ) || matches!(
+            (&this, rt.dom_interfaces.get("Screen")),
+            (JsVal::Object(recv), Some(&sp)) if rt.heap[recv.0].proto == Some(sp)
+        );
+        if !is_screen {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(rt.queries.orientation.map_or(JsVal::Null, JsVal::Object))
+    });
+    rt.heap[screen_proto.0].accessor("orientation", get, true, true);
+}
+
 fn viewport(rt: &JsRuntime) -> MediaViewport {
     MediaViewport {
         width: rt.viewport_size.0,
@@ -68,10 +200,11 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             rt.dom_mutated = true;
         }
     }
+    let rotated = tick_orientation(rt);
     let vp = viewport(rt);
     let key = Some((vp.width, vp.height, vp.dark_mode, vp.reduced_motion));
     if rt.queries.viewport == key {
-        return false;
+        return rotated;
     }
     rt.queries.viewport = key;
     let mut changed = vec![];
@@ -82,7 +215,7 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             q.last = matches;
         }
     }
-    let fired = !changed.is_empty();
+    let fired = rotated || !changed.is_empty();
     for (id, text, matches) in changed {
         let ev = events::create_as(rt, "MediaQueryListEvent", "change", true);
         rt.set_prop_raw(ev, "matches", JsVal::Bool(matches));

@@ -1386,6 +1386,16 @@ impl Renderer {
         let mut tab = Tab::empty(id, url, http, &store, initial.w as f32, initial.h as f32);
         tab.set_reduced_motion(initial.reduced_motion);
         tab.set_gpu_video_overlay_enabled(initial.gpu_video);
+        let weak = Arc::downgrade(&pipe);
+        tab.set_net_waker(Arc::new(move || {
+            if let Some(pipe) = weak.upgrade() {
+                let mut state = pipe.lock();
+                if !state.closed {
+                    state.tick = true;
+                    pipe.wake.notify_one();
+                }
+            }
+        }));
         Self {
             pipe,
             tab,
@@ -1551,7 +1561,7 @@ impl Renderer {
             && (has_scroll_input
                 || self
                     .last_scroll_input
-                    .is_some_and(|t| t.elapsed() < Duration::from_millis(120)));
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(40)));
         if self.sticky_media_activated
             && self.activated_gen != Some(tab.nav_generation)
             && let Some(js) = &mut tab.js

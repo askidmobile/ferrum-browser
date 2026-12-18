@@ -22,6 +22,10 @@ impl ImageTasks {
 }
 
 impl JsRuntime {
+    pub fn has_changed_images(&self) -> bool {
+        !self.image_tasks.changed.is_empty()
+    }
+
     pub fn changed_images(&mut self) -> BTreeSet<NodeId> {
         std::mem::take(&mut self.image_tasks.changed)
     }

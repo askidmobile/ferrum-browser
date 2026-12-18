@@ -526,9 +526,26 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
 /// Run after animation callbacks, before presentation. A mutation in a
 /// callback invalidates the snapshot used to compute intersection entries.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt.view.observers.active.is_empty()
-        || (!rt.view.observers.dirty && !rt.view.observers.scroll_dirty && !rt.pending_layout())
-    {
+    if rt.view.observers.active.is_empty() {
+        return false;
+    }
+    if rt.animation_changed() && !rt.pending_layout() {
+        // Transform animations move observed boxes without a layout pass:
+        // refresh the animated geometry and schedule an intersection check.
+        let mut related = Vec::new();
+        for &id in &rt.view.observers.active {
+            if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind {
+                if let Some(root) = o.intersection.as_ref().and_then(|i| i.root) {
+                    related.push(root);
+                }
+                related.extend(o.targets.iter().map(|t| t.node));
+            }
+        }
+        if related.iter().any(|&n| rt.sync_animated_layers(Some(n))) {
+            rt.view.observers.scroll_dirty = true;
+        }
+    }
+    if !rt.view.observers.dirty && !rt.view.observers.scroll_dirty && !rt.pending_layout() {
         return false;
     }
     let start = std::time::Instant::now();

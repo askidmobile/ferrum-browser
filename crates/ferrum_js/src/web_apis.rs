@@ -34,6 +34,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
         crate::events::install(rt);
         install_navigator(rt);
         rt.set_global_fn("fetch", crate::requests::fetch);
+        rt.set_global_fn("reportError", report_error);
         crate::url_api::install(rt);
         crate::pairs::install(rt);
         crate::blob::install(rt);
@@ -79,6 +80,19 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_canvas2d_prototype(rt);
     install_webgl_prototype(rt);
     crate::vm::wasm::install(rt);
+    crate::xpath::install(rt);
+}
+
+/// `self.reportError(e)` (WHATWG HTML): runs "report an exception" so the
+/// error reaches `error` listeners and, unless canceled, the console.
+fn report_error(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(error) = args.first().cloned() else {
+        return Err(rt.throw_str(
+            "TypeError: Failed to execute 'reportError': 1 argument required, but only 0 present.",
+        ));
+    };
+    rt.report_exception(error);
+    Ok(JsVal::Undefined)
 }
 
 // ============================================================================
@@ -226,10 +240,9 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_prop_raw(scr, "availTop", JsVal::Number(0.0));
     rt.set_prop_raw(scr, "colorDepth", JsVal::Number(24.0));
     rt.set_prop_raw(scr, "pixelDepth", JsVal::Number(24.0));
-    let orient = rt.alloc_plain_obj();
-    rt.set_prop_raw(orient, "type", JsVal::str(if sw >= sh { "landscape-primary" } else { "portrait-primary" }));
-    rt.set_prop_raw(orient, "angle", JsVal::Number(if sw >= sh { 0.0 } else { 90.0 }));
-    rt.set_prop_raw(scr, "orientation", JsVal::Object(orient));
+    // `Screen.prototype` / `screen.orientation` (a `ScreenOrientation :
+    // EventTarget`) are wired in `interfaces::install` once `EventTarget`
+    // exists; see `media_query::install_screen`.
     rt.set_global("screen", JsVal::Object(scr));
 
     // `window.CSS` (`CSS.supports`, `CSS.escape`)
@@ -1272,7 +1285,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_native_method(scheduler, "yield", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_native_method(scheduler, "postTask", |rt, _, _args| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_global("scheduler", JsVal::Object(scheduler));
-    rt.set_global_fn("reportError", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_global_fn("reportError", report_error);
     let speech = rt.alloc_plain_obj();
     rt.set_prop_raw(speech, "speaking", JsVal::Bool(false));
     rt.set_prop_raw(speech, "pending", JsVal::Bool(false));
@@ -1403,8 +1416,16 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         rt.set_native_method(o, "parseFromString", |rt, _, args| {
             let value=args.first().ok_or_else(||rt.throw_str("TypeError: expected markup"))?;
             let src=crate::trusted::html(rt,value,"DOMParser parseFromString")?;
+            let mime = args
+                .get(1)
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_else(|| String::from("text/html"));
             let sub_doc = ferrum_html::parser::parse_inert_subdocument(&mut rt.doc, &src);
-            Ok(wrap_sub_document(rt, sub_doc))
+            let wrapped = wrap_sub_document(rt, sub_doc);
+            if let JsVal::Object(oid) = wrapped {
+                rt.set_prop_raw(oid, "contentType", JsVal::str(mime));
+            }
+            Ok(wrapped)
         });
         Ok(JsVal::Object(o))
     });
@@ -2821,12 +2842,25 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.doc.nodes[root_el.0].owner_doc = sub_doc;
             rt.doc.append_child(sub_doc, root_el);
         }
-        Ok(wrap_sub_document(rt, sub_doc))
+        let wrapped = wrap_sub_document(rt, sub_doc);
+        if let JsVal::Object(oid) = wrapped {
+            let content_type = match ns_opt.as_deref() {
+                Some("http://www.w3.org/1999/xhtml") => "application/xhtml+xml",
+                Some("http://www.w3.org/2000/svg") => "image/svg+xml",
+                _ => "application/xml",
+            };
+            rt.set_prop_raw(oid, "contentType", JsVal::str(content_type));
+        }
+        Ok(wrapped)
     });
     rt.set_native_method(impl_obj, "createHTMLDocument", |rt, _, args| {
         let title = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let sub_doc = create_blank_html_subdoc(rt, &title);
-        Ok(wrap_sub_document(rt, sub_doc))
+        let wrapped = wrap_sub_document(rt, sub_doc);
+        if let JsVal::Object(oid) = wrapped {
+            rt.set_prop_raw(oid, "contentType", JsVal::str("text/html"));
+        }
+        Ok(wrapped)
     });
     rt.set_prop_raw(doc_obj, "implementation", JsVal::Object(impl_obj));
 
@@ -3688,6 +3722,9 @@ pub(crate) fn wrap_sub_document(rt: &mut JsRuntime, doc_id: NodeId) -> JsVal {
     let JsVal::Object(obj) = wrap_dom_node(rt, doc_id) else {
         return JsVal::Null;
     };
+    if !rt.heap[obj.0].props.contains_key("contentType") {
+        rt.set_prop_raw(obj, "contentType", JsVal::str("text/html"));
+    }
     if rt.heap[obj.0].props.contains_key("defaultView"){return JsVal::Object(obj);}
     let view=if rt.doc.inert_owner(doc_id){JsVal::Null}else{JsVal::Object(rt.global_obj)};
     rt.set_prop_raw(obj, "defaultView",view);
@@ -3834,6 +3871,7 @@ fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
         "crossOrigin" if matches!(tag,"link"|"script"|"img"|"video"|"audio") => Some("crossorigin"),
         "hreflang" if matches!(tag,"link"|"a"|"area") => Some("hreflang"),
         "rel" if matches!(tag,"link"|"a"|"area"|"form") => Some("rel"),
+        "as" if tag=="link" => Some("as"),
         "target" if matches!(tag,"a"|"area"|"form"|"base") => Some("target"),
         "media" if matches!(tag,"link"|"style"|"source") => Some("media"),
         "charset" if matches!(tag,"script"|"a"|"link") => Some("charset"),
