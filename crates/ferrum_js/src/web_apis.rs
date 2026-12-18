@@ -3857,6 +3857,7 @@ fn reflected_attribute(rt:&JsRuntime,nid:NodeId,key:&str)->Option<&'static str>{
         "crossOrigin" if matches!(tag,"link"|"script"|"img"|"video"|"audio") => Some("crossorigin"),
         "hreflang" if matches!(tag,"link"|"a"|"area") => Some("hreflang"),
         "rel" if matches!(tag,"link"|"a"|"area"|"form") => Some("rel"),
+        "as" if tag=="link" => Some("as"),
         "target" if matches!(tag,"a"|"area"|"form"|"base") => Some("target"),
         "media" if matches!(tag,"link"|"style"|"source") => Some("media"),
         "charset" if matches!(tag,"script"|"a"|"link") => Some("charset"),
