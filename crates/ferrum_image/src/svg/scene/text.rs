@@ -555,6 +555,7 @@ impl Scene {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn hit_test_text(
         &self,
         id: usize,
@@ -563,6 +564,7 @@ impl Scene {
         py: f32,
         b: &mut Budget,
         clip_mode: bool,
+        mut out: Option<&mut Vec<ferrum_html::NodeId>>,
     ) -> Option<hit::SvgHit> {
         let root = &self.nodes[id];
         let (vw, vh) = state.viewport;
@@ -618,6 +620,7 @@ impl Scene {
         }
 
         let mut hit: Option<hit::SvgHit> = None;
+        let mut span_hits: Vec<ferrum_html::NodeId> = Vec::new();
         for (chunk_x, chunk_y, anchor, indices) in chunks {
             let mut chunk_width = 0.0f32;
             for &si in &indices {
@@ -700,14 +703,21 @@ impl Scene {
                         && uy >= base_gy
                         && uy <= base_gy + gh + desc_pad
                     {
-                        hit = Some(
-                            sp.dom_id
-                                .or(root.dom_id)
-                                .map_or(hit::SvgHit::Geometry, hit::SvgHit::Dom),
-                        );
+                        let resolved = sp.dom_id.or(root.dom_id);
+                        if out.is_some()
+                            && let Some(nid) = resolved
+                        {
+                            span_hits.push(nid);
+                        }
+                        hit = Some(resolved.map_or(hit::SvgHit::Geometry, hit::SvgHit::Dom));
                     }
                 }
                 pen_x += span_w;
+            }
+        }
+        if let Some(vec) = out.as_deref_mut() {
+            for nid in span_hits.into_iter().rev() {
+                vec.push(nid);
             }
         }
         hit

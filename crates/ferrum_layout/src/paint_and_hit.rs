@@ -1356,7 +1356,7 @@ fn front_hit_with_svg(
     svg: Option<(&Document, &mut InlineSvg<'_>)>,
 ) -> Option<(usize, NodeId, Rect)> {
     let mut result = None;
-    visit_hits(layout, placed, x, y, svg, |i, id, r| {
+    visit_hits(layout, placed, x, y, svg, false, |i, id, r| {
         result = Some((i, id, r));
         true
     });
@@ -1369,6 +1369,7 @@ fn visit_hits(
     screen_x: f32,
     screen_y: f32,
     mut svg: Option<(&Document, &mut InlineSvg<'_>)>,
+    all_svg_hits: bool,
     mut visit: impl FnMut(usize, NodeId, Rect) -> bool,
 ) {
     fn rounded(r: Rect, radii: [f32; 4], x: f32, y: f32) -> bool {
@@ -1518,11 +1519,21 @@ fn visit_hits(
                             && local_x <= content.width
                             && local_y >= 0.0
                             && local_y <= content.height
-                            && let Some(child_id) =
-                                inline_svg.hit_test(id, content.width, content.height, local_x, local_y)
-                            && visit(step.index, child_id, bb)
                         {
-                            return;
+                            if all_svg_hits {
+                                for child_id in inline_svg
+                                    .hit_test_all(id, content.width, content.height, local_x, local_y)
+                                {
+                                    if visit(step.index, child_id, bb) {
+                                        return;
+                                    }
+                                }
+                            } else if let Some(child_id) =
+                                inline_svg.hit_test(id, content.width, content.height, local_x, local_y)
+                                && visit(step.index, child_id, bb)
+                            {
+                                return;
+                            }
                         }
                         if !ln.style.pointer_events_none && visit(step.index, id, bb) {
                             return;
@@ -1547,7 +1558,7 @@ impl LayoutTree {
         }
         let placed=self.placements(scroll.0,scroll.1,Some(offsets));
         let mut seen=std::collections::HashSet::new();
-        visit_hits(self,&placed,x,y,None,|_,id,_|{
+        visit_hits(self,&placed,x,y,None,false,|_,id,_|{
             if seen.insert(id){ids.push(id);}
             first
         });
@@ -1581,7 +1592,7 @@ impl LayoutTree {
         let placed = self.placements(scroll.0, scroll.1, Some(offsets));
         let mut seen = std::collections::HashSet::new();
         let mut svg = InlineSvg::new(doc, styles);
-        visit_hits(self, &placed, x, y, Some((doc, &mut svg)), |_, id, _| {
+        visit_hits(self, &placed, x, y, Some((doc, &mut svg)), !first, |_, id, _| {
             if seen.insert(id) {
                 ids.push(id);
             }

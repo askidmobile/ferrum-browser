@@ -1662,6 +1662,7 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
         for name in [
             "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
             "stroke-width", "fill-rule", "text-anchor", "dominant-baseline", "pointer-events",
+            "overflow",
         ] {
             if let Some(v)=el.get_attr(name){
                 out.push(Declaration { property:name.to_owned(), value:v.to_owned(), important:false });

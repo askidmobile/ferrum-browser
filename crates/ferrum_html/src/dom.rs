@@ -180,6 +180,7 @@ impl ElementData {
             }
             fields.selected = fields.default_selected;
         }
+        self.sanitize_range_value();
     }
 
     fn for_clone(&self) -> Self {
@@ -928,6 +929,10 @@ impl Document {
             if el.get_attr(name).is_none() { return; }
             el.attribute_generation = change;
             el.attributes.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+            if name.eq_ignore_ascii_case("value") && !el.dirty_value {
+                el.input_value.clear();
+                el.selection = None;
+            }
             el.sync_fast_fields(false);
         }
         if name.eq_ignore_ascii_case("open") && !self.modal_dialogs.is_empty() {

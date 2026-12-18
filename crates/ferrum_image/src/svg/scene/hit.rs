@@ -14,6 +14,20 @@ fn hit_element(e: &Element) -> Option<SvgHit> {
     Some(e.dom_id.map_or(SvgHit::Geometry, SvgHit::Dom))
 }
 
+/// Whether a nested `<svg>` clips children to its `(0..width, 0..height)` viewport.
+/// Matches `Scene::render` so visible overflowing shapes remain hit-testable.
+pub(super) fn nested_svg_clips_viewport(e: &Element) -> bool {
+    if let Some(st) = &e.css.box_style {
+        return st.overflow_hidden;
+    }
+    e.attr("overflow").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "hidden" | "clip" | "scroll" | "auto"
+        )
+    })
+}
+
 fn is_display_none(e: &Element) -> bool {
     e.css
         .box_style
@@ -252,13 +266,7 @@ fn hit_shape_local(
 }
 
 impl Scene {
-    pub(super) fn hit_test(
-        &self,
-        content_w: f32,
-        content_h: f32,
-        local_x: f32,
-        local_y: f32,
-    ) -> Option<NodeId> {
+    fn root_hit_style(&self, content_w: f32, content_h: f32) -> Option<SvgStyle> {
         let root = self.nodes.first()?;
         let vb = geometry::view_box(root);
         let initial = vb.unwrap_or([0.0, 0.0, content_w.max(1.0), content_h.max(1.0)]);
@@ -268,10 +276,51 @@ impl Scene {
         let mut style = SvgStyle::default();
         style.transform = geometry::viewport(root, rect, content_w.max(1.0), content_h.max(1.0));
         style.viewport = (rect[2], rect[3]);
-        match self.hit_node(0, &style, local_x, local_y, &mut Budget::new(), Mode::Normal) {
+        Some(style)
+    }
+
+    pub(super) fn hit_test(
+        &self,
+        content_w: f32,
+        content_h: f32,
+        local_x: f32,
+        local_y: f32,
+    ) -> Option<NodeId> {
+        let style = self.root_hit_style(content_w, content_h)?;
+        match self.hit_node(
+            0,
+            &style,
+            local_x,
+            local_y,
+            &mut Budget::new(),
+            Mode::Normal,
+            None,
+        ) {
             Some(SvgHit::Dom(id)) => Some(id),
             _ => None,
         }
+    }
+
+    pub(super) fn hit_test_all(
+        &self,
+        content_w: f32,
+        content_h: f32,
+        local_x: f32,
+        local_y: f32,
+    ) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        if let Some(style) = self.root_hit_style(content_w, content_h) {
+            let _ = self.hit_node(
+                0,
+                &style,
+                local_x,
+                local_y,
+                &mut Budget::new(),
+                Mode::Normal,
+                Some(&mut out),
+            );
+        }
+        out
     }
 
     fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
@@ -303,7 +352,7 @@ impl Scene {
                     }
                 }
             } else if ce.name == "text" {
-                if self.hit_test_text(child, &st, px, py, b, true).is_some() {
+                if self.hit_test_text(child, &st, px, py, b, true, None).is_some() {
                     return true;
                 }
             } else if ce.name == "use" {
@@ -320,7 +369,7 @@ impl Scene {
                     let te = &scene.nodes[next];
                     let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
                     if te.name == "text" {
-                        if scene.hit_test_text(next, &tst, px, py, b, true).is_some() {
+                        if scene.hit_test_text(next, &tst, px, py, b, true, None).is_some() {
                             return true;
                         }
                     } else if let Some(inv) = tst.transform.inverse() {
@@ -335,6 +384,7 @@ impl Scene {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hit_node(
         &self,
         id: usize,
@@ -343,6 +393,7 @@ impl Scene {
         py: f32,
         b: &mut Budget,
         mode: Mode,
+        mut out: Option<&mut Vec<NodeId>>,
     ) -> Option<SvgHit> {
         let e = &self.nodes[id];
         if b.commands == 0 {
@@ -366,7 +417,9 @@ impl Scene {
             if nw <= 0.0 || nh <= 0.0 {
                 return None;
             }
-            if let Some(inv) = state.transform.inverse() {
+            if nested_svg_clips_viewport(e)
+                && let Some(inv) = state.transform.inverse()
+            {
                 let (lx, ly) = inv.apply(px, py);
                 if lx < 0.0 || lx > nw || ly < 0.0 || ly > nh {
                     return None;
@@ -430,7 +483,12 @@ impl Scene {
                             base.viewport = (vb[2], vb[3]);
                         }
                     }
-                    if valid && scene.hit_node(next, &base, px, py, b, Mode::Reference).is_some() {
+                    if valid && scene.hit_node(next, &base, px, py, b, Mode::Reference, None).is_some() {
+                        if let Some(vec) = out.as_deref_mut()
+                            && let Some(dom_id) = e.dom_id
+                        {
+                            vec.push(dom_id);
+                        }
                         hit_element(e)
                     } else {
                         None
@@ -439,7 +497,7 @@ impl Scene {
                     None
                 }
             }
-            "text" => self.hit_test_text(id, &state, px, py, b, false),
+            "text" => self.hit_test_text(id, &state, px, py, b, false, out),
             "image" | "foreignobject" => {
                 let can_hit = state.pointer_events != PointerEvents::None
                     && (state.visible
@@ -457,6 +515,11 @@ impl Scene {
                     let (x0, y0) = (e.length("x", w, 0.0), e.length("y", h, 0.0));
                     let (iw, ih) = (e.length("width", w, 0.0), e.length("height", h, 0.0));
                     if iw > 0.0 && ih > 0.0 && ux >= x0 && ux <= x0 + iw && uy >= y0 && uy <= y0 + ih {
+                        if let Some(vec) = out.as_deref_mut()
+                            && let Some(dom_id) = e.dom_id
+                        {
+                            vec.push(dom_id);
+                        }
                         hit_element(e)
                     } else {
                         None
@@ -472,6 +535,11 @@ impl Scene {
                 {
                     let (ux, uy) = inv.apply(px, py);
                     if hit_shape_local(e, &state, ux, uy, test_fill, test_stroke, false) {
+                        if let Some(vec) = out.as_deref_mut()
+                            && let Some(dom_id) = e.dom_id
+                        {
+                            vec.push(dom_id);
+                        }
                         hit_element(e)
                     } else {
                         None
@@ -487,7 +555,9 @@ impl Scene {
                     if b.commands == 0 {
                         break;
                     }
-                    if let Some(hit) = self.hit_node(child, &state, px, py, b, mode) {
+                    if let Some(vec) = out.as_deref_mut() {
+                        let _ = self.hit_node(child, &state, px, py, b, mode, Some(vec));
+                    } else if let Some(hit) = self.hit_node(child, &state, px, py, b, mode, None) {
                         found = Some(hit);
                         break;
                     }
@@ -677,5 +747,54 @@ mod tests {
         );
         // Far to the right of 'A' (x=80, y=68.4) -> clipped out, returns None!
         assert_eq!(svg.hit_test(root, 100.0, 100.0, 80.0, 68.4), None);
+    }
+
+    #[test]
+    fn hit_tests_nested_svg_overflow_and_collects_all_overlapping_shapes() {
+        let doc = parse_html(
+            r##"
+            <svg id="root" viewBox="0 0 100 100">
+                <rect id="back" x="0" y="0" width="50" height="50" fill="#111"/>
+                <rect id="front" x="0" y="0" width="50" height="50" fill="#222"/>
+                <svg id="vis" x="20" y="20" width="20" height="20" overflow="visible">
+                    <circle id="overflow-hit" cx="40" cy="10" r="8" fill="#ef4444"/>
+                </svg>
+                <svg id="hid" x="20" y="60" width="20" height="20" overflow="hidden">
+                    <circle id="overflow-clipped" cx="40" cy="10" r="8" fill="#3b82f6"/>
+                </svg>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("root").unwrap();
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        // Nested <svg overflow="visible"> paints and hits #overflow-hit at (60, 30).
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 60.0, 30.0),
+            doc.get_element_by_id("overflow-hit")
+        );
+        // Nested <svg overflow="hidden"> clips #overflow-clipped at (60, 70) in both paint & hit-test.
+        assert_eq!(svg.hit_test(root, 100.0, 100.0, 60.0, 70.0), None);
+        let img = svg.image(root, 100, 100, [0, 0, 0, 255]).unwrap();
+        let vis_px = &img.data[((30 * 100 + 60) * 4) as usize..][..4];
+        let hid_px = &img.data[((70 * 100 + 60) * 4) as usize..][..4];
+        assert!(vis_px[3] > 200 && vis_px[0] > 200, "visible overflow pixel should be red: {vis_px:?}");
+        assert_eq!(hid_px[3], 0, "hidden overflow pixel should be clipped: {hid_px:?}");
+
+        // hit_test_all returns both overlapping shapes in reverse paint order: front then back.
+        let hits = svg.hit_test_all(root, 100.0, 100.0, 10.0, 10.0);
+        assert_eq!(
+            hits,
+            vec![
+                doc.get_element_by_id("front").unwrap(),
+                doc.get_element_by_id("back").unwrap(),
+            ]
+        );
     }
 }

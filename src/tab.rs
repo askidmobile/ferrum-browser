@@ -254,6 +254,7 @@ pub struct Tab {
     active_range: Option<ActiveRangeDrag>,
     pub select_popup: Option<SelectPopup>,
     popup_click_consumed: bool,
+    popup_open_origin: Option<(f32, f32)>,
     suppress_char: bool,
     edited_field: Option<NodeId>,
     pub inspected_node: Option<NodeId>,
@@ -396,6 +397,7 @@ impl Tab {
             active_range: None,
             select_popup: None,
             popup_click_consumed: false,
+            popup_open_origin: None,
             suppress_char: false,
             edited_field: None,
             inspected_node: None,
@@ -734,6 +736,7 @@ impl Tab {
         self.press_target = None;
         self.active_range = None;
         self.popup_click_consumed = false;
+        self.popup_open_origin = None;
         self.mouse_buttons_mask = 0;
         self.pointer.suppress_mouse = false;
         if let Some(js) = &mut self.js {
@@ -5464,7 +5467,9 @@ impl Tab {
                 changed,
             });
         } else if let Some(select_id) = open_select_node {
-            self.open_select_popup(select_id);
+            if self.open_select_popup(select_id) {
+                self.popup_open_origin = Some((sx, sy));
+            }
         }
     }
 
@@ -5498,6 +5503,7 @@ impl Tab {
             w.post(Command::MouseUp(vp_rect,button,sx,sy,mods,menu));
             return TabAction::None;
         }
+        let open_origin = self.popup_open_origin.take();
         if std::mem::take(&mut self.popup_click_consumed) {
             let bit = match button {
                 MouseButton::Left => 1,
@@ -5509,6 +5515,53 @@ impl Tab {
             self.set_active_node(None);
             self.selecting_text = false;
             return TabAction::None;
+        }
+        if button == MouseButton::Left
+            && self.select_popup.is_some()
+            && self.sync_select_popup()
+            && open_origin.is_none_or(|(ox, oy)| (sx - ox).hypot(sy - oy) > 2.0)
+        {
+            let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
+            let mut inside_popup = false;
+            if let (Some(popup), Some(layout), Some(js)) =
+                (&self.select_popup, &self.layout, &mut self.js)
+            {
+                let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+                if let Some(geom) = select_popup_geometry(
+                    layout,
+                    &mut js.fonts,
+                    popup,
+                    vp_rect,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    Some(&offsets),
+                ) && geom.popup_rect.contains(sx, sy)
+                {
+                    inside_popup = true;
+                    let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                        .and_then(|idx| popup.items.get(idx))
+                        .filter(|it| !it.disabled)
+                        .and_then(|it| it.option_node);
+                    popup_hit = Some((popup.select_node, opt));
+                }
+            }
+            if inside_popup {
+                self.mouse_buttons_mask &= !1;
+                self.press_target = None;
+                self.set_active_node(None);
+                self.selecting_text = false;
+                if self.mouse_buttons_mask == 0
+                    && let Some(js) = &mut self.js
+                {
+                    js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
+                }
+                if let Some((select_id, Some(opt_id))) = popup_hit {
+                    self.select_popup = None;
+                    self.commit_select_option(select_id, opt_id);
+                }
+                return TabAction::None;
+            }
         }
         if let Some(id) = self.frames.pressed.take() {
             self.needs_repaint = true;

@@ -280,6 +280,18 @@ impl ElementData {
         spec.format(self.range_value())
     }
 
+    /// Applies HTML range value sanitization directly to stored `input_value`
+    /// whenever constraints (`min`/`max`/`step`/`type`/`value`) change.
+    pub fn sanitize_range_value(&mut self) {
+        if self.is_range_control() {
+            let sanitized = self.range_value_string();
+            if self.input_value != sanitized {
+                self.input_value = sanitized;
+                self.selection = None;
+            }
+        }
+    }
+
     pub fn is_text_control(&self) -> bool {
         self.tag_name == "textarea"
             || (self.tag_name == "input"
@@ -517,5 +529,21 @@ mod tests {
         assert_eq!(spec.format(4.0), "5");
         // 1.9 is strictly closer to 1 -> must round to 1.
         assert_eq!(spec.format(1.9), "1");
+    }
+
+    #[test]
+    fn range_constraint_changes_persist_sanitized_value() {
+        let mut doc = parse_html(r#"<input id="r" type="range" value="80">"#);
+        let id = doc.get_element_by_id("r").unwrap();
+        assert_eq!(doc.as_element(id).unwrap().range_value_string(), "80");
+
+        doc.set_attribute(id, "max", "40");
+        assert_eq!(doc.as_element(id).unwrap().input_value, "40");
+        assert_eq!(doc.as_element(id).unwrap().range_value_string(), "40");
+
+        // Expanding max back to 100 must keep the clamped value 40 rather than restoring 80.
+        doc.set_attribute(id, "max", "100");
+        assert_eq!(doc.as_element(id).unwrap().input_value, "40");
+        assert_eq!(doc.as_element(id).unwrap().range_value_string(), "40");
     }
 }

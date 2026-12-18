@@ -211,6 +211,25 @@ impl<'a> InlineSvg<'a> {
         let scene = self.build_scene(root, (content_w, content_h))?;
         scene.hit_test(content_w, content_h, local_x, local_y)
     }
+
+    /// Collects all hit child SVG elements inside inline `<svg>` `root` at `(local_x, local_y)`
+    /// in reverse paint order (frontmost first) for CSSOM `document.elementsFromPoint`.
+    pub fn hit_test_all(
+        &mut self,
+        root: NodeId,
+        content_w: f32,
+        content_h: f32,
+        local_x: f32,
+        local_y: f32,
+    ) -> Vec<NodeId> {
+        if content_w <= 0.0 || content_h <= 0.0 || !local_x.is_finite() || !local_y.is_finite() {
+            return Vec::new();
+        }
+        let Some(scene) = self.build_scene(root, (content_w, content_h)) else {
+            return Vec::new();
+        };
+        scene.hit_test_all(content_w, content_h, local_x, local_y)
+    }
 }
 
 struct Builder {

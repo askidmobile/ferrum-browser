@@ -395,6 +395,7 @@ impl Scene {
             return;
         }
         let (w, h) = state.viewport;
+        let mut vp_clip: Option<(Affine2D, f32, f32)> = None;
         if e.name == "svg" && id != 0 {
             state.transform = state
                 .transform
@@ -402,6 +403,9 @@ impl Scene {
             let (nw, nh) = (e.length("width", w, w), e.length("height", h, h));
             if nw <= 0. || nh <= 0. {
                 return;
+            }
+            if hit::nested_svg_clips_viewport(e) {
+                vp_clip = Some((state.transform, nw, nh));
             }
             let vb = geometry::view_box(e).unwrap_or([0., 0., nw, nh]);
             state.transform = state.transform.then(geometry::viewport(e, vb, nw, nh));
@@ -413,7 +417,7 @@ impl Scene {
         let opacity = state.opacity;
         state.opacity = 1.;
         b.active.push(key);
-        if clip.is_none() && mask.is_none() && blur.is_none() && opacity >= 1. {
+        if clip.is_none() && mask.is_none() && blur.is_none() && vp_clip.is_none() && opacity >= 1. {
             self.content(id, &state, dst, b, mode);
         } else {
             let n = (dst.width * dst.height) as usize;
@@ -456,6 +460,19 @@ impl Scene {
                         let lum = stencil == Mode::Mask
                             && self.nodes[ref_id].attr("mask-type") != Some("alpha");
                         effects::mask(&mut layer, &mat, lum);
+                    }
+                }
+                if let Some((vp_xf, nw, nh)) = vp_clip
+                    && let Some(inv) = vp_xf.inverse()
+                {
+                    for py in 0..layer.height {
+                        for px in 0..layer.width {
+                            let (lx, ly) = inv.apply(px as f32 + 0.5, py as f32 + 0.5);
+                            if lx < 0.0 || lx > nw || ly < 0.0 || ly > nh {
+                                let off = ((py * layer.width + px) * 4) as usize;
+                                layer.data[off..off + 4].fill(0);
+                            }
+                        }
                     }
                 }
                 effects::composite(dst, &layer, opacity);

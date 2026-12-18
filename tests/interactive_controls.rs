@@ -869,3 +869,93 @@ fn range_step_any_rejects_scripted_step_up_and_step_down_with_invalid_state() {
         "3"
     );
 }
+
+#[test]
+fn range_persists_sanitized_value_across_constraint_changes() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <input id="r" type="range" value="80">
+        </body>"#,
+    );
+    assert_eq!(
+        p.eval("(() => { const r = document.getElementById('r'); r.max = '40'; const a = r.value; r.max = '100'; const b = r.value; return a + ',' + b; })()"),
+        "40,40"
+    );
+}
+
+#[test]
+fn elements_from_point_returns_all_overlapping_svg_shapes_and_visible_nested_overflow() {
+    let mut p = Page::new(
+        r##"<!doctype html><body style="margin:0">
+        <svg id="svg" viewBox="0 0 100 100" style="position:absolute;left:0;top:0;width:100px;height:100px">
+            <rect id="back" x="0" y="0" width="50" height="50" fill="#94a3b8"/>
+            <rect id="front" x="0" y="0" width="50" height="50" fill="#3b82f6"/>
+            <svg id="nested" x="20" y="20" width="20" height="20" overflow="visible">
+                <circle id="overflow-circle" cx="40" cy="10" r="8" fill="#ef4444"/>
+            </svg>
+        </svg>
+        </body>"##,
+    );
+    assert_eq!(
+        p.eval("document.elementsFromPoint(10, 10).map(e => e.id || e.tagName).join(',')"),
+        "front,back,svg,HTML"
+    );
+    assert_eq!(
+        p.eval("document.elementFromPoint(60, 30).id"),
+        "overflow-circle"
+    );
+}
+
+#[test]
+fn select_popup_commits_option_on_press_drag_release_gesture() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <select id="sel" style="position:absolute;left:40px;top:30px;width:160px;height:30px;font-size:14px">
+            <option value="a">A</option>
+            <option value="b">B</option>
+            <option value="c">C</option>
+        </select>
+        <script>
+            window.log = [];
+            const sel = document.getElementById('sel');
+            sel.addEventListener('input', () => log.push('input:' + sel.value));
+            sel.addEventListener('change', () => log.push('change:' + sel.value));
+        </script></body>"#,
+    );
+    let vp = p.vp();
+    let sel_rect = p.elem_rect("sel");
+    let sel_cx = vp.x + sel_rect.x + sel_rect.width * 0.5;
+    let sel_cy = vp.y + sel_rect.y + sel_rect.height * 0.5;
+
+    // Single press-drag-release gesture: press closed select, drag down to option B, release!
+    p.mouse_down(sel_cx, sel_cy);
+    assert!(p.app.cur_tab().select_popup.is_some());
+    let geom = {
+        let tab = p.app.cur_tab_mut();
+        let popup = tab.select_popup.clone().unwrap();
+        let layout = tab.layout.clone().unwrap();
+        let offsets = ferrum_layout::ScrollAxes {
+            x: &tab.elem_scroll_x,
+            y: &tab.elem_scroll_y,
+        };
+        let js = tab.js.as_mut().unwrap();
+        ferrum_layout::select_popup_geometry(
+            &layout,
+            &mut js.fonts,
+            &popup,
+            vp,
+            tab.scroll_x,
+            tab.scroll_y,
+            tab.zoom,
+            Some(&offsets),
+        )
+        .unwrap()
+    };
+    let opt_b_x = geom.popup_rect.x + geom.popup_rect.width * 0.5;
+    let opt_b_y = geom.popup_rect.y + geom.pad_y + 1.5 * geom.row_height;
+    p.mouse_move(opt_b_x, opt_b_y);
+    p.mouse_up(opt_b_x, opt_b_y);
+    assert!(p.app.cur_tab().select_popup.is_none());
+    assert_eq!(p.eval("document.getElementById('sel').value"), "b");
+    assert_eq!(p.eval("log.join('|')"), "input:b|change:b");
+}
