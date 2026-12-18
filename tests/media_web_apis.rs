@@ -1,0 +1,668 @@
+//! Integration tests for W3C Media Capabilities (`decodingInfo`), Web Audio
+//! (`OfflineAudioContext`, `AudioBuffer.getChannelData()` `Float32Array`),
+//! UA-CH (`NavigatorUAData.getHighEntropyValues`), W3C Media Session
+//! (`navigator.mediaSession`, `MediaMetadata`), and `JsRuntime::set_net_waker`.
+use ferrum_html::parse_html;
+use ferrum_js::JsRuntime;
+use ferrum_net::{HttpClient, Url};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod common;
+use common::{response, server};
+
+fn page(url: &str) -> JsRuntime {
+    JsRuntime::new(
+        parse_html("<!doctype html><body><video id=v></video></body>"),
+        Url::parse(url).unwrap(),
+        HttpClient::new(),
+    )
+}
+
+fn eval(rt: &mut JsRuntime, code: &str) -> String {
+    let val = rt
+        .eval_script(code)
+        .unwrap_or_else(|e| panic!("script failed: {e}; console={:?}", rt.console));
+    rt.val_to_string(&val)
+}
+
+#[test]
+fn js_fetch_and_xhr_invoke_runtime_net_waker() {
+    let (base, peer) = server(2, |_req| {
+        thread::sleep(Duration::from_millis(20));
+        response(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            r#"{"ok":true}"#,
+        )
+    });
+    let mut rt = page(&base);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    rt.set_net_waker(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    // 1. Background `fetch()` wakes immediately when headers/body/completion arrive.
+    eval(
+        &mut rt,
+        r#"
+        var fetchOut = 'pending';
+        fetch('/one').then(r => r.text()).then(t => { fetchOut = t; });
+        "#,
+    );
+    assert!(rt.has_pending_requests());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "fetch() background completion must invoke JsRuntime net_waker without polling"
+    );
+    while rt.has_pending_requests() && Instant::now() < deadline {
+        rt.tick_timers_and_raf();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&mut rt, "fetchOut"), r#"{"ok":true}"#);
+
+    // 2. Background `XMLHttpRequest` also invokes net_waker on completion.
+    wakes.store(0, Ordering::SeqCst);
+    eval(
+        &mut rt,
+        r#"
+        var xhrOut = 'pending';
+        var x = new XMLHttpRequest();
+        x.open('GET', '/two', true);
+        x.onload = function() { xhrOut = x.responseText; };
+        x.send();
+        "#,
+    );
+    assert!(rt.has_pending_requests());
+    while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "XMLHttpRequest background completion must invoke JsRuntime net_waker"
+    );
+    while rt.has_pending_requests() && Instant::now() < deadline {
+        rt.tick_timers_and_raf();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&mut rt, "xhrOut"), r#"{"ok":true}"#);
+
+    // 3. `blob:` fetch also signals net_waker so queued delivery drains promptly.
+    wakes.store(0, Ordering::SeqCst);
+    eval(
+        &mut rt,
+        r#"
+        var blobOut = 'pending';
+        var bu = URL.createObjectURL(new Blob(['hello-blob'], { type: 'text/plain' }));
+        fetch(bu).then(r => r.text()).then(t => { blobOut = t; });
+        "#,
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "blob: fetch() must invoke net_waker"
+    );
+    while rt.has_pending_requests() && Instant::now() < deadline {
+        rt.tick_timers_and_raf();
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(eval(&mut rt, "blobOut"), "hello-blob");
+
+    peer.join().unwrap();
+}
+
+#[test]
+fn media_capabilities_decoding_info_validation_and_ferrum_media_support() {
+    let mut rt = page("https://media.test/");
+    eval(
+        &mut rt,
+        r#"
+        var results = {};
+        function expectTypeError(key, p) {
+            p.then(
+                () => { results[key] = 'unexpected-resolve'; },
+                e => { results[key] = (e instanceof TypeError) ? 'TypeError' : ('other:' + e); }
+            );
+        }
+        function recordInfo(key, p) {
+            p.then(
+                info => {
+                    results[key] = [
+                        info.supported,
+                        info.smooth,
+                        info.powerEfficient,
+                        info.keySystemAccess === null
+                    ].join(',');
+                },
+                e => { results[key] = 'rejected:' + e; }
+            );
+        }
+
+        // Interface surface & illegal constructor
+        var ctorThrows = false;
+        try { new MediaCapabilities(); } catch (e) { ctorThrows = e instanceof TypeError; }
+        results.iface = [
+            navigator.mediaCapabilities instanceof MediaCapabilities,
+            Object.prototype.toString.call(navigator.mediaCapabilities),
+            MediaCapabilities.prototype.decodingInfo.length,
+            ctorThrows
+        ].join(',');
+
+        // Invalid invocations & configs must reject with TypeError (not throw synchronously)
+        expectTypeError('brand', MediaCapabilities.prototype.decodingInfo.call({}, {
+            type: 'file', audio: { contentType: 'audio/wav' }
+        }));
+        expectTypeError('missingArg', navigator.mediaCapabilities.decodingInfo());
+        expectTypeError('nullArg', navigator.mediaCapabilities.decodingInfo(null));
+        expectTypeError('primArg', navigator.mediaCapabilities.decodingInfo('file'));
+        expectTypeError('missingType', navigator.mediaCapabilities.decodingInfo({
+            audio: { contentType: 'audio/wav' }
+        }));
+        expectTypeError('badType', navigator.mediaCapabilities.decodingInfo({
+            type: 'webrtc', audio: { contentType: 'audio/wav' }
+        }));
+        expectTypeError('noStreams', navigator.mediaCapabilities.decodingInfo({ type: 'file' }));
+        expectTypeError('badVideoMime', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'audio/webm; codecs="opus"', width: 640, height: 360, bitrate: 500000, framerate: 30 }
+        }));
+        expectTypeError('multiCodecVideo', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E, mp4a.40.2"', width: 640, height: 360, bitrate: 500000, framerate: 30 }
+        }));
+        expectTypeError('zeroWidth', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 0, height: 360, bitrate: 500000, framerate: 30 }
+        }));
+        expectTypeError('negHeight', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 640, height: -1, bitrate: 500000, framerate: 30 }
+        }));
+        expectTypeError('nanBitrate', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 640, height: 360, bitrate: NaN, framerate: 30 }
+        }));
+        expectTypeError('zeroFps', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 640, height: 360, bitrate: 500000, framerate: 0 }
+        }));
+        expectTypeError('infFps', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/mp4; codecs="avc1.42E01E"', width: 640, height: 360, bitrate: 500000, framerate: Infinity }
+        }));
+        expectTypeError('badAudioMime', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'video/webm; codecs="vp9"' }
+        }));
+        expectTypeError('badChannels', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav', channels: '0' }
+        }));
+        expectTypeError('badSampleRate', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav', samplerate: 0 }
+        }));
+        expectTypeError('ksOnFile', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav' },
+            keySystemConfiguration: { keySystem: 'com.widevine.alpha' }
+        }));
+        expectTypeError('ksEmpty', navigator.mediaCapabilities.decodingInfo({
+            type: 'media-source',
+            audio: { contentType: 'audio/webm; codecs="opus"' },
+            keySystemConfiguration: { keySystem: '' }
+        }));
+
+        // Supported / unsupported resolution consistent with ferrum_media
+        recordInfo('wavFile', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            audio: { contentType: 'audio/wav', channels: '2', bitrate: 1411200, samplerate: 44100 }
+        }));
+        recordInfo('wavMse', navigator.mediaCapabilities.decodingInfo({
+            type: 'media-source',
+            audio: { contentType: 'audio/wav' }
+        }));
+        recordInfo('hevcUnsupported', navigator.mediaCapabilities.decodingInfo({
+            type: 'media-source',
+            video: { contentType: 'video/mp4; codecs="hev1.1.6.L93.B0"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }
+        }));
+        recordInfo('theoraUnsupported', navigator.mediaCapabilities.decodingInfo({
+            type: 'file',
+            video: { contentType: 'video/ogg; codecs="theora"', width: 640, height: 360, bitrate: 800000, framerate: 24 }
+        }));
+        recordInfo('drmUnsupported', navigator.mediaCapabilities.decodingInfo({
+            type: 'media-source',
+            video: { contentType: 'video/webm; codecs="vp09.00.10.08"', width: 1280, height: 720, bitrate: 2000000, framerate: 30 },
+            keySystemConfiguration: { keySystem: 'com.widevine.alpha', video: { robustness: 'SW_SECURE_CRYPTO' } }
+        }));
+        recordInfo('hdrUnsupported', navigator.mediaCapabilities.decodingInfo({
+            type: 'media-source',
+            video: { contentType: 'video/webm; codecs="vp09.00.10.08"', width: 1280, height: 720, bitrate: 2000000, framerate: 30, transferFunction: 'pq' }
+        }));
+
+        // Cross-check parity with MediaSource.isTypeSupported and video.canPlayType
+        var vEl = document.getElementById('v');
+        var probes = [
+            ['video/webm; codecs="vp09.00.10.08"', true],
+            ['video/mp4; codecs="av01.0.05M.08"', true],
+            ['video/mp4; codecs="avc1.42E01E"', true],
+            ['audio/webm; codecs="opus"', false],
+            ['audio/mp4; codecs="mp4a.40.2"', false]
+        ];
+        Promise.all(probes.map(function(entry) {
+            var ct = entry[0], isVid = entry[1];
+            var mseCfg = isVid
+                ? { type: 'media-source', video: { contentType: ct, width: 1280, height: 720, bitrate: 1500000, framerate: 29.97 } }
+                : { type: 'media-source', audio: { contentType: ct, channels: '2', bitrate: 128000, samplerate: 48000 } };
+            var fileCfg = isVid
+                ? { type: 'file', video: { contentType: ct, width: 1280, height: 720, bitrate: 1500000, framerate: 29.97 } }
+                : { type: 'file', audio: { contentType: ct, channels: '2', bitrate: 128000, samplerate: 48000 } };
+            return Promise.all([
+                navigator.mediaCapabilities.decodingInfo(mseCfg),
+                navigator.mediaCapabilities.decodingInfo(fileCfg)
+            ]).then(function(pair) {
+                var mseMatch = pair[0].supported === MediaSource.isTypeSupported(ct)
+                    && pair[0].smooth === pair[0].supported
+                    && pair[0].powerEfficient === pair[0].supported;
+                var fileMatch = pair[1].supported === (vEl.canPlayType(ct) !== '')
+                    && pair[1].smooth === pair[1].supported
+                    && pair[1].powerEfficient === pair[1].supported;
+                return mseMatch && fileMatch;
+            });
+        })).then(function(flags) {
+            results.parity = flags.every(Boolean);
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+    assert_eq!(
+        eval(&mut rt, "results.iface"),
+        "true|[object MediaCapabilities]|1|true".replace('|', ",")
+    );
+    for key in [
+        "brand",
+        "missingArg",
+        "nullArg",
+        "primArg",
+        "missingType",
+        "badType",
+        "noStreams",
+        "badVideoMime",
+        "multiCodecVideo",
+        "zeroWidth",
+        "negHeight",
+        "nanBitrate",
+        "zeroFps",
+        "infFps",
+        "badAudioMime",
+        "badChannels",
+        "badSampleRate",
+        "ksOnFile",
+        "ksEmpty",
+    ] {
+        assert_eq!(
+            eval(&mut rt, &format!("results.{key}")),
+            "TypeError",
+            "expected TypeError for {key}"
+        );
+    }
+    assert_eq!(eval(&mut rt, "results.wavFile"), "true,true,true,true");
+    assert_eq!(eval(&mut rt, "results.wavMse"), "false,false,false,true");
+    assert_eq!(
+        eval(&mut rt, "results.hevcUnsupported"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.theoraUnsupported"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.drmUnsupported"),
+        "false,false,false,true"
+    );
+    assert_eq!(
+        eval(&mut rt, "results.hdrUnsupported"),
+        "false,false,false,true"
+    );
+    assert_eq!(eval(&mut rt, "results.parity"), "true");
+}
+
+#[test]
+fn offline_audio_context_and_float32_audio_buffer_lifecycle() {
+    let mut rt = page("https://audio.test/");
+    eval(
+        &mut rt,
+        r#"
+        var log = {};
+
+        // 1. Inheritance and separation from AudioContext
+        var ac = new AudioContext();
+        var off1 = new OfflineAudioContext(2, 128, 48000);
+        var off2 = new OfflineAudioContext({ length: 64, sampleRate: 44100 });
+        var baseThrows = false;
+        try { new BaseAudioContext(); } catch (e) { baseThrows = e instanceof TypeError; }
+        var noNewThrows = false;
+        try { OfflineAudioContext(1, 64, 44100); } catch (e) { noNewThrows = e instanceof TypeError; }
+
+        log.hierarchy = [
+            OfflineAudioContext !== AudioContext,
+            off1 instanceof OfflineAudioContext,
+            off1 instanceof BaseAudioContext,
+            off1 instanceof EventTarget,
+            !(off1 instanceof AudioContext),
+            ac instanceof AudioContext,
+            ac instanceof BaseAudioContext,
+            ac instanceof EventTarget,
+            !(ac instanceof OfflineAudioContext),
+            baseThrows,
+            noNewThrows,
+            off1.length,
+            off1.sampleRate,
+            off1.state,
+            off1.oncomplete === null,
+            off1.destination.maxChannelCount,
+            off2.length,
+            off2.sampleRate,
+            off2.destination.maxChannelCount
+        ].join('|');
+
+        // 2. Bounds validation
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+        log.validation = [
+            errName(() => new OfflineAudioContext()),
+            errName(() => new OfflineAudioContext(1, 64)),
+            errName(() => new OfflineAudioContext({})),
+            errName(() => new OfflineAudioContext(0, 64, 44100)),
+            errName(() => new OfflineAudioContext(33, 64, 44100)),
+            errName(() => new OfflineAudioContext(-1, 64, 44100)),
+            errName(() => new OfflineAudioContext(1, 0, 44100)),
+            errName(() => new OfflineAudioContext(1, 64, 1000)),
+            errName(() => new OfflineAudioContext(1, 64, NaN)),
+            errName(() => new OfflineAudioContext(1, 100000000, 44100))
+        ].join('|');
+
+        // 3. Real-world Web Audio probe graph (oscillator + dynamics compressor) + startRendering()
+        var osc = off1.createOscillator();
+        osc.type = 'triangle';
+        var chained = osc.frequency.setValueAtTime(10000, off1.currentTime) === osc.frequency;
+        var comp = off1.createDynamicsCompressor();
+        comp.threshold.setValueAtTime(-50, off1.currentTime);
+        comp.knee.setValueAtTime(40, off1.currentTime);
+        comp.ratio.setValueAtTime(12, off1.currentTime);
+        comp.attack.setValueAtTime(0, off1.currentTime);
+        comp.release.setValueAtTime(0.25, off1.currentTime);
+        osc.connect(comp);
+        comp.connect(off1.destination);
+        osc.start(0);
+
+        var completeEvents = [];
+        var resolvedBuf = null;
+        var secondReject = 'pending';
+
+        var p1 = off1.startRendering();
+        log.stateWhileRunning = off1.state;
+        // Listeners attached in the same turn after startRendering() must still fire.
+        off1.oncomplete = function(e) {
+            completeEvents.push(['oncomplete', e instanceof OfflineAudioCompletionEvent, e instanceof Event, e.type, e.isTrusted, e.target === off1, e.renderedBuffer].join(':'));
+            log.oncompleteBuf = e.renderedBuffer;
+        };
+        off1.addEventListener('complete', function(e) {
+            completeEvents.push(['listener', e.type, e.renderedBuffer instanceof AudioBuffer].join(':'));
+        });
+        p1.then(function(buf) {
+            resolvedBuf = buf;
+            log.afterRender = [
+                buf instanceof AudioBuffer,
+                buf === log.oncompleteBuf,
+                buf.numberOfChannels,
+                buf.length,
+                buf.sampleRate,
+                off1.state,
+                chained,
+                buf.getChannelData(0) instanceof Float32Array,
+                buf.getChannelData(0).length,
+                buf.getChannelData(0) === buf.getChannelData(0),
+                buf.getChannelData(0) !== buf.getChannelData(1),
+                completeEvents.length
+            ].join('|');
+        });
+        off1.startRendering().then(
+            () => { secondReject = 'resolved'; },
+            e => { secondReject = [e instanceof DOMException, e.name, e.code].join(','); }
+        );
+
+        // 4. AudioBuffer Float32Array channel identity, bounds, copyFromChannel/copyToChannel
+        var buf = ac.createBuffer(2, 8, 44100);
+        var ch0 = buf.getChannelData(0);
+        var ch1 = buf.getChannelData(1);
+        ch0[0] = 0.25;
+        ch0[1] = -0.5;
+        ch0[2] = 0.75;
+        ch0[3] = 1.0;
+
+        var dst = new Float32Array(4);
+        buf.copyFromChannel(dst, 0, 1);
+        var src = new Float32Array([0.125, 0.375, 0.625]);
+        buf.copyToChannel(src, 1, 2);
+        // Self-aliasing copy must not panic or corrupt overlapping elements
+        buf.copyToChannel(ch0.subarray(0, 3), 0, 1);
+        // Non-zero byteOffset view
+        var ab = new ArrayBuffer(24);
+        var subDst = new Float32Array(ab, 8, 3);
+        buf.copyFromChannel(subDst, 1, 2);
+
+        log.buffer = [
+            ch0 instanceof Float32Array,
+            buf.getChannelData(0) === ch0,
+            buf.getChannelData(0)[0],
+            buf.getChannelData(0)[1],
+            buf.getChannelData(0)[2],
+            buf.getChannelData(0)[3],
+            dst[0], dst[1], dst[2], dst[3],
+            ch1[2], ch1[3], ch1[4],
+            subDst[0], subDst[1], subDst[2],
+            errName(() => buf.getChannelData(2)),
+            errName(() => buf.getChannelData(-1)),
+            errName(() => buf.copyFromChannel(dst, 2)),
+            errName(() => buf.copyToChannel(new Int32Array(4), 0))
+        ].join('|');
+        globalThis._keepBuf = buf;
+        globalThis._keepCh0 = ch0;
+        "#,
+    );
+    rt.drain_microtasks();
+    // Verify GC retains AudioBuffer channel Float32Arrays without losing identity or data.
+    rt.collect_garbage();
+
+    assert_eq!(
+        eval(&mut rt, "log.hierarchy"),
+        "true|true|true|true|true|true|true|true|true|true|true|128|48000|suspended|true|2|64|44100|1"
+    );
+    assert_eq!(
+        eval(&mut rt, "log.validation"),
+        "TypeError|TypeError|TypeError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|TypeError|RangeError"
+    );
+    assert_eq!(eval(&mut rt, "log.stateWhileRunning"), "running");
+    assert_eq!(
+        eval(&mut rt, "log.afterRender"),
+        "true|true|2|128|48000|closed|true|true|128|true|true|2"
+    );
+    assert_eq!(eval(&mut rt, "secondReject"), "true,InvalidStateError,11");
+    assert_eq!(
+        eval(&mut rt, "log.buffer"),
+        "true|true|0.25|0.25|-0.5|0.75|-0.5|0.75|1|0|0.125|0.375|0.625|0.125|0.375|0.625|IndexSizeError|IndexSizeError|IndexSizeError|TypeError"
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "_keepBuf.getChannelData(0) === _keepCh0 && _keepBuf.getChannelData(0)[0] === 0.25"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn navigator_uadata_high_entropy_values_and_media_session_api() {
+    let mut rt = page("https://media.test/watch/123");
+    eval(
+        &mut rt,
+        r#"
+        var ua = {};
+        function expectReject(key, p) {
+            p.then(
+                () => { ua[key] = 'resolved'; },
+                e => { ua[key] = (e instanceof TypeError) ? 'TypeError' : String(e); }
+            );
+        }
+
+        // UA-CH getHighEntropyValues validation
+        expectReject('missing', navigator.userAgentData.getHighEntropyValues());
+        expectReject('nullHint', navigator.userAgentData.getHighEntropyValues(null));
+        expectReject('stringHint', navigator.userAgentData.getHighEntropyValues('architecture'));
+        expectReject('numHint', navigator.userAgentData.getHighEntropyValues(123));
+        expectReject('plainObj', navigator.userAgentData.getHighEntropyValues({}));
+        expectReject('symElem', navigator.userAgentData.getHighEntropyValues([Symbol('x')]));
+        expectReject('badThis', NavigatorUAData.prototype.getHighEntropyValues.call({}, []));
+
+        navigator.userAgentData.getHighEntropyValues([]).then(v => {
+            ua.emptyKeys = Object.keys(v).sort().join(',');
+        });
+        navigator.userAgentData.getHighEntropyValues(['architecture', 'platformVersion', 'unknownHint']).then(v => {
+            ua.subset = [
+                Object.keys(v).sort().join(','),
+                v.architecture,
+                v.platformVersion,
+                v.platform,
+                v.mobile,
+                'bitness' in v,
+                'fullVersionList' in v,
+                'unknownHint' in v
+            ].join('|');
+        });
+        navigator.userAgentData.getHighEntropyValues(new Set([
+            'architecture', 'bitness', 'formFactors', 'fullVersionList',
+            'model', 'platformVersion', 'uaFullVersion', 'wow64'
+        ])).then(v => {
+            ua.all = [
+                Object.keys(v).sort().join(','),
+                v.architecture,
+                v.bitness,
+                v.formFactors.join(','),
+                v.fullVersionList.length,
+                v.model === '',
+                v.platformVersion,
+                v.uaFullVersion.length > 0,
+                v.wow64
+            ].join('|');
+        });
+
+        // W3C Media Session & MediaMetadata
+        var ms = navigator.mediaSession;
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+        var emptyMeta = new MediaMetadata();
+        var meta = new MediaMetadata({
+            title: 'Demo Track',
+            artist: 'Ferrum Artist',
+            album: 'Test Album',
+            artwork: [
+                { src: '/poster.png', sizes: '512x512', type: 'image/png' }
+            ]
+        });
+        ms.metadata = meta;
+        ms.playbackState = 'playing';
+        var stateAfterPlaying = ms.playbackState;
+        ms.playbackState = 'not-a-valid-state'; // ignored per WebIDL enum setter
+        var stateAfterInvalid = ms.playbackState;
+        ms.playbackState = 'paused';
+        var stateAfterPaused = ms.playbackState;
+
+        var handlerFn = function() {};
+        ms.setActionHandler('play', handlerFn);
+        ms.setActionHandler('pause', handlerFn);
+        ms.setActionHandler('seekto', null);
+        ms.setPositionState({ duration: 120, playbackRate: 1.5, position: 30 });
+        ms.setPositionState({ duration: Infinity, playbackRate: 1, position: 10 });
+        ms.setPositionState({});
+        ms.setPositionState(null);
+        ms.setPositionState();
+
+        globalThis._msOut = [
+            ms instanceof MediaSession,
+            meta instanceof MediaMetadata,
+            emptyMeta.title === '' && emptyMeta.artist === '' && emptyMeta.album === '' && emptyMeta.artwork.length === 0,
+            meta.title,
+            meta.artist,
+            meta.album,
+            meta.artwork.length,
+            meta.artwork[0].src,
+            meta.artwork[0].sizes,
+            meta.artwork[0].type,
+            Object.isFrozen(meta.artwork),
+            ms.metadata === meta,
+            stateAfterPlaying,
+            stateAfterInvalid,
+            stateAfterPaused,
+            errName(() => new MediaSession()),
+            errName(() => MediaMetadata()),
+            errName(() => new MediaMetadata({ artwork: [{ sizes: '96x96' }] })),
+            errName(() => new MediaMetadata({ artwork: 'bad' })),
+            errName(() => { ms.metadata = {}; }),
+            errName(() => { ms.playbackState = Symbol('s'); }),
+            errName(() => ms.setActionHandler('bogus', handlerFn)),
+            errName(() => ms.setActionHandler('play', 123)),
+            errName(() => ms.setActionHandler('play')),
+            errName(() => ms.setPositionState({ position: 5 })),
+            errName(() => ms.setPositionState({ duration: -1 })),
+            errName(() => ms.setPositionState({ duration: NaN })),
+            errName(() => ms.setPositionState({ duration: 60, playbackRate: 0 })),
+            errName(() => ms.setPositionState({ duration: 60, playbackRate: Infinity })),
+            errName(() => ms.setPositionState({ duration: 60, position: -1 })),
+            errName(() => ms.setPositionState({ duration: 60, position: 61 }))
+        ].join('|');
+        "#,
+    );
+    rt.drain_microtasks();
+    rt.collect_garbage();
+
+    for key in [
+        "missing",
+        "nullHint",
+        "stringHint",
+        "numHint",
+        "plainObj",
+        "symElem",
+        "badThis",
+    ] {
+        assert_eq!(eval(&mut rt, &format!("ua.{key}")), "TypeError", "{key}");
+    }
+    assert_eq!(eval(&mut rt, "ua.emptyKeys"), "brands,mobile,platform");
+    assert_eq!(
+        eval(&mut rt, "ua.subset"),
+        "architecture,brands,mobile,platform,platformVersion|x86|19.0.0|Windows|false|false|false|false"
+    );
+    assert_eq!(
+        eval(&mut rt, "ua.all"),
+        "architecture,bitness,brands,formFactors,fullVersionList,mobile,model,platform,platformVersion,uaFullVersion,wow64|x86|64|Desktop|3|true|19.0.0|true|false"
+    );
+    assert_eq!(
+        eval(&mut rt, "_msOut"),
+        "true|true|true|Demo Track|Ferrum Artist|Test Album|1|https://media.test/poster.png|512x512|image/png|true|true|playing|playing|paused|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"
+    );
+    // Verify MediaSession metadata survives GC cleanly.
+    assert_eq!(
+        eval(&mut rt, "navigator.mediaSession.metadata.artwork[0].src"),
+        "https://media.test/poster.png"
+    );
+}

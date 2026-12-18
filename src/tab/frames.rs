@@ -309,6 +309,9 @@ impl Tab {
             300.,
             150.,
         ));
+        if let Some(waker) = &self.net_waker {
+            tab.set_net_waker(Arc::clone(waker));
+        }
         tab.session_storage = if opaque {
             Default::default()
         } else {

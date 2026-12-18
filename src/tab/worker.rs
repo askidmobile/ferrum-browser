@@ -1240,7 +1240,10 @@ fn image_anim_delay_ms(tab: &Tab, now: Instant) -> Option<u32> {
         return None;
     }
     let deadline = tab.next_image_animation_deadline()?;
-    let rem = deadline.saturating_duration_since(now);
+    let mut rem = deadline.saturating_duration_since(now);
+    if let Some(timer_rem) = tab.next_js_timer_delay() {
+        rem = rem.min(timer_rem);
+    }
     let ms = rem
         .as_secs()
         .saturating_mul(1000)
@@ -2102,9 +2105,20 @@ impl Tab {
     }
     pub(crate) fn time_until_tick(&self, now: Instant) -> Option<Duration> {
         let Some(client) = self.worker.as_ref() else {
-            return self
+            let mut wait = self
                 .next_image_animation_deadline()
                 .map(|deadline| deadline.saturating_duration_since(now));
+            if let Some(timer_wait) = self.next_js_timer_delay() {
+                wait = Some(wait.map_or(timer_wait, |w| w.min(timer_wait)));
+            }
+            if self.is_loading() || self.has_pending_js_requests() {
+                let fast = tick_interval(true, true, self.page_visible);
+                wait = Some(wait.map_or(fast, |w| w.min(fast)));
+            } else if self.has_fast_active_work() {
+                let fast = tick_interval(false, true, self.page_visible);
+                wait = Some(wait.map_or(fast, |w| w.min(fast)));
+            }
+            return wait;
         };
         let state = client.pipe.lock();
         if state.closed {
@@ -2608,5 +2622,121 @@ mod frame_present_tests {
         assert!(gpu.clip_rect.x + gpu.clip_rect.width <= vp.x + vp.width + 0.01);
         assert!(gpu.clip_rect.y + gpu.clip_rect.height <= vp.y + vp.height + 0.01);
         assert_eq!(gpu.serial, 7);
+    }
+
+    #[test]
+    fn tab_net_waker_wakes_on_js_fetch_and_time_until_tick_avoids_idle_stall() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(30));
+                let body = "spa-ok";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut storage = BrowserStorage::in_memory();
+        let mut tab = Tab::empty(1, base.clone(), HttpClient::new(), &storage, 800., 600.);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        tab.set_net_waker(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        tab.install_html_document(
+            base,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        // 1. Genuinely idle non-worker tab sleeps cleanly (no active fast work, no tick wait).
+        assert!(!tab.is_loading());
+        assert!(!tab.has_fast_active_work());
+        assert_eq!(tab.time_until_tick(Instant::now()), None);
+
+        // 2. Loading non-worker tab must not wait 100ms per hop.
+        tab.pending_requests = 1;
+        assert!(tab.is_loading());
+        assert!(tab.has_fast_active_work());
+        assert_eq!(
+            tab.time_until_tick(Instant::now()),
+            Some(Duration::from_millis(12))
+        );
+        tab.pending_requests = 0;
+
+        // 3. Far-future timer does not spin at 60Hz; imminent timer activates fast ticking.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("var farId = setTimeout(function(){}, 5000);")
+            .unwrap();
+        assert!(!tab.has_fast_active_work());
+        let far_wait = tab.time_until_tick(Instant::now()).expect("far timer wait");
+        assert!(far_wait > Duration::from_secs(1));
+
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("var nearId = setTimeout(function(){}, 20);")
+            .unwrap();
+        assert!(tab.has_fast_active_work());
+        let near_wait = tab.time_until_tick(Instant::now()).expect("near timer wait");
+        assert!(near_wait <= Duration::from_millis(20));
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("clearTimeout(farId); clearTimeout(nearId);")
+            .unwrap();
+        assert!(!tab.has_fast_active_work());
+        assert_eq!(tab.time_until_tick(Instant::now()), None);
+
+        // 4. Pending JS fetch() activates fast work, lowers time_until_tick, and fires net_waker.
+        wakes.store(0, Ordering::SeqCst);
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("var spaRes = ''; fetch('/api').then(r => r.text()).then(t => { spaRes = t; });")
+            .unwrap();
+        assert!(tab.has_pending_js_requests());
+        assert!(tab.has_fast_active_work());
+        assert_eq!(
+            tab.time_until_tick(Instant::now()),
+            Some(Duration::from_millis(12))
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "Tab net_waker must fire immediately when background JS fetch() completes"
+        );
+        while tab.has_pending_js_requests() && Instant::now() < deadline {
+            tab.tick(&mut storage);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let val = tab.js.as_mut().unwrap().eval_script("spaRes").unwrap();
+        assert_eq!(tab.js.as_mut().unwrap().val_to_string(&val), "spa-ok");
+        assert!(!tab.has_fast_active_work());
+        assert_eq!(tab.time_until_tick(Instant::now()), None);
+
+        srv.join().unwrap();
     }
 }

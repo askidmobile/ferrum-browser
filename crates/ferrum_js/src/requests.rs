@@ -95,6 +95,7 @@ pub(crate) struct Requests {
     running_origin: HashMap<u64, String>,
     pending: HashMap<u64, Pending>,
     queue: VecDeque<Job>,
+    pub(crate) net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     pub xhr: HashMap<ObjId, crate::xhr::State>,
     pub targets: HashMap<ObjId, HashMap<&'static str, ObjId>>,
 }
@@ -110,9 +111,18 @@ impl Default for Requests {
             running_origin: HashMap::new(),
             pending: HashMap::new(),
             queue: VecDeque::new(),
+            net_waker: None,
             xhr: HashMap::new(),
             targets: HashMap::new(),
         }
+    }
+}
+impl JsRuntime {
+    /// Registers a wake callback invoked by background JS network workers
+    /// (`fetch()`, `XMLHttpRequest`, ES module imports) as soon as response
+    /// progress or completion is queued for delivery on the document thread.
+    pub fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.requests.net_waker = Some(waker);
     }
 }
 impl Requests {
@@ -322,10 +332,14 @@ fn run_queue(rt: &mut JsRuntime) {
             .or_insert(0) += 1;
         rt.requests.running_origin.insert(id, key);
         let tx = rt.requests.sender.clone();
+        let waker = rt.requests.net_waker.clone();
         if req.url.scheme == "blob" {
             let response = blob_response(rt, &req, blob.as_deref());
             let _ = rt.requests.pending[&id].done.set(Instant::now());
             let _ = tx.send((id, response));
+            if let Some(wake) = &waker {
+                wake();
+            }
             continue;
         }
         let client = rt.http_client.clone();
@@ -337,7 +351,7 @@ fn run_queue(rt: &mut JsRuntime) {
         let progress = if req.keepalive {
             None
         } else {
-            Some(download::attach(pending))
+            Some(download::attach(pending, waker.clone()))
         };
         ferrum_net::dispatch_http(
             move || {
@@ -360,6 +374,9 @@ fn run_queue(rt: &mut JsRuntime) {
             move |result| {
                 let _ = done.set(Instant::now());
                 let _ = tx.send((id, result));
+                if let Some(wake) = &waker {
+                    wake();
+                }
             },
         );
     }
