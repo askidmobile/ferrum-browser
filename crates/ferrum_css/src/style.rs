@@ -1841,7 +1841,7 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
     if el.namespace == ferrum_html::Namespace::Svg {
         for name in [
             "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
-            "stroke-width", "stroke-dashoffset", "stroke-dasharray", "fill-rule",
+            "stroke-width", "stroke-linecap", "stroke-dashoffset", "stroke-dasharray", "fill-rule",
             "text-anchor", "dominant-baseline",
         ] {
             if let Some(v)=el.get_attr(name){
@@ -2727,8 +2727,9 @@ fn apply_declaration(
                 st.set_border_radius_corner(3, r);
             }
         }
-        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-dashoffset"
-        | "stroke-dasharray" | "fill-rule" | "text-anchor" | "dominant-baseline" => {
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap"
+        | "stroke-dashoffset" | "stroke-dasharray" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => {
             vector::apply(st, prop, val, ctx)
         }
         "fill" | "stroke" => {

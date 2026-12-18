@@ -47,6 +47,26 @@ impl Affine2D {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum StrokeLineCap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+fn parse_stroke_linecap(value: &str) -> Option<StrokeLineCap> {
+    if value.eq_ignore_ascii_case("butt") {
+        Some(StrokeLineCap::Butt)
+    } else if value.eq_ignore_ascii_case("round") {
+        Some(StrokeLineCap::Round)
+    } else if value.eq_ignore_ascii_case("square") {
+        Some(StrokeLineCap::Square)
+    } else {
+        None
+    }
+}
+
 #[derive(Clone)]
 struct SvgStyle {
     fill: Option<[u8; 4]>,
@@ -59,6 +79,7 @@ struct SvgStyle {
     stroke_link: Option<std::rc::Rc<str>>,
     stroke: Option<[u8; 4]>,
     stroke_width: f32,
+    stroke_linecap: StrokeLineCap,
     stroke_dasharray: Vec<f32>,
     stroke_dashoffset: f32,
     opacity: f32,
@@ -81,6 +102,7 @@ impl Default for SvgStyle {
             stroke_link: None,
             stroke: None,
             stroke_width: 1.0,
+            stroke_linecap: StrokeLineCap::Butt,
             stroke_dasharray: Vec::new(),
             stroke_dashoffset: 0.0,
             opacity: 1.0,
@@ -279,6 +301,11 @@ fn apply_style_attrs(
                     st.stroke_width = w
                 }
             }
+            "stroke-linecap" => {
+                if let Some(cap) = parse_stroke_linecap(value) {
+                    st.stroke_linecap = cap;
+                }
+            }
             "stroke-dashoffset" => {
                 let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
                 if let Some(d) = scene::size(value, basis) {
@@ -360,6 +387,9 @@ fn apply_style_attrs(
             if let Some(width) = &v.stroke_width {
                 let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
                 st.stroke_width = width.resolve_or(basis, st.stroke_width).max(0.);
+            }
+            if let Some(cap) = v.stroke_linecap.and_then(parse_stroke_linecap) {
+                st.stroke_linecap = cap;
             }
             if let Some(offset) = &v.stroke_dashoffset {
                 let basis = st.viewport.0.hypot(st.viewport.1) * std::f32::consts::FRAC_1_SQRT_2;
@@ -1072,11 +1102,12 @@ fn rasterize_fill(
 }
 
 /// Split polylines into visible dash segments according to SVG `stroke-dasharray`
-/// and `stroke-dashoffset` (in device pixels).
+/// and `stroke-dashoffset` (in user-space coordinates).
 fn dash_subpaths(
     subpaths: &[(Vec<(f32, f32)>, bool)],
     dasharray: &[f32],
     dashoffset: f32,
+    preserve_zero_dashes: bool,
 ) -> Vec<(Vec<(f32, f32)>, bool)> {
     let mut pattern = Vec::with_capacity(if dasharray.len() % 2 == 1 {
         dasharray.len() * 2
@@ -1126,6 +1157,7 @@ fn dash_subpaths(
         let mut drawing = pat_idx % 2 == 0;
         let mut cur: Vec<(f32, f32)> = Vec::new();
         let seg_count = if *closed { pts.len() } else { pts.len() - 1 };
+        let mut any_nonzero_seg = false;
 
         for k in 0..seg_count {
             let mut a = pts[k];
@@ -1134,6 +1166,7 @@ fn dash_subpaths(
             if seg_len <= 1e-5 {
                 continue;
             }
+            any_nonzero_seg = true;
             let dir_x = (b.0 - a.0) / seg_len;
             let dir_y = (b.1 - a.1) / seg_len;
             if drawing && cur.is_empty() {
@@ -1150,6 +1183,10 @@ fn dash_subpaths(
                 if rem_in_pat <= 0.0 {
                     if drawing && cur.len() >= 2 {
                         out.push((std::mem::take(&mut cur), false));
+                    } else if drawing && preserve_zero_dashes && cur.len() == 1 {
+                        let p = cur[0];
+                        cur.clear();
+                        out.push((vec![p, p], false));
                     } else {
                         cur.clear();
                     }
@@ -1188,19 +1225,24 @@ fn dash_subpaths(
                 }
             }
         }
-        if drawing && cur.len() >= 2 {
+        if !any_nonzero_seg && drawing && preserve_zero_dashes && !pts.is_empty() {
+            if out.len() < MAX_DASH_SEGMENTS {
+                out.push((vec![pts[0], pts[0]], false));
+            }
+        } else if drawing && cur.len() >= 2 {
             out.push((cur, false));
         }
     }
     out
 }
 
-/// Anti-aliased SDF capsule stroke rasterizer for crisp smooth lines & curves.
+/// Anti-aliased SDF stroke rasterizer supporting butt, round, and square linecaps.
 fn rasterize_stroke(
     img: &mut RgbaImage,
     subpaths: &[(Vec<(f32, f32)>, bool)],
     col: impl Fn(f32, f32) -> [u8; 4],
     stroke_width: f32,
+    linecap: StrokeLineCap,
     remaining: &mut usize,
 ) {
     let half_w = stroke_width * 0.5;
@@ -1214,6 +1256,49 @@ fn rasterize_stroke(
         for k in 0..seg_count {
             let a = pts[k];
             let b = pts[(k + 1) % pts.len()];
+            let abx = b.0 - a.0;
+            let aby = b.1 - a.1;
+            let ab_len2 = abx * abx + aby * aby;
+            let open_start = !*closed && k == 0;
+            let open_end = !*closed && k + 1 == seg_count;
+
+            if ab_len2 <= 1e-10 {
+                if !(open_start && open_end) || linecap == StrokeLineCap::Butt {
+                    continue;
+                }
+                let x0 = (a.0 - pad).floor().max(0.0) as i32;
+                let y0 = (a.1 - pad).floor().max(0.0) as i32;
+                let x1 = (a.0 + pad).ceil().min(img.width as f32) as i32;
+                let y1 = (a.1 + pad).ceil().min(img.height as f32) as i32;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let cost = (x1 - x0) as usize * (y1 - y0) as usize;
+                if cost > *remaining {
+                    *remaining = 0;
+                    return;
+                }
+                *remaining -= cost;
+                for py in y0..y1 {
+                    let fy = py as f32 + 0.5;
+                    for px in x0..x1 {
+                        let fx = px as f32 + 0.5;
+                        let dx = fx - a.0;
+                        let dy = fy - a.1;
+                        let dist = match linecap {
+                            StrokeLineCap::Round => dx.hypot(dy),
+                            StrokeLineCap::Square => dx.abs().max(dy.abs()),
+                            StrokeLineCap::Butt => unreachable!(),
+                        };
+                        let cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                        if cov > 0.002 {
+                            blend_pixel(img, px, py, col(fx, fy), cov);
+                        }
+                    }
+                }
+                continue;
+            }
+
             let x0 = (a.0.min(b.0) - pad).floor().max(0.0) as i32;
             let y0 = (a.1.min(b.1) - pad).floor().max(0.0) as i32;
             let x1 = (a.0.max(b.0) + pad).ceil().min(img.width as f32) as i32;
@@ -1228,19 +1313,50 @@ fn rasterize_stroke(
                 return;
             }
             *remaining -= cost;
-            let abx = b.0 - a.0;
-            let aby = b.1 - a.1;
-            let ab_len2 = (abx * abx + aby * aby).max(1e-6);
+            let ab_len = ab_len2.sqrt();
+            let ux = abx / ab_len;
+            let uy = aby / ab_len;
 
             for py in y0..y1 {
                 let fy = py as f32 + 0.5;
                 for px in x0..x1 {
                     let fx = px as f32 + 0.5;
-                    let t = (((fx - a.0) * abx + (fy - a.1) * aby) / ab_len2).clamp(0.0, 1.0);
-                    let dx = fx - (a.0 + t * abx);
-                    let dy = fy - (a.1 + t * aby);
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    let cov = (half_w + 0.5 - dist).clamp(0.0, 1.0);
+                    let rx = fx - a.0;
+                    let ry = fy - a.1;
+                    let s = rx * ux + ry * uy;
+                    let d_perp = (rx * uy - ry * ux).abs();
+                    let sd = if s < 0.0 {
+                        if !open_start || linecap == StrokeLineCap::Round {
+                            (-s).hypot(d_perp) - half_w
+                        } else if linecap == StrokeLineCap::Butt {
+                            (-s).hypot((d_perp - half_w).max(0.0))
+                        } else {
+                            let ex = -s - half_w;
+                            let ey = d_perp - half_w;
+                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+                        }
+                    } else if s > ab_len {
+                        let past = s - ab_len;
+                        if !open_end || linecap == StrokeLineCap::Round {
+                            past.hypot(d_perp) - half_w
+                        } else if linecap == StrokeLineCap::Butt {
+                            past.hypot((d_perp - half_w).max(0.0))
+                        } else {
+                            let ex = past - half_w;
+                            let ey = d_perp - half_w;
+                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+                        }
+                    } else {
+                        let mut sd = d_perp - half_w;
+                        if open_start && linecap == StrokeLineCap::Butt {
+                            sd = sd.max(-s);
+                        }
+                        if open_end && linecap == StrokeLineCap::Butt {
+                            sd = sd.max(s - ab_len);
+                        }
+                        sd
+                    };
+                    let cov = (0.5 - sd).clamp(0.0, 1.0);
                     if cov > 0.002 {
                         blend_pixel(img, px, py, col(fx, fy), cov);
                     }
@@ -1280,9 +1396,78 @@ mod dash_tests {
     fn tiny_dash_pattern_entries_terminate_boundedly() {
         let tiny = vec![0.000009f32; 128];
         let paths = vec![(vec![(0.0, 5.0), (40.0, 5.0)], false)];
-        let dashed = dash_subpaths(&paths, &tiny, 0.0);
+        let dashed = dash_subpaths(&paths, &tiny, 0.0, false);
         assert!(!dashed.is_empty());
         assert!(dashed.len() <= 8192);
+        let dashed_round = dash_subpaths(&paths, &tiny, 0.0, true);
+        assert!(!dashed_round.is_empty());
+        assert!(dashed_round.len() <= 8192);
+    }
+
+    #[test]
+    fn zero_length_dashes_render_round_and_square_caps_but_not_butt() {
+        let alpha = |img: &RgbaImage, x: u32, y: u32| -> u8 {
+            img.data[((y * img.width + x) * 4 + 3) as usize]
+        };
+        let svg_round = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <path d="M 0 5 L 40 5" fill="none" stroke="#ff0000" stroke-width="4" stroke-dasharray="0 10" stroke-linecap="round"/>
+        </svg>"##;
+        let img_round = decode_svg_sized(svg_round, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        for x in [0, 10, 20, 30] {
+            assert!(
+                alpha(&img_round, x, 5) > 200,
+                "round-cap zero-length dash dot must be visible at x={x}"
+            );
+        }
+        for x in [5, 15, 25, 35] {
+            assert_eq!(
+                alpha(&img_round, x, 5),
+                0,
+                "gap between zero-length dash dots must stay transparent at x={x}"
+            );
+        }
+
+        // Offset shifts zero-length dots cleanly.
+        let svg_shifted = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <path d="M 0 5 L 40 5" fill="none" stroke="#ff0000" stroke-width="4" stroke-dasharray="0 10" stroke-dashoffset="5" stroke-linecap="round"/>
+        </svg>"##;
+        let img_shifted =
+            decode_svg_sized(svg_shifted, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        assert!(alpha(&img_shifted, 5, 5) > 200);
+        assert!(alpha(&img_shifted, 15, 5) > 200);
+        assert_eq!(alpha(&img_shifted, 10, 5), 0);
+
+        // Square caps also render zero-length dots (with full square corners).
+        let svg_square = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <path d="M 0 5 L 40 5" fill="none" stroke="#ff0000" stroke-width="4" stroke-dasharray="0 10" stroke-linecap="square"/>
+        </svg>"##;
+        let img_square =
+            decode_svg_sized(svg_square, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        assert!(alpha(&img_square, 10, 5) > 200);
+        assert!(
+            alpha(&img_square, 8, 3) > 200 && alpha(&img_round, 8, 3) < 150,
+            "square cap corner should be fuller than round cap corner"
+        );
+
+        // Dash-dot pattern (`10 5 0 5`) renders both dashes and zero-length dots.
+        let svg_dash_dot = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <path d="M 0 5 L 40 5" fill="none" stroke="#ff0000" stroke-width="4" style="stroke-dasharray: 10 5 0 5; stroke-linecap: round"/>
+        </svg>"##;
+        let img_dd = decode_svg_sized(svg_dash_dot, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        assert!(alpha(&img_dd, 5, 5) > 200, "dash [0..10] visible");
+        assert!(alpha(&img_dd, 15, 5) > 200, "dot at 15 visible");
+        assert!(alpha(&img_dd, 25, 5) > 200, "dash [20..30] visible");
+        assert!(alpha(&img_dd, 35, 5) > 200, "dot at 35 visible");
+
+        // Butt caps (default) must NOT paint zero-length dashes.
+        let svg_butt = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10" viewBox="0 0 40 10">
+            <path d="M 0 5 L 40 5" fill="none" stroke="#ff0000" stroke-width="4" stroke-dasharray="0 10"/>
+        </svg>"##;
+        let img_butt = decode_svg_sized(svg_butt, Some(40), Some(10), [0, 0, 0, 255]).unwrap();
+        assert!(
+            img_butt.data.chunks_exact(4).all(|px| px[3] == 0),
+            "butt caps must leave zero-length dashes transparent"
+        );
     }
 
     #[test]

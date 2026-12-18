@@ -11,6 +11,7 @@ pub struct VectorStyle {
     pub fill_opacity: Option<f32>,
     pub stroke_opacity: Option<f32>,
     pub stroke_width: Option<LengthVal>,
+    pub stroke_linecap: Option<&'static str>,
     pub stroke_dashoffset: Option<LengthVal>,
     pub stroke_dasharray: Option<Vec<LengthVal>>,
     pub fill_rule: Option<&'static str>,
@@ -26,6 +27,7 @@ impl ComputedStyle {
             fill_opacity: None,
             stroke_opacity: None,
             stroke_width: None,
+            stroke_linecap: None,
             stroke_dashoffset: None,
             stroke_dasharray: None,
             fill_rule: None,
@@ -117,6 +119,11 @@ pub(super) fn apply(st: &mut ComputedStyle, prop: &str, value: &str, ctx: UnitCo
                 st.vector_mut().stroke_width = Some(width);
             }
         }
+        "stroke-linecap" => {
+            if let Some(v) = keyword(value, &["butt", "round", "square"]) {
+                st.vector_mut().stroke_linecap = Some(v);
+            }
+        }
         "stroke-dashoffset" => {
             if let Some(offset) = parse_svg_length(value, ctx, true) {
                 st.vector_mut().stroke_dashoffset = Some(offset);
@@ -189,6 +196,7 @@ pub(super) fn copy(st: &mut ComputedStyle, from: &ComputedStyle, prop: &str) {
         "fill-opacity" => dest.fill_opacity = src.fill_opacity.or(Some(1.)),
         "stroke-opacity" => dest.stroke_opacity = src.stroke_opacity.or(Some(1.)),
         "stroke-width" => dest.stroke_width = src.stroke_width.clone().or(Some(LengthVal::Px(1.))),
+        "stroke-linecap" => dest.stroke_linecap = src.stroke_linecap.or(Some("butt")),
         "stroke-dashoffset" => {
             dest.stroke_dashoffset = src.stroke_dashoffset.clone().or(Some(LengthVal::Px(0.)))
         }

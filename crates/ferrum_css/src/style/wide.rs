@@ -17,6 +17,7 @@ fn inherited(name: &str) -> bool {
             | "fill-opacity"
             | "stroke-opacity"
             | "stroke-width"
+            | "stroke-linecap"
             | "stroke-dashoffset"
             | "stroke-dasharray"
             | "fill-rule"
@@ -266,8 +267,9 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             fields!(stroke);
             st.set_stroke_url(from.vector_style().stroke_url.clone());
         }
-        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-dashoffset"
-        | "stroke-dasharray" | "fill-rule" | "text-anchor" | "dominant-baseline" => {
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap"
+        | "stroke-dashoffset" | "stroke-dasharray" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => {
             vector::copy(st, from, name)
         }
         "color-scheme" => fields!(dark_color_scheme),

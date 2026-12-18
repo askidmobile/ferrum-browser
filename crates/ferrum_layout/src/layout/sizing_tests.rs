@@ -337,4 +337,50 @@ fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
         "grid flex item with minmax(0px, 1fr) must shrink to 100px flex row, got {:?}",
         f[0]
     );
+
+    // Stretched column flex items must preserve intrinsic min-width and max-width constraints.
+    let g = boxes(
+        r#"
+        <div id="col_min">
+            <div id="col_item_min"><div class="wide"></div></div>
+            <div id="col_item_bb"><div class="wide"></div></div>
+            <svg id="col_svg_min" width="300" height="100"></svg>
+        </div>
+        <div id="col_max">
+            <div id="col_item_max"><span class="part"></span> <span class="part"></span></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #col_min { display: flex; flex-direction: column; width: 100px; }
+        #col_item_min { min-width: max-content; }
+        #col_item_bb { box-sizing: border-box; padding: 0 10px; min-width: max-content; }
+        #col_svg_min { min-width: max-content; }
+        #col_max { display: flex; flex-direction: column; width: 500px; }
+        #col_item_max { max-width: min-content; }
+        .wide { width: 300px; height: 10px; }
+        .part { display: inline-block; width: 90px; height: 10px; }
+        "#,
+        &["col_item_min", "col_item_bb", "col_svg_min", "col_item_max"],
+    );
+    assert!(
+        (g[0].width - 300.0).abs() < 0.5,
+        "stretched column flex item with min-width: max-content must stay 300px, got {:?}",
+        g[0]
+    );
+    assert!(
+        (g[1].width - 320.0).abs() < 0.5,
+        "border-box stretched column flex item with min-width: max-content + 20px padding must be 320px, got {:?}",
+        g[1]
+    );
+    assert!(
+        (g[2].width - 300.0).abs() < 0.5 && (g[2].height - 100.0).abs() < 0.5,
+        "stretched column flex replaced SVG with min-width: max-content must stay 300x100, got {:?}",
+        g[2]
+    );
+    assert!(
+        (g[3].width - 90.0).abs() < 0.5,
+        "stretched column flex item with max-width: min-content must cap at 90px, got {:?}",
+        g[3]
+    );
 }

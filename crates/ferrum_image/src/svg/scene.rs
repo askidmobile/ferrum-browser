@@ -547,7 +547,12 @@ impl Scene {
         // applying transforms so nonuniform scales (e.g. `scale(2, 1)`) scale each
         // dash along its actual direction instead of distorting lengths by `avg_scale`.
         let dashed_raw = if need_stroke && !state.stroke_dasharray.is_empty() {
-            let mut segs = dash_subpaths(&paths, &state.stroke_dasharray, state.stroke_dashoffset);
+            let mut segs = dash_subpaths(
+                &paths,
+                &state.stroke_dasharray,
+                state.stroke_dashoffset,
+                state.stroke_linecap != StrokeLineCap::Butt,
+            );
             for (pts, _) in &mut segs {
                 for p in pts.iter_mut() {
                     *p = state.transform.apply(p.0, p.1);
@@ -614,11 +619,19 @@ impl Scene {
                     stroke_paths,
                     |x, y| apply_alpha(brush.sample(x, y), state.stroke_alpha),
                     sw,
+                    state.stroke_linecap,
                     &mut b.samples,
                 );
             } else if let Some(color) = state.stroke {
                 let c = apply_alpha(color, state.stroke_alpha);
-                rasterize_stroke(dst, stroke_paths, |_, _| c, sw, &mut b.samples);
+                rasterize_stroke(
+                    dst,
+                    stroke_paths,
+                    |_, _| c,
+                    sw,
+                    state.stroke_linecap,
+                    &mut b.samples,
+                );
             }
         }
     }

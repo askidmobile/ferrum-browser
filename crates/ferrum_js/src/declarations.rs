@@ -100,6 +100,7 @@ const RESOLVED: &[&str] = &[
     "stroke",
     "stroke-dasharray",
     "stroke-dashoffset",
+    "stroke-linecap",
     "stroke-opacity",
     "stroke-width",
     "text-align",
@@ -451,6 +452,7 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "fill-opacity" => s.vector_style().fill_opacity.unwrap_or(1.).to_string(),
         "stroke-opacity" => s.vector_style().stroke_opacity.unwrap_or(1.).to_string(),
         "stroke-width" => s.vector_style().stroke_width.as_ref().map(length).unwrap_or_else(|| "1px".into()),
+        "stroke-linecap" => s.vector_style().stroke_linecap.unwrap_or("butt").into(),
         "stroke-dashoffset" => s
             .vector_style()
             .stroke_dashoffset

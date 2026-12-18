@@ -102,6 +102,11 @@ fn is_valid_css_value(property: &str, raw_value: &str) -> bool {
             value.eq_ignore_ascii_case("evenodd") || value.eq_ignore_ascii_case("nonzero")
         }
         "stroke-width" => size(value, 100.0).is_some_and(|w| w >= 0.0),
+        "stroke-linecap" => {
+            value.eq_ignore_ascii_case("butt")
+                || value.eq_ignore_ascii_case("round")
+                || value.eq_ignore_ascii_case("square")
+        }
         "stroke-dashoffset" => size(value, 100.0).is_some(),
         "stroke-dasharray" => {
             value.eq_ignore_ascii_case("none")
