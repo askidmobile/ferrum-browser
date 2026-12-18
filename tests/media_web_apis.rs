@@ -640,6 +640,158 @@ fn offline_audio_graph_dsp_renders_buffers_gain_ramps_filters_and_rejects_unsupp
 }
 
 #[test]
+fn offline_audio_dsp_cycles_cancel_and_hold_content_duration_speaker_downmix_and_memory_budget() {
+    let mut rt = page("https://audio-dsp-edge.test/");
+    eval(
+        &mut rt,
+        r#"
+        var edge = {};
+
+        // 1. Cyclic branch feeding destination must NOT silence an independent source feeding destination.
+        var c1 = new OfflineAudioContext(1, 4, 44100);
+        var b1 = c1.createBuffer(1, 4, 44100);
+        b1.getChannelData(0).set([0.25, 0.5, 0.75, 1.0]);
+        var s1 = c1.createBufferSource();
+        s1.buffer = b1;
+        s1.connect(c1.destination);
+        s1.start(0);
+        var selfLoop = c1.createGain();
+        selfLoop.connect(selfLoop);
+        selfLoop.connect(c1.destination);
+        c1.startRendering().then(function(out) {
+            edge.cycleIndependent = Array.from(out.getChannelData(0)).join(',');
+        });
+
+        // 2. cancelAndHoldAtTime inside linear & exponential ramps preserves the pre-cancel ramp segment.
+        var c2 = new OfflineAudioContext(1, 4000, 4000);
+        var ones = c2.createBuffer(1, 4000, 4000);
+        ones.getChannelData(0).fill(1.0);
+        var s2 = c2.createBufferSource();
+        s2.buffer = ones;
+        var gLin = c2.createGain();
+        gLin.gain.setValueAtTime(0.0, 0.0);
+        gLin.gain.linearRampToValueAtTime(1.0, 1.0);
+        gLin.gain.cancelAndHoldAtTime(0.5);
+        s2.connect(gLin).connect(c2.destination);
+        s2.start(0);
+        c2.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            edge.linHold = [
+                Math.abs(d[0] - 0.0) < 1e-4,
+                Math.abs(d[1000] - 0.25) < 1e-3,
+                Math.abs(d[2000] - 0.5) < 1e-3,
+                Math.abs(d[3000] - 0.5) < 1e-3
+            ].join(',');
+        });
+
+        var c2e = new OfflineAudioContext(1, 4000, 4000);
+        var onesE = c2e.createBuffer(1, 4000, 4000);
+        onesE.getChannelData(0).fill(1.0);
+        var s2e = c2e.createBufferSource();
+        s2e.buffer = onesE;
+        var gExp = c2e.createGain();
+        gExp.gain.setValueAtTime(1.0, 0.0);
+        gExp.gain.exponentialRampToValueAtTime(16.0, 1.0);
+        gExp.gain.cancelAndHoldAtTime(0.5);
+        s2e.connect(gExp).connect(c2e.destination);
+        s2e.start(0);
+        c2e.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            edge.expHold = [
+                Math.abs(d[0] - 1.0) < 1e-3,
+                Math.abs(d[1000] - 2.0) < 1e-2,
+                Math.abs(d[2000] - 4.0) < 1e-2,
+                Math.abs(d[3000] - 4.0) < 1e-2
+            ].join(',');
+        });
+
+        // 3. AudioBufferSourceNode.start(when, offset, duration) measures buffer content, not output time.
+        var c3 = new OfflineAudioContext(1, 9000, 3000);
+        var b3 = c3.createBuffer(1, 9000, 3000);
+        b3.getChannelData(0).fill(1.0);
+        var s3 = c3.createBufferSource();
+        s3.buffer = b3;
+        s3.playbackRate.value = 0.5;
+        s3.connect(c3.destination);
+        s3.start(0, 0, 1); // 1s of buffer content at 0.5x rate => 2s = 6000 nonzero samples at 3000 Hz
+        c3.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var nonzero = 0;
+            for (var i = 0; i < d.length; i++) {
+                if (d[i] !== 0) nonzero++;
+            }
+            edge.contentDuration = nonzero + '|' + d[5999] + '|' + d[6000];
+        });
+
+        // 4. 5.1 -> stereo speaker downmix: center maps to [SQRT(0.5), SQRT(0.5)], LFE is excluded.
+        var c4 = new OfflineAudioContext(2, 4, 44100);
+        var b51Center = c4.createBuffer(6, 4, 44100);
+        b51Center.getChannelData(2).fill(1.0); // Center channel only
+        var sCenter = c4.createBufferSource();
+        sCenter.buffer = b51Center;
+        sCenter.connect(c4.destination);
+        sCenter.start(0);
+        c4.startRendering().then(function(out) {
+            var l = out.getChannelData(0)[0];
+            var r = out.getChannelData(1)[0];
+            var sq = Math.SQRT1_2;
+            edge.centerDownmix = (Math.abs(l - sq) < 1e-5) + ',' + (Math.abs(r - sq) < 1e-5);
+        });
+
+        var c4lfe = new OfflineAudioContext(2, 4, 44100);
+        var b51Lfe = c4lfe.createBuffer(6, 4, 44100);
+        b51Lfe.getChannelData(3).fill(1.0); // LFE channel only
+        var sLfe = c4lfe.createBufferSource();
+        sLfe.buffer = b51Lfe;
+        sLfe.connect(c4lfe.destination);
+        sLfe.start(0);
+        c4lfe.startRendering().then(function(out) {
+            edge.lfeExcluded = (out.getChannelData(0)[0] === 0 && out.getChannelData(1)[0] === 0);
+        });
+
+        // 5. Shared AudioBuffer snapshot across many sources stays within budget, while oversized
+        //    multi-channel intermediate graphs reject cleanly with RangeError before allocation.
+        var c5 = new OfflineAudioContext(1, 16, 44100);
+        var sharedBuf = c5.createBuffer(1, 16, 44100);
+        sharedBuf.getChannelData(0).fill(0.1);
+        for (var k = 0; k < 10; k++) {
+            var sk = c5.createBufferSource();
+            sk.buffer = sharedBuf;
+            sk.connect(c5.destination);
+            sk.start(0);
+        }
+        c5.startRendering().then(function(out) {
+            edge.sharedSum = Math.abs(out.getChannelData(0)[0] - 1.0) < 1e-4;
+        });
+
+        // 32-channel source buffer (1 sample) feeding a 2,100,000-sample mono context =>
+        // intermediate 32-channel node buffer alone is 32 * 2,100,000 * 4 = 268.8 MB > 256 MiB.
+        var c5big = new OfflineAudioContext(1, 2100000, 44100);
+        var b32 = c5big.createBuffer(32, 1, 44100);
+        var s32 = c5big.createBufferSource();
+        s32.buffer = b32;
+        var g32 = c5big.createGain();
+        s32.connect(g32).connect(c5big.destination);
+        s32.start(0);
+        c5big.startRendering().then(
+            () => { edge.budgetReject = 'resolved'; },
+            e => { edge.budgetReject = e.name; }
+        );
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "edge.cycleIndependent"), "0.25,0.5,0.75,1");
+    assert_eq!(eval(&mut rt, "edge.linHold"), "true,true,true,true");
+    assert_eq!(eval(&mut rt, "edge.expHold"), "true,true,true,true");
+    assert_eq!(eval(&mut rt, "edge.contentDuration"), "6000|1|0");
+    assert_eq!(eval(&mut rt, "edge.centerDownmix"), "true,true");
+    assert_eq!(eval(&mut rt, "edge.lfeExcluded"), "true");
+    assert_eq!(eval(&mut rt, "edge.sharedSum"), "true");
+    assert_eq!(eval(&mut rt, "edge.budgetReject"), "RangeError");
+}
+
+#[test]
 fn navigator_uadata_high_entropy_values_and_media_session_api() {
     let mut rt = page("https://media.test/watch/123");
     eval(

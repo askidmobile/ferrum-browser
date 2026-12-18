@@ -10,9 +10,10 @@ use crate::value::{
 use crate::vm::JsRuntime;
 use dsp::{
     BufferSnapshot, FilterType, GraphNode, GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES,
-    ParamEvent, ParamSnapshot, Waveform, eval_param_events, render_graph,
+    ParamEvent, ParamSnapshot, Waveform, cancel_and_hold, render_graph,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 const MAX_AUDIO_CHANNELS: u32 = 32;
 const MIN_SAMPLE_RATE: f64 = 3_000.0;
@@ -740,6 +741,8 @@ fn build_and_render_offline_graph(
     queue.push_back(destination);
 
     let mut graph: HashMap<ObjId, GraphNode> = HashMap::new();
+    let mut buffer_snapshots: HashMap<ObjId, Arc<BufferSnapshot>> = HashMap::new();
+    let mut snapshot_bytes: u64 = 0;
     while let Some(node_id) = queue.pop_front() {
         if graph.len() >= MAX_RENDER_NODES {
             return Err(rt.throw_str(
@@ -783,7 +786,30 @@ fn build_and_render_offline_graph(
                 stop_time,
             } => {
                 let buffer = match rt.heap[node_id.0].props.get("buffer").map(|s| &s.value) {
-                    Some(JsVal::Object(buf_id)) => snapshot_buffer(rt, *buf_id),
+                    Some(&JsVal::Object(buf_id)) => {
+                        if let Some(existing) = buffer_snapshots.get(&buf_id) {
+                            Some(Arc::clone(existing))
+                        } else if let Some(meta) = rt.web_audio.buffers.get(&buf_id) {
+                            let buf_bytes = (meta.channels.len() as u64)
+                                .saturating_mul(u64::from(meta.length))
+                                .saturating_mul(4);
+                            if snapshot_bytes.saturating_add(buf_bytes) > MAX_RENDER_WORK_BYTES {
+                                return Err(rt.throw_str(
+                                    "RangeError: OfflineAudioContext source buffers exceed memory limit",
+                                ));
+                            }
+                            if let Some(snap) = snapshot_buffer(rt, buf_id) {
+                                snapshot_bytes = snapshot_bytes.saturating_add(buf_bytes);
+                                let shared = Arc::new(snap);
+                                buffer_snapshots.insert(buf_id, Arc::clone(&shared));
+                                Some(shared)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 };
                 GraphNodeKind::BufferSource {
@@ -912,23 +938,15 @@ fn build_and_render_offline_graph(
         graph.insert(node_id, GraphNode { inputs, kind });
     }
 
-    let work_bytes = (graph.len() as u64)
-        .saturating_mul(u64::from(channels))
-        .saturating_mul(u64::from(length))
-        .saturating_mul(4);
-    if work_bytes > MAX_RENDER_WORK_BYTES {
-        return Err(rt.throw_str(
-            "RangeError: OfflineAudioContext render graph exceeds memory limit",
-        ));
-    }
-
     let output = render_graph(
         &graph,
         destination,
         channels as usize,
         length as usize,
         f64::from(sample_rate),
-    );
+        snapshot_bytes,
+    )
+    .map_err(|msg| rt.throw_str(msg))?;
     for (comp_id, reduction) in output.compressor_reductions {
         rt.set_prop_raw(comp_id, "reduction", JsVal::Number(reduction));
     }
@@ -1063,16 +1081,8 @@ pub(super) fn install(rt: &mut JsRuntime) {
         let id = require_param(rt, &this)?;
         let cancel_time = read_non_negative_time(rt, args, 0, "cancelTime")?;
         let base = param_base_value(rt, id);
-        let held = {
-            let events = &rt.web_audio.params[&id].events;
-            eval_param_events(base, events, cancel_time)
-        };
         let events = &mut rt.web_audio.params.get_mut(&id).unwrap().events;
-        events.retain(|ev| ev.time() < cancel_time);
-        events.push(ParamEvent::SetValue {
-            time: cancel_time,
-            value: held,
-        });
+        cancel_and_hold(base, events, cancel_time);
         Ok(this)
     });
     idl::finish(
