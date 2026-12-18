@@ -1011,3 +1011,83 @@ fn no_controls_media_skips_20hz_repaints_and_note_user_input_unlocks_autoplay() 
     hook_rt.tick_timers_and_raf();
     assert!(!hook_rt.has_playing_media());
 }
+
+#[test]
+fn media_error_surfaces_real_ferrum_media_and_mse_diagnostics() {
+    // 1. MSE parse failure: invalid MP4 box size surfaces real ferrum_media error with code 3.
+    let mut rt = runtime("<video id='p' muted></video>");
+    run(
+        &mut rt,
+        r#"
+        var ms = new MediaSource();
+        var sb = null;
+        var mseErrs = 0;
+        p.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', () => {
+            sb = ms.addSourceBuffer('video/mp4');
+            sb.addEventListener('error', () => mseErrs++);
+            // Box header declaring size 3 (< 8 minimum MP4 box size).
+            sb.appendBuffer(new Uint8Array([0, 0, 0, 3, 0x66, 0x74, 0x79, 0x70]));
+        });
+        "#,
+    );
+    wait(&mut rt, "mseErrs===1 && p.error!==null");
+    let mse_state = run(
+        &mut rt,
+        "[p.error.code, p.error.MEDIA_ERR_ABORTED, p.error.MEDIA_ERR_NETWORK, p.error.MEDIA_ERR_DECODE, p.error.MEDIA_ERR_SRC_NOT_SUPPORTED, p.error.message].join('|')",
+    );
+    assert_eq!(mse_state, "3|1|2|3|4|Invalid MP4 box size");
+    assert!(
+        rt.console
+            .iter()
+            .any(|e| e.text.contains("Invalid MP4 box size")),
+        "expected diagnostic warning in console, got {:?}",
+        rt.console
+    );
+
+    // 2. MSE WebM parse failure: non-WebM bytes surface actual WebM parser error.
+    let mut webm_rt = runtime("<video id='p' muted></video>");
+    run(
+        &mut webm_rt,
+        r#"
+        var ms = new MediaSource();
+        p.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', () => {
+            var sb = ms.addSourceBuffer('video/webm');
+            sb.appendBuffer(new Uint8Array([0x00, 0x00, 0x00, 0x00]));
+        });
+        "#,
+    );
+    wait(&mut webm_rt, "p.error!==null");
+    assert_eq!(run(&mut webm_rt, "p.error.code"), "3");
+    let webm_msg = run(&mut webm_rt, "p.error.message");
+    assert_ne!(webm_msg, "Invalid media segment");
+    assert!(!webm_msg.is_empty());
+
+    // 3. Direct playback failure: corrupt data URL surfaces real ferrum_media error with code 4.
+    let bad_mp4 = base64::encode(&[0u8, 0, 0, 3, b'f', b't', b'y', b'p']);
+    let mut direct_rt = runtime(&format!(
+        "<!doctype html><body><video id='p' muted src='data:video/mp4;base64,{bad_mp4}'></video>"
+    ));
+    wait(&mut direct_rt, "p.error!==null");
+    assert_eq!(run(&mut direct_rt, "p.error.code"), "4");
+    let direct_msg = run(&mut direct_rt, "p.error.message");
+    assert_ne!(direct_msg, "Could not load or decode media");
+    assert!(!direct_msg.is_empty(), "expected real ferrum_media error");
+    assert!(
+        direct_rt
+            .console
+            .iter()
+            .any(|e| e.text.contains(&direct_msg)),
+        "expected diagnostic warning in console, got {:?}",
+        direct_rt.console
+    );
+
+    // 4. Direct open failure: unsupported URL scheme surfaces real error with code 4.
+    let mut scheme_rt = runtime("<!doctype html><body><audio id='p' muted src='ftp://example.invalid/a.wav'></audio>");
+    wait(&mut scheme_rt, "p.error!==null");
+    assert_eq!(
+        run(&mut scheme_rt, "[p.error.code, p.error.message].join('|')"),
+        "4|Unavailable URL"
+    );
+}

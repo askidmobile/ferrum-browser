@@ -1270,7 +1270,11 @@ impl JsRuntime {
                             }
                         }
                     }
-                    ObjectKind::MessagePort(Some(id)) | ObjectKind::KeyIter { source: Some(id), .. } => mark_obj(*id, &mut obj_marked, &mut obj_work),
+                    ObjectKind::MessagePort(Some(id)) | ObjectKind::KeyIter { source: Some(id), .. } | ObjectKind::Crypto(Some(id)) => mark_obj(*id, &mut obj_marked, &mut obj_work),
+                    ObjectKind::CryptoKey { algorithm, usages, .. } => {
+                        mark_obj(*algorithm, &mut obj_marked, &mut obj_work);
+                        mark_obj(*usages, &mut obj_marked, &mut obj_work);
+                    }
                     ObjectKind::Animation(a) => {
                         for id in a.roots(){ mark_obj(id,&mut obj_marked,&mut obj_work); }
                     }
@@ -1780,6 +1784,9 @@ impl JsRuntime {
                 ObjectKind::Body(body) => format!("[object {}]", body.name()),
                 ObjectKind::Blob(blob) => format!("[object {}]", blob.kind()),
                 ObjectKind::Pairs(p) => format!("[object {}]", p.kind.name()),
+                ObjectKind::Crypto(_) => "[object Crypto]".into(),
+                ObjectKind::SubtleCrypto => "[object SubtleCrypto]".into(),
+                ObjectKind::CryptoKey { .. } => "[object CryptoKey]".into(),
                 ObjectKind::DomNode(nid) if self.doc.as_element(*nid)
                     .is_some_and(|e| matches!(e.tag_name.as_str(), "a" | "area")) => {
                     self.doc.get_attribute(*nid, "href").map(|href|
@@ -7217,6 +7224,9 @@ impl JsRuntime {
                     ObjectKind::Pairs(p) => p.kind.name(),
                     ObjectKind::TextEncoder => "TextEncoder",
                     ObjectKind::TextDecoder(_) => "TextDecoder",
+                    ObjectKind::Crypto(_) => "Crypto",
+                    ObjectKind::SubtleCrypto => "SubtleCrypto",
+                    ObjectKind::CryptoKey { .. } => "CryptoKey",
                     ObjectKind::NodeCollection(c) if c.is_all() => "HTMLAllCollection",
                     ObjectKind::DomClassList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",
