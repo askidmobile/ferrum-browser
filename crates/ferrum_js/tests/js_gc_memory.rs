@@ -217,6 +217,46 @@ fn fast_array_iteration_avoids_iterator_allocations_and_honors_protocol_override
 }
 
 #[test]
+fn weakref_targets_stay_alive_across_mid_drain_gc_until_checkpoint_completes() {
+    let mut rt = runtime();
+    rt.eval_script(
+        r#"
+        globalThis.w = new WeakRef({ ok: 123 });
+        globalThis.seen = [];
+        Promise.resolve()
+            .then(() => {
+                // Allocate enough temporary objects to trigger mid-drain GC.
+                for (let i = 0; i < 80000; i++) {
+                    ({ tmp: i });
+                }
+            })
+            .then(() => {
+                const v = w.deref();
+                seen.push(v ? v.ok : -1);
+                for (let i = 0; i < 80000; i++) {
+                    ({ tmp2: i });
+                }
+            })
+            .then(() => {
+                const v = w.deref();
+                seen.push(v ? v.ok : -1);
+            });
+        "#,
+    )
+    .expect("weakref checkpoint script should succeed");
+
+    // Both microtasks inside the same checkpoint must observe the kept target.
+    let seen = rt.eval_script("seen.join(',')").unwrap();
+    assert_eq!(rt.val_to_string(&seen), "123,123");
+
+    // Once the checkpoint finishes, kept objects are cleared and the next GC
+    // reclaims the unreferenced target.
+    rt.collect_garbage();
+    let after_gc = rt.eval_script("w.deref() === undefined").unwrap();
+    assert_eq!(rt.val_to_string(&after_gc), "true");
+}
+
+#[test]
 fn object_and_prop_slot_sizes_stay_compact() {
     assert!(size_of::<JsObject>() <= 112, "JsObject grew to {}B", size_of::<JsObject>());
     assert!(size_of::<PropSlot>() <= 40, "PropSlot grew to {}B", size_of::<PropSlot>());

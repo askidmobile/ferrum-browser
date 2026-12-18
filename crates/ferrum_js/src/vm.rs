@@ -333,6 +333,7 @@ pub struct JsRuntime {
     gc_obj_work: Vec<ObjId>,
     gc_env_work: Vec<EnvId>,
     gc_temp_roots: Vec<ObjId>,
+    pub(crate) kept_objects: Vec<ObjId>,
     gc_last_time: Option<Instant>,
     gc_last_live: usize,
     rng_state: u64,
@@ -651,6 +652,7 @@ impl JsRuntime {
             gc_obj_work: Vec::new(),
             gc_env_work: Vec::new(),
             gc_temp_roots: Vec::new(),
+            kept_objects: Vec::new(),
             gc_last_time: None,
             gc_last_live: 0,
             ident_cache: IdentCache::new(),
@@ -1019,7 +1021,7 @@ impl JsRuntime {
         ] {
             mark_obj(root_o, &mut obj_marked, &mut obj_work);
         }
-        for &root_o in &self.gc_temp_roots {
+        for &root_o in self.gc_temp_roots.iter().chain(&self.kept_objects) {
             mark_obj(root_o, &mut obj_marked, &mut obj_work);
         }
         mark_env(self.global_env, &mut env_marked, &mut env_work);
@@ -2340,6 +2342,8 @@ impl JsRuntime {
         self.checkpoint_pending = !self.microtasks.is_empty();
         if !self.checkpoint_pending {
             self.indexed.deactivate();
+            self.kept_objects.clear();
+            Self::shrink_arena(&mut self.kept_objects, 64);
         }
     }
 
