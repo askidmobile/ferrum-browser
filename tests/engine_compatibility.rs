@@ -2319,3 +2319,52 @@ fn computed_style_preserves_svg_paint_server_urls_and_percentage_border_radius_t
         "url(#grad1)|url(#grad2)|url(#grad1)|url(#grad2)|url(#grad1)|url(#grad2)|rgb(10, 20, 30)|rgb(0, 0, 0)|none|25%|25%"
     );
 }
+
+#[test]
+fn effect_pseudo_element_retargeting_and_current_color_shadow_animation() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                #host::before { content: "A"; opacity: 1; }
+                #host::after { content: "B"; opacity: 1; }
+                #glow { color: rgb(0, 0, 0); }
+            `;
+            document.head.appendChild(style);
+            var host = document.createElement('div');
+            host.id = 'host';
+            var glow = document.createElement('div');
+            glow.id = 'glow';
+            document.body.append(host, glow);
+
+            var a = host.animate([{ opacity: 0 }, { opacity: 1 }], {
+                duration: 1000,
+                pseudoElement: '::before'
+            });
+            a.pause();
+            a.currentTime = 500;
+            var before1 = getComputedStyle(host, '::before').opacity;
+            var after1 = getComputedStyle(host, '::after').opacity;
+
+            a.effect.pseudoElement = '::after';
+            var before2 = getComputedStyle(host, '::before').opacity;
+            var after2 = getComputedStyle(host, '::after').opacity;
+            var badErr = '';
+            try { a.effect.pseudoElement = '::bogus'; } catch (e) { badErr = e.name; }
+
+            var g = glow.animate([
+                { color: 'rgb(255, 0, 0)', boxShadow: '0px 0px 0px currentColor' },
+                { color: 'rgb(0, 0, 255)', boxShadow: '0px 0px 10px currentColor' }
+            ], { duration: 1000 });
+            g.pause();
+            g.currentTime = 500;
+            var gs = getComputedStyle(glow);
+            [before1, after1, before2, after2, a.effect.pseudoElement, badErr, gs.color, gs.boxShadow].join('|')
+            "#
+        ),
+        "0.5|1|1|0.5|::after|SyntaxError|rgb(128, 0, 128)|rgb(128, 0, 128) 0px 0px 5px 0px"
+    );
+}

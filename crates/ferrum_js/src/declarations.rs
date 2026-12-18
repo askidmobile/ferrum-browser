@@ -281,7 +281,7 @@ fn bg_pos(pos: ferrum_css::BgPos) -> String {
         }
     }
 }
-fn box_shadows(list: &[ferrum_css::BoxShadow]) -> String {
+fn box_shadows(list: &[ferrum_css::BoxShadow], current: CssColor) -> String {
     if list.is_empty() {
         return "none".into();
     }
@@ -289,7 +289,7 @@ fn box_shadows(list: &[ferrum_css::BoxShadow]) -> String {
         .map(|sh| {
             let mut s = format!(
                 "{} {} {} {} {}",
-                color(sh.color),
+                color(if sh.current_color { current } else { sh.color }),
                 px(sh.offset_x),
                 px(sh.offset_y),
                 px(sh.blur),
@@ -508,7 +508,9 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
                 bg_pos(s.background_pos_y)
             }
         }
-        "box-shadow" | "-webkit-box-shadow" | "webkit-box-shadow" => box_shadows(&s.box_shadows),
+        "box-shadow" | "-webkit-box-shadow" | "webkit-box-shadow" => {
+            box_shadows(&s.box_shadows, s.color)
+        }
         "filter" | "-webkit-filter" | "webkit-filter" => {
             ferrum_css::effects::css_text(s.filters.as_ref())
         }

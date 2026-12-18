@@ -288,6 +288,7 @@ pub fn paint_with_sprites(
                 if place.local != Affine::IDENTITY {
                     place.clip = place.source_clip();
                     place.curved_parent = None;
+                    place.shape_parent = None;
                 }
                 Affine::IDENTITY
             };

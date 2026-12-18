@@ -1881,12 +1881,15 @@ mod tests {
                 <div id="child_fill" style="width:100px;height:100px;background:#00ff00"></div>
             </div>
             <div id="inset_round" style="position:absolute;left:100px;top:100px;width:100px;height:100px;background:#ff00ff;clip-path:inset(10px round 30px)"></div>
+            <div id="scaled_parent" style="position:absolute;left:0;top:200px;width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
+                <div id="scaled_child" style="width:100px;height:100px;background:#ff0000;transform:scale(0.5)"></div>
+            </div>
         </body></html>"#;
         let doc = parse_html(html);
         let styles = compute_styles(
             &doc,
             &[parse_stylesheet("")],
-            MediaViewport { width: 200.0, height: 200.0, dark_mode: false, reduced_motion: false },
+            MediaViewport { width: 200.0, height: 300.0, dark_mode: false, reduced_motion: false },
             &InteractionState::default(),
         );
         let images = HashMap::new();
@@ -1897,10 +1900,10 @@ mod tests {
             fonts: &mut fonts,
             images: &images,
             viewport_w: 200.0,
-            viewport_h: 200.0,
+            viewport_h: 300.0,
         });
-        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 200.0 };
-        let mut painter = Painter::new(200, 200);
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
+        let mut painter = Painter::new(200, 300);
         let mut svg_cache = HashMap::new();
         paint_webpage(
             &mut painter,
@@ -1958,5 +1961,14 @@ mod tests {
         assert_eq!(rgb_at(&painter, 112, 112), (255, 255, 255));
         assert_eq!(hit_at(150.0, 150.0), Some(inset_round));
         assert_ne!(hit_at(112.0, 112.0), Some(inset_round));
+
+        // 5. Transformed child inside circle-clipped parent: scale(0.5) maps [0,100]^2 -> [25,75]^2,
+        //    so (26, 226) is inside both the scaled child and the parent's circle (not clipped in untransformed space!).
+        let scaled_child = doc.get_element_by_id("scaled_child").unwrap();
+        assert_eq!(rgb_at(&painter, 26, 226), (255, 0, 0));
+        assert_eq!(rgb_at(&painter, 50, 250), (255, 0, 0));
+        assert_eq!(rgb_at(&painter, 95, 295), (255, 255, 255));
+        assert_eq!(hit_at(26.0, 226.0), Some(scaled_child));
+        assert_ne!(hit_at(95.0, 295.0), Some(scaled_child));
     }
 }

@@ -434,6 +434,12 @@ pub(crate) fn property(rt: &JsRuntime, id: ObjId, key: &str) -> Option<JsVal> {
     if rt.animations.timeline == Some(id) && key == "currentTime" {
         return Some(JsVal::Number(rt.now_ms()));
     }
+    if let Some(e) = effect(rt, id) {
+        return match key {
+            "pseudoElement" => Some(e.pseudo.css().map(JsVal::str).unwrap_or(JsVal::Null)),
+            _ => None,
+        };
+    }
     let a = animation(rt, id)?;
     Some(match key {
         "playState" => JsVal::str(a.status.name()),
@@ -464,6 +470,58 @@ fn set(rt: &mut JsRuntime, id: ObjId, a: Playback) {
     invalidate(rt);
 }
 pub(crate) fn write(rt: &mut JsRuntime, id: ObjId, key: &str, v: &JsVal) -> Result<bool, JsVal> {
+    if matches!(rt.heap[id.0].kind, ObjectKind::Effect(_)) {
+        return match key {
+            "pseudoElement" => {
+                let pseudo = if v.is_nullish() {
+                    PseudoTarget::None
+                } else {
+                    let raw = rt.val_to_string(v);
+                    PseudoTarget::parse(&raw)
+                        .ok_or_else(|| throw_dom_exception(rt, 12, "SyntaxError"))?
+                };
+                if let ObjectKind::Effect(e) = &mut rt.heap[id.0].kind {
+                    e.pseudo = pseudo;
+                }
+                rt.set_prop_raw(
+                    id,
+                    "pseudoElement",
+                    pseudo.css().map(JsVal::str).unwrap_or(JsVal::Null),
+                );
+                invalidate(rt);
+                Ok(true)
+            }
+            "target" => {
+                let target = if v.is_nullish() {
+                    None
+                } else if let JsVal::Object(oid) = *v
+                    && let ObjectKind::DomNode(nid) = rt.heap[oid.0].kind
+                    && rt.doc.as_element(nid).is_some()
+                {
+                    Some(nid)
+                } else {
+                    return Err(
+                        rt.throw_str("TypeError: KeyframeEffect.target must be an Element or null")
+                    );
+                };
+                if let ObjectKind::Effect(e) = &mut rt.heap[id.0].kind {
+                    e.target = target;
+                }
+                rt.set_prop_raw(
+                    id,
+                    "target",
+                    if target.is_some() {
+                        v.clone()
+                    } else {
+                        JsVal::Null
+                    },
+                );
+                invalidate(rt);
+                Ok(true)
+            }
+            _ => Ok(false),
+        };
+    }
     let Some(mut a) = animation(rt, id).cloned() else {
         return Ok(false);
     };

@@ -308,7 +308,7 @@ fn mix_box_shadows(a: Vec<BoxShadow>, b: Vec<BoxShadow>, p: f32) -> Vec<BoxShado
             blur: mix(x.blur, y.blur, p).max(0.0),
             spread: mix(x.spread, y.spread, p),
             color: mix_color(x.color, y.color, p),
-            current_color: false,
+            current_color: x.current_color && y.current_color,
             inset: x.inset,
         });
     }
@@ -1689,5 +1689,29 @@ mod tests {
         }];
         let mid = sample(&partial, 0.5, &st, ctx, Some("linear"));
         assert!(mid.iter().all(|(k, _)| k != "fill"));
+    }
+
+    #[test]
+    fn interpolated_box_shadow_preserves_current_color_dependency() {
+        let mut st = ComputedStyle::default();
+        st.color = CssColor::BLACK;
+        let ctx = UnitContext::default();
+        let a = Value::parse("box-shadow", "0px 0px 0px currentColor", &st, ctx).unwrap();
+        let b = Value::parse("box-shadow", "0px 0px 10px", &st, ctx).unwrap();
+        a.interpolate(b, 0.5).apply("box-shadow", &mut st);
+        assert_eq!(st.box_shadows.len(), 1);
+        assert_eq!(st.box_shadows[0].blur, 5.0);
+        assert!(
+            st.box_shadows[0].current_color,
+            "currentColor must stay live when both endpoints use currentColor"
+        );
+
+        let fixed = Value::parse("box-shadow", "0px 0px 10px rgb(255, 0, 0)", &st, ctx).unwrap();
+        let cur = Value::parse("box-shadow", "0px 0px 0px currentColor", &st, ctx).unwrap();
+        cur.interpolate(fixed, 0.5).apply("box-shadow", &mut st);
+        assert!(
+            !st.box_shadows[0].current_color,
+            "mixing currentColor with a fixed color resolves to a concrete interpolated color"
+        );
     }
 }
