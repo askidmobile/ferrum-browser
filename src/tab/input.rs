@@ -590,31 +590,32 @@ impl Tab {
                         |st| st.display == ferrum_css::Display::None,
                     )
                 };
-                let choices: Vec<_> = ferrum_js::forms::options(&js.doc, id)
-                    .into_iter()
-                    .filter(|&n| {
-                        !ferrum_js::forms::disabled(&js.doc, n)
-                            && !is_hidden(n)
-                            && !js.doc.ancestors(n).into_iter().take_while(|&a| a != id).any(|a| {
-                                js.doc
-                                    .as_element(a)
-                                    .is_some_and(|e| e.tag_name == "optgroup")
-                                    && is_hidden(a)
-                            })
-                    })
-                    .collect();
-                let current = ferrum_js::forms::selected(&js.doc, id);
-                let idx = choices
-                    .iter()
-                    .position(|n| current.contains(n))
-                    .unwrap_or(0);
-                let at = match key {
-                    Key::Home => 0,
-                    Key::End => choices.len().saturating_sub(1),
-                    Key::Up => idx.saturating_sub(1),
-                    _ => idx + 1,
+                let all_opts = ferrum_js::forms::options(&js.doc, id);
+                let is_eligible = |n: NodeId| {
+                    !ferrum_js::forms::disabled(&js.doc, n)
+                        && !is_hidden(n)
+                        && !js.doc.ancestors(n).into_iter().take_while(|&a| a != id).any(|a| {
+                            js.doc
+                                .as_element(a)
+                                .is_some_and(|e| e.tag_name == "optgroup")
+                                && is_hidden(a)
+                        })
                 };
-                if let Some(&choice) = choices.get(at)
+                let current = ferrum_js::forms::selected(&js.doc, id);
+                let cur_pos = all_opts.iter().position(|n| current.contains(n));
+                let choice = match key {
+                    Key::Home => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    Key::End => all_opts.iter().rev().copied().find(|&n| is_eligible(n)),
+                    Key::Up => match cur_pos {
+                        Some(pos) => all_opts[..pos].iter().rev().copied().find(|&n| is_eligible(n)),
+                        None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    },
+                    _ => match cur_pos {
+                        Some(pos) => all_opts[pos + 1..].iter().copied().find(|&n| is_eligible(n)),
+                        None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                    },
+                };
+                if let Some(choice) = choice
                     && !current.contains(&choice)
                 {
                     ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));

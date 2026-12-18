@@ -5378,7 +5378,7 @@ impl Tab {
             let is_interactive = hit
                 .as_ref()
                 .is_some_and(|h| h.form_input.is_some() || h.link_href.is_some() || is_canvas || h.media_action.is_some());
-            if !is_interactive {
+            if !is_interactive && !outer_capturing {
                 let page_pt = (
                     (sx - vp_rect.x + self.scroll_x) / self.zoom.max(0.1),
                     (sy - vp_rect.y + self.scroll_y) / self.zoom.max(0.1),
@@ -5456,13 +5456,27 @@ impl Tab {
                 },
             );
             if !pointer_cancelled && !mouse_cancelled && button == MouseButton::Left && !js.focus_changed {
-                let next = hit.as_ref().and_then(|h| h.form_input.or_else(|| {
-                    std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
-                        js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
-                            || (e.tag_name == "a" && e.get_attr("href").is_some()))
-                    })
-                })).filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
-                if let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
+                let next = if let Some(cap) = captured {
+                    std::iter::once(cap)
+                        .chain(js.doc.ancestors(cap))
+                        .find(|&n| {
+                            js.doc.as_element(n).is_some_and(|e| {
+                                matches!(e.tag_name.as_str(), "input" | "button" | "select" | "textarea")
+                                    || e.get_attr("tabindex").is_some()
+                                    || (e.tag_name == "a" && e.get_attr("href").is_some())
+                            })
+                        })
+                } else {
+                    hit.as_ref().and_then(|h| h.form_input.or_else(|| {
+                        std::iter::once(h.node).chain(js.doc.ancestors(h.node)).find(|&n| {
+                            js.doc.as_element(n).is_some_and(|e| e.get_attr("tabindex").is_some()
+                                || (e.tag_name == "a" && e.get_attr("href").is_some()))
+                        })
+                    }))
+                }
+                .filter(|&n| js.doc.as_element(n).is_some_and(|e| !e.disabled));
+                if captured.is_none()
+                    && let (Some(id), Some(layout), Some(h)) = (next, &self.layout, &hit)
                     && id == h.node
                     && let Some(el) = js.doc.as_element_mut(id).filter(|e| e.is_text_control())
                     && let Some(pos) = ferrum_layout::text_control_offset(layout, &mut js.fonts, id, el,
@@ -5476,14 +5490,14 @@ impl Tab {
             if !pointer_cancelled
                 && !mouse_cancelled
                 && button == MouseButton::Left
-                && let Some(ref h) = hit
-                && let Some(el) = js.doc.as_element(h.node)
-                && !ferrum_js::forms::disabled(&js.doc, h.node)
+                && let Some(ctrl_node) = target
+                && let Some(el) = js.doc.as_element(ctrl_node)
+                && !ferrum_js::forms::disabled(&js.doc, ctrl_node)
             {
                 if el.is_range_control() {
-                    start_range_node = Some((h.node, el.range_value_string()));
+                    start_range_node = Some((ctrl_node, el.range_value_string()));
                 } else if el.tag_name == "select" {
-                    open_select_node = Some(h.node);
+                    open_select_node = Some(ctrl_node);
                 }
             }
             if js.focus_changed {
@@ -5774,6 +5788,7 @@ impl Tab {
 
         let mut default_prevented = !pressed;
         let mut resolved_click_target: Option<NodeId> = None;
+        let mut captured_release_target: Option<NodeId> = None;
         let right_click = pressed && button == MouseButton::Right && vp_rect.contains(sx, sy);
         let mut allow_menu = right_click;
 
@@ -5801,6 +5816,7 @@ impl Tab {
                 ..Default::default()
             };
             let captured = js.process_pending_pointer_capture(1, &base_init);
+            captured_release_target = captured;
             let target = captured
                 .or_else(|| hit.as_ref().map(|h| h.node))
                 .or_else(|| {
@@ -5974,8 +5990,8 @@ impl Tab {
             return TabAction::None;
         }
 
-        let (link_node, link_href) = if button == MouseButton::Left {
-            resolved_click_target
+        let anchor_for = |start_node: Option<NodeId>| -> (Option<NodeId>, Option<String>) {
+            start_node
                 .and_then(|cid| {
                     let doc = self.doc()?;
                     std::iter::once(cid).chain(doc.ancestors(cid)).find_map(|nid| {
@@ -5989,6 +6005,11 @@ impl Tab {
                     })
                 })
                 .map_or((None, None), |(n, h)| (Some(n), Some(h)))
+        };
+        let (link_node, link_href) = if button == MouseButton::Left {
+            anchor_for(resolved_click_target)
+        } else if captured_release_target.is_some() {
+            anchor_for(captured_release_target)
         } else {
             hit.as_ref()
                 .map_or((None, None), |h| (h.link_node, h.link_href.clone()))

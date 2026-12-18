@@ -1455,3 +1455,210 @@ fn middle_button_capture_release_refreshes_hover_and_pointer_boundaries() {
         "down:1|lost|cap-out|sib-over"
     );
 }
+
+#[test]
+fn pointer_capture_gates_middle_link_activation_and_chorded_control_defaults() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><body style="margin:0">
+        <button id="cap" style="position:absolute;left:10px;top:10px;width:80px;height:40px">Cap</button>
+        <a id="lnk" href="https://example.test/target" style="position:absolute;left:120px;top:10px;width:100px;height:40px;display:block">Link</a>
+        <a id="caplink" href="https://example.test/captured" style="position:absolute;left:10px;top:70px;width:80px;height:40px;display:block">CapLink</a>
+        <div id="plain" style="position:absolute;left:120px;top:70px;width:100px;height:40px">Plain</div>
+        <input id="sl" type="range" min="0" max="100" value="50"
+               style="position:absolute;left:10px;top:130px;width:200px;height:24px">
+        <select id="sel" style="position:absolute;left:10px;top:170px;width:120px;height:26px">
+            <option hidden selected value="ph">Choose...</option>
+            <option value="a">A</option>
+            <option value="b">B</option>
+        </select>
+        <select id="sel1" style="position:absolute;left:150px;top:170px;width:120px;height:26px">
+            <option hidden selected value="ph">Choose...</option>
+            <option value="only">Only</option>
+        </select>
+        <script>
+        window.__sliderInputs = 0;
+        document.getElementById('sl').addEventListener('input', () => window.__sliderInputs++);
+        for (const id of ['cap', 'caplink']) {
+            const el = document.getElementById(id);
+            el.addEventListener('pointerdown', e => el.setPointerCapture(e.pointerId));
+        }
+        </script></body>"##,
+        500,
+        300,
+    );
+    let vp = p.vp();
+    let initial_tabs = p.app.tabs.len();
+
+    // 1. Middle-button capture on #cap released over unrelated #lnk must NOT open a new tab.
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Middle,
+            x: vp.x + 40.0,
+            y: vp.y + 30.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.mouse_move(vp.x + 160.0, vp.y + 30.0);
+    // Chorded Left press over #sl while #cap holds middle-button capture must NOT drag #sl!
+    p.mouse_down(vp.x + 190.0, vp.y + 142.0);
+    p.mouse_up(vp.x + 190.0, vp.y + 142.0);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+    assert_eq!(p.eval("String(window.__sliderInputs)"), "0");
+    // Release Middle over #lnk: #cap is not a link, so no new tab opens.
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Middle,
+            x: vp.x + 160.0,
+            y: vp.y + 30.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    assert_eq!(p.app.tabs.len(), initial_tabs);
+
+    // 2. Middle-button capture on #caplink released over non-link #plain MUST open #caplink's href.
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Middle,
+            x: vp.x + 40.0,
+            y: vp.y + 90.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.mouse_move(vp.x + 160.0, vp.y + 90.0);
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Middle,
+            x: vp.x + 160.0,
+            y: vp.y + 90.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    assert_eq!(p.app.tabs.len(), initial_tabs + 1);
+    assert_eq!(p.app.cur_tab().url.to_string(), "https://example.test/captured");
+
+    // Switch back to tab 0 and test closed <select> keyboard nav from a selected hidden placeholder.
+    p.app.active_tab = 0;
+    p.eval("document.getElementById('sel').focus()");
+    p.key(Key::Down, 40);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "a");
+    p.key(Key::Down, 40);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "b");
+
+    // With only one visible option after a hidden selected placeholder, Down selects it.
+    p.eval("document.getElementById('sel1').focus()");
+    p.key(Key::Down, 40);
+    assert_eq!(p.eval("document.getElementById('sel1').value"), "only");
+}
+
+#[test]
+fn worker_mode_batched_out_of_viewport_release_delivers_pointerup_and_range_change() {
+    let html = r##"<!doctype html><title>ready</title><body style="margin:0">
+        <button id="cap" style="position:absolute;left:10px;top:10px;width:80px;height:40px">Cap</button>
+        <input id="sl" type="range" min="0" max="100" value="50"
+               style="position:absolute;left:10px;top:70px;width:200px;height:24px">
+        <script>
+        const log = [];
+        const cap = document.getElementById('cap');
+        cap.addEventListener('pointerdown', e => {
+            cap.setPointerCapture(e.pointerId);
+            log.push('down');
+        });
+        cap.addEventListener('pointerup', () => { log.push('up'); document.title = log.join(','); });
+        cap.addEventListener('pointercancel', () => { log.push('cancel'); document.title = log.join(','); });
+        const sl = document.getElementById('sl');
+        sl.addEventListener('change', () => { log.push('ch:' + sl.value); document.title = log.join(','); });
+        </script></body>"##;
+    let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
+    let url = format!("data:text/html;charset=utf-8,{encoded}");
+    let mut window = PlatformWindow::new_headless(WindowConfig {
+        width: 500,
+        height: 300,
+        ..Default::default()
+    });
+    let mut app = BrowserApp::new_isolated_desktop(500, 300, Some(&url));
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        app.tick(&mut window);
+        if app.needs_redraw {
+            app.render_and_present(&mut window);
+        }
+        if app.cur_tab().title == "ready" && !app.cur_tab().is_loading() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.cur_tab().title, "ready");
+    let vp = app.chrome_layout.webpage_viewport;
+
+    // Batch MouseDown on #cap + MouseMove outside viewport + MouseUp outside viewport BEFORE any app.tick()!
+    app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: vp.x + 40.0,
+            y: vp.y + 30.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    app.handle_event(
+        WindowEvent::MouseMove {
+            x: vp.x + 40.0,
+            y: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: vp.x + 40.0,
+            y: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    let wait_cap = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_cap && app.cur_tab().title == "ready" {
+        app.tick(&mut window);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.cur_tab().title, "down,up");
+
+    // Same batched sequence on range slider: press track right, drag outside viewport, release before tick().
+    app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: vp.x + 170.0,
+            y: vp.y + 82.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    app.handle_event(
+        WindowEvent::MouseMove {
+            x: vp.x + 260.0,
+            y: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: vp.x + 260.0,
+            y: 2.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut window,
+    );
+    let wait_sl = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < wait_sl && !app.cur_tab().title.contains("ch:") {
+        app.tick(&mut window);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(app.cur_tab().title, "down,up,ch:100");
+}

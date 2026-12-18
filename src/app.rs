@@ -55,6 +55,7 @@ pub struct BrowserApp {
     pending_page_menu: Option<menu::PageMenuGesture>,
     page_menu_serial: u64,
     native_button: Option<MouseButton>,
+    page_pressed_buttons: u8,
     menu_keys: Vec<Key>,
     settings_saved: bool,
     pub devtools_tab: DevToolsTab,
@@ -185,6 +186,7 @@ impl BrowserApp {
             pending_page_menu: None,
             page_menu_serial: 0,
             native_button: None,
+            page_pressed_buttons: 0,
             menu_keys: Vec::new(),
             settings_saved: true,
             devtools_tab: DevToolsTab::Elements,
@@ -330,6 +332,7 @@ impl BrowserApp {
     }
 
     fn refresh_after_tab_switch(&mut self) {
+        self.page_pressed_buttons = 0;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != self.active_tab {
                 tab.cancel_pointer_drag();
@@ -895,6 +898,7 @@ impl BrowserApp {
             WindowEvent::VisibilityChanged(visible) => {
                 self.window_visible=visible;
                 if !visible {
+                    self.page_pressed_buttons = 0;
                     self.tabs[self.active_tab].cancel_pointer_drag();
                 }
                 self.needs_redraw=visible;
@@ -904,6 +908,7 @@ impl BrowserApp {
                 if !focused {
                     self.context_menu = None;
                     self.native_button = None;
+                    self.page_pressed_buttons = 0;
                     self.menu_keys.clear();
                     self.exit_fullscreen(window);
                     self.dragging_scrollbar = None;
@@ -922,6 +927,7 @@ impl BrowserApp {
                 if vp.contains(self.mouse_pos.0, self.mouse_pos.1)
                     && (!vp.contains(x, y) || self.is_point_in_floating_ui(x, y) || self.over_exit(x, y))
                     && !self.tabs[self.active_tab].is_capturing_pointer()
+                    && self.page_pressed_buttons == 0
                 {
                     self.tabs[self.active_tab].handle_mouse_move(
                         vp, -1., -1., Modifiers::default(), &mut self.fonts,
@@ -1067,9 +1073,16 @@ impl BrowserApp {
                     return;
                 }
 
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 4,
+                };
+                let had_page_press = (self.page_pressed_buttons & bit) != 0;
+                self.page_pressed_buttons &= !bit;
                 let vp = self.chrome_layout.webpage_viewport;
                 let inside_vp = vp.contains(x, y) && !self.is_point_in_floating_ui(x, y);
-                if inside_vp || self.tabs[self.active_tab].is_capturing_pointer() {
+                if inside_vp || had_page_press || self.tabs[self.active_tab].is_capturing_pointer() {
                     let menu = if inside_vp {
                         self.release_page_menu(button, x, y)
                     } else {
@@ -1248,7 +1261,7 @@ impl BrowserApp {
                 CursorIcon::Default
             };
         }
-        if self.tabs[self.active_tab].is_capturing_pointer() {
+        if self.tabs[self.active_tab].is_capturing_pointer() || self.page_pressed_buttons != 0 {
             let vp = cl.webpage_viewport;
             return self.tabs[self.active_tab].handle_mouse_move(vp, x, y, mods, &mut self.fonts);
         }
@@ -1718,6 +1731,12 @@ impl BrowserApp {
             if button == MouseButton::Right {
                 self.begin_page_menu();
             }
+            let bit = match button {
+                MouseButton::Left => 1,
+                MouseButton::Right => 2,
+                MouseButton::Middle => 4,
+            };
+            self.page_pressed_buttons |= bit;
             self.tabs[self.active_tab].handle_mouse_down(vp, button, x, y, mods, &mut self.fonts);
             self.needs_redraw = true;
         }
