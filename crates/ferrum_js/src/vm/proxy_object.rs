@@ -312,7 +312,8 @@ impl JsRuntime {
         if !self.is_callable(ctor) {
             return Ok(false);
         }
-        if let ObjectKind::Function(JsFunction::Bound { target, .. }) = self.heap[ctor.0].kind {
+        if let ObjectKind::Function(JsFunction::Bound(b)) = &self.heap[ctor.0].kind {
+            let target = b.target;
             return self.instance_of(v, &JsVal::Object(target));
         }
         let JsVal::Object(mut obj) = *v else {

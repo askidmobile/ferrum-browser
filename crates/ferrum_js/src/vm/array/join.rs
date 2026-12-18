@@ -70,8 +70,8 @@ fn dense_join(
             return Ok(None);
         };
         if !o.props.is_empty()
-            || !o.array_holes.is_empty()
-            || o.sparse_len as usize > len
+            || o.has_holes()
+            || o.sparse_len() as usize > len
             || items.len() != len
         {
             return Ok(None);

@@ -50,12 +50,10 @@ pub(super) fn exports(rt: &mut JsRuntime, t: JsVal, _: &[JsVal]) -> Value {
 }
 
 fn wasm_signature(rt: &JsRuntime, func: ObjId) -> Option<&FuncType> {
-    if let ObjectKind::Function(JsFunction::WasmExport {
-        instance, index, ..
-    }) = rt.heap[func.0].kind
-        && let ObjectKind::WasmInstance(store) = &rt.heap[instance.0].kind
+    if let ObjectKind::Function(JsFunction::WasmExport(w)) = &rt.heap[func.0].kind
+        && let ObjectKind::WasmInstance(store) = &rt.heap[w.instance.0].kind
     {
-        return store.vm.func_type(index);
+        return store.vm.func_type(w.index);
     }
     None
 }
@@ -153,11 +151,7 @@ pub(super) fn instantiate(rt: &mut JsRuntime, m: Rc<WasmModule>, imports: Option
         functions.entry(index).or_insert_with(|| {
             let id = rt.alloc_obj(
                 Some(rt.function_proto),
-                ObjectKind::Function(JsFunction::WasmExport {
-                    instance,
-                    index,
-                    export_name: index.to_string(),
-                }),
+                ObjectKind::Function(JsFunction::wasm_export(instance, index, index.to_string())),
             );
             let length = m.types[types[index as usize] as usize].params.len();
             rt.heap[id.0].native_length = length.min(255) as u8;

@@ -3,7 +3,7 @@
 use crate::{
     JsRuntime, JsVal, ObjId,
     events::prototype,
-    value::{DomError,JsFunction, NativeFn, ObjectKind},
+    value::{DomError, ErrorData, JsFunction, NativeFn, ObjectKind},
 };
 
 const NAMES: [&str; 12] = [
@@ -106,11 +106,11 @@ fn object(rt: &mut JsRuntime, name: &str) -> ObjId {
         .unwrap_or("DOMException");
     rt.alloc_obj(
         Some(proto),
-        ObjectKind::Error {
+        ObjectKind::Error(Box::new(ErrorData {
             label,
             trace: trace.into(),
             dom: None,
-        },
+        })),
     )
 }
 pub(crate) fn exception(rt: &mut JsRuntime, message: &str) -> JsVal {
@@ -193,9 +193,10 @@ fn get_stack(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
         return Err(rt.throw_str("TypeError: invalid stack receiver"));
     };
     let err = &rt.heap[id.0];
-    let ObjectKind::Error { label, trace,dom } = &err.kind else {
+    let ObjectKind::Error(err_data) = &err.kind else {
         return Ok(JsVal::Undefined);
     };
+    let ErrorData { label, trace, dom } = &**err_data;
     if let Some(detail)=dom{return Ok(JsVal::str(format!("{}{}",detail.text(),trace)))}
     // Reading a trace must not recurse into user-defined accessors.
     let data = |key: &str| match err.props.get(key) {
@@ -259,7 +260,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         } else {
             root = Some(ctor);
             rt.set_native_method(ctor,"isError",|rt,_,args|{
-                let found=matches!(args.first(),Some(JsVal::Object(o)) if matches!(rt.heap[o.0].kind,ObjectKind::Error { .. }));
+                let found=matches!(args.first(),Some(JsVal::Object(o)) if matches!(rt.heap[o.0].kind,ObjectKind::Error(_)));
                 Ok(JsVal::Bool(found))
             });
         }
@@ -279,13 +280,13 @@ pub(crate) fn from_dom(rt:&mut JsRuntime,details:DomError)->ObjId{
     if let Some(&proto)=rt.dom_interfaces.get(interface){
         rt.heap[id.0].proto=Some(proto);
     }
-    if let ObjectKind::Error{dom,..}=&mut rt.heap[id.0].kind{
-        *dom=Some(std::rc::Rc::new(details));
+    if let ObjectKind::Error(err)=&mut rt.heap[id.0].kind{
+        err.dom=Some(std::rc::Rc::new(details));
     }
     id
 }
 fn read_dom(rt:&mut JsRuntime,t:JsVal,k:&str)->Result<JsVal,JsVal>{
-    if let JsVal::Object(id)=t && let ObjectKind::Error{dom:Some(details),..}=&rt.heap[id.0].kind{
+    if let JsVal::Object(id)=t && let ObjectKind::Error(err)=&rt.heap[id.0].kind && let Some(details)=&err.dom{
         match k{
             "code"=>return Ok(JsVal::Number(details.code as f64)),
             "name"=>return Ok(JsVal::str(&details.name)),

@@ -286,11 +286,8 @@ pub(super) fn prop(rt: &mut JsRuntime, t: JsVal, k: &str) -> ResultVal {
 }
 fn reject_or_replace(rt: &mut JsRuntime, p: ObjId, e: JsVal) -> ObjId {
     if matches!(
-        rt.heap[p.0].kind,
-        ObjectKind::Promise {
-            state: PromiseState::Pending,
-            ..
-        }
+        &rt.heap[p.0].kind,
+        ObjectKind::Promise(pr) if matches!(pr.state, PromiseState::Pending)
     ) {
         settle(rt, p, Err(e));
         p

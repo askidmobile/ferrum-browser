@@ -207,7 +207,7 @@ impl Conversion {
                     ))
                 }
                 ObjectKind::Array(a) => {
-                    let len = a.len().max(rt.heap[o.0].sparse_len as usize);
+                    let len = a.len().max(rt.heap[o.0].sparse_len() as usize);
                     if len > self.items || !self.seen.insert(*o) {
                         return Err(error(rt, "DataError"));
                     }

@@ -325,73 +325,59 @@ impl Batch {
                         let signal = *signal;
                         let p = *p;
                         match &rt.heap[p.0].kind {
-                            ObjectKind::Promise {
-                                state: PromiseState::Rejected(e),
-                                ..
-                            } => return Err(e.clone()),
-                            ObjectKind::Promise {
-                                state: PromiseState::Fulfilled(value),
-                                ..
-                            } => {
-                                let v = value.clone();
-                                let (mut reply, stream) = Response::head(rt, &v, true)?;
-                                let next_stage = if let Some(s) = stream {
-                                    if crate::byte_stream::buffered(rt, s) {
-                                        reply.bytes = Some(std::rc::Rc::unwrap_or_clone(
-                                            crate::byte_stream::data(rt, s, true)?,
-                                        ));
-                                        Stage::Done(reply)
+                            ObjectKind::Promise(pr) => match &pr.state {
+                                PromiseState::Rejected(e) => return Err(e.clone()),
+                                PromiseState::Fulfilled(value) => {
+                                    let v = value.clone();
+                                    let (mut reply, stream) = Response::head(rt, &v, true)?;
+                                    let next_stage = if let Some(s) = stream {
+                                        if crate::byte_stream::buffered(rt, s) {
+                                            reply.bytes = Some(std::rc::Rc::unwrap_or_clone(
+                                                crate::byte_stream::data(rt, s, true)?,
+                                            ));
+                                            Stage::Done(reply)
+                                        } else {
+                                            let slot: ByteSlot = std::rc::Rc::default();
+                                            let JsVal::Object(bp) = crate::streams::consume(
+                                                rt,
+                                                s,
+                                                crate::streams::Target::Bytes(slot.clone(), signal),
+                                            )?
+                                            else {
+                                                return Err(error(rt, "UnknownError"));
+                                            };
+                                            rt.drain_microtasks();
+                                            Stage::Body(reply, bp, slot)
+                                        }
                                     } else {
-                                        let slot: ByteSlot = std::rc::Rc::default();
-                                        let JsVal::Object(bp) = crate::streams::consume(
-                                            rt,
-                                            s,
-                                            crate::streams::Target::Bytes(slot.clone(), signal),
-                                        )?
-                                        else {
-                                            return Err(error(rt, "UnknownError"));
-                                        };
-                                        rt.drain_microtasks();
-                                        Stage::Body(reply, bp, slot)
-                                    }
-                                } else {
-                                    Stage::Done(reply)
-                                };
-                                self.pending[idx].1 = next_stage;
-                                advanced = true;
-                            }
-                            ObjectKind::Promise {
-                                state: PromiseState::Pending,
-                                ..
-                            } => {}
+                                        Stage::Done(reply)
+                                    };
+                                    self.pending[idx].1 = next_stage;
+                                    advanced = true;
+                                }
+                                PromiseState::Pending => {}
+                            },
                             _ => return Err(error(rt, "UnknownError")),
                         }
                     }
                     Stage::Body(_, bp, _) => {
                         let bp = *bp;
                         match &rt.heap[bp.0].kind {
-                            ObjectKind::Promise {
-                                state: PromiseState::Rejected(e),
-                                ..
-                            } => return Err(e.clone()),
-                            ObjectKind::Promise {
-                                state: PromiseState::Fulfilled(_),
-                                ..
-                            } => {
-                                let Stage::Body(mut reply, _, slot) = std::mem::replace(
-                                    &mut self.pending[idx].1,
-                                    Stage::Fetch(None, bp),
-                                ) else {
-                                    unreachable!();
-                                };
-                                reply.bytes = Some(slot.take().unwrap_or_default());
-                                self.pending[idx].1 = Stage::Done(reply);
-                                advanced = true;
-                            }
-                            ObjectKind::Promise {
-                                state: PromiseState::Pending,
-                                ..
-                            } => {}
+                            ObjectKind::Promise(pr) => match &pr.state {
+                                PromiseState::Rejected(e) => return Err(e.clone()),
+                                PromiseState::Fulfilled(_) => {
+                                    let Stage::Body(mut reply, _, slot) = std::mem::replace(
+                                        &mut self.pending[idx].1,
+                                        Stage::Fetch(None, bp),
+                                    ) else {
+                                        unreachable!();
+                                    };
+                                    reply.bytes = Some(slot.take().unwrap_or_default());
+                                    self.pending[idx].1 = Stage::Done(reply);
+                                    advanced = true;
+                                }
+                                PromiseState::Pending => {}
+                            },
                             _ => return Err(error(rt, "UnknownError")),
                         }
                     }

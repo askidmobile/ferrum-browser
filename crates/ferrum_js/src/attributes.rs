@@ -48,7 +48,7 @@ fn by_name(rt: &mut JsRuntime, node: NodeId, key: &str) -> Option<JsVal> {
     }
     let o = rt.alloc_obj(
         Some(rt.dom_interfaces["Attr"]),
-        ObjectKind::Attribute(Some(node), name.clone(), val),
+        ObjectKind::Attribute(Box::new((Some(node), name.clone(), val))),
     );
     rt.attributes.insert((node, name), o);
     Some(JsVal::Object(o))
@@ -110,7 +110,7 @@ pub(crate) fn remove(rt: &mut JsRuntime, node: NodeId, name: &str) {
     let key = canonical(rt, node, name);
     if let Some(o) = rt.attributes.remove(&(node, key.clone())) {
         let value = rt.doc.get_attribute(node, &key).unwrap_or_default();
-        rt.heap[o.0].kind = ObjectKind::Attribute(None, key, value);
+        rt.heap[o.0].kind = ObjectKind::Attribute(Box::new((None, key, value)));
     }
     rt.doc.remove_attribute(node, name);
     rt.dom_mutated = true;
@@ -123,9 +123,10 @@ fn remove_node(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal,
     let Some(&JsVal::Object(attr)) = args.first() else {
         return Err(rt.throw_str("TypeError: expected Attr"));
     };
-    let ObjectKind::Attribute(owner, name, _) = &rt.heap[attr.0].kind else {
+    let ObjectKind::Attribute(attr_data) = &rt.heap[attr.0].kind else {
         return Err(rt.throw_str("TypeError: expected Attr"));
     };
+    let (owner, name, _) = &**attr_data;
     // Check identity, not just the name. A detached Attr can have the
     // same spelling as a newly installed attribute on the same element.
     if *owner != Some(node)
@@ -165,7 +166,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         }
         let o = rt.alloc_obj(
             Some(rt.dom_interfaces["Attr"]),
-            ObjectKind::Attribute(None, name, String::new()),
+            ObjectKind::Attribute(Box::new((None, name, String::new()))),
         );
         Ok(JsVal::Object(o))
     });
@@ -201,9 +202,10 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             let Some(&JsVal::Object(o)) = args.first() else {
                 return Err(rt.throw_str("TypeError: expected attribute"));
             };
-            let ObjectKind::Attribute(prev, name, value) = rt.heap[o.0].kind.clone() else {
+            let ObjectKind::Attribute(attr_data) = rt.heap[o.0].kind.clone() else {
                 return Err(rt.throw_str("TypeError: expected attribute"));
             };
+            let (prev, name, value) = *attr_data;
             if let Some(p) = prev {
                 if p == n {
                     return Ok(JsVal::Object(o));
@@ -211,7 +213,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 return Err(throw_dom_exception(rt, 10, "INUSE_ATTRIBUTE_ERR"));
             }
             let value = crate::trusted::attribute(rt, n, &name, &JsVal::str(value))?;
-            if !matches!(rt.heap[o.0].kind, ObjectKind::Attribute(None, _, _)) {
+            if !matches!(&rt.heap[o.0].kind, ObjectKind::Attribute(a) if a.0.is_none()) {
                 return Err(throw_dom_exception(rt, 10, "INUSE_ATTRIBUTE_ERR"));
             }
             let old = by_name(rt, n, &name);
@@ -220,7 +222,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             }
             rt.doc.set_attribute(n, &name, &value);
             rt.attributes.insert((n, name.clone()), o);
-            rt.heap[o.0].kind = ObjectKind::Attribute(Some(n), name, value);
+            rt.heap[o.0].kind = ObjectKind::Attribute(Box::new((Some(n), name, value)));
             rt.dom_mutated = true;
             Ok(old.unwrap_or(JsVal::Null))
         });

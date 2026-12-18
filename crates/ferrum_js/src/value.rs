@@ -333,28 +333,78 @@ impl Forward {
 }
 
 #[derive(Clone)]
+pub struct UserFnExtra {
+    pub lexical_this: Option<JsVal>,
+    pub home: Option<ObjId>,
+}
+
+#[derive(Clone)]
+pub struct BoundFunction {
+    pub target: ObjId,
+    pub bound_this: JsVal,
+    pub bound_args: Vec<JsVal>,
+}
+
+#[derive(Clone)]
+pub struct WasmExportFn {
+    pub instance: ObjId,
+    pub index: u32,
+    pub export_name: String,
+}
+
+#[derive(Clone)]
 pub enum JsFunction {
     Forward(Forward),
     User {
         ast: std::sync::Arc<FunctionAst>,
         closure: EnvId,
-        lexical_this: Option<JsVal>,
-        home: Option<ObjId>,
+        extra: Option<Box<UserFnExtra>>,
     },
     Native {
         name: &'static str,
         func: NativeFn,
     },
-    Bound {
-        target: ObjId,
-        bound_this: JsVal,
-        bound_args: Vec<JsVal>,
-    },
-    WasmExport {
-        instance: ObjId,
-        index: u32,
-        export_name: String,
-    },
+    Bound(Box<BoundFunction>),
+    WasmExport(Box<WasmExportFn>),
+}
+
+impl JsFunction {
+    #[inline]
+    pub fn user(
+        ast: std::sync::Arc<FunctionAst>,
+        closure: EnvId,
+        lexical_this: Option<JsVal>,
+        home: Option<ObjId>,
+    ) -> Self {
+        let extra = if lexical_this.is_some() || home.is_some() {
+            Some(Box::new(UserFnExtra { lexical_this, home }))
+        } else {
+            None
+        };
+        Self::User {
+            ast,
+            closure,
+            extra,
+        }
+    }
+
+    #[inline]
+    pub fn bound(target: ObjId, bound_this: JsVal, bound_args: Vec<JsVal>) -> Self {
+        Self::Bound(Box::new(BoundFunction {
+            target,
+            bound_this,
+            bound_args,
+        }))
+    }
+
+    #[inline]
+    pub fn wasm_export(instance: ObjId, index: u32, export_name: String) -> Self {
+        Self::WasmExport(Box::new(WasmExportFn {
+            instance,
+            index,
+            export_name,
+        }))
+    }
 }
 
 impl std::fmt::Debug for JsFunction {
@@ -363,8 +413,8 @@ impl std::fmt::Debug for JsFunction {
             Self::User { ast, .. } => write!(f, "[Function {:?}]", ast.name),
             Self::Forward(mode) => write!(f, "[NativeFunction {}]", mode.name()),
             Self::Native { name, .. } => write!(f, "[NativeFunction {name}]"),
-            Self::Bound { .. } => write!(f, "[BoundFunction]"),
-            Self::WasmExport { export_name, .. } => write!(f, "[WasmFunction {export_name}]"),
+            Self::Bound(_) => write!(f, "[BoundFunction]"),
+            Self::WasmExport(w) => write!(f, "[WasmFunction {}]", w.export_name),
         }
     }
 }
@@ -400,19 +450,72 @@ pub struct PromiseReaction {
 }
 
 #[derive(Clone)]
-pub struct BufferView {
+pub struct BufferViewInner {
     pub(crate) buffer: Storage,
     pub(crate) byte_offset: usize,
     pub(crate) byte_length: Option<usize>,
 }
 
-impl BufferView {
-    pub(crate) fn fixed(bytes: Vec<u8>) -> Self {
-        Self {
-            byte_offset:0, byte_length:Some(bytes.len()),
-            buffer:bytes.into(),
-        }
+#[derive(Clone)]
+pub struct BufferView(Box<BufferViewInner>);
+
+impl std::ops::Deref for BufferView {
+    type Target = BufferViewInner;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
+}
+
+impl std::ops::DerefMut for BufferView {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl BufferView {
+    #[inline]
+    pub(crate) fn new(buffer: Storage, byte_offset: usize, byte_length: Option<usize>) -> Self {
+        Self(Box::new(BufferViewInner {
+            buffer,
+            byte_offset,
+            byte_length,
+        }))
+    }
+    pub(crate) fn fixed(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        Self::new(bytes.into(), 0, Some(len))
+    }
+}
+
+#[derive(Clone)]
+pub struct PromiseData {
+    pub state: PromiseState,
+    pub reactions: Vec<PromiseReaction>,
+}
+
+#[derive(Clone)]
+pub struct ErrorData {
+    pub label: &'static str,
+    pub trace: Rc<str>,
+    pub dom: Option<Rc<DomError>>,
+}
+
+#[derive(Clone)]
+pub struct DerivedThisData {
+    pub owner: ObjId,
+    pub target: ObjId,
+    pub receiver: Option<ObjId>,
+    pub instance: Option<ObjId>,
+}
+
+#[derive(Clone)]
+pub struct RegExpIteratorData {
+    pub matcher: Option<ObjId>,
+    pub input: JsString,
+    pub global: bool,
+    pub unicode: bool,
 }
 
 #[derive(Clone)]
@@ -437,7 +540,7 @@ pub enum ObjectKind {
     Indexed,
     Stream,
     ModuleNamespace { deferred: Option<usize> },
-    DerivedThis {owner:ObjId,target:ObjId,receiver:Option<ObjId>,instance:Option<ObjId>},
+    DerivedThis(Box<DerivedThisData>),
     Boxed(JsVal),
     Intl(Rc<crate::intl::Instance>),
     Arguments { owner: Option<EnvId>, names: Box<[Option<JsString>]> },
@@ -447,7 +550,7 @@ pub enum ObjectKind {
     ArrayIterator { source: Option<ObjId>, index: usize, mode: u8 },
     Date(f64),
     Temporal(Rc<crate::temporal::Value>),
-    Error { label: &'static str, trace: Rc<str>, dom: Option<Rc<DomError>> },
+    Error(Box<ErrorData>),
     Body(Box<crate::body::Body>),
     Blob(std::rc::Rc<crate::blob::Blob>),
     WebUrl(Box<crate::url_api::WebUrl>),
@@ -460,8 +563,8 @@ pub enum ObjectKind {
     Array(Vec<JsVal>),
     Function(JsFunction),
     Regex{rx:std::sync::Arc<crate::regexp::Pattern>},
-    RegExpIterator{matcher:Option<ObjId>,input:JsString,global:bool,unicode:bool},
-    TextDecoder(ferrum_net::charset::TextDecoder),
+    RegExpIterator(Box<RegExpIteratorData>),
+    TextDecoder(Box<ferrum_net::charset::TextDecoder>),
     TextEncoder,
     IdleDeadline(f64),
     Animation(Box<crate::animations::Playback>),
@@ -474,10 +577,7 @@ pub enum ObjectKind {
     ArrayBuffer(Storage),
     TypedArray {kind: TypedKind, view: BufferView},
     DataView {view: BufferView},
-    Promise {
-        state: PromiseState,
-        reactions: Vec<PromiseReaction>,
-    },
+    Promise(Box<PromiseData>),
     Map(Box<crate::vm::keyed::Table>),
     Set(Box<crate::vm::keyed::Table>),
     WeakRef(JsVal),
@@ -505,13 +605,13 @@ pub enum ObjectKind {
     PerformanceObserver(Box<crate::performance::Listener>),
     PerformanceList(Vec<crate::performance::Entry>),
     LayoutObserver(Box<crate::observers::Observer>),
-    Attribute(Option<NodeId>, String, String),
+    Attribute(Box<(Option<NodeId>, String, String)>),
     CssRuleList(NodeId),
     CssStyleSheet(NodeId),
     ImageData,
     FileList(usize),
     Canvas2D(NodeId),
-    CanvasGradient(PaintStyle),
+    CanvasGradient(Box<PaintStyle>),
     WebGL(NodeId),
     WebGLResource {
         kind: &'static str,
@@ -535,11 +635,11 @@ impl std::fmt::Debug for ObjectKind {
 pub struct PropSlot {
     pub value: JsVal,
     pub(crate) functions: Option<Rc<AccessorPair>>,
+    pub order: u32,
     pub accessor: bool,
     pub enumerable: bool,
     pub configurable: bool,
     pub writable: bool,
-    pub order: u64,
 }
 
 /// Accessors are uncommon compared with ordinary data properties. Share
@@ -580,14 +680,20 @@ impl PropSlot {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SparseArray {
+    pub holes: Vec<usize>,
+    // Logical length beyond the materialized dense prefix (zero otherwise).
+    pub len: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct JsObject {
     pub proto: Option<ObjId>,
     pub props: Slots<PropSlot, JsString>,
     pub kind: ObjectKind,
-    pub array_holes: Vec<usize>,
-    // Logical length beyond the materialized dense prefix (zero otherwise).
-    pub(crate) sparse_len: u32,
+    pub(crate) sparse: Option<Box<SparseArray>>,
+    next_order: u32,
     pub extensible: bool,
     pub sealed_elements: bool,
     pub frozen_elements: bool,
@@ -598,10 +704,68 @@ pub struct JsObject {
     pub(crate) native_length: u8,
     pub(crate) alive: bool,
     pub(crate) dom_proto: bool,
-    next_order: u64,
 }
 
+const _: () = assert!(std::mem::size_of::<PropSlot>() <= 40);
+const _: () = assert!(std::mem::size_of::<ObjectKind>() <= 40);
+const _: () = assert!(std::mem::size_of::<JsObject>() <= 112);
+
 impl JsObject {
+    #[inline]
+    pub fn array_holes(&self) -> &[usize] {
+        self.sparse.as_deref().map_or(&[], |s| s.holes.as_slice())
+    }
+
+    #[inline]
+    pub fn has_holes(&self) -> bool {
+        self.sparse.as_deref().is_some_and(|s| !s.holes.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn sparse_len(&self) -> u32 {
+        self.sparse.as_deref().map_or(0, |s| s.len)
+    }
+
+    #[inline]
+    pub fn array_holes_mut(&mut self) -> &mut Vec<usize> {
+        &mut self
+            .sparse
+            .get_or_insert_with(|| Box::new(SparseArray::default()))
+            .holes
+    }
+
+    #[inline]
+    pub fn set_array_holes(&mut self, holes: Vec<usize>) {
+        if holes.is_empty() {
+            if let Some(s) = self.sparse.as_deref_mut() {
+                s.holes.clear();
+                if s.len == 0 {
+                    self.sparse = None;
+                }
+            }
+        } else {
+            self.sparse
+                .get_or_insert_with(|| Box::new(SparseArray::default()))
+                .holes = holes;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_sparse_len(&mut self, len: u32) {
+        if len == 0 {
+            if let Some(s) = self.sparse.as_deref_mut() {
+                s.len = 0;
+                if s.holes.is_empty() {
+                    self.sparse = None;
+                }
+            }
+        } else {
+            self.sparse
+                .get_or_insert_with(|| Box::new(SparseArray::default()))
+                .len = len;
+        }
+    }
+
     #[inline]
     pub(crate) fn shape_id(&self) -> u32 {
         if matches!(self.kind, ObjectKind::Ordinary) {
@@ -627,7 +791,7 @@ impl JsObject {
     pub(crate) fn put_unique_key_shaped(&mut self, key: JsString, value: JsVal, next_shape: u32) {
         let mut slot = PropSlot::data(value);
         slot.order = self.next_order;
-        self.next_order += 1;
+        self.next_order = self.next_order.saturating_add(1);
         self.props.insert_unique_shaped(key, slot, next_shape);
     }
     // All ordinary constructors have an own, non-enumerable "prototype".
@@ -655,7 +819,7 @@ impl JsObject {
             *previous = slot;
         } else {
             slot.order = self.next_order;
-            self.next_order += 1;
+            self.next_order = self.next_order.saturating_add(1);
             self.props.insert_unique(JsString::from(name), slot);
         }
     }
@@ -676,7 +840,7 @@ impl JsObject {
         self.invalidate_shape();
     }
 
-    pub(crate) fn deferred_key(&self, key:&str) -> Option<u64> {
+    pub(crate) fn deferred_key(&self, key:&str) -> Option<u32> {
         if self.deferred_keys == 0 { return None; }
         match key {
             "length" if self.deferred_keys & 1 != 0 => Some(0),
@@ -693,12 +857,7 @@ impl JsObject {
         }
         self.proto = None;
         self.kind = ObjectKind::Ordinary;
-        if self.array_holes.capacity() <= 8 {
-            self.array_holes.clear();
-        } else {
-            self.array_holes = Vec::new();
-        }
-        self.sparse_len = 0;
+        self.sparse = None;
         self.extensible = true;
         self.sealed_elements = false;
         self.frozen_elements = false;
@@ -728,8 +887,7 @@ impl JsObject {
             self.props.set_shape(1);
         }
         self.kind = kind;
-        self.array_holes.clear();
-        self.sparse_len = 0;
+        self.sparse = None;
         self.extensible = true;
         self.sealed_elements = false;
         self.frozen_elements = false;
@@ -759,8 +917,8 @@ impl JsObject {
             proto,
             props,
             kind,
-            array_holes: Vec::new(),
-            sparse_len: 0,
+            sparse: None,
+            next_order: if function {2} else {0},
             extensible: true,
             sealed_elements: false,
             frozen_elements: false,
@@ -771,7 +929,6 @@ impl JsObject {
             native_length: 0,
             alive: true,
             dom_proto: false,
-            next_order: if function {2} else {0},
         }
     }
 }

@@ -3,7 +3,7 @@
 //! property allocation until a script changes one of those descriptors.
 use super::*;
 
-fn metadata(v: JsVal, order: u64) -> PropSlot {
+fn metadata(v: JsVal, order: u32) -> PropSlot {
     PropSlot {
         enumerable: false,
         writable: false,
@@ -80,10 +80,10 @@ impl JsRuntime {
     }
     pub(crate) fn is_constructor(&self, mut id: ObjId) -> bool {
         for _ in 0..128 {
-            match self.heap[id.0].kind {
-                ObjectKind::RevokedProxy{constructible,..}=>return constructible,
-                ObjectKind::Proxy { target, .. }
-                | ObjectKind::Function(JsFunction::Bound { target, .. }) => id = target,
+            match &self.heap[id.0].kind {
+                ObjectKind::RevokedProxy{constructible,..}=>return *constructible,
+                ObjectKind::Proxy { target, .. } => id = *target,
+                ObjectKind::Function(JsFunction::Bound(b)) => id = b.target,
                 _ => return self.heap[id.0].constructible,
             }
         }
@@ -111,8 +111,8 @@ impl JsRuntime {
                 JsFunction::User { ast, .. } => ast.name.as_deref().unwrap_or(""),
                 JsFunction::Forward(mode) => mode.name(),
                 JsFunction::Native { name, .. } => *name,
-                JsFunction::WasmExport { export_name, .. } => export_name,
-                JsFunction::Bound { .. } => "bound ",
+                JsFunction::WasmExport(w) => &w.export_name,
+                JsFunction::Bound(_) => "bound ",
             })
         };
         Some(metadata(value, order))

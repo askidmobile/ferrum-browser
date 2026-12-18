@@ -53,18 +53,23 @@ fn arg(a: &[JsVal], index: usize) -> &JsVal {
 }
 impl Record {
     pub(in crate::vm) fn trace(&self, mark: &mut impl FnMut(ObjId)) {
-        mark(self.iter);
-        trace_value(&self.next, mark);
-    }
-    fn unopened(iter: ObjId) -> Self {
-        Self {
-            iter,
-            next: JsVal::Undefined,
-            done: false,
+        match &self.state {
+            super::RecordState::Object { iter, next } => {
+                mark(*iter);
+                trace_value(next, mark);
+            }
+            super::RecordState::FastArray { source, .. } => {
+                mark(*source);
+            }
         }
     }
+    fn unopened(iter: ObjId) -> Self {
+        Self::from_object(iter, JsVal::Undefined)
+    }
     fn open(&mut self, rt: &mut JsRuntime) -> Result<(), JsVal> {
-        self.next = rt.get_prop(&JsVal::Object(self.iter), "next")?;
+        let (iter, _) = self.object_parts();
+        let next = rt.get_prop(&JsVal::Object(iter), "next")?;
+        self.state = super::RecordState::Object { iter, next };
         Ok(())
     }
     fn flattenable(rt: &mut JsRuntime, v: &JsVal, strings: bool) -> Result<Self, JsVal> {
@@ -111,8 +116,9 @@ fn constructor(rt: &mut JsRuntime, target: JsVal, _: &[JsVal]) -> ValueResult {
     ))
 }
 fn from(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ValueResult {
-    let record = Record::flattenable(rt, arg(args, 0), true)?;
-    let v = JsVal::Object(record.iter);
+    let mut record = Record::flattenable(rt, arg(args, 0), true)?;
+    let (iter, _) = record.materialize(rt);
+    let v = JsVal::Object(iter);
     if rt.has_instance(rt.dom_interfaces[ITERATOR], &v)? {
         return Ok(v);
     }
@@ -126,7 +132,8 @@ fn forward(rt: &mut JsRuntime, this: JsVal, close: bool) -> ValueResult {
     let State::Wrapper(record) = &info.0 else {
         return Err(rt.throw_str("TypeError: iterator wrapper required"));
     };
-    let it = JsVal::Object(record.iter);
+    let (iter, next) = record.object_parts();
+    let it = JsVal::Object(iter);
     let method = if close {
         let value = rt.get_prop(&it, "return")?;
         if value.is_nullish() {
@@ -134,7 +141,7 @@ fn forward(rt: &mut JsRuntime, this: JsVal, close: bool) -> ValueResult {
         }
         value
     } else {
-        record.next.clone()
+        next.clone()
     };
     let cb = callable(rt, &method)?;
     rt.call_function(cb, it, &[])
