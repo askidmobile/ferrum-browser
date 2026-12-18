@@ -353,6 +353,7 @@ impl Document {
                 *data = value;
             }
             self.mark_dirty();
+            self.mark_node_mutated(id);
         }
     }
 }

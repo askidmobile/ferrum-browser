@@ -376,6 +376,9 @@ pub struct Document {
     /// Current selected resource and its density, independent of the src attribute.
     pub image_sources: HashMap<NodeId, SelectedImage>,
     pub dirty_generation: u64,
+    /// Per-tree-root mutation counters (excludes detached `alloc_node` calls and
+    /// unrelated documents sharing this arena; used by DOM XPath iterators).
+    tree_mutations: HashMap<NodeId, u64>,
     /// Last change to tree order or an ID. Styling and unrelated attributes
     /// need not invalidate the script engine's document ID index.
     pub id_generation: u64,
@@ -413,6 +416,7 @@ impl Document {
             media_surfaces: HashMap::new(),
             image_sources: HashMap::new(),
             dirty_generation: 1,
+            tree_mutations: HashMap::new(),
             id_generation: 1,
             mutations: Default::default(),
         }
@@ -430,6 +434,28 @@ impl Document {
     fn mark_tree_dirty(&mut self) {
         self.mark_dirty();
         self.id_generation = self.dirty_generation;
+    }
+
+    /// Walks `parent` pointers to the root of `node`'s tree (`Document`,
+    /// `DocumentFragment`, or detached root element).
+    pub fn tree_root_id(&self, mut node: NodeId) -> NodeId {
+        while let Some(parent) = self.nodes.get(node.0).and_then(|n| n.parent) {
+            node = parent;
+        }
+        node
+    }
+
+    pub(crate) fn mark_node_mutated(&mut self, node: NodeId) {
+        let root = self.tree_root_id(node);
+        let entry = self.tree_mutations.entry(root).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
+    /// Per-tree mutation generation for `node`'s root tree (unaffected by
+    /// arena-wide detached node allocations or mutations in other documents).
+    pub fn tree_mutation_generation(&self, node: NodeId) -> u64 {
+        let root = self.tree_root_id(node);
+        self.tree_mutations.get(&root).copied().unwrap_or(0)
     }
 
     pub fn show_modal_dialog(&mut self, id: NodeId) {
@@ -604,6 +630,7 @@ impl Document {
             self.modal_dialogs.retain(|id| !subtree.contains(id));
         }
         self.mark_tree_dirty();
+        self.mark_node_mutated(parent_id);
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
@@ -643,6 +670,7 @@ impl Document {
         self.nodes[parent.0].last_child = Some(child);
         self.child_record(parent, child, true);
         self.mark_tree_dirty();
+        self.mark_node_mutated(parent);
     }
 
     pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) {
@@ -691,6 +719,7 @@ impl Document {
         }
         self.child_record(parent, new_child, true);
         self.mark_tree_dirty();
+        self.mark_node_mutated(parent);
     }
 
     pub fn clear_children(&mut self, parent: NodeId) {
@@ -919,6 +948,7 @@ impl Document {
         }
         self.reset_canvas_attribute(node, name);
         self.mark_dirty();
+        self.mark_node_mutated(node);
         if name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
@@ -946,6 +976,7 @@ impl Document {
         }
         self.reset_canvas_attribute(node, name);
         self.mark_dirty();
+        self.mark_node_mutated(node);
         if name.eq_ignore_ascii_case("id") {
             self.id_generation = self.dirty_generation;
         }
@@ -1012,6 +1043,7 @@ impl Document {
             }
         }
         self.mark_dirty();
+        self.mark_node_mutated(node);
     }
 
     pub fn inner_html(&self, node: NodeId) -> String {
@@ -1056,6 +1088,7 @@ impl Document {
         }
         self.end_children(node);
         self.mark_dirty();
+        self.mark_node_mutated(node);
     }
 
     pub fn import_subtree(&mut self, other: &Document, other_id: NodeId) -> NodeId {

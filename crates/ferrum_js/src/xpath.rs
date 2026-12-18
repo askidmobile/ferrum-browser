@@ -51,6 +51,7 @@ const SLOT_RESULT_BOOL: &str = "\0xpath_bool";
 const SLOT_RESULT_NODES: &str = "\0xpath_nodes";
 const SLOT_RESULT_INDEX: &str = "\0xpath_index";
 const SLOT_RESULT_DOC_GEN: &str = "\0xpath_doc_gen";
+const SLOT_RESULT_TREE_ROOT: &str = "\0xpath_tree_root";
 
 const SLOT_EXPR_BRAND: &str = "\0xpath_expr";
 const SLOT_EXPR_SOURCE: &str = "\0xpath_source";
@@ -272,6 +273,23 @@ fn result_doc_gen(rt: &JsRuntime, oid: ObjId) -> u64 {
     }
 }
 
+fn result_tree_root(rt: &JsRuntime, oid: ObjId) -> NodeId {
+    match rt.heap[oid.0]
+        .props
+        .get(SLOT_RESULT_TREE_ROOT)
+        .map(|s| &s.value)
+    {
+        Some(JsVal::Number(n)) => NodeId(*n as usize),
+        _ => rt.doc.root(),
+    }
+}
+
+fn iterator_invalidated(rt: &JsRuntime, oid: ObjId) -> bool {
+    let saved_root = result_tree_root(rt, oid);
+    rt.doc.tree_root_id(saved_root) != saved_root
+        || rt.doc.tree_mutation_generation(saved_root) != result_doc_gen(rt, oid)
+}
+
 fn context_is_html_document(rt: &JsRuntime, context_node: &XPathNode) -> bool {
     let nid = match *context_node {
         XPathNode::Dom(id) | XPathNode::Attr(id, _) => id,
@@ -305,6 +323,11 @@ fn eval_compiled(
     result_arg: Option<&JsVal>,
 ) -> Result<JsVal, JsVal> {
     let context_node = unwrap_context_node(rt, context_val)?;
+    let context_nid = match &context_node {
+        XPathNode::Dom(id) | XPathNode::Attr(id, _) => *id,
+    };
+    let tree_root = rt.doc.tree_root_id(context_nid);
+    let doc_gen = rt.doc.tree_mutation_generation(tree_root) as f64;
     let is_html_doc = context_is_html_document(rt, &context_node);
     // Evaluate in a sub-scope so the immutable borrow of `rt.doc` ends before allocating JS objects.
     let eval_res: Result<(XPathValue, f64, String, bool), XPathError> = (|| {
@@ -381,7 +404,6 @@ fn eval_compiled(
         _ => nodes_vec.iter().map(|n| wrap_xpath_node(rt, n)).collect(),
     };
     let nodes_arr = rt.alloc_array(wrapped_nodes);
-    let doc_gen = rt.doc.dirty_generation as f64;
 
     rt.set_hidden(
         res_obj,
@@ -394,6 +416,11 @@ fn eval_compiled(
     rt.set_hidden(res_obj, SLOT_RESULT_NODES, JsVal::Object(nodes_arr));
     rt.set_hidden(res_obj, SLOT_RESULT_INDEX, JsVal::Number(0.0));
     rt.set_hidden(res_obj, SLOT_RESULT_DOC_GEN, JsVal::Number(doc_gen));
+    rt.set_hidden(
+        res_obj,
+        SLOT_RESULT_TREE_ROOT,
+        JsVal::Number(tree_root.0 as f64),
+    );
 
     Ok(JsVal::Object(res_obj))
 }
@@ -599,7 +626,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if rtype != UNORDERED_NODE_ITERATOR_TYPE && rtype != ORDERED_NODE_ITERATOR_TYPE {
             return Ok(JsVal::Bool(false));
         }
-        Ok(JsVal::Bool(rt.doc.dirty_generation != result_doc_gen(rt, oid)))
+        Ok(JsVal::Bool(iterator_invalidated(rt, oid)))
     });
     rt.heap[res_proto.0].accessor("invalidIteratorState", get_invalid_iter, true, true);
 
@@ -627,7 +654,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if rtype != UNORDERED_NODE_ITERATOR_TYPE && rtype != ORDERED_NODE_ITERATOR_TYPE {
             return Err(dom_type_error(rt, "The result type is not an iterator."));
         }
-        if rt.doc.dirty_generation != result_doc_gen(rt, oid) {
+        if iterator_invalidated(rt, oid) {
             return Err(dom_invalid_state_error(
                 rt,
                 "The document has mutated since the result was returned.",

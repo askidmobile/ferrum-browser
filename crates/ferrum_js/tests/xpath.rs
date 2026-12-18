@@ -522,6 +522,29 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         if (idoc.evaluate('count(/html)', idoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
             throw new Error('blank iframe contentDocument must classify as HTML for unprefixed /html');
 
+        // 8. Creating detached elements or mutating an unrelated document must NOT invalidate an iterator
+        const iterDoc = document.implementation.createHTMLDocument('iter');
+        const li1 = iterDoc.createElement('li');
+        const li2 = iterDoc.createElement('li');
+        iterDoc.body.appendChild(li1);
+        iterDoc.body.appendChild(li2);
+        const it = iterDoc.evaluate('//li', iterDoc, null, XPathResult.ORDERED_NODE_ITERATOR_TYPE, null);
+        if (it.iterateNext() !== li1) throw new Error('first li');
+        // Allocate detached elements & mutate them + mutate unrelated document
+        const detached = document.createElement('div');
+        detached.setAttribute('data-x', '1');
+        detached.appendChild(document.createTextNode('detached'));
+        const otherDoc = document.implementation.createDocument(null, 'other', null);
+        otherDoc.documentElement.appendChild(otherDoc.createElement('child'));
+        if (it.invalidIteratorState) throw new Error('unrelated mutations must not invalidate iterator');
+        if (it.iterateNext() !== li2) throw new Error('second li after unrelated mutations');
+        // Mutating iterDoc itself MUST still invalidate
+        iterDoc.body.setAttribute('data-mut', 'yes');
+        if (!it.invalidIteratorState) throw new Error('mutating queried document must invalidate iterator');
+        let threwInvalid = false;
+        try { it.iterateNext(); } catch (e) { threwInvalid = (e instanceof DOMException) && e.name === 'InvalidStateError'; }
+        if (!threwInvalid) throw new Error('expected InvalidStateError after queried doc mutation');
+
         'ok';
         "#,
     );
