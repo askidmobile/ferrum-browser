@@ -495,6 +495,7 @@ impl Tab {
                     layout.node_bounds.get(&id).and_then(|r| surface_size(r, self.zoom)).is_some()
                 })
             {
+                self.video_only_nodes.clear();
                 self.needs_repaint = true;
             }
             if let Some(rt) = &mut tab.js {
@@ -552,6 +553,30 @@ impl Tab {
                 }
             });
         }
+    }
+
+    pub(super) fn advance_child_image_animations_at(&mut self, now: std::time::Instant) -> bool {
+        let mut parent_changed = false;
+        let layout = self.layout.as_ref();
+        let zoom = self.zoom;
+        for (&id, child) in &mut self.frames.children {
+            let tab = &mut child.tab;
+            if tab.frames.denied {
+                continue;
+            }
+            if tab.advance_animated_images_at_inner(now)
+                && tab.js.is_some()
+                && layout.is_none_or(|l| {
+                    l.node_bounds
+                        .get(&id)
+                        .and_then(|r| surface_size(r, zoom))
+                        .is_some()
+                })
+            {
+                parent_changed = true;
+            }
+        }
+        parent_changed
     }
 
     pub(super) fn render_frames(&mut self, fonts: &mut FontSystem, caret: bool) {

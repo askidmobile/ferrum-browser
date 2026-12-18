@@ -1,12 +1,164 @@
-//! Pure-Rust PNG decoder (all color types, bit depths, Adam7 & Paeth unfiltering)
-//! and PNG encoder (used by `canvas.toDataURL("image/png")`).
+//! Pure-Rust PNG & APNG decoder (all color types, bit depths, Adam7 & Paeth unfiltering,
+//! plus `acTL`/`fcTL`/`fdAT` multi-frame animation composition) and PNG encoder
+//! (used by `canvas.toDataURL("image/png")`).
 
-use crate::RgbaImage;
+use crate::anim::{clamp_frame_delay_ms, composite_subrect, fill_rect, restore_subrect, save_subrect};
+use crate::{
+    AnimationFrame, ImageResource, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES, RgbaImage,
+};
 use ferrum_net::deflate::{compress_zlib, decompress_zlib};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_PNG_DIM: u32 = 8192;
+const MAX_PNG_PIXELS: u64 = 32_000_000;
 
+#[derive(Clone, Copy)]
+struct ApngFrameControl {
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+    delay_num: u16,
+    delay_den: u16,
+    dispose_op: u8,
+    blend_op: u8,
+}
+
+impl ApngFrameControl {
+    fn delay_ms(&self) -> u32 {
+        let den = if self.delay_den == 0 {
+            100u64
+        } else {
+            self.delay_den as u64
+        };
+        let raw_ms = (((self.delay_num as u64) * 1000 + den / 2) / den).min(u32::MAX as u64) as u32;
+        clamp_frame_delay_ms(raw_ms)
+    }
+}
+
+enum FrameBytes<'a> {
+    Empty,
+    Single(&'a [u8]),
+    Multi(Vec<u8>),
+}
+
+impl<'a> FrameBytes<'a> {
+    fn push(&mut self, slice: &'a [u8]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self {
+            FrameBytes::Empty => *self = FrameBytes::Single(slice),
+            FrameBytes::Single(prev) => {
+                let mut combined = Vec::with_capacity(prev.len().saturating_add(slice.len()));
+                combined.extend_from_slice(prev);
+                combined.extend_from_slice(slice);
+                *self = FrameBytes::Multi(combined);
+            }
+            FrameBytes::Multi(buf) => buf.extend_from_slice(slice),
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FrameBytes::Empty => &[],
+            FrameBytes::Single(s) => s,
+            FrameBytes::Multi(v) => v,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, FrameBytes::Empty)
+    }
+}
+
+/// Decodes a static PNG (or the default `IDAT` image of an APNG) into an `RgbaImage`.
 pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let parsed = parse_png_chunks(bytes, 0)?;
+    decode_png_scanlines(
+        parsed.idat.as_slice(),
+        parsed.width,
+        parsed.height,
+        parsed.bit_depth,
+        parsed.color_type,
+        parsed.interlace,
+        &parsed.palette,
+        &parsed.trns,
+    )
+}
+
+/// Decodes a PNG or APNG byte stream into an `ImageResource`.
+/// Standard static PNGs take the zero-overhead static fast path; valid APNG streams
+/// decode and composite all frames (`acTL` + `fcTL` + `IDAT`/`fdAT`) with OOM bounds.
+pub fn decode_png_resource(bytes: &[u8]) -> Result<ImageResource, String> {
+    decode_png_resource_with_limits(bytes, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES)
+}
+
+pub(crate) fn decode_png_resource_with_limits(
+    bytes: &[u8],
+    max_frames: usize,
+    max_total_bytes: usize,
+) -> Result<ImageResource, String> {
+    let parsed = parse_png_chunks(bytes, max_frames)?;
+
+    if parsed.apng_valid
+        && let Some((_declared_frames, num_plays)) = parsed.actl
+    {
+        let mut raw_sources: Vec<(ApngFrameControl, &[u8])> = Vec::new();
+        if let Some(fctl) = parsed.idat_fctl {
+            if !parsed.idat.is_empty() {
+                raw_sources.push((fctl, parsed.idat.as_slice()));
+            }
+        }
+        for (fctl, data) in &parsed.fdat_frames {
+            if !data.is_empty() {
+                raw_sources.push((*fctl, data.as_slice()));
+            }
+        }
+
+        if !raw_sources.is_empty() {
+            if let Ok(Some(resource)) = composite_apng_frames(
+                &parsed,
+                &raw_sources,
+                num_plays,
+                max_frames,
+                max_total_bytes,
+            ) {
+                return Ok(resource);
+            }
+        }
+    }
+
+    // Standard static PNG fast path (or fallback to default `IDAT` if APNG chunks were malformed).
+    let img = decode_png_scanlines(
+        parsed.idat.as_slice(),
+        parsed.width,
+        parsed.height,
+        parsed.bit_depth,
+        parsed.color_type,
+        parsed.interlace,
+        &parsed.palette,
+        &parsed.trns,
+    )?;
+    Ok(ImageResource::from(img))
+}
+
+struct ParsedPng<'a> {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    palette: Vec<[u8; 3]>,
+    trns: Vec<u8>,
+    idat: FrameBytes<'a>,
+    actl: Option<(u32, u32)>,
+    apng_valid: bool,
+    idat_fctl: Option<ApngFrameControl>,
+    fdat_frames: Vec<(ApngFrameControl, FrameBytes<'a>)>,
+}
+
+fn parse_png_chunks<'a>(bytes: &'a [u8], max_apng_frames: usize) -> Result<ParsedPng<'a>, String> {
     if bytes.len() < 33 || bytes[..8] != PNG_SIG {
         return Err(String::from("Invalid PNG signature"));
     }
@@ -19,7 +171,18 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
     let mut interlace = 0u8;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Vec<u8> = Vec::new();
-    let mut idat = Vec::new();
+    let mut idat = FrameBytes::Empty;
+
+    let mut saw_ihdr = false;
+    let mut saw_idat = false;
+    let mut saw_fdat = false;
+    let mut actl: Option<(u32, u32)> = None;
+    let mut apng_valid = max_apng_frames > 0;
+    let mut expected_seq: u32 = 0;
+    let mut idat_fctl: Option<ApngFrameControl> = None;
+    let mut fdat_frames: Vec<(ApngFrameControl, FrameBytes<'a>)> = Vec::new();
+    let mut current_fdat: Option<(ApngFrameControl, FrameBytes<'a>)> = None;
+    let mut apng_frame_cap_hit = false;
 
     while pos + 8 <= bytes.len() {
         let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
@@ -55,6 +218,7 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 bit_depth = chunk_data[8];
                 color_type = chunk_data[9];
                 interlace = chunk_data[12];
+                saw_ihdr = true;
             }
             b"PLTE" => {
                 palette.clear();
@@ -66,19 +230,184 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 trns.clear();
                 trns.extend_from_slice(chunk_data);
             }
-            b"IDAT" => {
-                idat.extend_from_slice(chunk_data);
+            b"acTL" if apng_valid => {
+                if !saw_ihdr || saw_idat || actl.is_some() || chunk_data.len() != 8 {
+                    apng_valid = false;
+                } else {
+                    let num_frames = u32::from_be_bytes([
+                        chunk_data[0],
+                        chunk_data[1],
+                        chunk_data[2],
+                        chunk_data[3],
+                    ]);
+                    let num_plays = u32::from_be_bytes([
+                        chunk_data[4],
+                        chunk_data[5],
+                        chunk_data[6],
+                        chunk_data[7],
+                    ]);
+                    if num_frames == 0 {
+                        apng_valid = false;
+                    } else {
+                        actl = Some((num_frames, num_plays));
+                    }
+                }
             }
-            b"IEND" => break,
+            b"fcTL" if apng_valid && actl.is_some() => {
+                if chunk_data.len() != 26 {
+                    apng_valid = false;
+                    continue;
+                }
+                let seq = u32::from_be_bytes([
+                    chunk_data[0],
+                    chunk_data[1],
+                    chunk_data[2],
+                    chunk_data[3],
+                ]);
+                if seq != expected_seq {
+                    apng_valid = false;
+                    continue;
+                }
+                expected_seq = expected_seq.wrapping_add(1);
+
+                let fw = u32::from_be_bytes([
+                    chunk_data[4],
+                    chunk_data[5],
+                    chunk_data[6],
+                    chunk_data[7],
+                ]);
+                let fh = u32::from_be_bytes([
+                    chunk_data[8],
+                    chunk_data[9],
+                    chunk_data[10],
+                    chunk_data[11],
+                ]);
+                let x_offset = u32::from_be_bytes([
+                    chunk_data[12],
+                    chunk_data[13],
+                    chunk_data[14],
+                    chunk_data[15],
+                ]);
+                let y_offset = u32::from_be_bytes([
+                    chunk_data[16],
+                    chunk_data[17],
+                    chunk_data[18],
+                    chunk_data[19],
+                ]);
+                let delay_num = u16::from_be_bytes([chunk_data[20], chunk_data[21]]);
+                let delay_den = u16::from_be_bytes([chunk_data[22], chunk_data[23]]);
+                let dispose_op = chunk_data[24];
+                let blend_op = chunk_data[25];
+
+                let bounds_ok = fw > 0
+                    && fh > 0
+                    && x_offset.checked_add(fw).is_some_and(|r| r <= width)
+                    && y_offset.checked_add(fh).is_some_and(|b| b <= height)
+                    && dispose_op <= 2
+                    && blend_op <= 1;
+                if !bounds_ok {
+                    apng_valid = false;
+                    continue;
+                }
+
+                let fctl = ApngFrameControl {
+                    width: fw,
+                    height: fh,
+                    x_offset,
+                    y_offset,
+                    delay_num,
+                    delay_den,
+                    dispose_op,
+                    blend_op,
+                };
+
+                if !saw_idat {
+                    // `fcTL` preceding `IDAT`: `IDAT` is animation frame 0 and must match full IHDR size.
+                    if idat_fctl.is_some()
+                        || x_offset != 0
+                        || y_offset != 0
+                        || fw != width
+                        || fh != height
+                    {
+                        apng_valid = false;
+                        continue;
+                    }
+                    idat_fctl = Some(fctl);
+                } else {
+                    if let Some((prev_fctl, prev_data)) = current_fdat.take() {
+                        if prev_data.is_empty() {
+                            apng_valid = false;
+                            continue;
+                        }
+                        fdat_frames.push((prev_fctl, prev_data));
+                    }
+                    let buffered_total = fdat_frames.len() + usize::from(idat_fctl.is_some());
+                    if buffered_total >= max_apng_frames {
+                        apng_frame_cap_hit = true;
+                        current_fdat = None;
+                    } else {
+                        current_fdat = Some((fctl, FrameBytes::Empty));
+                    }
+                }
+            }
+            b"IDAT" => {
+                if saw_fdat {
+                    apng_valid = false;
+                }
+                saw_idat = true;
+                idat.push(chunk_data);
+            }
+            b"fdAT" if apng_valid && actl.is_some() => {
+                if !saw_idat || chunk_data.len() < 4 {
+                    apng_valid = false;
+                    continue;
+                }
+                let seq = u32::from_be_bytes([
+                    chunk_data[0],
+                    chunk_data[1],
+                    chunk_data[2],
+                    chunk_data[3],
+                ]);
+                if seq != expected_seq {
+                    apng_valid = false;
+                    continue;
+                }
+                expected_seq = expected_seq.wrapping_add(1);
+                saw_fdat = true;
+                if apng_frame_cap_hit {
+                    continue;
+                }
+                if let Some((_, ref mut buf)) = current_fdat {
+                    buf.push(&chunk_data[4..]);
+                } else {
+                    apng_valid = false;
+                }
+            }
+            b"IEND" => {
+                if let Some((prev_fctl, prev_data)) = current_fdat.take() {
+                    if !prev_data.is_empty() {
+                        fdat_frames.push((prev_fctl, prev_data));
+                    } else {
+                        apng_valid = false;
+                    }
+                }
+                break;
+            }
             _ => {}
+        }
+    }
+
+    if let Some((prev_fctl, prev_data)) = current_fdat.take() {
+        if !prev_data.is_empty() {
+            fdat_frames.push((prev_fctl, prev_data));
         }
     }
 
     if width == 0
         || height == 0
-        || width > 8192
-        || height > 8192
-        || (width as u64).saturating_mul(height as u64) > 32_000_000
+        || width > MAX_PNG_DIM
+        || height > MAX_PNG_DIM
+        || (width as u64).saturating_mul(height as u64) > MAX_PNG_PIXELS
     {
         return Err(format!("Invalid PNG dimensions {width}x{height}"));
     }
@@ -95,6 +424,167 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
         ));
     }
 
+    Ok(ParsedPng {
+        width,
+        height,
+        bit_depth,
+        color_type,
+        interlace,
+        palette,
+        trns,
+        idat,
+        actl,
+        apng_valid,
+        idat_fctl,
+        fdat_frames,
+    })
+}
+
+fn composite_apng_frames(
+    parsed: &ParsedPng<'_>,
+    sources: &[(ApngFrameControl, &[u8])],
+    num_plays: u32,
+    max_frames: usize,
+    max_total_bytes: usize,
+) -> Result<Option<ImageResource>, String> {
+    let canvas_bytes = (parsed.width as usize)
+        .checked_mul(parsed.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| String::from("APNG canvas byte size overflow"))?;
+
+    let default_image = if parsed.idat_fctl.is_none() && !parsed.idat.is_empty() {
+        match decode_png_scanlines(
+            parsed.idat.as_slice(),
+            parsed.width,
+            parsed.height,
+            parsed.bit_depth,
+            parsed.color_type,
+            parsed.interlace,
+            &parsed.palette,
+            &parsed.trns,
+        ) {
+            Ok(img)
+                if img
+                    .data
+                    .len()
+                    .checked_add(canvas_bytes)
+                    .is_some_and(|n| n <= max_total_bytes) =>
+            {
+                Some(img)
+            }
+            Ok(img) => return Ok(Some(ImageResource::from(img))),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    let mut canvas = RgbaImage::try_new(parsed.width, parsed.height)?;
+    let mut frames: Vec<AnimationFrame> = Vec::new();
+    let prealloc = sources.len().min(max_frames).min(64);
+    frames
+        .try_reserve(prealloc)
+        .map_err(|_| String::from("APNG frame list allocation failed"))?;
+    let mut total_bytes = default_image.as_ref().map_or(0, |img| img.data.len());
+
+    for &(fctl, compressed) in sources {
+        if !frames.is_empty()
+            && (frames.len() >= max_frames
+                || total_bytes
+                    .checked_add(canvas_bytes)
+                    .is_none_or(|n| n > max_total_bytes))
+        {
+            break;
+        }
+
+        let sub = match decode_png_scanlines(
+            compressed,
+            fctl.width,
+            fctl.height,
+            parsed.bit_depth,
+            parsed.color_type,
+            parsed.interlace,
+            &parsed.palette,
+            &parsed.trns,
+        ) {
+            Ok(img) => img,
+            Err(_) if frames.is_empty() => return Ok(None),
+            Err(_) => break,
+        };
+
+        let saved_prev = if fctl.dispose_op == 2 {
+            save_subrect(&canvas, fctl.x_offset, fctl.y_offset, fctl.width, fctl.height)?
+        } else {
+            None
+        };
+
+        // APNG blend_op: 0 = SOURCE (overwrite), 1 = OVER (alpha blend).
+        let alpha_blend = fctl.blend_op == 1;
+        composite_subrect(
+            &mut canvas,
+            &sub,
+            fctl.x_offset,
+            fctl.y_offset,
+            fctl.width,
+            fctl.height,
+            alpha_blend,
+        );
+
+        let snapshot = canvas.try_clone()?;
+        frames.push(AnimationFrame {
+            image: snapshot,
+            delay_ms: fctl.delay_ms(),
+        });
+        total_bytes = total_bytes.saturating_add(canvas_bytes);
+
+        // APNG dispose_op: 0 = NONE, 1 = BACKGROUND (transparent), 2 = PREVIOUS.
+        match fctl.dispose_op {
+            1 => fill_rect(
+                &mut canvas,
+                fctl.x_offset,
+                fctl.y_offset,
+                fctl.width,
+                fctl.height,
+                [0, 0, 0, 0],
+            ),
+            2 => {
+                if let Some(saved) = saved_prev.as_ref() {
+                    restore_subrect(&mut canvas, saved);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    if frames.len() == 1 && default_image.is_none() {
+        return Ok(Some(ImageResource::from(
+            frames.into_iter().next().unwrap().image,
+        )));
+    }
+    let res = ImageResource::from_frames_with_default_and_limits(
+        frames,
+        default_image,
+        num_plays,
+        max_frames,
+        max_total_bytes,
+    )?;
+    Ok(Some(res))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_png_scanlines(
+    compressed: &[u8],
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    interlace: u8,
+    palette: &[[u8; 3]],
+    trns: &[u8],
+) -> Result<RgbaImage, String> {
     let channels: usize = match color_type {
         0 => 1,
         2 => 3,
@@ -106,13 +596,13 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
 
     let bits_per_pixel = (bit_depth as usize) * channels;
     let filter_bpp = ((bits_per_pixel + 7) / 8).max(1);
-    let raw = decompress_zlib(&idat)?;
+    let raw = decompress_zlib(compressed)?;
 
-    let mut img = RgbaImage::new(width, height);
+    let mut img = RgbaImage::try_new(width, height)?;
 
     if interlace == 0 {
         let row_bytes = (width as usize * bits_per_pixel + 7) / 8;
-        let expected = (row_bytes + 1) * (height as usize);
+        let expected = (row_bytes + 1).saturating_mul(height as usize);
         if raw.len() < expected {
             return Err(String::from("Truncated decompressed PNG scanlines"));
         }
@@ -129,8 +619,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                 width as usize,
                 bit_depth,
                 color_type,
-                &palette,
-                &trns,
+                palette,
+                trns,
                 &mut img.data[y * (width as usize) * 4..(y + 1) * (width as usize) * 4],
             );
             std::mem::swap(&mut prev_row, &mut cur_row);
@@ -167,8 +657,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, String> {
                     pw,
                     bit_depth,
                     color_type,
-                    &palette,
-                    &trns,
+                    palette,
+                    trns,
                     &mut pass_rgba,
                 );
                 let dst_y = Y_ORIG[pass] + py * Y_STEP[pass];
@@ -496,5 +986,205 @@ mod tests {
         let img2 = decode_png(&rgb_png).expect("decode 16-bit RGB PNG");
         assert_eq!(img2.get_pixel(0, 0), [0x12, 0x56, 0x9A, 0]);
         assert_eq!(img2.get_pixel(1, 0), [0x12, 0x56, 0x9A, 255]);
+    }
+
+    fn rgba_zlib_solid(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+        for _ in 0..h {
+            raw.push(0); // filter None
+            for _ in 0..w {
+                raw.extend_from_slice(&rgba);
+            }
+        }
+        compress_zlib(&raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_fctl(
+        seq: u32,
+        w: u32,
+        h: u32,
+        x: u32,
+        y: u32,
+        delay_num: u16,
+        delay_den: u16,
+        dispose_op: u8,
+        blend_op: u8,
+    ) -> [u8; 26] {
+        let mut d = [0u8; 26];
+        d[0..4].copy_from_slice(&seq.to_be_bytes());
+        d[4..8].copy_from_slice(&w.to_be_bytes());
+        d[8..12].copy_from_slice(&h.to_be_bytes());
+        d[12..16].copy_from_slice(&x.to_be_bytes());
+        d[16..20].copy_from_slice(&y.to_be_bytes());
+        d[20..22].copy_from_slice(&delay_num.to_be_bytes());
+        d[22..24].copy_from_slice(&delay_den.to_be_bytes());
+        d[24] = dispose_op;
+        d[25] = blend_op;
+        d
+    }
+
+    fn make_fdat(seq: u32, zlib: &[u8]) -> Vec<u8> {
+        let mut d = Vec::with_capacity(4 + zlib.len());
+        d.extend_from_slice(&seq.to_be_bytes());
+        d.extend_from_slice(zlib);
+        d
+    }
+
+    #[test]
+    fn apng_idat_included_blend_and_dispose_modes() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6; // RGBA
+        write_chunk(&mut out, b"IHDR", &ihdr);
+
+        // acTL: 4 frames, 2 plays
+        let mut actl = [0u8; 8];
+        actl[0..4].copy_from_slice(&4u32.to_be_bytes());
+        actl[4..8].copy_from_slice(&2u32.to_be_bytes());
+        write_chunk(&mut out, b"acTL", &actl);
+
+        // Frame 0 (IDAT included because fcTL #0 precedes IDAT): 4x4 Blue, 1/20s = 50ms, NONE, SOURCE
+        write_chunk(&mut out, b"fcTL", &make_fctl(0, 4, 4, 0, 0, 1, 20, 0, 0));
+        write_chunk(&mut out, b"IDAT", &rgba_zlib_solid(4, 4, [0, 0, 255, 255]));
+
+        // Frame 1: 2x2 at (1,1) Red alpha=128, 1/10s = 100ms, PREVIOUS (2), OVER (1)
+        write_chunk(&mut out, b"fcTL", &make_fctl(1, 2, 2, 1, 1, 1, 10, 2, 1));
+        write_chunk(&mut out, b"fdAT", &make_fdat(2, &rgba_zlib_solid(2, 2, [255, 0, 0, 128])));
+
+        // Frame 2: 2x2 at (0,0) Green alpha=100, 0/100s (clamped to 100ms), BACKGROUND (1), SOURCE (0)
+        write_chunk(&mut out, b"fcTL", &make_fctl(3, 2, 2, 0, 0, 0, 100, 1, 0));
+        write_chunk(&mut out, b"fdAT", &make_fdat(4, &rgba_zlib_solid(2, 2, [0, 255, 0, 100])));
+
+        // Frame 3: 1x1 at (3,3) Yellow, 30/0 (den=0 => 100 => 300ms), NONE, SOURCE
+        write_chunk(&mut out, b"fcTL", &make_fctl(5, 1, 1, 3, 3, 30, 0, 0, 0));
+        write_chunk(&mut out, b"fdAT", &make_fdat(6, &rgba_zlib_solid(1, 1, [255, 255, 0, 255])));
+        write_chunk(&mut out, b"IEND", &[]);
+
+        let res = crate::decode_image_resource(&out).expect("Should decode APNG");
+        assert!(res.is_animated());
+        assert_eq!(res.frame_count(), 4);
+        assert_eq!(res.loop_count(), 2);
+        assert_eq!(res.frame_delay_ms(0), Some(50));
+        assert_eq!(res.frame_delay_ms(1), Some(100));
+        assert_eq!(res.frame_delay_ms(2), Some(100));
+        assert_eq!(res.frame_delay_ms(3), Some(300));
+
+        // Frame 0: solid Blue
+        assert_eq!(res.frame_image(0).unwrap().get_pixel(1, 1), [0, 0, 255, 255]);
+        // Frame 1: [255,0,0,128] OVER [0,0,255,255] => [128, 0, 127, 255]
+        let f1 = res.frame_image(1).unwrap();
+        assert_eq!(f1.get_pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(f1.get_pixel(1, 1), [128, 0, 127, 255]);
+        // Frame 2: PREVIOUS disposal restored (2,2) to Blue; SOURCE overwrote (0,0) and (1,1)
+        let f2 = res.frame_image(2).unwrap();
+        assert_eq!(f2.get_pixel(0, 0), [0, 255, 0, 100]);
+        assert_eq!(f2.get_pixel(1, 1), [0, 255, 0, 100]);
+        assert_eq!(f2.get_pixel(2, 2), [0, 0, 255, 255]);
+        // Frame 3: BACKGROUND disposal cleared [0..2, 0..2] to transparent; (3,3) Yellow
+        let f3 = res.frame_image(3).unwrap();
+        assert_eq!(f3.get_pixel(0, 0), [0, 0, 0, 0]);
+        assert_eq!(f3.get_pixel(1, 1), [0, 0, 0, 0]);
+        assert_eq!(f3.get_pixel(2, 2), [0, 0, 255, 255]);
+        assert_eq!(f3.get_pixel(3, 3), [255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn apng_skips_default_idat_when_no_fctl_precedes_idat() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&2u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        write_chunk(&mut out, b"IHDR", &ihdr);
+
+        let mut actl = [0u8; 8];
+        actl[0..4].copy_from_slice(&2u32.to_be_bytes()); // 2 animated frames
+        actl[4..8].copy_from_slice(&0u32.to_be_bytes()); // infinite plays
+        write_chunk(&mut out, b"acTL", &actl);
+
+        // Default IDAT (Red) has NO preceding fcTL => must be skipped in animation!
+        write_chunk(&mut out, b"IDAT", &rgba_zlib_solid(2, 2, [255, 0, 0, 255]));
+        // Animation frame 0 (Green)
+        write_chunk(&mut out, b"fcTL", &make_fctl(0, 2, 2, 0, 0, 1, 10, 0, 0));
+        write_chunk(&mut out, b"fdAT", &make_fdat(1, &rgba_zlib_solid(2, 2, [0, 255, 0, 255])));
+        // Animation frame 1 (Blue)
+        write_chunk(&mut out, b"fcTL", &make_fctl(2, 2, 2, 0, 0, 2, 10, 0, 0));
+        write_chunk(&mut out, b"fdAT", &make_fdat(3, &rgba_zlib_solid(2, 2, [0, 0, 255, 255])));
+        write_chunk(&mut out, b"IEND", &[]);
+
+        // Static PNG decoder still gets the default IDAT fallback (Red).
+        let static_img = decode_png(&out).unwrap();
+        assert_eq!(static_img.get_pixel(0, 0), [255, 0, 0, 255]);
+
+        // APNG resource decoder skips IDAT in playback ([Green, Blue]) while retaining
+        // IDAT (Red) as `default_image()` for HTML canvas `drawImage` / `createPattern`.
+        let mut res = decode_png_resource(&out).unwrap();
+        assert!(res.is_animated());
+        assert_eq!(res.frame_count(), 2);
+        assert_eq!(res.loop_count(), 0);
+        assert_eq!(res.frame_image(0).unwrap().get_pixel(0, 0), [0, 255, 0, 255]);
+        assert_eq!(res.frame_image(1).unwrap().get_pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(res.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
+        assert!(res.set_frame_index(1));
+        assert_eq!(res.get_pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(res.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(res.frame_delay_ms(0), Some(100));
+        assert_eq!(res.frame_delay_ms(1), Some(200));
+
+        // When the byte budget cannot hold the distinct IDAT default bitmap alongside an
+        // animation frame (2x2 RGBA = 16 bytes each; 16 + 16 = 32 > 24), fall back to the
+        // static IDAT image rather than discarding it and replacing default_image() with frame 0.
+        let fallback = decode_png_resource_with_limits(&out, 100, 24).unwrap();
+        assert!(!fallback.is_animated());
+        assert_eq!(fallback.frame_count(), 1);
+        assert_eq!(fallback.get_pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(fallback.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn apng_enforces_frame_byte_and_hostile_actl_limits() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        write_chunk(&mut out, b"IHDR", &ihdr);
+
+        // Hostile acTL claiming u32::MAX frames (must never preallocate or OOM!).
+        let mut actl = [0u8; 8];
+        actl[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        actl[4..8].copy_from_slice(&0u32.to_be_bytes());
+        write_chunk(&mut out, b"acTL", &actl);
+
+        let zlib = rgba_zlib_solid(4, 4, [10, 20, 30, 255]); // 64 bytes/frame
+        write_chunk(&mut out, b"fcTL", &make_fctl(0, 4, 4, 0, 0, 1, 20, 0, 0));
+        write_chunk(&mut out, b"IDAT", &zlib);
+        let mut seq = 1u32;
+        for _ in 0..4 {
+            write_chunk(&mut out, b"fcTL", &make_fctl(seq, 4, 4, 0, 0, 1, 20, 0, 0));
+            seq += 1;
+            write_chunk(&mut out, b"fdAT", &make_fdat(seq, &zlib));
+            seq += 1;
+        }
+        write_chunk(&mut out, b"IEND", &[]);
+
+        let full = decode_png_resource(&out).unwrap();
+        assert_eq!(full.frame_count(), 5);
+
+        let capped_frames = decode_png_resource_with_limits(&out, 2, 4096).unwrap();
+        assert_eq!(capped_frames.frame_count(), 2);
+
+        let capped_bytes = decode_png_resource_with_limits(&out, 100, 128).unwrap();
+        assert_eq!(capped_bytes.frame_count(), 2);
+        assert!(capped_bytes.decoded_byte_len() <= 128);
     }
 }

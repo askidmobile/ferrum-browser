@@ -466,6 +466,9 @@ struct Status {
     forward_same_doc: bool,
     loading: bool,
     busy: bool,
+    /// When `busy` is driven solely by animated image frames (no 60 Hz JS/CSS work),
+    /// carries the exact remaining milliseconds until the next image frame transition.
+    image_anim_delay_ms: Option<u32>,
     height: Option<f32>,
     scroll: (f32, f32),
     zoom: f32,
@@ -495,6 +498,7 @@ impl Status {
             forward_same_doc: tab.forward_is_same_document(),
             loading: tab.is_loading(),
             busy: tab.has_active_work(),
+            image_anim_delay_ms: image_anim_delay_ms(tab, Instant::now()),
             height: tab.page_height(),
             scroll: (tab.scroll_x, tab.scroll_y),
             zoom: tab.zoom,
@@ -748,6 +752,7 @@ pub(super) struct Client {
     pub(super) selected: bool,
     pub(super) pointer_captured: bool,
     busy: bool,
+    image_anim_deadline: Option<(Instant, bool)>,
     suppress_fullscreen: u64,
     suppress_console: u64,
     ack: u64,
@@ -796,6 +801,7 @@ impl Client {
         self.pending_dirty_rows = None;
         self.suppress_console = 0;
         self.busy = true;
+        self.image_anim_deadline = None;
     }
     pub(super) fn clear_console(&mut self) {
         self.inspector.console.clear();
@@ -832,6 +838,7 @@ impl Client {
         };
         drop(old_output);
         self.busy = true;
+        self.image_anim_deadline = None;
     }
     fn leave(&mut self) {
         let mut state = self.pipe.lock();
@@ -1021,6 +1028,7 @@ impl Client {
             let crashed = self.thread.take().unwrap().join().is_err() || self.pipe.lock().failed;
             tab.pending_requests = 0;
             self.busy = false;
+            self.image_anim_deadline = None;
             self.top_layer = None;
             if crashed {
                 let old_out = std::mem::take(&mut self.pipe.lock().output);
@@ -1057,11 +1065,31 @@ impl Client {
             let mut state = self.pipe.lock();
             if !state.closed {
                 let now = Instant::now();
-                let interval = tick_interval(tab.is_loading(), self.busy, state.view.visible);
-                if let Some(next) = advance_tick(self.last_tick, now, interval) {
-                    state.tick = true;
-                    self.last_tick = next;
-                    self.pipe.wake.notify_one();
+                if !tab.is_loading()
+                    && state.view.visible
+                    && self.busy
+                    && let Some((deadline, dispatched)) = &mut self.image_anim_deadline
+                {
+                    if !*dispatched && now >= *deadline {
+                        state.tick = true;
+                        self.last_tick = now;
+                        *dispatched = true;
+                        self.pipe.wake.notify_one();
+                    } else if *dispatched
+                        && let Some(next) =
+                            advance_tick(self.last_tick, now, Duration::from_millis(100))
+                    {
+                        state.tick = true;
+                        self.last_tick = next;
+                        self.pipe.wake.notify_one();
+                    }
+                } else {
+                    let interval = tick_interval(tab.is_loading(), self.busy, state.view.visible);
+                    if let Some(next) = advance_tick(self.last_tick, now, interval) {
+                        state.tick = true;
+                        self.last_tick = next;
+                        self.pipe.wake.notify_one();
+                    }
                 }
             }
             (std::mem::take(&mut state.output), state.view.visible && state.view.gpu_video)
@@ -1110,6 +1138,13 @@ impl Client {
             tab.active_match = status.active_match;
             self.height = status.height;
             self.busy = status.busy;
+            self.image_anim_deadline = if status.busy {
+                status
+                    .image_anim_delay_ms
+                    .map(|ms| (Instant::now() + Duration::from_millis(ms as u64), false))
+            } else {
+                None
+            };
             self.has_csp = status.has_csp;
             self.selected = status.selected;
             self.pointer_captured = status.pointer_captured;
@@ -1198,6 +1233,40 @@ impl Client {
                 || state.output.context.is_some()
                 || !state.output.opened.is_empty())
     }
+}
+
+fn image_anim_delay_ms(tab: &Tab, now: Instant) -> Option<u32> {
+    if tab.has_fast_active_work() {
+        return None;
+    }
+    let deadline = tab.next_image_animation_deadline()?;
+    let rem = deadline.saturating_duration_since(now);
+    let ms = rem
+        .as_secs()
+        .saturating_mul(1000)
+        .saturating_add(u64::from(rem.subsec_nanos().div_ceil(1_000_000)));
+    Some(ms.min(u32::MAX as u64) as u32)
+}
+
+fn next_tick_wait(
+    loading: bool,
+    busy: bool,
+    visible: bool,
+    image_anim_deadline: Option<(Instant, bool)>,
+    last_tick: Instant,
+    now: Instant,
+) -> Duration {
+    if !loading && visible && busy {
+        if let Some((deadline, dispatched)) = image_anim_deadline {
+            return if dispatched {
+                Duration::from_millis(100).saturating_sub(now.saturating_duration_since(last_tick))
+            } else {
+                deadline.saturating_duration_since(now)
+            };
+        }
+    }
+    let interval = tick_interval(loading, busy, visible);
+    interval.saturating_sub(now.saturating_duration_since(last_tick))
 }
 
 fn tick_interval(loading: bool, busy: bool, visible: bool) -> Duration {
@@ -1411,6 +1480,7 @@ impl Renderer {
             tab.fullscreen_element(),
         );
         let previous_busy = tab.has_active_work();
+        let previous_anim_deadline = tab.next_image_animation_deadline();
         if changed {
             tab.set_page_activity(view.visible, view.focused);
             tab.set_gpu_video_overlay_enabled(view.gpu_video);
@@ -1713,6 +1783,8 @@ impl Renderer {
                 tab.is_loading(),
                 tab.fullscreen_element(),
             ) || previous_busy != tab.has_active_work()
+                || previous_anim_deadline != tab.next_image_animation_deadline()
+                || (tab.has_active_image_animations() && !tab.has_fast_active_work())
                 || frame.is_some()
                 || favicon.is_some();
         let status = report.then(|| Status::new(tab));
@@ -1861,6 +1933,7 @@ impl Tab {
             selected: false,
             pointer_captured: false,
             busy: started,
+            image_anim_deadline: None,
             ack: 0,
             last_tick: Instant::now(),
             suppress_fullscreen: 0,
@@ -1971,6 +2044,9 @@ impl Tab {
             return;
         }
         if !visible { self.leave_pointer(); }
+        if self.page_visible != visible {
+            self.set_image_animations_visible(visible, Instant::now());
+        }
         self.page_visible = visible;
         self.page_focused = focused;
         if let Some(js) = &mut self.js {
@@ -2015,13 +2091,23 @@ impl Tab {
         self.worker.as_ref().is_some_and(|w| w.active())
     }
     pub(crate) fn time_until_tick(&self, now: Instant) -> Option<Duration> {
-        let client = self.worker.as_ref()?;
+        let Some(client) = self.worker.as_ref() else {
+            return self
+                .next_image_animation_deadline()
+                .map(|deadline| deadline.saturating_duration_since(now));
+        };
         let state = client.pipe.lock();
         if state.closed {
             return None;
         }
-        let interval = tick_interval(self.is_loading(), client.busy, state.view.visible);
-        Some(interval.saturating_sub(now.saturating_duration_since(client.last_tick)))
+        Some(next_tick_wait(
+            self.is_loading(),
+            client.busy,
+            state.view.visible,
+            client.image_anim_deadline,
+            client.last_tick,
+            now,
+        ))
     }
     pub(crate) fn opened_by_page(&mut self) -> VecDeque<(Url, bool)> {
         self.worker
@@ -2240,6 +2326,60 @@ mod frame_present_tests {
         assert_eq!(advance_tick(start, stalled, period), Some(stalled));
         assert!(tick_interval(false, false, true) >= Duration::from_millis(100));
         assert!(tick_interval(false, true, false) > period);
+    }
+
+    #[test]
+    fn image_animation_deadline_schedules_exact_wakeup_without_60hz_spin() {
+        let now = Instant::now();
+        let last_tick = now;
+        // 200ms animated image frame on an otherwise idle visible tab waits the full 200ms
+        // rather than spinning at 60 FPS (16.67ms).
+        let wait_200 = next_tick_wait(
+            false,
+            true,
+            true,
+            Some((now + Duration::from_millis(200), false)),
+            last_tick,
+            now,
+        );
+        assert_eq!(wait_200, Duration::from_millis(200));
+
+        // 150ms later, only 50ms remains until the frame boundary.
+        let wait_50 = next_tick_wait(
+            false,
+            true,
+            true,
+            Some((now + Duration::from_millis(200), false)),
+            last_tick,
+            now + Duration::from_millis(150),
+        );
+        assert_eq!(wait_50, Duration::from_millis(50));
+
+        // Fast 30ms animated image frame wakes ahead of the 100ms idle poll.
+        let wait_30 = next_tick_wait(
+            false,
+            true,
+            true,
+            Some((now + Duration::from_millis(30), false)),
+            last_tick,
+            now,
+        );
+        assert_eq!(wait_30, Duration::from_millis(30));
+
+        // Once the deadline tick is dispatched and waiting for Status, avoids 0ms busy-spin.
+        let wait_dispatched = next_tick_wait(
+            false,
+            true,
+            true,
+            Some((now, true)),
+            now,
+            now,
+        );
+        assert_eq!(wait_dispatched, Duration::from_millis(100));
+
+        // Fast JS/CSS animations (image_anim_deadline == None) keep 60 FPS cadence.
+        let wait_60hz = next_tick_wait(false, true, true, None, last_tick, now);
+        assert_eq!(wait_60hz, tick_interval(false, true, true));
     }
 
     #[test]
