@@ -2781,56 +2781,15 @@ impl Tab {
             || old.object_fit != new.object_fit
             || old.object_position != new.object_position
             || old.dark_color_scheme != new.dark_color_scheme
-            || old.box_shadows.len() != new.box_shadows.len()
-            || old.placeholder.is_some() != new.placeholder.is_some()
+            || old.box_shadows != new.box_shadows
+            || old.background_gradient != new.background_gradient
+            || old.background_layers != new.background_layers
+            || old.mask_gradients != new.mask_gradients
+            || old.placeholder != new.placeholder
         {
             return true;
         }
-        let grad_same = match (&old.background_gradient, &new.background_gradient) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            _ => false,
-        };
-        if !grad_same {
-            return true;
-        }
-        for (a, b) in old.background_layers.iter().zip(&new.background_layers) {
-            if a.pattern != b.pattern
-                || a.fixed != b.fixed
-                || a.size != b.size
-                || a.pos_x != b.pos_x
-                || a.pos_y != b.pos_y
-            {
-                return true;
-            }
-            let img_same = match (&a.image, &b.image) {
-                (
-                    ferrum_css::BackgroundLayerImage::None,
-                    ferrum_css::BackgroundLayerImage::None,
-                ) => true,
-                (
-                    ferrum_css::BackgroundLayerImage::Url(u1),
-                    ferrum_css::BackgroundLayerImage::Url(u2),
-                ) => u1 == u2,
-                _ => false,
-            };
-            if !img_same {
-                return true;
-            }
-        }
-        for (a, b) in old.box_shadows.iter().zip(&new.box_shadows) {
-            if a.offset_x != b.offset_x
-                || a.offset_y != b.offset_y
-                || a.blur != b.blur
-                || a.spread != b.spread
-                || a.current_color != b.current_color
-                || a.color != b.color
-                || a.inset != b.inset
-            {
-                return true;
-            }
-        }
-        old.placeholder.is_some()
+        false
     }
 
     /// Fast path for `:hover`-only changes: runs O(|changed_path|) localized cascade
@@ -2918,25 +2877,44 @@ impl Tab {
             if std::ptr::eq(&**old_st, &**new_ref) {
                 continue;
             }
-            if new_st.has_normal_line_height() {
-                let lh = if old_st.has_normal_line_height()
-                    && old_st.font_family == new_st.font_family
-                    && old_st.font_size == new_st.font_size
-                    && old_st.font_weight == new_st.font_weight
-                    && old_st.italic == new_st.italic
+            let sync_normal_lh = |old_s: Option<&ComputedStyle>, new_s: &mut ComputedStyle, fonts: &mut FontSystem| {
+                if !new_s.has_normal_line_height() {
+                    return;
+                }
+                let lh = if let Some(o) = old_s
+                    && o.has_normal_line_height()
+                    && o.font_family == new_s.font_family
+                    && o.font_size == new_s.font_size
+                    && o.font_weight == new_s.font_weight
+                    && o.italic == new_s.italic
                 {
-                    old_st.line_height
+                    o.line_height
                 } else {
-                    js.fonts.normal_line_height(
-                        &new_st.font_family,
-                        new_st.font_size,
-                        new_st.font_weight,
-                        new_st.italic,
+                    fonts.normal_line_height(
+                        &new_s.font_family,
+                        new_s.font_size,
+                        new_s.font_weight,
+                        new_s.italic,
                     )
                 };
-                if new_st.line_height != lh {
-                    new_st.line_height = lh;
+                if new_s.line_height != lh {
+                    new_s.line_height = lh;
                 }
+            };
+            sync_normal_lh(Some(old_st), new_st, &mut js.fonts);
+            if new_st.before_block.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.before_block.as_deref(),
+                    new_st.before_block.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
+            }
+            if new_st.after_block.as_ref().is_some_and(|p| p.has_normal_line_height()) {
+                sync_normal_lh(
+                    old_st.after_block.as_deref(),
+                    new_st.after_block.as_deref_mut().unwrap(),
+                    &mut js.fonts,
+                );
             }
             if !ferrum_layout::is_paint_only_change(old_st, new_st) {
                 need_full = true;

@@ -558,4 +558,57 @@ mod tests {
         assert_eq!(rt.view.pending_measurements, 3);
         assert_eq!(rt.view.layout_cost, Duration::ZERO);
     }
+
+    #[test]
+    fn get_computed_style_resolves_lazily_inside_display_none_and_datalist() {
+        let mut html = String::from(
+            r#"<style>
+                #dl { color: rgb(20, 120, 200); font-size: 18px; --tag-bg: rgb(250, 240, 10); }
+                #dl option.hi { background-color: var(--tag-bg); font-weight: 700; }
+                #hidden-wrap { display: none; color: rgb(15, 160, 80); font-size: 24px; }
+                #hidden-child { margin-left: 12px; }
+            </style><datalist id="dl">"#,
+        );
+        for i in 0..300 {
+            let cls = if i == 7 { " class=\"hi\" id=\"opt7\"" } else { "" };
+            html.push_str(&format!("<option{cls}>Item {i}</option>"));
+        }
+        html.push_str(
+            r#"</datalist><div id="hidden-wrap"><span id="hidden-child">Secret</span></div>"#,
+        );
+        let mut rt = JsRuntime::new(
+            parse_html(&html),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.flush_layout();
+        assert!(
+            rt.view.styles.len() < 30,
+            "display:none / datalist descendants must not bloat styles map, got {}",
+            rt.view.styles.len()
+        );
+        let res = rt
+            .eval_script(
+                r#"
+                var dl = getComputedStyle(document.getElementById('dl'));
+                var opt = getComputedStyle(document.getElementById('opt7'));
+                var child = getComputedStyle(document.getElementById('hidden-child'));
+                [
+                    dl.display,
+                    opt.color,
+                    opt.fontSize,
+                    opt.backgroundColor,
+                    opt.fontWeight,
+                    child.color,
+                    child.fontSize,
+                    child.marginLeft
+                ].join('|')
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            rt.val_to_string(&res),
+            "none|rgb(20, 120, 200)|18px|rgb(250, 240, 10)|700|rgb(15, 160, 80)|24px|12px"
+        );
+    }
 }

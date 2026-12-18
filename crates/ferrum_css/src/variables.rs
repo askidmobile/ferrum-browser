@@ -7,6 +7,17 @@ use std::sync::Arc;
 
 #[derive(Clone, Default, Debug)]
 pub struct CustomProperties(Option<Arc<Scope>>);
+impl PartialEq for CustomProperties {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b) || (a.values == b.values && a.inherited == b.inherited)
+            }
+            _ => false,
+        }
+    }
+}
 #[derive(Debug)]
 struct Scope {
     inherited: CustomProperties,

@@ -11,20 +11,20 @@ pub use paint::Resolved;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Gradient {
     kind: Kind,
     repeat: bool,
     points: Vec<Point>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Linear(f32),
     Corner(f32, f32),
     Radial { center: Position, extent: Extent },
     Conic { center: Position, from: f32 },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Extent {
     Size(LengthVal, LengthVal),
     Auto {
@@ -33,7 +33,7 @@ enum Extent {
         corner: bool,
     },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Position {
     x: LengthVal,
     y: LengthVal,
@@ -46,7 +46,7 @@ impl Default for Position {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Point {
     color: Option<CssColor>,
     at: Option<LengthVal>,
