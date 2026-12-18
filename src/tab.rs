@@ -1287,6 +1287,9 @@ impl Tab {
             parsed_script,
             from_preload: true,
         });
+        if let Some(waker) = &self.net_waker {
+            waker();
+        }
     }
 
     fn start_preload(&mut self, nid: NodeId, url: Url, as_kind: PreloadAs, req: HttpRequest) {

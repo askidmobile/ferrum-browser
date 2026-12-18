@@ -1753,6 +1753,7 @@ mod stop_loading_tests {
                 font: None,
                 stylesheet: None,
                 parsed_script: None,
+                from_preload: false,
             })
             .unwrap();
         tab.tick_input(&mut storage);
