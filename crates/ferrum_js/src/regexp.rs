@@ -58,6 +58,34 @@ impl Pattern {
             code,
         }))
     }
+
+    /// Lower-bound heap footprint charged BEFORE compiling a regex literal so
+    /// scripts packed with regex literals hit a clean `RangeError` well below
+    /// worker memory ceilings instead of aborting on allocator exhaustion.
+    pub(crate) fn min_estimated_bytes(source_len: usize, flags_len: usize) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(32)
+            .saturating_add(source_len)
+            .saturating_add(flags_len)
+            .saturating_add(64)
+            .saturating_add(machine::Program::min_op_bytes())
+    }
+
+    /// Additional retained heap bytes beyond [`Self::min_estimated_bytes`] for
+    /// larger compiled programs and named capture tables.
+    pub(crate) fn extra_estimated_bytes(&self) -> usize {
+        let prog_extra = self
+            .code
+            .program
+            .estimated_bytes()
+            .saturating_sub(machine::Program::min_op_bytes());
+        let names_bytes = self
+            .code
+            .names
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(String, usize)>() + 24);
+        prog_extra.saturating_add(names_bytes)
+    }
 }
 
 #[derive(Debug, Clone)]

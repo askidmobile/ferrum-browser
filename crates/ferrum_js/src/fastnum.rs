@@ -129,15 +129,12 @@ where
             compile_expr(r, params, out, callees, resolve, depth + 1)?;
             out.push(NumOp::Bin(*op));
         }
-        JsExpr::Call {
-            callee,
-            args,
-            optional: false,
-        } => {
+        JsExpr::Call(call) if !call.optional => {
+            let args = &call.args;
             if callees.len() >= MAX_CALLEES || args.len() > 8 {
                 return None;
             }
-            let JsExpr::Ident(name) = &**callee else {
+            let JsExpr::Ident(name) = &call.callee else {
                 return None;
             };
             if !args.iter().all(|a| matches!(a, ArrayElem::Single(_))) {

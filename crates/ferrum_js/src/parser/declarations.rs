@@ -31,7 +31,7 @@ impl BindingPattern {
 }
 
 impl JsStmt {
-    pub(crate) fn visit_vars<'a>(&'a self, f: &mut impl FnMut(&'a str)) {
+    pub(crate) fn visit_vars<'a>(&'a self, f_visit: &mut impl FnMut(&'a str)) {
         use JsStmt::*;
         let mut stack = vec![self];
         while let Some(stmt) = stack.pop() {
@@ -41,71 +41,63 @@ impl JsStmt {
                     decls,
                 } => {
                     for (p, _) in decls {
-                        p.visit_names(f)
+                        p.visit_names(f_visit)
                     }
                 }
-                Labeled(_, st)
-                | With(_, st)
-                | While { body: st, .. }
-                | DoWhile { body: st, .. } => {
+                Labeled(_, st) => {
                     stack.push(st);
                 }
-                If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    if let Some(other) = else_branch {
+                With(w) => {
+                    stack.push(&w.1);
+                }
+                While(w) => {
+                    stack.push(&w.body);
+                }
+                DoWhile(d) => {
+                    stack.push(&d.body);
+                }
+                If(if_stmt) => {
+                    if let Some(other) = &if_stmt.else_branch {
                         stack.push(other);
                     }
-                    stack.push(then_branch);
+                    stack.push(&if_stmt.then_branch);
                 }
                 Block(list) => {
                     for st in list.iter().rev() {
                         stack.push(st);
                     }
                 }
-                For { init, body, .. } => {
-                    stack.push(body);
-                    if let Some(st) = init {
+                For(f) => {
+                    stack.push(&f.body);
+                    if let Some(st) = &f.init {
                         stack.push(st);
                     }
                 }
-                ForInOf {
-                    var_kind,
-                    pattern,
-                    body,
-                    ..
-                } => {
-                    if *var_kind == Some(VarKind::Var) {
-                        pattern.visit_names(f)
+                ForInOf(f) => {
+                    if f.var_kind == Some(VarKind::Var) {
+                        f.pattern.visit_names(f_visit)
                     }
-                    stack.push(body);
+                    stack.push(&f.body);
                 }
-                Switch { cases, .. } => {
-                    for (_, stmts) in cases.iter().rev() {
+                Switch(sw) => {
+                    for (_, stmts) in sw.cases.iter().rev() {
                         for st in stmts.iter().rev() {
                             stack.push(st);
                         }
                     }
                 }
-                Try {
-                    try_block,
-                    catch_block,
-                    finally_block,
-                    ..
-                } => {
-                    if let Some(fb) = finally_block {
+                Try(tr) => {
+                    if let Some(fb) = &tr.finally_block {
                         for st in fb.iter().rev() {
                             stack.push(st);
                         }
                     }
-                    if let Some(cb) = catch_block {
+                    if let Some(cb) = &tr.catch_block {
                         for st in cb.iter().rev() {
                             stack.push(st);
                         }
                     }
-                    for st in try_block.iter().rev() {
+                    for st in tr.try_block.iter().rev() {
                         stack.push(st);
                     }
                 }
@@ -123,10 +115,7 @@ struct Control<'a> {
 }
 fn iterations(st: &JsStmt) -> bool {
     match st {
-        JsStmt::For { .. }
-        | JsStmt::ForInOf { .. }
-        | JsStmt::While { .. }
-        | JsStmt::DoWhile { .. } => true,
+        JsStmt::For(_) | JsStmt::ForInOf(_) | JsStmt::While(_) | JsStmt::DoWhile(_) => true,
         JsStmt::Labeled(_, sub) => iterations(sub),
         _ => false,
     }
@@ -167,11 +156,11 @@ impl<'a> Control<'a> {
                         })
                     }
                 }
-                JsStmt::ClassDecl { name, .. } => {
-                    if lexical.iter().any(|(n, _)| *n == name.as_str()) {
+                JsStmt::ClassDecl(c) => {
+                    if lexical.iter().any(|(n, _)| *n == c.name.as_str()) {
                         valid = false;
                     } else {
-                        lexical.push((name.as_str(), false));
+                        lexical.push((c.name.as_str(), false));
                     }
                 }
                 JsStmt::FuncDecl(f) if block => {
@@ -256,62 +245,78 @@ impl<'a> Control<'a> {
                 self.stmt(body)?;
                 self.labels.pop();
             }
-            With(_, body) => self.stmt(body)?,
-            If {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                let mut cur_then = then_branch.as_ref();
-                let mut cur_else = else_branch.as_deref();
+            With(w) => self.stmt(&w.1)?,
+            If(if_stmt) => {
+                let mut cur_then = &if_stmt.then_branch;
+                let mut cur_else = if_stmt.else_branch.as_ref();
                 loop {
                     self.stmt(cur_then)?;
                     let Some(st) = cur_else else {
                         break;
                     };
-                    if let If {
-                        then_branch: t2,
-                        else_branch: e2,
-                        ..
-                    } = st
-                    {
-                        cur_then = t2.as_ref();
-                        cur_else = e2.as_deref();
+                    if let If(if2) = st {
+                        cur_then = &if2.then_branch;
+                        cur_else = if2.else_branch.as_ref();
                         continue;
                     }
                     self.stmt(st)?;
                     break;
                 }
             }
-            For { label, body, .. }
-            | ForInOf { label, body, .. }
-            | While { label, body, .. }
-            | DoWhile { label, body, .. } => {
-                if let ForInOf {
-                    var_kind: Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
-                    pattern,
-                    ..
-                } = stmt
+            For(f) => {
+                if let Some(VarDecl {
+                    kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
+                    decls,
+                }) = f.init.as_ref()
                 {
-                    self.head(std::iter::once(pattern.as_ref()), body)?;
+                    self.head(decls.iter().map(|(p, _)| p), &f.body)?;
                 }
-                if let For {
-                    init: Some(init), ..
-                } = stmt
-                    && let VarDecl {
-                        kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
-                        decls,
-                    } = init.as_ref()
-                {
-                    self.head(decls.iter().map(|(p, _)| p), body)?;
-                }
-                if let Some(name) = label {
+                if let Some(name) = &f.label {
                     self.enter(name, true)?
                 }
                 self.loops += 1;
-                self.stmt(body)?;
+                self.stmt(&f.body)?;
                 self.loops -= 1;
-                if label.is_some() {
+                if f.label.is_some() {
+                    self.labels.pop();
+                }
+            }
+            ForInOf(f) => {
+                if matches!(
+                    f.var_kind,
+                    Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
+                ) {
+                    self.head(std::iter::once(&f.pattern), &f.body)?;
+                }
+                if let Some(name) = &f.label {
+                    self.enter(name, true)?
+                }
+                self.loops += 1;
+                self.stmt(&f.body)?;
+                self.loops -= 1;
+                if f.label.is_some() {
+                    self.labels.pop();
+                }
+            }
+            While(w) => {
+                if let Some(name) = &w.label {
+                    self.enter(name, true)?
+                }
+                self.loops += 1;
+                self.stmt(&w.body)?;
+                self.loops -= 1;
+                if w.label.is_some() {
+                    self.labels.pop();
+                }
+            }
+            DoWhile(d) => {
+                if let Some(name) = &d.label {
+                    self.enter(name, true)?
+                }
+                self.loops += 1;
+                self.stmt(&d.body)?;
+                self.loops -= 1;
+                if d.label.is_some() {
                     self.labels.pop();
                 }
             }
@@ -328,11 +333,11 @@ impl<'a> Control<'a> {
                     return Err("SyntaxError: invalid jump target".into());
                 }
             }
-            Switch { cases, .. } => {
-                if cases.iter().filter(|(v, _)| v.is_none()).count() > 1 {
+            Switch(sw) => {
+                if sw.cases.iter().filter(|(v, _)| v.is_none()).count() > 1 {
                     return Err("SyntaxError: duplicate default clause".into());
                 }
-                let stmts = cases.iter().flat_map(|(_, list)| list);
+                let stmts = sw.cases.iter().flat_map(|(_, list)| list);
                 self.scope(stmts.clone(), true, &[], None)?;
                 self.switches += 1;
                 for st in stmts {
@@ -340,17 +345,12 @@ impl<'a> Control<'a> {
                 }
                 self.switches -= 1;
             }
-            Try {
-                try_block,
-                catch_param,
-                catch_block,
-                finally_block,
-            } => {
-                self.block(try_block, None)?;
-                if let Some(stmts) = catch_block {
-                    self.block(stmts, catch_param.as_deref())?
+            Try(tr) => {
+                self.block(&tr.try_block, None)?;
+                if let Some(stmts) = &tr.catch_block {
+                    self.block(stmts, tr.catch_param.as_deref())?
                 }
-                if let Some(stmts) = finally_block {
+                if let Some(stmts) = &tr.finally_block {
                     self.block(stmts, None)?
                 }
             }
@@ -359,7 +359,7 @@ impl<'a> Control<'a> {
         Ok(())
     }
 }
-impl Parser {
+impl Parser<'_> {
     pub(super) fn validate_scope(
         &self,
         list: &[JsStmt],

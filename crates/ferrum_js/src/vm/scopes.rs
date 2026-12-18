@@ -18,9 +18,9 @@ fn lexical_names(list: &[JsStmt], include_functions: bool) -> Vec<JsString> {
                     pat.visit_names(&mut |n| names.push(JsString::from(n)));
                 }
             }
-            JsStmt::ClassDecl { name, .. } => {
-                if !name.is_empty() {
-                    names.push(JsString::from(name.as_str()));
+            JsStmt::ClassDecl(c) => {
+                if !c.name.is_empty() {
+                    names.push(JsString::from(c.name.as_str()));
                 }
             }
             JsStmt::FuncDecl(ast) if include_functions => {
@@ -114,23 +114,21 @@ fn scan_annex_b(
                     result.push((Arc::clone(ast), eligible));
                 }
                 JsStmt::Block(list) => schedule_list(&mut stack, list, None),
-                JsStmt::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    if let Some(eb) = else_branch {
+                JsStmt::If(if_stmt) => {
+                    if let Some(eb) = &if_stmt.else_branch {
                         stack.push(AnnexTask::Stmt(eb, false));
                     }
-                    stack.push(AnnexTask::Stmt(then_branch, false));
+                    stack.push(AnnexTask::Stmt(&if_stmt.then_branch, false));
                 }
-                JsStmt::While { body, .. } | JsStmt::DoWhile { body, .. } => {
-                    stack.push(AnnexTask::Stmt(body, false));
+                JsStmt::While(w) => {
+                    stack.push(AnnexTask::Stmt(&w.body, false));
                 }
-                JsStmt::For { init, body, .. } => {
+                JsStmt::DoWhile(d) => {
+                    stack.push(AnnexTask::Stmt(&d.body, false));
+                }
+                JsStmt::For(f) => {
                     let mut scope = Vec::new();
-                    if let Some(init_stmt) = init
-                        && let JsStmt::VarDecl { kind, decls } = &**init_stmt
+                    if let Some(JsStmt::VarDecl { kind, decls }) = &f.init
                         && *kind != VarKind::Var
                     {
                         for (pat, _) in decls {
@@ -138,37 +136,32 @@ fn scan_annex_b(
                         }
                     }
                     if scope.is_empty() {
-                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::Stmt(&f.body, false));
                     } else {
                         stack.push(AnnexTask::ExitScope);
-                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::Stmt(&f.body, false));
                         stack.push(AnnexTask::EnterScope(scope));
                     }
                 }
-                JsStmt::ForInOf {
-                    var_kind,
-                    pattern,
-                    body,
-                    ..
-                } => {
+                JsStmt::ForInOf(f) => {
                     let mut scope = Vec::new();
                     if matches!(
-                        var_kind,
+                        f.var_kind,
                         Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
                     ) {
-                        pattern.visit_names(&mut |n| scope.push(JsString::from(n)));
+                        f.pattern.visit_names(&mut |n| scope.push(JsString::from(n)));
                     }
                     if scope.is_empty() {
-                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::Stmt(&f.body, false));
                     } else {
                         stack.push(AnnexTask::ExitScope);
-                        stack.push(AnnexTask::Stmt(body, false));
+                        stack.push(AnnexTask::Stmt(&f.body, false));
                         stack.push(AnnexTask::EnterScope(scope));
                     }
                 }
-                JsStmt::Switch { cases, .. } => {
+                JsStmt::Switch(sw) => {
                     let mut scope = Vec::new();
-                    for (_, list) in cases {
+                    for (_, list) in &sw.cases {
                         for stmt in list {
                             match stmt {
                                 JsStmt::VarDecl {
@@ -183,9 +176,9 @@ fn scan_annex_b(
                                         pat.visit_names(&mut |n| scope.push(JsString::from(n)));
                                     }
                                 }
-                                JsStmt::ClassDecl { name, .. } => {
-                                    if !name.is_empty() {
-                                        scope.push(JsString::from(name.as_str()));
+                                JsStmt::ClassDecl(c) => {
+                                    if !c.name.is_empty() {
+                                        scope.push(JsString::from(c.name.as_str()));
                                     }
                                 }
                                 JsStmt::FuncDecl(ast) => {
@@ -198,24 +191,19 @@ fn scan_annex_b(
                         }
                     }
                     stack.push(AnnexTask::ExitScope);
-                    for (_, list) in cases.iter().rev() {
+                    for (_, list) in sw.cases.iter().rev() {
                         for stmt in list.iter().rev() {
                             stack.push(AnnexTask::Stmt(stmt, true));
                         }
                     }
                     stack.push(AnnexTask::EnterScope(scope));
                 }
-                JsStmt::Try {
-                    try_block,
-                    catch_param,
-                    catch_block,
-                    finally_block,
-                } => {
-                    if let Some(fb) = finally_block {
+                JsStmt::Try(tr) => {
+                    if let Some(fb) = &tr.finally_block {
                         schedule_list(&mut stack, fb, None);
                     }
-                    if let Some(cb) = catch_block {
-                        let extra = catch_param.as_deref().and_then(|pat| {
+                    if let Some(cb) = &tr.catch_block {
+                        let extra = tr.catch_param.as_deref().and_then(|pat| {
                             if matches!(pat, BindingPattern::Ident(_)) {
                                 None
                             } else {
@@ -226,10 +214,13 @@ fn scan_annex_b(
                         });
                         schedule_list(&mut stack, cb, extra);
                     }
-                    schedule_list(&mut stack, try_block, None);
+                    schedule_list(&mut stack, &tr.try_block, None);
                 }
-                JsStmt::Labeled(_, inner) | JsStmt::With(_, inner) => {
+                JsStmt::Labeled(_, inner) => {
                     stack.push(AnnexTask::Stmt(inner, false));
+                }
+                JsStmt::With(w) => {
+                    stack.push(AnnexTask::Stmt(&w.1, false));
                 }
                 _ => {}
             },
@@ -279,7 +270,7 @@ impl JsRuntime {
                 JsStmt::VarDecl{kind,decls} if *kind!=VarKind::Var=>{
                     for (p,_) in decls {p.visit_names(&mut |n|check(n,true,false))}
                 }
-                JsStmt::ClassDecl{name,..}=>check(name,true,false),
+                JsStmt::ClassDecl(c)=>check(&c.name,true,false),
                 JsStmt::FuncDecl(f)=>if let Some(n)=&f.name{check(n,false,true)},
                 _=>st.visit_vars(&mut |n|check(n,false,false)),
             }
@@ -299,7 +290,7 @@ impl JsRuntime {
                         self.predeclare(pat, env)
                     }
                 }
-                JsStmt::ClassDecl { name, .. } => self.uninitialized(env, name),
+                JsStmt::ClassDecl(c) => self.uninitialized(env, &c.name),
                 _ => {}
             }
         }
@@ -798,11 +789,7 @@ impl JsRuntime {
             let inherited = caller.is_some() && self.envs[parent.0].strict;
             let context = self.eval_context(parent);
             let stmts = crate::parser::parse_eval(code, inherited, context).map_err(|e| {
-                self.throw_str(if e.starts_with("SyntaxError:") || e.starts_with("RangeError:") {
-                    e
-                } else {
-                    format!("SyntaxError: {e}")
-                })
+                self.throw_str(crate::parser::format_compile_error(&e).into_owned())
             })?;
             let strict = matches!(stmts.first(), Some(JsStmt::Strict));
             if !strict {

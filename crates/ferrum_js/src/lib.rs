@@ -628,6 +628,40 @@ mod tests {
             err_str.contains("ReferenceError"),
             "missing ReferenceError event: {err_str}"
         );
+
+        // Compile-time RangeError delivered via `eval_pre_parsed_result` must surface
+        // as `RangeError` (NEVER `SyntaxError: RangeError:`) in both console and ErrorEvent.
+        rt.console.clear();
+        let range_err = rt
+            .eval_pre_parsed_result(Err(String::from(
+                "RangeError: JavaScript AST memory limit exceeded",
+            )))
+            .expect_err("pre-parsed RangeError must fail");
+        assert!(
+            range_err.starts_with("RangeError:") && !range_err.contains("SyntaxError:"),
+            "expected clean RangeError, got: {range_err}"
+        );
+        assert!(
+            rt.console
+                .iter()
+                .any(|m| m.text == "Uncaught RangeError: JavaScript AST memory limit exceeded"),
+            "expected exact Uncaught RangeError console entry, got: {:?}",
+            rt.console
+        );
+        assert!(
+            !rt.console
+                .iter()
+                .any(|m| m.text.contains("SyntaxError: RangeError:")),
+            "double SyntaxError: RangeError: prefix found in console: {:?}",
+            rt.console
+        );
+        let range_evt = rt
+            .eval_script("window.__errs[window.__errs.length - 1]")
+            .expect("read RangeError ErrorEvent");
+        assert_eq!(
+            rt.val_to_string(&range_evt),
+            "Uncaught RangeError: JavaScript AST memory limit exceeded"
+        );
     }
 
     #[test]

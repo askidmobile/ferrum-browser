@@ -191,17 +191,8 @@ pub(in crate::vm) fn dynamic_with_target(
             all_trusted,
         )?;
     }
-    let ast =
-        crate::parser::dynamic_function(&source, close, asynchronous, generator).map_err(|e| {
-            if e.starts_with("RangeError:") {
-                rt.throw_str(e)
-            } else {
-                rt.throw_str(format!(
-                    "SyntaxError: {}",
-                    e.trim_start_matches("SyntaxError: ")
-                ))
-            }
-        })?;
+    let ast = crate::parser::dynamic_function(&source, close, asynchronous, generator)
+        .map_err(|e| rt.throw_str(crate::parser::format_compile_error(&e).into_owned()))?;
     let fallback = function_proto(rt, &ast);
     let proto = match target {
         Some(t) => Some(rt.prototype_from_target(t, fallback)?),

@@ -106,28 +106,23 @@ impl Compiler {
     }
     fn reference(&mut self, mut expr: JsExpr) -> (JsExpr, JsExpr) {
         match &mut expr {
-            JsExpr::Member {
-                object,
-                prop,
-                optional,
-                ..
-            } => {
-                let is_super = matches!(**object, JsExpr::Super);
-                let obj = std::mem::replace(&mut **object, JsExpr::Undefined);
-                let prop = std::mem::take(prop);
-                let optional = *optional;
+            JsExpr::Member(m) => {
+                let is_super = matches!(m.object, JsExpr::Super);
+                let obj = std::mem::replace(&mut m.object, JsExpr::Undefined);
+                let prop = std::mem::take(&mut m.prop);
+                let optional = m.optional;
                 let receiver = if is_super {
                     JsExpr::Super
                 } else {
                     self.capture(obj)
                 };
                 (
-                    JsExpr::Member {
-                        object: Box::new(receiver.clone()),
+                    JsExpr::Member(Box::new(MemberExpr {
+                        object: receiver.clone(),
                         prop,
                         optional,
                         ic: MemberIc::new(),
-                    },
+                    })),
                     if is_super { JsExpr::This } else { receiver },
                 )
             }
@@ -188,26 +183,21 @@ impl Compiler {
                 let value = std::mem::replace(&mut **value, Undefined);
                 self.suspend(Pause::Await, value)
             }
-            PrivateIn(name, rhs) => {
-                let name = std::mem::take(name);
-                let rhs = std::mem::replace(&mut **rhs, Undefined);
-                PrivateIn(name, Box::new(self.expr(rhs)))
+            PrivateIn(p) => {
+                let name = std::mem::take(&mut p.0);
+                let rhs = std::mem::replace(&mut p.1, Undefined);
+                PrivateIn(Box::new((name, self.expr(rhs))))
             }
-            Member {
-                object,
-                prop,
-                optional,
-                ..
-            } => {
-                let object = std::mem::replace(&mut **object, Undefined);
-                let prop = std::mem::take(prop);
-                let optional = *optional;
-                Member {
-                    object: Box::new(self.expr(object)),
+            Member(m) => {
+                let object = std::mem::replace(&mut m.object, Undefined);
+                let prop = std::mem::take(&mut m.prop);
+                let optional = m.optional;
+                Member(Box::new(MemberExpr {
+                    object: self.expr(object),
                     prop,
                     optional,
                     ic: MemberIc::new(),
-                }
+                }))
             }
             Index {
                 object,
@@ -341,20 +331,16 @@ impl Compiler {
                     value: Box::new(self.expr(val)),
                 }
             }
-            Call {
-                callee,
-                args,
-                optional,
-            } => {
-                let optional = *optional;
-                let callee = std::mem::replace(&mut **callee, Undefined);
-                let args = std::mem::take(args);
+            Call(call) => {
+                let optional = call.optional;
+                let callee = std::mem::replace(&mut call.callee, Undefined);
+                let args = std::mem::take(&mut call.args);
                 if !args.iter().any(suspends_arg) {
-                    return Call {
-                        callee: Box::new(self.expr(callee)),
+                    return Call(Box::new(CallExpr {
+                        callee: self.expr(callee),
                         args,
                         optional,
-                    };
+                    }));
                 }
                 let (callee, receiver) = self.reference(callee);
                 let callee = self.store(callee);
@@ -368,20 +354,20 @@ impl Compiler {
                 } else {
                     None
                 };
-                let args = self.args(args);
+                let args = self.args(args.into_vec());
                 self.emit(Op::Invoke(key.clone(), callee, receiver, args));
                 if let Some(skip) = branch {
                     self.patch(skip);
                 }
                 Ident(key)
             }
-            New { callee, args } => {
-                let callee = std::mem::replace(&mut **callee, Undefined);
-                let args = std::mem::take(args);
-                New {
-                    callee: Box::new(self.capture(callee)),
-                    args: self.args(args),
-                }
+            New(n) => {
+                let callee = std::mem::replace(&mut n.callee, Undefined);
+                let args = std::mem::take(&mut n.args);
+                New(Box::new(NewExpr {
+                    callee: self.capture(callee),
+                    args: self.args(args.into_vec()).into_boxed_slice(),
+                }))
             }
             Sequence(values) => {
                 let values = std::mem::take(values);
@@ -433,10 +419,10 @@ impl Compiler {
                 }
                 expr
             }
-            Template { parts, exprs } => {
-                let parts = std::mem::take(parts);
-                let exprs = std::mem::take(exprs);
-                Template {
+            Template(tpl) => {
+                let parts = std::mem::take(&mut tpl.parts);
+                let exprs = std::mem::take(&mut tpl.exprs);
+                Template(Box::new(TemplateExpr {
                     parts,
                     // Convert each substitution before starting the next one.
                     // An earlier toString can throw or mutate the following value.
@@ -445,27 +431,27 @@ impl Compiler {
                         .into_iter()
                         .map(|v| {
                             let value = self.expr(v);
-                            self.store(Template {
+                            self.store(Template(Box::new(TemplateExpr {
                                 parts: Box::new([JsString::from(""), JsString::from("")]),
                                 exprs: Box::new([value]),
-                            })
+                            })))
                         })
                         .collect(),
-                }
+                }))
             }
-            TaggedTemplate { tag, parts, exprs } => {
-                let tag = std::mem::replace(&mut **tag, Undefined);
-                let parts = Arc::clone(parts);
-                let exprs = std::mem::take(exprs);
-                TaggedTemplate {
-                    tag: Box::new(self.expr(tag)),
+            TaggedTemplate(tt) => {
+                let tag = std::mem::replace(&mut tt.tag, Undefined);
+                let parts = Arc::clone(&tt.parts);
+                let exprs = std::mem::take(&mut tt.exprs);
+                TaggedTemplate(Box::new(TaggedTemplateExpr {
+                    tag: self.expr(tag),
                     parts,
                     exprs: exprs
                         .into_vec()
                         .into_iter()
                         .map(|v| self.capture(v))
                         .collect(),
-                }
+                }))
             }
             _ => expr,
         }
@@ -508,8 +494,8 @@ impl Compiler {
                 JsStmt::FuncDecl(f) => {
                     self.emit(Op::BlockFunction(f.clone()));
                 }
-                JsStmt::ClassDecl { name, .. } => {
-                    self.emit(Op::Lexical(BindingPattern::Ident(name.clone())));
+                JsStmt::ClassDecl(c) => {
+                    self.emit(Op::Lexical(BindingPattern::Ident(c.name.clone())));
                 }
                 JsStmt::VarDecl {
                     kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
@@ -531,14 +517,14 @@ impl Compiler {
         }
         match &mut st {
             Block(list) => self.block(std::mem::take(list)),
-            ClassDecl { name, expr } => {
-                let name = std::mem::take(name);
-                let expr = self.expr(std::mem::replace(expr, JsExpr::Undefined));
-                self.emit(Op::Exec(ClassDecl { name, expr }));
+            ClassDecl(c) => {
+                let name = std::mem::take(&mut c.name);
+                let expr = self.expr(std::mem::replace(&mut c.expr, JsExpr::Undefined));
+                self.emit(Op::Exec(ClassDecl(Box::new(ClassDeclStmt { name, expr }))));
             }
-            With(e, body) => {
-                let e = self.expr(std::mem::replace(e, JsExpr::Undefined));
-                let body = std::mem::replace(&mut **body, Empty);
+            With(w) => {
+                let e = self.expr(std::mem::replace(&mut w.0, JsExpr::Undefined));
+                let body = std::mem::replace(&mut w.1, Empty);
                 self.emit(Op::WithObject(e));
                 self.stmt(body);
                 self.emit(Op::PopScope);
@@ -576,14 +562,10 @@ impl Compiler {
                     }));
                 }
             }
-            If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                let mut cur_cond = std::mem::replace(cond, JsExpr::Undefined);
-                let mut cur_then = std::mem::replace(&mut **then_branch, Empty);
-                let mut cur_else = else_branch.take().map(|mut b| std::mem::replace(&mut *b, Empty));
+            If(if_stmt) => {
+                let mut cur_cond = std::mem::replace(&mut if_stmt.cond, JsExpr::Undefined);
+                let mut cur_then = std::mem::replace(&mut if_stmt.then_branch, Empty);
+                let mut cur_else = if_stmt.else_branch.take();
                 let mut jumps = Vec::new();
                 loop {
                     let c = self.expr(cur_cond);
@@ -592,15 +574,10 @@ impl Compiler {
                     if let Some(mut alt) = cur_else {
                         jumps.push(self.emit(Op::Jump(0)));
                         self.patch(branch);
-                        if let If {
-                            cond: c2,
-                            then_branch: t2,
-                            else_branch: e2,
-                        } = &mut alt
-                        {
-                            cur_cond = std::mem::replace(c2, JsExpr::Undefined);
-                            cur_then = std::mem::replace(&mut **t2, Empty);
-                            cur_else = e2.take().map(|mut b| std::mem::replace(&mut *b, Empty));
+                        if let If(if2) = &mut alt {
+                            cur_cond = std::mem::replace(&mut if2.cond, JsExpr::Undefined);
+                            cur_then = std::mem::replace(&mut if2.then_branch, Empty);
+                            cur_else = if2.else_branch.take();
                             continue;
                         }
                         self.stmt(alt);
@@ -613,16 +590,11 @@ impl Compiler {
                     self.patch(j);
                 }
             }
-            Try {
-                try_block,
-                catch_param,
-                catch_block,
-                finally_block,
-            } => {
-                let try_block = std::mem::take(try_block);
-                let catch_param = catch_param.take();
-                let catch_block = catch_block.take();
-                let finally_block = finally_block.take();
+            Try(tr) => {
+                let try_block = std::mem::take(&mut tr.try_block);
+                let catch_param = tr.catch_param.take();
+                let catch_block = tr.catch_block.take();
+                let finally_block = tr.finally_block.take();
                 let entry = self.emit(Op::Jump(0));
                 self.block(try_block);
                 self.emit(Op::Leave);
@@ -653,50 +625,34 @@ impl Compiler {
                     end: self.ops.len(),
                 });
             }
-            While { label, cond, body } => {
-                let label = label.take();
-                let cond = std::mem::replace(cond, JsExpr::Undefined);
-                let body = std::mem::replace(&mut **body, Empty);
+            While(w) => {
+                let label = w.label.take();
+                let cond = std::mem::replace(&mut w.cond, JsExpr::Undefined);
+                let body = std::mem::replace(&mut w.body, Empty);
                 self.loop_body(label, None, Some(cond), None, body, false)
             }
-            DoWhile { label, body, cond } => {
-                let label = label.take();
-                let cond = std::mem::replace(cond, JsExpr::Undefined);
-                let body = std::mem::replace(&mut **body, Empty);
+            DoWhile(d) => {
+                let label = d.label.take();
+                let cond = std::mem::replace(&mut d.cond, JsExpr::Undefined);
+                let body = std::mem::replace(&mut d.body, Empty);
                 self.loop_body(label, None, Some(cond), None, body, true)
             }
-            For {
-                label,
-                init,
-                cond,
-                step,
-                body,
-                ..
-            } => {
-                let label = label.take();
-                let init = init.take();
-                let cond = cond.take();
-                let step = step.take().map(|mut e| std::mem::replace(&mut *e, JsExpr::Undefined));
-                let body = std::mem::replace(&mut **body, Empty);
+            For(f) => {
+                let label = f.label.take();
+                let init = f.init.take();
+                let cond = f.cond.take();
+                let step = f.step.take();
+                let body = std::mem::replace(&mut f.body, Empty);
                 self.loop_body(label, init, cond, step, body, false)
             }
-            ForInOf {
-                label,
-                is_of,
-                is_await,
-                var_kind,
-                pattern,
-                iterable,
-                body,
-                ..
-            } => {
-                let label = label.take();
-                let is_of = *is_of;
-                let is_await = *is_await;
-                let var_kind = *var_kind;
-                let pattern = std::mem::replace(&mut **pattern, BindingPattern::Ident(String::new()));
-                let iterable = std::mem::replace(iterable, JsExpr::Undefined);
-                let body = std::mem::replace(&mut **body, Empty);
+            ForInOf(f) => {
+                let label = f.label.take();
+                let is_of = f.is_of;
+                let is_await = f.is_await;
+                let var_kind = f.var_kind;
+                let pattern = std::mem::replace(&mut f.pattern, BindingPattern::Ident(String::new()));
+                let iterable = std::mem::replace(&mut f.iterable, JsExpr::Undefined);
+                let body = std::mem::replace(&mut f.body, Empty);
                 let lexical = matches!(var_kind, Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing));
                 let items = if lexical {
                     self.emit(Op::PushScope);
@@ -754,12 +710,9 @@ impl Compiler {
                     accepts_break: false,
                 });
             }
-            Switch {
-                discriminant,
-                cases,
-            } => {
-                let discriminant = std::mem::replace(discriminant, JsExpr::Undefined);
-                let cases = std::mem::take(cases);
+            Switch(sw) => {
+                let discriminant = std::mem::replace(&mut sw.discriminant, JsExpr::Undefined);
+                let cases = std::mem::take(&mut sw.cases);
                 let disc = self.capture(discriminant);
                 let entry = self.emit(Op::Jump(0));
                 self.emit(Op::PushScope);
@@ -808,20 +761,20 @@ impl Compiler {
     fn loop_body(
         &mut self,
         label: Option<String>,
-        init: Option<Box<JsStmt>>,
+        init: Option<JsStmt>,
         cond: Option<JsExpr>,
         step: Option<JsExpr>,
         body: JsStmt,
         is_do: bool,
     ) {
         self.emit(Op::PushScope);
-        let cleanup=self.begin_resources(match init.as_deref(){
+        let cleanup=self.begin_resources(match init.as_ref(){
             Some(JsStmt::VarDecl{kind,..})=>Some(*kind),
             _=>None,
         });
         if let Some(init) = init {
             self.block_declarations(std::slice::from_ref(&init));
-            self.stmt(*init);
+            self.stmt(init);
         }
         let entry = self.emit(Op::Jump(0));
         let start = self.ops.len();
@@ -872,9 +825,9 @@ fn suspends(root: &JsExpr) -> bool {
     while let Some(expr) = stack.pop() {
         match expr {
             Yield(..) | Await(_) => return true,
-            Member { object: e, .. }
-            | PrivateIn(_, e)
-            | Unary(_, e)
+            Member(m) => stack.push(&m.object),
+            PrivateIn(p) => stack.push(&p.1),
+            Unary(_, e)
             | Delete(e)
             | OptionalChain(e)
             | Update { target: e, .. } => stack.push(e),
@@ -903,13 +856,21 @@ fn suspends(root: &JsExpr) -> bool {
                 stack.push(b);
                 stack.push(a);
             }
-            Call { callee, args, .. } | New { callee, args } => {
-                for a in args {
+            Call(c) => {
+                for a in &c.args {
                     if let ArrayElem::Single(v) | ArrayElem::Spread(v) = a {
                         stack.push(v);
                     }
                 }
-                stack.push(callee);
+                stack.push(&c.callee);
+            }
+            New(n) => {
+                for a in &n.args {
+                    if let ArrayElem::Single(v) | ArrayElem::Spread(v) = a {
+                        stack.push(v);
+                    }
+                }
+                stack.push(&n.callee);
             }
             Array(args) => {
                 for a in args {
@@ -919,10 +880,10 @@ fn suspends(root: &JsExpr) -> bool {
                 }
             }
             Sequence(v) => stack.extend(v.iter()),
-            Template { exprs, .. } => stack.extend(exprs.iter()),
-            TaggedTemplate { tag, exprs, .. } => {
-                stack.extend(exprs.iter());
-                stack.push(tag);
+            Template(tpl) => stack.extend(tpl.exprs.iter()),
+            TaggedTemplate(tt) => {
+                stack.extend(tt.exprs.iter());
+                stack.push(&tt.tag);
             }
             Class(class) => {
                 if let Some(sc) = class.super_class.as_deref() {

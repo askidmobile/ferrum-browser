@@ -271,6 +271,10 @@ fn parser_oom_guard_and_large_empty_blocks() {
     // 2**21 consecutive empty blocks (regress-610026) must succeed without OOM
     // in both sloppy and strict mode while preserving completion values and
     // directive prologues.
+    // Scripts exceeding the old 2M-token cap (e.g. >2.6M tokens like YouTube's
+    // desktop_polymer.js) must parse and execute cleanly under the streaming
+    // lexer, while inputs exceeding the 256 MiB AST memory budget must throw a
+    // clean `RangeError` without a double `SyntaxError: RangeError:` prefix.
     assert_eq!(
         run(
             &mut rt,
@@ -283,12 +287,20 @@ fn parser_oom_guard_and_large_empty_blocks() {
         let nonStrict = eval("{} 'use strict'; (function () { return this; })() === globalThis");
         let badClass = "";
         try { Function("class C { {} {} }"); } catch (e) { badClass = e.name; }
-        let tooMany = "";
-        try { eval("a;".repeat(1_000_005)); } catch (e) { tooMany = e.name; }
-        [completion, nonStrict, badClass, tooMany].join("|")
+        let largeOk = eval("[" + "1,".repeat(1_300_000) + "]").length;
+        let tooLarge = "";
+        let doublePrefixed = false;
+        try {
+            eval("a;".repeat(2_500_000));
+        } catch (e) {
+            tooLarge = e.name;
+            doublePrefixed = String(e.message || "").indexOf("RangeError:") !== -1
+                || String(e).indexOf("SyntaxError:") !== -1;
+        }
+        [completion, nonStrict, badClass, largeOk, tooLarge, doublePrefixed].join("|")
     "#
         ),
-        "42|true|SyntaxError|RangeError"
+        "42|true|SyntaxError|1300000|RangeError|false"
     );
 }
 
