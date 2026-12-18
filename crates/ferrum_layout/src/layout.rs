@@ -630,6 +630,7 @@ impl LayoutTree {
                 }
                 if node.style.opacity != style.opacity
                     || node.style.filters != style.filters
+                    || node.style.box_shadows != style.box_shadows
                     || node.style.has_clip_path != style.has_clip_path
                     || node.style.clip_inset != style.clip_inset
                     || node.style.clip_path != style.clip_path

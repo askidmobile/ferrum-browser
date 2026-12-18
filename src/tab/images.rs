@@ -513,6 +513,11 @@ impl Tab {
 
     fn img_has_definite_box(&self, js: &JsRuntime, node_id: NodeId, style: &ComputedStyle) -> bool {
         use ferrum_css::{Display, FloatMode, IntrinsicSize, LengthVal};
+        if style.min_width_intrinsic != IntrinsicSize::None
+            || style.max_width_intrinsic != IntrinsicSize::None
+        {
+            return false;
+        }
         let definite_w = style.width_intrinsic == IntrinsicSize::None
             && match &style.width {
                 LengthVal::Px(_) => true,

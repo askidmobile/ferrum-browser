@@ -397,14 +397,33 @@ fn effect_animates_transform(e: &Effect) -> bool {
         .any(|f| f.values.iter().any(|(k, _)| is_transform_property(k)))
 }
 
+fn effect_animates_filter(e: &Effect) -> bool {
+    let is_filter = |name: &str| {
+        let name = name.strip_prefix("-webkit-").unwrap_or(name);
+        name == "filter"
+    };
+    if let Some((key, _, _)) = &e.transition {
+        return is_filter(key);
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| is_filter(k)))
+}
+
 fn effect_needs_layout(rt: &JsRuntime, e: &Effect) -> bool {
     let Some(target) = e.target else {
         return false;
     };
-    if !rt.view.styles.contains_key(&target) {
+    let Some(current) = rt.view.styles.get(&target) else {
         return false;
-    }
+    };
     if e.pseudo != PseudoTarget::None || !rt.animations.underlying.contains_key(&target) {
+        return true;
+    }
+    if effect_animates_filter(e) && current.filters.is_none() {
+        return true;
+    }
+    if effect_animates_transform(e) && !current.transforms.active() {
         return true;
     }
     if let Some((key, _, _)) = &e.transition {
@@ -827,9 +846,16 @@ impl JsRuntime {
         }
         let mut samples = self.animations.underlying.clone();
         let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
-        if paint_only && samples.iter().any(|(id,st)|{
-            self.view.styles.get(id).is_none_or(|old|old.transforms.active()!=st.transforms.active())
-        }) {paint_only=false;}
+        if paint_only
+            && samples.iter().any(|(id, st)| {
+                self.view.styles.get(id).is_none_or(|old| {
+                    old.transforms.active() != st.transforms.active()
+                        || old.filters.is_some() != st.filters.is_some()
+                })
+            })
+        {
+            paint_only = false;
+        }
         Some((samples,paint_only))
     }
     pub(crate) fn needs_transform_sync_for(&self, target: Option<NodeId>) -> bool {
