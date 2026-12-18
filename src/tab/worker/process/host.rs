@@ -956,11 +956,22 @@ fn run_document(
     }
     let (mut session, read) = reader.join().map_err(|_| ipc::invalid())?;
     session.user_activated |= activated;
-    let _ = job.wait(Duration::from_secs(1));
+    let exit_code = job
+        .wait(Duration::from_secs(1))
+        .ok()
+        .flatten()
+        .or_else(|| job.exit_code().ok().flatten());
     let state = pipe.lock();
     if state.failed {
-        result.and(read)?;
-        return Err(ipc::invalid());
+        let err = match read.and(result) {
+            Err(e) => e,
+            Ok(()) => ipc::invalid(),
+        };
+        let detail = match exit_code {
+            Some(code) => format!("{err} (pid={pid}, exit_code={code} / 0x{code:08X})"),
+            None => format!("{err} (pid={pid}, exit_code=unknown)"),
+        };
+        return Err(io::Error::new(err.kind(), detail));
     }
     Ok((!state.closed).then_some(session))
 }

@@ -155,8 +155,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.z_index == new.z_index
         && old.has_z_index == new.has_z_index
         && old.transforms == new.transforms
-        && old.motion.is_none()
-        && new.motion.is_none()
+        && old.motion == new.motion
         && old.isolate == new.isolate
         && old.stacking_context_flags() == new.stacking_context_flags()
         && old.float == new.float
@@ -237,12 +236,9 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.after_content == new.after_content
         && old.before_out_of_flow == new.before_out_of_flow
         && old.after_out_of_flow == new.after_out_of_flow
-        && old.before_block.is_none()
-        && new.before_block.is_none()
-        && old.after_block.is_none()
-        && new.after_block.is_none()
-        && old.after_positioned.is_none()
-        && new.after_positioned.is_none()
+        && old.before_block == new.before_block
+        && old.after_block == new.after_block
+        && old.after_positioned == new.after_positioned
         && old.aspect_ratio == new.aspect_ratio
         && old.width_intrinsic == new.width_intrinsic
         && old.min_width_intrinsic == new.min_width_intrinsic
@@ -257,8 +253,7 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.background_layers.len() == new.background_layers.len()
         && old.background_image_urls() == new.background_image_urls()
         && old.content_url == new.content_url
-        && old.filters.is_none()
-        && new.filters.is_none()
+        && old.filters == new.filters
 }
 
 impl LayoutTree {
@@ -5782,5 +5777,124 @@ mod overlay_and_scroll_tests {
             (n1.rect.y - n2.rect.y).abs() < 2.0 && n2.rect.x < n1.rect.x,
             "wrapped numeric pair after RTL word must order `456` left of `123`: {nums:?}"
         );
+    }
+
+    #[test]
+    fn datalist_produces_zero_layout_boxes() {
+        let mut html = String::from("<body><input list='q'><datalist id='q'>");
+        for i in 0..200 {
+            html.push_str(&format!("<option value='v{i}'>Option {i}</option>"));
+        }
+        html.push_str("</datalist><p id='p'>Visible</p></body>");
+        let doc = parse_html(&html);
+        let styles = compute_styles(
+            &doc,
+            &[],
+            MediaViewport {
+                width: 600.0,
+                height: 400.0,
+                dark_mode: false,
+                reduced_motion: false,
+            },
+            &InteractionState::default(),
+        );
+        let mut fonts = FontSystem::new();
+        let images = HashMap::new();
+        let tree = build_layout_tree(LayoutContext {
+            doc: &doc,
+            styles: &styles,
+            fonts: &mut fonts,
+            images: &images,
+            viewport_w: 600.0,
+            viewport_h: 400.0,
+        });
+        let dl = doc.get_element_by_id("q").unwrap();
+        assert!(!tree.node_bounds.contains_key(&dl));
+        assert!(
+            tree.node_bounds.len() < 10,
+            "expected datalist options to create 0 layout boxes, got {}",
+            tree.node_bounds.len()
+        );
+        let p = doc.get_element_by_id("p").unwrap();
+        assert!(tree.node_bounds.contains_key(&p));
+    }
+
+    #[test]
+    fn is_paint_only_change_compares_motion_pseudos_and_filters_by_value() {
+        let doc = parse_html(
+            "<body><div id='a' class='box'>A</div><div id='b' class='box'>B</div></body>",
+        );
+        let sheet = parse_stylesheet(
+            r#"
+            .box {
+                color: rgb(10, 10, 10);
+                transition: color 0.2s ease;
+                filter: blur(2px);
+            }
+            .box::before { content: "pre"; display: block; width: 10px; height: 10px; }
+            .box::after { content: "post"; display: block; width: 10px; height: 10px; }
+            #a:hover { color: rgb(220, 20, 20); }
+            #b:hover { filter: blur(6px); }
+            "#,
+        );
+        let vp = MediaViewport {
+            width: 600.0,
+            height: 400.0,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+
+        let base = compute_styles(&doc, std::slice::from_ref(&sheet), vp, &InteractionState::default());
+        let mut hovered_a = InteractionState::default();
+        hovered_a.hovered.insert(a);
+        let after_a = compute_styles(&doc, std::slice::from_ref(&sheet), vp, &hovered_a);
+
+        // Unchanged node `#b` with transition + ::before + ::after + filter must be paint-only (`true`).
+        assert!(base[&b].motion.is_some());
+        assert!(base[&b].before_block.is_some());
+        assert!(base[&b].after_block.is_some());
+        assert!(base[&b].filters.is_some());
+        assert!(
+            is_paint_only_change(&base[&b], &after_a[&b]),
+            "unchanged node with transition/pseudos/filter must not trigger full relayout"
+        );
+
+        // `#a` changed `color` which inherited into its `::before`/`::after` blocks -> must NOT be paint-only.
+        assert!(
+            !is_paint_only_change(&base[&a], &after_a[&a]),
+            "changed pseudo-element color must trigger relayout"
+        );
+
+        // `#b` changing its filter value must NOT be paint-only.
+        let mut hovered_b = InteractionState::default();
+        hovered_b.hovered.insert(b);
+        let after_b = compute_styles(&doc, std::slice::from_ref(&sheet), vp, &hovered_b);
+        assert!(
+            !is_paint_only_change(&base[&b], &after_b[&b]),
+            "changed filter must trigger relayout"
+        );
+
+        // Changing `motion` or `after_positioned` must NOT be paint-only, while identical clones ARE.
+        let mut same_a = base[&a].clone();
+        same_a.background_color = ferrum_css::CssColor::rgb(0, 255, 0);
+        assert!(is_paint_only_change(&base[&a], &same_a));
+        let mut diff_motion = base[&a].clone();
+        diff_motion.motion = None;
+        assert!(!is_paint_only_change(&base[&a], &diff_motion));
+        let mut with_ap = base[&a].clone();
+        with_ap.after_positioned = Some(Box::new(ferrum_css::style::PositionedPseudo {
+            content: "x".into(),
+            top: Some(0.0),
+            left: Some(0.0),
+            background_color: ferrum_css::CssColor::TRANSPARENT,
+            color: ferrum_css::CssColor::BLACK,
+            font_family: "sans-serif".into(),
+            font_size: 16.0,
+            line_height: 20.0,
+        }));
+        assert!(is_paint_only_change(&with_ap, &with_ap.clone()));
+        assert!(!is_paint_only_change(&base[&a], &with_ap));
     }
 }

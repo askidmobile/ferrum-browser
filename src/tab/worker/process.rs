@@ -60,10 +60,7 @@ pub(super) fn start(
             state.closed = true;
         }
         drop(state);
-        #[cfg(debug_assertions)]
-        eprintln!("Renderer unavailable: {error}");
-        #[cfg(not(debug_assertions))]
-        let _ = error;
+        eprintln!("Renderer unavailable (tab={tab}): {error}");
     }
 }
 

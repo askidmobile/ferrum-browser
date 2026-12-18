@@ -45,6 +45,9 @@ pub(crate) struct State {
     counters: HashMap<ObjId, progress::Counters>,
     signals: HashMap<ObjId, Signal>,
     pub(crate) pointer_capture: PointerCapture,
+    wheel_registered: bool,
+    wheel_attr_gen: Option<u64>,
+    has_wheel_attr: bool,
 }
 #[derive(Default)]
 struct Signal {
@@ -208,6 +211,9 @@ pub(crate) fn assignment(rt: &mut JsRuntime, id: ObjId, key: &str, val: &JsVal) 
         if let JsVal::Object(cb) = val
             && rt.is_callable(*cb)
         {
+            if matches!(name, "wheel" | "mousewheel") {
+                rt.events.wheel_registered = true;
+            }
             let order = rt.events.next();
             rt.events
                 .handlers
@@ -265,6 +271,9 @@ pub(crate) fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResul
         }
     }
     let order = rt.events.next();
+    if matches!(name.as_str(), "wheel" | "mousewheel") {
+        rt.events.wheel_registered = true;
+    }
     let existing = list(rt, target, &name);
     if !existing
         .iter()
@@ -303,6 +312,42 @@ pub(crate) fn methods(rt: &mut JsRuntime, proto: ObjId) {
 }
 pub(crate) fn is_event(rt: &JsRuntime, id: ObjId) -> bool {
     rt.events.events.contains(&id)
+}
+
+impl JsRuntime {
+    /// Fast check for whether any `wheel` or `mousewheel` listener (capture or bubble,
+    /// on window/document/any element) or `onwheel`/`onmousewheel` property/attribute
+    /// handler is currently registered in this runtime.
+    pub fn has_wheel_listener(&mut self) -> bool {
+        if !self.scripting_enabled {
+            return false;
+        }
+        if self.events.wheel_registered {
+            let active = ["wheel", "mousewheel"].iter().any(|&ty| {
+                self.win_listeners.get(ty).is_some_and(|v| !v.is_empty())
+                    || self.doc_listeners.get(ty).is_some_and(|v| !v.is_empty())
+            }) || self.node_listeners.iter().any(|((_, ty), v)| {
+                matches!(ty.as_str(), "wheel" | "mousewheel") && !v.is_empty()
+            }) || self
+                .events
+                .handlers
+                .values()
+                .any(|m| m.contains_key("wheel") || m.contains_key("mousewheel"));
+            if active {
+                return true;
+            }
+            self.events.wheel_registered = false;
+        }
+        let generation = self.doc.dirty_generation;
+        if self.events.wheel_attr_gen != Some(generation) {
+            self.events.has_wheel_attr = self.doc.nodes.iter().any(|node| {
+                matches!(&node.kind, ferrum_html::NodeKind::Element(el)
+                    if el.get_attr("onwheel").is_some() || el.get_attr("onmousewheel").is_some())
+            });
+            self.events.wheel_attr_gen = Some(generation);
+        }
+        self.events.has_wheel_attr
+    }
 }
 pub(crate) fn install_window(rt: &mut JsRuntime) {
     rt.set_global_fn("addEventListener", add);
@@ -2199,5 +2244,55 @@ mod onerror_tests {
             eval_str(&mut rt, "window.__seen"),
             "true|wheel|-16|64|0|0|-120|15|25|true|true"
         );
+    }
+
+    #[test]
+    fn wheel_listener_tracking_covers_all_registration_forms() {
+        let mut rt = runtime("<!doctype html><html><body><div id='box'></div></body></html>");
+        assert!(!rt.has_wheel_listener());
+
+        // 1. window addEventListener / removeEventListener
+        rt.eval_script("window.__h = () => {}; window.addEventListener('wheel', window.__h);")
+            .unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("window.removeEventListener('wheel', window.__h);")
+            .unwrap();
+        assert!(!rt.has_wheel_listener());
+
+        // 2. document capture listener
+        rt.eval_script("document.addEventListener('wheel', window.__h, { capture: true });")
+            .unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("document.removeEventListener('wheel', window.__h, { capture: true });")
+            .unwrap();
+        assert!(!rt.has_wheel_listener());
+
+        // 3. element mousewheel listener
+        rt.eval_script("document.getElementById('box').addEventListener('mousewheel', window.__h);")
+            .unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("document.getElementById('box').removeEventListener('mousewheel', window.__h);")
+            .unwrap();
+        assert!(!rt.has_wheel_listener());
+
+        // 4. onwheel JS property on element and window
+        rt.eval_script("document.getElementById('box').onwheel = window.__h;")
+            .unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("document.getElementById('box').onwheel = null;")
+            .unwrap();
+        assert!(!rt.has_wheel_listener());
+        rt.eval_script("window.onwheel = window.__h;").unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("window.onwheel = null;").unwrap();
+        assert!(!rt.has_wheel_listener());
+
+        // 5. HTML onwheel attribute set and removed
+        rt.eval_script("document.getElementById('box').setAttribute('onwheel', 'return false;');")
+            .unwrap();
+        assert!(rt.has_wheel_listener());
+        rt.eval_script("document.getElementById('box').removeAttribute('onwheel');")
+            .unwrap();
+        assert!(!rt.has_wheel_listener());
     }
 }

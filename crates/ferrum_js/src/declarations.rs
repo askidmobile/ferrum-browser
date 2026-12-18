@@ -335,13 +335,10 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     rt.flush_element_layout(n);
     let fallback = if rt.view.styles.contains_key(&n) {
         None
+    } else if rt.doc.as_element(n).is_some() {
+        crate::web_apis::compute_element_style_for_js(rt, n)
     } else {
-        let owner = rt.doc.nodes[n.0].owner_doc;
-        if owner != rt.doc.root() {
-            crate::web_apis::compute_element_style_for_js(rt, n)
-        } else {
-            None
-        }
+        None
     };
     // If a document exceeded its layout-read budget in this task, retain
     // CSS initial values instead of returning an invalid empty dimension.

@@ -3074,11 +3074,45 @@ pub(crate) fn set_input_checked_state(rt: &mut JsRuntime, nid: NodeId, checked: 
 }
 
 pub(crate) fn compute_element_style_for_js(
-    rt: &JsRuntime,
+    rt: &mut JsRuntime,
     nid: NodeId,
 ) -> Option<ferrum_css::ComputedStyle> {
     if let Some(style) = rt.view.styles.get(&nid) {
         return Some(style.clone());
+    }
+    let owner = rt.doc.nodes.get(nid.0)?.owner_doc;
+    if owner == rt.doc.root() {
+        if rt.doc.composed_root(nid) != rt.doc.root() {
+            return None;
+        }
+        rt.view.sources.interaction.focused = rt.focused_node;
+        if !rt.pending_layout() && rt.view.cascade.has_viewport() {
+            return rt.view.cascade.compute_one_with_current(
+                &rt.doc,
+                nid,
+                &rt.view.sources.interaction,
+                &rt.view.styles,
+            );
+        }
+        let vp = ferrum_css::MediaViewport {
+            width: rt.viewport_size.0.max(120.),
+            height: rt.viewport_size.1.max(120.),
+            dark_mode: rt.dark_mode,
+            reduced_motion: rt.reduced_motion,
+        };
+        let sheets =
+            rt.view
+                .sources
+                .collect_at(&rt.doc, rt.scripting_enabled, rt.csp.as_ref(), vp);
+        let empty = std::collections::HashMap::new();
+        return rt.view.cascade.compute_one(
+            &rt.doc,
+            nid,
+            &sheets,
+            vp,
+            &rt.view.sources.interaction,
+            &empty,
+        );
     }
     let mut owner_root = nid;
     while let Some(p) = rt.doc.nodes[owner_root.0].parent {
@@ -3110,33 +3144,38 @@ pub(crate) fn compute_element_style_for_js(
             .iter()
             .find(|&(_, &doc_id)| doc_id == owner_root)
     {
-        let mut main_sheets = Vec::new();
-        for id in rt.doc.descendants(rt.doc.root()) {
-            if let Some(el) = rt.doc.as_element(id)
-                && el.tag_name == "style"
-            {
-                let css = rt.doc.text_content(id);
-                if !css.trim().is_empty() {
-                    main_sheets.push(ferrum_css::parse_stylesheet(&css));
-                }
-            }
-        }
-        let main_vp = ferrum_css::MediaViewport {
-            width: rt.viewport_size.0,
-            height: rt.viewport_size.1,
-            dark_mode: rt.dark_mode,
-            reduced_motion: rt.reduced_motion,
-        };
-        let main_styles = ferrum_css::style::compute_styles_from_root(
-            &rt.doc,
-            rt.doc.root(),
-            &main_sheets,
-            main_vp,
-            &ferrum_css::InteractionState::default(),
-        );
-        if let Some(ist) = main_styles.get(&iframe_nid) {
+        if let Some(ist) = rt.view.styles.get(&iframe_nid) {
             vp_w = ist.width.resolve(rt.viewport_size.0).unwrap_or(300.0);
             vp_h = ist.height.resolve(rt.viewport_size.1).unwrap_or(150.0);
+        } else {
+            let mut main_sheets = Vec::new();
+            for id in rt.doc.descendants(rt.doc.root()) {
+                if let Some(el) = rt.doc.as_element(id)
+                    && el.tag_name == "style"
+                {
+                    let css = rt.doc.text_content(id);
+                    if !css.trim().is_empty() {
+                        main_sheets.push(ferrum_css::parse_stylesheet(&css));
+                    }
+                }
+            }
+            let main_vp = ferrum_css::MediaViewport {
+                width: rt.viewport_size.0,
+                height: rt.viewport_size.1,
+                dark_mode: rt.dark_mode,
+                reduced_motion: rt.reduced_motion,
+            };
+            if let Some(ist) = ferrum_css::style::compute_element_style_from_root(
+                &rt.doc,
+                rt.doc.root(),
+                iframe_nid,
+                &main_sheets,
+                main_vp,
+                &ferrum_css::InteractionState::default(),
+            ) {
+                vp_w = ist.width.resolve(rt.viewport_size.0).unwrap_or(300.0);
+                vp_h = ist.height.resolve(rt.viewport_size.1).unwrap_or(150.0);
+            }
         }
     }
     let vp = ferrum_css::MediaViewport {
@@ -3145,14 +3184,14 @@ pub(crate) fn compute_element_style_for_js(
         dark_mode: rt.dark_mode,
         reduced_motion: rt.reduced_motion,
     };
-    let styles = ferrum_css::style::compute_styles_from_root(
+    ferrum_css::style::compute_element_style_from_root(
         &rt.doc,
         owner_root,
+        nid,
         &sheets,
         vp,
         &ferrum_css::InteractionState::default(),
-    );
-    styles.get(&nid).cloned()
+    )
 }
 
 fn create_svg_animated_length(rt: &mut JsRuntime, val: f64) -> JsVal {
