@@ -291,6 +291,13 @@ impl CredCache {
 }
 
 pub(crate) fn shared_credentials(tls13_only: bool, partition: &str) -> io::Result<Arc<SharedCred>> {
+    if partition.is_empty() {
+        // Unpartitioned / opaque-origin connections must never share a
+        // process-global Schannel credential handle or TLS session ticket cache.
+        return Ok(Arc::new(SharedCred {
+            handle: credentials(tls13_only)?,
+        }));
+    }
     static CACHE: OnceLock<Mutex<CredCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(CredCache::default()));
     let now = Instant::now();
@@ -971,10 +978,16 @@ mod tests {
         let a1 = shared_credentials(false, "site-a.test").unwrap();
         let a2 = shared_credentials(false, "site-a.test").unwrap();
         let b = shared_credentials(false, "site-b.test").unwrap();
+        let unpart1 = shared_credentials(false, "").unwrap();
+        let unpart2 = shared_credentials(false, "").unwrap();
         assert!(Arc::ptr_eq(&a1, &a2), "same partition must reuse CredHandle");
         assert!(
             !Arc::ptr_eq(&a1, &b),
             "different top-level partitions must not share TLS session cache"
+        );
+        assert!(
+            !Arc::ptr_eq(&unpart1, &unpart2),
+            "empty/opaque partition must never share TLS session cache"
         );
         // Verify bounded LRU eviction in a private cache instance without leaking handles.
         let mut local = CredCache::default();

@@ -1673,3 +1673,134 @@ fn must_revalidate_blocks_stale_force_cache_and_only_if_cached() {
     assert!(client.send(only).is_err());
     assert_eq!(live.count(), 2);
 }
+
+#[test]
+fn reload_with_vary_star_discards_previous_cached_variant_in_ram_and_disk() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-vary-star-reload-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_s = Arc::clone(&step);
+    let live = Live::new(move |_| match step_s.fetch_add(1, Ordering::AcqRel) {
+        0 => raw_response(
+            "200 OK",
+            "Cache-Control: public, max-age=300\r\nVary: Accept-Encoding\r\n",
+            b"old-v1",
+        ),
+        1 => raw_response(
+            "200 OK",
+            "Cache-Control: public, max-age=300\r\nVary: *\r\n",
+            b"uncacheable-v2",
+        ),
+        _ => raw_response(
+            "200 OK",
+            "Cache-Control: public, max-age=300\r\n",
+            b"fresh-v3",
+        ),
+    });
+
+    let url = Url::parse(&format!("{}/asset", live.base)).unwrap();
+    let client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+
+    // 1. Store initial variant (`Vary: Accept-Encoding`) in RAM + disk.
+    let first = client.fetch_url(&url).unwrap();
+    assert_eq!(first.text(), "old-v1");
+    assert!(!first.from_cache);
+    assert_eq!(client.fetch_url(&url).unwrap().text(), "old-v1");
+    assert_eq!(live.count(), 1);
+
+    // 2. Reload gets `Vary: *` -> uncacheable; must discard previous variant in RAM & disk!
+    let mut reload = HttpRequest::get(url.clone());
+    reload.cache_mode = CacheMode::Reload;
+    let second = client.send(reload).unwrap();
+    assert_eq!(second.text(), "uncacheable-v2");
+    assert!(!second.from_cache);
+    assert_eq!(live.count(), 2);
+
+    // 3. Verify disk copy is ALSO gone after reopening from disk (before populating v3).
+    let reopened = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    let mut only_disk = HttpRequest::get(url.clone());
+    only_disk.cache_mode = CacheMode::OnlyIfCached;
+    only_disk.same_origin_only = true;
+    assert!(
+        reopened.send(only_disk).is_err(),
+        "disk cache must not retain superseded variant after Vary: * reload"
+    );
+
+    // 4. Subsequent normal request on original client must NOT serve stale `old-v1`!
+    let third = client.fetch_url(&url).unwrap();
+    assert_eq!(third.text(), "fresh-v3");
+    assert!(!third.from_cache);
+    assert_eq!(live.count(), 3);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_invalidate_and_save_never_leaves_dangling_disk_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-concurrent-inv-save-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let live = Live::new(|_| {
+        raw_response(
+            "200 OK",
+            "Cache-Control: public, max-age=300\r\nContent-Type: text/plain\r\n",
+            b"payload-data-for-race-test",
+        )
+    });
+    let cache = HttpCache::new_persistent(dir.clone());
+    let client = HttpClient {
+        cache: cache.clone(),
+        ..Default::default()
+    };
+    let url_str = format!("{}/item", live.base);
+    let url = Url::parse(&url_str).unwrap();
+    let resp = client.fetch_url(&url).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut threads = Vec::new();
+    for tid in 0..4 {
+        let c = cache.clone();
+        let b = Arc::clone(&barrier);
+        let r = resp.clone();
+        let u = url_str.clone();
+        threads.push(thread::spawn(move || {
+            b.wait();
+            for i in 0..60 {
+                if (tid + i) % 2 == 0 {
+                    c.store(&u, &r);
+                } else {
+                    c.invalidate(&u);
+                }
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+
+    // Finalize with a known live store and verify disk state matches index on reopen!
+    cache.store(&url_str, &resp);
+    let reopened = HttpCache::new_persistent(dir.clone());
+    match reopened.lookup(&url_str) {
+        ferrum_net::cache::CacheLookup::Fresh(r) => assert_eq!(r.body, resp.body),
+        _ => panic!("expected Fresh disk hit after concurrent invalidate/save"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

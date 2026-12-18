@@ -919,12 +919,6 @@ impl CacheInner {
     }
 }
 
-fn remove_files(paths: Vec<PathBuf>) {
-    for path in paths {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// One counter per SourceBuffer. A dropped tab releases its share of
 /// the live total. No media data or resource identifiers are kept here.
 pub struct SegmentCounter {
@@ -948,7 +942,31 @@ impl Drop for SegmentCounter {
         self.update(0, 0);
     }
 }
+
 impl HttpCache {
+    /// Deletes detached disk files while serialized per-key with `save()`'s
+    /// publication stripe. Re-checks under `inner` whether a newer writer has
+    /// already published a live record at the same pathname so a delayed
+    /// deletion can never unlink a newer replacement.
+    fn remove_detached(&self, paths: Vec<PathBuf>) {
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let _stripe = self.publish[publish_stripe(name)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_live = self
+                .inner
+                .lock()
+                .ok()
+                .is_some_and(|g| g.disk.as_ref().is_some_and(|d| d.has_file(name)));
+            if !still_live {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
     pub fn track_segments(&self) -> SegmentCounter {
         SegmentCounter {
             cache: self.clone(),
@@ -1068,7 +1086,7 @@ impl HttpCache {
             .lock()
             .map(|mut g| g.invalidate_url(url, None))
             .unwrap_or_default();
-        remove_files(paths);
+        self.remove_detached(paths);
     }
     fn invalidate_key(&self, key: &Key) {
         let paths = self
@@ -1076,7 +1094,7 @@ impl HttpCache {
             .lock()
             .map(|mut g| g.invalidate_url(&key.url, Some(&key.partition)))
             .unwrap_or_default();
-        remove_files(paths);
+        self.remove_detached(paths);
     }
     fn discard_key(&self, key: &Key) {
         let path = self.inner.lock().ok().and_then(|mut g| {
@@ -1088,7 +1106,7 @@ impl HttpCache {
             g.discard_variant(&variant)
         });
         if let Some(p) = path {
-            let _ = std::fs::remove_file(p);
+            self.remove_detached(vec![p]);
         }
     }
     fn invalidate_partition(&self, url: &str, partition: &str) {
@@ -1098,7 +1116,7 @@ impl HttpCache {
             .lock()
             .map(|mut g| g.invalidate_url(url, Some(partition)))
             .unwrap_or_default();
-        remove_files(paths);
+        self.remove_detached(paths);
     }
     fn record_hit(&self, range: bool) {
         if let Ok(mut g) = self.inner.lock() {
@@ -1213,7 +1231,7 @@ impl HttpCache {
                 }
                 if !cleanup.is_empty() {
                     drop(g);
-                    remove_files(cleanup);
+                    self.remove_detached(cleanup);
                     let Ok(locked) = self.inner.lock() else {
                         return CacheLookup::Miss;
                     };
@@ -1312,8 +1330,45 @@ impl HttpCache {
                     true,
                 )
             } else {
-                g.forget(&variant_name);
-                Vec::new()
+                // Replacement is uncacheable (e.g. `Vary: *`, non-cacheable status,
+                // or `Set-Cookie`): discard the previously selected variant for this
+                // request so a superseded representation cannot continue serving hits.
+                let mut paths = Vec::new();
+                let prev_variant = g
+                    .vary_map
+                    .get(&key.name)
+                    .map(|v| key.variant_name(&v.fields))
+                    .unwrap_or_else(|| key.name.clone());
+                if let Some(p) = g.discard_variant(&prev_variant) {
+                    paths.push(p);
+                }
+                if variant_name != prev_variant
+                    && let Some(p) = g.discard_variant(&variant_name)
+                {
+                    paths.push(p);
+                }
+                if !key.slot_prefix.starts_with('r') && varies(&resp.headers, "*") {
+                    let old_ram = g
+                        .entries
+                        .keys()
+                        .filter(|k| k.starts_with(&key.slot_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for old in old_ram {
+                        g.forget(&old);
+                    }
+                    g.vary_map.remove(&key.name);
+                    if let Some(disk) = &mut g.disk {
+                        paths.extend(disk.forget_slot_except(&key.slot_prefix, ""));
+                    }
+                } else if !g.entries.keys().any(|k| k.starts_with(&key.slot_prefix))
+                    && g.disk
+                        .as_ref()
+                        .is_none_or(|d| d.slot_count(&key.slot_prefix) == 0)
+                {
+                    g.vary_map.remove(&key.name);
+                }
+                paths
             };
             if let Some(disk) = &mut g.disk {
                 if let Some(rec) = record {
@@ -1331,7 +1386,7 @@ impl HttpCache {
         };
 
         // Release `self.inner` Mutex BEFORE all synchronous disk I/O!
-        remove_files(std::mem::take(&mut stale_paths));
+        self.remove_detached(std::mem::take(&mut stale_paths));
         if let Some((ticket, rec)) = write_plan {
             let record_len = rec.len();
             let tmp = match ticket.write_temp(&rec) {
@@ -1347,7 +1402,7 @@ impl HttpCache {
                                 .map(|d| d.finish_write(ticket, record_len, false, false))
                         })
                         .unwrap_or_default();
-                    remove_files(cleanup);
+                    self.remove_detached(cleanup);
                     return stored;
                 }
             };
@@ -1385,7 +1440,7 @@ impl HttpCache {
                 })
                 .unwrap_or_default();
             drop(_stripe_guard);
-            remove_files(cleanup);
+            self.remove_detached(cleanup);
         }
         stored
     }

@@ -43,8 +43,13 @@ fn handshake(
     {
         return Err("WebSocket blocked by connect-src".into());
     }
+    let partition = worker
+        .client
+        .cookies
+        .for_top_level(&request.origin)
+        .partition_key(&target);
     let tcp = worker.tcp(&target)?;
-    let stream = Stream::connect(&target, tcp)?;
+    let stream = Stream::connect_partitioned(&target, tcp, &partition)?;
     worker.check()?;
     let mut nonce = [0; 16];
     secure_random(&mut nonce).map_err(|e| e.to_string())?;

@@ -192,10 +192,11 @@ fn receive(
             &worker.client
         };
         let start = Instant::now();
+        let partition = worker.client.cookies.for_request(&req).partition_key(&url);
         let Ok(tcp) = worker.tcp(&url) else {
             return Ok(Outcome::Retry);
         };
-        let stream = Stream::connect(&url, tcp)?;
+        let stream = Stream::connect_partitioned(&url, tcp, &partition)?;
         worker.check()?;
         let Ok((head, reader)) = client.send_h1_head(stream, &req, HttpVersion::Http11, false)
         else {

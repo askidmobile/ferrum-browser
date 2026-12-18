@@ -140,15 +140,17 @@ impl Query {
             Err(err) if cacheable_negative(err) => negative_ttl,
             Err(_) => Duration::ZERO,
         };
-        if !ttl.is_zero() {
-            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
-            guard.put(key.to_owned(), answer.clone(), ttl, Instant::now());
-        }
-        // Remove in-flight entry before waking waiters.
+        // Validate ownership and publish to the TTL cache while still holding
+        // `active` so a timed-out or invalidated lookup can never overwrite a
+        // newer resolution for the same key.
         {
             let mut table = active.lock().unwrap_or_else(|p| p.into_inner());
             if table.get(key).is_some_and(|q| q.ptr_eq(subscribers)) {
                 table.remove(key);
+                if !ttl.is_zero() && subscribers.strong_count() > 0 {
+                    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.put(key.to_owned(), answer.clone(), ttl, Instant::now());
+                }
             }
         }
         if let Some(query) = subscribers.upgrade() {
@@ -235,6 +237,8 @@ impl crate::HttpClient {
 
 impl Resolver {
     pub(crate) fn invalidate(&self, key: &str) {
+        let mut table = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        table.remove(key);
         self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -303,6 +307,14 @@ impl Resolver {
         if let Some(query) = table.get(key).and_then(Weak::upgrade) {
             drop(table);
             return query.wait(start, timeout, cancelled);
+        }
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key, Instant::now())
+        {
+            return cached;
         }
         let query = Arc::new(Query::default());
         let subscribers = Arc::downgrade(&query);
@@ -558,5 +570,56 @@ mod tests {
         }
         release.send(()).unwrap();
         assert_eq!(first.join().unwrap(), answer(443));
+    }
+
+    #[test]
+    fn timed_out_lookup_cannot_overwrite_newer_cached_resolution() {
+        let mut resolver = Resolver::default();
+        resolver.positive_ttl = Duration::from_secs(60);
+        resolver.negative_ttl = Duration::from_secs(30);
+
+        let (release_old, gate_old) = mpsc::channel();
+        let (started_old_tx, started_old_rx) = mpsc::channel();
+        // 1. Start slow lookup #1 that times out while still blocked in OS call.
+        let r1 = resolver.clone();
+        let err = r1.query(
+            "superseded.test:443",
+            Duration::from_millis(20),
+            || false,
+            move || {
+                let _ = started_old_tx.send(());
+                let _ = gate_old.recv_timeout(WAIT);
+                answer(1111)
+            },
+        );
+        assert!(err.unwrap_err().contains("timed out"));
+        started_old_rx.recv_timeout(WAIT).unwrap();
+
+        // 2. Start lookup #2 for the same key and let it complete and populate cache.
+        assert_eq!(
+            resolver.query("superseded.test:443", WAIT, || false, || answer(2222)),
+            answer(2222)
+        );
+
+        // 3. Release slow lookup #1 and wait briefly for its worker to finish.
+        release_old.send(()).unwrap();
+        thread::sleep(Duration::from_millis(40));
+
+        // 4. Cache must still hold lookup #2's newer address (2222), NOT 1111!
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        assert_eq!(
+            resolver.query(
+                "superseded.test:443",
+                WAIT,
+                || false,
+                move || {
+                    h.fetch_add(1, Ordering::Relaxed);
+                    answer(3333)
+                },
+            ),
+            answer(2222)
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
     }
 }

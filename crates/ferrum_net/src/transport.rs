@@ -126,10 +126,6 @@ fn accept_language_defaults_propagates_overrides_and_validates() {
 }
 
 impl Stream {
-    pub fn connect(url: &Url, tcp: TcpStream) -> Result<Self, String> {
-        Self::connect_partitioned(url, tcp, "")
-    }
-
     pub fn connect_partitioned(url: &Url, tcp: TcpStream, partition: &str) -> Result<Self, String> {
         if url.is_https() {
             TlsStream::connect_partitioned(url.host.trim_matches(['[', ']']), tcp, partition)

@@ -953,6 +953,109 @@ fn low_max_concurrent_streams_opens_additional_pooled_connections() {
 }
 
 #[test]
+fn extra_connection_refusal_falls_back_to_healthy_h2_session() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const PEER_CAP: u32 = 2;
+    const BURST: usize = 6;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let done = Arc::new(AtomicUsize::new(0));
+    let done_s = Arc::clone(&done);
+
+    // Server accepts ONLY ONE TCP connection, then drops the listener so any
+    // attempt to open an extra pooled connection fails with connection refused!
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        drop(listener);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut preface = [0; 24];
+        s.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        let mut settings = Vec::new();
+        settings.extend_from_slice(&3u16.to_be_bytes());
+        settings.extend_from_slice(&PEER_CAP.to_be_bytes());
+        write_frame(&mut s, 4, 0, 0, &settings);
+
+        let mut inflight: Vec<u32> = Vec::new();
+        while done_s.load(Ordering::Acquire) < 1 + BURST {
+            let mut h = [0; 9];
+            if s.read_exact(&mut h).is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+            let mut payload = vec![0; len];
+            if s.read_exact(&mut payload).is_err() {
+                break;
+            }
+            let kind = h[3];
+            let flags = h[4];
+            let stream = u32::from_be_bytes(h[5..9].try_into().unwrap()) & 0x7fff_ffff;
+            match kind {
+                4 if flags & 1 == 0 => {
+                    write_frame(&mut s, 4, 1, 0, &[]);
+                }
+                1 if stream > 0 => {
+                    if done_s.load(Ordering::Acquire) == 0 {
+                        write_frame(&mut s, 1, 4, stream, &[0x88]);
+                        write_frame(&mut s, 0, 1, stream, b"warm");
+                        done_s.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        inflight.push(stream);
+                        if inflight.len() >= PEER_CAP as usize
+                            || done_s.load(Ordering::Acquire) + inflight.len() >= 1 + BURST
+                        {
+                            thread::sleep(Duration::from_millis(25));
+                            for sid in inflight.drain(..) {
+                                write_frame(&mut s, 1, 4, sid, &[0x88]);
+                                write_frame(&mut s, 0, 1, sid, b"ok");
+                                done_s.fetch_add(1, Ordering::AcqRel);
+                            }
+                        }
+                    }
+                }
+                6 if flags & 1 == 0 => {
+                    write_frame(&mut s, 6, 1, 0, &payload);
+                }
+                _ => {}
+            }
+        }
+        finish_server_socket(s);
+    });
+
+    let http = client();
+    // 1. Warm conn #1 so peer_max_streams = 2 is learned.
+    let warm = Url::parse(&format!("{base}/warm")).unwrap();
+    assert_eq!(http.fetch_url(&warm).unwrap().status, 200);
+
+    // 2. Fire 6 concurrent requests: expansion fails (listener closed), so ALL
+    //    requests must fall back cleanly to the healthy existing session!
+    let barrier = Arc::new(Barrier::new(BURST));
+    let handles: Vec<_> = (0..BURST)
+        .map(|i| {
+            let c = http.clone();
+            let b = Arc::clone(&barrier);
+            let u = Url::parse(&format!("{base}/item/{i}")).unwrap();
+            thread::spawn(move || {
+                b.wait();
+                c.fetch_url(&u)
+            })
+        })
+        .collect();
+    for h in handles {
+        let resp = h
+            .join()
+            .unwrap()
+            .expect("extra conn refusal must fall back to existing session");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+    }
+    peer.join().unwrap();
+}
+
+#[test]
 #[ignore = "Live benchmark against market.yandex.ru / avatars.mds.yandex.net"]
 fn bench_live_avatars_h2_and_disk_cache() {
     use ferrum_net::{HttpCache, ResourceKind, ResourcePolicy};

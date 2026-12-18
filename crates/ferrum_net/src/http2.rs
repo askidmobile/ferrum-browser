@@ -23,14 +23,21 @@ use std::{
 const MAX_POOLED: usize = 36;
 const MAX_CONNS_PER_ORIGIN: usize = 3;
 const LOW_STREAMS_THRESHOLD: usize = 16;
+const EXPAND_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_WAITING: usize = 64;
 const MAX_ACTIVE: usize = 32;
 pub(super) const PEER_STREAMS_UNKNOWN: usize = usize::MAX;
 pub(super) const PEER_STREAMS_UNLIMITED: usize = usize::MAX - 1;
 
+#[derive(Default)]
+struct OriginSessions {
+    handles: Vec<Handle>,
+    expand_after: Option<Instant>,
+}
+
 #[derive(Default, Clone)]
 pub struct Http2Pool {
-    sessions: Arc<Mutex<HashMap<String, Vec<Handle>>>>,
+    sessions: Arc<Mutex<HashMap<String, OriginSessions>>>,
     connecting: Flights,
 }
 
@@ -114,11 +121,11 @@ pub(crate) fn fields(client: &HttpClient, req: &HttpRequest) -> Result<Fields, S
 impl Http2Pool {
     fn lookup(&self, key: &str) -> Result<Lookup, String> {
         let mut pool = self.sessions.lock().map_err(|_| "HTTP/2 pool closed")?;
-        let Some(handles) = pool.get_mut(key) else {
+        let Some(entry) = pool.get_mut(key) else {
             return Ok(Lookup::OpenFirst);
         };
-        handles.retain(|h| h.open.load(Ordering::Acquire));
-        if handles.is_empty() {
+        entry.handles.retain(|h| h.open.load(Ordering::Acquire));
+        if entry.handles.is_empty() {
             pool.remove(key);
             return Ok(Lookup::OpenFirst);
         }
@@ -126,7 +133,7 @@ impl Http2Pool {
         let mut best_load = usize::MAX;
         let mut best_cap = MAX_ACTIVE;
         let mut low_peer = false;
-        for (i, h) in handles.iter().enumerate() {
+        for (i, h) in entry.handles.iter().enumerate() {
             let load = h.in_flight.load(Ordering::Acquire);
             let peer_max = h.peer_max_streams.load(Ordering::Acquire);
             let cap = if peer_max >= MAX_ACTIVE {
@@ -143,15 +150,45 @@ impl Http2Pool {
                 best_cap = cap;
             }
         }
+        let now = Instant::now();
+        let can_expand = entry.expand_after.is_none_or(|until| now >= until);
         // When a peer advertises a low SETTINGS_MAX_CONCURRENT_STREAMS (e.g. <= 16)
         // and all active H2 connections for this origin are saturated, open an
         // additional pooled connection (up to MAX_CONNS_PER_ORIGIN) so image/asset
         // bursts do not serialize into tiny waves.
-        if best_load >= best_cap && low_peer && handles.len() < MAX_CONNS_PER_ORIGIN {
-            return Ok(Lookup::OpenExtra(handles.len()));
+        if best_load >= best_cap
+            && low_peer
+            && can_expand
+            && entry.handles.len() < MAX_CONNS_PER_ORIGIN
+        {
+            return Ok(Lookup::OpenExtra(entry.handles.len()));
         }
-        handles[best_idx].used = Instant::now();
-        Ok(Lookup::Ready(Lease::acquire(handles[best_idx].clone())))
+        entry.handles[best_idx].used = now;
+        Ok(Lookup::Ready(Lease::acquire(entry.handles[best_idx].clone())))
+    }
+
+    /// Fallback to an existing healthy session when optional pool expansion
+    /// fails (e.g. peer enforces a per-client connection cap), and apply a
+    /// short cooldown before attempting expansion again.
+    fn fallback_lease(&self, key: &str) -> Result<Option<Lease>, String> {
+        let mut pool = self.sessions.lock().map_err(|_| "HTTP/2 pool closed")?;
+        let Some(entry) = pool.get_mut(key) else {
+            return Ok(None);
+        };
+        entry.handles.retain(|h| h.open.load(Ordering::Acquire));
+        if entry.handles.is_empty() {
+            pool.remove(key);
+            return Ok(None);
+        }
+        let now = Instant::now();
+        entry.expand_after = Some(now + EXPAND_BACKOFF);
+        let best = entry
+            .handles
+            .iter_mut()
+            .min_by_key(|h| h.in_flight.load(Ordering::Acquire))
+            .unwrap();
+        best.used = now;
+        Ok(Some(Lease::acquire(best.clone())))
     }
 
     fn install(
@@ -162,36 +199,39 @@ impl Http2Pool {
         timeout: Duration,
     ) -> Result<Lease, String> {
         let mut pool = self.sessions.lock().map_err(|_| "HTTP/2 pool closed")?;
-        pool.retain(|_, list| {
-            list.retain(|h| h.open.load(Ordering::Acquire));
-            !list.is_empty()
+        pool.retain(|_, entry| {
+            entry.handles.retain(|h| h.open.load(Ordering::Acquire));
+            !entry.handles.is_empty()
         });
         // A slow handshake may have outlived the bounded wait below.
-        if let Some(list) = pool.get_mut(key)
-            && (list.len() > expected_slot || list.len() >= MAX_CONNS_PER_ORIGIN)
+        if let Some(entry) = pool.get_mut(key)
+            && (entry.handles.len() > expected_slot || entry.handles.len() >= MAX_CONNS_PER_ORIGIN)
         {
-            let best = list
+            let best = entry
+                .handles
                 .iter_mut()
                 .min_by_key(|h| h.in_flight.load(Ordering::Acquire))
                 .unwrap();
             best.used = Instant::now();
             return Ok(Lease::acquire(best.clone()));
         }
-        let total: usize = pool.values().map(Vec::len).sum();
+        let total: usize = pool.values().map(|e| e.handles.len()).sum();
         if total >= MAX_POOLED {
             let victim = pool
                 .iter()
-                .flat_map(|(k, list)| {
-                    list.iter()
+                .flat_map(|(k, entry)| {
+                    entry
+                        .handles
+                        .iter()
                         .enumerate()
                         .map(move |(idx, h)| (k.clone(), idx, h.used))
                 })
                 .min_by_key(|(_, _, used)| *used);
             if let Some((old_key, old_idx, _)) = victim
-                && let Some(list) = pool.get_mut(&old_key)
+                && let Some(entry) = pool.get_mut(&old_key)
             {
-                list.swap_remove(old_idx);
-                if list.is_empty() {
+                entry.handles.swap_remove(old_idx);
+                if entry.handles.is_empty() {
                     pool.remove(&old_key);
                 }
             }
@@ -215,7 +255,9 @@ impl Http2Pool {
             .spawn(move || session::drive(stream, rx, waiter, open, peer_max_streams, timeout))
             .map_err(|e| e.to_string())?;
         let lease = Lease::acquire(handle.clone());
-        pool.entry(key.to_owned()).or_default().push(handle);
+        let entry = pool.entry(key.to_owned()).or_default();
+        entry.expand_after = None;
+        entry.handles.push(handle);
         Ok(lease)
     }
 
@@ -268,14 +310,39 @@ impl Http2Pool {
                     match self.lookup(&key)? {
                         Lookup::Ready(l) => l,
                         Lookup::OpenExtra(new_slot) if new_slot == slot && opening.is_some() => {
-                            let stream = client.open_stream(req, true)?;
-                            if let Stream::Secure(tls) = &stream
-                                && tls.negotiated_protocol() != b"h2"
-                            {
-                                return Ok(Negotiated::Http1(stream));
+                            match client.open_stream(req, true) {
+                                Ok(stream) => {
+                                    if let Stream::Secure(tls) = &stream
+                                        && tls.negotiated_protocol() != b"h2"
+                                    {
+                                        return Ok(Negotiated::Http1(stream));
+                                    }
+                                    retry = false;
+                                    match self.install(&key, new_slot, stream, client.read_timeout) {
+                                        Ok(lease) => lease,
+                                        Err(err) => {
+                                            if client.request_cancelled(req) {
+                                                return Err("Request cancelled".into());
+                                            }
+                                            if let Some(existing) = self.fallback_lease(&key)? {
+                                                existing
+                                            } else {
+                                                return Err(err);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    if client.request_cancelled(req) {
+                                        return Err("Request cancelled".into());
+                                    }
+                                    if let Some(existing) = self.fallback_lease(&key)? {
+                                        existing
+                                    } else {
+                                        return Err(err);
+                                    }
+                                }
                             }
-                            retry = false;
-                            self.install(&key, new_slot, stream, client.read_timeout)?
                         }
                         Lookup::OpenFirst | Lookup::OpenExtra(_) => continue,
                     }

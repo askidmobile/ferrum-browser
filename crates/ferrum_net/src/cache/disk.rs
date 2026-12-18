@@ -334,6 +334,10 @@ impl Disk {
         paths
     }
 
+    pub fn has_file(&self, name: &str) -> bool {
+        self.files.contains_key(name)
+    }
+
     pub fn current(&self, ticket: &ReadTicket) -> bool {
         self.files
             .get(&ticket.name)
