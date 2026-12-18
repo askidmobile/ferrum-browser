@@ -117,6 +117,7 @@ struct State {
     audio_wake: WakeSignal,
     on_frame: Mutex<Option<FrameWaker>>,
     gpu_nv12_mode: AtomicBool,
+    origin_tainted: Arc<AtomicBool>,
     frame_serial: AtomicU64,
 }
 impl State {
@@ -200,6 +201,7 @@ impl Player {
             audio_wake,
             on_frame: Mutex::new(None),
             gpu_nv12_mode: AtomicBool::new(false),
+            origin_tainted: Arc::new(AtomicBool::new(false)),
             frame_serial: AtomicU64::new(0),
         });
         let handle = state.clone();
@@ -218,6 +220,7 @@ impl Player {
                             if handle.cancel.check().is_err() { "cancelled" } else { "error" }));
                     }
                     let mut s = handle.lock();
+                    s.status.origin_tainted |= handle.origin_tainted.load(Ordering::Acquire);
                     s.status.failed = Some(error);
                     s.status.running = false;
                     s.status.seeking = false;
@@ -1407,10 +1410,11 @@ fn run(source: Source, state: &State, video_waiter: Waiter, audio_waiter: Waiter
         Source::Memory(data) => SourceHandle::Memory(data),
         Source::Network(pair) => {
             let (client, req) = *pair;
-            SourceHandle::Network(Arc::new(Mutex::new(Remote::open(
+            SourceHandle::Network(Arc::new(Mutex::new(Remote::open_tracked(
                 client,
                 req,
                 state.cancel.clone(),
+                state.origin_tainted.clone(),
             )?)))
         }
         Source::Segmented(f) => {

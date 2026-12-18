@@ -528,7 +528,7 @@ impl JsRuntime {
                 !slot.configurable && (!freeze || slot.accessor || !slot.writable)
             })
     }
-    pub(super) fn lock_properties(&mut self, args: &[JsVal], freeze: bool) -> Result<JsVal, JsVal> {
+    pub(crate) fn lock_properties(&mut self, args: &[JsVal], freeze: bool) -> Result<JsVal, JsVal> {
         let value = args.first().cloned().unwrap_or(JsVal::Undefined);
         if let JsVal::Object(o) = value {
             if matches!(

@@ -54,6 +54,7 @@ enum Node {
     FileSystem(crate::indexed::files::Locator),
     WasmMemory(usize, u32),
     WasmModule(usize),
+    CryptoKey(crate::webcrypto::SerializedCryptoKey),
 }
 impl Value {
     fn decode(&self, ids: &[ObjId]) -> JsVal {
@@ -297,6 +298,10 @@ impl Encoder {
                 self.modules.push(Arc::new((*module).clone()));
                 Node::WasmModule(idx)
             }
+            ObjectKind::CryptoKey { data, .. } => {
+                self.account(rt, data.byte_size() + 64)?;
+                Node::CryptoKey(crate::webcrypto::SerializedCryptoKey::from_key(&data))
+            }
             ObjectKind::Boxed(
                 v @ (JsVal::Str(_) | JsVal::Number(_) | JsVal::Bool(_) | JsVal::BigInt(_)),
             ) => Node::Boxed(self.value(rt, &v)?),
@@ -335,10 +340,11 @@ impl Snapshot {
     }
     pub(crate) fn allowed(&self, rt: &JsRuntime) -> bool {
         (self.shared.is_empty() || rt.workers.isolated)
-            && self
-                .objects
-                .iter()
-                .all(|n| !matches!(n, Node::FileSystem(f) if !f.allowed(rt)))
+            && self.objects.iter().all(|n| match n {
+                Node::FileSystem(f) => f.allowed(rt),
+                Node::CryptoKey(_) => rt.dom_interfaces.contains_key("CryptoKey"),
+                _ => true,
+            })
     }
     pub fn restore(&self, rt: &mut JsRuntime) -> JsVal {
         if !self.allowed(rt) {
@@ -444,6 +450,12 @@ impl Snapshot {
                     rt.dom_interfaces.get("%WebAssembly.Module.prototype%").copied(),
                     ObjectKind::WasmModule(Rc::new((*self.modules[*idx]).clone())),
                 ),
+                Node::CryptoKey(raw) => {
+                    let Some(key) = raw.to_key() else {
+                        return JsVal::Undefined;
+                    };
+                    crate::webcrypto::alloc_crypto_key(rt, key)
+                }
             };
             ids.push(id);
         }

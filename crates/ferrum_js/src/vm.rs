@@ -240,6 +240,7 @@ pub struct JsRuntime {
     pub(crate) realtime: crate::realtime::State,
     pub(crate) fullscreen: crate::fullscreen::State,
     pub(crate) media: crate::media::State,
+    pub(crate) crypto_jobs: crate::webcrypto::CryptoJobs,
     pub(crate) custom: crate::components::Registry,
     pub(crate) queries:crate::media_query::Queries,
     pub(crate) animations: crate::animations::State,
@@ -573,6 +574,7 @@ impl JsRuntime {
             realtime: Default::default(),
             fullscreen: Default::default(),
             media: Default::default(),
+            crypto_jobs: Default::default(),
             custom: Default::default(),
             queries:Default::default(),
             animations: Default::default(),
@@ -1233,6 +1235,7 @@ impl JsRuntime {
         self.indexed.trace(self,|id|mark_obj(id,&mut obj_marked,&mut obj_work));
         self.channels.trace(self, |id| mark_obj(id, &mut obj_marked, &mut obj_work));
         self.realtime.trace(self, |id| mark_obj(id, &mut obj_marked, &mut obj_work));
+        self.crypto_jobs.trace(|id| mark_obj(id, &mut obj_marked, &mut obj_work));
         for id in self.events.roots().chain(self.trusted.roots()) {
             mark_obj(id, &mut obj_marked, &mut obj_work);
         }
@@ -1434,7 +1437,11 @@ impl JsRuntime {
                             }
                         }
                     }
-                    ObjectKind::MessagePort(Some(id)) | ObjectKind::KeyIter { source: Some(id), .. } => mark_obj(*id, &mut obj_marked, &mut obj_work),
+                    ObjectKind::MessagePort(Some(id)) | ObjectKind::KeyIter { source: Some(id), .. } | ObjectKind::Crypto(Some(id)) => mark_obj(*id, &mut obj_marked, &mut obj_work),
+                    ObjectKind::CryptoKey { algorithm, usages, .. } => {
+                        mark_obj(*algorithm, &mut obj_marked, &mut obj_work);
+                        mark_obj(*usages, &mut obj_marked, &mut obj_work);
+                    }
                     ObjectKind::Animation(a) => {
                         for id in a.roots(){ mark_obj(id,&mut obj_marked,&mut obj_work); }
                     }
@@ -1946,6 +1953,9 @@ impl JsRuntime {
                 ObjectKind::Body(body) => format!("[object {}]", body.name()),
                 ObjectKind::Blob(blob) => format!("[object {}]", blob.kind()),
                 ObjectKind::Pairs(p) => format!("[object {}]", p.kind.name()),
+                ObjectKind::Crypto(_) => "[object Crypto]".into(),
+                ObjectKind::SubtleCrypto => "[object SubtleCrypto]".into(),
+                ObjectKind::CryptoKey { .. } => "[object CryptoKey]".into(),
                 ObjectKind::DomNode(nid) if self.doc.as_element(*nid)
                     .is_some_and(|e| matches!(e.tag_name.as_str(), "a" | "area")) => {
                     self.doc.get_attribute(*nid, "href").map(|href|
@@ -2395,6 +2405,7 @@ impl JsRuntime {
         dispatch!(crate::indexed::tick(self));
         dispatch!(crate::realtime::tick(self));
         dispatch!(crate::media::tick(self));
+        dispatch!(crate::webcrypto::tick(self));
         dispatch!(self.run_timers(now, frame_deadline));
         if self.page_visible {
             dispatch!(crate::animations::tick(self, self.now_ms()));
@@ -2441,7 +2452,7 @@ impl JsRuntime {
     }
 
     pub fn has_active_animations(&self) -> bool {
-        !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
+        !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || self.crypto_jobs.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
             || self.timeline.busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
     }
 
@@ -7477,6 +7488,9 @@ impl JsRuntime {
                     ObjectKind::Pairs(p) => p.kind.name(),
                     ObjectKind::TextEncoder => "TextEncoder",
                     ObjectKind::TextDecoder(_) => "TextDecoder",
+                    ObjectKind::Crypto(_) => "Crypto",
+                    ObjectKind::SubtleCrypto => "SubtleCrypto",
+                    ObjectKind::CryptoKey { .. } => "CryptoKey",
                     ObjectKind::NodeCollection(c) if c.is_all() => "HTMLAllCollection",
                     ObjectKind::DomClassList(_) => "DOMTokenList",
                     ObjectKind::Dataset(_) => "DOMStringMap",

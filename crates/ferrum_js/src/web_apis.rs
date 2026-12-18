@@ -1491,69 +1491,7 @@ fn install_intl_and_crypto(rt: &mut JsRuntime) {
     crate::intl::install(rt,intl);
     rt.set_global("Intl", JsVal::Object(intl));
 
-    // `crypto.getRandomValues(typedArray)`
-    let crypto = rt.alloc_plain_obj();
-    rt.set_native_method(crypto, "getRandomValues", |rt, _, args| {
-        let Some(target) = args.first().cloned() else {
-            return Err(rt.throw_str("TypeError: crypto.getRandomValues requires a TypedArray"));
-        };
-        if let JsVal::Object(oid) = &target
-            && let Some((kind,buffer,byte_offset,length))=rt.typed_info(*oid)
-        {
-            if matches!(kind, TypedKind::Float16 | TypedKind::Float32 | TypedKind::Float64) {
-                return Err(throw_dom_exception(rt, 17, "TypeMismatchError"));
-            }
-            let len = length.saturating_mul(kind.bytes_per_element());
-            if len > 65_536 {
-                return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
-            }
-            rt.require_mutable(&buffer)?;
-            let mut bytes=vec![0;len];
-            ferrum_platform::secure_random(&mut bytes)
-                .map_err(|_| throw_dom_exception(rt, 0, "OperationError"))?;
-            buffer.write(byte_offset,&bytes);
-        } else {
-            return Err(throw_dom_exception(rt, 17, "TypeMismatchError"));
-        }
-        Ok(target)
-    });
-    rt.set_native_method(crypto, "randomUUID", |rt, _, _| {
-        let mut b = [0u8; 16];
-        ferrum_platform::secure_random(&mut b)
-            .map_err(|_| throw_dom_exception(rt, 0, "OperationError"))?;
-        b[6] = (b[6] & 0x0f) | 0x40;
-        b[8] = (b[8] & 0x3f) | 0x80;
-        Ok(JsVal::str(format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-        )))
-    });
-    if rt.base_url.is_https() || rt.base_url.is_loopback() || rt.base_url.scheme=="file" {
-        let subtle=rt.alloc_plain_obj();
-        rt.set_native_method(subtle,"digest",|rt,_,args|{
-            let result=(||{
-                let Some(algorithm)=args.first() else{return Err(rt.throw_str("TypeError: algorithm required"));};
-                let name=if matches!(algorithm,JsVal::Object(_)){
-                    let prop=rt.get_prop(algorithm,"name")?;
-                    rt.val_to_string(&prop)
-                }else{rt.val_to_string(algorithm)};
-                let sha=match name.to_ascii_uppercase().as_str(){
-                    "SHA-256"=>ferrum_net::Sha2::Sha256,
-                    "SHA-384"=>ferrum_net::Sha2::Sha384,
-                    "SHA-512"=>ferrum_net::Sha2::Sha512,
-                    _=>return Err(throw_dom_exception(rt,9,"NotSupportedError")),
-                };
-                let Some(bytes)=args.get(1).and_then(|v|rt.extract_buffer_source(v))else{
-                    return Err(rt.throw_str("TypeError: digest requires a BufferSource"));
-                };
-                Ok(crate::blob::buffer(rt,sha.hash(&bytes)))
-            })();
-            crate::blob::promise(rt,result)
-        });
-        rt.set_prop_raw(crypto,"subtle",JsVal::Object(subtle));
-    }
-    rt.set_global("crypto", JsVal::Object(crypto));
+    crate::webcrypto::install(rt);
 }
 
 fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
