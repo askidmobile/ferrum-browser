@@ -321,11 +321,12 @@ pub(crate) struct ContextReply {
 }
 
 #[derive(Clone)]
-struct ActiveRangeDrag {
-    node: NodeId,
-    initial_value: String,
-    changed: bool,
-    grab_offset_frac: f32,
+pub(super) struct ActiveRangeDrag {
+    pub(super) realm: u16,
+    pub(super) node: NodeId,
+    pub(super) initial_value: String,
+    pub(super) changed: bool,
+    pub(super) grab_offset_frac: f32,
 }
 
 #[derive(Clone)]
@@ -6036,59 +6037,212 @@ impl Tab {
         self.needs_repaint = true;
     }
 
-    fn update_range_at(
+    pub(super) fn range_hit_in_realm(
+        &self,
+        realm: u16,
+        node: NodeId,
+        el: &ferrum_html::ElementData,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(f32, bool)> {
+        let layout = self.layout.as_ref()?;
+        if realm == 0 {
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            return range_hit_at_point(
+                layout,
+                node,
+                el,
+                vp_rect,
+                sx,
+                sy,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            );
+        }
+        let js = self.js.as_ref()?;
+        frames::mirror_range_hit_parts(
+            js,
+            layout,
+            &self.frames,
+            &self.elem_scroll_x,
+            &self.elem_scroll_y,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            realm,
+            node,
+            el,
+            vp_rect,
+            sx,
+            sy,
+        )
+    }
+
+    pub(super) fn finish_range_drag_change(&mut self, drag: ActiveRangeDrag) {
+        let Some(js) = &mut self.js else { return };
+        if drag.realm == 0 {
+            let final_changed = drag.changed
+                || js
+                    .doc
+                    .as_element(drag.node)
+                    .is_some_and(|e| e.range_value_string() != drag.initial_value);
+            if final_changed {
+                dispatch_dom_event(
+                    js,
+                    Some(drag.node),
+                    DomEventInit {
+                        event_type: String::from("change"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                if js.dom_mutated {
+                    self.layout_deferrable = false;
+                    self.needs_style_and_layout = true;
+                }
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+            }
+        } else if js.active_realm_for_connected_node(drag.node) == Some(drag.realm) {
+            let final_changed = drag.changed
+                || js
+                    .doc
+                    .as_element(drag.node)
+                    .is_some_and(|e| e.range_value_string() != drag.initial_value);
+            if final_changed
+                && let Some(prev) = js.enter_active_realm(drag.realm)
+            {
+                dispatch_dom_event(
+                    js,
+                    Some(drag.node),
+                    DomEventInit {
+                        event_type: String::from("change"),
+                        bubbles: true,
+                        cancelable: false,
+                        ..Default::default()
+                    },
+                );
+                js.doc.mark_dirty();
+                js.leave_realm(prev);
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    pub(super) fn update_range_at(
         &mut self,
+        realm: u16,
         node: NodeId,
         vp_rect: Rect,
         sx: f32,
         sy: f32,
         grab_offset_frac: f32,
     ) -> bool {
-        let (Some(layout), Some(js)) = (&self.layout, &mut self.js) else {
+        let new_val = {
+            let (Some(layout), Some(js)) = (&self.layout, &self.js) else {
+                return false;
+            };
+            if realm != 0 && js.active_realm_for_connected_node(node) != Some(realm) {
+                return false;
+            }
+            let Some(el) = js
+                .doc
+                .as_element(node)
+                .filter(|e| e.is_range_control() && !e.disabled)
+            else {
+                return false;
+            };
+            if ferrum_js::forms::disabled(&js.doc, node) {
+                return false;
+            }
+            let hit = if realm == 0 {
+                let offsets = ScrollAxes {
+                    x: &self.elem_scroll_x,
+                    y: &self.elem_scroll_y,
+                };
+                range_hit_at_point(
+                    layout,
+                    node,
+                    el,
+                    vp_rect,
+                    sx,
+                    sy,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    Some(&offsets),
+                )
+            } else {
+                frames::mirror_range_hit_parts(
+                    js,
+                    layout,
+                    &self.frames,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    realm,
+                    node,
+                    el,
+                    vp_rect,
+                    sx,
+                    sy,
+                )
+            };
+            let Some((raw_frac, _)) = hit else {
+                return false;
+            };
+            let frac = (raw_frac + grab_offset_frac).clamp(0.0, 1.0);
+            let spec = el.range_spec();
+            let old_val = el.range_value_string();
+            let next = spec.format(spec.value_from_fraction(frac));
+            if next == old_val {
+                return false;
+            }
+            next
+        };
+        let Some(js) = &mut self.js else {
             return false;
         };
-        let Some(el) = js.doc.as_element(node).filter(|e| e.is_range_control() && !e.disabled) else {
-            return false;
-        };
-        if ferrum_js::forms::disabled(&js.doc, node) {
-            return false;
-        }
-        let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-        let Some((raw_frac, _)) = range_hit_at_point(
-            layout,
-            node,
-            el,
-            vp_rect,
-            sx,
-            sy,
-            self.scroll_x,
-            self.scroll_y,
-            self.zoom,
-            Some(&offsets),
-        ) else {
-            return false;
-        };
-        let frac = (raw_frac + grab_offset_frac).clamp(0.0, 1.0);
-        let spec = el.range_spec();
-        let old_val = el.range_value_string();
-        let new_val = spec.format(spec.value_from_fraction(frac));
-        if new_val == old_val {
-            return false;
-        }
         if let Some(el_mut) = js.doc.as_element_mut(node) {
             el_mut.assign_value(new_val);
         }
+        js.doc.mark_tree_mutated(node);
         js.dom_mutated = true;
-        dispatch_dom_event(
-            js,
-            Some(node),
-            DomEventInit {
-                event_type: String::from("input"),
-                bubbles: true,
-                cancelable: false,
-                ..Default::default()
-            },
-        );
+        if realm == 0 {
+            dispatch_dom_event(
+                js,
+                Some(node),
+                DomEventInit {
+                    event_type: String::from("input"),
+                    bubbles: true,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+        } else if let Some(prev) = js.enter_active_realm(realm) {
+            dispatch_dom_event(
+                js,
+                Some(node),
+                DomEventInit {
+                    event_type: String::from("input"),
+                    bubbles: true,
+                    cancelable: false,
+                    ..Default::default()
+                },
+            );
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+        }
         if js.focus_changed {
             js.focus_changed = false;
             let main_focused = js.focused_node_in_main_doc();
@@ -6098,7 +6252,7 @@ impl Tab {
                 self.needs_style_and_layout = true;
             }
         }
-        if js.dom_mutated {
+        if realm == 0 && js.dom_mutated {
             self.layout_deferrable = false;
             self.needs_style_and_layout = true;
         }
@@ -6256,11 +6410,15 @@ impl Tab {
         }
         let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
         let range_drag = (self.mouse_buttons_mask & 1 != 0)
-            .then(|| self.active_range.as_ref().map(|r| (r.node, r.grab_offset_frac)))
+            .then(|| {
+                self.active_range
+                    .as_ref()
+                    .map(|r| (r.realm, r.node, r.grab_offset_frac))
+            })
             .flatten();
         if !vp_rect.contains(sx, sy) {
-            if let Some((node, grab_offset)) = range_drag {
-                if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
+            if let Some((realm, node, grab_offset)) = range_drag {
+                if self.update_range_at(realm, node, vp_rect, sx, sy, grab_offset)
                     && let Some(drag) = &mut self.active_range
                 {
                     drag.changed = true;
@@ -6281,8 +6439,8 @@ impl Tab {
         let hit = self.hit_test(vp_rect, sx, sy);
         let frame = if has_capture { None } else { self.frame_at(vp_rect, sx, sy) };
         self.point(loc, hit.as_ref(), frame.map(|f| f.0), true);
-        if let Some((node, grab_offset)) = range_drag {
-            if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
+        if let Some((realm, node, grab_offset)) = range_drag {
+            if self.update_range_at(realm, node, vp_rect, sx, sy, grab_offset)
                 && let Some(drag) = &mut self.active_range
             {
                 drag.changed = true;
@@ -6441,7 +6599,7 @@ impl Tab {
                     js.focus_changed = false;
                     self.interaction.focused = js.focused_node_in_main_doc();
                 }
-                if self.mirror_mouse_down(id, vp, button, x, y, mods, fonts) {
+                if self.mirror_mouse_down(id, vp_rect, sx, sy, vp, button, x, y, mods, fonts) {
                     self.popup_open_origin = Some((sx, sy));
                 }
                 self.needs_repaint = true;
@@ -6668,9 +6826,10 @@ impl Tab {
                 });
             let (grab_offset_frac, changed) = match thumb_grab {
                 Some((offset, true)) => (offset, false),
-                _ => (0.0, self.update_range_at(range_id, vp_rect, sx, sy, 0.0)),
+                _ => (0.0, self.update_range_at(0, range_id, vp_rect, sx, sy, 0.0)),
             };
             self.active_range = Some(ActiveRangeDrag {
+                realm: 0,
                 node: range_id,
                 initial_value,
                 changed,
@@ -6856,7 +7015,12 @@ impl Tab {
             });
             if let Some((vp, x, y)) = target {
                 if self.frames.is_visual_mirror(id) {
-                    let action = self.mirror_mouse_up(id, vp, button, x, y, mods, storage, menu);
+                    let action = self.mirror_mouse_up(
+                        id, vp_rect, sx, sy, vp, button, x, y, mods, storage, menu,
+                    );
+                    if self.mouse_buttons_mask != 0 || self.active_range.is_some() {
+                        self.frames.pressed = Some(id);
+                    }
                     if let TabAction::OpenNewTab(url) = action
                         && matches!(url.scheme.as_str(), "http" | "https")
                     {
@@ -6883,6 +7047,24 @@ impl Tab {
                     return TabAction::OpenNewTab(url);
                 }
             } else if self.frames.is_visual_mirror(id) {
+                let mut finished_range = if button == MouseButton::Left {
+                    self.active_range.take()
+                } else {
+                    None
+                };
+                if let Some(mut drag) = finished_range {
+                    if self.update_range_at(
+                        drag.realm,
+                        drag.node,
+                        vp_rect,
+                        sx,
+                        sy,
+                        drag.grab_offset_frac,
+                    ) {
+                        drag.changed = true;
+                    }
+                    finished_range = Some(drag);
+                }
                 let handled = self
                     .js
                     .as_ref()
@@ -6891,21 +7073,26 @@ impl Tab {
                     .is_some_and(|(cap_realm, _)| {
                         self.mirror_captured_pointer_up(cap_realm, button, vp_rect, sx, sy, mods)
                     });
-                if handled {
-                    if self.mouse_buttons_mask != 0 {
-                        self.frames.pressed = Some(id);
+                if !handled {
+                    let bit = match button {
+                        MouseButton::Left => 1,
+                        MouseButton::Right => 2,
+                        MouseButton::Middle => 4,
+                    };
+                    self.mouse_buttons_mask &= !bit;
+                    self.frames.mirror_press = None;
+                    if let Some(js) = &mut self.js {
+                        js.set_pointer_active(1, vp_rect.contains(sx, sy), self.mouse_buttons_mask != 0);
                     }
-                    return TabAction::None;
                 }
-                let bit = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Right => 2,
-                    MouseButton::Middle => 4,
-                };
-                self.mouse_buttons_mask &= !bit;
-                self.frames.mirror_press = None;
-                if let Some(js) = &mut self.js {
-                    js.set_pointer_active(1, vp_rect.contains(sx, sy), self.mouse_buttons_mask != 0);
+                if let Some(drag) = finished_range {
+                    self.finish_range_drag_change(drag);
+                }
+                if handled && self.mouse_buttons_mask == 0 {
+                    self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
+                }
+                if self.mouse_buttons_mask != 0 || self.active_range.is_some() {
+                    self.frames.pressed = Some(id);
                 }
                 return TabAction::None;
             } else if self.frames.has_child(id) {
@@ -6951,7 +7138,14 @@ impl Tab {
             finished_range = self.active_range.take();
         }
         if let Some(mut drag) = finished_range {
-            if self.update_range_at(drag.node, vp_rect, sx, sy, drag.grab_offset_frac) {
+            if self.update_range_at(
+                drag.realm,
+                drag.node,
+                vp_rect,
+                sx,
+                sy,
+                drag.grab_offset_frac,
+            ) {
                 drag.changed = true;
             }
             finished_range = Some(drag);

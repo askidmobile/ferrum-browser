@@ -1898,8 +1898,21 @@ impl JsRuntime {
                     .any(|item| item.capture || bubbles || at_target)
             })
         };
-        if listens(self.win_listeners.get(name), false)
-            || listens(self.doc_listeners.get(name), false)
+        let win_list = if self.realms.current == 0 {
+            self.win_listeners.get(name)
+        } else {
+            self.events
+                .other
+                .get(&self.global_obj)
+                .and_then(|m| m.get(name))
+        };
+        let doc_list = if self.realms.current == 0 {
+            self.doc_listeners.get(name)
+        } else {
+            None
+        };
+        if listens(win_list, false)
+            || listens(doc_list, false)
             || bubbles && self.heap[self.global_obj.0].props.contains_key(&key)
         {
             return true;

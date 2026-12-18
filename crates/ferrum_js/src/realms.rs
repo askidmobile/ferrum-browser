@@ -2533,13 +2533,41 @@ fn notify_parent_in_heap_child_done(rt: &mut JsRuntime, parent_realm: RealmId, f
     }
 }
 
+fn set_child_ready_state(rt: &mut JsRuntime, doc_root: NodeId, doc_obj: ObjId, state: &str) {
+    if doc_obj.0 == 0 {
+        return;
+    }
+    let current = rt.heap[doc_obj.0]
+        .props
+        .get("readyState")
+        .and_then(|slot| match &slot.value {
+            JsVal::Str(s) => Some(s.as_ref()),
+            _ => None,
+        });
+    if current == Some(state) || (state == "interactive" && current == Some("complete")) {
+        return;
+    }
+    rt.set_prop_raw(doc_obj, "readyState", JsVal::str(state));
+    if state != "loading" {
+        let _ = dispatch_dom_event(
+            rt,
+            Some(doc_root),
+            DomEventInit {
+                event_type: String::from("readystatechange"),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 /// Completes a child document's load lifecycle in two HTML5 phases:
-/// 1. `DOMContentLoaded` (`readyState = "interactive"`, `DOMContentLoaded` on the
-///    child document, draining nested in-heap iframe navigations) — never blocked
-///    by `async` external scripts.
-/// 2. Window & iframe `load` (`readyState = "complete"`, `load` on the child window
-///    including `window.onload` / `<body onload>`, then `load` on the parent `<iframe>`)
-///    — deferred until all outstanding `async` child scripts have completed.
+/// 1. `DOMContentLoaded` (`readyState = "interactive"`, `readystatechange`, then
+///    `DOMContentLoaded` on the child document, draining nested in-heap iframe
+///    navigations) — never blocked by `async` external scripts.
+/// 2. Window & iframe `load` (`readyState = "complete"`, `readystatechange`, then
+///    `load` on the child window including `window.onload` / `<body onload>`, then
+///    `load` on the parent `<iframe>`) — deferred until all outstanding `async`
+///    child scripts and load-blocking resources have completed.
 /// Returns `true` if phase 2 (`load`) completed, or `false` if waiting on async scripts.
 pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId) -> bool {
     let dcl_target = {
@@ -2558,8 +2586,9 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
     };
     if let Some((doc_root, doc_obj)) = dcl_target {
         rt.with_realm(realm, |rt| {
-            if doc_obj.0 != 0 {
-                rt.set_prop_raw(doc_obj, "readyState", JsVal::str("interactive"));
+            set_child_ready_state(rt, doc_root, doc_obj, "interactive");
+            if !rt.realms.is_active(realm) {
+                return;
             }
             let _ = dispatch_dom_event(
                 rt,
@@ -2622,16 +2651,18 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         }
         slot.meta.load_completed = true;
         (
+            slot.meta.document_root,
             slot.meta.document_obj,
             slot.meta.defer_finish_frame.take(),
             slot.meta.parent_realm,
             slot.meta.frame_node,
         )
     };
-    let (doc_obj, finish_frame, parent_realm, frame_node) = load_target;
+    let (doc_root, doc_obj, finish_frame, parent_realm, frame_node) = load_target;
     rt.with_realm(realm, |rt| {
-        if doc_obj.0 != 0 {
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
+        set_child_ready_state(rt, doc_root, doc_obj, "complete");
+        if !rt.realms.is_active(realm) {
+            return;
         }
         let _ = dispatch_dom_event(
             rt,

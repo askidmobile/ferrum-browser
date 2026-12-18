@@ -6189,3 +6189,511 @@ fn removing_shadow_host_synchronously_tears_down_shadow_hosted_iframe_realm() {
         "timers belonging to the discarded shadow-hosted iframe realm must be canceled"
     );
 }
+
+#[test]
+fn child_iframe_dispatches_pointer_and_mouse_boundary_events_including_exit() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html>
+        <body style="margin:0;padding:0">
+            <div id="outside" style="width:400px;height:40px">outside</div>
+            <iframe id="f" style="display:block;width:300px;height:160px;border:0;margin:0;padding:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <body style="margin:0;padding:0">
+                  <div id="wrap" style="width:240px;height:120px;margin:0;padding:0">
+                    <div id="a" style="width:240px;height:50px">A</div>
+                    <div id="b" style="width:240px;height:50px">B</div>
+                  </div>
+                  <script>
+                    window.__events = [];
+                    window.__winCap = 0;
+                    window.addEventListener('pointerenter', () => { window.__winCap++; }, true);
+                    for (const id of ['wrap', 'a', 'b']) {
+                      const el = document.getElementById(id);
+                      for (const ty of ['pointerover', 'pointerenter', 'pointerout', 'pointerleave', 'mouseover', 'mouseenter', 'mouseout', 'mouseleave']) {
+                        el.addEventListener(ty, (e) => {
+                          const isPtr = ty.startsWith('pointer');
+                          const okProto = isPtr ? (e instanceof PointerEvent) : (e instanceof MouseEvent);
+                          const rel = e.relatedTarget ? e.relatedTarget.id : 'null';
+                          window.__events.push(id + ':' + ty + ':' + (e.target ? e.target.id : 'null') + ':' + rel + ':' + okProto);
+                        });
+                      }
+                    }
+                  <\/script>
+                </body>`;
+            </script>
+        </body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let mods = Modifiers::default();
+    let (ax, ay) = page.frame_point("f", 50.0, 25.0);
+    let (bx, by) = page.frame_point("f", 50.0, 75.0);
+    let (ox, oy) = page.frame_point("f", 50.0, -20.0);
+
+    // 1. Enter child element #a.
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: ax,
+            y: ay,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let step1 = page.eval("document.getElementById('f').contentWindow.__events.join('|')");
+    let win_cap = page.eval("String(document.getElementById('f').contentWindow.__winCap)");
+    assert!(
+        step1.contains("a:pointerover:a:null:true")
+            && step1.contains("wrap:pointerenter:wrap:null:true")
+            && step1.contains("a:pointerenter:a:null:true")
+            && step1.contains("a:mouseover:a:null:true")
+            && step1.contains("wrap:mouseenter:wrap:null:true")
+            && step1.contains("a:mouseenter:a:null:true"),
+        "entering a child element must fire pointerover/pointerenter and mouseover/mouseenter across its ancestor path, got: {step1}"
+    );
+    assert!(
+        win_cap.parse::<usize>().unwrap_or(0) >= 2,
+        "child window capturing listener must observe pointerenter events, got: {win_cap}"
+    );
+
+    // 2. Move from #a to sibling #b inside #wrap: #wrap must NOT leave or re-enter.
+    page.eval("document.getElementById('f').contentWindow.__events.length = 0");
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: bx,
+            y: by,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let step2 = page.eval("document.getElementById('f').contentWindow.__events.join('|')");
+    assert!(
+        step2.contains("a:pointerout:a:b:true")
+            && step2.contains("a:pointerleave:a:b:true")
+            && step2.contains("b:pointerover:b:a:true")
+            && step2.contains("b:pointerenter:b:a:true")
+            && step2.contains("a:mouseout:a:b:true")
+            && step2.contains("a:mouseleave:a:b:true")
+            && step2.contains("b:mouseover:b:a:true")
+            && step2.contains("b:mouseenter:b:a:true"),
+        "moving between siblings in a child iframe must deliver boundary events with relatedTarget, got: {step2}"
+    );
+    assert!(
+        !step2.contains("wrap:pointerleave:")
+            && !step2.contains("wrap:mouseleave:")
+            && !step2.contains("wrap:pointerenter:")
+            && !step2.contains("wrap:mouseenter:"),
+        "moving between siblings must not fire leave/enter on their shared container #wrap, got: {step2}"
+    );
+
+    // 3. Move out of the iframe onto parent #outside: both #b and #wrap must receive out/leave.
+    page.eval("document.getElementById('f').contentWindow.__events.length = 0");
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: ox,
+            y: oy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let step3 = page.eval("document.getElementById('f').contentWindow.__events.join('|')");
+    assert!(
+        step3.contains("b:pointerout:b:null:true")
+            && step3.contains("b:pointerleave:b:null:true")
+            && step3.contains("wrap:pointerleave:wrap:null:true")
+            && step3.contains("b:mouseout:b:null:true")
+            && step3.contains("b:mouseleave:b:null:true")
+            && step3.contains("wrap:mouseleave:wrap:null:true"),
+        "exiting the iframe into the parent document must fire pointerout/pointerleave and mouseout/mouseleave on the child path, got: {step3}"
+    );
+
+    // 4. Re-enter #a, then move into the browser chrome area (outside webpage_viewport).
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: ax,
+            y: ay,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.eval("document.getElementById('f').contentWindow.__events.length = 0");
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: 5.0,
+            y: 5.0,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let step4 = page.eval("document.getElementById('f').contentWindow.__events.join('|')");
+    assert!(
+        step4.contains("a:pointerleave:a:null:true")
+            && step4.contains("wrap:pointerleave:wrap:null:true")
+            && step4.contains("a:mouseleave:a:null:true")
+            && step4.contains("wrap:mouseleave:wrap:null:true"),
+        "leaving the webpage viewport directly from a child iframe must dispatch leave events on the child path, got: {step4}"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_range_slider_supports_track_click_and_thumb_drag_with_input_and_change() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html>
+        <body style="margin:0;padding:0">
+            <iframe id="f" style="display:block;width:300px;height:120px;border:0;margin:20px 0 0 20px;padding:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <body style="margin:0;padding:0">
+                  <input id="r" type="range" min="0" max="100" value="20" style="display:block;width:200px;height:24px;margin:10px;padding:0;border:0">
+                  <input id="canceled" type="range" min="0" max="100" value="50" style="display:block;width:200px;height:24px;margin:10px;padding:0;border:0">
+                  <script>
+                    window.__log = [];
+                    const r = document.getElementById('r');
+                    r.addEventListener('input', (e) => window.__log.push('input:' + r.value + ':' + (e instanceof Event)));
+                    r.addEventListener('change', (e) => window.__log.push('change:' + r.value + ':' + (e instanceof Event)));
+                    const c = document.getElementById('canceled');
+                    c.addEventListener('mousedown', (e) => e.preventDefault());
+                  <\/script>
+                </body>`;
+            </script>
+        </body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let mods = Modifiers::default();
+
+    // Child range #r is at iframe-local (10..210, 10..34), center y = 22.
+    // 1. Click track near right side (~80% -> iframe-local x = 10 + 160 = 170, y = 22).
+    let (x80, y_r) = page.frame_point("f", 170.0, 22.0);
+    let (x35, _) = page.frame_point("f", 80.0, 22.0);
+    let (x_out, _) = page.frame_point("f", -15.0, 22.0);
+
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x80,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: x80,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let after_down: i32 = page
+        .eval("document.getElementById('f').contentDocument.getElementById('r').value")
+        .parse()
+        .unwrap();
+    assert!(
+        (70..=90).contains(&after_down),
+        "clicking track on a child range input must update its value on mousedown, got {after_down}"
+    );
+    let log_down = page.eval("document.getElementById('f').contentWindow.__log.join('|')");
+    assert!(
+        log_down.contains(&format!("input:{after_down}:true")) && !log_down.contains("change:"),
+        "track press must fire child-realm input event without premature change, got: {log_down}"
+    );
+
+    // 2. Drag leftward to ~35%, then past the iframe left edge and release outside the iframe.
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x35,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let mid_val: i32 = page
+        .eval("document.getElementById('f').contentDocument.getElementById('r').value")
+        .parse()
+        .unwrap();
+    assert!(
+        (25..=45).contains(&mid_val),
+        "dragging a child range slider must continuously update its value, got {mid_val}"
+    );
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x_out,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: x_out,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('r').value"),
+        "0",
+        "dragging past the iframe edge and releasing outside must clamp the child range slider to min"
+    );
+    let final_log = page.eval("document.getElementById('f').contentWindow.__log.join('|')");
+    assert!(
+        final_log.contains("input:0:true") && final_log.ends_with("change:0:true"),
+        "releasing a dragged child range slider outside the iframe must fire child-realm change event, got: {final_log}"
+    );
+
+    // 2b. Grab thumb at min (0 -> left thumb center x ~ 18), verify no jump on mousedown, drag to center inside iframe, and release inside iframe.
+    page.eval("document.getElementById('f').contentWindow.__log.length = 0");
+    let (x_thumb0, _) = page.frame_point("f", 18.0, 22.0);
+    let (x_mid, _) = page.frame_point("f", 110.0, 22.0);
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x_thumb0,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: x_thumb0,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('r').value"),
+        "0",
+        "pressing directly on the child range thumb must preserve its current value without jumping"
+    );
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: x_mid,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: x_mid,
+            y: y_r,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let released_inside: i32 = page
+        .eval("document.getElementById('f').contentDocument.getElementById('r').value")
+        .parse()
+        .unwrap();
+    assert!(
+        (40..=60).contains(&released_inside),
+        "dragging thumb and releasing inside iframe must commit updated value, got {released_inside}"
+    );
+    let inside_log = page.eval("document.getElementById('f').contentWindow.__log.join('|')");
+    assert!(
+        inside_log.contains(&format!("input:{released_inside}:true"))
+            && inside_log.ends_with(&format!("change:{released_inside}:true")),
+        "releasing thumb drag inside iframe must fire input followed by change in child realm, got: {inside_log}"
+    );
+
+    // 3. Canceled mousedown on #canceled must NOT start dragging or change its value.
+    // #canceled is below #r: margin 10 + height 24 + collapsed margin 10 = 44 -> center y = 56.
+    let (cx1, cy) = page.frame_point("f", 170.0, 56.0);
+    let (cx2, _) = page.frame_point("f", 40.0, 56.0);
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: cx1,
+            y: cy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Left,
+            x: cx1,
+            y: cy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseMove {
+            x: cx2,
+            y: cy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Left,
+            x: cx2,
+            y: cy,
+            modifiers: mods,
+        },
+        &mut page.win,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('canceled').value"),
+        "50",
+        "preventDefault() on mousedown must prevent native child range dragging"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_srcdoc_and_document_open_close_dispatch_readystatechange_in_order() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        window.__seq = [];
+        window.__blankRs = 0;
+
+        // 1. Initial about:blank starts complete and must not fire spurious readystatechange.
+        const blank = document.createElement('iframe');
+        document.body.appendChild(blank);
+        window.__blankInitialState = blank.contentDocument.readyState;
+        blank.contentDocument.addEventListener('readystatechange', () => { window.__blankRs++; });
+
+        // 2. srcdoc iframe must dispatch readystatechange on loading->interactive->complete before DCL and load.
+        const f = document.createElement('iframe');
+        f.addEventListener('load', () => window.__seq.push('iframe-load:' + f.contentDocument.readyState));
+        f.srcdoc =
+            '<!doctype html><body><script>' +
+            'parent.__seq.push("inline:" + document.readyState);' +
+            'document.addEventListener("readystatechange", (e) => {' +
+            '  parent.__seq.push("rs:" + document.readyState + ":" + (e.target === document) + ":" + e.bubbles + ":" + (e instanceof Event));' +
+            '});' +
+            'document.onreadystatechange = () => parent.__seq.push("onrs:" + document.readyState);' +
+            'document.addEventListener("DOMContentLoaded", () => parent.__seq.push("dcl:" + document.readyState));' +
+            'window.addEventListener("load", () => parent.__seq.push("win-load:" + document.readyState));' +
+            '<\/script></body>';
+        document.body.appendChild(f);
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 12);
+
+    assert_eq!(eval(&mut rt, "window.__blankInitialState"), "complete");
+    assert_eq!(
+        eval(&mut rt, "String(window.__blankRs)"),
+        "0",
+        "initial about:blank must not downgrade from complete or emit spurious readystatechange"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__seq.join('|')"),
+        "inline:loading|rs:interactive:true:false:true|onrs:interactive|dcl:interactive|rs:complete:true:false:true|onrs:complete|win-load:complete|iframe-load:complete",
+        "srcdoc child document must dispatch readystatechange after interactive and complete transitions before DOMContentLoaded and load"
+    );
+
+    // 3. document.open()/write()/close() on a child document must also fire readystatechange transitions.
+    rt.eval_script(
+        r#"
+        window.__openSeq = [];
+        const b = document.createElement('iframe');
+        document.body.appendChild(b);
+        const cd = b.contentDocument;
+        cd.open();
+        window.__openState = cd.readyState;
+        cd.addEventListener('readystatechange', () => window.__openSeq.push('rs:' + cd.readyState));
+        cd.addEventListener('DOMContentLoaded', () => window.__openSeq.push('dcl:' + cd.readyState));
+        b.contentWindow.addEventListener('load', () => window.__openSeq.push('load:' + cd.readyState));
+        cd.write('<p>hello</p>');
+        cd.close();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 6);
+    assert_eq!(eval(&mut rt, "window.__openState"), "loading");
+    assert_eq!(
+        eval(&mut rt, "window.__openSeq.join('|')"),
+        "rs:interactive|dcl:interactive|rs:complete|load:complete",
+        "document.open()/close() in a child realm must dispatch readystatechange before DOMContentLoaded and load"
+    );
+}
+
+#[test]
+fn child_document_get_animations_enumerates_descendants_scoped_to_own_document() {
+    let mut rt = runtime(
+        r#"<!doctype html><body>
+            <div id="p"></div>
+            <iframe id="f" srcdoc="<!doctype html><body><div id='c'></div><div id='host'></div><iframe id='nested' srcdoc='<!doctype html><body><div id=g></div></body>'></iframe></body>"></iframe>
+        </body>"#,
+    );
+    tick_rt(&mut rt, 12);
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const p = document.getElementById('p');
+            const f = document.getElementById('f');
+            const cd = f.contentDocument;
+            const c = cd.getElementById('c');
+            const host = cd.getElementById('host');
+            const sr = host.attachShadow({ mode: 'open' });
+            const se = cd.createElement('span');
+            sr.appendChild(se);
+            const detached = cd.createElement('div');
+            const gd = cd.getElementById('nested').contentDocument;
+            const g = gd.getElementById('g');
+
+            const pa = p.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: 'parent' });
+            const ca = c.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: 'child' });
+            const sa = se.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: 'shadow' });
+            const da = detached.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: 'detached' });
+            const ga = g.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1000, id: 'grandchild' });
+
+            const ids = (arr) => arr.map((a) => a.id).sort().join(',');
+            const pIds = ids(document.getAnimations());
+            const cIds = ids(cd.getAnimations());
+            const sIds = ids(sr.getAnimations());
+            const gIds = ids(gd.getAnimations());
+            const sameRef = cd.getAnimations().includes(ca) && c.getAnimations()[0] === ca;
+
+            for (const a of cd.getAnimations()) { a.cancel(); }
+            const afterCancel = [
+                ids(document.getAnimations()),
+                ids(cd.getAnimations()),
+                ids(gd.getAnimations()),
+                da.playState,
+            ].join('/');
+
+            return [pIds, cIds, sIds, gIds, sameRef, afterCancel].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "parent|child,shadow|shadow|grandchild|true|parent//grandchild/running",
+        "Document.getAnimations() and ShadowRoot.getAnimations() must enumerate connected descendants strictly scoped to the receiver document/shadow tree"
+    );
+}

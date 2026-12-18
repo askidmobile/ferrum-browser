@@ -22,6 +22,15 @@ fn surface_size(rect: &Rect, zoom: f32) -> Option<(u32, u32)> {
 }
 
 #[derive(Default)]
+pub(super) struct MirrorPointer {
+    pub(super) realm: Option<u16>,
+    pub(super) path: Vec<NodeId>,
+    pub(super) last_init: Option<DomEventInit>,
+    pub(super) last_client: Option<(f32, f32)>,
+    pub(super) remote_child: Option<NodeId>,
+}
+
+#[derive(Default)]
 pub(super) struct Host {
     pub(super) context: Option<Context>,
     pub(super) parent: bridge::Parent,
@@ -34,7 +43,7 @@ pub(super) struct Host {
     pub(super) focus: Option<NodeId>,
     pub(super) pressed: Option<NodeId>,
     pub(super) mirror_focus_realm: Option<u16>,
-    pub(super) mirror_hover: Option<(u16, NodeId)>,
+    pub(super) mirror_pointer: MirrorPointer,
     pub(super) mirror_press: Option<(u16, NodeId, MouseButton)>,
     pub(super) mirror_press_remote: Option<(NodeId, Rect, f32, f32)>,
     pub(super) mirror_edited_field: Option<NodeId>,
@@ -121,7 +130,7 @@ impl Host {
         self.focus = None;
         self.pressed = None;
         self.mirror_focus_realm = None;
-        self.mirror_hover = None;
+        self.mirror_pointer = MirrorPointer::default();
         self.mirror_press = None;
         self.mirror_press_remote = None;
         self.mirror_edited_field = None;
@@ -1618,6 +1627,207 @@ impl Tab {
         handled
     }
 
+    fn mirror_leave_pointer_events(&mut self) {
+        if let Some(remote_id) = self.frames.mirror_pointer.remote_child.take()
+            && self.frames.has_child(remote_id)
+        {
+            self.in_frame(remote_id, |child| child.leave_pointer());
+        }
+        let old_realm = self.frames.mirror_pointer.realm.take();
+        let old_path = std::mem::take(&mut self.frames.mirror_pointer.path);
+        let last_init = self.frames.mirror_pointer.last_init.take();
+        self.frames.mirror_pointer.last_client = None;
+        if let Some(realm) = old_realm
+            && !old_path.is_empty()
+            && let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let mut leave_init = last_init.unwrap_or_default();
+            leave_init.buttons = self.mouse_buttons_mask;
+            leave_init.pointer_id = Some(1);
+            pointer::boundaries(js, &old_path, &[], &leave_init, |rt, nid, cx, cy| {
+                rt.client_box(nid)
+                    .map(|(left, top, _, _)| (cx - left, cy - top))
+            });
+            if js.dom_mutated {
+                js.doc.mark_dirty();
+            }
+            js.leave_realm(prev);
+        }
+    }
+
+    /// Dispatches `pointerout`/`pointerleave`/`mouseout`/`mouseleave` against the
+    /// live child realm path and clears mirror `:hover` state when the pointer
+    /// exits visual mirror frames.
+    pub(super) fn mirror_leave_pointer(&mut self) {
+        self.mirror_leave_pointer_events();
+        for child in self.frames.children.values_mut() {
+            if child.is_visual_mirror() {
+                clear_mirror_hover_recursive(child);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_update_live_pointer(
+        &mut self,
+        realm: u16,
+        live_node: NodeId,
+        client_x: f32,
+        client_y: f32,
+        offset_x: f32,
+        offset_y: f32,
+        mods: Modifiers,
+        moving: bool,
+    ) {
+        if let Some(remote_id) = self.frames.mirror_pointer.remote_child.take()
+            && self.frames.has_child(remote_id)
+        {
+            self.in_frame(remote_id, |child| child.leave_pointer());
+        }
+        let same_realm = self.frames.mirror_pointer.realm == Some(realm);
+        if !same_realm && self.frames.mirror_pointer.realm.is_some() {
+            self.mirror_leave_pointer_events();
+        }
+        let buttons = self.mouse_buttons_mask;
+        let mut base_init = DomEventInit {
+            buttons,
+            client_x,
+            client_y,
+            offset_x,
+            offset_y,
+            bubbles: true,
+            cancelable: true,
+            ctrl_key: mods.ctrl,
+            shift_key: mods.shift,
+            alt_key: mods.alt,
+            pointer_id: Some(1),
+            ..Default::default()
+        };
+        let Some(js) = &mut self.js else { return };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return;
+        };
+        js.set_pointer_active(1, true, buttons != 0);
+        let captured = js.process_pending_pointer_capture(1, &base_init);
+        let target = captured.or_else(|| resolve_live_pointer_element(&js.doc, live_node));
+        if let Some(cap) = captured
+            && let Some((left, top, _, _)) = js.client_box(cap)
+        {
+            base_init.offset_x = client_x - left;
+            base_init.offset_y = client_y - top;
+        }
+        let new_path: Vec<NodeId> = target
+            .into_iter()
+            .flat_map(|nid| std::iter::once(nid).chain(js.doc.event_path(nid, true)))
+            .filter(|&nid| js.doc.as_element(nid).is_some())
+            .collect();
+        let prev_client = if same_realm {
+            self.frames.mirror_pointer.last_client
+        } else {
+            None
+        };
+        let old_path = if same_realm {
+            std::mem::replace(&mut self.frames.mirror_pointer.path, new_path)
+        } else {
+            self.frames.mirror_pointer.realm = Some(realm);
+            self.frames.mirror_pointer.path = new_path;
+            Vec::new()
+        };
+        self.frames.mirror_pointer.last_init = Some(base_init.clone());
+        self.frames.mirror_pointer.last_client = Some((client_x, client_y));
+        if old_path != self.frames.mirror_pointer.path {
+            pointer::boundaries(
+                js,
+                &old_path,
+                &self.frames.mirror_pointer.path,
+                &base_init,
+                |rt, nid, cx, cy| {
+                    rt.client_box(nid)
+                        .map(|(left, top, _, _)| (cx - left, cy - top))
+                },
+            );
+        }
+        if moving {
+            if let Some((px, py)) = prev_client {
+                base_init.movement = (client_x - px, client_y - py);
+            }
+            let move_target = target.unwrap_or(live_node);
+            for (kind, button) in [("pointermove", -1), ("mousemove", 0)] {
+                if js.pointer_event_observed(move_target, kind, true) {
+                    dispatch_dom_event(
+                        js,
+                        Some(move_target),
+                        DomEventInit {
+                            event_type: kind.into(),
+                            button,
+                            ..base_init.clone()
+                        },
+                    );
+                }
+            }
+        }
+        if js.dom_mutated {
+            js.doc.mark_dirty();
+        }
+        js.leave_realm(prev);
+    }
+
+    pub(super) fn mirror_retest_pointer(
+        &mut self,
+        id: NodeId,
+        vp: Rect,
+        x: f32,
+        y: f32,
+        mods: Modifiers,
+    ) {
+        let resolved = self
+            .frames
+            .children
+            .get_mut(&id)
+            .and_then(|c| resolve_mirror_hit(c, vp, x, y, true));
+        let Some(hit) = resolved else {
+            self.mirror_leave_pointer();
+            return;
+        };
+        match hit {
+            MirrorHit::Remote { frame_id, vp, x, y } => {
+                if self.frames.mirror_pointer.realm.is_some() {
+                    self.mirror_leave_pointer();
+                }
+                if let Some(prev_remote) = self.frames.mirror_pointer.remote_child
+                    && prev_remote != frame_id
+                    && self.frames.has_child(prev_remote)
+                {
+                    self.in_frame(prev_remote, |child| child.leave_pointer());
+                }
+                self.frames.mirror_pointer.remote_child = Some(frame_id);
+                if self.frames.has_child(frame_id) {
+                    self.in_frame(frame_id, |child| {
+                        child.pointer.last = Some(pointer::Location { vp, x, y, mods });
+                        child.pointer.retest = true;
+                    });
+                }
+            }
+            MirrorHit::Live {
+                realm,
+                live_node,
+                client_x,
+                client_y,
+                offset_x,
+                offset_y,
+                link_url,
+                ..
+            } => {
+                self.hovered_link = link_url;
+                self.mirror_update_live_pointer(
+                    realm, live_node, client_x, client_y, offset_x, offset_y, mods, false,
+                );
+                self.needs_repaint = true;
+            }
+        }
+    }
+
     pub(super) fn mirror_mouse_move(
         &mut self,
         id: NodeId,
@@ -1633,10 +1843,21 @@ impl Tab {
             .get_mut(&id)
             .and_then(|c| resolve_mirror_hit(c, vp, x, y, true));
         let Some(hit) = resolved else {
+            self.mirror_leave_pointer();
             return CursorIcon::Default;
         };
         match hit {
             MirrorHit::Remote { frame_id, vp, x, y } => {
+                if self.frames.mirror_pointer.realm.is_some() {
+                    self.mirror_leave_pointer();
+                }
+                if let Some(prev_remote) = self.frames.mirror_pointer.remote_child
+                    && prev_remote != frame_id
+                    && self.frames.has_child(prev_remote)
+                {
+                    self.in_frame(prev_remote, |child| child.leave_pointer());
+                }
+                self.frames.mirror_pointer.remote_child = Some(frame_id);
                 if self.frames.has_child(frame_id) {
                     let cursor =
                         self.in_frame(frame_id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
@@ -1651,82 +1872,16 @@ impl Tab {
                 live_node,
                 client_x,
                 client_y,
+                offset_x,
+                offset_y,
                 cursor,
                 link_url,
                 ..
             } => {
                 self.hovered_link = link_url;
-                let prev_hover = self.frames.mirror_hover;
-                self.frames.mirror_hover = Some((realm, live_node));
-                if let Some(js) = &mut self.js {
-                    if let Some((old_realm, old_node)) = prev_hover
-                        && (old_realm != realm || old_node != live_node)
-                        && let Some(prev) = js.enter_active_realm(old_realm)
-                    {
-                        dispatch_dom_event(
-                            js,
-                            Some(old_node),
-                            DomEventInit {
-                                event_type: "mouseout".into(),
-                                client_x,
-                                client_y,
-                                bubbles: true,
-                                cancelable: true,
-                                ctrl_key: mods.ctrl,
-                                shift_key: mods.shift,
-                                alt_key: mods.alt,
-                                ..Default::default()
-                            },
-                        );
-                        js.leave_realm(prev);
-                    }
-                    if let Some(prev) = js.enter_active_realm(realm) {
-                        let buttons = self.mouse_buttons_mask;
-                        js.set_pointer_active(1, true, buttons != 0);
-                        let base_init = DomEventInit {
-                            buttons,
-                            client_x,
-                            client_y,
-                            bubbles: true,
-                            cancelable: true,
-                            ctrl_key: mods.ctrl,
-                            shift_key: mods.shift,
-                            alt_key: mods.alt,
-                            pointer_id: Some(1),
-                            ..Default::default()
-                        };
-                        let captured = js.process_pending_pointer_capture(1, &base_init);
-                        let target = captured.unwrap_or(live_node);
-                        if captured.is_none() && prev_hover != Some((realm, live_node)) {
-                            dispatch_dom_event(
-                                js,
-                                Some(live_node),
-                                DomEventInit {
-                                    event_type: "mouseover".into(),
-                                    client_x,
-                                    client_y,
-                                    bubbles: true,
-                                    cancelable: true,
-                                    ctrl_key: mods.ctrl,
-                                    shift_key: mods.shift,
-                                    alt_key: mods.alt,
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        for kind in ["pointermove", "mousemove"] {
-                            dispatch_dom_event(
-                                js,
-                                Some(target),
-                                DomEventInit {
-                                    event_type: kind.into(),
-                                    ..base_init.clone()
-                                },
-                            );
-                        }
-                        js.leave_realm(prev);
-                    }
-                }
+                self.mirror_update_live_pointer(
+                    realm, live_node, client_x, client_y, offset_x, offset_y, mods, true,
+                );
                 self.needs_repaint = true;
                 cursor
             }
@@ -1822,9 +1977,13 @@ impl Tab {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mirror_mouse_down(
         &mut self,
         id: NodeId,
+        outer_vp: Rect,
+        sx: f32,
+        sy: f32,
         vp: Rect,
         button: MouseButton,
         x: f32,
@@ -1868,6 +2027,10 @@ impl Tab {
                 zoom,
                 ..
             } => {
+                self.leave_child(Some(id));
+                self.mirror_update_live_pointer(
+                    realm, live_node, client_x, client_y, offset_x, offset_y, mods, false,
+                );
                 if self.frames.mirror_focus_realm.is_some_and(|r| r != realm) {
                     self.mirror_blur();
                 }
@@ -1888,6 +2051,7 @@ impl Tab {
                 self.mouse_buttons_mask |= buttons_bit;
                 let buttons = self.mouse_buttons_mask;
                 let mut open_select_node = None;
+                let mut start_range_node: Option<(u16, NodeId, String)> = None;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -1975,6 +2139,12 @@ impl Tab {
                                 open_select_node = Some(fid);
                             }
                         }
+                        if let Some(el) = js.doc.as_element(target)
+                            && el.is_range_control()
+                            && !ferrum_js::forms::disabled(&js.doc, target)
+                        {
+                            start_range_node = Some((realm, target, el.range_value_string()));
+                        }
                     }
                     js.doc.mark_dirty();
                     js.leave_realm(prev);
@@ -1984,6 +2154,35 @@ impl Tab {
                         self.needs_style_and_layout = true;
                     }
                 }
+                if let Some((range_realm, range_id, initial_value)) = start_range_node {
+                    let thumb_grab = self.js.as_ref().and_then(|js| {
+                        let el = js.doc.as_element(range_id).filter(|e| e.is_range_control())?;
+                        let (raw_frac, on_thumb) = self.range_hit_in_realm(
+                            range_realm,
+                            range_id,
+                            el,
+                            outer_vp,
+                            sx,
+                            sy,
+                        )?;
+                        let cur_frac = el.range_spec().fraction(el.range_value());
+                        Some((cur_frac - raw_frac, on_thumb))
+                    });
+                    let (grab_offset_frac, changed) = match thumb_grab {
+                        Some((offset, true)) => (offset, false),
+                        _ => (
+                            0.0,
+                            self.update_range_at(range_realm, range_id, outer_vp, sx, sy, 0.0),
+                        ),
+                    };
+                    self.active_range = Some(ActiveRangeDrag {
+                        realm: range_realm,
+                        node: range_id,
+                        initial_value,
+                        changed,
+                        grab_offset_frac,
+                    });
+                }
                 let opened = open_select_node.is_some_and(|sid| self.open_select_popup(sid));
                 self.needs_repaint = true;
                 opened
@@ -1991,9 +2190,13 @@ impl Tab {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn mirror_mouse_up(
         &mut self,
         id: NodeId,
+        outer_vp: Rect,
+        sx: f32,
+        sy: f32,
         vp: Rect,
         button: MouseButton,
         x: f32,
@@ -2004,12 +2207,33 @@ impl Tab {
     ) -> TabAction {
         let press = self.frames.mirror_press.take();
         let press_remote = self.frames.mirror_press_remote.take();
+        let mut finished_range = if button == MouseButton::Left {
+            self.active_range.take()
+        } else {
+            None
+        };
+        if let Some(mut drag) = finished_range {
+            if self.update_range_at(
+                drag.realm,
+                drag.node,
+                outer_vp,
+                sx,
+                sy,
+                drag.grab_offset_frac,
+            ) {
+                drag.changed = true;
+            }
+            finished_range = Some(drag);
+        }
         let resolved = self
             .frames
             .children
             .get_mut(&id)
             .and_then(|c| resolve_mirror_hit(c, vp, x, y, false));
         let Some(hit) = resolved else {
+            if let Some(drag) = finished_range {
+                self.finish_range_drag_change(drag);
+            }
             if let Some((frame_id, r_vp, rx, ry)) = press_remote
                 && self.frames.has_child(frame_id)
             {
@@ -2023,6 +2247,9 @@ impl Tab {
         };
         match hit {
             MirrorHit::Remote { frame_id, vp, x, y } => {
+                if let Some(drag) = finished_range {
+                    self.finish_range_drag_change(drag);
+                }
                 if self.frames.has_child(frame_id) {
                     let action = self.in_frame(frame_id, |child| {
                         child.release_mouse(vp, button, x, y, mods, storage, menu)
@@ -2042,6 +2269,9 @@ impl Tab {
                 if let Some((frame_id, r_vp, rx, ry)) = press_remote
                     && self.frames.has_child(frame_id)
                 {
+                    if let Some(drag) = finished_range {
+                        self.finish_range_drag_change(drag);
+                    }
                     let action = self.in_frame(frame_id, |child| {
                         child.release_mouse(r_vp, button, rx, ry, mods, storage, menu)
                     });
@@ -2100,6 +2330,35 @@ impl Tab {
                     if buttons == 0 {
                         js.set_pointer_active(1, true, false);
                         js.implicit_release_pointer_capture(1, &base_init);
+                    }
+                    if let Some(drag) = finished_range.take() {
+                        let connected_match = if drag.realm == 0 {
+                            js.doc.as_element(drag.node).is_some()
+                        } else {
+                            js.active_realm_for_connected_node(drag.node) == Some(drag.realm)
+                        };
+                        let final_changed = connected_match
+                            && (drag.changed
+                                || js
+                                    .doc
+                                    .as_element(drag.node)
+                                    .is_some_and(|e| e.range_value_string() != drag.initial_value));
+                        if final_changed
+                            && let Some(prev_drag) = js.enter_active_realm(drag.realm)
+                        {
+                            dispatch_dom_event(
+                                js,
+                                Some(drag.node),
+                                DomEventInit {
+                                    event_type: String::from("change"),
+                                    bubbles: true,
+                                    cancelable: false,
+                                    ..Default::default()
+                                },
+                            );
+                            js.doc.mark_dirty();
+                            js.leave_realm(prev_drag);
+                        }
                     }
                     if button == MouseButton::Left
                         && let Some((press_realm, press_node, MouseButton::Left)) = press
@@ -2777,6 +3036,11 @@ fn resolve_mirror_hit(
         }
     }
     if update_hover {
+        for nested in child.tab.frames.children.values_mut() {
+            if nested.is_visual_mirror() {
+                clear_mirror_hover_recursive(nested);
+            }
+        }
         let mut next_hovered = HashSet::new();
         if let Some(h) = hit.as_ref()
             && let Some(js) = &child.tab.js
@@ -2834,6 +3098,131 @@ fn resolve_mirror_hit(
         layout: child.tab.layout.clone(),
         zoom: child.tab.zoom,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mirror_range_hit_parts(
+    js: &JsRuntime,
+    layout: &LayoutTree,
+    frames: &Host,
+    elem_scroll_x: &HashMap<NodeId, f32>,
+    elem_scroll_y: &HashMap<NodeId, f32>,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    realm: u16,
+    live_node: NodeId,
+    el: &ferrum_html::ElementData,
+    vp_rect: Rect,
+    sx: f32,
+    sy: f32,
+) -> Option<(f32, bool)> {
+    let mut chain = Vec::new();
+    let mut cur = realm;
+    for _ in 0..=16 {
+        if cur == 0 {
+            break;
+        }
+        let frame = js.realm_frame_node(cur)?;
+        chain.push((cur, frame));
+        match js.realm_parent(cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    chain.reverse();
+    let &(_, top_frame) = chain.first()?;
+    let scale = zoom.max(0.1);
+    let vx = (sx - vp_rect.x) / scale;
+    let vy = (sy - vp_rect.y) / scale;
+    let main_offsets = ScrollAxes {
+        x: elem_scroll_x,
+        y: elem_scroll_y,
+    };
+    let (mut cx, mut cy) = layout.viewport_point_to_node_offset(
+        top_frame,
+        vx,
+        vy,
+        scroll_x / scale,
+        scroll_y / scale,
+        Some(&main_offsets),
+    )?;
+    let mut cur_child = frames.children.get(&top_frame)?;
+    for &(_, nested_live_frame) in chain.iter().skip(1) {
+        let (&dst_f, _) = cur_child
+            .mirror_to_live
+            .iter()
+            .find(|(_, l)| **l == nested_live_frame)?;
+        let cz = cur_child.tab.zoom.max(0.1);
+        let c_offsets = ScrollAxes {
+            x: &cur_child.tab.elem_scroll_x,
+            y: &cur_child.tab.elem_scroll_y,
+        };
+        (cx, cy) = cur_child.tab.layout.as_ref()?.viewport_point_to_node_offset(
+            dst_f,
+            cx,
+            cy,
+            cur_child.tab.scroll_x / cz,
+            cur_child.tab.scroll_y / cz,
+            Some(&c_offsets),
+        )?;
+        cur_child = cur_child.tab.frames.children.get(&dst_f)?;
+    }
+    let (&mirror_node, _) = cur_child
+        .mirror_to_live
+        .iter()
+        .find(|(_, l)| **l == live_node)?;
+    let leaf_layout = cur_child.tab.layout.as_ref()?;
+    let lz = cur_child.tab.zoom.max(0.1);
+    let l_offsets = ScrollAxes {
+        x: &cur_child.tab.elem_scroll_x,
+        y: &cur_child.tab.elem_scroll_y,
+    };
+    let leaf_vp = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: leaf_layout.viewport_width * lz,
+        height: leaf_layout.viewport_height * lz,
+    };
+    range_hit_at_point(
+        leaf_layout,
+        mirror_node,
+        el,
+        leaf_vp,
+        cx * lz,
+        cy * lz,
+        cur_child.tab.scroll_x,
+        cur_child.tab.scroll_y,
+        cur_child.tab.zoom,
+        Some(&l_offsets),
+    )
+}
+
+fn clear_mirror_hover_recursive(child: &mut Child) {
+    if !child.tab.interaction.hovered.is_empty() {
+        child.tab.interaction.hovered.clear();
+        child.tab.needs_style_and_layout = true;
+        child.tab.needs_repaint = true;
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() {
+            clear_mirror_hover_recursive(nested);
+        }
+    }
+}
+
+fn resolve_live_pointer_element(doc: &Document, node: NodeId) -> Option<NodeId> {
+    if doc.as_element(node).is_some() {
+        return Some(node);
+    }
+    let mut cur = doc.nodes.get(node.0).and_then(|n| n.parent);
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() {
+            return Some(id);
+        }
+        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    doc.child_ids(node).find(|&c| doc.as_element(c).is_some())
 }
 
 #[allow(clippy::too_many_arguments)]

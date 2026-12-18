@@ -825,12 +825,36 @@ fn get_timing(rt: &mut JsRuntime, this: JsVal, computed: bool) -> V {
     }
     Ok(JsVal::Object(o))
 }
+fn is_connected_in_doc(doc: &ferrum_html::Document, mut cur: NodeId, doc_root: NodeId) -> bool {
+    for _ in 0..=doc.nodes.len() {
+        if cur == doc_root {
+            return true;
+        }
+        let Some(parent) = doc
+            .nodes
+            .get(cur.0)
+            .and_then(|n| n.parent)
+            .or_else(|| doc.shadow(cur).map(|s| s.host))
+        else {
+            return false;
+        };
+        cur = parent;
+    }
+    false
+}
+
 fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
     rt.flush_layout();
     let Some(n) = unwrap_dom_node(rt, &t) else {
         return Err(rt.throw_str("TypeError: invalid animation target"));
     };
-    let sub = n == rt.doc.root()
+    let is_doc = matches!(
+        rt.doc.nodes.get(n.0).map(|nd| &nd.kind),
+        Some(ferrum_html::NodeKind::Document)
+    );
+    let is_shadow = rt.doc.shadow(n).is_some();
+    let sub = is_doc
+        || is_shadow
         || a.first()
             .is_some_and(|x| get(rt, x, "subtree").is_ok_and(|v| v.to_bool()));
     let mut result = Vec::new();
@@ -842,7 +866,12 @@ fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
             continue;
         };
         let Some(target) = e.target else { continue };
-        if (target == n || sub && rt.doc.ancestors(target).contains(&n))
+        let matches_scope = if is_doc {
+            is_connected_in_doc(&rt.doc, target, n)
+        } else {
+            target == n || sub && rt.doc.ancestors(target).contains(&n)
+        };
+        if matches_scope
             && anim.status != Status::Idle
             && (anim.status != Status::Finished || e.timing.sample(anim.anchor).is_some())
         {
@@ -1471,6 +1500,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     });
     rt.set_native_method(el, "getAnimations", all);
     if let Some(&p) = rt.dom_interfaces.get("Document") {
+        rt.set_native_method(p, "getAnimations", all);
+    }
+    if let Some(&p) = rt.dom_interfaces.get("ShadowRoot") {
         rt.set_native_method(p, "getAnimations", all);
     }
 }
