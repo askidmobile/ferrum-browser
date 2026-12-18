@@ -2799,6 +2799,14 @@ impl Tab {
 
     fn refresh_animated_layers(&mut self) -> bool {
         let (Some(js), Some(tree)) = (&mut self.js, &mut self.layout) else { return false; };
+        if js.view.take_forked() && !js.dom_mutated {
+            // The script runtime applied animated layers to a copy-on-write fork of
+            // the snapshot (synchronous geometry reads / observers). Adopt it.
+            if let Some(forked) = js.view.layout.as_ref() {
+                *tree = Rc::clone(forked);
+                self.styles = Rc::clone(&js.view.styles);
+            }
+        }
         if js.dom_mutated || js.view.layout.as_ref().is_none_or(|previous| !Rc::ptr_eq(previous, tree))
             || !Rc::ptr_eq(&js.view.styles, &self.styles)
             || Rc::strong_count(tree) != 2 || Rc::strong_count(&self.styles) != 2

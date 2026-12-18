@@ -365,23 +365,37 @@ impl JsRuntime {
         }
     }
 
+    /// Apply the current paint-only animation sample (notably animated
+    /// transforms) to the script-side layout snapshot without a full reflow,
+    /// so synchronous geometry reads and observers see up-to-date positions.
+    pub(crate) fn sync_animated_layers(&mut self, target: Option<NodeId>) -> bool {
+        if !self.needs_transform_sync_for(target) {
+            return false;
+        }
+        let Some((layers, true)) = self.animation_sample() else {
+            return false;
+        };
+        let Some(tree) = self.view.layout.as_mut() else {
+            return false;
+        };
+        Rc::make_mut(tree).update_layers(&layers);
+        Rc::make_mut(&mut self.view.styles).extend(layers);
+        self.view.projected.borrow_mut().take();
+        self.view.forked = true;
+        for (&nid, rect) in &tree.node_bounds {
+            self.node_bounds
+                .insert(nid, (rect.x, rect.y, rect.width, rect.height));
+        }
+        true
+    }
+
     fn reflow(&mut self, target: Option<NodeId>, rendering: bool) {
         if ferrum_platform::stack_is_low() {
             return;
         }
         if self.view.generation == Some(self.doc.dirty_generation) {
-            if !rendering
-                && self.needs_transform_sync_for(target)
-                && let Some((layers, true)) = self.animation_sample()
-                && let Some(tree) = self.view.layout.as_mut()
-            {
-                Rc::make_mut(tree).update_layers(&layers);
-                Rc::make_mut(&mut self.view.styles).extend(layers);
-                self.view.projected.borrow_mut().take();
-                for (&nid, rect) in &tree.node_bounds {
-                    self.node_bounds
-                        .insert(nid, (rect.x, rect.y, rect.width, rect.height));
-                }
+            if !rendering {
+                self.sync_animated_layers(target);
             }
             return;
         }
@@ -545,6 +559,37 @@ mod tests {
             Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
             layout_before_grow,
             "layout-affecting width animation must invalidate layout"
+        );
+    }
+
+    #[test]
+    fn transform_animation_refreshes_geometry_for_observers_without_full_layout() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+                @keyframes slide { from { transform: translateX(0px) } to { transform: translateX(6000px) } }
+                #mover { width: 50px; height: 20px; animation: slide 1s linear infinite; }
+            </style><div id="mover"></div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.eval_script(
+            "window.__io = new IntersectionObserver(function() {}); \
+             window.__io.observe(document.getElementById('mover'));",
+        )
+        .unwrap();
+        let mover = rt.doc.get_element_by_id("mover").unwrap();
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        rt.tick_timers_and_raf();
+        rt.acknowledge_animation();
+        let before = rt.node_bounds.get(&mover).copied().unwrap().0;
+        std::thread::sleep(Duration::from_millis(60));
+        rt.tick_timers_and_raf();
+        assert!(!rt.pending_layout(), "transform animation must not invalidate layout");
+        let after = rt.node_bounds.get(&mover).copied().unwrap().0;
+        assert!(
+            (after - before).abs() > 50.,
+            "observers must see refreshed animated transform geometry ({before} -> {after})"
         );
     }
 
