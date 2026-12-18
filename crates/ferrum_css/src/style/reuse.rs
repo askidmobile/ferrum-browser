@@ -536,6 +536,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.border_bottom_color != new.border_bottom_color
         || old.border_left_color != new.border_left_color
         || old.border_radius != new.border_radius
+        || old.border_radius_len != new.border_radius_len
         || old.color != new.color
         || old.background_color != new.background_color
         || old.background_image_url != new.background_image_url

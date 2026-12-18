@@ -3,8 +3,8 @@
 //! the layout engine knows the actual containing box.
 use crate::style::{
     ClipPath, SvgPaint, box_lengths, expand_box_4, parse_background_pos_pair_opt,
-    parse_background_pos_single, parse_border_radius_list, parse_clip_path,
-    parse_single_border_radius, vector,
+    parse_background_pos_single, parse_border_radius_lengths, parse_clip_path,
+    parse_single_border_radius_length, vector,
 };
 use crate::values::{
     parse_color, parse_length, parse_single_shadow, split_top_level_commas, split_top_level_spaces,
@@ -185,7 +185,7 @@ pub enum Value {
     Scalar(f32),
     Color(CssColor),
     Color4([CssColor; 4]),
-    Radii([f32; 4]),
+    Radii([LengthVal; 4]),
     Length(LengthVal),
     BgPosAxis(Vec<BgPos>),
     BgPosList(Vec<(BgPos, BgPos)>),
@@ -197,6 +197,26 @@ pub enum Value {
 }
 fn mix(a: f32, b: f32, p: f32) -> f32 {
     a + (b - a) * p
+}
+fn clamp_non_negative_length(v: LengthVal) -> LengthVal {
+    match v {
+        LengthVal::Px(n) => LengthVal::Px(n.max(0.0)),
+        LengthVal::Percent(n) => LengthVal::Percent(n.max(0.0)),
+        other => other,
+    }
+}
+fn lcm_capped(a: usize, b: usize) -> usize {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    let cap = a.max(b).max(256);
+    (a / x).saturating_mul(b).min(cap)
 }
 pub(crate) fn length(a: LengthVal, b: LengthVal, p: f32) -> LengthVal {
     let parts = |v| match v {
@@ -313,10 +333,10 @@ fn mix_clip_path(a: Option<ClipPath>, b: Option<ClipPath>, p: f32) -> Option<Cli
                 length(ea[3].clone(), eb[3].clone(), p),
             ],
             round: [
-                mix(ra[0], rb[0], p).max(0.0),
-                mix(ra[1], rb[1], p).max(0.0),
-                mix(ra[2], rb[2], p).max(0.0),
-                mix(ra[3], rb[3], p).max(0.0),
+                clamp_non_negative_length(length(ra[0].clone(), rb[0].clone(), p)),
+                clamp_non_negative_length(length(ra[1].clone(), rb[1].clone(), p)),
+                clamp_non_negative_length(length(ra[2].clone(), rb[2].clone(), p)),
+                clamp_non_negative_length(length(ra[3].clone(), rb[3].clone(), p)),
             ],
         }),
         (
@@ -376,11 +396,11 @@ impl Value {
             "font-size" => Self::Scalar(s.font_size),
             "fill-opacity" => Self::Scalar(s.vector_style().fill_opacity.unwrap_or(1.0)),
             "stroke-opacity" => Self::Scalar(s.vector_style().stroke_opacity.unwrap_or(1.0)),
-            "border-top-left-radius" => Self::Scalar(s.border_radius[0]),
-            "border-top-right-radius" => Self::Scalar(s.border_radius[1]),
-            "border-bottom-right-radius" => Self::Scalar(s.border_radius[2]),
-            "border-bottom-left-radius" => Self::Scalar(s.border_radius[3]),
-            "border-radius" => Self::Radii(s.border_radius),
+            "border-top-left-radius" => Self::Length(s.border_radius_len[0].clone()),
+            "border-top-right-radius" => Self::Length(s.border_radius_len[1].clone()),
+            "border-bottom-right-radius" => Self::Length(s.border_radius_len[2].clone()),
+            "border-bottom-left-radius" => Self::Length(s.border_radius_len[3].clone()),
+            "border-radius" => Self::Radii(s.border_radius_len.clone()),
             "color" => Self::Color(s.color),
             "background-color" | "background" => Self::Color(s.background_color),
             "border-top-color" => Self::Color(s.border_top_color),
@@ -393,16 +413,26 @@ impl Value {
                 s.border_bottom_color,
                 s.border_left_color,
             ]),
-            "fill" => Self::Color(match s.fill {
-                SvgPaint::Color(c) => c,
-                SvgPaint::CurrentColor => s.color,
-                SvgPaint::Unspecified => CssColor::BLACK,
-            }),
-            "stroke" => Self::Color(match s.stroke {
-                SvgPaint::Color(c) => c,
-                SvgPaint::CurrentColor => s.color,
-                SvgPaint::Unspecified => CssColor::TRANSPARENT,
-            }),
+            "fill" => {
+                if s.vector_style().fill_url.is_some() {
+                    return None;
+                }
+                Self::Color(match s.fill {
+                    SvgPaint::Color(c) => c,
+                    SvgPaint::CurrentColor => s.color,
+                    SvgPaint::Unspecified => CssColor::BLACK,
+                })
+            }
+            "stroke" => {
+                if s.vector_style().stroke_url.is_some() {
+                    return None;
+                }
+                Self::Color(match s.stroke {
+                    SvgPaint::Color(c) => c,
+                    SvgPaint::CurrentColor => s.color,
+                    SvgPaint::Unspecified => CssColor::TRANSPARENT,
+                })
+            }
             "stroke-dashoffset" => Self::Length(
                 s.vector_style()
                     .stroke_dashoffset
@@ -472,8 +502,10 @@ impl Value {
             "border-top-left-radius"
             | "border-top-right-radius"
             | "border-bottom-right-radius"
-            | "border-bottom-left-radius" => Self::Scalar(parse_single_border_radius(v, ctx)?),
-            "border-radius" => Self::Radii(parse_border_radius_list(v, ctx)?),
+            | "border-bottom-left-radius" => {
+                Self::Length(parse_single_border_radius_length(v, ctx)?)
+            }
+            "border-radius" => Self::Radii(parse_border_radius_lengths(v, ctx)?),
             "color"
             | "background-color"
             | "background"
@@ -586,11 +618,11 @@ impl Value {
                 mix_color(a[2], b[2], p),
                 mix_color(a[3], b[3], p),
             ]),
-            (Self::Radii(a), Self::Radii(b)) => Self::Radii([
-                mix(a[0], b[0], p).max(0.0),
-                mix(a[1], b[1], p).max(0.0),
-                mix(a[2], b[2], p).max(0.0),
-                mix(a[3], b[3], p).max(0.0),
+            (Self::Radii([a0, a1, a2, a3]), Self::Radii([b0, b1, b2, b3])) => Self::Radii([
+                clamp_non_negative_length(length(a0, b0, p)),
+                clamp_non_negative_length(length(a1, b1, p)),
+                clamp_non_negative_length(length(a2, b2, p)),
+                clamp_non_negative_length(length(a3, b3, p)),
             ]),
             (Self::Length(x), Self::Length(y)) => Self::Length(length(x, y, p)),
             (Self::BgPosAxis(a), Self::BgPosAxis(b)) => {
@@ -601,7 +633,7 @@ impl Value {
                         Self::BgPosAxis(b)
                     }
                 } else {
-                    let len = a.len().max(b.len());
+                    let len = lcm_capped(a.len(), b.len());
                     let mut out = Vec::with_capacity(len);
                     for i in 0..len {
                         out.push(mix_bg_pos(a[i % a.len()], b[i % b.len()], p));
@@ -617,7 +649,7 @@ impl Value {
                         Self::BgPosList(b)
                     }
                 } else {
-                    let len = a.len().max(b.len());
+                    let len = lcm_capped(a.len(), b.len());
                     let mut out = Vec::with_capacity(len);
                     for i in 0..len {
                         let (ax, ay) = a[i % a.len()];
@@ -652,12 +684,20 @@ impl Value {
             ("font-size", Self::Scalar(n)) => s.font_size = n.max(0.),
             ("fill-opacity", Self::Scalar(n)) => s.set_fill_opacity(n),
             ("stroke-opacity", Self::Scalar(n)) => s.set_stroke_opacity(n),
-            ("border-top-left-radius", Self::Scalar(r)) => s.border_radius[0] = r.max(0.),
-            ("border-top-right-radius", Self::Scalar(r)) => s.border_radius[1] = r.max(0.),
-            ("border-bottom-right-radius", Self::Scalar(r)) => s.border_radius[2] = r.max(0.),
-            ("border-bottom-left-radius", Self::Scalar(r)) => s.border_radius[3] = r.max(0.),
+            ("border-top-left-radius", Self::Length(r)) => {
+                s.set_border_radius_corner(0, clamp_non_negative_length(r));
+            }
+            ("border-top-right-radius", Self::Length(r)) => {
+                s.set_border_radius_corner(1, clamp_non_negative_length(r));
+            }
+            ("border-bottom-right-radius", Self::Length(r)) => {
+                s.set_border_radius_corner(2, clamp_non_negative_length(r));
+            }
+            ("border-bottom-left-radius", Self::Length(r)) => {
+                s.set_border_radius_corner(3, clamp_non_negative_length(r));
+            }
             ("border-radius", Self::Radii(r)) => {
-                s.border_radius = r.map(|v| v.max(0.));
+                s.set_border_radius(r.map(clamp_non_negative_length));
             }
             ("color", Self::Color(c)) => s.color = c,
             ("background" | "background-color", Self::Color(c)) => s.background_color = c,
@@ -691,8 +731,14 @@ impl Value {
                 s.border_left_color = l;
                 s.border_current_color = [false; 4];
             }
-            ("fill", Self::Color(c)) => s.fill = SvgPaint::Color(c),
-            ("stroke", Self::Color(c)) => s.stroke = SvgPaint::Color(c),
+            ("fill", Self::Color(c)) => {
+                s.fill = SvgPaint::Color(c);
+                s.set_fill_url(None);
+            }
+            ("stroke", Self::Color(c)) => {
+                s.stroke = SvgPaint::Color(c);
+                s.set_stroke_url(None);
+            }
             ("stroke-dashoffset", Self::Length(v)) => s.set_stroke_dashoffset(v),
             ("stroke-width", Self::Length(v)) => s.set_stroke_width(v),
             ("background-position", Self::BgPosList(pairs)) => {
@@ -793,7 +839,7 @@ fn insert_frame_property<'a>(
                     ("border-bottom-right-radius", br),
                     ("border-bottom-left-radius", bl),
                 ] {
-                    frame_vals.insert(k, Value::Scalar(r));
+                    frame_vals.insert(k, Value::Length(r));
                 }
             }
         }
@@ -1431,5 +1477,88 @@ mod tests {
             .find(|(k, _)| k == "margin-left")
             .map(|(_, v)| v.clone());
         assert_eq!(ml, Some(Value::Length(LengthVal::Px(100.0))));
+    }
+
+    #[test]
+    fn percentage_border_radius_interpolates_without_sentinel_spike() {
+        let mut st = ComputedStyle::default();
+        let ctx = UnitContext::default();
+
+        // Shorthand border-radius: 0% -> 50% at t=0.5 must be 25%, not 4999.5px.
+        let a = Value::parse("border-radius", "0%", &st, ctx).unwrap();
+        let b = Value::parse("border-radius", "50%", &st, ctx).unwrap();
+        a.interpolate(b, 0.5).apply("border-radius", &mut st);
+        assert_eq!(st.border_radius_len, [
+            LengthVal::Percent(25.0),
+            LengthVal::Percent(25.0),
+            LengthVal::Percent(25.0),
+            LengthVal::Percent(25.0),
+        ]);
+        assert_eq!(st.resolved_border_radius(100.0, 100.0), [25.0; 4]);
+
+        // Corner longhand: 0% -> 50% at t=0.5 must be 25%.
+        let ca = Value::parse("border-top-left-radius", "0%", &st, ctx).unwrap();
+        let cb = Value::parse("border-top-left-radius", "50%", &st, ctx).unwrap();
+        ca.interpolate(cb, 0.5)
+            .apply("border-top-left-radius", &mut st);
+        assert_eq!(st.border_radius_len[0], LengthVal::Percent(25.0));
+
+        // Mixed length + percentage: 10px -> 50% at t=0.5 -> calc(25% + 5px) -> 30px on 100x100.
+        let ma = Value::parse("border-top-right-radius", "10px", &st, ctx).unwrap();
+        let mb = Value::parse("border-top-right-radius", "50%", &st, ctx).unwrap();
+        ma.interpolate(mb, 0.5)
+            .apply("border-top-right-radius", &mut st);
+        assert_eq!(
+            st.border_radius_len[1],
+            LengthVal::Calc {
+                px: 5.0,
+                percent: 25.0
+            }
+        );
+        assert_eq!(st.resolved_border_radius(100.0, 100.0)[1], 30.0);
+    }
+
+    #[test]
+    fn repeatable_background_position_lists_expand_to_lcm() {
+        let mut st = ComputedStyle::default();
+        st.background_layers = vec![crate::BackgroundLayer::default(); 6];
+        let ctx = UnitContext::default();
+
+        // 2-entry vs 3-entry background-position-x -> LCM = 6 entries.
+        let ax = Value::parse("background-position-x", "0%, 100%", &st, ctx).unwrap();
+        let bx = Value::parse("background-position-x", "0%, 50%, 100%", &st, ctx).unwrap();
+        ax.interpolate(bx, 0.5)
+            .apply("background-position-x", &mut st);
+        let xs: Vec<BgPos> = st.background_layers.iter().map(|l| l.pos_x).collect();
+        assert_eq!(
+            xs,
+            vec![
+                BgPos::Px(0.0),
+                BgPos::Ratio(0.75),
+                BgPos::Ratio(0.5),
+                BgPos::Ratio(0.5),
+                BgPos::Ratio(0.25),
+                BgPos::Ratio(1.0),
+            ]
+        );
+
+        // 2-entry vs 3-entry background-position shorthand -> LCM = 6 pairs.
+        let ap = Value::parse("background-position", "0% 0%, 100% 100%", &st, ctx).unwrap();
+        let bp =
+            Value::parse("background-position", "0% 0%, 50% 50%, 100% 100%", &st, ctx).unwrap();
+        ap.interpolate(bp, 0.5)
+            .apply("background-position", &mut st);
+        let ys: Vec<BgPos> = st.background_layers.iter().map(|l| l.pos_y).collect();
+        assert_eq!(
+            ys,
+            vec![
+                BgPos::Px(0.0),
+                BgPos::Ratio(0.75),
+                BgPos::Ratio(0.5),
+                BgPos::Ratio(0.5),
+                BgPos::Ratio(0.25),
+                BgPos::Ratio(1.0),
+            ]
+        );
     }
 }

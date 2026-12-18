@@ -2259,3 +2259,63 @@ fn width_max_content_marquee_translate_uses_unclamped_intrinsic_width() {
         "1900|-950|400|matrix(1, 0, 0, 1, -950, 0)"
     );
 }
+
+#[test]
+fn computed_style_preserves_svg_paint_server_urls_and_percentage_border_radius_transitions() {
+    let mut rt = runtime();
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            var style = document.createElement('style');
+            style.textContent = `
+                #p_sheet { fill: url(#grad1); stroke: url(#grad2); }
+                #p_override { fill: url(#grad1); fill: rgb(10, 20, 30); }
+                #p_reset { fill: url(#grad1); fill: initial; stroke: url(#grad2); stroke: initial; }
+                #pill { width: 100px; height: 100px; border-radius: 0%; transition: border-radius 1000ms linear; }
+                #pill.round { border-radius: 50%; }
+            `;
+            document.head.appendChild(style);
+            var host = document.createElement('div');
+            host.innerHTML =
+                '<svg width="20" height="20">' +
+                  '<defs><linearGradient id="grad1"></linearGradient><linearGradient id="grad2"></linearGradient></defs>' +
+                  '<path id="p_inline" style="fill: url(#grad1); stroke: url(#grad2)" d="M0 0h10v10z"/>' +
+                  '<path id="p_attr" fill="url(#grad1)" stroke="url(#grad2)" d="M0 0h10v10z"/>' +
+                  '<path id="p_sheet" d="M0 0h10v10z"/>' +
+                  '<path id="p_override" d="M0 0h10v10z"/>' +
+                  '<path id="p_reset" d="M0 0h10v10z"/>' +
+                '</svg>' +
+                '<div id="pill"></div>';
+            document.body.appendChild(host);
+
+            var pill = document.getElementById('pill');
+            getComputedStyle(pill).borderRadius;
+            pill.className = 'round';
+            var anims = pill.getAnimations();
+            anims.forEach(a => { a.pause(); a.currentTime = 500; });
+
+            var pi = getComputedStyle(document.getElementById('p_inline'));
+            var pa = getComputedStyle(document.getElementById('p_attr'));
+            var ps = getComputedStyle(document.getElementById('p_sheet'));
+            var po = getComputedStyle(document.getElementById('p_override'));
+            var pr = getComputedStyle(document.getElementById('p_reset'));
+            var br = getComputedStyle(pill);
+            [
+                pi.fill,
+                pi.stroke,
+                pa.fill,
+                pa.stroke,
+                ps.fill,
+                ps.stroke,
+                po.fill,
+                pr.fill,
+                pr.stroke,
+                br.borderRadius,
+                br.borderTopLeftRadius
+            ].join('|')
+            "#
+        ),
+        "url(#grad1)|url(#grad2)|url(#grad1)|url(#grad2)|url(#grad1)|url(#grad2)|rgb(10, 20, 30)|rgb(0, 0, 0)|none|25%|25%"
+    );
+}

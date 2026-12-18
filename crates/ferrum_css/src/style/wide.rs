@@ -148,11 +148,11 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "padding-right" | "padding-inline-end" => fields!(padding_right),
         "padding-bottom" | "padding-block-end" => fields!(padding_bottom),
         "padding-left" | "padding-inline-start" => fields!(padding_left),
-        "border-radius" | "-webkit-border-radius" => fields!(border_radius),
-        "border-top-left-radius" => st.border_radius[0] = from.border_radius[0],
-        "border-top-right-radius" => st.border_radius[1] = from.border_radius[1],
-        "border-bottom-right-radius" => st.border_radius[2] = from.border_radius[2],
-        "border-bottom-left-radius" => st.border_radius[3] = from.border_radius[3],
+        "border-radius" | "-webkit-border-radius" => fields!(border_radius, border_radius_len),
+        "border-top-left-radius" => st.set_border_radius_corner(0, from.border_radius_len[0].clone()),
+        "border-top-right-radius" => st.set_border_radius_corner(1, from.border_radius_len[1].clone()),
+        "border-bottom-right-radius" => st.set_border_radius_corner(2, from.border_radius_len[2].clone()),
+        "border-bottom-left-radius" => st.set_border_radius_corner(3, from.border_radius_len[3].clone()),
         "border" => fields!(
             raw_border_width,
             border_style_none,
@@ -258,8 +258,14 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "appearance" | "-webkit-appearance" | "-moz-appearance" => fields!(appearance_none),
         "accent-color" => fields!(accent_color),
         "color" => fields!(color),
-        "fill" => fields!(fill),
-        "stroke" => fields!(stroke),
+        "fill" => {
+            fields!(fill);
+            st.set_fill_url(from.vector_style().fill_url.clone());
+        }
+        "stroke" => {
+            fields!(stroke);
+            st.set_stroke_url(from.vector_style().stroke_url.clone());
+        }
         "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-dashoffset"
         | "stroke-dasharray" | "fill-rule" | "text-anchor" | "dominant-baseline" => {
             vector::copy(st, from, name)

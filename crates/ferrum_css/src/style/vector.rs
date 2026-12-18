@@ -6,6 +6,8 @@ use std::rc::Rc;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VectorStyle {
+    pub fill_url: Option<String>,
+    pub stroke_url: Option<String>,
     pub fill_opacity: Option<f32>,
     pub stroke_opacity: Option<f32>,
     pub stroke_width: Option<LengthVal>,
@@ -19,6 +21,8 @@ pub struct VectorStyle {
 impl ComputedStyle {
     pub fn vector_style(&self) -> &VectorStyle {
         const EMPTY: VectorStyle = VectorStyle {
+            fill_url: None,
+            stroke_url: None,
             fill_opacity: None,
             stroke_opacity: None,
             stroke_width: None,
@@ -33,6 +37,18 @@ impl ComputedStyle {
 
     fn vector_mut(&mut self) -> &mut VectorStyle {
         Rc::make_mut(self.vector.get_or_insert_with(Default::default))
+    }
+
+    pub fn set_fill_url(&mut self, value: Option<String>) {
+        if value.is_some() || self.vector.is_some() {
+            self.vector_mut().fill_url = value;
+        }
+    }
+
+    pub fn set_stroke_url(&mut self, value: Option<String>) {
+        if value.is_some() || self.vector.is_some() {
+            self.vector_mut().stroke_url = value;
+        }
     }
 
     pub fn set_stroke_dashoffset(&mut self, value: LengthVal) {

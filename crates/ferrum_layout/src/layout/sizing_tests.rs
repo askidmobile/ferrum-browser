@@ -260,4 +260,38 @@ fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
         "min-width: max-content must override smaller max-width on flex item: {:?}",
         c[1]
     );
+
+    // Ancestor intrinsic sizing must include a child's intrinsic min-width override.
+    let d = boxes(
+        r#"
+        <div id="p_max">
+            <div id="c_max"><div class="wide"></div></div>
+        </div>
+        <div id="p_def">
+            <div id="c_def"><div class="wide"></div></div>
+        </div>
+        <div id="p_min">
+            <div id="c_min"><div class="wide"></div></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #p_max, #p_def { width: max-content; }
+        #p_min { width: min-content; }
+        #c_max, #c_min { max-width: 50px; min-width: max-content; }
+        #c_def { width: 50px; min-width: max-content; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["p_max", "c_max", "p_def", "c_def", "p_min", "c_min"],
+    );
+    for (idx, name) in ["p_max", "c_max", "p_def", "c_def", "p_min", "c_min"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            (d[idx].width - 300.0).abs() < 0.5,
+            "expected {name} width 300px, got {:?}",
+            d[idx]
+        );
+    }
 }

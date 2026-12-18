@@ -368,7 +368,7 @@ pub struct PositionedPseudo {
 pub enum ClipPath {
     Inset {
         edges: [LengthVal; 4],
-        round: [f32; 4],
+        round: [LengthVal; 4],
     },
     Circle {
         radius: LengthVal,
@@ -426,13 +426,14 @@ impl ClipPath {
                     fmt_len(&edges[2]),
                     fmt_len(&edges[3])
                 );
-                if round.iter().any(|&r| r > 0.) {
+                let has_round = round.iter().any(|r| !matches!(r, LengthVal::Px(v) | LengthVal::Percent(v) if *v <= 0.));
+                if has_round {
                     format!(
-                        "inset({base} round {}px {}px {}px {}px)",
-                        (round[0] * 1000.).round() / 1000.,
-                        (round[1] * 1000.).round() / 1000.,
-                        (round[2] * 1000.).round() / 1000.,
-                        (round[3] * 1000.).round() / 1000.,
+                        "inset({base} round {} {} {} {})",
+                        fmt_len(&round[0]),
+                        fmt_len(&round[1]),
+                        fmt_len(&round[2]),
+                        fmt_len(&round[3]),
                     )
                 } else {
                     format!("inset({base})")
@@ -544,6 +545,7 @@ pub struct StyleData {
     pub border_bottom_color: CssColor,
     pub border_left_color: CssColor,
     pub border_radius: [f32; 4],
+    pub border_radius_len: [LengthVal; 4],
 
     pub background_color: CssColor,
     pub background_gradient: Option<std::rc::Rc<[Gradient]>>,
@@ -719,6 +721,12 @@ impl Default for StyleData {
             border_bottom_color: CssColor::BLACK,
             border_left_color: CssColor::BLACK,
             border_radius: [0.0; 4],
+            border_radius_len: [
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+            ],
 
             background_color: CssColor::TRANSPARENT,
             background_gradient: None,
@@ -851,6 +859,36 @@ impl StyleData {
             out.push(u.as_str());
         }
         out
+    }
+
+    pub fn set_border_radius_corner(&mut self, index: usize, value: LengthVal) {
+        self.border_radius[index] = radius_px_fallback(&value);
+        self.border_radius_len[index] = value;
+    }
+
+    pub fn set_border_radius(&mut self, values: [LengthVal; 4]) {
+        for (i, v) in values.into_iter().enumerate() {
+            self.set_border_radius_corner(i, v);
+        }
+    }
+
+    pub fn has_border_radius(&self) -> bool {
+        self.border_radius_len.iter().any(|r| match r {
+            LengthVal::Px(v) | LengthVal::Percent(v) => *v > 0.0,
+            LengthVal::Calc { px, percent } => *px > 0.0 || *percent > 0.0,
+            LengthVal::Math(_) => true,
+            LengthVal::Auto | LengthVal::None => false,
+        })
+    }
+
+    pub fn resolved_border_radius(&self, width: f32, height: f32) -> [f32; 4] {
+        let basis = width.min(height).max(0.0);
+        [
+            self.border_radius_len[0].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[1].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[2].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[3].resolve_or(basis, 0.0).max(0.0),
+        ]
     }
 
     /// Compact bitmask of non-layout stacking-context / containing-block flags
@@ -1716,7 +1754,7 @@ fn compute_node<'a, 'b>(
                 || ast.border_right_width > 0.0
                 || ast.border_bottom_width > 0.0
                 || ast.border_left_width > 0.0
-                || ast.border_radius.iter().any(|&r| r > 0.0)
+                || ast.has_border_radius()
                 || !ast.width.is_auto()
                 || !ast.height.is_auto()
                 || !ast.right.is_auto()
@@ -2628,28 +2666,28 @@ fn apply_declaration(
             }
         }
         "border-radius" => {
-            if let Some(r) = parse_border_radius_list(val, ctx) {
-                st.border_radius = r;
+            if let Some(r) = parse_border_radius_lengths(val, ctx) {
+                st.set_border_radius(r);
             }
         }
         "border-top-left-radius" => {
-            if let Some(r) = parse_single_border_radius(val, ctx) {
-                st.border_radius[0] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(0, r);
             }
         }
         "border-top-right-radius" => {
-            if let Some(r) = parse_single_border_radius(val, ctx) {
-                st.border_radius[1] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(1, r);
             }
         }
         "border-bottom-right-radius" => {
-            if let Some(r) = parse_single_border_radius(val, ctx) {
-                st.border_radius[2] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(2, r);
             }
         }
         "border-bottom-left-radius" => {
-            if let Some(r) = parse_single_border_radius(val, ctx) {
-                st.border_radius[3] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(3, r);
             }
         }
         "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-dashoffset"
@@ -2657,17 +2695,49 @@ fn apply_declaration(
             vector::apply(st, prop, val, ctx)
         }
         "fill" | "stroke" => {
-            let value = if val.eq_ignore_ascii_case("none") {
-                Some(SvgPaint::Color(CssColor::TRANSPARENT))
-            } else if val.eq_ignore_ascii_case("currentcolor") {
-                Some(SvgPaint::CurrentColor)
-            } else if val.eq_ignore_ascii_case("initial") {
-                Some(SvgPaint::Color(if prop=="fill"{CssColor::BLACK}else{CssColor::TRANSPARENT}))
+            let trimmed = val.trim();
+            if trimmed
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+                && let Some((_, end)) = parse_url_fn_at(trimmed)
+            {
+                let rest = trimmed[end..].trim();
+                let rest_valid = rest.is_empty()
+                    || rest.eq_ignore_ascii_case("none")
+                    || rest.eq_ignore_ascii_case("currentcolor")
+                    || parse_color_themed(rest, cc, dark).is_some();
+                if rest_valid {
+                    if prop == "fill" {
+                        st.fill = SvgPaint::Unspecified;
+                        st.set_fill_url(Some(trimmed.to_owned()));
+                    } else {
+                        st.stroke = SvgPaint::Unspecified;
+                        st.set_stroke_url(Some(trimmed.to_owned()));
+                    }
+                }
             } else {
-                parse_color_themed(val, cc, dark).map(SvgPaint::Color)
-            };
-            if let Some(paint) = value {
-                if prop=="fill" { st.fill = paint; } else { st.stroke = paint; }
+                let value = if trimmed.eq_ignore_ascii_case("none") {
+                    Some(SvgPaint::Color(CssColor::TRANSPARENT))
+                } else if trimmed.eq_ignore_ascii_case("currentcolor") {
+                    Some(SvgPaint::CurrentColor)
+                } else if trimmed.eq_ignore_ascii_case("initial") {
+                    Some(SvgPaint::Color(if prop == "fill" {
+                        CssColor::BLACK
+                    } else {
+                        CssColor::TRANSPARENT
+                    }))
+                } else {
+                    parse_color_themed(trimmed, cc, dark).map(SvgPaint::Color)
+                };
+                if let Some(paint) = value {
+                    if prop == "fill" {
+                        st.fill = paint;
+                        st.set_fill_url(None);
+                    } else {
+                        st.stroke = paint;
+                        st.set_stroke_url(None);
+                    }
+                }
             }
         }
         "color" => {
@@ -3947,20 +4017,43 @@ fn invert_bg_pos(pos: BgPos) -> BgPos {
     }
 }
 
-pub(crate) fn parse_single_border_radius(tok: &str, ctx: UnitContext) -> Option<f32> {
-    let p = tok.trim();
-    if p.ends_with('%') {
-        p.trim_end_matches('%')
-            .parse::<f32>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .map(|pct| if pct >= 50.0 { 9999.0 } else { pct })
-    } else {
-        parse_px(p, ctx).filter(|n| n.is_finite() && *n >= 0.0)
+fn radius_px_fallback(len: &LengthVal) -> f32 {
+    match len {
+        LengthVal::Px(n) => n.max(0.0),
+        LengthVal::Percent(pct) => {
+            if *pct >= 50.0 {
+                9999.0
+            } else {
+                pct.max(0.0)
+            }
+        }
+        other => other.resolve_or(0.0, 0.0).max(0.0),
     }
 }
 
-pub(crate) fn parse_border_radius_list(val: &str, ctx: UnitContext) -> Option<[f32; 4]> {
+fn parse_border_radius_atom(tok: &str, ctx: UnitContext) -> Option<LengthVal> {
+    let len = parse_length(tok.trim(), ctx)?;
+    match len {
+        LengthVal::Auto | LengthVal::None => None,
+        LengthVal::Px(n) | LengthVal::Percent(n) if !n.is_finite() || n < 0.0 => None,
+        other => Some(other),
+    }
+}
+
+pub(crate) fn parse_single_border_radius_length(tok: &str, ctx: UnitContext) -> Option<LengthVal> {
+    let toks = split_top_level_spaces(tok.trim());
+    match toks.as_slice() {
+        [first] => parse_border_radius_atom(first, ctx),
+        [first, second] => {
+            let a = parse_border_radius_atom(first, ctx)?;
+            let _ = parse_border_radius_atom(second, ctx)?;
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_border_radius_lengths(val: &str, ctx: UnitContext) -> Option<[LengthVal; 4]> {
     let before_slash = val.split('/').next().unwrap_or(val);
     let tokens = split_top_level_spaces(before_slash);
     if tokens.is_empty() || tokens.len() > 4 {
@@ -3968,7 +4061,7 @@ pub(crate) fn parse_border_radius_list(val: &str, ctx: UnitContext) -> Option<[f
     }
     let mut parts = Vec::with_capacity(tokens.len());
     for tok in tokens {
-        parts.push(parse_single_border_radius(tok, ctx)?);
+        parts.push(parse_border_radius_atom(tok, ctx)?);
     }
     expand_box_4(&parts)
 }
@@ -4342,8 +4435,8 @@ pub(crate) fn parse_clip_path(low: &str, ctx: UnitContext) -> Option<ClipPath> {
             .collect();
         let edges = expand_box_4(&parts)?;
         let round = after_round
-            .and_then(|r| parse_border_radius_list(r, ctx))
-            .unwrap_or([0.; 4]);
+            .and_then(|r| parse_border_radius_lengths(r, ctx))
+            .unwrap_or_else(|| std::array::from_fn(|_| LengthVal::Px(0.0)));
         return Some(ClipPath::Inset { edges, round });
     }
     if let Some(pos) = low.find("circle(") {

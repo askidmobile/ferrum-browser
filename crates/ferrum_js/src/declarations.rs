@@ -438,8 +438,16 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
             }
         }
         "opacity" => s.opacity.to_string(),
-        "fill" => svg_paint(s.fill, s.color, true),
-        "stroke" => svg_paint(s.stroke, s.color, false),
+        "fill" => s
+            .vector_style()
+            .fill_url
+            .clone()
+            .unwrap_or_else(|| svg_paint(s.fill, s.color, true)),
+        "stroke" => s
+            .vector_style()
+            .stroke_url
+            .clone()
+            .unwrap_or_else(|| svg_paint(s.stroke, s.color, false)),
         "fill-opacity" => s.vector_style().fill_opacity.unwrap_or(1.).to_string(),
         "stroke-opacity" => s.vector_style().stroke_opacity.unwrap_or(1.).to_string(),
         "stroke-width" => s.vector_style().stroke_width.as_ref().map(length).unwrap_or_else(|| "1px".into()),
@@ -587,21 +595,21 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
         "border-left-color" => color(s.border_left_color),
         "border-right-color" => color(s.border_right_color),
         "border-radius" => {
-            let [a, b, c, d] = s.border_radius;
+            let [a, b, c, d] = &s.border_radius_len;
             if a == b && b == c && c == d {
-                px(a)
+                length(a)
             } else if a == c && b == d {
-                format!("{} {}", px(a), px(b))
+                format!("{} {}", length(a), length(b))
             } else if b == d {
-                format!("{} {} {}", px(a), px(b), px(c))
+                format!("{} {} {}", length(a), length(b), length(c))
             } else {
-                format!("{} {} {} {}", px(a), px(b), px(c), px(d))
+                format!("{} {} {} {}", length(a), length(b), length(c), length(d))
             }
         }
-        "border-top-left-radius" => px(s.border_radius[0]),
-        "border-top-right-radius" => px(s.border_radius[1]),
-        "border-bottom-right-radius" => px(s.border_radius[2]),
-        "border-bottom-left-radius" => px(s.border_radius[3]),
+        "border-top-left-radius" => length(&s.border_radius_len[0]),
+        "border-top-right-radius" => length(&s.border_radius_len[1]),
+        "border-bottom-right-radius" => length(&s.border_radius_len[2]),
+        "border-bottom-left-radius" => length(&s.border_radius_len[3]),
         "order" => s.order.to_string(),
         "object-fit" => keyword(s.object_fit),
         "object-position" => format!("{} {}", length(&s.object_position[0]), length(&s.object_position[1])),

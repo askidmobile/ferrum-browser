@@ -276,6 +276,7 @@ impl LayoutTree {
             if let Some(st) = node.dom_node.and_then(|id| changed.get(&id)) {
                 if (node.style.opacity - st.opacity).abs() > 1e-4
                     || node.style.border_radius != st.border_radius
+                    || node.style.border_radius_len != st.border_radius_len
                     || node.style.box_shadows.len() != st.box_shadows.len()
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
@@ -1349,7 +1350,20 @@ fn measure_intrinsic_width_inner(
         st.clone()
     };
     if let Some((rw, _)) = intrinsic_replaced_size(ctx, node_id, &st_intr, vw, vh) {
-        let w = rw + extra;
+        let mut w = rw + extra;
+        if !ignore_self_width
+            && width_applies
+            && (st.max_width_intrinsic.is_intrinsic() || st.min_width_intrinsic.is_intrinsic())
+        {
+            let mut unconstrained = st_intr.clone();
+            unconstrained.width = LengthVal::Auto;
+            unconstrained.min_width = LengthVal::Auto;
+            unconstrained.max_width = LengthVal::None;
+            let raw_outer = intrinsic_replaced_size(ctx, node_id, &unconstrained, vw, vh)
+                .map(|(urw, _)| urw + extra)
+                .unwrap_or(w);
+            w = apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), w);
+        }
         if !ignore_self_width {
             ctx.intrinsic_cache.insert(node_id, w);
         }
@@ -1366,11 +1380,14 @@ fn measure_intrinsic_width_inner(
         }
     };
     if width_applies && let Some(ew) = definite_w {
-        let w = if st.box_sizing == BoxSizing::BorderBox {
+        let mut w = if st.box_sizing == BoxSizing::BorderBox {
             ew + mar.horizontal()
         } else {
             ew + extra
         };
+        if st.max_width_intrinsic.is_intrinsic() || st.min_width_intrinsic.is_intrinsic() {
+            w = apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, None, w);
+        }
         ctx.intrinsic_cache.insert(node_id, w);
         return w;
     }
@@ -1385,31 +1402,12 @@ fn measure_intrinsic_width_inner(
         ctx.depth += 1;
         let content_w = measure_grid_intrinsic_width(ctx, node_id, &st, false);
         ctx.depth -= 1;
-        let mut result = content_w + extra;
-        if !ignore_self_width
-            && width_applies
-            && !indefinite(&st.max_width)
-            && let Some(xw) = st.max_width.resolve(ctx.viewport_w)
-        {
-            let cap = if st.box_sizing == BoxSizing::BorderBox {
-                (xw + mar.horizontal()).max(extra)
-            } else {
-                xw + extra
-            };
-            result = result.min(cap);
-        }
-        if !ignore_self_width
-            && width_applies
-            && !indefinite(&st.min_width)
-            && let Some(mw) = st.min_width.resolve(ctx.viewport_w)
-        {
-            let floor = if st.box_sizing == BoxSizing::BorderBox {
-                (mw + mar.horizontal()).max(extra)
-            } else {
-                mw + extra
-            };
-            result = result.max(floor);
-        }
+        let raw_outer = content_w + extra;
+        let result = if !ignore_self_width && width_applies {
+            apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+        } else {
+            raw_outer
+        };
         if !ignore_self_width {
             ctx.intrinsic_cache.insert(node_id, result);
         }
@@ -1484,10 +1482,37 @@ fn measure_intrinsic_width_inner(
     if st.display == Display::Inline && (leading > 0. || pending > 0.) {
         ctx.inline_spaces.insert(node_id, (leading,pending));
     }
-    let mut result = sum_inline.max(max_block) + extra;
-    if !ignore_self_width
-        && width_applies
-        && !indefinite(&st.max_width)
+    let raw_outer = sum_inline.max(max_block) + extra;
+    let result = if !ignore_self_width && width_applies {
+        apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+    } else {
+        raw_outer
+    };
+    if !ignore_self_width {
+        ctx.intrinsic_cache.insert(node_id, result);
+    }
+    result
+}
+
+fn apply_intrinsic_max_constraints(
+    ctx: &mut LayoutSession<'_, '_>,
+    node_id: NodeId,
+    st: &ComputedStyle,
+    mar: EdgeSizes,
+    extra: f32,
+    mut raw_outer: Option<f32>,
+    mut result: f32,
+) -> f32 {
+    let indefinite = |length: &LengthVal| {
+        matches!(
+            length,
+            LengthVal::Percent(_) | LengthVal::Math(_) | LengthVal::Calc { .. }
+        )
+    };
+    let mut get_raw_max = |ctx: &mut LayoutSession<'_, '_>| -> f32 {
+        *raw_outer.get_or_insert_with(|| measure_intrinsic_width_inner(ctx, node_id, true, true))
+    };
+    if !indefinite(&st.max_width)
         && let Some(xw) = st.max_width.resolve(ctx.viewport_w)
     {
         let cap = if st.box_sizing == BoxSizing::BorderBox {
@@ -1496,10 +1521,20 @@ fn measure_intrinsic_width_inner(
             xw + extra
         };
         result = result.min(cap);
+    } else {
+        match st.max_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+                let cap = get_raw_max(ctx);
+                result = result.min(cap);
+            }
+            IntrinsicSize::MinContent => {
+                let cap = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                result = result.min(cap);
+            }
+        }
     }
-    if !ignore_self_width
-        && width_applies
-        && !indefinite(&st.min_width)
+    if !indefinite(&st.min_width)
         && let Some(mw) = st.min_width.resolve(ctx.viewport_w)
     {
         let floor = if st.box_sizing == BoxSizing::BorderBox {
@@ -1508,11 +1543,74 @@ fn measure_intrinsic_width_inner(
             mw + extra
         };
         result = result.max(floor);
-    }
-    if !ignore_self_width {
-        ctx.intrinsic_cache.insert(node_id, result);
+    } else {
+        match st.min_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+                let floor = get_raw_max(ctx);
+                result = result.max(floor);
+            }
+            IntrinsicSize::MinContent => {
+                let floor = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                result = result.max(floor);
+            }
+        }
     }
     result
+}
+
+fn apply_intrinsic_min_constraints(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    horizontal_pb: f32,
+    raw_min: f32,
+) -> f32 {
+    let mut content = raw_min;
+    // An absolute max-width constrains the intrinsic contribution. A
+    // cyclic percentage is resolved later against the resulting float.
+    if let LengthVal::Px(max) = style.max_width {
+        let cap = if style.box_sizing == BoxSizing::BorderBox {
+            max - horizontal_pb
+        } else {
+            max
+        };
+        content = content.min(cap.max(0.));
+    } else {
+        match style.max_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+                content = content.min(raw_min);
+            }
+            IntrinsicSize::MaxContent => {
+                let cap = intrinsic_max_content_box_width(ctx, id, style, true);
+                content = content.min(cap);
+            }
+        }
+    }
+    // The automatic minimum size of a flex/grid item includes its own
+    // min-width constraint (e.g. Market footer columns rely on a 280px
+    // minimum so flex shrinking never squeezes a grid below its columns).
+    if let Some(min_w) = style.min_width.resolve(0.0) {
+        let floor = if style.box_sizing == BoxSizing::BorderBox {
+            (min_w - horizontal_pb).max(0.0)
+        } else {
+            min_w.max(0.0)
+        };
+        content = content.max(floor);
+    } else {
+        match style.min_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+                content = content.max(raw_min);
+            }
+            IntrinsicSize::MaxContent => {
+                let floor = intrinsic_max_content_box_width(ctx, id, style, true);
+                content = content.max(floor);
+            }
+        }
+    }
+    content
 }
 
 fn measure_grid_item(ctx: &mut LayoutSession<'_, '_>, cid: NodeId, min_only: bool) -> f32 {
@@ -1621,7 +1719,31 @@ fn min_width_contribution(
                     floor = floor.max(w);
                 }
             }
-            let result = width.min(cap).max(floor) + edges + margin.horizontal();
+            let mut clamped = width.min(cap).max(floor);
+            if !ignore_self_width
+                && width_applies
+                && (style.max_width_intrinsic.is_intrinsic()
+                    || style.min_width_intrinsic.is_intrinsic())
+            {
+                let mut unconstrained = eff_style.clone();
+                unconstrained.width = LengthVal::Auto;
+                unconstrained.min_width = LengthVal::Auto;
+                unconstrained.max_width = LengthVal::None;
+                let intr = intrinsic_replaced_size(ctx, id, &unconstrained, 0., 0.)
+                    .map(|(w, _)| w)
+                    .unwrap_or(width);
+                if style.max_width.resolve(0.).is_none()
+                    && style.max_width_intrinsic.is_intrinsic()
+                {
+                    clamped = clamped.min(intr);
+                }
+                if style.min_width.resolve(0.).is_none()
+                    && style.min_width_intrinsic.is_intrinsic()
+                {
+                    clamped = clamped.max(intr);
+                }
+            }
+            let result = clamped + edges + margin.horizontal();
             if preferred && !ignore_self_width { ctx.min_cache.insert(id, result); }
             return result;
         }
@@ -1636,16 +1758,14 @@ fn min_width_contribution(
     let edges = horizontal_pb + margin.horizontal();
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         ctx.depth += 1;
-        let mut value = measure_grid_intrinsic_width(ctx, id, &style, true) + edges;
-        if !ignore_self_width && let Some(min_w) = style.min_width.resolve(0.0) {
-            let floor = if style.box_sizing == BoxSizing::BorderBox {
-                (min_w - horizontal_pb).max(0.0) + edges
-            } else {
-                min_w.max(0.0) + edges
-            };
-            value = value.max(floor);
-        }
+        let raw_min = measure_grid_intrinsic_width(ctx, id, &style, true);
         ctx.depth -= 1;
+        let content = if !ignore_self_width && width_applies {
+            apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+        } else {
+            raw_min
+        };
+        let value = content + edges;
         if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
         return value;
     }
@@ -1681,24 +1801,12 @@ fn min_width_contribution(
         }
     }
     ctx.depth -= 1;
-    let mut content = width.max(row_sum);
-    // An absolute max-width constrains the intrinsic contribution. A
-    // cyclic percentage is resolved later against the resulting float.
-    if !ignore_self_width && let LengthVal::Px(max) = style.max_width {
-        let cap = if style.box_sizing == BoxSizing::BorderBox { max - horizontal_pb } else { max };
-        content = content.min(cap.max(0.));
-    }
-    // The automatic minimum size of a flex/grid item includes its own
-    // min-width constraint (e.g. Market footer columns rely on a 280px
-    // minimum so flex shrinking never squeezes a grid below its columns).
-    if !ignore_self_width && let Some(min_w) = style.min_width.resolve(0.0) {
-        let floor = if style.box_sizing == BoxSizing::BorderBox {
-            (min_w - horizontal_pb).max(0.0)
-        } else {
-            min_w.max(0.0)
-        };
-        content = content.max(floor);
-    }
+    let raw_min = width.max(row_sum);
+    let content = if !ignore_self_width && width_applies {
+        apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+    } else {
+        raw_min
+    };
     let value = content + edges;
     if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
     value

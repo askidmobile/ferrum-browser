@@ -135,7 +135,7 @@ impl Planner<'_> {
         let has_overflow_hidden = style.overflow_hidden;
         let has_curved_overflow = has_overflow_hidden
             && !single_axis_clip(style)
-            && style.border_radius.iter().any(|&r| r > 0.);
+            && style.has_border_radius();
         let has_self_clip = style.clip_inset.is_some()
             || style.clip_path.is_some()
             || (style.clip_rect.is_some()
@@ -521,7 +521,10 @@ impl Placement<'_> {
         ];
         let outer = dims.border_box();
         let limit = (outer.width.min(outer.height) * 0.5).max(0.);
-        let mut radii = self.node.style.border_radius;
+        let mut radii = self
+            .node
+            .style
+            .resolved_border_radius(outer.width, outer.height);
         for (r, edge) in radii.iter_mut().zip(inset) {
             *r = (r.min(limit) - edge).max(0.);
         }

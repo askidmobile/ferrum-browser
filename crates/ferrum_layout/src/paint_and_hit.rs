@@ -475,7 +475,7 @@ fn direct_image(place:&Placement<'_>, params:&PaintWebpageParams<'_>)->bool {
     let st=&ln.style;
     ln.children.is_empty() && ln.text_runs.is_empty() && st.filters.is_none()
         && st.background_color.a==0 && st.background_gradient.is_none() && st.background_image_url.is_none()
-        && !st.has_mask_image && st.box_shadows.is_empty() && st.border_radius==[0.;4]
+        && !st.has_mask_image && st.box_shadows.is_empty() && !st.has_border_radius()
         && ln.dims.border.horizontal()==0. && ln.dims.border.vertical()==0.
         && ln.dom_node.is_some_and(|id| {
             params.doc.as_element(id).is_some_and(|el|el.tag_name=="img")
@@ -517,11 +517,12 @@ fn paint_node_pass(
         && (sy + sh < visible.y0 as f32 - 64.0 || sy > visible.y1 as f32 + 64.0) {
         return;
     }
+    let raw_radii = ln.style.resolved_border_radius(bb.width, bb.height);
     let radii = [
-        ln.style.border_radius[0] * z,
-        ln.style.border_radius[1] * z,
-        ln.style.border_radius[2] * z,
-        ln.style.border_radius[3] * z,
+        raw_radii[0] * z,
+        raw_radii[1] * z,
+        raw_radii[2] * z,
+        raw_radii[3] * z,
     ];
 
     if phase == Phase::Box && !ln.style.visibility_hidden {
@@ -1477,7 +1478,9 @@ fn visit_hits(
                     }
                 }
             }
-            Phase::Box | Phase::Replaced if inside(bb, ln.style.border_radius) => {
+            Phase::Box | Phase::Replaced
+                if inside(bb, ln.style.resolved_border_radius(bb.width, bb.height)) =>
+            {
                 if let Some(id) = ln.dom_node && visit(step.index, id, bb) {
                     return;
                 }
