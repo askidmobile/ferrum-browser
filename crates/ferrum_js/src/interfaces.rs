@@ -113,6 +113,7 @@ pub(crate) fn event_target(rt: &mut JsRuntime) -> ObjId {
 
 pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     let target = event_target(rt);
+    crate::media_query::install_screen(rt);
     let node = rt.dom_proto;
     rt.heap[node.0].proto = Some(target);
     rt.set_prop_raw(node, "constructor", JsVal::Object(node_ctor));

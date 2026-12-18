@@ -34,6 +34,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
         crate::events::install(rt);
         install_navigator(rt);
         rt.set_global_fn("fetch", crate::requests::fetch);
+        rt.set_global_fn("reportError", report_error);
         crate::url_api::install(rt);
         crate::pairs::install(rt);
         crate::blob::install(rt);
@@ -79,6 +80,18 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_canvas2d_prototype(rt);
     install_webgl_prototype(rt);
     crate::vm::wasm::install(rt);
+}
+
+/// `self.reportError(e)` (WHATWG HTML): runs "report an exception" so the
+/// error reaches `error` listeners and, unless canceled, the console.
+fn report_error(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
+    let Some(error) = args.first().cloned() else {
+        return Err(rt.throw_str(
+            "TypeError: Failed to execute 'reportError': 1 argument required, but only 0 present.",
+        ));
+    };
+    rt.report_exception(error);
+    Ok(JsVal::Undefined)
 }
 
 // ============================================================================
@@ -226,10 +239,9 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_prop_raw(scr, "availTop", JsVal::Number(0.0));
     rt.set_prop_raw(scr, "colorDepth", JsVal::Number(24.0));
     rt.set_prop_raw(scr, "pixelDepth", JsVal::Number(24.0));
-    let orient = rt.alloc_plain_obj();
-    rt.set_prop_raw(orient, "type", JsVal::str(if sw >= sh { "landscape-primary" } else { "portrait-primary" }));
-    rt.set_prop_raw(orient, "angle", JsVal::Number(if sw >= sh { 0.0 } else { 90.0 }));
-    rt.set_prop_raw(scr, "orientation", JsVal::Object(orient));
+    // `Screen.prototype` / `screen.orientation` (a `ScreenOrientation :
+    // EventTarget`) are wired in `interfaces::install` once `EventTarget`
+    // exists; see `media_query::install_screen`.
     rt.set_global("screen", JsVal::Object(scr));
 
     // `window.CSS` (`CSS.supports`, `CSS.escape`)
@@ -1272,7 +1284,7 @@ fn install_window_and_storage_and_fetch(rt: &mut JsRuntime) {
     rt.set_native_method(scheduler, "yield", |rt, _, _| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_native_method(scheduler, "postTask", |rt, _, _args| Ok(resolved(rt, JsVal::Undefined)));
     rt.set_global("scheduler", JsVal::Object(scheduler));
-    rt.set_global_fn("reportError", |_, _, _| Ok(JsVal::Undefined));
+    rt.set_global_fn("reportError", report_error);
     let speech = rt.alloc_plain_obj();
     rt.set_prop_raw(speech, "speaking", JsVal::Bool(false));
     rt.set_prop_raw(speech, "pending", JsVal::Bool(false));
