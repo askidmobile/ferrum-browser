@@ -1296,3 +1296,92 @@ fn offline_audio_dsp_curve_cancel_breakpoints_and_node_channel_config() {
         "2|max|speakers|2|clamped-max|2|explicit|NotSupportedError|NotSupportedError|NotSupportedError|NotSupportedError|InvalidStateError|InvalidStateError"
     );
 }
+
+#[test]
+fn offline_audio_param_value_setter_and_cancel_scheduled_values_curve() {
+    let mut rt = page("https://audio-dsp-r5.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r5 = {};
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+
+        // 1. Assigning AudioParam.value after setValueAtTime(0, 0) schedules on the timeline
+        //    so rendering produces unity gain (not silence).
+        var ctxVal = new OfflineAudioContext(1, 8, 3000);
+        var buf1 = ctxVal.createBuffer(1, 8, 3000);
+        buf1.getChannelData(0).fill(0.75);
+        var s1 = ctxVal.createBufferSource();
+        s1.buffer = buf1;
+        var g1 = ctxVal.createGain();
+        g1.gain.setValueAtTime(0, 0);
+        var afterSetZero = g1.gain.value;
+        g1.gain.value = 1;
+        var afterAssignOne = g1.gain.value;
+        r5.valRead = [
+            afterSetZero,
+            afterAssignOne,
+            g1.gain.defaultValue,
+            errName(() => { g1.gain.value = NaN; })
+        ].join('|');
+        s1.connect(g1).connect(ctxVal.destination);
+        s1.start(0);
+        ctxVal.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r5.valRender = [
+                Math.abs(d[0] - 0.75) < 1e-5,
+                Math.abs(d[7] - 0.75) < 1e-5
+            ].join('|');
+        });
+
+        // 2. cancelScheduledValues(0.5) inside setValueCurveAtTime([0, 0], 0, 1) removes the
+        //    spanning curve and restores intrinsic unity gain across the whole render.
+        var ctxCan = new OfflineAudioContext(1, 3000, 3000);
+        var buf2 = ctxCan.createBuffer(1, 3000, 3000);
+        buf2.getChannelData(0).fill(0.5);
+        var s2 = ctxCan.createBufferSource();
+        s2.buffer = buf2;
+        var g2 = ctxCan.createGain();
+        g2.gain.setValueCurveAtTime([0, 0], 0, 1);
+        g2.gain.cancelScheduledValues(0.5);
+        s2.connect(g2).connect(ctxCan.destination);
+        s2.start(0);
+        ctxCan.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r5.cancelCurve = [
+                Math.abs(d[0] - 0.5) < 1e-5,
+                Math.abs(d[1500] - 0.5) < 1e-5,
+                Math.abs(d[2999] - 0.5) < 1e-5
+            ].join('|');
+        });
+
+        // 3. cancelScheduledValues(1.0) at/after a curve's end keeps the finished curve.
+        var ctxKeep = new OfflineAudioContext(1, 3000, 3000);
+        var buf3 = ctxKeep.createBuffer(1, 3000, 3000);
+        buf3.getChannelData(0).fill(1.0);
+        var s3 = ctxKeep.createBufferSource();
+        s3.buffer = buf3;
+        var g3 = ctxKeep.createGain();
+        g3.gain.setValueCurveAtTime([0.25, 0.75], 0, 0.5);
+        g3.gain.cancelScheduledValues(0.5);
+        s3.connect(g3).connect(ctxKeep.destination);
+        s3.start(0);
+        ctxKeep.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r5.keepEndedCurve = [
+                Math.abs(d[0] - 0.25) < 1e-4,
+                Math.abs(d[750] - 0.5) < 1e-3,
+                Math.abs(d[2000] - 0.75) < 1e-4
+            ].join('|');
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r5.valRead"), "0|1|1|TypeError");
+    assert_eq!(eval(&mut rt, "r5.valRender"), "true|true");
+    assert_eq!(eval(&mut rt, "r5.cancelCurve"), "true|true|true");
+    assert_eq!(eval(&mut rt, "r5.keepEndedCurve"), "true|true|true");
+}

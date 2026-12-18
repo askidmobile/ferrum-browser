@@ -12,7 +12,7 @@ use crate::vm::JsRuntime;
 use dsp::{
     BufferSnapshot, ChannelConfig, ChannelCountMode, ChannelInterpretation, FilterType, GraphNode,
     GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES, ParamEvent, ParamSnapshot,
-    SAMPLE_TIME_EPS, Waveform, cancel_and_hold, render_graph,
+    SAMPLE_TIME_EPS, Waveform, cancel_and_hold, eval_param_events, render_graph,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -45,7 +45,10 @@ pub(crate) struct ContextData {
 
 struct AudioParamData {
     ctx: ObjId,
+    value: f64,
     default_value: f64,
+    min_value: f64,
+    max_value: f64,
     events: Vec<ParamEvent>,
     inputs: Vec<ObjId>,
 }
@@ -448,41 +451,37 @@ fn read_non_negative_time(rt: &mut JsRuntime, args: &[JsVal], idx: usize, name: 
 
 fn insert_param_event(rt: &mut JsRuntime, param_id: ObjId, ev: ParamEvent) -> Result<(), JsVal> {
     let events = &mut rt.web_audio.params.get_mut(&param_id).unwrap().events;
+    let t = ev.time();
+    let pos = events.partition_point(|existing| existing.time() <= t);
+    if let ParamEvent::SetValue { .. } = ev
+        && pos > 0
+        && matches!(events[pos - 1], ParamEvent::SetValue { time, .. } if time == t)
+    {
+        events[pos - 1] = ev;
+        return Ok(());
+    }
     if events.len() >= MAX_PARAM_EVENTS {
         return Err(rt.throw_str("RangeError: AudioParam automation event limit exceeded"));
     }
-    let t = ev.time();
-    let pos = events.partition_point(|existing| existing.time() <= t);
     events.insert(pos, ev);
     Ok(())
 }
 
 fn param_base_value(rt: &JsRuntime, param_id: ObjId) -> f64 {
-    let default_val = rt
-        .web_audio
-        .params
-        .get(&param_id)
-        .map_or(0.0, |p| p.default_value);
-    rt.heap[param_id.0]
-        .props
-        .get("value")
-        .map(|slot| slot.value.to_number())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default_val)
+    rt.web_audio.params.get(&param_id).map_or(0.0, |p| p.value)
 }
 
 fn make_audio_param(rt: &mut JsRuntime, ctx_id: ObjId, value: f64, min: f64, max: f64) -> ObjId {
     let proto = rt.dom_interfaces.get("AudioParam").copied();
     let param = rt.alloc_obj(proto, ObjectKind::Ordinary);
-    rt.set_prop_raw(param, "value", JsVal::Number(value));
-    rt.set_prop_raw(param, "defaultValue", JsVal::Number(value));
-    rt.set_prop_raw(param, "minValue", JsVal::Number(min));
-    rt.set_prop_raw(param, "maxValue", JsVal::Number(max));
     rt.web_audio.params.insert(
         param,
         AudioParamData {
             ctx: ctx_id,
+            value,
             default_value: value,
+            min_value: min,
+            max_value: max,
             events: Vec::new(),
             inputs: Vec::new(),
         },
@@ -491,6 +490,11 @@ fn make_audio_param(rt: &mut JsRuntime, ctx_id: ObjId, value: f64, min: f64, max
 }
 
 fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
+    let nyquist = rt
+        .web_audio
+        .contexts
+        .get(&ctx_id)
+        .map_or(24_000.0, |c| f64::from(c.sample_rate) * 0.5);
     let (iface, kind, num_inputs, num_outputs) = match method {
         "createGain" => {
             let gain = make_audio_param(rt, ctx_id, 1.0, -3.4028235e38, 3.4028235e38);
@@ -515,7 +519,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
             )
         }
         "createOscillator" => {
-            let frequency = make_audio_param(rt, ctx_id, 440.0, -24000.0, 24000.0);
+            let frequency = make_audio_param(rt, ctx_id, 440.0, -nyquist, nyquist);
             let detune = make_audio_param(rt, ctx_id, 0.0, -153600.0, 153600.0);
             (
                 "OscillatorNode",
@@ -530,7 +534,7 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
             )
         }
         "createBiquadFilter" => {
-            let frequency = make_audio_param(rt, ctx_id, 350.0, 0.0, 24000.0);
+            let frequency = make_audio_param(rt, ctx_id, 350.0, 0.0, nyquist);
             let detune = make_audio_param(rt, ctx_id, 0.0, -153600.0, 153600.0);
             let q = make_audio_param(rt, ctx_id, 1.0, -3.4028235e38, 3.4028235e38);
             let gain = make_audio_param(rt, ctx_id, 0.0, -40.0, 40.0);
@@ -1200,6 +1204,100 @@ pub(super) fn install(rt: &mut JsRuntime) {
 
     // `AudioParam`
     let (_, param_proto) = crate::channels::interface(rt, "AudioParam", illegal, false);
+    native_accessor_enum(
+        rt,
+        param_proto,
+        "value",
+        "get value",
+        |rt, this, _| {
+            let id = require_param(rt, &this)?;
+            let p = &rt.web_audio.params[&id];
+            let current_time = rt
+                .web_audio
+                .contexts
+                .get(&p.ctx)
+                .map_or(0.0, |c| c.current_time);
+            Ok(JsVal::Number(eval_param_events(
+                p.value,
+                &p.events,
+                current_time,
+            )))
+        },
+        "set value",
+        |rt, this, args| {
+            let id = require_param(rt, &this)?;
+            let value = read_finite_arg(rt, args, 0, "value")?;
+            let (ctx_id, inside_curve) = {
+                let p = &rt.web_audio.params[&id];
+                let current_time = rt
+                    .web_audio
+                    .contexts
+                    .get(&p.ctx)
+                    .map_or(0.0, |c| c.current_time);
+                let inside = p.events.iter().any(|ev| match *ev {
+                    ParamEvent::SetValueCurve {
+                        start_time,
+                        duration,
+                        cancel_time,
+                        ..
+                    } => {
+                        let full_end = start_time + duration;
+                        let eff_end = cancel_time.map_or(full_end, |ct| ct.min(full_end));
+                        start_time <= current_time && current_time < eff_end
+                    }
+                    _ => false,
+                });
+                (p.ctx, inside)
+            };
+            let current_time = rt
+                .web_audio
+                .contexts
+                .get(&ctx_id)
+                .map_or(0.0, |c| c.current_time);
+            rt.web_audio.params.get_mut(&id).unwrap().value = value;
+            if !inside_curve {
+                insert_param_event(
+                    rt,
+                    id,
+                    ParamEvent::SetValue {
+                        time: current_time,
+                        value,
+                    },
+                )?;
+            }
+            Ok(JsVal::Undefined)
+        },
+    );
+    native_getter_enum(
+        rt,
+        param_proto,
+        "defaultValue",
+        "get defaultValue",
+        |rt, this, _| {
+            let id = require_param(rt, &this)?;
+            Ok(JsVal::Number(rt.web_audio.params[&id].default_value))
+        },
+    );
+    native_getter_enum(
+        rt,
+        param_proto,
+        "minValue",
+        "get minValue",
+        |rt, this, _| {
+            let id = require_param(rt, &this)?;
+            Ok(JsVal::Number(rt.web_audio.params[&id].min_value))
+        },
+    );
+    native_getter_enum(
+        rt,
+        param_proto,
+        "maxValue",
+        "get maxValue",
+        |rt, this, _| {
+            let id = require_param(rt, &this)?;
+            Ok(JsVal::Number(rt.web_audio.params[&id].max_value))
+        },
+    );
     rt.set_native_method(param_proto, "setValueAtTime", |rt, this, args| {
         let id = require_param(rt, &this)?;
         let value = read_finite_arg(rt, args, 0, "value")?;
@@ -1286,7 +1384,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             .get_mut(&id)
             .unwrap()
             .events
-            .retain(|ev| ev.time() < cancel_time);
+            .retain(|ev| !ev.cancelled_by(cancel_time));
         Ok(this)
     });
     rt.set_native_method(param_proto, "cancelAndHoldAtTime", |rt, this, args| {

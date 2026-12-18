@@ -59,6 +59,26 @@ impl ParamEvent {
     pub(super) fn is_ramp(&self) -> bool {
         matches!(self, Self::LinearRamp { .. } | Self::ExponentialRamp { .. })
     }
+
+    /// Returns `true` if `cancelScheduledValues(cancel_time)` removes this event,
+    /// including any `SetValueCurve` whose active interval spans `cancel_time`.
+    pub(super) fn cancelled_by(&self, cancel_time: f64) -> bool {
+        if self.time() >= cancel_time {
+            return true;
+        }
+        if let Self::SetValueCurve {
+            start_time,
+            duration,
+            cancel_time: held_end,
+            ..
+        } = *self
+        {
+            let full_end = start_time + duration;
+            let eff_end = held_end.map_or(full_end, |ct| ct.min(full_end));
+            return start_time < cancel_time && eff_end > cancel_time;
+        }
+        false
+    }
 }
 
 pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) -> f64 {
@@ -85,7 +105,7 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
                 {
                     prev_v = eval_target(t0, v0, target, tau, prev_t.max(t0));
                 }
-                if t <= *end_time {
+                if t < *end_time {
                     let span = *end_time - prev_t;
                     if span <= 0.0 {
                         return *value;
@@ -102,7 +122,7 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
                 {
                     prev_v = eval_target(t0, v0, target, tau, prev_t.max(t0));
                 }
-                if t <= *end_time {
+                if t < *end_time {
                     let span = *end_time - prev_t;
                     if span <= 0.0 {
                         return *value;
@@ -111,7 +131,7 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
                     if prev_v * *value > 0.0 {
                         return prev_v * (*value / prev_v).powf(frac);
                     }
-                    return if t >= *end_time { *value } else { prev_v };
+                    return prev_v;
                 }
                 prev_t = *end_time;
                 prev_v = *value;
@@ -157,7 +177,7 @@ pub(super) fn eval_param_events(base_value: f64, events: &[ParamEvent], t: f64) 
                         let frac = pos - idx as f64;
                         values[idx] + (values[next] - values[idx]) * frac
                     };
-                    if t <= eff_end {
+                    if t < eff_end {
                         return eval_curve(t);
                     }
                     prev_t = eff_end;
@@ -283,12 +303,19 @@ impl ParamValues {
 }
 
 impl ParamSnapshot {
+    fn constant_value(&self, valid_nodes: &HashSet<ObjId>) -> Option<f64> {
+        if self.mod_inputs.iter().any(|id| valid_nodes.contains(id)) {
+            return None;
+        }
+        match self.events.as_slice() {
+            [] => Some(self.base_value),
+            [ParamEvent::SetValue { time, value }] if *time <= 0.0 => Some(*value),
+            _ => None,
+        }
+    }
+
     fn needs_sample_buffer(&self, valid_nodes: &HashSet<ObjId>) -> bool {
-        !self.events.is_empty()
-            || self
-                .mod_inputs
-                .iter()
-                .any(|id| valid_nodes.contains(id))
+        self.constant_value(valid_nodes).is_none()
     }
 
     fn sample(
@@ -301,8 +328,14 @@ impl ParamSnapshot {
             .mod_inputs
             .iter()
             .any(|id| rendered.contains_key(id));
-        if self.events.is_empty() && !has_mods {
-            return ParamValues::Constant(self.base_value);
+        if !has_mods {
+            match self.events.as_slice() {
+                [] => return ParamValues::Constant(self.base_value),
+                [ParamEvent::SetValue { time, value }] if *time <= 0.0 => {
+                    return ParamValues::Constant(*value);
+                }
+                _ => {}
+            }
         }
         let mut out = Vec::with_capacity(length);
         let inv_sr = 1.0 / sample_rate;
