@@ -355,14 +355,23 @@ fn mix_clip_path(a: Option<ClipPath>, b: Option<ClipPath>, p: f32) -> Option<Cli
             cx: length(cxa, cxb, p),
             cy: length(cya, cyb, p),
         }),
-        (Some(ClipPath::Polygon(pa)), Some(ClipPath::Polygon(pb))) if pa.len() == pb.len() => {
-            Some(ClipPath::Polygon(
-                pa.into_iter()
-                    .zip(pb)
-                    .map(|((ax, ay), (bx, by))| (length(ax, bx, p), length(ay, by, p)))
-                    .collect(),
-            ))
-        }
+        (
+            Some(ClipPath::Polygon {
+                evenodd: ea,
+                points: pa,
+            }),
+            Some(ClipPath::Polygon {
+                evenodd: eb,
+                points: pb,
+            }),
+        ) if ea == eb && pa.len() == pb.len() => Some(ClipPath::Polygon {
+            evenodd: ea,
+            points: pa
+                .into_iter()
+                .zip(pb)
+                .map(|((ax, ay), (bx, by))| (length(ax, bx, p), length(ay, by, p)))
+                .collect(),
+        }),
         (a, b) => {
             if p < 0.5 {
                 a

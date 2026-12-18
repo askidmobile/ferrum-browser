@@ -294,4 +294,26 @@ fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
             d[idx]
         );
     }
+
+    // Replaced elements (e.g. inline SVG) must also honor intrinsic min-width and max-width constraints.
+    let e = boxes(
+        r#"
+        <div id="sp_min"><svg id="svg_min" width="300" height="100"></svg></div>
+        <div id="sp_max"><svg id="svg_max" width="300" height="100"></svg></div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #sp_min, #sp_max { width: max-content; }
+        #svg_min { display: block; width: 50px; min-width: max-content; }
+        #svg_max { display: block; width: 500px; max-width: max-content; }
+        "#,
+        &["sp_min", "svg_min", "sp_max", "svg_max"],
+    );
+    for (idx, name) in ["sp_min", "svg_min", "sp_max", "svg_max"].iter().enumerate() {
+        assert!(
+            (e[idx].width - 300.0).abs() < 0.5,
+            "expected {name} width 300px, got {:?}",
+            e[idx]
+        );
+    }
 }

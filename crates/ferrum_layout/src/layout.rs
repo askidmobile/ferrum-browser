@@ -1222,19 +1222,45 @@ fn intrinsic_replaced_size(
         }
     };
 
-    let is_media_box = matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input;
-    if let Some(max_w) = style.max_width.resolve(containing_w) {
-        let mw = if style.box_sizing == BoxSizing::BorderBox {
-            (max_w - horiz_pb).max(0.0)
-        } else {
-            max_w.max(0.0)
-        };
-        if w > mw && mw > 0.0 {
-            if is_media_box && exp_h.is_none() && w > 0.01 {
-                h *= mw / w;
+    let intr_w = if let Some(eh) = exp_h {
+        if is_media_replaced {
+            if ratio_box {
+                ((eh + vert_pb) * aspect - horiz_pb).max(0.0)
+            } else {
+                eh * aspect
             }
-            w = mw;
+        } else if is_form_control {
+            (nat_w - horiz_pb).max(16.0)
+        } else {
+            nat_w
         }
+    } else if is_form_control {
+        (nat_w - horiz_pb).max(12.0)
+    } else {
+        nat_w
+    }
+    .max(0.0);
+
+    let is_media_box = matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input;
+    let resolved_max_w = style
+        .max_width
+        .resolve(containing_w)
+        .map(|max_w| {
+            if style.box_sizing == BoxSizing::BorderBox {
+                (max_w - horiz_pb).max(0.0)
+            } else {
+                max_w.max(0.0)
+            }
+        })
+        .or_else(|| style.max_width_intrinsic.is_intrinsic().then_some(intr_w));
+    if let Some(mw) = resolved_max_w
+        && w > mw
+        && mw > 0.0
+    {
+        if is_media_box && exp_h.is_none() && w > 0.01 {
+            h *= mw / w;
+        }
+        w = mw;
     }
     if let Some(max_h) = resolve_height_len(&style.max_height, containing_h) {
         let mh = if style.box_sizing == BoxSizing::BorderBox {
@@ -1249,18 +1275,24 @@ fn intrinsic_replaced_size(
             h = mh;
         }
     }
-    if let Some(min_w) = style.min_width.resolve(containing_w) {
-        let mw = if style.box_sizing == BoxSizing::BorderBox {
-            (min_w - horiz_pb).max(0.0)
-        } else {
-            min_w.max(0.0)
-        };
-        if w < mw {
-            if is_media_box && exp_h.is_none() && w > 0.01 {
-                h *= mw / w;
+    let resolved_min_w = style
+        .min_width
+        .resolve(containing_w)
+        .map(|min_w| {
+            if style.box_sizing == BoxSizing::BorderBox {
+                (min_w - horiz_pb).max(0.0)
+            } else {
+                min_w.max(0.0)
             }
-            w = mw;
+        })
+        .or_else(|| style.min_width_intrinsic.is_intrinsic().then_some(intr_w));
+    if let Some(mw) = resolved_min_w
+        && w < mw
+    {
+        if is_media_box && exp_h.is_none() && w > 0.01 {
+            h *= mw / w;
         }
+        w = mw;
     }
     if let Some(min_h) = resolve_height_len(&style.min_height, containing_h) {
         let mh = if style.box_sizing == BoxSizing::BorderBox {
@@ -1342,14 +1374,29 @@ fn measure_intrinsic_width_inner(
         || indefinite(&st.min_width) || indefinite(&st.min_height)
     {
         let mut s = st.clone();
-        if ignore_self_width || indefinite(&st.width) { s.width = LengthVal::Auto; }
+        if ignore_self_width || indefinite(&st.width) {
+            s.width = LengthVal::Auto;
+            if ignore_self_width {
+                s.width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.height) { s.height = LengthVal::Auto; }
-        if ignore_self_width || indefinite(&st.max_width) { s.max_width = LengthVal::None; }
+        if ignore_self_width || indefinite(&st.max_width) {
+            s.max_width = LengthVal::None;
+            if ignore_self_width {
+                s.max_width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.max_height) { s.max_height = LengthVal::None; }
         // Cyclic percentage min constraints contribute zero while the
         // containing block is being sized intrinsically (e.g. a text input
         // with `min-width: calc(100% + 32px)` inside a shrink-to-fit dialog).
-        if ignore_self_width || indefinite(&st.min_width) { s.min_width = LengthVal::Auto; }
+        if ignore_self_width || indefinite(&st.min_width) {
+            s.min_width = LengthVal::Auto;
+            if ignore_self_width {
+                s.min_width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.min_height) { s.min_height = LengthVal::Auto; }
         s
     } else {
@@ -1363,8 +1410,11 @@ fn measure_intrinsic_width_inner(
         {
             let mut unconstrained = st_intr.clone();
             unconstrained.width = LengthVal::Auto;
+            unconstrained.width_intrinsic = IntrinsicSize::None;
             unconstrained.min_width = LengthVal::Auto;
+            unconstrained.min_width_intrinsic = IntrinsicSize::None;
             unconstrained.max_width = LengthVal::None;
+            unconstrained.max_width_intrinsic = IntrinsicSize::None;
             let raw_outer = intrinsic_replaced_size(ctx, node_id, &unconstrained, vw, vh)
                 .map(|(urw, _)| urw + extra)
                 .unwrap_or(w);
@@ -1707,8 +1757,11 @@ fn min_width_contribution(
         let eff_style = if ignore_self_width {
             let mut s = style.clone();
             s.width = LengthVal::Auto;
+            s.width_intrinsic = IntrinsicSize::None;
             s.min_width = LengthVal::Auto;
+            s.min_width_intrinsic = IntrinsicSize::None;
             s.max_width = LengthVal::None;
+            s.max_width_intrinsic = IntrinsicSize::None;
             s
         } else {
             style.clone()
@@ -1737,8 +1790,11 @@ fn min_width_contribution(
             {
                 let mut unconstrained = eff_style.clone();
                 unconstrained.width = LengthVal::Auto;
+                unconstrained.width_intrinsic = IntrinsicSize::None;
                 unconstrained.min_width = LengthVal::Auto;
+                unconstrained.min_width_intrinsic = IntrinsicSize::None;
                 unconstrained.max_width = LengthVal::None;
+                unconstrained.max_width_intrinsic = IntrinsicSize::None;
                 let intr = intrinsic_replaced_size(ctx, id, &unconstrained, 0., 0.)
                     .map(|(w, _)| w)
                     .unwrap_or(width);

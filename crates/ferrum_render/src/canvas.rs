@@ -107,7 +107,7 @@ impl RoundedClip {
 pub enum ClipShape {
     Rounded(RoundedClip),
     Circle { cx: f32, cy: f32, r: f32 },
-    Polygon(Vec<(f32, f32)>),
+    Polygon { evenodd: bool, points: Vec<(f32, f32)> },
 }
 
 fn point_in_polygon_nonzero(points: &[(f32, f32)], x: f32, y: f32) -> bool {
@@ -130,11 +130,38 @@ fn point_in_polygon_nonzero(points: &[(f32, f32)], x: f32, y: f32) -> bool {
     winding != 0
 }
 
-fn polygon_coverage(points: &[(f32, f32)], x: f32, y: f32) -> f32 {
+fn point_in_polygon_evenodd(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = points.len();
+    for i in 0..n {
+        let (x1, y1) = points[i];
+        let (x2, y2) = points[(i + 1) % n];
+        if (y1 > y) != (y2 > y) {
+            let ix = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+            if x < ix {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn point_in_polygon(points: &[(f32, f32)], x: f32, y: f32, evenodd: bool) -> bool {
+    if evenodd {
+        point_in_polygon_evenodd(points, x, y)
+    } else {
+        point_in_polygon_nonzero(points, x, y)
+    }
+}
+
+fn polygon_coverage(points: &[(f32, f32)], x: f32, y: f32, evenodd: bool) -> f32 {
     if points.len() < 3 {
         return 0.0;
     }
-    let inside = point_in_polygon_nonzero(points, x, y);
+    let inside = point_in_polygon(points, x, y, evenodd);
     let mut min_dist_sq = f32::INFINITY;
     let n = points.len();
     for i in 0..n {
@@ -172,11 +199,13 @@ impl ClipShape {
                 cy: vp_y + cy * scale,
                 r: r * scale,
             },
-            Self::Polygon(pts) => Self::Polygon(
-                pts.iter()
+            Self::Polygon { evenodd, points } => Self::Polygon {
+                evenodd: *evenodd,
+                points: points
+                    .iter()
                     .map(|&(x, y)| (vp_x + x * scale, vp_y + y * scale))
                     .collect(),
-            ),
+            },
         }
     }
 
@@ -191,7 +220,7 @@ impl ClipShape {
                 let (dx, dy) = (x - cx, y - cy);
                 dx * dx + dy * dy <= r * r
             }
-            Self::Polygon(pts) => point_in_polygon_nonzero(pts, x, y),
+            Self::Polygon { evenodd, points } => point_in_polygon(points, x, y, *evenodd),
         }
     }
 
@@ -205,7 +234,7 @@ impl ClipShape {
                 }
                 (0.5 - ((x - cx).hypot(y - cy) - r)).clamp(0.0, 1.0)
             }
-            Self::Polygon(pts) => polygon_coverage(pts, x, y),
+            Self::Polygon { evenodd, points } => polygon_coverage(points, x, y, *evenodd),
         }
     }
 
@@ -216,7 +245,7 @@ impl ClipShape {
                 self.coverage(x0, y) == 1.0 && self.coverage(x1, y) == 1.0
             }
             // Polygons may be concave, so endpoint coverage does not guarantee interior coverage.
-            Self::Polygon(_) => false,
+            Self::Polygon { .. } => false,
         }
     }
 
@@ -245,7 +274,7 @@ impl ClipShape {
                 let ne = e.min(right);
                 if nb < ne { (nb, ne) } else { (b, b) }
             }
-            Self::Polygon(_) => (b, b),
+            Self::Polygon { .. } => (b, b),
         }
     }
 }
@@ -352,7 +381,7 @@ impl Painter {
         self.push_clip(x, y, w, h);
         let needs_curve = match &shape {
             ClipShape::Rounded(rc) => rc.max_radius > 0.25,
-            ClipShape::Circle { .. } | ClipShape::Polygon(_) => true,
+            ClipShape::Circle { .. } | ClipShape::Polygon { .. } => true,
         };
         if needs_curve && !self.current_clip().is_empty() {
             self.curves.push((self.clip_stack.len(), shape));

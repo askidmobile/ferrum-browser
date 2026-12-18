@@ -375,14 +375,17 @@ pub enum ClipPath {
         cx: LengthVal,
         cy: LengthVal,
     },
-    Polygon(Vec<(LengthVal, LengthVal)>),
+    Polygon {
+        evenodd: bool,
+        points: Vec<(LengthVal, LengthVal)>,
+    },
 }
 
 impl ClipPath {
     pub fn as_inset(&self) -> Option<[LengthVal; 4]> {
         match self {
             Self::Inset { edges, .. } => Some(edges.clone()),
-            Self::Polygon(pts)
+            Self::Polygon { points: pts, .. }
                 if !pts.is_empty()
                     && pts.iter().all(|(x, y)| {
                         matches!(x, LengthVal::Px(v) | LengthVal::Percent(v) if *v == 0.)
@@ -442,13 +445,17 @@ impl ClipPath {
             Self::Circle { radius, cx, cy } => {
                 format!("circle({} at {} {})", fmt_len(radius), fmt_len(cx), fmt_len(cy))
             }
-            Self::Polygon(pts) => {
-                let list = pts
+            Self::Polygon { evenodd, points } => {
+                let list = points
                     .iter()
                     .map(|(x, y)| format!("{} {}", fmt_len(x), fmt_len(y)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("polygon({list})")
+                if *evenodd {
+                    format!("polygon(evenodd, {list})")
+                } else {
+                    format!("polygon({list})")
+                }
             }
         }
     }
@@ -950,6 +957,36 @@ impl StyleData {
 }
 
 impl ComputedStyle {
+    /// Promotes a lightweight `after_positioned` text pseudo-element into a full
+    /// `after_block` when scripted WAAPI animations target `::after`, avoiding
+    /// double-rendering while exposing full animatable style properties.
+    pub fn promote_after_positioned(&mut self) -> Option<&mut ComputedStyle> {
+        if self.after_block.is_some() {
+            return self.after_block.as_deref_mut();
+        }
+        let ap = self.after_positioned.take()?;
+        let mut ast = ComputedStyle::inherit_from(self);
+        ast.display = Display::Block;
+        ast.position = Position::Absolute;
+        if let Some(t) = ap.top {
+            ast.top = LengthVal::Px(t);
+        }
+        if let Some(l) = ap.left {
+            ast.left = LengthVal::Px(l);
+        }
+        ast.background_color = ap.background_color;
+        ast.color = ap.color;
+        ast.font_family = ap.font_family;
+        ast.font_size = ap.font_size;
+        ast.line_height = ap.line_height;
+        if self.after_content.is_none() {
+            self.after_content = Some(ap.content);
+        }
+        self.after_out_of_flow = true;
+        self.after_block = Some(Box::new(ast));
+        self.after_block.as_deref_mut()
+    }
+
     pub fn has_normal_line_height(&self) -> bool {
         matches!(self.leading, FontLineHeight::Normal)
     }
@@ -4489,10 +4526,12 @@ pub(crate) fn parse_clip_path(low: &str, ctx: UnitContext) -> Option<ClipPath> {
     if let Some(pos) = low.find("polygon(") {
         let (inner, _) = parse_balanced_parens_inner(low, pos + 7)?;
         let raw_pts = crate::values::split_top_level_commas(inner);
+        let mut evenodd = false;
         let mut pts = Vec::new();
         for (idx, p) in raw_pts.iter().enumerate() {
             let p = p.trim();
             if idx == 0 && (p == "nonzero" || p == "evenodd") {
+                evenodd = p == "evenodd";
                 continue;
             }
             if pts.len() >= 256 {
@@ -4509,7 +4548,10 @@ pub(crate) fn parse_clip_path(low: &str, ctx: UnitContext) -> Option<ClipPath> {
             pts.push((x, y));
         }
         if !pts.is_empty() {
-            return Some(ClipPath::Polygon(pts));
+            return Some(ClipPath::Polygon {
+                evenodd,
+                points: pts,
+            });
         }
     }
     None

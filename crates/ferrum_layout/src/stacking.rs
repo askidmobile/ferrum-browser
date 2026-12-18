@@ -609,11 +609,14 @@ impl Placement<'_> {
                     },
                 ))
             }
-            ferrum_css::ClipPath::Polygon(pts) => {
+            ferrum_css::ClipPath::Polygon { evenodd, points: pts } => {
                 if pts.len() < 3 {
                     return Some((
                         Rect::default(),
-                        ferrum_render::canvas::ClipShape::Polygon(Vec::new()),
+                        ferrum_render::canvas::ClipShape::Polygon {
+                            evenodd: *evenodd,
+                            points: Vec::new(),
+                        },
                     ));
                 }
                 let mut resolved = Vec::with_capacity(pts.len());
@@ -636,7 +639,13 @@ impl Placement<'_> {
                     width: (max_x - min_x).max(0.0),
                     height: (max_y - min_y).max(0.0),
                 };
-                Some((bounds, ferrum_render::canvas::ClipShape::Polygon(resolved)))
+                Some((
+                    bounds,
+                    ferrum_render::canvas::ClipShape::Polygon {
+                        evenodd: *evenodd,
+                        points: resolved,
+                    },
+                ))
             }
         }
     }
@@ -1035,7 +1044,9 @@ impl LayoutTree {
                                         },
                                     );
                                 }
-                                ferrum_css::ClipPath::Polygon(pts) if !pts.is_empty() => {
+                                ferrum_css::ClipPath::Polygon { points: pts, .. }
+                                    if !pts.is_empty() =>
+                                {
                                     let mut min_x = f32::INFINITY;
                                     let mut min_y = f32::INFINITY;
                                     let mut max_x = f32::NEG_INFINITY;
@@ -1884,6 +1895,7 @@ mod tests {
             <div id="static_clip_fix" style="position:absolute;left:0;top:300px;width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
                 <div id="fix_child" style="position:fixed;left:0;top:300px;width:100px;height:100px;background:#0088ff"></div>
             </div>
+            <div id="evenodd_hole" style="position:absolute;left:100px;top:300px;width:100px;height:100px;background:#aa00ff;clip-path:polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, 25% 25%, 75% 25%, 75% 75%, 25% 75%, 25% 25%)"></div>
         </body></html>"#;
         let doc = parse_html(html);
         let styles = compute_styles(
@@ -1985,5 +1997,12 @@ mod tests {
         assert_eq!(rgb_at(&painter, 95, 395), (255, 255, 255));
         assert_eq!(hit_at(50.0, 350.0), Some(fix_child));
         assert_ne!(hit_at(95.0, 395.0), Some(fix_child));
+
+        // 8. `polygon(evenodd, ...)` with same-winding outer and inner contours leaves the center hole transparent & non-interactive.
+        let evenodd_hole = doc.get_element_by_id("evenodd_hole").unwrap();
+        assert_eq!(rgb_at(&painter, 110, 350), (0xaa, 0, 255));
+        assert_eq!(rgb_at(&painter, 150, 350), (255, 255, 255));
+        assert_eq!(hit_at(110.0, 350.0), Some(evenodd_hole));
+        assert_ne!(hit_at(150.0, 350.0), Some(evenodd_hole));
     }
 }

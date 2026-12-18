@@ -55,7 +55,7 @@ impl PseudoTarget {
         match self {
             Self::None => Some(base),
             Self::Before => base.before_block.as_deref_mut(),
-            Self::After => base.after_block.as_deref_mut(),
+            Self::After => base.promote_after_positioned(),
         }
     }
 }

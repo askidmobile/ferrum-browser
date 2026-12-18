@@ -2331,14 +2331,25 @@ fn effect_pseudo_element_retargeting_and_current_color_shadow_animation() {
             style.textContent = `
                 #host::before { content: "A"; opacity: 1; }
                 #host::after { content: "B"; opacity: 1; }
+                #pos_host::after { content: "X"; position: absolute; left: 0; top: 0; }
                 #glow { color: rgb(0, 0, 0); }
             `;
             document.head.appendChild(style);
             var host = document.createElement('div');
             host.id = 'host';
+            var posHost = document.createElement('div');
+            posHost.id = 'pos_host';
             var glow = document.createElement('div');
             glow.id = 'glow';
-            document.body.append(host, glow);
+            document.body.append(host, posHost, glow);
+
+            var pa = posHost.animate([{ opacity: 0 }, { opacity: 1 }], {
+                duration: 1000,
+                pseudoElement: '::after'
+            });
+            pa.pause();
+            pa.currentTime = 500;
+            var posAfterOpacity = getComputedStyle(posHost, '::after').opacity;
 
             var a = host.animate([{ opacity: 0 }, { opacity: 1 }], {
                 duration: 1000,
@@ -2380,10 +2391,10 @@ fn effect_pseudo_element_retargeting_and_current_color_shadow_animation() {
 
             [
                 before1, after1, before2, after2, a.effect.pseudoElement, badErr,
-                gs.color, gs.boxShadow, Math.round(ir.width), Math.round(wr.width)
+                posAfterOpacity, gs.color, gs.boxShadow, Math.round(ir.width), Math.round(wr.width)
             ].join('|')
             "#
         ),
-        "0.5|1|1|0.5|::after|SyntaxError|rgb(128, 0, 128)|rgb(128, 0, 128) 0px 0px 5px 0px|150|150"
+        "0.5|1|1|0.5|::after|SyntaxError|0.5|rgb(128, 0, 128)|rgb(128, 0, 128) 0px 0px 5px 0px|150|150"
     );
 }
