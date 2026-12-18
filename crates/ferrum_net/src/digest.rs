@@ -297,8 +297,9 @@ impl Sha2Hasher {
 fn incremental_hasher_matches_one_shot_for_split_inputs() {
     let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
     for kind in [Sha2::Sha256, Sha2::Sha384, Sha2::Sha512] {
-        for len in [0, 1, 55, 56, 63, 64, 111, 112, 127, 128, 129, 1000] {
+        for len in [0usize, 1, 55, 56, 63, 64, 111, 112, 127, 128, 129, 1000] {
             for split in [0, 1, len / 2, len.saturating_sub(1), len] {
+                let split = split.min(len);
                 let mut h = Sha2Hasher::new(kind);
                 h.update(&data[..split]);
                 h.update(&data[split..len]);
