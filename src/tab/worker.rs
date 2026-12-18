@@ -2039,12 +2039,7 @@ impl Tab {
         }
         if !visible { self.leave_pointer(); }
         if self.page_visible != visible {
-            let now = Instant::now();
-            if visible {
-                self.image_animations.resume(now);
-            } else {
-                self.image_animations.pause(now);
-            }
+            self.set_image_animations_visible(visible, Instant::now());
         }
         self.page_visible = visible;
         self.page_focused = focused;

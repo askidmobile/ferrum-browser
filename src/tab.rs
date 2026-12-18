@@ -583,18 +583,31 @@ impl Tab {
         if !self.page_visible {
             return false;
         }
+        self.has_active_image_animations_inner()
+    }
+
+    fn has_active_image_animations_inner(&self) -> bool {
         self.image_animations.has_active()
-            || self.frames.child_tabs().any(Tab::has_active_image_animations)
+            || self
+                .frames
+                .child_tabs()
+                .filter(|c| !c.frames.denied)
+                .any(Tab::has_active_image_animations_inner)
     }
 
     pub fn next_image_animation_deadline(&self) -> Option<std::time::Instant> {
         if !self.page_visible {
             return None;
         }
+        self.next_image_animation_deadline_inner()
+    }
+
+    fn next_image_animation_deadline_inner(&self) -> Option<std::time::Instant> {
         let own = self.image_animations.next_deadline();
         self.frames
             .child_tabs()
-            .filter_map(Tab::next_image_animation_deadline)
+            .filter(|c| !c.frames.denied)
+            .filter_map(Tab::next_image_animation_deadline_inner)
             .fold(own, |acc, d| Some(acc.map_or(d, |a| a.min(d))))
     }
 

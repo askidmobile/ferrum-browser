@@ -662,6 +662,21 @@ impl Tab {
         }
     }
 
+    pub(super) fn set_image_animations_visible(
+        &mut self,
+        visible: bool,
+        now: std::time::Instant,
+    ) {
+        if visible {
+            self.image_animations.resume(now);
+        } else {
+            self.image_animations.pause(now);
+        }
+        for child in self.frames.child_tabs_mut() {
+            child.set_image_animations_visible(visible, now);
+        }
+    }
+
     pub(super) fn advance_animated_images(&mut self) -> bool {
         self.advance_animated_images_at(std::time::Instant::now())
     }
@@ -670,10 +685,16 @@ impl Tab {
         if !self.page_visible {
             return false;
         }
+        self.advance_animated_images_at_inner(now)
+    }
+
+    pub(super) fn advance_animated_images_at_inner(&mut self, now: std::time::Instant) -> bool {
         let js_images = self.js.as_mut().map(|js| &mut js.images);
-        let changed = self
+        let own_changed = self
             .image_animations
             .advance(&mut self.images, js_images, now);
+        let child_changed = self.advance_child_image_animations_at(now);
+        let changed = own_changed || child_changed;
         if changed {
             self.video_only_nodes.clear();
             self.bump_paint_epoch();
@@ -1055,5 +1076,122 @@ mod stop_loading_tests {
         tab.ensure_layout(&mut fonts);
         assert!(!tab.has_active_image_animations());
         assert!(tab.next_image_animation_deadline().is_none());
+    }
+
+    #[test]
+    fn child_iframe_animated_image_advances_during_tick_input() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/parent.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 160., 160.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body style='margin:0'><iframe id='f' width='64' height='64' style='border:0;display:block' srcdoc=\"<!doctype html><head><link rel='icon' href='data:,'></head><body style='margin:0'><img id='g' src='https://example.test/child.gif' width='64' height='64' style='display:block'></body>\"></iframe></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        // Run initial tick to discover and load the srcdoc child iframe, then stop network fetches.
+        tab.tick(&mut storage);
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        let frames = vec![
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(16, 16, [255, 0, 0, 255]),
+                delay_ms: 100,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(16, 16, [0, 255, 0, 255]),
+                delay_ms: 100,
+            },
+        ];
+        let anim = ImageResource::from_frames(frames, 0).unwrap();
+        {
+            let child = tab
+                .frames
+                .child_tabs_mut()
+                .next()
+                .expect("child iframe tab");
+            child.stop_loading();
+            child.decoded_image("https://example.test/child.gif".into(), Some(anim));
+        }
+
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(80, 80);
+        let vp = Rect { x: 0., y: 0., width: 80., height: 80. };
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert_eq!(painter.pixels[10 * 80 + 10] & 0x00FF_FFFF, 0x00FF_0000);
+
+        let frame_id = tab.doc().unwrap().get_element_by_id("f").unwrap();
+        assert!(tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_some());
+
+        // Simulate continuous scrolling on an otherwise idle page: `tick_input` must advance the
+        // overdue child iframe animation, invalidate parent + child repaint, clear video_only_nodes,
+        // and move the reported deadline into the future.
+        let now = std::time::Instant::now();
+        let overdue = now - std::time::Duration::from_millis(5);
+        {
+            let child = tab.frames.child_tabs_mut().next().unwrap();
+            let track_id = child.images["https://example.test/child.gif"].identity();
+            child
+                .image_animations
+                .tracks
+                .get_mut(&track_id)
+                .unwrap()
+                .next_deadline = overdue;
+            child.needs_repaint = false;
+        }
+        tab.last_full_js_tick_at = Some(now);
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        tab.video_only_nodes.push(frame_id);
+
+        tab.tick_input(&mut storage);
+
+        {
+            let child = tab.frames.child_tabs().next().unwrap();
+            assert_eq!(child.images["https://example.test/child.gif"].frame_index(), 1);
+            assert!(child.needs_repaint, "child iframe must be marked dirty");
+        }
+        assert!(tab.needs_repaint, "parent tab must be marked dirty for child frame repaint");
+        assert!(tab.video_only_nodes.is_empty());
+        assert!(
+            tab.next_image_animation_deadline().is_some_and(|d| d > now),
+            "child animation deadline must advance instead of staying overdue"
+        );
+
+        // Repainting parent re-renders the child surface with frame 1 (green).
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        assert_eq!(painter.pixels[10 * 80 + 10] & 0x00FF_FFFF, 0x0000_FF00);
+
+        // Hiding and immediately restoring visibility before any full tick must also pause and
+        // resume the child iframe's animation cleanly during subsequent scroll ticks.
+        tab.set_page_activity(false, false);
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+        tab.set_page_activity(true, true);
+        assert!(tab.has_active_image_animations());
+        let resumed_now = std::time::Instant::now();
+        {
+            let child = tab.frames.child_tabs_mut().next().unwrap();
+            let track_id = child.images["https://example.test/child.gif"].identity();
+            child
+                .image_animations
+                .tracks
+                .get_mut(&track_id)
+                .unwrap()
+                .next_deadline = resumed_now - std::time::Duration::from_millis(5);
+            child.needs_repaint = false;
+        }
+        tab.last_full_js_tick_at = Some(resumed_now);
+        tab.needs_repaint = false;
+        tab.tick_input(&mut storage);
+        assert_eq!(
+            tab.frames.child_tabs().next().unwrap().images["https://example.test/child.gif"]
+                .frame_index(),
+            0
+        );
+        assert!(tab.needs_repaint);
     }
 }
