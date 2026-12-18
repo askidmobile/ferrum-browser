@@ -3686,6 +3686,9 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         {
             let ordered = !script_is_async(rt, nid);
             let req=rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false);
+            if target_realm != 0 {
+                rt.realms.track_async_script(target_realm, nid);
+            }
             rt.pending_scripts.push(crate::vm::PendingDynamicScript {
                 node: nid,
                 request: req,

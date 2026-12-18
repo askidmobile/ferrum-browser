@@ -4296,6 +4296,7 @@ impl Tab {
         view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
         js.view.svg_sprites = Rc::clone(&self.svg_sprites);
         js.view.layout = Some(Rc::clone(&tree));
+        js.sync_in_heap_frame_viewports();
         self.layout = Some(tree);
         self.has_fixed_bg = self.styles.values().any(|s| {
             s.background_fixed || s.background_layers.iter().any(|l| l.fixed)

@@ -70,6 +70,7 @@ pub(crate) struct RealmIntrinsics {
     pub array_values: ObjId,
     pub visual_viewport: Option<ObjId>,
     pub navigator_languages_obj: Option<ObjId>,
+    pub viewport_size: (f32, f32),
     pub document_base_url: Url,
     pub streams_sizes: Option<(ObjId, ObjId)>,
     pub trusted_factory: Option<ObjId>,
@@ -88,7 +89,7 @@ pub(crate) struct RealmIntrinsics {
 }
 
 impl RealmIntrinsics {
-    pub(crate) fn empty(document_base_url: Url) -> Self {
+    pub(crate) fn empty(document_base_url: Url, viewport_size: (f32, f32)) -> Self {
         let z = ObjId::new(0);
         Self {
             global_obj: z,
@@ -123,6 +124,7 @@ impl RealmIntrinsics {
             array_values: z,
             visual_viewport: None,
             navigator_languages_obj: None,
+            viewport_size,
             document_base_url,
             streams_sizes: None,
             trusted_factory: None,
@@ -242,11 +244,14 @@ pub(crate) struct RealmMeta {
     pub depth: u8,
     pub active: bool,
     pub scripts_allowed: bool,
-    pub lifecycle_completed: bool,
+    pub dcl_completed: bool,
+    pub load_completed: bool,
     pub initial_doc_gen: u64,
+    pub viewport_size: (f32, f32),
     pub doc_url: String,
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
     pub awaiting_script: Option<NodeId>,
+    pub pending_async_scripts: HashSet<NodeId>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
 }
 
@@ -332,11 +337,14 @@ impl RealmTable {
                 depth: 0,
                 active: true,
                 scripts_allowed: true,
-                lifecycle_completed: true,
+                dcl_completed: true,
+                load_completed: true,
                 initial_doc_gen: 0,
+                viewport_size: (1280.0, 720.0),
                 doc_url: String::new(),
                 pending_parser_scripts: VecDeque::new(),
                 awaiting_script: None,
+                pending_async_scripts: HashSet::new(),
                 defer_finish_frame: None,
             },
             saved: None,
@@ -522,8 +530,29 @@ impl RealmTable {
     pub(crate) fn has_pending_child_scripts(&self) -> bool {
         self.slots.iter().skip(1).flatten().any(|s| {
             s.meta.active
-                && (s.meta.awaiting_script.is_some() || !s.meta.pending_parser_scripts.is_empty())
+                && (s.meta.awaiting_script.is_some()
+                    || !s.meta.pending_parser_scripts.is_empty()
+                    || !s.meta.pending_async_scripts.is_empty())
         })
+    }
+
+    #[inline]
+    pub(crate) fn viewport_size_for(&self, realm: RealmId) -> Option<(f32, f32)> {
+        self.slots
+            .get(realm as usize)?
+            .as_ref()?
+            .saved
+            .as_ref()
+            .map(|s| s.viewport_size)
+    }
+
+    pub(crate) fn track_async_script(&mut self, realm: RealmId, nid: NodeId) {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && slot.meta.active
+            && !slot.meta.load_completed
+        {
+            slot.meta.pending_async_scripts.insert(nid);
+        }
     }
 
     #[inline]
@@ -545,7 +574,8 @@ impl RealmTable {
 
     pub(crate) fn mark_lifecycle_open(&mut self, realm: RealmId) {
         if let Some(Some(slot)) = self.slots.get_mut(realm as usize) {
-            slot.meta.lifecycle_completed = false;
+            slot.meta.dcl_completed = false;
+            slot.meta.load_completed = false;
         }
     }
 
@@ -1056,6 +1086,7 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         slot.meta.active = false;
         slot.meta.pending_parser_scripts.clear();
         slot.meta.awaiting_script = None;
+        slot.meta.pending_async_scripts.clear();
         slot.meta.defer_finish_frame = None;
         rt.realms.active_child_count = rt.realms.active_child_count.saturating_sub(1);
         (slot.meta.global_obj, slot.meta.document_obj, slot.meta.document_root)
@@ -1079,6 +1110,96 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
     rt.realms.pending_history.retain(|(r, _)| *r != realm);
 }
 
+fn initial_iframe_viewport(rt: &JsRuntime, frame: NodeId) -> (f32, f32) {
+    if let Some(rect) = rt
+        .view
+        .layout
+        .as_ref()
+        .and_then(|l| l.node_bounds.get(&frame))
+        && rect.width > 0.0
+        && rect.height > 0.0
+    {
+        return (rect.width, rect.height);
+    }
+    let parse_px = |raw: &str| -> Option<f32> {
+        let s = raw.trim();
+        let num = s.strip_suffix("px").unwrap_or(s).trim();
+        num.parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    let mut w = 300.0_f32;
+    let mut h = 150.0_f32;
+    if let Some(el) = rt.doc.as_element(frame) {
+        if let Some(v) = el.get_attr("width").and_then(parse_px) {
+            w = v;
+        }
+        if let Some(v) = el.get_attr("height").and_then(parse_px) {
+            h = v;
+        }
+        if let Some(style) = el.get_attr("style") {
+            for decl in style.split(';') {
+                let Some((prop, val)) = decl.split_once(':') else {
+                    continue;
+                };
+                let prop = prop.trim();
+                if prop.eq_ignore_ascii_case("width")
+                    && let Some(v) = parse_px(val)
+                {
+                    w = v;
+                } else if prop.eq_ignore_ascii_case("height")
+                    && let Some(v) = parse_px(val)
+                {
+                    h = v;
+                }
+            }
+        }
+    }
+    (w, h)
+}
+
+/// Synchronizes every active in-heap child realm's viewport dimensions from the
+/// host layout tree (`rt.view.layout`) so `innerWidth`/`innerHeight`/`matchMedia`
+/// reflect the actual laid-out `<iframe>` box size.
+pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
+    if !rt.realms.has_children() {
+        return;
+    }
+    let updates: Vec<(RealmId, (f32, f32))> = {
+        let Some(layout) = rt.view.layout.as_ref() else {
+            return;
+        };
+        rt.realms
+            .slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(idx, slot)| {
+                let slot = slot.as_ref()?;
+                if !slot.meta.active {
+                    return None;
+                }
+                let frame = slot.meta.frame_node?;
+                let rect = layout.node_bounds.get(&frame)?;
+                if rect.width.is_finite() && rect.height.is_finite() {
+                    Some((idx as RealmId, (rect.width, rect.height)))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    for (realm, size) in updates {
+        if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+            slot.meta.viewport_size = size;
+            if let Some(saved) = slot.saved.as_mut() {
+                saved.viewport_size = size;
+            }
+        }
+        if rt.realms.current == realm {
+            rt.viewport_size = size;
+        }
+    }
+}
+
 fn create_child_realm(
     rt: &mut JsRuntime,
     frame: NodeId,
@@ -1088,6 +1209,8 @@ fn create_child_realm(
     initial_html: Option<&str>,
     defer_finish_frame: Option<(NodeId, RealmId)>,
 ) -> Option<RealmId> {
+    // Inherit ancestor sandbox scripting restrictions transitively.
+    let scripts_allowed = scripts_allowed && rt.realms.scripts_allowed(parent_realm);
     let parent_depth = rt.realms.meta(parent_realm).map_or(0, |m| m.depth);
     if parent_depth >= MAX_REALM_DEPTH
         || rt.realms.active_child_count >= MAX_ACTIVE_REALMS
@@ -1133,6 +1256,7 @@ fn create_child_realm(
     let inherited_base = rt.with_realm(parent_realm, |rt| rt.document_base_url.clone());
 
     let initial_doc_gen = rt.doc.tree_mutation_generation(sub_doc);
+    let initial_vp = initial_iframe_viewport(rt, frame);
 
     // Install placeholder slot for new_id before switching into it.
     rt.realms.slots[new_id as usize] = Some(RealmSlot {
@@ -1147,14 +1271,17 @@ fn create_child_realm(
             depth: parent_depth.saturating_add(1),
             active: true,
             scripts_allowed,
-            lifecycle_completed: false,
+            dcl_completed: false,
+            load_completed: false,
             initial_doc_gen,
+            viewport_size: initial_vp,
             doc_url: doc_url.to_owned(),
             pending_parser_scripts: VecDeque::new(),
             awaiting_script: None,
+            pending_async_scripts: HashSet::new(),
             defer_finish_frame: None,
         },
-        saved: Some(Box::new(RealmIntrinsics::empty(inherited_base))),
+        saved: Some(Box::new(RealmIntrinsics::empty(inherited_base, initial_vp))),
     });
     rt.realms.by_doc.insert(sub_doc, new_id);
 
@@ -1240,42 +1367,70 @@ pub(crate) fn connect_subdoc_iframes(rt: &mut JsRuntime, sub_doc: NodeId, parent
     }
 }
 
-/// Completes a child document's load lifecycle (`readyState = "interactive"`,
-/// `DOMContentLoaded` on the child document, any nested in-heap iframe loads,
-/// `readyState = "complete"`, and `load` on the child window including
-/// `window.onload` / `<body onload>`).
-pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId) {
-    let (doc_root, doc_obj) = {
+/// Completes a child document's load lifecycle in two HTML5 phases:
+/// 1. `DOMContentLoaded` (`readyState = "interactive"`, `DOMContentLoaded` on the
+///    child document, draining nested in-heap iframe navigations) — never blocked
+///    by `async` external scripts.
+/// 2. Window & iframe `load` (`readyState = "complete"`, `load` on the child window
+///    including `window.onload` / `<body onload>`, then `load` on the parent `<iframe>`)
+///    — deferred until all outstanding `async` child scripts have completed.
+/// Returns `true` if phase 2 (`load`) completed, or `false` if waiting on async scripts.
+pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId) -> bool {
+    let dcl_target = {
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
-            return;
+            return false;
         };
-        if !slot.meta.active || slot.meta.lifecycle_completed {
-            return;
+        if !slot.meta.active {
+            return false;
         }
-        slot.meta.lifecycle_completed = true;
-        (slot.meta.document_root, slot.meta.document_obj)
+        if !slot.meta.dcl_completed {
+            slot.meta.dcl_completed = true;
+            Some((slot.meta.document_root, slot.meta.document_obj))
+        } else {
+            None
+        }
     };
-    rt.with_realm(realm, |rt| {
-        if doc_obj.0 != 0 {
-            rt.set_prop_raw(doc_obj, "readyState", JsVal::str("interactive"));
+    if let Some((doc_root, doc_obj)) = dcl_target {
+        rt.with_realm(realm, |rt| {
+            if doc_obj.0 != 0 {
+                rt.set_prop_raw(doc_obj, "readyState", JsVal::str("interactive"));
+            }
+            let _ = dispatch_dom_event(
+                rt,
+                Some(doc_root),
+                DomEventInit {
+                    event_type: String::from("DOMContentLoaded"),
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+        });
+        if !rt.realms.is_active(realm) {
+            return false;
         }
-        let _ = dispatch_dom_event(
-            rt,
-            Some(doc_root),
-            DomEventInit {
-                event_type: String::from("DOMContentLoaded"),
-                bubbles: true,
-                ..Default::default()
-            },
-        );
-    });
-    if !rt.realms.is_active(realm) {
-        return;
+        drain_subdoc_pending_navs(rt, realm);
+        if !rt.realms.is_active(realm) {
+            return false;
+        }
     }
-    drain_subdoc_pending_navs(rt, realm);
-    if !rt.realms.is_active(realm) {
-        return;
-    }
+
+    let load_target = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
+            return false;
+        };
+        if !slot.meta.active || slot.meta.load_completed {
+            return true;
+        }
+        if !slot.meta.pending_async_scripts.is_empty()
+            || slot.meta.awaiting_script.is_some()
+            || !slot.meta.pending_parser_scripts.is_empty()
+        {
+            return false;
+        }
+        slot.meta.load_completed = true;
+        (slot.meta.document_obj, slot.meta.defer_finish_frame.take())
+    };
+    let (doc_obj, finish_frame) = load_target;
     rt.with_realm(realm, |rt| {
         if doc_obj.0 != 0 {
             rt.set_prop_raw(doc_obj, "readyState", JsVal::str("complete"));
@@ -1290,6 +1445,23 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
             },
         );
     });
+    rt.doc.mark_dirty();
+    if let Some((frame, parent_realm)) = finish_frame
+        && rt.realms.realm_for_frame(frame) == Some(realm)
+        && rt.realms.is_active(parent_realm)
+    {
+        rt.with_realm(parent_realm, |rt| {
+            dispatch_dom_event(
+                rt,
+                Some(frame),
+                DomEventInit {
+                    event_type: String::from("load"),
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    true
 }
 
 fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: PendingNav) -> bool {
@@ -1372,27 +1544,13 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
                 Some((frame, parent_realm)),
             ) {
                 rt.doc.mark_dirty();
-                let waiting_ext = rt
+                let waiting_parser = rt
                     .realms
                     .meta(child_realm)
                     .is_some_and(|m| m.awaiting_script.is_some());
-                if !waiting_ext {
-                    finish_child_document_lifecycle(rt, child_realm);
+                if !waiting_parser {
+                    let _ = finish_child_document_lifecycle(rt, child_realm);
                     rt.doc.mark_dirty();
-                    if rt.realms.realm_for_frame(frame) == Some(child_realm)
-                        && rt.realms.is_active(parent_realm)
-                    {
-                        rt.with_realm(parent_realm, |rt| {
-                            dispatch_dom_event(
-                                rt,
-                                Some(frame),
-                                DomEventInit {
-                                    event_type: String::from("load"),
-                                    ..Default::default()
-                                },
-                            );
-                        });
-                    }
                 }
                 return true;
             }
@@ -1784,6 +1942,9 @@ pub(crate) fn run_parsed_subdoc_scripts(
     realm: RealmId,
     defer_finish_frame: Option<(NodeId, RealmId)>,
 ) -> bool {
+    if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+        slot.meta.defer_finish_frame = defer_finish_frame;
+    }
     if !rt.scripting_enabled || !rt.realms.scripts_allowed(realm) {
         return true;
     }
@@ -1833,6 +1994,7 @@ pub(crate) fn run_parsed_subdoc_scripts(
                     && rt.pending_scripts.len() < 128
                 {
                     let req = rt.element_request(sid, url, ResourceKind::Script, false);
+                    rt.realms.track_async_script(realm, sid);
                     rt.pending_scripts.push(crate::vm::PendingDynamicScript {
                         node: sid,
                         request: req,
@@ -1857,7 +2019,6 @@ pub(crate) fn run_parsed_subdoc_scripts(
     if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
         slot.meta.pending_parser_scripts = blocking;
         slot.meta.awaiting_script = None;
-        slot.meta.defer_finish_frame = defer_finish_frame;
     }
     advance_child_parser_scripts(rt, realm)
 }
@@ -1934,8 +2095,8 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
     }
 }
 
-/// Resumes a child realm's deferred parser script queue and lifecycle completion
-/// after the host `Tab` finishes executing (or failing) an external `<script src>`.
+/// Resumes a child realm's deferred parser/async script queue and completes
+/// the child document lifecycle once all blocking, defer, and async scripts finish.
 pub(crate) fn on_child_external_script_done(rt: &mut JsRuntime, nid: NodeId) {
     let owner_doc = rt.doc.nodes[nid.0].owner_doc;
     if owner_doc == rt.doc.root() {
@@ -1944,45 +2105,35 @@ pub(crate) fn on_child_external_script_done(rt: &mut JsRuntime, nid: NodeId) {
     let Some(realm) = rt.realms.active_realm_for_doc(owner_doc) else {
         return;
     };
-    let is_awaited = rt
-        .realms
-        .meta(realm)
-        .is_some_and(|m| m.awaiting_script == Some(nid));
-    if !is_awaited {
+    let (was_awaited, was_async) = {
+        let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
+            return;
+        };
+        let awaited = if slot.meta.awaiting_script == Some(nid) {
+            slot.meta.awaiting_script = None;
+            true
+        } else {
+            false
+        };
+        let is_async = slot.meta.pending_async_scripts.remove(&nid);
+        (awaited, is_async)
+    };
+    if !was_awaited && !was_async {
         return;
     }
-    if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
-        slot.meta.awaiting_script = None;
-    }
-    if !advance_child_parser_scripts(rt, realm) {
+    if was_awaited && !advance_child_parser_scripts(rt, realm) {
         return;
     }
     if !rt.realms.is_active(realm) {
         return;
     }
-    let finish_frame = rt
-        .realms
-        .slots
-        .get_mut(realm as usize)
-        .and_then(|s| s.as_mut())
-        .and_then(|s| s.meta.defer_finish_frame.take());
-    rt.doc.mark_dirty();
-    finish_child_document_lifecycle(rt, realm);
-    rt.doc.mark_dirty();
-    if let Some((frame, parent_realm)) = finish_frame
-        && rt.realms.realm_for_frame(frame) == Some(realm)
-        && rt.realms.is_active(parent_realm)
-    {
-        rt.with_realm(parent_realm, |rt| {
-            dispatch_dom_event(
-                rt,
-                Some(frame),
-                DomEventInit {
-                    event_type: String::from("load"),
-                    ..Default::default()
-                },
-            );
-        });
+    let parser_done = rt.realms.meta(realm).is_some_and(|m| {
+        m.awaiting_script.is_none() && m.pending_parser_scripts.is_empty()
+    });
+    if parser_done {
+        rt.doc.mark_dirty();
+        let _ = finish_child_document_lifecycle(rt, realm);
+        rt.doc.mark_dirty();
     }
 }
 

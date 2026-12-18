@@ -1425,3 +1425,181 @@ fn performance_trusted_types_and_custom_elements_are_isolated_per_realm() {
         "true|true|true|true|false|1|1|true|true"
     );
 }
+
+#[test]
+fn ancestor_sandbox_restrictions_inherit_into_nested_in_heap_realms() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        (() => {
+            window.__escaped = false;
+            const outer = document.createElement('iframe');
+            outer.setAttribute('sandbox', 'allow-same-origin');
+            document.body.appendChild(outer);
+            window.__outer = outer;
+            outer.srcdoc =
+                '<!doctype html><body>' +
+                '<script>top.__escaped = true;<\/script>' +
+                '<iframe id="nested" srcdoc="<!doctype html><script>top.__escaped = true;<\/script><p id=n>safe</p>"></iframe>' +
+                '</body>';
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 10);
+
+    // Also try re-navigating the nested iframe to a new srcdoc and executing inline handlers.
+    rt.eval_script(
+        r#"
+        (() => {
+            const nested = window.__outer.contentDocument.getElementById('nested');
+            nested.srcdoc = '<!doctype html><body onload="top.__escaped = true"><script>top.__escaped = true;<\/script><p id="n2">still-safe</p></body>';
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 10);
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const nested = window.__outer.contentDocument.getElementById('nested');
+            return [
+                window.__escaped,
+                nested !== null,
+                nested.contentDocument.getElementById('n2').textContent
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(res, "false|true|still-safe");
+}
+
+#[test]
+fn async_external_child_scripts_delay_window_and_iframe_load_not_dcl() {
+    let (base, root_srv) = server(3, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /async-init.js ") {
+            std::thread::sleep(Duration::from_millis(40));
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.asyncReady = true; parent.__events.push('async-script'); window.addEventListener('load', () => parent.__events.push('async-installed-load'));",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__events = [];
+            window.__done = false;
+            window.__readyAtIframeLoad = false;
+            const fr = document.createElement('iframe');
+            fr.addEventListener('load', () => {
+                window.__readyAtIframeLoad = !!fr.contentWindow.asyncReady;
+                window.__events.push('iframe-load');
+                window.__done = true;
+            });
+            document.body.appendChild(fr);
+            fr.srcdoc =
+                '<!doctype html><body>' +
+                '<script>document.addEventListener("DOMContentLoaded", () => parent.__events.push("child-dcl"));<\/script>' +
+                '<script async src="/async-init.js"><\/script>' +
+                '</body>';
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    root_srv.join().unwrap();
+
+    assert_eq!(page.eval("window.__done + '|' + window.__readyAtIframeLoad"), "true|true");
+    assert_eq!(
+        page.eval("window.__events.join(',')"),
+        "child-dcl,async-script,async-installed-load,iframe-load"
+    );
+}
+
+#[test]
+fn child_realm_resolves_viewport_dimensions_and_match_media_from_iframe_layout() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="narrow" style="display:block;width:240px;height:180px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('narrow');
+              window.__parentMatch = window.matchMedia('(max-width: 300px)').matches;
+              window.__childFromParent = f.contentWindow.innerWidth + 'x' + f.contentWindow.innerHeight;
+              window.__childEval = f.contentWindow.eval(
+                'innerWidth + "x" + innerHeight + ":" + matchMedia("(max-width: 300px)").matches + ":" + (parent.innerWidth === top.innerWidth && parent.innerWidth > 300)'
+              );
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    root_srv.join().unwrap();
+
+    assert_eq!(page.eval("window.__parentMatch"), "false");
+    assert_eq!(page.eval("window.__childFromParent"), "240x180");
+    assert_eq!(page.eval("window.__childEval"), "240x180:true:true");
+
+    // Resizing the iframe updates the child realm's viewport and matchMedia evaluation.
+    page.eval("document.getElementById('narrow').style.width = '360px';");
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = document.getElementById('narrow').contentWindow;
+                return cw.innerWidth + 'x' + cw.innerHeight + ':' + cw.matchMedia('(max-width: 300px)').matches;
+            })()
+            "#
+        ),
+        "360x180:false"
+    );
+}
+
+#[test]
+fn reflect_construct_maps_all_intrinsic_fallback_prototypes_to_new_target_realm() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const cw = document.getElementById('f').contentWindow;
+            const Target = cw.eval('function T() {} T.prototype = null; T');
+            const cases = [
+                ['Map', Reflect.construct(Map, [], Target)],
+                ['Set', Reflect.construct(Set, [], Target)],
+                ['Promise', Reflect.construct(Promise, [() => {}], Target)],
+                ['RegExp', Reflect.construct(RegExp, ['a'], Target)],
+                ['ArrayBuffer', Reflect.construct(ArrayBuffer, [8], Target)],
+                ['DataView', Reflect.construct(DataView, [new ArrayBuffer(8)], Target)],
+                ['Date', Reflect.construct(Date, [0], Target)],
+                ['Uint8Array', Reflect.construct(Uint8Array, [4], Target)],
+                ['TypeError', Reflect.construct(TypeError, ['boom'], Target)],
+                ['Error', Reflect.construct(Error, ['err'], Target)],
+                ['WeakMap', Reflect.construct(WeakMap, [], Target)],
+                ['WeakSet', Reflect.construct(WeakSet, [], Target)],
+                ['Array', Reflect.construct(Array, [1], Target)],
+                ['Object', Reflect.construct(Object, [], Target)]
+            ];
+            const bad = [];
+            for (const [name, inst] of cases) {
+                if (Object.getPrototypeOf(inst) !== cw[name].prototype) {
+                    bad.push(name + ':proto');
+                }
+                if (!(inst instanceof cw[name]) || (inst instanceof window[name])) {
+                    bad.push(name + ':instanceof');
+                }
+            }
+            return bad.length === 0 ? 'all-ok' : bad.join(',');
+        })()
+        "#,
+    );
+    assert_eq!(res, "all-ok");
+}

@@ -749,6 +749,7 @@ impl JsRuntime {
         std::mem::swap(&mut self.array_values, &mut other.array_values);
         std::mem::swap(&mut self.visual_viewport, &mut other.visual_viewport);
         std::mem::swap(&mut self.navigator_languages_obj, &mut other.navigator_languages_obj);
+        std::mem::swap(&mut self.viewport_size, &mut other.viewport_size);
         std::mem::swap(&mut self.document_base_url, &mut other.document_base_url);
         self.streams.swap_realm_handles(&mut other.streams_sizes);
         self.trusted.swap_realm_handles(
@@ -853,6 +854,12 @@ impl JsRuntime {
         if self.realms.current != prev {
             self.switch_realm(prev);
         }
+    }
+
+    /// Synchronizes every active in-heap child realm's viewport dimensions from
+    /// the current host layout tree (`self.view.layout`).
+    pub fn sync_in_heap_frame_viewports(&mut self) {
+        crate::realms::sync_in_heap_frame_viewports(self);
     }
 
     /// Resumes any child-realm parser script queue waiting on `script_nid` and
@@ -3466,17 +3473,30 @@ impl JsRuntime {
 
     // --- Property Get / Set / Call ---
 
-    fn viewport_value(&self, key:&str)->Option<JsVal>{
-        let n=match key{
-            "innerWidth"=>self.viewport_size.0,
-            "innerHeight"=>self.viewport_size.1,
-            "outerWidth"=>self.viewport_size.0 + 16.0,
-            "outerHeight"=>self.viewport_size.1 + 95.0,
-            "screenX"|"screenLeft"=>50.0,
-            "screenY"|"screenTop"=>30.0,
-            "scrollX"|"pageXOffset"=>self.scroll_pos.0,
-            "scrollY"|"pageYOffset"=>self.scroll_pos.1,
-            _=>return None,
+    fn viewport_value(&self, obj_id: ObjId, key: &str) -> Option<JsVal> {
+        let obj_realm = self.realms.realm_for_global(obj_id);
+        let vp = match obj_realm {
+            Some(r) if r != self.realms.current => self
+                .realms
+                .viewport_size_for(r)
+                .unwrap_or(self.viewport_size),
+            _ => self.viewport_size,
+        };
+        let scroll = if obj_realm == Some(0) || obj_realm.is_none() {
+            self.scroll_pos
+        } else {
+            (0.0, 0.0)
+        };
+        let n = match key {
+            "innerWidth" => vp.0,
+            "innerHeight" => vp.1,
+            "outerWidth" => vp.0 + 16.0,
+            "outerHeight" => vp.1 + 95.0,
+            "screenX" | "screenLeft" => 50.0,
+            "screenY" | "screenTop" => 30.0,
+            "scrollX" | "pageXOffset" => scroll.0,
+            "scrollY" | "pageYOffset" => scroll.1,
+            _ => return None,
         };
         Some(JsVal::Number(n as f64))
     }
@@ -3961,7 +3981,7 @@ impl JsRuntime {
                 }
 
                 if let Some(realm) = self.realms.realm_for_global(obj_id) {
-                    if let Some(v) = self.viewport_value(key) {
+                    if let Some(v) = self.viewport_value(obj_id, key) {
                         return Ok(v);
                     }
                     if !self.heap[obj_id.0].props.contains_key(key)

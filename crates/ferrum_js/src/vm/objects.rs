@@ -47,7 +47,7 @@ fn require(rt: &mut JsRuntime, args: &[JsVal]) -> Result<ObjId, JsVal> {
 impl JsRuntime {
     pub(crate) fn own_slot(&self, id: ObjId, k: &str) -> Option<PropSlot> {
         if self.realms.realm_for_global(id).is_some()
-            && let Some(value) = self.viewport_value(k)
+            && let Some(value) = self.viewport_value(id, k)
         {
             return Some(PropSlot::data(value));
         }
