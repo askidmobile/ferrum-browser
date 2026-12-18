@@ -6088,8 +6088,13 @@ impl Tab {
             return (CursorIcon::Pointer, hit);
         }
         if let Some((id, vp, x, y)) = frame {
-            let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
-            self.hovered_link = self.child(id).hovered_link.clone();
+            let cursor = if self.frames.is_visual_mirror(id) {
+                self.mirror_mouse_move(id, vp, x, y, mods, fonts)
+            } else {
+                let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
+                self.hovered_link = self.child(id).hovered_link.clone();
+                cursor
+            };
             self.needs_repaint = true;
             return (cursor, hit);
         }
@@ -6229,6 +6234,23 @@ impl Tab {
             && self.mouse_buttons_mask == 0
             && let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy)
         {
+            if self.frames.is_visual_mirror(id) {
+                if let Some(js) = &mut self.js
+                    && js.focused_node.is_some_and(|n| {
+                        js.doc
+                            .nodes
+                            .get(n.0)
+                            .is_some_and(|nd| nd.owner_doc == js.doc.root())
+                    })
+                {
+                    input::move_focus(js, None, &mut self.edited_field);
+                    self.interaction.focused = js.focused_node;
+                }
+                self.mirror_mouse_down(id, vp, button, x, y, mods, fonts);
+                self.needs_repaint = true;
+                return;
+            }
+            self.mirror_blur();
             self.frames.focus = Some(id);
             self.frames.pressed = Some(id);
             if let Some(js) = &mut self.js {
@@ -6240,9 +6262,13 @@ impl Tab {
             return;
         }
         if let Some(id) = self.frames.focus.take() {
-            let child = self.child(id);
-            if let Some(js) = &mut child.js {
-                input::move_focus(js, None, &mut child.edited_field);
+            if self.frames.is_visual_mirror(id) {
+                self.mirror_blur();
+            } else if self.frames.has_child(id) {
+                let child = self.child(id);
+                if let Some(js) = &mut child.js {
+                    input::move_focus(js, None, &mut child.edited_field);
+                }
             }
         }
         let bit = match button {
@@ -6643,6 +6669,15 @@ impl Tab {
                     .flatten()
             });
             if let Some((vp, x, y)) = target {
+                if self.frames.is_visual_mirror(id) {
+                    let action = self.mirror_mouse_up(id, vp, button, x, y, mods, storage, menu);
+                    if let TabAction::OpenNewTab(url) = action
+                        && matches!(url.scheme.as_str(), "http" | "https")
+                    {
+                        return TabAction::OpenNewTab(url);
+                    }
+                    return TabAction::None;
+                }
                 let (action, reply, keep_pressed) = self.in_frame(id, |child| {
                     let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
                     let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();

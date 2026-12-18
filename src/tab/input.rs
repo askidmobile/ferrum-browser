@@ -171,6 +171,10 @@ impl Tab {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_key_up(key, code, key_code, mods));
         }
+        if let Some(realm) = self.frames.mirror_keyboard_realm() {
+            self.mirror_key_up(realm, key, code, key_code, mods);
+            return;
+        }
         self.suppress_char = false;
         self.keyboard_event("keyup", key, code, key_code, mods, false);
     }
@@ -257,6 +261,9 @@ impl Tab {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_char_input(ch));
         }
+        if let Some(realm) = self.frames.mirror_keyboard_realm() {
+            return self.mirror_char_input(realm, ch);
+        }
         if std::mem::take(&mut self.suppress_char) || ch.is_control() {
             return false;
         }
@@ -342,6 +349,9 @@ impl Tab {
         if let Some(child) = self.frames.keyboard_target() {
             self.needs_repaint = true;
             return child.with_parent(&mut self.js, |frame| frame.handle_key_down(key, code, key_code, mods, repeat, storage));
+        }
+        if let Some(realm) = self.frames.mirror_keyboard_realm() {
+            return self.mirror_key_down(realm, key, code, key_code, mods, repeat);
         }
         self.suppress_char = false;
         if !mods.ctrl && !mods.alt && key != Key::Escape && let Some(js)=&mut self.js {js.note_user_input();}
@@ -659,5 +669,356 @@ impl Tab {
         };
         self.scroll_at_without_wheel(vp, self.viewport_w / 2., self.viewport_h / 2., 0., delta);
         true
+    }
+
+    fn mirror_key_target(js: &JsRuntime, realm: u16) -> Option<NodeId> {
+        let doc_root = js.realm_doc_root(realm)?;
+        if let Some(fid) = js.focused_node
+            && js.doc.composed_root(fid) == doc_root
+        {
+            return Some(fid);
+        }
+        js.doc
+            .child_ids(doc_root)
+            .find(|&id| js.doc.as_element(id).is_some())
+            .and_then(|html| {
+                js.doc
+                    .child_ids(html)
+                    .find(|&id| js.doc.as_element(id).is_some_and(|e| e.tag_name == "body"))
+            })
+            .or(Some(doc_root))
+    }
+
+    fn mirror_focused_node(js: &JsRuntime, realm: u16) -> Option<NodeId> {
+        let doc_root = js.realm_doc_root(realm)?;
+        let fid = js.focused_node?;
+        (js.doc.composed_root(fid) == doc_root).then_some(fid)
+    }
+
+    fn mirror_keyboard_event(
+        &mut self,
+        realm: u16,
+        kind: &str,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        let cancelled = if let Some(target) = Self::mirror_key_target(js, realm) {
+            dispatch_dom_event(
+                js,
+                Some(target),
+                DomEventInit {
+                    event_type: kind.into(),
+                    key: dom_key(key, mods.shift),
+                    code: code.into(),
+                    key_code,
+                    ctrl_key: mods.ctrl,
+                    shift_key: mods.shift,
+                    alt_key: mods.alt,
+                    repeat,
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            )
+        } else {
+            false
+        };
+        js.doc.mark_dirty();
+        js.leave_realm(prev);
+        self.needs_repaint = true;
+        cancelled
+    }
+
+    fn mirror_edit(
+        &mut self,
+        realm: u16,
+        id: NodeId,
+        kind: &str,
+        insert: &str,
+        word: bool,
+    ) -> bool {
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        let handled = (|| {
+            let Some(el) = js.doc.as_element(id).filter(|el| el.can_edit()) else {
+                return false;
+            };
+            let text = el.prepare_input(insert);
+            if !insert.is_empty() && text.is_empty() {
+                return true;
+            }
+            let data = if kind.starts_with("delete") || kind == "insertLineBreak" {
+                None
+            } else {
+                Some(text.clone())
+            };
+            let cancelled = dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "beforeinput".into(),
+                    input_type: kind.into(),
+                    data: data.clone(),
+                    bubbles: true,
+                    cancelable: true,
+                    ..Default::default()
+                },
+            );
+            if cancelled || js.focused_node != Some(id) {
+                return true;
+            }
+            let Some(el) = js.doc.as_element_mut(id).filter(|el| el.can_edit()) else {
+                return true;
+            };
+            let mut range = el.selection_range();
+            if range.is_empty() && kind.starts_with("delete") {
+                if kind.ends_with("Backward") {
+                    range.start = next_position(&el.input_value, range.start, false, word);
+                }
+                if kind.ends_with("Forward") {
+                    range.end = next_position(&el.input_value, range.end, true, word);
+                }
+            }
+            if range.is_empty() && text.is_empty() {
+                return true;
+            }
+            el.replace_range(range, &text);
+            el.user_edited = true;
+            self.frames.mirror_edited_field = Some(id);
+            js.doc.mark_tree_mutated(id);
+            dispatch_dom_event(
+                js,
+                Some(id),
+                DomEventInit {
+                    event_type: "input".into(),
+                    input_type: kind.into(),
+                    data,
+                    bubbles: true,
+                    ..Default::default()
+                },
+            );
+            true
+        })();
+        js.leave_realm(prev);
+        if handled {
+            self.needs_repaint = true;
+        }
+        handled
+    }
+
+    fn mirror_key_up(&mut self, realm: u16, key: Key, code: &str, key_code: u32, mods: Modifiers) {
+        self.suppress_char = false;
+        self.mirror_keyboard_event(realm, "keyup", key, code, key_code, mods, false);
+    }
+
+    fn mirror_char_input(&mut self, realm: u16, ch: char) -> bool {
+        if std::mem::take(&mut self.suppress_char) || ch.is_control() {
+            return false;
+        }
+        let focused = self
+            .js
+            .as_ref()
+            .and_then(|js| Self::mirror_focused_node(js, realm));
+        let Some(id) = focused else {
+            return false;
+        };
+        self.mirror_edit(realm, id, "insertText", ch.encode_utf8(&mut [0; 4]), false)
+    }
+
+    fn mirror_key_down(
+        &mut self,
+        realm: u16,
+        key: Key,
+        code: &str,
+        key_code: u32,
+        mods: Modifiers,
+        repeat: bool,
+    ) -> bool {
+        self.suppress_char = false;
+        if !mods.ctrl
+            && !mods.alt
+            && key != Key::Escape
+            && let Some(js) = &mut self.js
+        {
+            js.note_user_input();
+        }
+        if self.mirror_keyboard_event(realm, "keydown", key, code, key_code, mods, repeat) {
+            self.suppress_char = matches!(
+                key,
+                Key::Char(_) | Key::Space | Key::Plus | Key::Minus | Key::Unknown(_)
+            );
+            return true;
+        }
+        let Some(id) = self
+            .js
+            .as_ref()
+            .and_then(|js| Self::mirror_focused_node(js, realm))
+        else {
+            return false;
+        };
+        let Some(js) = &mut self.js else {
+            return false;
+        };
+        if ferrum_js::forms::disabled(&js.doc, id) {
+            return false;
+        }
+        let Some(prev) = js.enter_active_realm(realm) else {
+            return false;
+        };
+        if key == Key::Escape {
+            move_focus(js, None, &mut self.frames.mirror_edited_field);
+            js.doc.mark_dirty();
+            js.leave_realm(prev);
+            self.needs_repaint = true;
+            return true;
+        }
+        let control_info = js.doc.as_element(id).map(|el| {
+            (
+                el.is_text_control(),
+                el.tag_name.clone(),
+                el.get_attr("type")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("password")),
+                el.get_attr("role") == Some("combobox"),
+                el.can_edit(),
+                el.selection_ends(),
+                el.selection_range(),
+                el.input_value.clone(),
+            )
+        });
+        let Some((is_text, tag_name, is_password, is_combobox, can_edit, (anchor, caret), range, value)) =
+            control_info
+        else {
+            js.leave_realm(prev);
+            return false;
+        };
+        if is_text {
+            if mods.ctrl && !mods.alt {
+                match key {
+                    Key::Char('a') => {
+                        if let Some(el) = js.doc.as_element_mut(id) {
+                            el.selection = Some((0, el.input_value.len()));
+                        }
+                        js.doc.mark_tree_mutated(id);
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Char('c' | 'x') => {
+                        let copied = !is_password
+                            && !range.is_empty()
+                            && set_clipboard(&self.http, &value[range]);
+                        js.leave_realm(prev);
+                        if copied && key == Key::Char('x') {
+                            self.mirror_edit(realm, id, "deleteByCut", "", false);
+                        }
+                        return true;
+                    }
+                    Key::Char('v') => {
+                        js.leave_realm(prev);
+                        if can_edit
+                            && let Some(text) = get_clipboard(&self.http)
+                        {
+                            self.mirror_edit(realm, id, "insertFromPaste", &text, false);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if !mods.alt {
+                match key {
+                    Key::Left | Key::Right | Key::Home | Key::End | Key::Up | Key::Down => {
+                        let to = match key {
+                            Key::Left | Key::Right if !mods.shift && !range.is_empty() => {
+                                if key == Key::Left {
+                                    range.start
+                                } else {
+                                    range.end
+                                }
+                            }
+                            Key::Left | Key::Right => {
+                                next_position(&value, caret, key == Key::Right, mods.ctrl)
+                            }
+                            Key::Up | Key::Down if is_combobox => {
+                                js.leave_realm(prev);
+                                return true;
+                            }
+                            _ => line_position(&value, caret, key, mods.ctrl),
+                        };
+                        if let Some(el) = js.doc.as_element_mut(id) {
+                            el.selection = Some((if mods.shift { anchor } else { to }, to));
+                        }
+                        js.doc.mark_tree_mutated(id);
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Backspace | Key::Delete => {
+                        let kind = match (mods.ctrl, key == Key::Backspace) {
+                            (true, true) => "deleteWordBackward",
+                            (true, false) => "deleteWordForward",
+                            (false, true) => "deleteContentBackward",
+                            (false, false) => "deleteContentForward",
+                        };
+                        js.leave_realm(prev);
+                        self.mirror_edit(realm, id, kind, "", mods.ctrl);
+                        return true;
+                    }
+                    Key::Enter => {
+                        let multiline = tag_name == "textarea";
+                        let form = ferrum_js::forms::owner(&js.doc, id);
+                        if multiline && (mods.shift || !is_combobox || form.is_none()) {
+                            js.leave_realm(prev);
+                            self.mirror_edit(realm, id, "insertLineBreak", "\n", false);
+                            return true;
+                        }
+                        if let Some(form) = form {
+                            if self.frames.mirror_edited_field.take() == Some(id) {
+                                event(js, id, "change", true);
+                            }
+                            ferrum_js::forms::implicit_submit(js, form);
+                            js.doc.mark_dirty();
+                        }
+                        js.leave_realm(prev);
+                        self.needs_repaint = true;
+                        return true;
+                    }
+                    Key::Space => {
+                        js.leave_realm(prev);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {
+            let trigger = matches!(tag_name.as_str(), "button" | "input" | "summary")
+                || (tag_name == "a" && key == Key::Enter);
+            if trigger {
+                let node = ferrum_js::wrap_dom_node(js, id);
+                if let Ok(ferrum_js::JsVal::Object(cb)) = js.get_prop(&node, "click") {
+                    let _ = js.call_function(cb, node, &[]);
+                }
+                js.doc.mark_dirty();
+                js.leave_realm(prev);
+                self.suppress_char = key == Key::Space;
+                self.needs_repaint = true;
+                return true;
+            }
+        }
+        js.leave_realm(prev);
+        false
     }
 }

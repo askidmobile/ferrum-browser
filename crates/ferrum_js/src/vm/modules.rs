@@ -1025,7 +1025,7 @@ impl JsRuntime {
             let url = entry.base.clone();
             let opts = entry.options.clone();
             let origin = self.base_url.clone();
-            let policy = self.csp.clone();
+            let policy = self.realms.csp_for(realm, &self.csp).cloned();
             let http = self.http_client.clone();
             let tx = self.modules.tx.clone();
             let alive = Arc::downgrade(&self.modules.owner);

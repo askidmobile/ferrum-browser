@@ -51,6 +51,10 @@ impl JsRuntime {
             .retain(|id, _| self.scheduling.raf_realm(*id) != realm);
         self.scheduling.discard_realm(realm);
         self.modules.discard_realm(realm);
+        self.workers.discard_realm(realm);
+        self.realtime.discard_realm(realm, &self.heap);
+        self.channels.discard_realm(realm, &self.heap);
+        self.indexed.discard_realm(realm, &self.heap);
     }
     pub(crate) fn install_timers(&mut self) {
         install(self);

@@ -61,7 +61,9 @@ impl JsRuntime {
     pub(super) fn canvas_changed(&mut self, node: NodeId) {
         // Evaluate connection at draw time, even if the script subsequently
         // moves or removes the canvas before this batch is published.
-        self.canvas_dirty = self.canvas_dirty || is_connected_to_main_doc(&self.doc, node);
+        let in_child_realm = self.realms.is_connected_node(&self.doc, node);
+        self.canvas_dirty =
+            self.canvas_dirty || is_connected_to_main_doc(&self.doc, node) || in_child_realm;
         if self.canvas_updates.active {
             self.canvas_updates.pending.insert(node);
         } else {
@@ -85,6 +87,10 @@ impl JsRuntime {
             .or_insert_with(|| CanvasSurface::new(w, h));
         if (surface.width, surface.height) == (w, h) {
             surface.rgba.clone_from(pixels);
+        }
+        self.doc.bump_canvas_version(node);
+        if self.realms.is_connected_node(&self.doc, node) {
+            self.doc.mark_dirty();
         }
     }
 
@@ -179,7 +185,13 @@ pub(super) fn install(rt: &mut JsRuntime) {
         if let Some(s) = rt.doc.canvas_surfaces.get_mut(&node) {
             s.rgba = Vec::new();
         }
-        rt.canvas_dirty = rt.canvas_dirty || is_connected_to_main_doc(&rt.doc, node);
+        rt.doc.bump_canvas_version(node);
+        let in_child_realm = rt.realms.is_connected_node(&rt.doc, node);
+        rt.canvas_dirty =
+            rt.canvas_dirty || is_connected_to_main_doc(&rt.doc, node) || in_child_realm;
+        if in_child_realm {
+            rt.doc.mark_dirty();
+        }
         rt.reset_canvas_buffers();
         Ok(JsVal::Undefined)
     });

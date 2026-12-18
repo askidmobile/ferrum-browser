@@ -367,6 +367,8 @@ pub struct Document {
     parsed_elements: ParsedElements,
     pub(crate) components:crate::component::Components,
     pub canvas_surfaces: HashMap<NodeId, CanvasSurface>,
+    pub canvas_generation: u64,
+    pub canvas_versions: HashMap<NodeId, u64>,
     pub fullscreen: Vec<NodeId>,
     pub modal_dialogs: Vec<NodeId>,
     pub canvas_resets: std::collections::HashSet<NodeId>,
@@ -408,6 +410,8 @@ impl Document {
             parsed_elements: ParsedElements::default(),
             components:Default::default(),
             canvas_surfaces: HashMap::new(),
+            canvas_generation: 0,
+            canvas_versions: HashMap::new(),
             fullscreen: Vec::new(),
             modal_dialogs: Vec::new(),
             canvas_resets: Default::default(),
@@ -429,6 +433,16 @@ impl Document {
 
     pub fn mark_dirty(&mut self) {
         self.dirty_generation = self.dirty_generation.wrapping_add(1);
+    }
+
+    pub fn mark_tree_mutated(&mut self, node: NodeId) {
+        self.mark_node_mutated(node);
+        self.mark_dirty();
+    }
+
+    pub fn bump_canvas_version(&mut self, node: NodeId) {
+        self.canvas_generation = self.canvas_generation.wrapping_add(1).max(1);
+        self.canvas_versions.insert(node, self.canvas_generation);
     }
 
     fn mark_tree_dirty(&mut self) {
@@ -1117,6 +1131,55 @@ impl Document {
         }
         for c in other.children(other.content_target(other_id)) {
             let ic = self.import_subtree(other, c);
+            self.append_from_parser(new_id, ic);
+        }
+        new_id
+    }
+
+    /// Deep-copies `other_id` into `self` for live visual mirroring, preserving
+    /// live form-control state (`input_value`, `checked`, `selected`, `selection`),
+    /// copying `canvas_surfaces`, and recording `mirror_node -> live_node` in `map`.
+    pub fn import_mirror_subtree(
+        &mut self,
+        other: &Document,
+        other_id: NodeId,
+        map: &mut HashMap<NodeId, NodeId>,
+    ) -> NodeId {
+        let node = &other.nodes[other_id.0];
+        let new_id = match &node.kind {
+            NodeKind::Element(el) => self.alloc_element(el.clone()),
+            NodeKind::Text(t) => self.create_text(t),
+            NodeKind::Comment(c) => self.create_comment(c),
+            NodeKind::Doctype {
+                name,
+                public_id,
+                system_id,
+            } => self.alloc_node(NodeKind::Doctype {
+                name: name.clone(),
+                public_id: public_id.clone(),
+                system_id: system_id.clone(),
+            }),
+            NodeKind::Document | NodeKind::DocumentFragment => self.create_fragment(),
+        };
+        map.insert(new_id, other_id);
+        if let Some(surface) = other.canvas_surfaces.get(&other_id) {
+            self.canvas_surfaces.insert(new_id, surface.clone());
+        }
+        if let Some(root) = other.shadow_root(other_id)
+            && let Some(config) = other.shadow(root)
+            && let Some(target) = self.attach_shadow(crate::ShadowRoot {
+                host: new_id,
+                ..*config
+            })
+        {
+            map.insert(target, root);
+            for c in other.children(root) {
+                let imported = self.import_mirror_subtree(other, c, map);
+                self.append_child(target, imported);
+            }
+        }
+        for c in other.children(other.content_target(other_id)) {
+            let ic = self.import_mirror_subtree(other, c, map);
             self.append_from_parser(new_id, ic);
         }
         new_id

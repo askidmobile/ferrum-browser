@@ -66,7 +66,7 @@ pub use ferrum_platform::js_kernels::{
     KernelBackend, active_scanner_backend, select_scanner_backend,
 };
 pub use parser::{pre_parse_script, PreParsedScript};
-pub use realms::InHeapRemoteFrame;
+pub use realms::{InHeapRemoteFrame, MirrorDoc};
 pub use value::{ConsoleEntry, JsVal, LogLevel, ObjId};
 pub use vm::{JsRuntime, uses_native_vm};
 pub use web_apis::{dispatch_dom_event, wrap_dom_node, DomEventInit};

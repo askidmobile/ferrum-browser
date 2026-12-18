@@ -508,7 +508,8 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     if kind == "radio" && !checked {
         let name = rt.doc.get_attribute(node, "name");
         let form = owner(&rt.doc, node);
-        previous = rt.doc.descendants(rt.doc.root()).into_iter().find(|&n| {
+        let root = rt.doc.nodes[node.0].owner_doc;
+        previous = rt.doc.descendants(root).into_iter().find(|&n| {
             rt.doc.as_element(n).is_some_and(|e| {
                 e.checked
                     && control_kind(e) == "radio"
@@ -520,6 +521,7 @@ pub fn click(rt: &mut JsRuntime, id: NodeId, mut init: DomEventInit) -> bool {
     let toggled = kind == "checkbox" || (kind == "radio" && !checked);
     if toggled {
         set_input_checked_state(rt, node, !checked);
+        rt.doc.mark_tree_mutated(node);
     }
     init.event_type = "click".into();
     init.bubbles = true;

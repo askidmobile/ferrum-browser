@@ -181,52 +181,58 @@ pub(super) fn poll(rt: &mut JsRuntime) -> bool {
         .collect();
     let mut count = 0;
     for id in ids {
+        let realm = rt.heap.get(id).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            continue;
+        }
         let Some(sub) = rt.indexed.files.observers.listeners.get(&id) else {
             continue;
         };
         let callback = sub.callback;
         let scopes = sub.scopes.clone();
-        let mut records = Vec::new();
-        'events: for change in &changes {
-            for s in &scopes {
-                if count == MAX_RECORDS {
-                    break 'events;
-                }
-                if let Some(r) = s.record(rt, change) {
-                    records.push(r);
-                    count += 1
-                }
-            }
-        }
-        if count == MAX_RECORDS {
-            records.clear();
-            for scope in &scopes {
-                let unknown = Change {
-                    seq: u64::MAX,
-                    bucket: scope.root.bucket,
-                    path: String::new(),
-                    kind: Kind::Unknown,
-                    from: None,
-                    directory: true,
-                };
-                if let Some(v) = scope.record(rt, &unknown) {
-                    records.push(v)
+        rt.with_realm(realm, |rt| {
+            let mut records = Vec::new();
+            'events: for change in &changes {
+                for s in &scopes {
+                    if count == MAX_RECORDS {
+                        break 'events;
+                    }
+                    if let Some(r) = s.record(rt, change) {
+                        records.push(r);
+                        count += 1
+                    }
                 }
             }
-        }
-        if !records.is_empty() {
-            rt.begin_task();
-            let list = JsVal::Object(rt.alloc_array(records));
-            let observer = JsVal::Object(ObjId::new(id));
-            if let Err(e) = rt.call_function(callback, observer.clone(), &[list, observer]) {
-                let text = rt.val_to_string(&e);
-                rt.console.push(crate::ConsoleEntry {
-                    level: crate::LogLevel::Error,
-                    text,
-                });
+            if count == MAX_RECORDS {
+                records.clear();
+                for scope in &scopes {
+                    let unknown = Change {
+                        seq: u64::MAX,
+                        bucket: scope.root.bucket,
+                        path: String::new(),
+                        kind: Kind::Unknown,
+                        from: None,
+                        directory: true,
+                    };
+                    if let Some(v) = scope.record(rt, &unknown) {
+                        records.push(v)
+                    }
+                }
             }
-            rt.drain_microtasks();
-        }
+            if !records.is_empty() {
+                rt.begin_task();
+                let list = JsVal::Object(rt.alloc_array(records));
+                let observer = JsVal::Object(ObjId::new(id));
+                if let Err(e) = rt.call_function(callback, observer.clone(), &[list, observer]) {
+                    let text = rt.val_to_string(&e);
+                    rt.console.push(crate::ConsoleEntry {
+                        level: crate::LogLevel::Error,
+                        text,
+                    });
+                }
+                rt.drain_microtasks();
+            }
+        });
     }
     true
 }

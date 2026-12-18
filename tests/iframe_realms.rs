@@ -6,7 +6,7 @@ use ferrum_browser::app::BrowserApp;
 use ferrum_html::parse_html;
 use ferrum_js::JsRuntime;
 use ferrum_net::{HttpClient, Url};
-use ferrum_platform::{PlatformWindow, WindowConfig};
+use ferrum_platform::{Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use std::time::{Duration, Instant};
 
 fn runtime(html: &str) -> JsRuntime {
@@ -67,6 +67,84 @@ impl Page {
         let rt = self.app.cur_tab_mut().js.as_mut().unwrap();
         let v = rt.eval_script(src).unwrap_or_else(|e| panic!("JS error: {e}"));
         rt.val_to_string(&v)
+    }
+    fn frame_point(&self, id: &str, dx: f32, dy: f32) -> (f32, f32) {
+        let tab = self.app.cur_tab();
+        let nid = tab.doc().unwrap().get_element_by_id(id).unwrap();
+        let rect = tab.layout.as_ref().unwrap().node_bounds[&nid];
+        let vp = self.app.chrome_layout.webpage_viewport;
+        (vp.x + rect.x + dx, vp.y + rect.y + dy)
+    }
+    fn frame_pixel(&self, id: &str, dx: f32, dy: f32) -> u32 {
+        let (x, y) = self.frame_point(id, dx, dy);
+        self.app.painter.pixels[(y as usize) * (self.app.painter.width as usize) + (x as usize)]
+            & 0xffffff
+    }
+    fn click_at(&mut self, x: f32, y: f32) {
+        let modifiers = Modifiers::default();
+        let button = MouseButton::Left;
+        for e in [
+            WindowEvent::MouseMove { x, y, modifiers },
+            WindowEvent::MouseDown {
+                button,
+                x,
+                y,
+                modifiers,
+            },
+            WindowEvent::MouseUp {
+                button,
+                x,
+                y,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(e, &mut self.win);
+        }
+        self.tick();
+    }
+    fn type_char(&mut self, ch: char) {
+        let modifiers = Modifiers::default();
+        let upper = ch.to_ascii_uppercase();
+        let code = format!("Key{upper}");
+        let key_code = upper as u32;
+        for e in [
+            WindowEvent::KeyDown {
+                key: Key::Char(ch),
+                code: code.clone(),
+                key_code,
+                repeat: false,
+                modifiers,
+            },
+            WindowEvent::CharInput(ch),
+            WindowEvent::KeyUp {
+                key: Key::Char(ch),
+                code,
+                key_code,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(e, &mut self.win);
+        }
+    }
+    fn press_key(&mut self, key: Key, code: &str, key_code: u32) {
+        let modifiers = Modifiers::default();
+        for e in [
+            WindowEvent::KeyDown {
+                key,
+                code: code.to_owned(),
+                key_code,
+                repeat: false,
+                modifiers,
+            },
+            WindowEvent::KeyUp {
+                key,
+                code: code.to_owned(),
+                key_code,
+                modifiers,
+            },
+        ] {
+            self.app.handle_event(e, &mut self.win);
+        }
     }
 }
 
@@ -2063,4 +2141,412 @@ fn all_dom_removal_paths_tear_down_iframe_realms_immediately() {
         1,
         "all detached realms removed via table/Range/adoptNode/setHTMLUnsafe must be reclaimed by GC"
     );
+}
+
+#[test]
+fn visual_mirror_routes_mouse_clicks_and_keyboard_typing_to_live_child_realm() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:200px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <button id="btn" style="display:block;width:120px;height:40px;margin:0;padding:0;border:0;background:#2266aa">Go</button>
+                <input id="inp" type="text" style="display:block;width:180px;height:36px;margin:0;padding:0;border:0">
+                <script>
+                  window.clicks = 0;
+                  window.clickRealmOk = false;
+                  window.keys = [];
+                  window.inputs = [];
+                  const btn = document.getElementById('btn');
+                  const inp = document.getElementById('inp');
+                  btn.addEventListener('click', e => {
+                    window.clicks++;
+                    window.clickRealmOk = (e instanceof window.MouseEvent) && !(e instanceof parent.MouseEvent);
+                    btn.style.background = '#22aa66';
+                  });
+                  inp.addEventListener('keydown', e => {
+                    window.keys.push(e.key + ':' + (e instanceof window.KeyboardEvent) + ':' + !(e instanceof parent.KeyboardEvent));
+                  });
+                  inp.addEventListener('input', () => {
+                    window.inputs.push(inp.value);
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // 1. Click the button inside the VisualMirror -> live child click listener must fire and repaint.
+    let (bx, by) = page.frame_point("f", 60.0, 20.0);
+    page.click_at(bx, by);
+    assert_eq!(
+        page.eval("(() => { const w = document.getElementById('f').contentWindow; return w.clicks + '|' + w.clickRealmOk; })()"),
+        "1|true",
+        "clicking a visual mirror button must dispatch to the live child realm"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 60.0, 20.0),
+        0x22aa66,
+        "live child DOM mutation from click handler must repaint into visual mirror"
+    );
+
+    // 2. Focus the text input and type 'a', 'b', Backspace, 'c' -> live child input state & events must update.
+    let (ix, iy) = page.frame_point("f", 60.0, 56.0);
+    page.click_at(ix, iy);
+    page.type_char('a');
+    page.type_char('b');
+    page.press_key(Key::Backspace, "Backspace", 8);
+    page.type_char('c');
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const w = f.contentWindow;
+                const d = f.contentDocument;
+                const inp = d.getElementById('inp');
+                return [
+                    inp.value,
+                    d.activeElement === inp,
+                    w.inputs.join(','),
+                    w.keys.length === 4 && w.keys.every(k => k.endsWith(':true:true')),
+                ].join('|');
+            })()
+            "#
+        ),
+        "ac|true|a,ab,a,ac|true",
+        "typing inside a focused visual mirror control must edit the live child DOM in its realm"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn visual_mirror_preserves_and_updates_child_canvas_pixels() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:140px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <canvas id="c" width="100" height="100" style="display:block"></canvas>
+                <script>
+                  const ctx = document.getElementById('c').getContext('2d');
+                  ctx.fillStyle = '#18ae72';
+                  ctx.fillRect(0, 0, 100, 100);
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0x18ae72,
+        "initial 2D canvas drawing in child realm must be preserved in visual mirror"
+    );
+
+    // Repaint canvas with NO DOM mutations; visual mirror must detect canvas version bump and update.
+    page.eval(
+        r##"
+        (() => {
+            const ctx = document.getElementById('f').contentDocument.getElementById('c').getContext('2d');
+            ctx.fillStyle = '#db6421';
+            ctx.fillRect(0, 0, 100, 100);
+        })()
+        "##,
+    );
+    page.tick();
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0xdb6421,
+        "subsequent canvas redraw without DOM mutations must update visual mirror pixels"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn nested_in_heap_srcdoc_composites_remote_http_iframe_surface() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /color.html ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r##"<!doctype html><body style="margin:0;background:#cc2288">
+                    <script>parent.postMessage('from-deep-remote', '*');</script>
+                </body>"##,
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="outer" style="display:block;width:240px;height:180px;border:0"></iframe>
+            <script>
+              window.__deepMsg = '';
+              window.addEventListener('message', e => { window.__deepMsg = String(e.data); });
+              const outer = document.getElementById('outer');
+              outer.srcdoc = `<!doctype html><body style="margin:0;background:#111111">
+                <iframe id="inner" style="display:block;width:200px;height:140px;border:0"
+                  srcdoc='<!doctype html><body style="margin:0;background:#333333"><iframe id="remote" style="display:block;width:140px;height:100px;border:0" src="/color.html"></iframe><script>window.addEventListener("message", e => top.postMessage(e.data, "*"));<\/script></body>'>
+                </iframe>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("window.__deepMsg") != "from-deep-remote"
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Let nested mirror layout & remote surface compositing settle.
+    page.tick();
+    page.tick();
+
+    assert_eq!(page.eval("window.__deepMsg"), "from-deep-remote");
+    assert_eq!(
+        page.frame_pixel("outer", 60.0, 50.0),
+        0xcc2288,
+        "remote HTTP iframe hosted inside nested in-heap srcdoc must composite its rendered pixels"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_meta_csp_restricts_child_scripts_without_weakening_or_leaking_to_parent() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /remote.html ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><script>top.postMessage('remote-loaded', '*');</script>",
+            );
+        }
+        let html = r#"<!doctype html><body>
+            <iframe id="f"></iframe>
+            <script>
+              window.__remoteLoaded = false;
+              window.addEventListener('message', e => {
+                if (e.data === 'remote-loaded') window.__remoteLoaded = true;
+              });
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><head>
+                <meta http-equiv="Content-Security-Policy" content="script-src 'nonce-good'; base-uri 'self'; frame-src 'none'">
+                <base href="https://evil.example/hijack/">
+                <script>window.blockedInline = true;<\/script>
+                <script nonce="good">
+                  window.allowedNonce = true;
+                  try {
+                    eval('window.evalRan = true');
+                    window.evalBlocked = false;
+                  } catch (e) {
+                    window.evalBlocked = true;
+                  }
+                <\/script>
+              </head><body>
+                <a id="lnk" href="rel.html">link</a>
+                <iframe id="blockedRemote" src="/remote.html"></iframe>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    page.tick();
+
+    let res = page.eval(
+        r#"
+        (() => {
+            const cw = document.getElementById('f').contentWindow;
+            const cd = document.getElementById('f').contentDocument;
+            const href = cd.getElementById('lnk').href;
+            // Parent realm must remain unrestricted by the child's <meta> CSP.
+            const parentEvalOk = eval('2 + 3') === 5;
+            const ps = document.createElement('script');
+            ps.textContent = 'window.__parentInlineOk = true;';
+            document.body.appendChild(ps);
+            return [
+                cw.blockedInline === undefined,
+                cw.allowedNonce === true,
+                cw.evalRan === undefined,
+                cw.evalBlocked === true,
+                !href.startsWith('https://evil.example/'),
+                href.endsWith('/rel.html'),
+                window.__remoteLoaded === false,
+                parentEvalOk,
+                window.__parentInlineOk === true,
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|true|true|true|true|true|true|true",
+        "child <meta> CSP must restrict child inline scripts, eval, base-uri, and frame-src without leaking to parent"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn detaching_child_realm_terminates_owned_workers_and_releases_slots() {
+    let (base, root_srv) = server(40, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /worker.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "self.onmessage = e => self.postMessage({ echo: e.data }); self.postMessage({ ready: true });",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__stepDone = false;
+            window.__realmOk = false;
+            window.__afterDetach = 0;
+            window.__startOnce = () => {
+                window.__stepDone = false;
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                window.__cur = f;
+                const cw = f.contentWindow;
+                const w = new cw.Worker('/worker.js');
+                window.__curWorker = w;
+                w.onmessage = e => {
+                    if (!window.__stepDone) {
+                        window.__realmOk = (e instanceof cw.MessageEvent)
+                            && !(e instanceof window.MessageEvent)
+                            && (e.data instanceof cw.Object)
+                            && !(e.data instanceof window.Object)
+                            && e.data.ready === true;
+                        window.__stepDone = true;
+                    } else {
+                        window.__afterDetach++;
+                    }
+                };
+            };
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    // Run 20 sequential child-realm worker lifecycles (> MAX_WORKERS = 16)
+    // WITHOUT calling worker.terminate(), relying solely on iframe removal teardown.
+    for i in 0..20 {
+        page.eval("window.__startOnce()");
+        let start = Instant::now();
+        while page.eval("window.__stepDone") != "true"
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            page.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            page.eval("window.__stepDone + '|' + window.__realmOk"),
+            "true|true",
+            "iteration {i}: child worker must deliver MessageEvent in child realm and not exhaust MAX_WORKERS"
+        );
+        // Remove the iframe without terminating the worker manually, then post to the stale handle.
+        page.eval("window.__cur.remove(); window.__curWorker.postMessage('late');");
+        page.tick();
+    }
+    assert_eq!(
+        page.eval("window.__afterDetach"),
+        "0",
+        "detached child realm workers must never deliver messages after iframe removal"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_indexeddb_results_and_databases_use_child_realm_prototypes() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__idbDone = false;
+            window.__idbResult = 'pending';
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            const req = cw.indexedDB.open('realm_test_db', 1);
+            let upgradeOk = false;
+            req.onupgradeneeded = e => {
+                const db = req.result;
+                const tx = req.transaction;
+                upgradeOk = (e instanceof cw.IDBVersionChangeEvent)
+                    && !(e instanceof window.IDBVersionChangeEvent)
+                    && (db instanceof cw.IDBDatabase)
+                    && !(db instanceof window.IDBDatabase)
+                    && (tx instanceof cw.IDBTransaction)
+                    && !(tx instanceof window.IDBTransaction);
+                const store = db.createObjectStore('items', { keyPath: 'id' });
+                store.put({ id: 1, nums: [10, 20] });
+            };
+            req.onsuccess = async () => {
+                const db = req.result;
+                const dbOk = (db instanceof cw.IDBDatabase) && !(db instanceof window.IDBDatabase);
+                const tx = db.transaction('items', 'readonly');
+                const txOk = (tx instanceof cw.IDBTransaction) && !(tx instanceof window.IDBTransaction);
+                const getReq = tx.objectStore('items').get(1);
+                const val = await new Promise((resolve, reject) => {
+                    getReq.onsuccess = () => resolve(getReq.result);
+                    getReq.onerror = () => reject(getReq.error);
+                });
+                const valOk = (val instanceof cw.Object)
+                    && !(val instanceof window.Object)
+                    && (val.nums instanceof cw.Array)
+                    && !(val.nums instanceof window.Array)
+                    && val.nums[0] === 10
+                    && val.nums[1] === 20;
+                const dbs = await cw.indexedDB.databases();
+                const dbsOk = (dbs instanceof cw.Array)
+                    && !(dbs instanceof window.Array)
+                    && dbs.some(d => d && d.name === 'realm_test_db');
+                db.close();
+                window.__idbResult = [upgradeOk, dbOk, txOk, valOk, dbsOk].join('|');
+                window.__idbDone = true;
+            };
+            req.onerror = () => {
+                window.__idbResult = 'error:' + req.error;
+                window.__idbDone = true;
+            };
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("window.__idbDone") != "true" && start.elapsed() < Duration::from_secs(5) {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval("window.__idbResult"),
+        "true|true|true|true|true",
+        "IndexedDB open/upgrade/transaction/get/databases must construct results in the owning child realm"
+    );
+    drop(root_srv);
 }

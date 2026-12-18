@@ -280,7 +280,7 @@ enum Stage {
 pub(super) struct Batch {
     handle: ObjId,
     cache: Cache,
-    promise: ObjId,
+    pub(super) promise: ObjId,
     todo: VecDeque<(Request, Option<ObjId>)>,
     pending: VecDeque<(Request, Stage)>,
     ready: Records,

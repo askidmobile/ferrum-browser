@@ -333,7 +333,8 @@ fn run_queue(rt: &mut JsRuntime) {
         }
         let client = rt.http_client.clone();
         let origin = rt.base_url.clone();
-        let csp = rt.csp.clone();
+        let realm = rt.requests.pending[&id].realm;
+        let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
         let pending = rt.requests.pending.get_mut(&id).unwrap();
         let done = pending.done.clone();
         let alive = Arc::downgrade(&pending.alive);

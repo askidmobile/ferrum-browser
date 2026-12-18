@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use ferrum_html::{Document, NodeId, NodeKind};
-use ferrum_net::{HttpRequest, ResourceKind, Url};
+use ferrum_net::{CspPolicy, HttpRequest, ResourceKind, Url};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub(crate) type RealmId = u16;
@@ -72,6 +72,7 @@ pub(crate) struct RealmIntrinsics {
     pub navigator_languages_obj: Option<ObjId>,
     pub viewport_size: (f32, f32),
     pub document_base_url: Url,
+    pub csp: Option<CspPolicy>,
     pub streams_sizes: Option<(ObjId, ObjId)>,
     pub trusted_factory: Option<ObjId>,
     pub trusted_default: Option<ObjId>,
@@ -89,7 +90,11 @@ pub(crate) struct RealmIntrinsics {
 }
 
 impl RealmIntrinsics {
-    pub(crate) fn empty(document_base_url: Url, viewport_size: (f32, f32)) -> Self {
+    pub(crate) fn empty(
+        document_base_url: Url,
+        viewport_size: (f32, f32),
+        csp: Option<CspPolicy>,
+    ) -> Self {
         let z = ObjId::new(0);
         Self {
             global_obj: z,
@@ -126,6 +131,7 @@ impl RealmIntrinsics {
             navigator_languages_obj: None,
             viewport_size,
             document_base_url,
+            csp,
             streams_sizes: None,
             trusted_factory: None,
             trusted_default: None,
@@ -233,12 +239,26 @@ pub(crate) enum ChildParserScript {
     Module(NodeId),
 }
 
+/// Recursive visual-mirror snapshot of an active in-heap child document,
+/// retaining exact `mirror_node -> live_node` mappings, copied canvas surfaces,
+/// nested in-heap mirror subtrees, and nested host-backed iframe slot pairs.
+pub struct MirrorDoc {
+    pub realm: u16,
+    pub doc: Document,
+    pub csp: Option<CspPolicy>,
+    pub focused: Option<NodeId>,
+    pub mirror_to_live: HashMap<NodeId, NodeId>,
+    pub nested_mirrors: Vec<(NodeId, NodeId, MirrorDoc)>,
+    pub remote_slots: Vec<(NodeId, NodeId)>,
+}
+
 /// Host-backed (non-in-heap) `<iframe>` descendant embedded inside an active
-/// in-heap child realm, with effective inherited sandbox/base-URL policy.
+/// in-heap child realm, with effective inherited sandbox/base-URL/CSP policy.
 pub struct InHeapRemoteFrame {
     pub frame: NodeId,
     pub parent_realm: u16,
     pub base_url: Url,
+    pub csp: Option<CspPolicy>,
     pub depth: u8,
     pub scripts_allowed: bool,
     pub opaque: bool,
@@ -572,6 +592,37 @@ impl RealmTable {
             && let Some(saved) = slot.saved.as_mut()
         {
             saved.document_base_url = url;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn csp_for<'a>(
+        &'a self,
+        realm: RealmId,
+        current_csp: &'a Option<CspPolicy>,
+    ) -> Option<&'a CspPolicy> {
+        if realm == self.current {
+            return current_csp.as_ref();
+        }
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .and_then(|i| i.csp.as_ref())
+    }
+
+    pub(crate) fn set_csp_for(
+        &mut self,
+        realm: RealmId,
+        csp: Option<CspPolicy>,
+        current_csp: &mut Option<CspPolicy>,
+    ) {
+        if realm == self.current {
+            *current_csp = csp;
+        } else if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && let Some(saved) = slot.saved.as_mut()
+        {
+            saved.csp = csp;
         }
     }
 
@@ -1359,18 +1410,53 @@ fn subdoc_base_href(doc: &Document, sub_doc: NodeId) -> Option<String> {
     None
 }
 
+/// Collects `<meta http-equiv="Content-Security-Policy">` directives inside
+/// `sub_doc`'s `<head>` (matching `Tab::install_document`) and merges them on
+/// top of `inherited`.
+fn collect_subdoc_meta_csp(
+    doc: &Document,
+    sub_doc: NodeId,
+    inherited: Option<CspPolicy>,
+) -> Option<CspPolicy> {
+    let mut csp = inherited;
+    let head = doc
+        .child_ids(sub_doc)
+        .find(|&id| doc.as_element(id).is_some())
+        .and_then(|html| {
+            doc.child_ids(html)
+                .find(|&id| doc.as_element(id).is_some_and(|e| e.tag_name == "head"))
+        });
+    if let Some(head) = head {
+        for id in doc.element_children(head) {
+            if let Some(el) = doc.as_element(id)
+                && el.namespace == ferrum_html::Namespace::Html
+                && el.tag_name == "meta"
+                && el
+                    .get_attr("http-equiv")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy"))
+                && let Some(content) = el.get_attr("content")
+            {
+                csp.get_or_insert_with(CspPolicy::default).add_meta(content);
+            }
+        }
+    }
+    csp
+}
+
 /// Resolves a child document's effective base URL from its first `<base href>`
 /// element against `fallback_base`, enforcing scheme navigation and CSP `base-uri`.
-fn resolve_subdoc_base_url(rt: &JsRuntime, sub_doc: NodeId, fallback_base: &Url) -> Url {
+fn resolve_subdoc_base_url(
+    rt: &JsRuntime,
+    sub_doc: NodeId,
+    fallback_base: &Url,
+    csp: Option<&CspPolicy>,
+) -> Url {
     subdoc_base_href(&rt.doc, sub_doc)
         .and_then(|bh| fallback_base.join(&bh).ok())
         .filter(|url| {
             fallback_base.allows_navigation_to(url)
                 && rt.base_url.allows_navigation_to(url)
-                && rt
-                    .csp
-                    .as_ref()
-                    .is_none_or(|p| p.allows_url("base-uri", &rt.base_url, url))
+                && csp.is_none_or(|p| p.allows_url("base-uri", &rt.base_url, url))
         })
         .unwrap_or_else(|| fallback_base.clone())
 }
@@ -1392,9 +1478,47 @@ pub(crate) fn update_child_base_url(rt: &mut JsRuntime, realm: RealmId) {
         .realms
         .document_base_url_for(parent_realm, &rt.document_base_url)
         .clone();
-    let resolved = resolve_subdoc_base_url(rt, doc_root, &fallback);
+    let child_csp = rt.realms.csp_for(realm, &rt.csp).cloned();
+    let resolved = resolve_subdoc_base_url(rt, doc_root, &fallback, child_csp.as_ref());
     rt.realms
         .set_document_base_url_for(realm, resolved, &mut rt.document_base_url);
+}
+
+/// Recomputes an active child realm's combined CSP (parent + `<meta>` CSP) and
+/// effective `document_base_url` (used on `document.open()`/`close()`).
+pub(crate) fn update_child_csp_and_base_url(rt: &mut JsRuntime, realm: RealmId) {
+    if realm == 0 {
+        return;
+    }
+    let Some((doc_root, parent_realm)) = rt
+        .realms
+        .meta(realm)
+        .filter(|m| m.active)
+        .map(|m| (m.document_root, m.parent_realm.unwrap_or(0)))
+    else {
+        return;
+    };
+    let inherited_csp = rt.realms.csp_for(parent_realm, &rt.csp).cloned();
+    let combined_csp = collect_subdoc_meta_csp(&rt.doc, doc_root, inherited_csp);
+    let fallback = rt
+        .realms
+        .document_base_url_for(parent_realm, &rt.document_base_url)
+        .clone();
+    let resolved = resolve_subdoc_base_url(rt, doc_root, &fallback, combined_csp.as_ref());
+    rt.realms.set_csp_for(realm, combined_csp, &mut rt.csp);
+    rt.realms
+        .set_document_base_url_for(realm, resolved, &mut rt.document_base_url);
+}
+
+/// Adds a dynamically inserted `<meta http-equiv="Content-Security-Policy">`
+/// directive to an active child realm's CSP.
+pub(crate) fn add_child_meta_csp(rt: &mut JsRuntime, realm: RealmId, content: &str) {
+    if realm == 0 || !rt.realms.is_active(realm) {
+        return;
+    }
+    let mut csp = rt.realms.csp_for(realm, &rt.csp).cloned();
+    csp.get_or_insert_with(CspPolicy::default).add_meta(content);
+    rt.realms.set_csp_for(realm, csp, &mut rt.csp);
 }
 
 fn create_child_realm(
@@ -1454,9 +1578,15 @@ fn create_child_realm(
             .unwrap_or(JsVal::Object(rt.global_obj))
     });
     let frame_el = wrap_dom_node(rt, frame);
+    let inherited_csp = rt.realms.csp_for(parent_realm, &rt.csp).cloned();
+    let child_csp = if initial_html.is_some() {
+        collect_subdoc_meta_csp(&rt.doc, sub_doc, inherited_csp)
+    } else {
+        inherited_csp
+    };
     let inherited_base = rt.with_realm(parent_realm, |rt| rt.document_base_url.clone());
     let child_base = if initial_html.is_some() {
-        resolve_subdoc_base_url(rt, sub_doc, &inherited_base)
+        resolve_subdoc_base_url(rt, sub_doc, &inherited_base, child_csp.as_ref())
     } else {
         inherited_base
     };
@@ -1488,7 +1618,7 @@ fn create_child_realm(
             pending_remote_frames: HashSet::new(),
             defer_finish_frame: None,
         },
-        saved: Some(Box::new(RealmIntrinsics::empty(child_base, initial_vp))),
+        saved: Some(Box::new(RealmIntrinsics::empty(child_base, initial_vp, child_csp))),
     });
     rt.realms.by_doc.insert(sub_doc, new_id);
 
@@ -1613,6 +1743,7 @@ pub(crate) fn in_heap_remote_frames(rt: &JsRuntime) -> Vec<InHeapRemoteFrame> {
             .realms
             .document_base_url_for(parent_realm, &rt.document_base_url)
             .clone();
+        let csp = rt.realms.csp_for(parent_realm, &rt.csp).cloned();
         // Walk up to the top-level (realm 0) ancestor `<iframe>` hosting the visual mirror.
         let mut cur = parent_realm;
         let mut root_frame = slot.meta.frame_node;
@@ -1641,6 +1772,7 @@ pub(crate) fn in_heap_remote_frames(rt: &JsRuntime) -> Vec<InHeapRemoteFrame> {
                 frame,
                 parent_realm,
                 base_url: base_url.clone(),
+                csp: csp.clone(),
                 depth,
                 scripts_allowed,
                 opaque,
@@ -2006,12 +2138,9 @@ pub(crate) fn navigate_location(
         .get(..11)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"javascript:"))
     {
-        if rt.scripting_enabled
-            && scripts_allowed
-            && rt.csp.as_ref().is_none_or(|p| p.allows_eval())
-        {
+        if rt.scripting_enabled && scripts_allowed {
             let code = &trimmed[11..];
-            let _ = rt.with_realm(realm, |rt| rt.eval_script(code));
+            rt.with_realm(realm, |rt| rt.eval_javascript_url(code));
         }
         return Ok(());
     }
@@ -2185,6 +2314,14 @@ pub(crate) fn location_set_prop(
 
 fn live_subdoc_version(rt: &JsRuntime, sub_doc: NodeId, depth: u8) -> u64 {
     let mut hash = rt.doc.tree_mutation_generation(sub_doc);
+    if !rt.doc.canvas_versions.is_empty() {
+        for (&nid, &ver) in &rt.doc.canvas_versions {
+            if rt.doc.nodes.get(nid.0).is_some_and(|n| n.owner_doc == sub_doc) {
+                hash ^= ((nid.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ ver.wrapping_mul(0x94d0_49bb_1331_11eb);
+            }
+        }
+    }
     if depth >= MAX_REALM_DEPTH {
         return hash;
     }
@@ -2218,25 +2355,13 @@ pub(crate) fn in_heap_frame_live_version(rt: &JsRuntime, frame: NodeId) -> Optio
     has_content.then_some((meta.document_root, version))
 }
 
-/// Clones the live DOM tree of an active in-heap child document into a standalone
-/// `ferrum_html::Document` for scriptless visual rendering in `Tab`, together with
-/// `(mirror_iframe_node, live_iframe_node)` mappings for nested host-backed frames
-/// whose surfaces should be composited directly into the mirror without double-loading.
-pub(crate) fn clone_in_heap_frame_doc(
-    rt: &JsRuntime,
-    frame: NodeId,
-) -> Option<(Document, Vec<(NodeId, NodeId)>)> {
-    let mut remote_slots = Vec::new();
-    let doc = clone_in_heap_frame_doc_depth(rt, frame, 0, &mut remote_slots)?;
-    Some((doc, remote_slots))
+/// Clones the live DOM tree of an active in-heap child document into a recursive
+/// `MirrorDoc` for scriptless visual rendering and input hit-testing in `Tab`.
+pub(crate) fn clone_in_heap_frame_doc(rt: &JsRuntime, frame: NodeId) -> Option<MirrorDoc> {
+    clone_in_heap_frame_doc_depth(rt, frame, 0)
 }
 
-fn clone_in_heap_frame_doc_depth(
-    rt: &JsRuntime,
-    frame: NodeId,
-    depth: u8,
-    remote_slots: &mut Vec<(NodeId, NodeId)>,
-) -> Option<Document> {
+fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Option<MirrorDoc> {
     if depth > MAX_REALM_DEPTH {
         return None;
     }
@@ -2246,30 +2371,29 @@ fn clone_in_heap_frame_doc_depth(
         return None;
     }
     let skip_noscript = rt.scripting_enabled && meta.scripts_allowed;
+    let csp = rt.realms.csp_for(realm, &rt.csp).cloned();
     let src_iframes = connected_iframes_in(&rt.doc, meta.document_root);
     let mut out = Document::new();
+    let mut mirror_to_live = HashMap::new();
+    mirror_to_live.insert(out.root(), meta.document_root);
     for c in rt.doc.children(meta.document_root) {
-        let imp = out.import_subtree(&rt.doc, c);
+        let imp = out.import_mirror_subtree(&rt.doc, c, &mut mirror_to_live);
         out.append_child(out.root(), imp);
     }
-    // Mirror nested active in-heap iframes into their cloned elements' `srcdoc`.
-    // For nested host-backed (remote/sandboxed) iframes, strip `src`/`srcdoc` in
-    // the scriptless visual mirror so the mirror never duplicates their fetch or
-    // runs them with scripting disabled; the outer Tab owns their live Child Tab
-    // and composites its surface into `dst_f`.
+    // Strip `src`/`srcdoc` on all cloned child iframes so the scriptless visual
+    // mirror never parses or fetches them independently; instead preserve exact
+    // recursive `nested_mirrors` (for nested in-heap realms) and `remote_slots`
+    // (for host-backed HTTP(S)/sandboxed descendants) at every depth.
+    let mut nested_mirrors = Vec::new();
+    let mut remote_slots = Vec::new();
     let dst_iframes = connected_iframes_in(&out, out.root());
     for (src_f, dst_f) in src_iframes.into_iter().zip(dst_iframes.into_iter()) {
-        let mut ignored = Vec::new();
-        if let Some(nested_doc) = clone_in_heap_frame_doc_depth(rt, src_f, depth + 1, &mut ignored) {
-            let html = nested_doc.inner_html(nested_doc.root());
-            out.remove_attribute(dst_f, "src");
-            out.set_attribute(dst_f, "srcdoc", &html);
+        out.remove_attribute(dst_f, "src");
+        out.remove_attribute(dst_f, "srcdoc");
+        if let Some(nested) = clone_in_heap_frame_doc_depth(rt, src_f, depth + 1) {
+            nested_mirrors.push((dst_f, src_f, nested));
         } else {
-            out.remove_attribute(dst_f, "src");
-            out.remove_attribute(dst_f, "srcdoc");
-            if depth == 0 {
-                remote_slots.push((dst_f, src_f));
-            }
+            remote_slots.push((dst_f, src_f));
         }
     }
     // Strip `<script>` (already executed in the real realm) and `<noscript>` when
@@ -2286,7 +2410,20 @@ fn clone_in_heap_frame_doc_depth(
     for nid in strip {
         out.detach(nid);
     }
-    Some(out)
+    let focused = rt.focused_node.and_then(|live| {
+        mirror_to_live
+            .iter()
+            .find_map(|(&m, &l)| (l == live).then_some(m))
+    });
+    Some(MirrorDoc {
+        realm,
+        doc: out,
+        csp,
+        focused,
+        mirror_to_live,
+        nested_mirrors,
+        remote_slots,
+    })
 }
 
 /// Runs classic and module `<script>` elements (plus `<script type="importmap">`)
@@ -2339,13 +2476,16 @@ pub(crate) fn run_parsed_subdoc_scripts(
             if src.is_none() {
                 let code = rt.doc.text_content(sid);
                 let nonce = rt.doc.get_attribute(sid, "nonce");
-                if !code.trim().is_empty()
-                    && rt
-                        .csp
-                        .as_ref()
-                        .is_none_or(|p| p.allows_script_source(nonce.as_deref(), &code))
-                {
-                    rt.with_realm(realm, |rt| rt.register_import_map(&code));
+                if !code.trim().is_empty() {
+                    rt.with_realm(realm, |rt| {
+                        if rt
+                            .csp
+                            .as_ref()
+                            .is_none_or(|p| p.allows_script_source(nonce.as_deref(), &code))
+                        {
+                            rt.register_import_map(&code);
+                        }
+                    });
                 }
             }
             continue;
@@ -2402,7 +2542,9 @@ pub(crate) fn run_parsed_subdoc_scripts(
                 if let Ok(url) = base.join(src.trim())
                     && rt.pending_scripts.len() < 128
                 {
-                    let req = rt.element_request(sid, url, ResourceKind::Script, false);
+                    let req = rt.with_realm(realm, |rt| {
+                        rt.element_request(sid, url, ResourceKind::Script, true)
+                    });
                     rt.realms.track_async_script(realm, sid);
                     rt.pending_scripts.push(crate::vm::PendingDynamicScript {
                         node: sid,
@@ -2456,14 +2598,14 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                     continue;
                 }
                 let nonce = rt.doc.get_attribute(sid, "nonce");
-                if rt
-                    .csp
-                    .as_ref()
-                    .is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code))
-                {
-                    continue;
-                }
                 rt.with_realm(realm, |rt| {
+                    if rt
+                        .csp
+                        .as_ref()
+                        .is_some_and(|p| !p.allows_script_source(nonce.as_deref(), &code))
+                    {
+                        return;
+                    }
                     let prev = rt.current_script.replace(sid);
                     let _ = rt.eval_script(&code);
                     rt.current_script = prev;
@@ -2477,7 +2619,9 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                 if let Ok(url) = base.join(src.trim())
                     && rt.pending_scripts.len() < 128
                 {
-                    let req = rt.element_request(sid, url, ResourceKind::Script, false);
+                    let req = rt.with_realm(realm, |rt| {
+                        rt.element_request(sid, url, ResourceKind::Script, true)
+                    });
                     if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
                         slot.meta.awaiting_script = Some(sid);
                     }

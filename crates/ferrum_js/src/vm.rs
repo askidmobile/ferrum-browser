@@ -751,6 +751,7 @@ impl JsRuntime {
         std::mem::swap(&mut self.navigator_languages_obj, &mut other.navigator_languages_obj);
         std::mem::swap(&mut self.viewport_size, &mut other.viewport_size);
         std::mem::swap(&mut self.document_base_url, &mut other.document_base_url);
+        std::mem::swap(&mut self.csp, &mut other.csp);
         self.streams.swap_realm_handles(&mut other.streams_sizes);
         self.trusted.swap_realm_handles(
             &mut other.trusted_factory,
@@ -831,13 +832,25 @@ impl JsRuntime {
     }
 
     /// Clones the live DOM tree of an active in-heap iframe for scriptless
-    /// visual rendering in `Tab`, alongside `(mirror_node, live_node)` pairs for
-    /// nested host-backed frames whose surfaces are composited into the mirror.
-    pub fn clone_in_heap_frame_doc(
-        &self,
-        frame: NodeId,
-    ) -> Option<(Document, Vec<(NodeId, NodeId)>)> {
+    /// visual rendering and input routing in `Tab`.
+    pub fn clone_in_heap_frame_doc(&self, frame: NodeId) -> Option<crate::realms::MirrorDoc> {
         crate::realms::clone_in_heap_frame_doc(self, frame)
+    }
+
+    /// Returns the document root `NodeId` of an active realm (or `self.doc.root()` for realm 0).
+    pub fn realm_doc_root(&self, realm: u16) -> Option<NodeId> {
+        if realm == 0 {
+            return Some(self.doc.root());
+        }
+        self.realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .map(|m| m.document_root)
+    }
+
+    /// Navigates an in-heap child browsing context via a user link activation (`<a href>`).
+    pub fn navigate_child_realm(&mut self, realm: u16, raw_url: String) {
+        let _ = crate::realms::navigate_location(self, realm, raw_url, false);
     }
 
     /// Returns all host-backed (non-in-heap) `<iframe>` descendants inside active

@@ -2898,7 +2898,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.open_doc_buffers.insert(doc_nid, String::new());
             rt.doc.clear_children(doc_nid);
             if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                crate::realms::update_child_base_url(rt, realm);
+                crate::realms::update_child_csp_and_base_url(rt, realm);
             }
             rt.dom_mutated = true;
             return Ok(this);
@@ -2921,7 +2921,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.doc.append_child(doc_nid, imp);
             }
             if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
-                crate::realms::update_child_base_url(rt, realm);
+                crate::realms::update_child_csp_and_base_url(rt, realm);
                 crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
                 if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
                     crate::realms::finish_child_document_lifecycle(rt, realm);
@@ -3698,7 +3698,9 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
             && rt.pending_scripts.len() < 128
         {
             let ordered = !script_is_async(rt, nid);
-            let req=rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false);
+            let req = rt.with_realm(target_realm, |rt| {
+                rt.element_request(nid, url, ferrum_net::ResourceKind::Script, false)
+            });
             if target_realm != 0 {
                 rt.realms.track_async_script(target_realm, nid);
             }
@@ -3755,6 +3757,25 @@ pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId)
                 .is_some_and(|e| e.namespace == Namespace::Html && e.tag_name == "base")
         {
             crate::realms::update_child_base_url(rt, target_realm);
+        }
+        if target_realm != 0
+            && let Some(content) = rt.doc.as_element(id).and_then(|e| {
+                (e.namespace == Namespace::Html
+                    && e.tag_name == "meta"
+                    && e.get_attr("http-equiv")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy")))
+                .then(|| e.get_attr("content").map(str::to_owned))
+                .flatten()
+            })
+            && rt
+                .doc
+                .nodes
+                .get(id.0)
+                .and_then(|n| n.parent)
+                .and_then(|p| rt.doc.as_element(p))
+                .is_some_and(|p| p.tag_name == "head")
+        {
+            crate::realms::add_child_meta_csp(rt, target_realm, &content);
         }
         if !rt.created_scripts.is_empty() {
             prepare_created_script(rt, id);

@@ -129,6 +129,7 @@ impl Mailbox {
     }
 }
 struct Pipe {
+    realm: u16,
     input: Arc<Mailbox>,
     output: Arc<Mailbox>,
     control: Interrupt,
@@ -184,6 +185,16 @@ impl State {
     pub(crate) fn sweep(&mut self, live: &[bool]) {
         self.children.retain(|id, _| live[id.0]);
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16) {
+        if realm == 0 {
+            return;
+        }
+        for slot in self.children.values_mut() {
+            if slot.as_ref().is_some_and(|p| p.realm == realm) {
+                *slot = None;
+            }
+        }
+    }
     pub(crate) fn closing(&self) -> bool {
         crate::interrupt::requested() || self.scope.as_ref().is_some_and(|s| s.closing)
     }
@@ -200,6 +211,7 @@ fn start(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultValue {
     let init = loader::Init::parse(rt, args)?;
     let slot = Slot::reserve().ok_or_else(|| throw_dom_exception(rt, 22, "QuotaExceededError"))?;
     let pipe = Pipe {
+        realm: rt.realms.current,
         input: Arc::default(),
         output: Arc::default(),
         control: Interrupt::default(),
@@ -290,13 +302,21 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         .workers
         .children
         .iter()
-        .filter_map(|(id, p)| p.as_ref().map(|p| (*id, p.output.clone())))
+        .filter_map(|(id, p)| p.as_ref().map(|p| (*id, p.realm, p.output.clone())))
         .collect();
     let mut count = 0;
-    for (id, out) in handles {
+    for (id, realm, out) in handles {
+        if realm != 0 && !rt.realms.is_active(realm) {
+            rt.workers.children.insert(id, None);
+            continue;
+        }
         for _ in 0..32 {
             let Some(task) = out.receive() else { break };
-            deliver(rt, id, task);
+            if realm != 0 && !rt.realms.is_active(realm) {
+                rt.workers.children.insert(id, None);
+                break;
+            }
+            rt.with_realm(realm, |rt| deliver(rt, id, task));
             count += 1;
             if count >= 128 || crate::interrupt::requested() {
                 return true;
