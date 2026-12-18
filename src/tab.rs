@@ -1653,6 +1653,7 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
         self.select_images(image_nodes);
+        self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
             req.headers.push((
@@ -1700,7 +1701,7 @@ impl Tab {
         let tick_start = std::time::Instant::now();
         self.deferred_tick_work = false;
         let playing_media = self.has_playing_media();
-        self.advance_animated_images();
+        let image_anim_changed = self.advance_animated_images();
 
         // Fast video-frame preemption: when a fresh decoded video frame is already
         // ready AND general JS/hydration ran very recently, present the video frame
@@ -1715,8 +1716,10 @@ impl Tab {
         {
             let can_defer = self.can_defer_hydration_layout();
             let mut bump_epoch = false;
+            let mut dom_mutated = false;
             if let Some(js) = &mut self.js {
                 let was_dirty = self.needs_repaint
+                    || image_anim_changed
                     || (self.needs_style_and_layout && !can_defer)
                     || self.hover_style_dirty
                     || js.dom_mutated
@@ -1746,6 +1749,7 @@ impl Tab {
                     self.needs_repaint = true;
                 }
                 if std::mem::take(&mut js.dom_mutated) {
+                    dom_mutated = true;
                     if !self.needs_style_and_layout {
                         self.layout_deferrable = true;
                     }
@@ -1753,6 +1757,9 @@ impl Tab {
                     self.video_only_nodes.clear();
                     self.needs_repaint = true;
                 }
+            }
+            if dom_mutated {
+                self.sync_rendered_image_animations(std::time::Instant::now());
             }
             if bump_epoch {
                 self.bump_paint_epoch();
@@ -2162,6 +2169,7 @@ impl Tab {
         let mut js_scroll: Option<(f32, f32)> = None;
         let can_defer = self.can_defer_hydration_layout();
         let mut bump_epoch = false;
+        let mut dom_mutated_in_tick = false;
         if let Some(js) = &mut self.js {
             js.suppress_idle = recent_scroll || self.pointer.has_pending_retest();
             js.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
@@ -2172,6 +2180,7 @@ impl Tab {
             let _ = js.set_reduced_motion(self.reduced_motion);
 
             let was_dirty = self.needs_repaint
+                || image_anim_changed
                 || (self.needs_style_and_layout && !can_defer)
                 || self.hover_style_dirty
                 || js.dom_mutated
@@ -2280,6 +2289,7 @@ impl Tab {
                 }
             }
             if std::mem::take(&mut js.dom_mutated) {
+                dom_mutated_in_tick = true;
                 if defer_hydration_dom {
                     self.layout_deferrable = true;
                     self.deferred_tick_work = true;
@@ -2287,7 +2297,7 @@ impl Tab {
                     self.layout_deferrable = false;
                 }
                 self.needs_style_and_layout = true;
-                if !(defer_hydration_dom && overlay_video_only && !was_dirty) {
+                if !(defer_hydration_dom && overlay_video_only && !was_dirty && !image_anim_changed) {
                     self.video_only_nodes.clear();
                     bump_epoch = true;
                 }
@@ -2317,6 +2327,9 @@ impl Tab {
                 js.pending_reload = false;
                 js_reload = true;
             }
+        }
+        if dom_mutated_in_tick {
+            self.sync_rendered_image_animations(std::time::Instant::now());
         }
         if ferrum_js::Interrupt::requested() {
             return action;
@@ -2379,7 +2392,8 @@ impl Tab {
         }
         self.deferred_tick_work = false;
         let mut action = TabAction::None;
-        self.advance_animated_images();
+        let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
+        let image_anim_changed = self.advance_animated_images();
         let playing_media = self.has_playing_media();
         // A continuous stream of wheel events must still allow network
         // completions, timers and MediaSource appends to make progress.
@@ -2393,6 +2407,9 @@ impl Tab {
         let mut title_changed = false;
         let mut js_scroll = None;
         let mut bump_epoch_media = false;
+        let mut dom_mutated_in_scroll = false;
+        let mut scroll_dirty_media = Vec::new();
+        let mut allow_scroll_overlay_only = false;
         if let Some(js) = &mut self.js {
             js.suppress_idle = true;
             js.viewport_size = (self.viewport_w / self.zoom, self.viewport_h / self.zoom);
@@ -2408,34 +2425,21 @@ impl Tab {
 
             let canvas_changed = std::mem::take(&mut js.canvas_dirty);
             let anim_changed = js.animation_changed();
-            let dirty_media = js.take_dirty_media_nodes();
+            scroll_dirty_media = js.take_dirty_media_nodes();
             let fs_changed = js.doc.fullscreen.len() != old_fs_len;
             let dom_changed = js.doc.dirty_generation != before_dirty_gen;
-            if !dirty_media.is_empty() {
-                let overlay_only = self.promoted_video_node.is_some()
-                    && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node)
-                    && !js.dom_mutated
-                    && !js.focus_changed
-                    && !canvas_changed
-                    && !anim_changed
-                    && !fs_changed
-                    && !dom_changed
-                    && js.pending_scroll.is_none()
-                    && js.view.pending_elements.is_empty()
-                    && !self.needs_style_and_layout
-                    && !self.hover_style_dirty;
-                if overlay_only {
-                    for nid in dirty_media {
-                        if !self.video_only_nodes.contains(&nid) {
-                            self.video_only_nodes.push(nid);
-                        }
-                    }
-                } else {
-                    self.video_only_nodes.clear();
-                    bump_epoch_media = true;
-                }
-                self.needs_repaint = true;
-            }
+            allow_scroll_overlay_only = !was_non_video_dirty
+                && !image_anim_changed
+                && !js.dom_mutated
+                && !js.focus_changed
+                && !canvas_changed
+                && !anim_changed
+                && !fs_changed
+                && !dom_changed
+                && js.pending_scroll.is_none()
+                && js.view.pending_elements.is_empty()
+                && !self.needs_style_and_layout
+                && !self.hover_style_dirty;
             if canvas_changed || anim_changed || fs_changed || dom_changed {
                 self.video_only_nodes.clear();
                 self.needs_repaint = true;
@@ -2454,6 +2458,7 @@ impl Tab {
                 }
             }
             if std::mem::take(&mut js.dom_mutated) {
+                dom_mutated_in_scroll = true;
                 self.layout_deferrable = false;
                 self.needs_style_and_layout = true;
                 self.video_only_nodes.clear();
@@ -2479,6 +2484,12 @@ impl Tab {
             }
             js_scroll = js.pending_scroll.take();
         }
+        if self.apply_scroll_dirty_media(scroll_dirty_media, allow_scroll_overlay_only) {
+            bump_epoch_media = true;
+        }
+        if dom_mutated_in_scroll {
+            self.sync_rendered_image_animations(std::time::Instant::now());
+        }
         if let Some((sx, sy)) = js_scroll {
             let old = (self.scroll_x, self.scroll_y);
             self.scroll_x = sx * self.zoom;
@@ -2501,6 +2512,32 @@ impl Tab {
             action = TabAction::TitleOrUrlChanged;
         }
         action
+    }
+
+    fn apply_scroll_dirty_media(
+        &mut self,
+        dirty_media: Vec<NodeId>,
+        allow_overlay_only: bool,
+    ) -> bool {
+        if dirty_media.is_empty() {
+            return false;
+        }
+        let overlay_only = allow_overlay_only
+            && self.promoted_video_node.is_some()
+            && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node);
+        if overlay_only {
+            for nid in dirty_media {
+                if !self.video_only_nodes.contains(&nid) {
+                    self.video_only_nodes.push(nid);
+                }
+            }
+            self.needs_repaint = true;
+            false
+        } else {
+            self.video_only_nodes.clear();
+            self.needs_repaint = true;
+            true
+        }
     }
 
     fn record_net_log(&mut self, method: &str, resp: &HttpResponse) {
@@ -3132,11 +3169,9 @@ impl Tab {
                 match res {
                     Ok(mut img) => {
                         if img.is_animated() {
-                            let idx = self.image_animations.register(
-                                &img,
-                                std::time::Instant::now(),
-                                self.page_visible,
-                            );
+                            let idx = self
+                                .image_animations
+                                .register(&img, std::time::Instant::now());
                             img.set_frame_index(idx);
                         }
                         js.images.insert(bg_raw.clone(), img.clone());
@@ -3212,11 +3247,9 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
                                     if img.is_animated() {
-                                        let idx = self.image_animations.register(
-                                            &img,
-                                            std::time::Instant::now(),
-                                            self.page_visible,
-                                        );
+                                        let idx = self
+                                            .image_animations
+                                            .register(&img, std::time::Instant::now());
                                         img.set_frame_index(idx);
                                     }
                                     measured = None;
@@ -3228,11 +3261,9 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&bytes)
                                 {
                                     if img.is_animated() {
-                                        let idx = self.image_animations.register(
-                                            &img,
-                                            std::time::Instant::now(),
-                                            self.page_visible,
-                                        );
+                                        let idx = self
+                                            .image_animations
+                                            .register(&img, std::time::Instant::now());
                                         img.set_frame_index(idx);
                                     }
                                     measured = None;
@@ -3277,11 +3308,9 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&resp.body)
                                 {
                                     if img.is_animated() {
-                                        let idx = self.image_animations.register(
-                                            &img,
-                                            std::time::Instant::now(),
-                                            self.page_visible,
-                                        );
+                                        let idx = self
+                                            .image_animations
+                                            .register(&img, std::time::Instant::now());
                                         img.set_frame_index(idx);
                                     }
                                     measured = None;
@@ -3293,11 +3322,9 @@ impl Tab {
                                     && let Ok(mut img) = decode_image_resource(&bytes)
                                 {
                                     if img.is_animated() {
-                                        let idx = self.image_animations.register(
-                                            &img,
-                                            std::time::Instant::now(),
-                                            self.page_visible,
-                                        );
+                                        let idx = self
+                                            .image_animations
+                                            .register(&img, std::time::Instant::now());
                                         img.set_frame_index(idx);
                                     }
                                     measured = None;
@@ -3329,11 +3356,9 @@ impl Tab {
                                 && let Ok(mut img) = decode_image_resource(&resp.body)
                             {
                                 if img.is_animated() {
-                                    let idx = self.image_animations.register(
-                                        &img,
-                                        std::time::Instant::now(),
-                                        self.page_visible,
-                                    );
+                                    let idx = self
+                                        .image_animations
+                                        .register(&img, std::time::Instant::now());
                                     img.set_frame_index(idx);
                                 }
                                 measured=None;
@@ -3345,11 +3370,9 @@ impl Tab {
                                 && let Ok(mut img) = decode_image_resource(&bytes)
                             {
                                 if img.is_animated() {
-                                    let idx = self.image_animations.register(
-                                        &img,
-                                        std::time::Instant::now(),
-                                        self.page_visible,
-                                    );
+                                    let idx = self
+                                        .image_animations
+                                        .register(&img, std::time::Instant::now());
                                     img.set_frame_index(idx);
                                 }
                                 measured=None;
@@ -3419,6 +3442,7 @@ impl Tab {
         }
         self.select_images(image_nodes);
         self.nearby_images();
+        self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in pending_img_fetches {
             let mut req = HttpRequest::subresource_get(img_url, &referrer);
             req.headers.push((

@@ -51,7 +51,11 @@ struct ImageAnimTrack {
     delays_ms: Vec<u32>,
     cycle_ms: u64,
     next_deadline: std::time::Instant,
+    /// Remaining time in current frame captured when the tab is hidden or unrendered.
     paused_remaining: Option<std::time::Duration>,
+    /// Whether at least one connected DOM/CSS consumer currently renders this resource.
+    rendered: bool,
+    /// True once a finite `loop_count` finishes on its final frame.
     finished: bool,
 }
 
@@ -61,6 +65,10 @@ pub(super) struct ImageAnimations {
 }
 
 impl ImageAnimations {
+    pub(super) fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.tracks.clear();
     }
@@ -75,12 +83,9 @@ impl ImageAnimations {
 
     /// Registers an animated `ImageResource` (no-op for static images) and returns
     /// its current frame index so URL aliases stay synchronized on the same timeline.
-    pub(super) fn register(
-        &mut self,
-        img: &ImageResource,
-        now: std::time::Instant,
-        visible: bool,
-    ) -> usize {
+    /// Newly created tracks start paused (`rendered = false`) until `set_rendered_ids`
+    /// confirms an active document/CSS consumer.
+    pub(super) fn register(&mut self, img: &ImageResource, now: std::time::Instant) -> usize {
         if !img.is_animated() {
             return 0;
         }
@@ -107,16 +112,49 @@ impl ImageAnimations {
                 delays_ms,
                 cycle_ms: cycle_ms.max(1),
                 next_deadline: now + first_delay,
-                paused_remaining: (!visible).then_some(first_delay),
+                paused_remaining: Some(first_delay),
+                rendered: false,
                 finished: false,
             },
         );
         0
     }
 
+    pub(super) fn set_rendered_ids(
+        &mut self,
+        rendered_ids: &HashSet<usize>,
+        now: std::time::Instant,
+        visible: bool,
+    ) {
+        for (&id, track) in &mut self.tracks {
+            let is_rendered = rendered_ids.contains(&id);
+            if track.rendered == is_rendered {
+                if is_rendered
+                    && visible
+                    && !track.finished
+                    && let Some(rem) = track.paused_remaining.take()
+                {
+                    track.next_deadline = now + rem;
+                }
+                continue;
+            }
+            track.rendered = is_rendered;
+            if track.finished {
+                continue;
+            }
+            if is_rendered {
+                if visible && let Some(rem) = track.paused_remaining.take() {
+                    track.next_deadline = now + rem;
+                }
+            } else if track.paused_remaining.is_none() {
+                track.paused_remaining = Some(track.next_deadline.saturating_duration_since(now));
+            }
+        }
+    }
+
     pub(super) fn pause(&mut self, now: std::time::Instant) {
         for track in self.tracks.values_mut() {
-            if !track.finished && track.paused_remaining.is_none() {
+            if !track.finished && track.rendered && track.paused_remaining.is_none() {
                 track.paused_remaining = Some(track.next_deadline.saturating_duration_since(now));
             }
         }
@@ -125,6 +163,7 @@ impl ImageAnimations {
     pub(super) fn resume(&mut self, now: std::time::Instant) {
         for track in self.tracks.values_mut() {
             if !track.finished
+                && track.rendered
                 && let Some(rem) = track.paused_remaining.take()
             {
                 track.next_deadline = now + rem;
@@ -133,18 +172,18 @@ impl ImageAnimations {
     }
 
     pub(super) fn has_active(&self) -> bool {
-        self.tracks.values().any(|t| !t.finished)
+        self.tracks.values().any(|t| !t.finished && t.rendered)
     }
 
     pub(super) fn next_deadline(&self) -> Option<std::time::Instant> {
         self.tracks
             .values()
-            .filter(|t| !t.finished)
+            .filter(|t| !t.finished && t.rendered && t.paused_remaining.is_none())
             .map(|t| t.next_deadline)
             .min()
     }
 
-    /// Advances all due animated tracks at `now` and updates matching `ImageResource`
+    /// Advances all due rendered animated tracks at `now` and updates matching `ImageResource`
     /// instances in both `images` and `js_images`. Returns `true` if any frame changed.
     pub(super) fn advance(
         &mut self,
@@ -155,17 +194,19 @@ impl ImageAnimations {
         if self.tracks.is_empty() {
             return false;
         }
-        if !self
-            .tracks
-            .values()
-            .any(|t| !t.finished && t.paused_remaining.is_none() && now >= t.next_deadline)
-        {
+        if !self.tracks.values().any(|t| {
+            !t.finished && t.rendered && t.paused_remaining.is_none() && now >= t.next_deadline
+        }) {
             return false;
         }
 
         let mut updated: Vec<(usize, usize)> = Vec::new();
         for (&id, track) in &mut self.tracks {
-            if track.finished || track.paused_remaining.is_some() || now < track.next_deadline {
+            if track.finished
+                || !track.rendered
+                || track.paused_remaining.is_some()
+                || now < track.next_deadline
+            {
                 continue;
             }
             let old_frame = track.frame_index;
@@ -416,12 +457,16 @@ impl Tab {
             let key = selection.absolute_key(url.to_string());
             if let Some(original) = self.image_queue.original.get(&key) {
                 if let Some(image) = self.images.get(original).cloned() {
+                    let animated = image.is_animated();
                     js.view.invalidate();
                     js.images.insert(raw_src.clone(), image.clone());
                     self.images.insert(raw_src, image);
                     self.needs_style_and_layout = true;
                     self.needs_repaint = true;
                     js.finish_image(id, true);
+                    if animated {
+                        self.sync_rendered_image_animations(std::time::Instant::now());
+                    }
                 } else if self.image_queue.failed.contains(original) {
                     self.image_queue.failed.insert(raw_src);
                     js.finish_image(id, false);
@@ -443,21 +488,19 @@ impl Tab {
     pub(super) fn decoded_image(&mut self, raw_src: String, image: Option<ImageResource>) {
         // Account for the decoded pixels across all frames, not the compressed response length.
         // Full-resolution pixels are shared by layout, scripting and painting.
+        let now = std::time::Instant::now();
         let image = image
             .filter(|img| {
                 self.image_queue.bytes.saturating_add(img.decoded_byte_len()) <= 384 * 1024 * 1024
             })
             .map(|mut img| {
                 if img.is_animated() {
-                    let frame_idx = self.image_animations.register(
-                        &img,
-                        std::time::Instant::now(),
-                        self.page_visible,
-                    );
+                    let frame_idx = self.image_animations.register(&img, now);
                     img.set_frame_index(frame_idx);
                 }
                 img
             });
+        let is_animated = image.as_ref().is_some_and(ImageResource::is_animated);
         let success = image.is_some();
         for alias in self
             .image_queue
@@ -503,6 +546,89 @@ impl Tab {
         if let Some(js) = &mut self.js {
             js.finish_image_url(&raw_src, success);
         }
+        if is_animated || !self.image_animations.is_empty() {
+            self.sync_rendered_image_animations(now);
+        }
+    }
+
+    /// Reconciles which animated image tracks currently have at least one rendered
+    /// consumer in the connected document or computed styles. Detached `new Image()`
+    /// probes and removed/replaced `<img>` elements are paused and excluded from
+    /// repaint-driving scheduling until attached again.
+    pub(super) fn sync_rendered_image_animations(&mut self, now: std::time::Instant) {
+        if self.image_animations.is_empty() {
+            return;
+        }
+        let mut rendered_ids: HashSet<usize> = HashSet::new();
+        let mut mark_key = |key: &str| {
+            if let Some(img) = self.images.get(key)
+                && img.is_animated()
+            {
+                rendered_ids.insert(img.identity());
+            }
+        };
+        if let Some(js) = &self.js {
+            for (&nid, sel) in &js.doc.image_sources {
+                if js.doc.composed_root(nid) == js.doc.root() {
+                    mark_key(sel.key());
+                }
+            }
+            for (nid, _) in js.doc.active_elements(self.js_enabled) {
+                let Some(el) = js.doc.as_element(nid) else {
+                    continue;
+                };
+                match el.tag_name.as_str() {
+                    "input"
+                        if el
+                            .get_attr("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+                    {
+                        if let Some(src) = el.get_attr("src") {
+                            mark_key(src);
+                        }
+                    }
+                    "object" => {
+                        if let Some(data) = el.get_attr("data") {
+                            mark_key(data);
+                        }
+                    }
+                    "video" => {
+                        if let Some(poster) = el.get_attr("poster") {
+                            mark_key(poster);
+                        }
+                    }
+                    "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                        if let Some(href) = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))
+                        {
+                            mark_key(href);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut mark_style = |s: &ComputedStyle| {
+            for u in s.background_image_urls() {
+                mark_key(u);
+            }
+            if let Some(ref u) = s.mask_image_url {
+                mark_key(u);
+            }
+            if let Some(ref u) = s.content_url {
+                mark_key(u);
+            }
+        };
+        for st in self.styles.values() {
+            mark_style(st);
+            if let Some(ref b) = st.before_block {
+                mark_style(b);
+            }
+            if let Some(ref a) = st.after_block {
+                mark_style(a);
+            }
+        }
+        self.image_animations
+            .set_rendered_ids(&rendered_ids, now, self.page_visible);
     }
 
     /// Returns `true` when `raw_src` (or any pending alias) is referenced exclusively
@@ -529,9 +655,9 @@ impl Tab {
 
     pub(super) fn register_image_resource(&mut self, img: &mut ImageResource) {
         if img.is_animated() {
-            let frame_idx =
-                self.image_animations
-                    .register(img, std::time::Instant::now(), self.page_visible);
+            let frame_idx = self
+                .image_animations
+                .register(img, std::time::Instant::now());
             img.set_frame_index(frame_idx);
         }
     }
@@ -734,5 +860,138 @@ mod stop_loading_tests {
         assert!(!tab.advance_animated_images_at(d4 + std::time::Duration::from_secs(10)));
         assert!(!tab.needs_repaint);
         assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 2);
+    }
+
+    #[test]
+    fn unrendered_detached_or_removed_animated_images_pause_repaints_until_attached() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/detached.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body><script>window.__img = new Image(); window.__img.src = 'https://example.test/loop.gif';</script></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(64, 64);
+        let vp = Rect { x: 0., y: 0., width: 64., height: 64. };
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        let frames = vec![
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [255, 0, 0, 255]),
+                delay_ms: 100,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [0, 255, 0, 255]),
+                delay_ms: 100,
+            },
+        ];
+        let anim = ImageResource::from_frames(frames, 0).unwrap(); // infinite loop
+        tab.decoded_image("https://example.test/loop.gif".into(), Some(anim));
+        tab.needs_repaint = false;
+
+        // Detached `new Image()` has no rendered consumer: must NOT schedule deadlines or repaint!
+        assert!(!tab.has_active_image_animations());
+        assert!(!tab.has_active_work());
+        assert!(tab.next_image_animation_deadline().is_none());
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(!tab.advance_animated_images_at(later));
+        assert!(!tab.needs_repaint);
+
+        // Attaching the `<img>` to `document.body` activates the timeline and repaints on frame change.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.body.appendChild(window.__img);")
+            .unwrap();
+        tab.tick(&mut storage);
+        assert!(tab.has_active_image_animations());
+        let d0 = tab.next_image_animation_deadline().expect("active deadline after attach");
+        tab.needs_repaint = false;
+        assert!(tab.advance_animated_images_at(d0));
+        assert!(tab.needs_repaint);
+        assert_eq!(tab.images["https://example.test/loop.gif"].frame_index(), 1);
+
+        // Removing the `<img>` stops scheduling and prevents further repaints.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("window.__img.remove();")
+            .unwrap();
+        tab.tick(&mut storage);
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+        tab.needs_repaint = false;
+        assert!(!tab.advance_animated_images_at(d0 + std::time::Duration::from_secs(5)));
+        assert!(!tab.needs_repaint);
+    }
+
+    #[test]
+    fn tick_input_preserves_animated_image_repaint_with_promoted_video_overlay() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/video_and_gif.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body><video id='v'></video><img id='g' src='https://example.test/spinner.gif'></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        let frames = vec![
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [255, 0, 0, 255]),
+                delay_ms: 100,
+            },
+            ferrum_image::AnimationFrame {
+                image: solid_rgba(8, 8, [0, 255, 0, 255]),
+                delay_ms: 100,
+            },
+        ];
+        let anim = ImageResource::from_frames(frames, 1).unwrap();
+        tab.decoded_image("https://example.test/spinner.gif".into(), Some(anim));
+
+        // Force the animated image's frame boundary into the past so `tick_input` advances it.
+        let now = std::time::Instant::now();
+        let video_id = tab.doc().unwrap().get_element_by_id("v").unwrap();
+        tab.promoted_video_node = Some(video_id);
+        tab.video_only_nodes.push(video_id);
+        tab.last_full_js_tick_at = Some(now);
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        let id = tab.images["https://example.test/spinner.gif"].identity();
+        tab.image_animations
+            .tracks
+            .get_mut(&id)
+            .unwrap()
+            .next_deadline = now - std::time::Duration::from_millis(5);
+
+        tab.tick_input(&mut storage);
+
+        assert_eq!(tab.images["https://example.test/spinner.gif"].frame_index(), 1);
+        assert!(tab.needs_repaint);
+        assert!(
+            tab.video_only_nodes.is_empty(),
+            "animated image frame change during tick_input must clear video_only_nodes"
+        );
+        // A dirty promoted video frame arriving on the same scroll tick as an image transition
+        // (or on a follow-up tick while a non-video repaint is still pending) must NOT re-enter
+        // the video-only fast path and drop CPU painting.
+        let bumped = tab.apply_scroll_dirty_media(vec![video_id], false);
+        assert!(bumped);
+        assert!(tab.video_only_nodes.is_empty());
+        assert!(!tab.is_video_overlay_only_update());
+        // Follow-up scroll tick while CPU repaint is still pending preserves non-video dirtiness.
+        tab.tick_input(&mut storage);
+        assert!(tab.needs_repaint);
+        assert!(tab.video_only_nodes.is_empty());
     }
 }

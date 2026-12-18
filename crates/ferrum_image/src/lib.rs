@@ -128,56 +128,20 @@ pub fn decode_image_resource(bytes: &[u8]) -> Result<ImageResource, String> {
     if bytes.len() < 4 {
         return Err(String::from("Image data too short"));
     }
-    let wic_fallback = |err: String| -> Result<ImageResource, String> {
-        #[cfg(windows)]
-        if let Ok(img) = wic::decode_via_wic(bytes) {
-            return Ok(ImageResource::from(img));
-        }
-        Err(err)
-    };
     if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
-        return png::decode_png_resource(bytes).or_else(wic_fallback);
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return jpeg::decode_jpeg(bytes)
-            .map(ImageResource::from)
-            .or_else(wic_fallback);
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return gif::decode_gif_resource(bytes).or_else(wic_fallback);
-    }
-    if bytes.starts_with(b"BM") {
-        return bmp_ico::decode_bmp(bytes)
-            .map(ImageResource::from)
-            .or_else(wic_fallback);
-    }
-    if bytes.len() >= 6 && bytes[0..2] == [0, 0] && (bytes[2..4] == [1, 0] || bytes[2..4] == [2, 0]) {
-        return bmp_ico::decode_ico(bytes)
-            .map(ImageResource::from)
-            .or_else(wic_fallback);
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return webp::decode_webp_resource(bytes).or_else(wic_fallback);
-    }
-
-    if looks_like_svg(bytes) {
-        return svg::decode_svg(bytes).map(ImageResource::from);
-    }
-
-    #[cfg(windows)]
-    {
-        let is_isobmff = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
-        let is_tiff = bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*");
-        let is_jxl = bytes.starts_with(&[0xFF, 0x0A])
-            || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0CJXL \r\n\x87\n");
-        if is_isobmff || is_tiff || is_jxl {
-            if let Ok(img) = wic::decode_via_wic(bytes) {
-                return Ok(ImageResource::from(img));
-            }
+        if let Ok(res) = png::decode_png_resource(bytes) {
+            return Ok(res);
+        }
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        if let Ok(res) = gif::decode_gif_resource(bytes) {
+            return Ok(res);
+        }
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if let Ok(res) = webp::decode_webp_resource(bytes) {
+            return Ok(res);
         }
     }
-
-    Err(String::from("Unrecognized or unsupported image format"))
+    decode_image(bytes).map(ImageResource::from)
 }
 
 /// Automatically detects image format by magic bytes / content and decodes into `RgbaImage`.
