@@ -388,15 +388,21 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
             if (!synErr) throw new Error('expected SyntaxError for: ' + bad);
         }
 
-        // Deeply nested expression hits recursion limit cleanly without stack overflow
-        let depthErr = false;
-        try {
-            const deep = '('.repeat(300) + '1' + ')'.repeat(300);
-            document.evaluate(deep, document, null, XPathResult.NUMBER_TYPE, null);
-        } catch (e) {
-            depthErr = (e instanceof DOMException && e.name === 'SyntaxError') || (e instanceof RangeError);
+        // Deeply nested expression (parens AND flat binary/union chains) hits depth limit cleanly
+        for (const deep of [
+            '('.repeat(300) + '1' + ')'.repeat(300),
+            Array(300).fill('1').join(' + '),
+            Array(300).fill('//div').join(' | '),
+            Array(300).fill('true()').join(' or '),
+        ]) {
+            let depthErr = false;
+            try {
+                document.evaluate(deep, document, null, XPathResult.ANY_TYPE, null);
+            } catch (e) {
+                depthErr = (e instanceof DOMException && e.name === 'SyntaxError') || (e instanceof RangeError);
+            }
+            if (!depthErr) throw new Error('expected depth limit error for: ' + deep.slice(0, 20));
         }
-        if (!depthErr) throw new Error('expected depth limit error');
 
         // 2. DOMParser sub-document
         const parsed = new DOMParser().parseFromString('<div id="p"><span>from-parser</span></div>', 'text/html');
@@ -411,15 +417,36 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         const foundBtn = hdoc.evaluate('//button', hdoc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
         if (foundBtn !== btn) throw new Error('createHTMLDocument evaluate');
 
-        // 4. createDocument (XML) + createNSResolver
+        // 4. createDocument (XML) + createNSResolver + namespaced attributes matched by URI (not literal prefix)
         const xdoc = document.implementation.createDocument('http://example.com/ns', 'ex:root', null);
+        xdoc.documentElement.setAttribute('xmlns:a', 'urn:example');
         const child = xdoc.createElementNS('http://example.com/ns', 'ex:item');
+        child.setAttribute('a:id', '42');
         child.textContent = 'xml-val';
         xdoc.documentElement.appendChild(child);
         const nsr = xdoc.createNSResolver(xdoc.documentElement);
         if (nsr.lookupNamespaceURI('ex') !== 'http://example.com/ns') throw new Error('createNSResolver');
         const xItem = xdoc.evaluate('/ex:root/ex:item', xdoc, nsr, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
         if (xItem !== child) throw new Error('XML createDocument evaluate');
+
+        const attrRes = (p) => {
+            if (p === 'ex') return 'http://example.com/ns';
+            if (p === 'b') return 'urn:example';
+            if (p === 'a') return 'urn:different';
+            return null;
+        };
+        // @b:id and @b:* must match a:id because both resolve to urn:example
+        if (xdoc.evaluate('string(/ex:root/ex:item/@b:id)', xdoc, attrRes, XPathResult.STRING_TYPE, null).stringValue !== '42')
+            throw new Error('prefixed attr should match by URI');
+        if (xdoc.evaluate('count(/ex:root/ex:item/@b:*)', xdoc, attrRes, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
+            throw new Error('prefix wildcard attr should match by URI');
+        if (xdoc.evaluate('namespace-uri(/ex:root/ex:item/@b:id)', xdoc, attrRes, XPathResult.STRING_TYPE, null).stringValue !== 'urn:example')
+            throw new Error('namespace-uri() on prefixed attr');
+        // @a:id and @a:* must NOT match because resolver maps 'a' to urn:different
+        if (xdoc.evaluate('count(/ex:root/ex:item/@a:id)', xdoc, attrRes, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('same prefix with different URI must not match');
+        if (xdoc.evaluate('count(/ex:root/ex:item/@a:*)', xdoc, attrRes, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('same prefix wildcard with different URI must not match');
 
         'ok';
         "#,

@@ -457,34 +457,61 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_and()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::Or)) {
             self.pos += 1;
-            let rhs = self.parse_and()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_and() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op: BinaryOp::Or,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_and(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_equality()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::And)) {
             self.pos += 1;
-            let rhs = self.parse_equality()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_equality() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op: BinaryOp::And,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_equality(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_relational()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Eq) => BinaryOp::Eq,
@@ -492,18 +519,31 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
-            let rhs = self.parse_relational()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_relational() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_relational(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_additive()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Lt) => BinaryOp::Lt,
@@ -513,18 +553,31 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
-            let rhs = self.parse_additive()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_additive() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_additive(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_multiplicative()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Plus) => BinaryOp::Add,
@@ -532,18 +585,31 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
-            let rhs = self.parse_multiplicative()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_multiplicative() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_multiplicative(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek() {
                 Some(Token::Mul) => BinaryOp::Mul,
@@ -552,13 +618,25 @@ impl Parser {
                 _ => break,
             };
             self.pos += 1;
-            let rhs = self.parse_unary()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_unary() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Binary {
                 op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
             };
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
@@ -575,11 +653,24 @@ impl Parser {
 
     fn parse_union(&mut self) -> Result<Expr, XPathError> {
         let mut lhs = self.parse_path()?;
+        let mut chain = 0usize;
         while matches!(self.peek(), Some(Token::Pipe)) {
             self.pos += 1;
-            let rhs = self.parse_path()?;
+            if let Err(e) = self.enter() {
+                self.depth -= chain;
+                return Err(e);
+            }
+            chain += 1;
+            let rhs = match self.parse_path() {
+                Ok(r) => r,
+                Err(e) => {
+                    self.depth -= chain;
+                    return Err(e);
+                }
+            };
             lhs = Expr::Union(Box::new(lhs), Box::new(rhs));
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
@@ -630,6 +721,8 @@ impl Parser {
             if predicates.is_empty() && steps.is_empty() {
                 return Ok(base);
             }
+            self.enter()?;
+            self.leave();
             return Ok(Expr::FilterPath {
                 base: Box::new(base),
                 predicates,

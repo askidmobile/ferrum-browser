@@ -432,3 +432,70 @@ fn preload_cors_for_font_and_fetch_and_concurrent_stylesheet_dedup() {
     assert_eq!(main_srv.hits("/v1.json"), 1);
     assert_eq!(main_srv.hits("/v2.json"), 1);
 }
+
+#[test]
+fn preload_does_not_share_response_across_mismatched_cors_or_credentials() {
+    // Cross-origin CSS without Access-Control-Allow-Origin:
+    // - A no-cors preload succeeds and caches under NoCors.
+    // - A stylesheet with crossorigin="anonymous" MUST NOT reuse the NoCors preload;
+    //   it must perform its own CORS fetch and fail with `error` because ACAO is missing.
+    let cross = TestServer::start(|path, _| match path {
+        "/no-acao.css" => http_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+            "#box { color: rgb(255, 0, 0); }",
+        ),
+        "/acao-star.css" => http_response(
+            "200 OK",
+            "Content-Type: text/css\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n",
+            "#box2 { color: rgb(0, 128, 0); }",
+        ),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+    let cross_base = cross.base.clone();
+
+    let main_srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &format!(
+                r#"<!doctype html><html><head>
+                <script>
+                window.__log = [];
+                function attachCorsCss() {{
+                    window.__log.push('pre1:load');
+                    const l = document.createElement('link');
+                    l.rel = 'stylesheet';
+                    l.crossOrigin = 'anonymous';
+                    l.href = '{cross_base}/no-acao.css';
+                    l.onload = () => window.__log.push('css1:load');
+                    l.onerror = () => window.__log.push('css1:error');
+                    document.head.appendChild(l);
+                }}
+                function attachCredCss() {{
+                    window.__log.push('pre2:load');
+                    const l = document.createElement('link');
+                    l.rel = 'stylesheet';
+                    l.crossOrigin = 'use-credentials';
+                    l.href = '{cross_base}/acao-star.css';
+                    l.onload = () => window.__log.push('css2:load');
+                    l.onerror = () => window.__log.push('css2:error');
+                    document.head.appendChild(l);
+                }}
+                </script>
+                <link rel="preload" as="style" href="{cross_base}/no-acao.css" onload="attachCorsCss()">
+                <link rel="preload" as="style" crossorigin="anonymous" href="{cross_base}/acao-star.css" onload="attachCredCss()">
+                </head><body><div id="box">a</div><div id="box2">b</div></body></html>"#
+            ),
+        ),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+
+    let mut page = TestPage::open(&format!("{}/", main_srv.base));
+    page.wait_until("String(window.__log.length)", "4", Duration::from_secs(5));
+    let log = page.eval("window.__log.slice().sort().join('|')");
+    assert_eq!(log, "css1:error|css2:error|pre1:load|pre2:load");
+    // Both mismatched consumers had to fetch independently instead of reusing the preload.
+    assert_eq!(cross.hits("/no-acao.css"), 2);
+    assert_eq!(cross.hits("/acao-star.css"), 2);
+}

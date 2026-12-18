@@ -158,65 +158,72 @@ pub(crate) enum Expr {
 
 impl Expr {
     /// Collects all namespace prefixes referenced in this expression (in order of appearance).
+    /// Iterative to avoid native stack growth regardless of AST shape.
     pub(crate) fn collect_prefixes<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Expr::LocationPath { steps, .. } => {
-                for step in steps {
-                    step.collect_prefixes(out);
-                }
-            }
-            Expr::FilterPath {
-                base,
-                predicates,
-                steps,
-            } => {
-                base.collect_prefixes(out);
-                for p in predicates {
-                    p.collect_prefixes(out);
-                }
-                for s in steps {
-                    s.collect_prefixes(out);
-                }
-            }
-            Expr::Union(a, b) | Expr::Binary { lhs: a, rhs: b, .. } => {
-                a.collect_prefixes(out);
-                b.collect_prefixes(out);
-            }
-            Expr::Neg(e) => e.collect_prefixes(out),
-            Expr::FunctionCall { prefix, args, .. } => {
-                if let Some(p) = prefix.as_deref()
-                    && !out.contains(&p)
-                {
-                    out.push(p);
-                }
-                for a in args {
-                    a.collect_prefixes(out);
-                }
-            }
-            Expr::Literal(_) | Expr::Number(_) => {}
+        enum Item<'a> {
+            Expr(&'a Expr),
+            Step(&'a Step),
         }
-    }
-}
-
-impl Step {
-    fn collect_prefixes<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match &self.test {
-            NodeTest::PrefixWildcard(p) => {
-                if !out.contains(&p.as_str()) {
-                    out.push(p.as_str());
+        let mut stack = vec![Item::Expr(self)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Expr(Expr::LocationPath { steps, .. }) => {
+                    for step in steps.iter().rev() {
+                        stack.push(Item::Step(step));
+                    }
+                }
+                Item::Expr(Expr::FilterPath {
+                    base,
+                    predicates,
+                    steps,
+                }) => {
+                    for s in steps.iter().rev() {
+                        stack.push(Item::Step(s));
+                    }
+                    for p in predicates.iter().rev() {
+                        stack.push(Item::Expr(p));
+                    }
+                    stack.push(Item::Expr(base));
+                }
+                Item::Expr(Expr::Union(a, b) | Expr::Binary { lhs: a, rhs: b, .. }) => {
+                    stack.push(Item::Expr(b));
+                    stack.push(Item::Expr(a));
+                }
+                Item::Expr(Expr::Neg(e)) => {
+                    stack.push(Item::Expr(e));
+                }
+                Item::Expr(Expr::FunctionCall { prefix, args, .. }) => {
+                    if let Some(p) = prefix.as_deref()
+                        && !out.contains(&p)
+                    {
+                        out.push(p);
+                    }
+                    for a in args.iter().rev() {
+                        stack.push(Item::Expr(a));
+                    }
+                }
+                Item::Expr(Expr::Literal(_) | Expr::Number(_)) => {}
+                Item::Step(step) => {
+                    match &step.test {
+                        NodeTest::PrefixWildcard(p) => {
+                            if !out.contains(&p.as_str()) {
+                                out.push(p.as_str());
+                            }
+                        }
+                        NodeTest::Name {
+                            prefix: Some(p), ..
+                        } => {
+                            if !out.contains(&p.as_str()) {
+                                out.push(p.as_str());
+                            }
+                        }
+                        _ => {}
+                    }
+                    for pred in step.predicates.iter().rev() {
+                        stack.push(Item::Expr(pred));
+                    }
                 }
             }
-            NodeTest::Name {
-                prefix: Some(p), ..
-            } => {
-                if !out.contains(&p.as_str()) {
-                    out.push(p.as_str());
-                }
-            }
-            _ => {}
-        }
-        for pred in &self.predicates {
-            pred.collect_prefixes(out);
         }
     }
 }

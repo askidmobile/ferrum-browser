@@ -113,6 +113,51 @@ impl PreloadAs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreloadCredentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+impl From<ferrum_net::Credentials> for PreloadCredentials {
+    fn from(c: ferrum_net::Credentials) -> Self {
+        match c {
+            ferrum_net::Credentials::Omit => Self::Omit,
+            ferrum_net::Credentials::SameOrigin => Self::SameOrigin,
+            ferrum_net::Credentials::Include => Self::Include,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PreloadCors {
+    NoCors,
+    Cors(PreloadCredentials),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreloadKey {
+    url: String,
+    as_kind: PreloadAs,
+    cors: PreloadCors,
+}
+
+impl PreloadKey {
+    fn from_request(url: String, as_kind: PreloadAs, req: &HttpRequest, is_webfont: bool) -> Self {
+        let cors = if is_webfont {
+            // `HttpClient::fetch_font` always sends CORS with `Credentials::SameOrigin`.
+            PreloadCors::Cors(PreloadCredentials::SameOrigin)
+        } else {
+            match req.resource.as_ref().and_then(|p| p.cors) {
+                Some(creds) => PreloadCors::Cors(creds.into()),
+                None => PreloadCors::NoCors,
+            }
+        };
+        Self { url, as_kind, cors }
+    }
+}
+
 struct PreloadedResource {
     response: Option<HttpResponse>,
     stylesheet: Option<Stylesheet>,
@@ -140,8 +185,7 @@ enum NetResourceKind {
         script_nid: NodeId,
     },
     Preload {
-        url: String,
-        as_kind: PreloadAs,
+        key: PreloadKey,
     },
     Image { raw_src: String },
     SvgSprite,
@@ -280,10 +324,10 @@ pub struct Tab {
     fetched_bg_urls: HashSet<String>,
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
-    preloaded_resources: HashMap<(String, PreloadAs), PreloadedResource>,
-    in_flight_preloads: HashMap<(String, PreloadAs), Vec<NodeId>>,
-    preload_consumers: HashMap<(String, PreloadAs), Vec<(HttpRequest, NetResourceKind)>>,
-    preload_links: HashMap<NodeId, (String, PreloadAs)>,
+    preloaded_resources: HashMap<PreloadKey, PreloadedResource>,
+    in_flight_preloads: HashMap<PreloadKey, Vec<NodeId>>,
+    preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
+    preload_links: HashMap<NodeId, PreloadKey>,
     pending_link_events: VecDeque<(NodeId, &'static str)>,
     last_link_scan_gen: u64,
     image_queue: images::ImageQueue,
@@ -1157,15 +1201,14 @@ impl Tab {
     }
 
     fn start_preload(&mut self, nid: NodeId, url: Url, as_kind: PreloadAs, req: HttpRequest) {
-        let url_str = url.to_string();
-        self.preload_links.insert(nid, (url_str.clone(), as_kind));
+        let key = PreloadKey::from_request(url.to_string(), as_kind, &req, false);
+        self.preload_links.insert(nid, key.clone());
         if let Some(policy) = &req.resource
             && policy.check(&req).is_err()
         {
             self.pending_link_events.push_back((nid, "error"));
             return;
         }
-        let key = (url_str.clone(), as_kind);
         if let Some(entry) = self.preloaded_resources.get(&key) {
             let ok = entry.ok
                 && (req.integrity.is_empty()
@@ -1186,14 +1229,8 @@ impl Tab {
         if self.preloaded_resources.len() + self.in_flight_preloads.len() >= 160 {
             return;
         }
-        self.in_flight_preloads.insert(key, vec![nid]);
-        self.spawn_net_task(
-            req,
-            NetResourceKind::Preload {
-                url: url_str,
-                as_kind,
-            },
-        );
+        self.in_flight_preloads.insert(key.clone(), vec![nid]);
+        self.spawn_net_task(req, NetResourceKind::Preload { key });
     }
 
     fn try_fulfill_from_preload(
@@ -1201,14 +1238,17 @@ impl Tab {
         req: HttpRequest,
         kind: NetResourceKind,
     ) -> Result<(), (HttpRequest, NetResourceKind)> {
-        let as_kind = match &kind {
-            NetResourceKind::Stylesheet { .. } => PreloadAs::Style,
-            NetResourceKind::ExternalScript { .. } => PreloadAs::Script,
-            NetResourceKind::Image { .. } => PreloadAs::Image,
-            NetResourceKind::WebFont => PreloadAs::Font,
+        if req.no_cors || req.same_origin_only {
+            return Err((req, kind));
+        }
+        let (as_kind, is_webfont) = match &kind {
+            NetResourceKind::Stylesheet { .. } => (PreloadAs::Style, false),
+            NetResourceKind::ExternalScript { .. } => (PreloadAs::Script, false),
+            NetResourceKind::Image { .. } => (PreloadAs::Image, false),
+            NetResourceKind::WebFont => (PreloadAs::Font, true),
             _ => return Err((req, kind)),
         };
-        let key = (req.url.to_string(), as_kind);
+        let key = PreloadKey::from_request(req.url.to_string(), as_kind, &req, is_webfont);
         if let Some(entry) = self.preloaded_resources.get_mut(&key)
             && entry.ok
             && let Some(resp) = &entry.response
@@ -1369,13 +1409,10 @@ impl Tab {
                     && self.link_media_matches(el)
                     && let Ok(u) = self.resolve_base_url.join(href_str)
                 {
-                    let u_str = u.to_string();
-                    let already = self
-                        .preload_links
-                        .get(&nid)
-                        .is_some_and(|(prev_u, prev_as)| *prev_u == u_str && *prev_as == as_kind);
+                    let req = Self::build_preload_request(js, nid, u.clone(), as_kind, false);
+                    let key = PreloadKey::from_request(u.to_string(), as_kind, &req, false);
+                    let already = self.preload_links.get(&nid) == Some(&key);
                     if !already {
-                        let req = Self::build_preload_request(js, nid, u.clone(), as_kind, false);
                         pending_preloads.push((nid, u, as_kind, req));
                     }
                 }
@@ -1428,8 +1465,10 @@ impl Tab {
             NetResourceKind::ExternalScript { .. }
                 | NetResourceKind::Stylesheet { .. }
                 | NetResourceKind::Preload {
-                    as_kind: PreloadAs::Style | PreloadAs::Script,
-                    ..
+                    key: PreloadKey {
+                        as_kind: PreloadAs::Style | PreloadAs::Script,
+                        ..
+                    },
                 }
         ) {
             self.queue.push_front((req, kind));
@@ -1514,11 +1553,13 @@ impl Tab {
                                 | NetResourceKind::Stylesheet { .. }
                                 | NetResourceKind::ExternalScript { .. }
                                 | NetResourceKind::Preload {
-                                    as_kind: PreloadAs::Style
-                                        | PreloadAs::Script
-                                        | PreloadAs::Image
-                                        | PreloadAs::Font,
-                                    ..
+                                    key: PreloadKey {
+                                        as_kind: PreloadAs::Style
+                                            | PreloadAs::Script
+                                            | PreloadAs::Image
+                                            | PreloadAs::Font,
+                                        ..
+                                    },
                                 }
                         );
                     if !needs_pool {
@@ -1600,9 +1641,9 @@ impl Tab {
                                     })
                                     .ok();
                                 }
-                                NetResourceKind::Preload { as_kind, .. }
-                                    if (200..300).contains(&resp.status) =>
-                                {
+                                NetResourceKind::Preload {
+                                    key: PreloadKey { as_kind, .. },
+                                } if (200..300).contains(&resp.status) => {
                                     match as_kind {
                                         PreloadAs::Style if Self::css_response_allowed(resp) => {
                                             stylesheet = std::panic::catch_unwind(|| {
@@ -2601,8 +2642,7 @@ impl Tab {
                         }
                     }
                 }
-                (NetResourceKind::Preload { url, as_kind }, res) => {
-                    let key = (url, as_kind);
+                (NetResourceKind::Preload { key }, res) => {
                     let (ok, failed_res) = match res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);

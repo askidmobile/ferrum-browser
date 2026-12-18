@@ -586,15 +586,9 @@ impl<'a> EvalContext<'a> {
                         .doc
                         .as_element(*id)
                         .is_some_and(|el| el.namespace_uri.as_deref() == Some(uri))),
-                    XPathNode::Attr(_, attr_name) => {
-                        if uri == XML_NS {
-                            Ok(attr_name.starts_with("xml:"))
-                        } else {
-                            Ok(attr_name
-                                .split_once(':')
-                                .is_some_and(|(p, _)| p == prefix))
-                        }
-                    }
+                    XPathNode::Attr(owner, attr_name) => Ok(
+                        attr_namespace_uri(self.doc, *owner, attr_name).as_deref() == Some(uri),
+                    ),
                 }
             }
             NodeTest::Name { prefix, local } => match node {
@@ -618,12 +612,10 @@ impl<'a> EvalContext<'a> {
                 XPathNode::Attr(owner, attr_name) => {
                     if let Some(p) = prefix.as_deref() {
                         let uri = self.resolve_prefix(p)?;
-                        if let Some((ap, al)) = attr_name.split_once(':') {
-                            if uri == XML_NS {
-                                Ok(ap == "xml" && al == local)
-                            } else {
-                                Ok(ap == p && al == local)
-                            }
+                        if let Some((_, al)) = attr_name.split_once(':') {
+                            Ok(al == local
+                                && attr_namespace_uri(self.doc, *owner, attr_name).as_deref()
+                                    == Some(uri))
                         } else {
                             Ok(false)
                         }
@@ -1202,12 +1194,8 @@ impl<'a> EvalContext<'a> {
                 .as_element(*id)
                 .and_then(|el| el.namespace_uri.clone())
                 .unwrap_or_default(),
-            XPathNode::Attr(_, name) => {
-                if name.starts_with("xml:") {
-                    String::from(XML_NS)
-                } else {
-                    String::new()
-                }
+            XPathNode::Attr(owner, name) => {
+                attr_namespace_uri(self.doc, *owner, name).unwrap_or_default()
             }
         }
     }
@@ -1216,6 +1204,37 @@ impl<'a> EvalContext<'a> {
 // ----------------------------------------------------------------------------
 // Standalone helpers
 // ----------------------------------------------------------------------------
+
+fn attr_namespace_uri(doc: &Document, owner: NodeId, attr_name: &str) -> Option<String> {
+    let (prefix, _) = attr_name.split_once(':')?;
+    if prefix == "xml" {
+        return Some(String::from(XML_NS));
+    }
+    if prefix == "xmlns" {
+        return Some(String::from("http://www.w3.org/2000/xmlns/"));
+    }
+    let decl_key = format!("xmlns:{prefix}");
+    let mut cur = Some(owner);
+    while let Some(id) = cur {
+        if let Some(el) = doc.as_element(id) {
+            if let Some((_, val)) = el.attributes.iter().find(|(k, _)| k == &decl_key) {
+                return if val.is_empty() {
+                    None
+                } else {
+                    Some(val.clone())
+                };
+            }
+            if el.prefix() == Some(prefix)
+                && let Some(uri) = el.namespace_uri.as_deref()
+                && !uri.is_empty()
+            {
+                return Some(uri.to_owned());
+            }
+        }
+        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
+    }
+    None
+}
 
 fn is_doctype(doc: &Document, id: NodeId) -> bool {
     matches!(
