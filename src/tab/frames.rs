@@ -804,6 +804,7 @@ impl Tab {
                 }
             }
             if visual_mirror {
+                sync_mirror_images_recursive(js, child);
                 if apply_mirror_pending_scrolls(js, child) {
                     self.video_only_nodes.clear();
                     self.needs_repaint = true;
@@ -842,6 +843,7 @@ impl Tab {
             }
         }
         let js = self.js.as_mut().unwrap();
+        js.flush_image_events();
         js.frames.waiting = waiting;
         if !loaded.is_empty() || !inbox.is_empty() {
             self.frames.with_children(js, |js| {
@@ -1597,6 +1599,8 @@ fn install_mirror_doc(
     let zoom = tab.zoom.max(0.1);
     tab.scroll_x = (mirror.scroll_pos.0 * zoom).max(0.0);
     tab.scroll_y = (mirror.scroll_pos.1 * zoom).max(0.0);
+    tab.elem_scroll_x = mirror.elem_scroll_x;
+    tab.elem_scroll_y = mirror.elem_scroll_y;
     for (dst_f, _src_f, nested_mirror) in mirror.nested_mirrors {
         let mut nested_tab = Box::new(Tab::empty(
             tab.id,
@@ -1658,6 +1662,46 @@ fn apply_mirror_pending_scrolls(js: &mut JsRuntime, child: &mut Child) -> bool {
         child.tab.needs_repaint = true;
         changed = true;
     }
+    if !js.view.pending_elements.is_empty() {
+        let matched: Vec<(NodeId, NodeId)> = child
+            .mirror_to_live
+            .iter()
+            .filter_map(|(&mirror_id, &live_id)| {
+                js.view
+                    .pending_elements
+                    .contains(&live_id)
+                    .then_some((mirror_id, live_id))
+            })
+            .collect();
+        for (mirror_id, live_id) in matched {
+            js.view.pending_elements.remove(&live_id);
+            let moved_x = copy_remapped_scroll(
+                &mut child.tab.elem_scroll_x,
+                mirror_id,
+                js.view.offsets_x.get(&live_id).copied(),
+            );
+            let moved_y = copy_remapped_scroll(
+                &mut child.tab.elem_scroll_y,
+                mirror_id,
+                js.view.offsets.get(&live_id).copied(),
+            );
+            if moved_x || moved_y {
+                child.tab.needs_repaint = true;
+                changed = true;
+                if let Some(prev) = js.enter_active_realm(child.mirror_realm) {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(live_id),
+                        DomEventInit {
+                            event_type: "scroll".into(),
+                            ..Default::default()
+                        },
+                    );
+                    js.leave_realm(prev);
+                }
+            }
+        }
+    }
     for nested in child.tab.frames.children.values_mut() {
         if nested.is_visual_mirror() && apply_mirror_pending_scrolls(js, nested) {
             child.tab.needs_repaint = true;
@@ -1667,12 +1711,46 @@ fn apply_mirror_pending_scrolls(js: &mut JsRuntime, child: &mut Child) -> bool {
     changed
 }
 
+fn copy_remapped_scroll(
+    dst: &mut HashMap<NodeId, f32>,
+    dst_id: NodeId,
+    val: Option<f32>,
+) -> bool {
+    let next = val.unwrap_or(0.0);
+    let prev = dst.get(&dst_id).copied().unwrap_or(0.0);
+    if (next - prev).abs() <= 0.01 {
+        return false;
+    }
+    if next.abs() > 0.01 {
+        dst.insert(dst_id, next);
+    } else {
+        dst.remove(&dst_id);
+    }
+    true
+}
+
 fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
     let zoom = child.tab.zoom.max(0.1);
     js.set_child_scroll_pos(
         child.mirror_realm,
         (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom),
     );
+    let mut elem_moved = false;
+    for (&mirror_id, &live_id) in &child.mirror_to_live {
+        elem_moved |= copy_remapped_scroll(
+            &mut js.view.offsets_x,
+            live_id,
+            child.tab.elem_scroll_x.get(&mirror_id).copied(),
+        );
+        elem_moved |= copy_remapped_scroll(
+            &mut js.view.offsets,
+            live_id,
+            child.tab.elem_scroll_y.get(&mirror_id).copied(),
+        );
+    }
+    if elem_moved {
+        js.view_changed();
+    }
     for nested in child.tab.frames.children.values() {
         if nested.is_visual_mirror() {
             sync_mirror_scroll_recursive(js, nested);
@@ -1680,7 +1758,25 @@ fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
     }
 }
 
+fn sync_mirror_images_recursive(js: &mut JsRuntime, child: &Child) {
+    if let Some(mirror_js) = child.tab.js.as_ref() {
+        js.sync_mirror_images(
+            child.mirror_realm,
+            &child.mirror_to_live,
+            &mirror_js.doc.image_sources,
+            mirror_js.image_done_map(),
+            &mirror_js.images,
+        );
+    }
+    for nested in child.tab.frames.children.values() {
+        if nested.is_visual_mirror() {
+            sync_mirror_images_recursive(js, nested);
+        }
+    }
+}
+
 fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
+    sync_mirror_images_recursive(js, child);
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
         let mirror_loading = child.tab.is_loading();

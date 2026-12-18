@@ -19,6 +19,15 @@ impl ImageTasks {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.waiting.values().flatten().copied()
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        self.waiting.retain(|_, list| {
+            list.retain(|id| heap.get(id.0).is_none_or(|o| o.realm != realm));
+            !list.is_empty()
+        });
+    }
 }
 
 impl JsRuntime {
@@ -121,23 +130,97 @@ impl JsRuntime {
         }
     }
 
+    pub fn image_done_map(&self) -> &HashMap<NodeId, bool> {
+        &self.image_tasks.done
+    }
+
+    /// Synchronizes image selection, decoded resources, and load/error completion
+    /// state from a visual mirror's `JsRuntime` back onto the live child `<img>`
+    /// nodes of `realm` so `complete`, `naturalWidth`/`naturalHeight`, `currentSrc`,
+    /// `img.decode()`, and `load`/`error` events stay live.
+    pub fn sync_mirror_images(
+        &mut self,
+        realm: u16,
+        mirror_to_live: &HashMap<NodeId, NodeId>,
+        mirror_sources: &HashMap<NodeId, ferrum_html::dom::SelectedImage>,
+        mirror_done: &HashMap<NodeId, bool>,
+        mirror_images: &HashMap<String, ferrum_image::ImageResource>,
+    ) {
+        if realm == 0 || !self.realms.is_active(realm) {
+            return;
+        }
+        let Some(sub_doc) = self.realms.meta(realm).map(|m| m.document_root) else {
+            return;
+        };
+        for (&mirror_nid, selected) in mirror_sources {
+            let Some(&live_nid) = mirror_to_live.get(&mirror_nid) else {
+                continue;
+            };
+            if self
+                .doc
+                .nodes
+                .get(live_nid.0)
+                .is_none_or(|n| n.owner_doc != sub_doc)
+                || !self
+                    .doc
+                    .as_element(live_nid)
+                    .is_some_and(|e| e.tag_name == "img")
+            {
+                continue;
+            }
+            let key = selected.key();
+            if let Some(res) = mirror_images.get(key)
+                && !self.images.contains_key(key)
+            {
+                self.images.insert(key.to_owned(), res.clone());
+            }
+            let same_selection = self.doc.image_sources.get(&live_nid).is_some_and(|old| {
+                old.key() == selected.key() && old.density == selected.density
+            });
+            if !same_selection {
+                self.doc.image_sources.insert(live_nid, selected.clone());
+                self.image_tasks.done.remove(&live_nid);
+                self.image_tasks.ready.remove(&live_nid);
+                self.image_tasks.active.insert(live_nid);
+            }
+            if let Some(&ok) = mirror_done.get(&mirror_nid)
+                && self.image_tasks.done.get(&live_nid) != Some(&ok)
+            {
+                self.image_tasks.active.remove(&live_nid);
+                self.image_tasks.done.insert(live_nid, ok);
+                self.image_tasks.ready.insert(live_nid);
+            }
+        }
+    }
+
     pub fn flush_image_events(&mut self) {
         for id in std::mem::take(&mut self.image_tasks.ready) {
             let Some(&ok) = self.image_tasks.done.get(&id) else {
                 continue;
             };
-            self.finish_decodes(id, ok);
-            if self.scripting_enabled {
-                let _ = dispatch_dom_event(
-                    self,
-                    Some(id),
-                    DomEventInit {
-                        event_type: if ok { "load" } else { "error" }.into(),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
+            let target_realm = self
+                .realms
+                .connected_realm_for_node(&self.doc, id)
+                .unwrap_or(0);
+            if target_realm != 0 && !self.realms.is_active(target_realm) {
+                continue;
             }
+            let allow_script = self.scripting_enabled
+                && (target_realm == 0 || self.realms.scripts_allowed(target_realm));
+            self.with_realm(target_realm, |rt| {
+                rt.finish_decodes(id, ok);
+                if allow_script {
+                    let _ = dispatch_dom_event(
+                        rt,
+                        Some(id),
+                        DomEventInit {
+                            event_type: if ok { "load" } else { "error" }.into(),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                }
+            });
         }
     }
 
@@ -202,7 +285,7 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
         ));
     }
     if key == "currentSrc" {
-        let url = selection.and_then(|image| rt.document_base_url.join(&image.source).ok());
+        let url = selection.and_then(|image| rt.node_base_url(id).join(&image.source).ok());
         return Some(JsVal::str(
             url.map(|url| url.to_string()).unwrap_or_default(),
         ));
@@ -221,7 +304,7 @@ pub(crate) fn get(rt: &mut JsRuntime, id: NodeId, key: &str) -> Option<JsVal> {
         })
         .unwrap_or_default();
     if matches!(key, "width" | "height") {
-        rt.flush_layout();
+        rt.flush_element_layout(id);
         if let Some(b) = rt.view.boxes.get(&id) {
             return Some(JsVal::Number(
                 if width {

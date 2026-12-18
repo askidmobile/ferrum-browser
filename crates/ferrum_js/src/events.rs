@@ -502,15 +502,19 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
     };
     if crate::trusted::handler(&key)
         && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
-        && rt
-            .csp
-            .as_ref()
-            .is_none_or(|p| p.allows_handler_source(&code))
     {
         let compiled = rt.with_realm(target_realm, |rt| {
+            if rt
+                .csp
+                .as_ref()
+                .is_some_and(|p| !p.allows_handler_source(&code))
+            {
+                return None;
+            }
             rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
+                .ok()
         });
-        if let Ok(JsVal::Object(f)) = compiled {
+        if let Some(JsVal::Object(f)) = compiled {
             call(rt, f, id, event, true);
         }
     }

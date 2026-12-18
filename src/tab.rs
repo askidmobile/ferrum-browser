@@ -3197,7 +3197,21 @@ impl Tab {
                     action = TabAction::TitleOrUrlChanged;
                 }
             }
-            for id in std::mem::take(&mut js.view.pending_elements) {
+            let main_root = js.doc.root();
+            let pending_main: Vec<NodeId> = js
+                .view
+                .pending_elements
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    js.doc
+                        .nodes
+                        .get(id.0)
+                        .is_none_or(|n| n.owner_doc == main_root)
+                })
+                .collect();
+            for id in pending_main {
+                js.view.pending_elements.remove(&id);
                 let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
                 let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
                 if moved_x || moved_y {
@@ -3382,7 +3396,21 @@ impl Tab {
                     title_changed = true;
                 }
             }
-            for id in std::mem::take(&mut js.view.pending_elements) {
+            let main_root = js.doc.root();
+            let pending_main: Vec<NodeId> = js
+                .view
+                .pending_elements
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    js.doc
+                        .nodes
+                        .get(id.0)
+                        .is_none_or(|n| n.owner_doc == main_root)
+                })
+                .collect();
+            for id in pending_main {
+                js.view.pending_elements.remove(&id);
                 let moved_x = view::copy_scroll(&mut self.elem_scroll_x, &js.view.offsets_x, id);
                 let moved_y = view::copy_scroll(&mut self.elem_scroll_y, &js.view.offsets, id);
                 if moved_x || moved_y {

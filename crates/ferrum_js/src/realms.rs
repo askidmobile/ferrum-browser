@@ -254,6 +254,8 @@ pub struct MirrorDoc {
     pub csp: Option<CspPolicy>,
     pub focused: Option<NodeId>,
     pub scroll_pos: (f32, f32),
+    pub elem_scroll_x: HashMap<NodeId, f32>,
+    pub elem_scroll_y: HashMap<NodeId, f32>,
     pub animations: Vec<crate::animations::MirroredAnimation>,
     pub mirror_to_live: HashMap<NodeId, NodeId>,
     pub nested_mirrors: Vec<(NodeId, NodeId, MirrorDoc)>,
@@ -2731,6 +2733,22 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             .find_map(|(&m, &l)| (l == live).then_some(m))
     });
     let scroll_pos = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    let mut elem_scroll_x = HashMap::new();
+    let mut elem_scroll_y = HashMap::new();
+    if !rt.view.offsets_x.is_empty() || !rt.view.offsets.is_empty() {
+        for (&mirror_id, &live_id) in &mirror_to_live {
+            if let Some(&v) = rt.view.offsets_x.get(&live_id)
+                && v.abs() > 0.01
+            {
+                elem_scroll_x.insert(mirror_id, v);
+            }
+            if let Some(&v) = rt.view.offsets.get(&live_id)
+                && v.abs() > 0.01
+            {
+                elem_scroll_y.insert(mirror_id, v);
+            }
+        }
+    }
     let animations = rt.collect_mirrored_animations(meta.document_root, &mirror_to_live);
     Some(MirrorDoc {
         realm,
@@ -2738,6 +2756,8 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         csp,
         focused,
         scroll_pos,
+        elem_scroll_x,
+        elem_scroll_y,
         animations,
         mirror_to_live,
         nested_mirrors,

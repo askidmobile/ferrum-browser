@@ -3388,3 +3388,249 @@ fn visual_mirror_preserves_inert_script_nodes_for_structural_css_selectors() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn inline_event_handler_checks_csp_in_target_node_realm() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        // Parent document has NO CSP; child declares restrictive <meta> CSP blocking inline handlers.
+        let html = r#"<!doctype html><body>
+            <button id="parentBtn" onclick="window.__parentRan = true">P</button>
+            <iframe id="f"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><head>
+                <meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'">
+              </head><body>
+                <button id="childBtn" onclick="window.__childRan = true">C</button>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Dispatch click on the child button FROM the unrestricted parent realm:
+    // child's meta CSP MUST still block its inline `onclick` attribute!
+    let res = page.eval(
+        r#"
+        (() => {
+            const pBtn = document.getElementById('parentBtn');
+            const f = document.getElementById('f');
+            const cBtn = f.contentDocument.getElementById('childBtn');
+            pBtn.click();
+            cBtn.click();
+            cBtn.dispatchEvent(new Event('click', { bubbles: true }));
+            return [
+                window.__parentRan === true,
+                f.contentWindow.__childRan === undefined,
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true",
+        "inline event handler CSP must be evaluated in the target node's own realm"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn visual_mirror_publishes_image_completion_natural_size_and_load_event() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /dot.svg ") {
+            return response(
+                "200 OK",
+                "Content-Type: image/svg+xml\r\n",
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="12"><rect width="16" height="12" fill="#22aa55"/></svg>"##,
+            );
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:160px;height:120px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <img id="im" src="/dot.svg" style="display:block">
+                <script>
+                  window.__imgLoads = 0;
+                  window.__imgEvRealmOk = false;
+                  const im = document.getElementById('im');
+                  im.addEventListener('load', e => {
+                      window.__imgLoads++;
+                      window.__imgEvRealmOk = (e instanceof window.Event) && !(e instanceof parent.Event);
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval("document.getElementById('f').contentDocument.getElementById('im').complete")
+        != "true"
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const im = f.contentDocument.getElementById('im');
+                const cw = f.contentWindow;
+                return [
+                    im.complete,
+                    im.naturalWidth,
+                    im.naturalHeight,
+                    im.currentSrc.endsWith('/dot.svg'),
+                    cw.__imgLoads,
+                    cw.__imgEvRealmOk,
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|16|12|true|1|true",
+        "visual mirror must publish image selection, natural dimensions, complete state, and load event back to live child <img>"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_element_scroll_offsets_sync_bidirectionally_with_visual_mirror() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:160px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="sc" style="width:160px;height:100px;overflow-y:auto">
+                  <div style="height:120px;background:#cc2233"></div>
+                  <div style="height:120px;background:#22bb55"></div>
+                </div>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.frame_pixel("f", 50.0, 50.0), 0xcc2233);
+
+    // 1. Programmatic element scrollTop in child realm must repaint visual mirror at scrolled offset.
+    page.eval("document.getElementById('f').contentDocument.getElementById('sc').scrollTop = 130;");
+    page.tick();
+    assert_eq!(
+        page.eval("Math.round(document.getElementById('f').contentDocument.getElementById('sc').scrollTop)"),
+        "130"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0x22bb55,
+        "child element scrollTop must route into visual mirror elem_scroll_y"
+    );
+
+    // 2. Mouse wheel over the scrolled child container in the visual mirror must sync back to live scrollTop.
+    let (wx, wy) = page.frame_point("f", 50.0, 50.0);
+    page.app.handle_event(
+        WindowEvent::MouseWheel {
+            delta_x: 0.0,
+            delta_y: 120.0,
+            x: wx,
+            y: wy,
+            modifiers: Modifiers::default(),
+        },
+        &mut page.win,
+    );
+    page.tick();
+    let after_wheel: i32 = page
+        .eval("Math.round(document.getElementById('f').contentDocument.getElementById('sc').scrollTop)")
+        .parse()
+        .unwrap();
+    assert!(
+        after_wheel < 130,
+        "wheel scroll on child overflow container in visual mirror must sync back to live scrollTop (got {after_wheel})"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_range_and_select_controls_preserve_native_keyboard_actions() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:160px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <input id="rng" type="range" min="0" max="100" step="10" value="50" style="display:block;width:180px;height:36px;margin:0">
+                <select id="sel" style="display:block;width:180px;height:36px;margin:0">
+                  <option value="a">A</option>
+                  <option value="b">B</option>
+                  <option value="c">C</option>
+                </select>
+                <script>
+                  window.__rngLog = [];
+                  window.__selLog = [];
+                  const rng = document.getElementById('rng');
+                  const sel = document.getElementById('sel');
+                  rng.addEventListener('input', () => window.__rngLog.push('i:' + rng.value));
+                  rng.addEventListener('change', () => window.__rngLog.push('c:' + rng.value));
+                  sel.addEventListener('input', () => window.__selLog.push('i:' + sel.value));
+                  sel.addEventListener('change', () => window.__selLog.push('c:' + sel.value));
+                <\/script>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // 1. Focus child <input type="range"> and step with ArrowRight, End, Home.
+    let (rx, ry) = page.frame_point("f", 90.0, 18.0);
+    page.click_at(rx, ry);
+    // Reset value explicitly after click (click may have dragged thumb) so keyboard stepping is deterministic.
+    page.eval("(() => { const r = document.getElementById('f').contentDocument.getElementById('rng'); r.value = '50'; document.getElementById('f').contentWindow.__rngLog = []; })()");
+    page.press_key(Key::Right, "ArrowRight", 39);
+    page.press_key(Key::End, "End", 35);
+    page.press_key(Key::Home, "Home", 36);
+    page.tick();
+
+    assert_eq!(
+        page.eval("(() => { const f = document.getElementById('f'); return f.contentDocument.getElementById('rng').value + '|' + f.contentWindow.__rngLog.join(','); })()"),
+        "0|i:60,c:60,i:100,c:100,i:0,c:0",
+        "focused child range input must support native arrow/Home/End stepping and input/change events"
+    );
+
+    // 2. Focus child <select> and navigate options with ArrowDown, End, Home.
+    let (sx, sy) = page.frame_point("f", 90.0, 54.0);
+    page.click_at(sx, sy);
+    page.press_key(Key::Down, "ArrowDown", 40);
+    page.press_key(Key::End, "End", 35);
+    page.press_key(Key::Home, "Home", 36);
+    page.tick();
+
+    assert_eq!(
+        page.eval("(() => { const f = document.getElementById('f'); return f.contentDocument.getElementById('sel').value + '|' + f.contentWindow.__selLog.join(','); })()"),
+        "a|i:b,c:b,i:c,c:c,i:a,c:a",
+        "focused child select must support native arrow/Home/End option navigation and input/change events"
+    );
+    drop(root_srv);
+}

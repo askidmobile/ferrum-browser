@@ -1003,6 +1003,123 @@ impl Tab {
                     _ => {}
                 }
             }
+        } else if js
+            .doc
+            .as_element(id)
+            .is_some_and(|el| el.is_range_control())
+            && !mods.ctrl
+            && !mods.alt
+            && matches!(
+                key,
+                Key::Left
+                    | Key::Right
+                    | Key::Up
+                    | Key::Down
+                    | Key::Home
+                    | Key::End
+                    | Key::PageUp
+                    | Key::PageDown
+            )
+        {
+            let rtl = js.view.styles.get(&id).is_some_and(|s| s.direction_rtl);
+            let changed = if let Some(el) = js.doc.as_element_mut(id) {
+                let spec = el.range_spec();
+                let cur = el.range_value();
+                let old_str = el.range_value_string();
+                let next_val = match key {
+                    Key::Home => spec.min,
+                    Key::End => spec.max,
+                    Key::Left => spec.step_by(
+                        cur,
+                        if rtl {
+                            spec.step_delta()
+                        } else {
+                            -spec.step_delta()
+                        },
+                    ),
+                    Key::Right => spec.step_by(
+                        cur,
+                        if rtl {
+                            -spec.step_delta()
+                        } else {
+                            spec.step_delta()
+                        },
+                    ),
+                    Key::Down => spec.step_by(cur, -spec.step_delta()),
+                    Key::Up => spec.step_by(cur, spec.step_delta()),
+                    Key::PageDown => spec.step_by(cur, -spec.page_delta()),
+                    Key::PageUp => spec.step_by(cur, spec.page_delta()),
+                    _ => cur,
+                };
+                let new_str = spec.format(next_val);
+                if new_str != old_str {
+                    el.assign_value(new_str);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                js.doc.mark_tree_mutated(id);
+                ferrum_js::forms::changed(js, id);
+                self.needs_repaint = true;
+            }
+            js.leave_realm(prev);
+            return true;
+        } else if tag_name == "select"
+            && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
+        {
+            let is_hidden = |node: NodeId| {
+                js.view.styles.get(&node).map_or_else(
+                    || {
+                        js.doc
+                            .as_element(node)
+                            .is_some_and(|e| e.get_attr("hidden").is_some())
+                    },
+                    |st| st.display == ferrum_css::Display::None,
+                )
+            };
+            let all_opts = ferrum_js::forms::options(&js.doc, id);
+            let is_eligible = |n: NodeId| {
+                !ferrum_js::forms::disabled(&js.doc, n)
+                    && !is_hidden(n)
+                    && !js
+                        .doc
+                        .ancestors(n)
+                        .into_iter()
+                        .take_while(|&a| a != id)
+                        .any(|a| {
+                            js.doc
+                                .as_element(a)
+                                .is_some_and(|e| e.tag_name == "optgroup")
+                                && is_hidden(a)
+                        })
+            };
+            let current = ferrum_js::forms::selected(&js.doc, id);
+            let cur_pos = all_opts.iter().position(|n| current.contains(n));
+            let choice = match key {
+                Key::Home => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                Key::End => all_opts.iter().rev().copied().find(|&n| is_eligible(n)),
+                Key::Up => match cur_pos {
+                    Some(pos) => all_opts[..pos].iter().rev().copied().find(|&n| is_eligible(n)),
+                    None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                },
+                _ => match cur_pos {
+                    Some(pos) => all_opts[pos + 1..].iter().copied().find(|&n| is_eligible(n)),
+                    None => all_opts.iter().copied().find(|&n| is_eligible(n)),
+                },
+            };
+            if let Some(choice) = choice
+                && !current.contains(&choice)
+            {
+                ferrum_js::forms::select_option(&mut js.doc, id, Some(choice));
+                ferrum_js::forms::changed(js, id);
+                self.needs_repaint = true;
+            }
+            js.leave_realm(prev);
+            return true;
         } else if matches!(key, Key::Enter | Key::Space) && !mods.alt && !mods.ctrl {
             let trigger = matches!(tag_name.as_str(), "button" | "input" | "summary")
                 || (tag_name == "a" && key == Key::Enter);
