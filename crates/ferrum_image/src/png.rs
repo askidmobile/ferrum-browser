@@ -463,8 +463,16 @@ fn composite_apng_frames(
             &parsed.palette,
             &parsed.trns,
         ) {
-            Ok(img) if img.data.len().saturating_add(canvas_bytes) <= max_total_bytes => Some(img),
-            Ok(_) => None,
+            Ok(img)
+                if img
+                    .data
+                    .len()
+                    .checked_add(canvas_bytes)
+                    .is_some_and(|n| n <= max_total_bytes) =>
+            {
+                Some(img)
+            }
+            Ok(img) => return Ok(Some(ImageResource::from(img))),
             Err(_) => return Ok(None),
         }
     } else {
@@ -1129,6 +1137,15 @@ mod tests {
         assert_eq!(res.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(res.frame_delay_ms(0), Some(100));
         assert_eq!(res.frame_delay_ms(1), Some(200));
+
+        // When the byte budget cannot hold the distinct IDAT default bitmap alongside an
+        // animation frame (2x2 RGBA = 16 bytes each; 16 + 16 = 32 > 24), fall back to the
+        // static IDAT image rather than discarding it and replacing default_image() with frame 0.
+        let fallback = decode_png_resource_with_limits(&out, 100, 24).unwrap();
+        assert!(!fallback.is_animated());
+        assert_eq!(fallback.frame_count(), 1);
+        assert_eq!(fallback.get_pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(fallback.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
     }
 
     #[test]
