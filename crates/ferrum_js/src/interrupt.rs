@@ -51,3 +51,7 @@ pub(crate) fn requested() -> bool {
             .is_some_and(|(control, version)| control.version() != *version)
     })
 }
+
+pub(crate) fn current() -> Option<(Interrupt, u64)> {
+    CURRENT.with_borrow(|c| c.clone())
+}

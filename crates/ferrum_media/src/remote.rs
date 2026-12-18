@@ -43,6 +43,7 @@ pub struct Remote {
     full: Option<Vec<u8>>,
     window: VecDeque<(u64, Vec<u8>)>,
     pub origin_tainted: bool,
+    taint_flag: Arc<AtomicBool>,
     pub fetched: u64,
     pub cached: u64,
 }
@@ -66,6 +67,14 @@ fn strong(response: &HttpResponse) -> Option<String> {
 }
 impl Remote {
     pub fn open(client: HttpClient, request: HttpRequest, cancel: Cancel) -> Res<Self> {
+        Self::open_tracked(client, request, cancel, Arc::new(AtomicBool::new(false)))
+    }
+    pub(crate) fn open_tracked(
+        client: HttpClient,
+        request: HttpRequest,
+        cancel: Cancel,
+        taint_flag: Arc<AtomicBool>,
+    ) -> Res<Self> {
         if request.method != "GET"
             || request.initiator_url.is_none()
             || request.is_top_level_nav
@@ -80,6 +89,16 @@ impl Remote {
         {
             return Err("Media requires a document subresource policy".into());
         }
+        let http = matches!(request.url.scheme.as_str(), "http" | "https");
+        let cross_no_cors = http
+            && request.resource.as_ref().is_some_and(|p| p.cors.is_none())
+            && request
+                .initiator_url
+                .as_ref()
+                .is_some_and(|u| !u.same_origin(&request.url));
+        if cross_no_cors {
+            taint_flag.store(true, Ordering::Release);
+        }
         let mut r = Self {
             client,
             request,
@@ -89,11 +108,11 @@ impl Remote {
             etag: None,
             full: None,
             window: VecDeque::new(),
-            origin_tainted: false,
+            origin_tainted: cross_no_cors,
+            taint_flag,
             fetched: 0,
             cached: 0,
         };
-        let http = matches!(r.request.url.scheme.as_str(), "http" | "https");
         let mut first = r.fetch(http.then_some(0))?;
         if first.status == 206 {
             let range = ByteRange::from_response(&first).ok_or(INVALID)?;
@@ -150,7 +169,10 @@ impl Remote {
         }
         let response = self.client.send(req)?;
         self.cancel.check()?;
-        self.origin_tainted |= response.origin_tainted;
+        if response.origin_tainted {
+            self.origin_tainted = true;
+            self.taint_flag.store(true, Ordering::Release);
+        }
         if response.from_cache {
             self.cached += response.body.len() as u64
         } else {

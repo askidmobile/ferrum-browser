@@ -1,5 +1,5 @@
 use ferrum_html::parse_html;
-use ferrum_js::{JsRuntime, structured::Snapshot};
+use ferrum_js::{Interrupt, JsRuntime, structured::Snapshot};
 use ferrum_net::{HttpClient, Url};
 use std::time::{Duration, Instant};
 
@@ -165,6 +165,21 @@ fn webcrypto_hmac_rfc4231_jwk_usages_and_extractability() {
             const genSig = await crypto.subtle.sign('HMAC', gen, data);
             const genOk = await crypto.subtle.verify('HMAC', gen, genSig, data);
 
+            // Non-byte-aligned HMAC key import masks unused trailing low bits (raw + jwk).
+            const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            const kFfRaw = await crypto.subtle.importKey('raw', new Uint8Array([0xff]), {{ name: 'HMAC', hash: 'SHA-256', length: 1 }}, true, ['sign']);
+            const k80Raw = await crypto.subtle.importKey('raw', new Uint8Array([0x80]), {{ name: 'HMAC', hash: 'SHA-256', length: 1 }}, true, ['sign']);
+            const kFfJwk = await crypto.subtle.importKey('jwk', {{ kty: 'oct', k: b64url(new Uint8Array([0xff])), alg: 'HS256' }}, {{ name: 'HMAC', hash: 'SHA-256', length: 1 }}, true, ['sign']);
+            const k9a = await crypto.subtle.importKey('raw', new Uint8Array([0xaa, 0xff]), {{ name: 'HMAC', hash: 'SHA-256', length: 9 }}, true, ['sign']);
+            const k9b = await crypto.subtle.importKey('raw', new Uint8Array([0xaa, 0x80]), {{ name: 'HMAC', hash: 'SHA-256', length: 9 }}, true, ['sign']);
+            const maskedOk =
+                toHex(await crypto.subtle.sign('HMAC', kFfRaw, data)) === toHex(await crypto.subtle.sign('HMAC', k80Raw, data))
+                && toHex(await crypto.subtle.sign('HMAC', kFfJwk, data)) === toHex(await crypto.subtle.sign('HMAC', k80Raw, data))
+                && toHex(await crypto.subtle.exportKey('raw', kFfRaw)) === '80'
+                && toHex(await crypto.subtle.exportKey('raw', kFfJwk)) === '80'
+                && toHex(await crypto.subtle.sign('HMAC', k9a, data)) === toHex(await crypto.subtle.sign('HMAC', k9b, data))
+                && toHex(await crypto.subtle.exportKey('raw', k9a)) === 'aa80';
+
             return [
                 toHex(sig),
                 ok, tampered,
@@ -173,14 +188,14 @@ fn webcrypto_hmac_rfc4231_jwk_usages_and_extractability() {
                 expRaw === toHex(rawKey),
                 expJwk.kty, expJwk.alg, expJwk.ext,
                 reOk, noExport, wrongUsage, badJwkAlg, badJwkExt, emptyUsage,
-                gen.algorithm.length, genSig.byteLength, genOk
+                gen.algorithm.length, genSig.byteLength, genOk, maskedOk
             ].join('|');
             "#
         ),
     );
     assert_eq!(
         out,
-        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7|true|false|secret|true|HMAC|SHA-256|160|sign,verify|true|oct|HS256|true|true|InvalidAccessError|InvalidAccessError|DataError|DataError|SyntaxError|1024|48|true"
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7|true|false|secret|true|HMAC|SHA-256|160|sign,verify|true|oct|HS256|true|true|InvalidAccessError|InvalidAccessError|DataError|DataError|SyntaxError|1024|48|true|true"
     );
 }
 
@@ -414,12 +429,45 @@ fn webcrypto_ecdsa_and_ecdh_p256_p384_formats_and_vectors() {
                 results.push(allOk);
             }}
 
-            // 2. ECDSA error paths: empty private usages, curve mismatch on SPKI, wrong key type.
+            // 2. ECDSA error paths: empty private usages, curve mismatch on SPKI, JWK `alg` validation, wrong key type.
             const noSignUsage = await rejectName(() => crypto.subtle.generateKey(
                 {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['verify']
             ));
             const p256Pair = await crypto.subtle.generateKey({{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['sign', 'verify']);
             const p256Spki = await crypto.subtle.exportKey('spki', p256Pair.publicKey);
+            const p256Jwk = await crypto.subtle.exportKey('jwk', p256Pair.publicKey);
+            const p256GoodAlg = await crypto.subtle.importKey(
+                'jwk', {{ ...p256Jwk, alg: 'ES256' }}, {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['verify']
+            );
+            const p256BadAlg = await rejectName(() => crypto.subtle.importKey(
+                'jwk', {{ ...p256Jwk, alg: 'ES384' }}, {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['verify']
+            ));
+            const p256UnrelatedAlg = await rejectName(() => crypto.subtle.importKey(
+                'jwk', {{ ...p256Jwk, alg: 'RS256' }}, {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['verify']
+            ));
+            const p384Pair = await crypto.subtle.generateKey({{ name: 'ECDSA', namedCurve: 'P-384' }}, true, ['sign', 'verify']);
+            const p384Jwk = await crypto.subtle.exportKey('jwk', p384Pair.publicKey);
+            const p384GoodAlg = await crypto.subtle.importKey(
+                'jwk', {{ ...p384Jwk, alg: 'ES384' }}, {{ name: 'ECDSA', namedCurve: 'P-384' }}, true, ['verify']
+            );
+            const p384BadAlg = await rejectName(() => crypto.subtle.importKey(
+                'jwk', {{ ...p384Jwk, alg: 'ES256' }}, {{ name: 'ECDSA', namedCurve: 'P-384' }}, true, ['verify']
+            ));
+            // Also validate JWK `alg` on unwrapKey('jwk', ...).
+            const wrapKey = await crypto.subtle.generateKey({{ name: 'AES-GCM', length: 128 }}, false, ['encrypt', 'unwrapKey']);
+            const wIv = crypto.getRandomValues(new Uint8Array(12));
+            const badWrappedJwk = await crypto.subtle.encrypt(
+                {{ name: 'AES-GCM', iv: wIv }},
+                wrapKey,
+                new TextEncoder().encode(JSON.stringify({{ ...p256Jwk, alg: 'ES384' }}))
+            );
+            const unwrapBadAlg = await rejectName(() => crypto.subtle.unwrapKey(
+                'jwk', badWrappedJwk, wrapKey, {{ name: 'AES-GCM', iv: wIv }}, {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['verify']
+            ));
+            const jwkAlgOk = (p256GoodAlg instanceof CryptoKey) && (p384GoodAlg instanceof CryptoKey)
+                && p256BadAlg === 'DataError' && p256UnrelatedAlg === 'DataError'
+                && p384BadAlg === 'DataError' && unwrapBadAlg === 'DataError';
+
             const curveMismatch = await rejectName(() => crypto.subtle.importKey(
                 'spki', p256Spki, {{ name: 'ECDSA', namedCurve: 'P-384' }}, true, ['verify']
             ));
@@ -473,6 +521,7 @@ fn webcrypto_ecdsa_and_ecdh_p256_p384_formats_and_vectors() {
 
             return [
                 results.join(','),
+                jwkAlgOk,
                 noSignUsage, curveMismatch, badCurve, rsaNotSupported,
                 cavpZ === '46fc62106420ff012e54a434fbdd2d25ccc5852060561e68040dd7778997bd7b',
                 secA.length === 64, secA === secB, secA.startsWith(secTrunc), secTooLong,
@@ -485,7 +534,7 @@ fn webcrypto_ecdsa_and_ecdh_p256_p384_formats_and_vectors() {
     );
     assert_eq!(
         out,
-        "true,true|SyntaxError|DataError|NotSupportedError|NotSupportedError|true|true|true|true|OperationError|true|true|InvalidAccessError|SyntaxError"
+        "true,true|true|SyntaxError|DataError|NotSupportedError|NotSupportedError|true|true|true|true|OperationError|true|true|InvalidAccessError|SyntaxError"
     );
 }
 
@@ -654,4 +703,75 @@ fn webcrypto_available_in_dedicated_worker_and_clones_keys_via_postmessage() {
         out,
         "true|true|true|false|true|InvalidAccessError|true|true|true"
     );
+}
+
+#[test]
+fn webcrypto_pbkdf2_runs_off_interpreter_thread_and_respects_interrupt() {
+    let mut rt = runtime("https://crypto.example/");
+    let interrupt = Interrupt::default();
+    let version = interrupt.version();
+
+    // Start a huge 50,000,000-iteration PBKDF2 derivation inside an interrupt scope.
+    let start = Instant::now();
+    interrupt.run(version, || {
+        rt.eval_script(
+            r#"
+            globalThis.__timerFired = false;
+            globalThis.__pbkdfState = 'pending';
+            setTimeout(() => { globalThis.__timerFired = true; }, 1);
+            crypto.subtle.importKey('raw', new TextEncoder().encode('password'), 'PBKDF2', false, ['deriveBits'])
+                .then(k => crypto.subtle.deriveBits(
+                    { name: 'PBKDF2', salt: new TextEncoder().encode('salt'), iterations: 50000000, hash: 'SHA-256' },
+                    k,
+                    256
+                ))
+                .then(
+                    () => { globalThis.__pbkdfState = 'resolved'; },
+                    e => { globalThis.__pbkdfState = 'rejected:' + e.name; }
+                );
+            "#,
+        )
+        .unwrap();
+    });
+    // Must return immediately without blocking JS on 50M iterations.
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "PBKDF2 blocked interpreter thread for {:?}",
+        start.elapsed()
+    );
+    assert!(rt.has_active_animations(), "runtime must report pending async PBKDF2 job");
+
+    // Timers must keep making progress while PBKDF2 runs on its background thread.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        interrupt.run(version, || {
+            rt.tick_timers_and_raf();
+        });
+        if rt.eval_script("globalThis.__timerFired").unwrap().to_bool() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timer did not fire while PBKDF2 was running");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let pending_val = rt.eval_script("globalThis.__pbkdfState").unwrap();
+    assert_eq!(rt.val_to_string(&pending_val), "pending");
+
+    // Cancelling the Interrupt ticket must abandon the background PBKDF2 job promptly.
+    interrupt.cancel();
+    let cancel_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        rt.tick_timers_and_raf();
+        let state_val = rt.eval_script("globalThis.__pbkdfState").unwrap();
+        let state = rt.val_to_string(&state_val);
+        if state != "pending" {
+            assert_eq!(state, "rejected:AbortError");
+            break;
+        }
+        assert!(
+            Instant::now() < cancel_deadline,
+            "PBKDF2 worker did not cancel after Interrupt::cancel()"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!rt.has_active_animations());
 }

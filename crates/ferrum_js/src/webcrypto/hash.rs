@@ -227,15 +227,37 @@ pub(crate) fn hmac(hash: Hash, key: &[u8], data: &[u8]) -> Vec<u8> {
     Hmac::new(hash, key).mac(&[data])
 }
 
-/// PBKDF2-HMAC (RFC 8018 section 5.2). Callers validate `iterations > 0`.
-pub(crate) fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
+/// PBKDF2-HMAC (RFC 8018 section 5.2) with cooperative cancellation checks.
+/// Returns `None` if `cancelled()` becomes true; all intermediate buffers are
+/// wiped on both completion and cancellation. Callers validate `iterations > 0`.
+pub(crate) fn pbkdf2_cancellable(
+    hash: Hash,
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    len: usize,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    if cancelled() {
+        return None;
+    }
     let prf = Hmac::new(hash, password);
     let mut out = Vec::with_capacity(len);
     let mut block = 1u32;
     while out.len() < len {
+        if cancelled() {
+            wipe(&mut out);
+            return None;
+        }
         let mut u = prf.mac(&[salt, &block.to_be_bytes()]);
         let mut t = u.clone();
-        for _ in 1..iterations {
+        for iter in 1..iterations {
+            if (iter & 0xff) == 0 && cancelled() {
+                wipe(&mut u);
+                wipe(&mut t);
+                wipe(&mut out);
+                return None;
+            }
             let next = prf.mac(&[&u]);
             wipe(&mut u);
             u = next;
@@ -249,7 +271,12 @@ pub(crate) fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, 
         wipe(&mut t);
         block = block.wrapping_add(1);
     }
-    out
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, len: usize) -> Vec<u8> {
+    pbkdf2_cancellable(hash, password, salt, iterations, len, || false).unwrap()
 }
 
 /// HKDF extract-and-expand (RFC 5869). Returns `None` when `len`

@@ -15,9 +15,17 @@ mod jwk;
 
 use crate::{
     JsRuntime, JsVal, ObjId,
-    value::{ObjectKind, TypedKind},
+    interrupt::Interrupt,
+    value::{ObjectKind, PromiseState, TypedKind},
 };
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+};
 
 use aes::Aes;
 use ec::{Curve, EcError, PrivateKey, PublicKey};
@@ -49,6 +57,263 @@ const USAGE_TABLE: [(u8, &str); 8] = [
 const MAX_HMAC_KEY_BITS: usize = 1_048_576; // 128 KiB
 const MAX_PBKDF2_ITERATIONS: u32 = 100_000_000;
 const MAX_DERIVED_BYTES: usize = 1_048_576; // 1 MiB
+const MAX_CRYPTO_WORKERS: usize = 8;
+const MAX_PENDING_CRYPTO_JOBS: usize = 64;
+
+static ACTIVE_CRYPTO_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct WorkerPermit;
+
+impl WorkerPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_CRYPTO_WORKERS
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < MAX_CRYPTO_WORKERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        ACTIVE_CRYPTO_WORKERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DerivedKeySpec {
+    Aes { mode: AesMode, length: u16 },
+    Hmac { hash: Hash, length: usize },
+    Pbkdf2,
+    Hkdf,
+}
+
+enum DeriveTarget {
+    Bits,
+    Key {
+        spec: DerivedKeySpec,
+        extractable: bool,
+        usages: u8,
+    },
+}
+
+struct PendingCryptoJob {
+    promise: ObjId,
+    target: DeriveTarget,
+}
+
+struct Pbkdf2Work {
+    id: u64,
+    hash: Hash,
+    password: SecretBytes,
+    salt: Vec<u8>,
+    iterations: u32,
+    byte_len: usize,
+    interrupt: Option<(Interrupt, u64)>,
+}
+
+impl Pbkdf2Work {
+    fn is_interrupted(&self) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(|(ctrl, ver)| ctrl.version() != *ver)
+    }
+}
+
+struct CryptoWorkResult {
+    id: u64,
+    output: Result<Option<Vec<u8>>, ()>,
+}
+
+pub(crate) struct CryptoJobs {
+    cancel: Arc<AtomicBool>,
+    pending: HashMap<u64, PendingCryptoJob>,
+    queued: VecDeque<Pbkdf2Work>,
+    done_tx: Option<mpsc::Sender<CryptoWorkResult>>,
+    done_rx: Option<mpsc::Receiver<CryptoWorkResult>>,
+    next_id: u64,
+}
+
+impl Default for CryptoJobs {
+    fn default() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            pending: HashMap::new(),
+            queued: VecDeque::new(),
+            done_tx: None,
+            done_rx: None,
+            next_id: 1,
+        }
+    }
+}
+
+impl Drop for CryptoJobs {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.queued.clear();
+    }
+}
+
+impl CryptoJobs {
+    pub(crate) fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
+        for job in self.pending.values() {
+            mark(job.promise);
+        }
+    }
+
+    fn enqueue_pbkdf2(
+        &mut self,
+        promise: ObjId,
+        target: DeriveTarget,
+        hash: Hash,
+        password: SecretBytes,
+        salt: Vec<u8>,
+        iterations: u32,
+        byte_len: usize,
+    ) -> Result<(), ()> {
+        if self.pending.len() >= MAX_PENDING_CRYPTO_JOBS {
+            return Err(());
+        }
+        if self.done_tx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.done_tx = Some(tx);
+            self.done_rx = Some(rx);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.pending.insert(id, PendingCryptoJob { promise, target });
+        self.queued.push_back(Pbkdf2Work {
+            id,
+            hash,
+            password,
+            salt,
+            iterations,
+            byte_len,
+            interrupt: crate::interrupt::current(),
+        });
+        self.pump_queue();
+        Ok(())
+    }
+
+    fn pump_queue(&mut self) {
+        let Some(tx) = self.done_tx.as_ref() else {
+            return;
+        };
+        while let Some(front) = self.queued.front() {
+            if self.cancel.load(Ordering::Acquire) || front.is_interrupted() {
+                let work = self.queued.pop_front().unwrap();
+                let _ = tx.send(CryptoWorkResult {
+                    id: work.id,
+                    output: Ok(None),
+                });
+                continue;
+            }
+            let Some(permit) = WorkerPermit::try_acquire() else {
+                break;
+            };
+            let work = self.queued.pop_front().unwrap();
+            let cancel = Arc::clone(&self.cancel);
+            let done_tx = tx.clone();
+            let id = work.id;
+            let spawned = std::thread::Builder::new()
+                .name("ferrum-pbkdf2".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let permit = permit;
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        hash::pbkdf2_cancellable(
+                            work.hash,
+                            work.password.as_slice(),
+                            &work.salt,
+                            work.iterations,
+                            work.byte_len,
+                            || cancel.load(Ordering::Acquire) || work.is_interrupted(),
+                        )
+                    }))
+                    .map_err(|_| ());
+                    drop(work);
+                    drop(permit);
+                    let _ = done_tx.send(CryptoWorkResult { id, output: res });
+                });
+            if spawned.is_err() {
+                let _ = tx.send(CryptoWorkResult {
+                    id,
+                    output: Err(()),
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
+    if !rt.crypto_jobs.busy() {
+        return false;
+    }
+    rt.crypto_jobs.pump_queue();
+    let mut ready = Vec::new();
+    if let Some(rx) = rt.crypto_jobs.done_rx.as_ref() {
+        for _ in 0..64 {
+            match rx.try_recv() {
+                Ok(res) => ready.push(res),
+                Err(_) => break,
+            }
+        }
+    }
+    if ready.is_empty() {
+        return false;
+    }
+    rt.crypto_jobs.pump_queue();
+    let mut settled = false;
+    for res in ready {
+        let Some(job) = rt.crypto_jobs.pending.remove(&res.id) else {
+            if let Ok(Some(mut bytes)) = res.output {
+                wipe(&mut bytes);
+            }
+            continue;
+        };
+        settled = true;
+        match res.output {
+            Ok(Some(bytes)) => match job.target {
+                DeriveTarget::Bits => {
+                    let val = crate::blob::buffer(rt, bytes);
+                    rt.settle_promise(job.promise, val, false);
+                }
+                DeriveTarget::Key {
+                    spec,
+                    extractable,
+                    usages,
+                } => {
+                    let key = build_derived_key(rt, spec, bytes, extractable, usages);
+                    rt.settle_promise(job.promise, JsVal::Object(key), false);
+                }
+            },
+            Ok(None) => {
+                let err = dom_err(rt, "AbortError", "PBKDF2 operation was cancelled");
+                rt.settle_promise(job.promise, err, true);
+            }
+            Err(()) => {
+                let err = dom_err(rt, "OperationError", "PBKDF2 background worker failed");
+                rt.settle_promise(job.promise, err, true);
+            }
+        }
+    }
+    settled
+}
+
+/// Retains only the leading `bit_len` bits of an HMAC key (W3C WebCrypto §29.4).
+fn normalize_hmac_key_bits(raw: &mut [u8], bit_len: usize) {
+    let rem = bit_len % 8;
+    if rem != 0
+        && let Some(last) = raw.last_mut()
+    {
+        *last &= 0xffu8 << (8 - rem);
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SecretBytes(Vec<u8>);
@@ -293,6 +558,10 @@ impl SerializedCryptoKey {
                 let max_bits = self.material.len().checked_mul(8)?;
                 let len = self.alg_param as usize;
                 if len == 0 || len > max_bits || len <= max_bits.saturating_sub(8) || len > MAX_HMAC_KEY_BITS {
+                    return None;
+                }
+                let rem = len % 8;
+                if rem != 0 && (self.material[self.material.len() - 1] & !(0xffu8 << (8 - rem))) != 0 {
                     return None;
                 }
                 let hash = match self.alg_kind {
@@ -566,12 +835,16 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             crate::blob::promise(rt, r)
         });
         rt.set_native_method(subtle_proto, "deriveKey", |rt, this, args| {
-            let r = subtle_derive_key(rt, &this, args);
-            crate::blob::promise(rt, r)
+            match subtle_derive_key(rt, &this, args) {
+                Ok(promise) => Ok(promise),
+                Err(err) => crate::blob::promise(rt, Err(err)),
+            }
         });
         rt.set_native_method(subtle_proto, "deriveBits", |rt, this, args| {
-            let r = subtle_derive_bits(rt, &this, args);
-            crate::blob::promise(rt, r)
+            match subtle_derive_bits(rt, &this, args) {
+                Ok(promise) => Ok(promise),
+                Err(err) => crate::blob::promise(rt, Err(err)),
+            }
         });
         rt.set_native_method(subtle_proto, "importKey", |rt, this, args| {
             let r = subtle_import_key(rt, &this, args);
@@ -1235,11 +1508,7 @@ fn subtle_generate_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
                 return Err(dom_err(rt, "OperationError", "Invalid HMAC key length"));
             }
             let mut raw = random_bytes(rt, length.div_ceil(8))?;
-            let rem = length % 8;
-            if rem != 0 {
-                let last = raw.len() - 1;
-                raw[last] &= 0xffu8 << (8 - rem);
-            }
+            normalize_hmac_key_bits(&mut raw, length);
             let key = alloc_crypto_key(
                 rt,
                 CryptoKeyData {
@@ -1321,13 +1590,24 @@ fn subtle_generate_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Resu
 // SubtleCrypto.deriveBits / deriveKey
 // ============================================================================
 
-fn derive_bits_inner(
+enum DerivePlan {
+    Sync(Vec<u8>),
+    AsyncPbkdf2 {
+        hash: Hash,
+        password: SecretBytes,
+        salt: Vec<u8>,
+        iterations: u32,
+        byte_len: usize,
+    },
+}
+
+fn prepare_derive(
     rt: &mut JsRuntime,
     alg_val: &JsVal,
     base_key: &CryptoKeyData,
     length: Option<usize>,
     required_usage: u8,
-) -> Result<Vec<u8>, JsVal> {
+) -> Result<DerivePlan, JsVal> {
     let (name, alg_obj) = alg_name(rt, alg_val)?;
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
@@ -1362,7 +1642,13 @@ fn derive_bits_inner(
             let KeyMaterial::Secret(ref password) = base_key.material else {
                 return Err(dom_err(rt, "InvalidAccessError", "Expected PBKDF2 key"));
             };
-            Ok(hash::pbkdf2(hash, password.as_slice(), &salt, iterations, bits / 8))
+            Ok(DerivePlan::AsyncPbkdf2 {
+                hash,
+                password: password.clone(),
+                salt,
+                iterations,
+                byte_len: bits / 8,
+            })
         }
         "HKDF" => {
             let obj = require_alg_obj(rt, alg_obj, "HKDF")?;
@@ -1383,13 +1669,14 @@ fn derive_bits_inner(
                 ));
             }
             if bits == 0 {
-                return Ok(Vec::new());
+                return Ok(DerivePlan::Sync(Vec::new()));
             }
             let KeyMaterial::Secret(ref ikm) = base_key.material else {
                 return Err(dom_err(rt, "InvalidAccessError", "Expected HKDF key"));
             };
-            hash::hkdf(hash, ikm.as_slice(), &salt, &info, bits / 8)
-                .ok_or_else(|| dom_err(rt, "OperationError", "HKDF derived length too large"))
+            let out = hash::hkdf(hash, ikm.as_slice(), &salt, &info, bits / 8)
+                .ok_or_else(|| dom_err(rt, "OperationError", "HKDF derived length too large"))?;
+            Ok(DerivePlan::Sync(out))
         }
         "ECDH" => {
             let obj = require_alg_obj(rt, alg_obj, "ECDH")?;
@@ -1434,10 +1721,10 @@ fn derive_bits_inner(
             let mut secret = ec::ecdh(sk, pk).map_err(|e| ec_err(rt, e, true))?;
             let max_bits = secret.len() * 8;
             match length {
-                None => Ok(secret),
+                None => Ok(DerivePlan::Sync(secret)),
                 Some(0) => {
                     wipe(&mut secret);
-                    Ok(Vec::new())
+                    Ok(DerivePlan::Sync(Vec::new()))
                 }
                 Some(bits) if bits > max_bits => {
                     wipe(&mut secret);
@@ -1456,7 +1743,7 @@ fn derive_bits_inner(
                         let last = out.len() - 1;
                         out[last] &= 0xffu8 << (8 - rem);
                     }
-                    Ok(out)
+                    Ok(DerivePlan::Sync(out))
                 }
             }
         }
@@ -1468,19 +1755,12 @@ fn derive_bits_inner(
     }
 }
 
-fn subtle_derive_bits(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVal {
-    require_subtle(rt, this)?;
-    let args = require_args(rt, args, 2, "deriveBits")?;
-    let base_key = require_crypto_key(rt, &args[1])?;
-    let length = match args.get(2) {
-        None | Some(JsVal::Undefined | JsVal::Null) => None,
-        Some(v) => Some(enforce_range(rt, v, u32::MAX as u64, "length")? as usize),
-    };
-    let bits = derive_bits_inner(rt, &args[0], &base_key, length, USAGE_DERIVE_BITS)?;
-    Ok(crate::blob::buffer(rt, bits))
-}
-
-fn derived_key_length(rt: &mut JsRuntime, alg_val: &JsVal) -> Result<Option<usize>, JsVal> {
+fn parse_derived_key_spec(
+    rt: &mut JsRuntime,
+    alg_val: &JsVal,
+    extractable: bool,
+    usages: u8,
+) -> Result<(DerivedKeySpec, Option<usize>), JsVal> {
     let (name, alg_obj) = alg_name(rt, alg_val)?;
     let upper = name.to_ascii_uppercase();
     if let Some(mode) = parse_aes_mode(&upper) {
@@ -1497,7 +1777,8 @@ fn derived_key_length(rt: &mut JsRuntime, alg_val: &JsVal) -> Result<Option<usiz
                 "AES key length must be 128, 192, or 256",
             ));
         }
-        return Ok(Some(usize::from(length)));
+        check_usages(rt, usages, mode.allowed_usages(), false)?;
+        return Ok((DerivedKeySpec::Aes { mode, length }, Some(usize::from(length))));
     }
     match upper.as_str() {
         "HMAC" => {
@@ -1512,9 +1793,25 @@ fn derived_key_length(rt: &mut JsRuntime, alg_val: &JsVal) -> Result<Option<usiz
             if length == 0 || length > MAX_HMAC_KEY_BITS {
                 return Err(dom_err(rt, "OperationError", "Invalid HMAC key length"));
             }
-            Ok(Some(length))
+            check_usages(rt, usages, USAGE_SIGN | USAGE_VERIFY, false)?;
+            Ok((DerivedKeySpec::Hmac { hash, length }, Some(length)))
         }
-        "PBKDF2" | "HKDF" => Ok(None),
+        "PBKDF2" | "HKDF" => {
+            if extractable {
+                return Err(dom_err(
+                    rt,
+                    "SyntaxError",
+                    "PBKDF2 and HKDF keys cannot be extractable",
+                ));
+            }
+            check_usages(rt, usages, USAGE_DERIVE_KEY | USAGE_DERIVE_BITS, false)?;
+            let spec = if upper == "PBKDF2" {
+                DerivedKeySpec::Pbkdf2
+            } else {
+                DerivedKeySpec::Hkdf
+            };
+            Ok((spec, None))
+        }
         _ => Err(dom_err(
             rt,
             "NotSupportedError",
@@ -1523,15 +1820,100 @@ fn derived_key_length(rt: &mut JsRuntime, alg_val: &JsVal) -> Result<Option<usiz
     }
 }
 
+fn build_derived_key(
+    rt: &mut JsRuntime,
+    spec: DerivedKeySpec,
+    mut bytes: Vec<u8>,
+    extractable: bool,
+    usages: u8,
+) -> ObjId {
+    let (algorithm, extractable) = match spec {
+        DerivedKeySpec::Aes { mode, length } => (KeyAlgorithm::Aes { mode, length }, extractable),
+        DerivedKeySpec::Hmac { hash, length } => {
+            normalize_hmac_key_bits(&mut bytes, length);
+            (KeyAlgorithm::Hmac { hash, length }, extractable)
+        }
+        DerivedKeySpec::Pbkdf2 => (KeyAlgorithm::Pbkdf2, false),
+        DerivedKeySpec::Hkdf => (KeyAlgorithm::Hkdf, false),
+    };
+    alloc_crypto_key(
+        rt,
+        CryptoKeyData {
+            key_type: KeyType::Secret,
+            extractable,
+            algorithm,
+            usages,
+            material: KeyMaterial::Secret(SecretBytes::new(bytes)),
+        },
+    )
+}
+
+fn dispatch_derive_plan(rt: &mut JsRuntime, plan: DerivePlan, target: DeriveTarget) -> ResultVal {
+    match plan {
+        DerivePlan::Sync(bytes) => {
+            let val = match target {
+                DeriveTarget::Bits => crate::blob::buffer(rt, bytes),
+                DeriveTarget::Key {
+                    spec,
+                    extractable,
+                    usages,
+                } => JsVal::Object(build_derived_key(rt, spec, bytes, extractable, usages)),
+            };
+            crate::blob::promise(rt, Ok(val))
+        }
+        DerivePlan::AsyncPbkdf2 {
+            hash,
+            password,
+            salt,
+            iterations,
+            byte_len,
+        } => {
+            let promise = rt.create_promise(PromiseState::Pending);
+            if rt
+                .crypto_jobs
+                .enqueue_pbkdf2(promise, target, hash, password, salt, iterations, byte_len)
+                .is_err()
+            {
+                return Err(dom_err(
+                    rt,
+                    "OperationError",
+                    "Too many pending PBKDF2 operations",
+                ));
+            }
+            Ok(JsVal::Object(promise))
+        }
+    }
+}
+
+fn subtle_derive_bits(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVal {
+    require_subtle(rt, this)?;
+    let args = require_args(rt, args, 2, "deriveBits")?;
+    let base_key = require_crypto_key(rt, &args[1])?;
+    let length = match args.get(2) {
+        None | Some(JsVal::Undefined | JsVal::Null) => None,
+        Some(v) => Some(enforce_range(rt, v, u32::MAX as u64, "length")? as usize),
+    };
+    let plan = prepare_derive(rt, &args[0], &base_key, length, USAGE_DERIVE_BITS)?;
+    dispatch_derive_plan(rt, plan, DeriveTarget::Bits)
+}
+
 fn subtle_derive_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVal {
     require_subtle(rt, this)?;
     let args = require_args(rt, args, 5, "deriveKey")?;
     let base_key = require_crypto_key(rt, &args[1])?;
     let extractable = args[3].to_bool();
     let usages = parse_key_usages(rt, &args[4])?;
-    let key_len = derived_key_length(rt, &args[2])?;
-    let secret = derive_bits_inner(rt, &args[0], &base_key, key_len, USAGE_DERIVE_KEY)?;
-    import_raw_bytes(rt, &args[2], secret, extractable, usages)
+    let (spec, key_len) = parse_derived_key_spec(rt, &args[2], extractable, usages)?;
+    let plan = prepare_derive(rt, &args[0], &base_key, key_len, USAGE_DERIVE_KEY)?;
+    dispatch_derive_plan(
+        rt,
+        plan,
+        DeriveTarget::Key {
+            spec,
+            extractable,
+            usages,
+        },
+    )
 }
 
 // ============================================================================
@@ -1614,6 +1996,7 @@ fn import_raw_bytes(
                 let hash = require_hash_prop(rt, &obj)?;
                 check_usages(rt, usages, USAGE_SIGN | USAGE_VERIFY, false)?;
                 let length = parse_hmac_import_length(rt, &obj, raw.len())?;
+                normalize_hmac_key_bits(&mut raw, length);
                 Ok(CryptoKeyData {
                     key_type: KeyType::Secret,
                     extractable,
@@ -1880,6 +2263,7 @@ fn import_jwk_obj(
                     ));
                 }
                 jwk::check_common(rt, jwk_val, "sig", extractable, usages)?;
+                normalize_hmac_key_bits(&mut raw, length);
                 Ok(CryptoKeyData {
                     key_type: KeyType::Secret,
                     extractable,
@@ -1924,6 +2308,21 @@ fn import_jwk_obj(
                     "DataError",
                     "EC JWK 'crv' does not match namedCurve",
                 ));
+            }
+            if is_ecdsa
+                && let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg")?
+            {
+                let expected = match curve {
+                    Curve::P256 => "ES256",
+                    Curve::P384 => "ES384",
+                };
+                if jwk_alg != expected {
+                    return Err(dom_err(
+                        rt,
+                        "DataError",
+                        "ECDSA JWK 'alg' does not match namedCurve",
+                    ));
+                }
             }
             let x = jwk::b64url_field(rt, jwk_val, "x")?;
             let y = jwk::b64url_field(rt, jwk_val, "y")?;

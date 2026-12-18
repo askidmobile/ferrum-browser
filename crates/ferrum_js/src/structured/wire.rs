@@ -278,6 +278,15 @@ mod tests {
                 alg_param: 0,
                 material: vec![0; 32],
             },
+            // Non-byte-aligned HMAC key with unmasked trailing low bits.
+            SerializedCryptoKey {
+                key_type: 0,
+                extractable: true,
+                usages: 1 << 2,
+                alg_kind: 2,
+                alg_param: 1,
+                material: vec![0xff],
+            },
         ] {
             let forged = Snapshot {
                 root: Value::Ref(0),
