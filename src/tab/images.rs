@@ -646,6 +646,11 @@ impl Tab {
                 {
                     return true;
                 }
+                if el.tag_name == "video"
+                    && el.get_attr("poster").is_some_and(|u| keys.contains(&u))
+                {
+                    return true;
+                }
                 if el.tag_name == "img"
                     && !js.doc.image_sources.contains_key(&node_id)
                     && el.get_attr("src").is_some_and(|u| keys.contains(&u))
