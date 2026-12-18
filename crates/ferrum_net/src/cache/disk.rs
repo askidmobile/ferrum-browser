@@ -320,6 +320,10 @@ impl Disk {
     }
 
     pub fn forget_slot_except(&mut self, slot_prefix: &str, keep: &str) -> Vec<PathBuf> {
+        // Cancel any in-flight unpublished writes for incompatible variants in
+        // this slot so an older ticket cannot publish after a newer Vary shape.
+        self.pending_writes
+            .retain(|k, _| !(k.starts_with(slot_prefix) && k != keep));
         let Some(names) = self.by_slot.get(slot_prefix).cloned() else {
             return Vec::new();
         };

@@ -664,3 +664,77 @@ fn static_cookie_effect_requires_revalidation_and_is_removed_in_memory() {
         assert_eq!(cache.stats().entries, 0);
     }
 }
+
+#[test]
+fn forget_slot_except_cancels_unpublished_pending_writes_of_older_vary_shape() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-pending-vary-prune-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache = HttpCache::new_persistent(dir.clone());
+    let url = "https://cdn.example/widget";
+    let key = Key::new(
+        url,
+        "https://app.example",
+        &[
+            ("X-Mode".into(), "compact".into()),
+            ("X-Theme".into(), "dark".into()),
+        ],
+    );
+    let old_vary = vec!["x-mode".to_owned()];
+    let new_vary = vec!["x-theme".to_owned()];
+    let old_variant = key.variant_name(&old_vary);
+    let new_variant = key.variant_name(&new_vary);
+    assert_ne!(old_variant, new_variant);
+
+    // 1. Older writer begins a write for `Vary: X-Mode` (unpublished, not in `by_slot` yet).
+    let old_ticket = {
+        let mut g = cache.inner.lock().unwrap();
+        let old_resp = response(url, "public, max-age=300");
+        let old_entry = CacheEntry::from_response(&key, &old_resp, &directives(&old_resp.headers))
+            .unwrap();
+        let _ = g.remember(
+            &key.name,
+            &key.slot_prefix,
+            &old_variant,
+            &old_vary,
+            old_entry,
+            true,
+        );
+        g.disk.as_mut().unwrap().begin_write(&old_variant)
+    };
+    assert!(
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .unwrap()
+            .is_write_current(&old_ticket)
+    );
+
+    // 2. Newer save publishes `Vary: X-Theme` for the same slot.
+    let mut new_resp = response(url, "public, max-age=300");
+    new_resp.headers.push(("Vary".into(), "X-Theme".into()));
+    new_resp.body = b"theme-dark-body".to_vec();
+    assert!(cache.save(&key, &new_resp));
+
+    // 3. The older `Vary: X-Mode` write ticket MUST have been cancelled!
+    assert!(
+        !cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .unwrap()
+            .is_write_current(&old_ticket),
+        "pruning incompatible Vary shape must cancel unpublished pending_writes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
