@@ -95,7 +95,7 @@ fn desc(buf: &mut [SecBuffer]) -> SecBufferDesc {
 }
 
 pub struct Handshake {
-    cred: SecHandle,
+    cred: Arc<SharedCred>,
     ctx: SecHandle,
     host: Vec<u16>,
     initialized: bool,
@@ -103,12 +103,11 @@ pub struct Handshake {
 }
 impl Drop for Handshake {
     fn drop(&mut self) {
-        // SAFETY: handles are owned by this instance and released once.
+        // SAFETY: ctx is owned by this instance and released once; cred is refcounted.
         unsafe {
             if self.initialized {
                 DeleteSecurityContext(&mut self.ctx);
             }
-            FreeCredentialsHandle(&mut self.cred);
         }
     }
 }
@@ -124,7 +123,7 @@ impl Handshake {
             return Err(io::Error::other("Invalid TLS target or QUIC parameters"));
         }
         let mut tls = Self {
-            cred: credentials(true)?,
+            cred: shared_credentials(true, "")?,
             ctx: SecHandle::default(),
             host: host.encode_utf16().chain([0]).collect(),
             initialized: false,
@@ -194,11 +193,12 @@ impl Handshake {
             | ISC_REQ_CONFIDENTIALITY
             | ISC_REQ_EXTENDED_ERROR
             | ISC_REQ_STREAM;
+        let mut cred = self.cred.raw();
         // SAFETY: SSPI borrows all storage for the duration of the call.
         // The target is NUL-terminated and cannot be overridden by the peer.
         let status = unsafe {
             InitializeSecurityContextW(
-                &mut self.cred,
+                &mut cred,
                 if first { null_mut() } else { ctx },
                 self.host.as_ptr(),
                 requested,

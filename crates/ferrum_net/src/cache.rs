@@ -89,17 +89,17 @@ pub enum CacheLookup {
     Miss,
 }
 
-struct AssetVariant {
-    name: String,
-    credentialed: bool,
+struct VaryEntry {
+    fields: Vec<String>,
+    used: u64,
 }
 
 #[derive(Default)]
 struct CacheInner {
     entries: HashMap<String, CacheEntry>,
-    /// Maps a static asset to the most recent candidate for a conditional
-    /// request. Neither the keys nor the values contain raw cookie data.
-    validators: HashMap<String, AssetVariant>,
+    /// Bounded LRU index mapping a primary cache key (`Key::name`) to the
+    /// sorted lowercase RFC 9111 `Vary` header names last observed for it.
+    vary_map: HashMap<String, VaryEntry>,
     removals: Removals,
     sizes: [usize; 2],
     counts: [usize; 2],
@@ -113,11 +113,36 @@ struct CacheInner {
     mse_appended: u64,
 }
 
-#[derive(Clone, Default)]
+const PUBLISH_STRIPES: usize = 64;
+
+fn publish_stripe(name: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (PUBLISH_STRIPES - 1)
+}
+
+#[derive(Clone)]
 pub struct HttpCache {
-    pub(crate) preflight:crate::web_request::preflight::Cache,
+    pub(crate) preflight: crate::web_request::preflight::Cache,
     inner: Arc<Mutex<CacheInner>>,
+    /// Per-key striped locks serialize `is_write_current` + `fs::rename` +
+    /// `finish_write` for the same variant without holding `inner` over I/O.
+    publish: Arc<[Mutex<()>; PUBLISH_STRIPES]>,
     loading: crate::flights::Flights,
+}
+
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self {
+            preflight: Default::default(),
+            inner: Arc::new(Mutex::new(CacheInner::default())),
+            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            loading: Default::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -131,20 +156,26 @@ enum StaticAsset {
 #[derive(Clone)]
 struct Key {
     created: Instant,
+    /// Primary key (URL + top-level site + Range + CORS/Origin + credential
+    /// headers). Excludes `Cookie`, `Referer`, `Accept-Encoding`, etc., which
+    /// are selected per RFC 9111 §4.1 `Vary` headers via `variant_name()`.
     name: String,
+    base_bytes: Vec<u8>,
+    /// `{group}-{url_fp}-{partition}` (67 bytes) for post-restart disk variant discovery.
+    slot_prefix: String,
     url: String,
     partition: String,
     range: Option<String>,
     if_range: Option<String>,
+    /// True for credential query params, custom credential headers, or history
+    /// entries — strictly RAM-only, never persisted to disk.
     sensitive: bool,
+    /// True when the request included a `Cookie` header.
+    has_cookie: bool,
     history: bool,
-    /// A cookie-bearing static element may qualify for private disk storage.
-    /// Its full Cookie header remains in the digest, never the record.
     asset: Option<StaticAsset>,
-    validator_key: Option<String>,
-    anonymous_name: Option<String>,
-    /// Secondary identity used only when the server selects on Referer.
-    by_referer: Option<Box<Key>>,
+    /// Effective request headers (lowercased names) for RFC 9111 `Vary` keying.
+    req_fields: HeaderList,
     /// Request headers `Cache-Control` / `Pragma` control the exchange but
     /// are not part of the cache identity unless the response varies on them.
     controls: bool,
@@ -224,78 +255,124 @@ fn credential_query(url: &str) -> bool {
 }
 impl Key {
     fn new(url: &str, site: &str, fields: &[(String, String)]) -> Self {
-        Self::build(url, site, fields, false)
+        Self::build(url, site, fields)
     }
+
     fn build<'a>(
         url: &str,
         site: &str,
         fields: impl IntoIterator<Item = &'a (String, String)>,
-        share_referer: bool,
     ) -> Self {
         let url = cache_url(url);
-        let mut bytes = Vec::new();
-        let mut add = |s: &str| {
-            bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(s.as_bytes());
+        let mut base_bytes = Vec::new();
+        let add = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
         };
-        add(url);
-        add(site);
-        // Key by the complete set of effective request headers. This is
-        // conservative for Vary, including repeated header fields. Cache
-        // controls (`Cache-Control`, `Pragma`) are handled separately: they
-        // must be able to validate or reload an existing entry without
-        // creating a disjoint cache identity.
+        add(&mut base_bytes, url);
+        add(&mut base_bytes, site);
+        // Primary cache identity includes URL, top-level site partition, Range,
+        // CORS boundary headers (`origin`, `sec-fetch-mode`), and explicit
+        // credential headers (`authorization`, `x-api-key`, etc.).
+        // `Cookie` and other content-negotiation headers are NOT unconditionally
+        // hashed here — they are honored strictly via RFC 9111 `Vary` headers
+        // (and implicitly for `Cache-Control: private` / history entries).
         let mut range = None;
         let mut if_range = None;
         let mut sensitive = credential_query(url);
+        let mut has_cookie = false;
         let mut controls = false;
+        let mut req_fields = Vec::new();
+        let mut primary_headers: Vec<(String, String)> = Vec::new();
         for (name, value) in fields {
-            let name = name.to_ascii_lowercase();
-            if name == "if-range" {
+            let lower = name.to_ascii_lowercase();
+            if lower == "if-range" {
                 if_range = Some(value.trim().to_owned());
                 continue;
             }
-            if matches!(name.as_str(), "cache-control" | "pragma") {
+            if matches!(lower.as_str(), "cache-control" | "pragma") {
                 controls = true;
+                req_fields.push((lower, value.clone()));
                 continue;
             }
-            if name == "range" {
+            if lower == "range" {
                 range = Some(value.to_owned());
-            }
-            if name == "cookie" || credential_header(&name) {
+                primary_headers.push((lower.clone(), value.clone()));
+            } else if lower == "cookie" {
+                has_cookie = true;
+            } else if credential_header(&lower) {
                 sensitive = true;
+                primary_headers.push((lower.clone(), value.clone()));
+            } else if matches!(lower.as_str(), "origin" | "sec-fetch-mode") {
+                primary_headers.push((lower.clone(), value.clone()));
             }
-            add(&name);
-            // This sentinel cannot occur in a validated HTTP field.
-            if share_referer && name == "referer" {
-                add("\0same-origin");
-            } else {
-                add(value);
-            }
+            req_fields.push((lower, value.clone()));
+        }
+        primary_headers.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in &primary_headers {
+            add(&mut base_bytes, k);
+            add(&mut base_bytes, v);
         }
         let group = if range.is_some() { "r" } else { "o" };
         let partition = partition_hash(site, url);
-        let name = format!(
-            "{group}-{}-{}-{}.frc",
-            fingerprint(url),
-            partition,
-            hex(&Sha2::Sha256.hash(&bytes))
-        );
+        let slot_prefix = format!("{group}-{}-{partition}", fingerprint(url));
+        let name = format!("{slot_prefix}-{}.frc", hex(&Sha2::Sha256.hash(&base_bytes)));
         Self {
             created: Instant::now(),
             name,
+            base_bytes,
+            slot_prefix,
             url: url.to_owned(),
             partition,
             range,
             if_range,
             sensitive,
+            has_cookie,
             history: false,
             asset: None,
-            validator_key: None,
-            anonymous_name: None,
-            by_referer: None,
+            req_fields,
             controls,
         }
+    }
+
+    /// Compute the RFC 9111 §4.1 variant cache key for a sorted, deduplicated
+    /// list of lowercase `Vary` field names.
+    fn variant_name(&self, vary_fields: &[String]) -> String {
+        if vary_fields.is_empty() {
+            return self.name.clone();
+        }
+        let mut bytes = Vec::with_capacity(self.base_bytes.len() + 64);
+        bytes.extend_from_slice(&self.base_bytes);
+        bytes.extend_from_slice(b"\0VARY\0");
+        let push = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        for field in vary_fields {
+            push(&mut bytes, field);
+            let mut matched = Vec::new();
+            for (k, v) in &self.req_fields {
+                if k == field {
+                    matched.push(v.trim());
+                }
+            }
+            bytes.extend_from_slice(&(matched.len() as u32).to_le_bytes());
+            for val in matched {
+                push(&mut bytes, val);
+            }
+        }
+        format!("{}-{}.frc", self.slot_prefix, hex(&Sha2::Sha256.hash(&bytes)))
+    }
+
+    fn effective_vary(&self, resp_headers: &HeaderList, cc: &Directives) -> Vec<String> {
+        let mut fields = parse_vary_fields(resp_headers);
+        // Protect `Cache-Control: private` and history responses from ever
+        // leaking across cookie changes even if the server omitted `Vary: Cookie`.
+        if (cc.private || self.history) && !fields.iter().any(|f| f == "cookie") {
+            fields.push("cookie".to_owned());
+            fields.sort();
+        }
+        fields
     }
 
     fn request(
@@ -306,44 +383,14 @@ impl Key {
         generated_controls: bool,
     ) -> Self {
         let url = req.url.to_string();
-        // Fields generated by the browser have a deterministic order. For
-        // multiple caller fields, normalize distinct names while preserving
-        // the exact order of repeated values (including Cookie pairs).
-        let mut ordered;
-        let fields = if req
-            .headers
-            .iter()
-            .filter(|(name, _)| {
-                !["cache-control", "pragma", "if-range"]
-                    .iter()
-                    .any(|n| name.eq_ignore_ascii_case(n))
-            })
-            .take(2)
-            .count()
-            > 1
-        {
-            ordered = fields.clone();
-            ordered.sort_by_cached_key(|(name, _)| name.to_ascii_lowercase());
-            &ordered
-        } else {
-            fields
-        };
-        let mut exact = Self::new(&url, site, fields);
-        exact.created = start;
-        exact.controls |= generated_controls;
-        if req.is_top_level_nav
-            || req.embedding.is_some()
-            || !req
-                .initiator_url
-                .as_ref()
-                .is_some_and(|u| u.same_origin(&req.url))
-        {
-            return exact;
-        }
-        if exact.range.is_none()
+        let mut key = Self::new(&url, site, fields);
+        key.created = start;
+        key.controls |= generated_controls;
+        if key.range.is_none()
+            && !req.is_top_level_nav
+            && req.embedding.is_none()
             && (req.url.is_https() || req.url.is_loopback())
-            && req.url.query.is_none()
-            && !req.url.path.contains([';', '%'])
+            && !key.sensitive
             && !fields.iter().any(|(k, _)| credential_header(k))
         {
             let ext = req
@@ -352,13 +399,10 @@ impl Key {
                 .rsplit_once('.')
                 .map(|(_, ext)| ext)
                 .unwrap_or("");
-            exact.asset = match (req.resource.as_ref().map(|r| r.kind), ext) {
+            key.asset = match (req.resource.as_ref().map(|r| r.kind), ext) {
+                (Some(ResourceKind::Image), _) => Some(StaticAsset::Image),
                 (Some(ResourceKind::Style), "css") => Some(StaticAsset::Style),
                 (Some(ResourceKind::Script), "js" | "mjs") => Some(StaticAsset::Script),
-                (
-                    Some(ResourceKind::Image),
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "ico",
-                ) => Some(StaticAsset::Image),
                 (None, "woff2" | "woff" | "ttf" | "otf")
                     if values(fields, "sec-fetch-dest").any(|v| v == "font") =>
                 {
@@ -370,58 +414,21 @@ impl Key {
                 _ => None,
             };
         }
-        // A path change in the referring page need not duplicate all of
-        // its scripts and styles. Retain every other effective field, the
-        // entire partition, and the distinction from a missing Referer.
-        let share = req
-            .referrer
-            .as_ref()
-            .is_some_and(|u| u.same_origin(&req.url))
-            && values(fields, "referer").count() == 1;
-        let mut key = if share {
-            let mut shared = Self::build(&url, site, fields, true);
-            shared.created = start;
-            shared.controls = exact.controls;
-            shared.asset = exact.asset;
-            shared.by_referer = Some(Box::new(exact));
-            shared
-        } else {
-            exact
-        };
-        if key.asset.is_some() {
-            // One slot for rotating Cookie values, distinct from the
-            // anonymous file and every valid header value. The full digest
-            // (including the exact Cookie) remains inside each disk record.
-            let marker = ("cookie".to_owned(), "\0credentialed-asset".to_owned());
-            let anonymous = fields
-                .iter()
-                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
-            if key.sensitive {
-                key.anonymous_name = Some(Self::build(&url, site, anonymous.clone(), share).name);
-            }
-            let projected = anonymous.chain([&marker]);
-            key.validator_key = Some(Self::build(&url, site, projected, share).name);
-        }
         key
     }
 
-    fn disk_candidate(&self) -> bool {
-        !self.sensitive || self.asset.is_some()
-    }
-    fn disk_name(&self) -> &str {
-        if self.sensitive
-            && let Some(slot) = &self.validator_key
-        {
-            return slot;
-        }
-        &self.name
-    }
-
     fn durable(&self, resp: &HttpResponse, cc: &Directives) -> bool {
-        if cc.private || cc.no_store || self.history {
+        if cc.private
+            || cc.no_store
+            || self.history
+            || self.sensitive
+            || varies(&resp.headers, "*")
+            || varies(&resp.headers, "cookie")
+            || varies(&resp.headers, "authorization")
+        {
             return false;
         }
-        !self.sensitive
+        !self.has_cookie
             || (!cc.no_cache && cc.max_age.unwrap_or(0) > 0 && self.cacheable_asset(resp, cc))
     }
 
@@ -469,7 +476,7 @@ impl Key {
     }
 
     fn may_validate_asset(&self, status: u16, headers: &HeaderList, cc: &Directives) -> bool {
-        self.validator_key.is_some()
+        self.asset.is_some()
             && !cc.no_cache
             && cc.max_age.is_some_and(|age| age > 0)
             && self.asset_headers(status, headers, cc)
@@ -478,6 +485,21 @@ impl Key {
             && !varies_on_validators(headers)
             && reliable_validator(headers)
     }
+}
+
+fn parse_vary_fields(headers: &[(String, String)]) -> Vec<String> {
+    let mut fields = Vec::new();
+    for v in values(headers, "vary") {
+        for token in v.split(',') {
+            let t = token.trim().to_ascii_lowercase();
+            if !t.is_empty() && t != "*" {
+                fields.push(t);
+            }
+        }
+    }
+    fields.sort();
+    fields.dedup();
+    fields
 }
 
 fn reliable_validator(headers: &HeaderList) -> bool {
@@ -757,7 +779,8 @@ fn nosniff(headers: &HeaderList) -> bool {
 }
 
 impl CacheInner {
-    fn invalidate_url(&mut self, url: &str, partition: Option<&str>) {
+    fn invalidate_url(&mut self, url: &str, partition: Option<&str>) -> Vec<PathBuf> {
+        let prefix = fingerprint(url);
         let victims = self
             .entries
             .iter()
@@ -769,49 +792,117 @@ impl CacheInner {
         for name in victims {
             self.forget(&name);
         }
+        self.vary_map.retain(|k, _| {
+            !(k.get(2..).is_some_and(|rest| rest.starts_with(&prefix))
+                && partition.is_none_or(|hash| in_scope(k, Some(hash))))
+        });
         if let Some(disk) = &mut self.disk {
-            disk.invalidate(&fingerprint(url), partition);
+            disk.invalidate_detached(&prefix, partition)
+        } else {
+            Vec::new()
         }
     }
     fn forget(&mut self, name: &str) {
         if let Some(previous) = self.entries.remove(name) {
-            self.validators.retain(|_, source| source.name != name);
             let group = (previous.status == 206) as usize;
             self.sizes[group] -= previous.size();
             self.counts[group] -= 1;
         }
     }
-    fn discard(&mut self, key: &Key) {
-        self.forget(&key.name);
-        if let Some(disk) = &mut self.disk {
-            disk.forget(key.disk_name());
+    fn discard_variant(&mut self, variant_name: &str) -> Option<PathBuf> {
+        self.forget(variant_name);
+        self.disk
+            .as_mut()
+            .and_then(|disk| disk.forget_detached(variant_name))
+    }
+    fn vary_limit(&self) -> usize {
+        if self.disk.is_some() {
+            DISK[0].entries + DISK[1].entries
+        } else {
+            RAM[0].entries + RAM[1].entries
         }
     }
-    fn remember(&mut self, key: &Key, mut entry: CacheEntry, eligible: bool) {
-        self.forget(&key.name);
-        if let Some(slot) = key.validator_key.as_ref().filter(|_| eligible) {
-            // A 304 under a new Cookie replaces the old credentialed copy.
-            // An anonymous representation stays independent. Vary: Cookie,
-            // private and non-static responses never enter this index.
-            if key.sensitive
-                && let Some(old) = self.validators.remove(slot)
-                && old.credentialed
+    fn get_vary(&mut self, base_name: &str) -> Option<Vec<String>> {
+        let next_seq = self.seq + 1;
+        let entry = self.vary_map.get_mut(base_name)?;
+        entry.used = next_seq;
+        let fields = entry.fields.clone();
+        self.seq = next_seq;
+        Some(fields)
+    }
+    fn remember(
+        &mut self,
+        base_name: &str,
+        slot_prefix: &str,
+        variant_name: &str,
+        vary_fields: &[String],
+        mut entry: CacheEntry,
+        prune_incompatible: bool,
+    ) -> Vec<PathBuf> {
+        let mut stale_disk = Vec::new();
+        if prune_incompatible {
+            let prev_vary = self.vary_map.get(base_name).map(|v| v.fields.as_slice());
+            if !vary_fields.is_empty() && prev_vary.is_none() {
+                // Transition from a non-varying record (stored under `base_name`)
+                // to a varying representation: remove only the superseded exact
+                // `base_name` copy without affecting other Ranges, Origins, or
+                // sibling variants of the same Vary shape.
+                self.forget(base_name);
+                if let Some(disk) = &mut self.disk
+                    && let Some(p) = disk.forget_detached(base_name)
+                {
+                    stale_disk.push(p);
+                }
+            } else if let Some(prev) = prev_vary
+                && prev != vary_fields
+                && !slot_prefix.starts_with('r')
             {
-                self.forget(&old.name);
+                // Explicit Vary shape change for a non-range resource: drop
+                // prior RAM/disk variants of the same slot so restarts never
+                // encounter superseded Vary shapes.
+                let old_ram = self
+                    .entries
+                    .keys()
+                    .filter(|k| k.starts_with(slot_prefix) && k.as_str() != variant_name)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for old in old_ram {
+                    self.forget(&old);
+                }
+                if let Some(disk) = &mut self.disk {
+                    stale_disk.extend(disk.forget_slot_except(slot_prefix, variant_name));
+                }
             }
-            self.validators
-                .entry(slot.clone())
-                .or_insert_with(|| AssetVariant {
-                    name: key.name.clone(),
-                    credentialed: key.sensitive,
-                });
         }
+        self.forget(variant_name);
         self.seq += 1;
-        entry.last_access_seq = self.seq;
+        let used = self.seq;
+        if vary_fields.is_empty() {
+            self.vary_map.remove(base_name);
+        } else {
+            let limit = self.vary_limit();
+            if !self.vary_map.contains_key(base_name) && self.vary_map.len() >= limit
+                && let Some(victim) = self
+                    .vary_map
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.vary_map.remove(&victim);
+            }
+            self.vary_map.insert(
+                base_name.to_owned(),
+                VaryEntry {
+                    fields: vary_fields.to_vec(),
+                    used,
+                },
+            );
+        }
+        entry.last_access_seq = used;
         let group = (entry.status == 206) as usize;
         self.sizes[group] += entry.size();
         self.counts[group] += 1;
-        self.entries.insert(key.name.clone(), entry);
+        self.entries.insert(variant_name.to_owned(), entry);
         while self.sizes[group] > RAM[group].bytes || self.counts[group] > RAM[group].entries {
             let Some(victim) = self
                 .entries
@@ -824,6 +915,7 @@ impl CacheInner {
             };
             self.forget(&victim);
         }
+        stale_disk
     }
 }
 
@@ -850,7 +942,31 @@ impl Drop for SegmentCounter {
         self.update(0, 0);
     }
 }
+
 impl HttpCache {
+    /// Deletes detached disk files while serialized per-key with `save()`'s
+    /// publication stripe. Re-checks under `inner` whether a newer writer has
+    /// already published a live record at the same pathname so a delayed
+    /// deletion can never unlink a newer replacement.
+    fn remove_detached(&self, paths: Vec<PathBuf>) {
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let _stripe = self.publish[publish_stripe(name)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_live = self
+                .inner
+                .lock()
+                .ok()
+                .is_some_and(|g| g.disk.as_ref().is_some_and(|d| d.has_file(name)));
+            if !still_live {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
     pub fn track_segments(&self) -> SegmentCounter {
         SegmentCounter {
             cache: self.clone(),
@@ -870,7 +986,8 @@ impl HttpCache {
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
-            preflight:Default::default(),
+            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            preflight: Default::default(),
             loading: Default::default(),
         }
     }
@@ -958,33 +1075,48 @@ impl HttpCache {
             for k in victims {
                 g.forget(&k)
             }
+            g.vary_map.retain(|k, _| !in_scope(k, hash.as_deref()));
         }
         ok
     }
     pub fn invalidate(&self, url: &str) {
         let url = cache_url(url);
-        if let Ok(mut g) = self.inner.lock() {
-            g.invalidate_url(url, None);
-        }
+        let paths = self
+            .inner
+            .lock()
+            .map(|mut g| g.invalidate_url(url, None))
+            .unwrap_or_default();
+        self.remove_detached(paths);
     }
     fn invalidate_key(&self, key: &Key) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.invalidate_url(&key.url, Some(&key.partition));
-        }
+        let paths = self
+            .inner
+            .lock()
+            .map(|mut g| g.invalidate_url(&key.url, Some(&key.partition)))
+            .unwrap_or_default();
+        self.remove_detached(paths);
     }
     fn discard_key(&self, key: &Key) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.discard(key);
-            if let Some(exact) = &key.by_referer {
-                g.discard(exact);
-            }
+        let path = self.inner.lock().ok().and_then(|mut g| {
+            let variant = g
+                .vary_map
+                .get(&key.name)
+                .map(|v| key.variant_name(&v.fields))
+                .unwrap_or_else(|| key.name.clone());
+            g.discard_variant(&variant)
+        });
+        if let Some(p) = path {
+            self.remove_detached(vec![p]);
         }
     }
     fn invalidate_partition(&self, url: &str, partition: &str) {
         let url = cache_url(url);
-        if let Ok(mut g) = self.inner.lock() {
-            g.invalidate_url(url, Some(partition));
-        }
+        let paths = self
+            .inner
+            .lock()
+            .map(|mut g| g.invalidate_url(url, Some(partition)))
+            .unwrap_or_default();
+        self.remove_detached(paths);
     }
     fn record_hit(&self, range: bool) {
         if let Ok(mut g) = self.inner.lock() {
@@ -1015,54 +1147,140 @@ impl HttpCache {
         let Ok(mut g) = self.inner.lock() else {
             return CacheLookup::Miss;
         };
-        let key = if let Some(exact) = &key.by_referer
-            && !g.entries.contains_key(&key.name)
-            && !g
-                .disk
-                .as_ref()
-                .is_some_and(|disk| disk.contains(key.disk_name()))
-        {
-            exact.as_ref()
-        } else {
-            key
-        };
-        let other_cookie = key.sensitive
-            && key
-                .validator_key
-                .as_ref()
-                .and_then(|slot| g.validators.get(slot))
-                .is_some_and(|v| v.credentialed && v.name != key.name);
-        if key.disk_candidate()
-            && !other_cookie
-            && !g.entries.contains_key(&key.name)
-            && let Some(disk) = &mut g.disk
-            && let Some(ticket) = disk.start_read(key)
-        {
-            drop(g);
-            let result = ticket.read(key);
-            let Ok(locked) = self.inner.lock() else {
-                return CacheLookup::Miss;
+        let known_vary = g.get_vary(&key.name);
+        let mut variant_name = known_vary
+            .as_deref()
+            .map(|v| key.variant_name(v))
+            .unwrap_or_else(|| key.name.clone());
+
+        if !key.sensitive && !g.entries.contains_key(&variant_name) && g.disk.is_some() {
+            let (tickets, exact_lookup) = {
+                let disk = g.disk.as_mut().unwrap();
+                if known_vary.is_some() {
+                    (
+                        disk.start_read_name(&variant_name).into_iter().collect::<Vec<_>>(),
+                        true,
+                    )
+                } else if key.range.is_some() || disk.slot_count(&key.slot_prefix) <= 1 {
+                    // Cold lookup (e.g. after browser restart) for byte ranges
+                    // (which share slot_prefix across distinct Range offsets) or
+                    // single-record slots: try common Vary shapes in O(1) first.
+                    let common_variants = [
+                        key.name.clone(),
+                        key.variant_name(&["accept-encoding".to_owned()]),
+                        key.variant_name(&["accept-encoding".to_owned(), "origin".to_owned()]),
+                        key.variant_name(&["origin".to_owned()]),
+                    ];
+                    let mut fast = Vec::new();
+                    for candidate in &common_variants {
+                        if let Some(t) = disk.start_read_name(candidate) {
+                            fast.push(t);
+                            break;
+                        }
+                    }
+                    if !fast.is_empty() {
+                        (fast, true)
+                    } else {
+                        (disk.slot_tickets(&key.slot_prefix, 8), false)
+                    }
+                } else {
+                    // Multiple variants exist for this slot on disk: inspect
+                    // newest-first so a newer Vary selection always wins.
+                    (disk.slot_tickets(&key.slot_prefix, 8), false)
+                }
             };
-            g = locked;
-            // A clear, eviction or replacement during I/O wins, even when
-            // the replacement happens to have the same size and timestamp.
-            if !g.entries.contains_key(&key.name)
-                && g.disk
-                    .as_ref()
-                    .is_some_and(|disk| disk.current(key, &ticket))
-            {
-                if let Some(entry) = result {
-                    g.remember(key, entry, key.sensitive);
-                } else if key.disk_name() == key.name {
-                    // A credentialed slot may contain another Cookie's
-                    // perfectly valid record. A miss must not delete it.
-                    g.discard(key);
+            if !tickets.is_empty() {
+                drop(g);
+                let mut matched = None;
+                let mut corrupt = None;
+                let mut vary_hint: Option<Vec<String>> = None;
+                for ticket in tickets {
+                    match ticket.read_outcome(key) {
+                        disk::ReadOutcome::Matched(decoded) => {
+                            matched = Some((ticket, decoded));
+                            break;
+                        }
+                        disk::ReadOutcome::VaryHint(fields) => {
+                            // Found the slot's newest valid Vary header shape: jump
+                            // directly in O(1) to this request's exact variant name.
+                            if !exact_lookup {
+                                vary_hint = Some(fields);
+                                break;
+                            }
+                        }
+                        disk::ReadOutcome::InvalidOrOtherKey => {
+                            if exact_lookup {
+                                corrupt = Some(ticket);
+                            }
+                        }
+                    }
+                }
+                if matched.is_none()
+                    && let Some(fields) = vary_hint
+                {
+                    let direct_name = key.variant_name(&fields);
+                    let direct_ticket = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|mut locked| locked.disk.as_mut()?.start_read_name(&direct_name));
+                    if let Some(ticket) = direct_ticket {
+                        match ticket.read_outcome(key) {
+                            disk::ReadOutcome::Matched(decoded) => {
+                                matched = Some((ticket, decoded));
+                            }
+                            disk::ReadOutcome::InvalidOrOtherKey => {
+                                corrupt = Some(ticket);
+                            }
+                            disk::ReadOutcome::VaryHint(_) => {}
+                        }
+                    }
+                }
+                let Ok(locked) = self.inner.lock() else {
+                    return CacheLookup::Miss;
+                };
+                g = locked;
+                let mut cleanup = Vec::new();
+                if let Some((ticket, decoded)) = matched {
+                    if let Some(disk) = &mut g.disk {
+                        disk.touch_name(&ticket.name);
+                    }
+                    if !g.entries.contains_key(&decoded.variant_name)
+                        && g.disk.as_ref().is_some_and(|disk| disk.current(&ticket))
+                    {
+                        variant_name = decoded.variant_name.clone();
+                        cleanup.extend(g.remember(
+                            &key.name,
+                            &key.slot_prefix,
+                            &decoded.variant_name,
+                            &decoded.vary_fields,
+                            decoded.entry,
+                            false,
+                        ));
+                    } else if g.entries.contains_key(&decoded.variant_name) {
+                        variant_name = decoded.variant_name;
+                    }
+                } else if let Some(ticket) = corrupt
+                    && !g.entries.contains_key(&ticket.name)
+                    && g.disk.as_ref().is_some_and(|disk| disk.current(&ticket))
+                    && let Some(path) = g.discard_variant(&ticket.name)
+                {
+                    cleanup.push(path);
+                }
+                if !cleanup.is_empty() {
+                    drop(g);
+                    self.remove_detached(cleanup);
+                    let Ok(locked) = self.inner.lock() else {
+                        return CacheLookup::Miss;
+                    };
+                    g = locked;
                 }
             }
         }
+
         g.seq += 1;
         let seq = g.seq;
-        if let Some(entry) = g.entries.get_mut(&key.name) {
+        if let Some(entry) = g.entries.get_mut(&variant_name) {
             entry.last_access_seq = seq;
             let if_range_ok = match &key.if_range {
                 None => true,
@@ -1110,110 +1328,157 @@ impl HttpCache {
         g.misses += 1;
         CacheLookup::Miss
     }
-    /// Changing a Cookie must always require a new request. Only a normal
-    /// same-origin static load may send a previously observed validator.
-    /// A different body is never returned without a matching 304, and an
-    /// anonymous request never inherits a credentialed validator.
-    fn validation_candidate(&self, key: &Key) -> Option<CacheEntry> {
-        if !key.sensitive {
-            return None;
-        }
-        let slot = key.validator_key.as_ref()?;
-        let eligible = |e: &CacheEntry| {
-            let now = now_epoch_secs();
-            e.url == key.url
-                && e.stored_epoch <= now
-                && now < e.expires_epoch
-                && key.may_validate_asset(e.status, &e.headers, &directives(&e.headers))
-        };
-        {
-            let g = self.inner.lock().ok()?;
-            if let Some(source) = g.validators.get(slot)
-                && source.name != key.name
-                && let Some(entry) = g.entries.get(&source.name)
-                && eligible(entry)
-            {
-                return Some(entry.clone());
-            }
-            g.disk.as_ref()?;
-        }
-        // After a restart there is no RAM index. A credentialed slot must
-        // prove its cookie-independent identity inside the checksum. An
-        // anonymous file must match the complete no-Cookie digest instead.
-        // This path never publishes a local hit, even in offline mode.
-        let mut anonymous = key.clone();
-        anonymous.name = key.anonymous_name.clone()?;
-        anonymous.sensitive = false;
-        for source in [key, &anonymous] {
-            let ticket = self.inner.lock().ok()?.disk.as_mut()?.start_read(source);
-            let Some(ticket) = ticket else { continue };
-            let result = if source.sensitive {
-                ticket.read_variant(source)
-            } else {
-                ticket.read(source)
-            };
-            if let Some(entry) = result
-                && eligible(&entry)
-                && self
-                    .inner
-                    .lock()
-                    .ok()?
-                    .disk
-                    .as_ref()?
-                    .current(source, &ticket)
-            {
-                return Some(entry);
-            }
-        }
-        None
-    }
 
     pub fn store(&self, url: &str, resp: &HttpResponse) {
         let _ = self.save(&Key::new(url, "", &[]), resp);
     }
+
     fn save(&self, key: &Key, resp: &HttpResponse) -> bool {
         let cc = directives(&resp.headers);
         if cc.no_store {
             self.invalidate_key(key);
             return false;
         }
-        let (key, other) = match &key.by_referer {
-            Some(exact) if varies(&resp.headers, "referer") => (exact.as_ref(), Some(key)),
-            Some(exact) => (key, Some(exact.as_ref())),
-            None => (key, None),
-        };
+        let vary_fields = key.effective_vary(&resp.headers, &cc);
+        let variant_name = key.variant_name(&vary_fields);
         let entry = CacheEntry::from_response(key, resp, &cc);
-        let asset = key.validator_key.is_some()
-            && key.cacheable_asset(resp, &cc)
-            && !varies(&resp.headers, "referer");
         let durable = key.durable(resp, &cc) && self.inner.lock().is_ok_and(|g| g.disk.is_some());
         let record = entry
             .as_ref()
             .filter(|_| durable)
-            .and_then(|e| disk::encode(key, e));
-        let Ok(mut g) = self.inner.lock() else {
-            return false;
-        };
-        if g.removals.removed(key.created, |s| {
-            in_scope(&key.name, scope_hash(s).as_deref())
-        }) {
-            return false;
-        }
-        if let Some(other) = other {
-            g.discard(other);
-        }
+            .and_then(|e| disk::encode(key, &variant_name, &vary_fields, e));
+
         let stored = entry.is_some();
-        if let Some(e) = entry {
-            g.remember(key, e, asset);
-        } else {
-            g.forget(&key.name);
-        }
-        if let Some(disk) = &mut g.disk {
-            if let Some(record) = record {
-                disk.write(key, &record);
-            } else {
-                disk.forget(key.disk_name());
+        let (write_plan, mut stale_paths) = {
+            let Ok(mut g) = self.inner.lock() else {
+                return false;
+            };
+            if g.removals.removed(key.created, |s| {
+                in_scope(&key.name, scope_hash(s).as_deref())
+            }) {
+                return false;
             }
+            let mut stale = if let Some(e) = entry {
+                g.remember(
+                    &key.name,
+                    &key.slot_prefix,
+                    &variant_name,
+                    &vary_fields,
+                    e,
+                    true,
+                )
+            } else {
+                // Replacement is uncacheable (e.g. `Vary: *`, non-cacheable status,
+                // or `Set-Cookie`): discard the previously selected variant for this
+                // request so a superseded representation cannot continue serving hits.
+                let mut paths = Vec::new();
+                let prev_variant = g
+                    .vary_map
+                    .get(&key.name)
+                    .map(|v| key.variant_name(&v.fields))
+                    .unwrap_or_else(|| key.name.clone());
+                if let Some(p) = g.discard_variant(&prev_variant) {
+                    paths.push(p);
+                }
+                if variant_name != prev_variant
+                    && let Some(p) = g.discard_variant(&variant_name)
+                {
+                    paths.push(p);
+                }
+                if !key.slot_prefix.starts_with('r') && varies(&resp.headers, "*") {
+                    let old_ram = g
+                        .entries
+                        .keys()
+                        .filter(|k| k.starts_with(&key.slot_prefix))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    for old in old_ram {
+                        g.forget(&old);
+                    }
+                    g.vary_map.remove(&key.name);
+                    if let Some(disk) = &mut g.disk {
+                        paths.extend(disk.forget_slot_except(&key.slot_prefix, ""));
+                    }
+                } else if !g.entries.keys().any(|k| k.starts_with(&key.slot_prefix))
+                    && g.disk
+                        .as_ref()
+                        .is_none_or(|d| d.slot_count(&key.slot_prefix) == 0)
+                {
+                    g.vary_map.remove(&key.name);
+                }
+                paths
+            };
+            if let Some(disk) = &mut g.disk {
+                if let Some(rec) = record {
+                    let ticket = disk.begin_write(&variant_name);
+                    (Some((ticket, rec)), stale)
+                } else {
+                    if let Some(p) = disk.forget_detached(&variant_name) {
+                        stale.push(p);
+                    }
+                    (None, stale)
+                }
+            } else {
+                (None, stale)
+            }
+        };
+
+        // Release `self.inner` Mutex BEFORE all synchronous disk I/O!
+        self.remove_detached(std::mem::take(&mut stale_paths));
+        if let Some((ticket, rec)) = write_plan {
+            let record_len = rec.len();
+            let tmp = match ticket.write_temp(&rec) {
+                Ok(tmp) => tmp,
+                Err(_) => {
+                    let cleanup = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| {
+                            g.disk
+                                .as_mut()
+                                .map(|d| d.finish_write(ticket, record_len, false, false))
+                        })
+                        .unwrap_or_default();
+                    self.remove_detached(cleanup);
+                    return stored;
+                }
+            };
+            // Serialize validation + atomic rename + commit per variant stripe
+            // so a paused older writer can never overwrite a newer publication,
+            // while keeping `self.inner` completely unlocked during `fs::rename`.
+            let _stripe_guard = self.publish[publish_stripe(&ticket.name)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_valid = self.inner.lock().is_ok_and(|g| {
+                !g.removals.removed(key.created, |s| {
+                    in_scope(&key.name, scope_hash(s).as_deref())
+                }) && g.disk.as_ref().is_some_and(|d| d.is_write_current(&ticket))
+            });
+            if !still_valid {
+                drop(_stripe_guard);
+                let _ = std::fs::remove_file(&tmp);
+                return stored;
+            }
+            let rename_ok = std::fs::rename(&tmp, &ticket.path).is_ok();
+            if !rename_ok {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            let cleanup = self
+                .inner
+                .lock()
+                .ok()
+                .and_then(|mut g| {
+                    let removed = g.removals.removed(key.created, |s| {
+                        in_scope(&key.name, scope_hash(s).as_deref())
+                    });
+                    g.disk
+                        .as_mut()
+                        .map(|d| d.finish_write(ticket, record_len, rename_ok, removed))
+                })
+                .unwrap_or_default();
+            drop(_stripe_guard);
+            self.remove_detached(cleanup);
         }
         stored
     }
@@ -1414,9 +1679,8 @@ impl HttpClient {
             && !key.controls
             && key.if_range.is_none()
         {
-            let exact = key.by_referer.as_deref().unwrap_or(&key);
             self.cache.loading.enter(
-                &exact.name,
+                &key.name,
                 self.read_timeout.min(Duration::from_secs(1)),
                 || self.request_cancelled(req),
             )
@@ -1455,7 +1719,6 @@ impl HttpClient {
             return Ok(resp);
         }
         let mut candidate = None;
-        let mut changed_cookie = false;
         if !req.bypass_cache && mode != CacheMode::Reload {
             match self.cache.find_constrained(
                 &key,
@@ -1504,69 +1767,14 @@ impl HttpClient {
                         self.cache.record_miss();
                     }
                 }
-                CacheLookup::Miss => {
-                    if mode == CacheMode::Default
-                        && !key.controls
-                        && let Some(entry) = self.cache.validation_candidate(&key)
-                    {
-                        if let Some(tag) = entry.etag.as_deref().filter(|s| ranges::strong_etag(s))
-                        {
-                            headers.push(("If-None-Match".into(), tag.to_owned()));
-                        } else if let Some(date) = entry.last_modified.as_deref()
-                            && parse_http_date_epoch(date).is_some()
-                        {
-                            headers.push(("If-Modified-Since".into(), date.to_owned()));
-                        }
-                        changed_cookie = true;
-                        candidate = Some(entry);
-                    }
-                }
+                CacheLookup::Miss => {}
             }
         }
         if only {
             return Err(miss());
         }
         actual.prepared = Some(headers);
-        let mut resp = self.send_uncached(&actual, start)?;
-        if resp.status == 304 && changed_cookie {
-            let cc = directives(&resp.headers);
-            let conflicts = candidate.as_ref().is_none_or(|entry| {
-                let conflict = |name: &str| {
-                    let mut new = values(&resp.headers, name);
-                    new.next().is_some_and(|v| {
-                        new.next().is_some() || values(&entry.headers, name).next() != Some(v)
-                    })
-                };
-                conflict("etag")
-                    || conflict("last-modified")
-                    || conflict("content-type")
-                    || conflict("content-encoding")
-            });
-            if cc.no_store
-                || cc.private
-                || varies(&resp.headers, "cookie")
-                || varies(&resp.headers, "*")
-                || varies(&resp.headers, "authorization")
-                || varies(&resp.headers, "referer")
-                || varies_on_controls(&resp.headers)
-                || varies_on_validators(&resp.headers)
-                || conflicts
-                || resp.header("clear-site-data").is_some()
-                || resp.header("content-disposition").is_some()
-                || resp.header("content-range").is_some()
-                || resp.header("set-cookie2").is_some()
-            {
-                // The server changed its selection or privacy policy. Ask
-                // for a complete body before replacing any stored variant.
-                if resp.header("set-cookie").is_some() {
-                    self.cache.invalidate_key(&key);
-                    return self.send_uncached(req, start);
-                }
-                actual.prepared = Some(fields);
-                candidate = None;
-                resp = self.send_uncached(&actual, start)?;
-            }
-        }
+        let resp = self.send_uncached(&actual, start)?;
         if resp.status == 304
             && let Some(entry) = candidate
         {
