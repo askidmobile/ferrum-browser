@@ -2084,7 +2084,12 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 rt.force_async_scripts.insert(node);
             }
         }
-        if rt.doc.nodes[cloned.0].owner_doc==rt.doc.root(){crate::components::upgrade_tree(rt,cloned);}
+        let owner = rt.doc.nodes[cloned.0].owner_doc;
+        if owner == rt.doc.root() {
+            rt.with_realm(0, |rt| crate::components::upgrade_tree(rt, cloned));
+        } else if let Some(realm) = rt.realms.active_realm_for_doc(owner) {
+            rt.with_realm(realm, |rt| crate::components::upgrade_tree(rt, cloned));
+        }
         Ok(wrap_dom_node(rt, cloned))
     });
     rt.set_native_method(dp, "isSameNode", |rt, this, args| {

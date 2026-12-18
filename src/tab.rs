@@ -2483,7 +2483,11 @@ impl Tab {
                 };
                 let canvas_changed = std::mem::take(&mut js.canvas_dirty);
                 let dirty_media = js.take_dirty_media_nodes();
+                let all_main_media = dirty_media
+                    .iter()
+                    .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()));
                 if !dirty_media.is_empty()
+                    && all_main_media
                     && !was_dirty
                     && !canvas_changed
                     && !js.dom_mutated
@@ -3156,7 +3160,11 @@ impl Tab {
             let overlay_video_only = !dirty_media.is_empty()
                 && self.promoted_video_node.is_some()
                 && dirty_media.iter().all(|&n| Some(n) == self.promoted_video_node);
+            let all_main_media = dirty_media
+                .iter()
+                .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()));
             if !dirty_media.is_empty()
+                && all_main_media
                 && !was_dirty
                 && !canvas_changed
                 && !anim_changed
@@ -3368,6 +3376,9 @@ impl Tab {
             let fs_changed = js.doc.fullscreen.len() != old_fs_len;
             let dom_changed = js.doc.dirty_generation != before_dirty_gen;
             allow_scroll_overlay_only = !was_non_video_dirty
+                && scroll_dirty_media
+                    .iter()
+                    .all(|&n| js.doc.nodes.get(n.0).is_some_and(|node| node.owner_doc == js.doc.root()))
                 && !image_anim_changed
                 && !js.dom_mutated
                 && !js.focus_changed

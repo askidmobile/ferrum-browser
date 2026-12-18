@@ -20,6 +20,22 @@ impl JsRuntime {
             let ev = events::create(self, "visibilitychange", true);
             self.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
             events::dispatch_dom(self, Some(self.doc.root()), ev);
+            let child_realms = self.realms.active_child_realms();
+            for realm in child_realms {
+                let Some(doc_root) = self
+                    .realms
+                    .meta(realm)
+                    .filter(|m| m.active)
+                    .map(|m| m.document_root)
+                else {
+                    continue;
+                };
+                self.with_realm(realm, |rt| {
+                    let ev = events::create(rt, "visibilitychange", true);
+                    rt.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
+                    events::dispatch_dom(rt, Some(doc_root), ev);
+                });
+            }
         }
         if old_focus != self.page_focused {
             let name = if self.page_focused { "focus" } else { "blur" };

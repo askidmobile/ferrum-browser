@@ -88,10 +88,14 @@ fn union(a: Rect, b: Rect) -> Rect {
 
 fn rects(rt: &mut JsRuntime, index: usize) -> Vec<Rect> {
     let r = rt.ranges[index].clone();
-    if rt.doc.nodes[r.start_container.0].owner_doc != rt.doc.root() {
+    let owner = rt.doc.nodes[r.start_container.0].owner_doc;
+    if owner != rt.doc.root() {
+        if let Some(realm) = rt.realms.active_realm_for_doc(owner) {
+            return measure_in_realm(rt, &r, realm);
+        }
         return crate::frames::live::range(rt, &r, measure).unwrap_or_default();
     }
-    measure(rt, &r)
+    measure_in_realm(rt, &r, 0)
 }
 
 // Translate a DOM boundary into the first node to visit, or the first node
@@ -119,26 +123,89 @@ fn boundary(
 }
 
 fn measure(rt: &mut JsRuntime, r: &RangeState) -> Vec<Rect> {
+    measure_in_realm(rt, r, 0)
+}
+
+fn measure_in_realm(rt: &mut JsRuntime, r: &RangeState, realm: u16) -> Vec<Rect> {
     let start = r.start_container;
     let end = r.end_container;
-    if rt.doc.composed_root(start) != rt.doc.root()
+    let doc_root = if realm == 0 {
+        rt.doc.root()
+    } else {
+        let Some(root) = rt
+            .realms
+            .meta(realm)
+            .filter(|m| m.active)
+            .map(|m| m.document_root)
+        else {
+            return Vec::new();
+        };
+        root
+    };
+    if rt.doc.composed_root(start) != doc_root
         || rt.doc.tree_root(start) != rt.doc.tree_root(end)
     {
         return Vec::new();
     }
-    rt.flush_element_layout(start);
-    let Some(layout) = rt.view.layout.as_ref() else {
-        return Vec::new();
+    if realm == 0 {
+        rt.flush_element_layout(start);
+    } else {
+        rt.flush_child_realm_layout(realm);
+    }
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    let (layout, live_to_mirror, mirror_to_live, child_off_x, child_off_y) = if realm == 0 {
+        let Some(layout) = rt.view.layout.clone() else {
+            return Vec::new();
+        };
+        (layout, None, None, HashMap::new(), HashMap::new())
+    } else {
+        let Some((tree, l2m, m2l, _, _, _)) = rt.realms.hit_test_layout_for(realm) else {
+            return Vec::new();
+        };
+        let mut off_x = HashMap::new();
+        let mut off_y = HashMap::new();
+        for (&live, &v) in &rt.view.offsets_x {
+            if let Some(&mirror) = l2m.get(&live) {
+                off_x.insert(mirror, v);
+            }
+        }
+        for (&live, &v) in &rt.view.offsets {
+            if let Some(&mirror) = l2m.get(&live) {
+                off_y.insert(mirror, v);
+            }
+        }
+        (
+            std::rc::Rc::clone(tree),
+            Some(l2m.clone()),
+            Some(m2l.clone()),
+            off_x,
+            off_y,
+        )
     };
     // Text editors frequently ask about a single character or caret.
     // Keep that path free of per-document maps and subtree scans.
     if start == end
         && let NodeKind::Text(text) = &rt.doc.nodes[start.0].kind
     {
+        let match_node = match live_to_mirror.as_ref() {
+            Some(map) => match map.get(&start) {
+                Some(&m) => m,
+                None => return Vec::new(),
+            },
+            None => start,
+        };
         let mut span = TextSpan::new(text, r.start_offset, r.end_offset);
         let mut out = Vec::new();
-        for (_, rect) in layout.selected_text_rects(rt.scroll_pos, &rt.view.scroll_axes(), |run| {
-            if run.text_node != start {
+        let axes = if realm == 0 {
+            rt.view.scroll_axes()
+        } else {
+            ferrum_layout::ScrollAxes {
+                x: &child_off_x,
+                y: &child_off_y,
+            }
+        };
+        for (_, rect) in layout.selected_text_rects(scroll, &axes, |run| {
+            if run.text_node != match_node {
                 return None;
             }
             span.fragment(run, &mut rt.fonts)
@@ -170,8 +237,15 @@ fn measure(rt: &mut JsRuntime, r: &RangeState) -> Vec<Rect> {
                 } else {
                     usize::MAX
                 };
-                text.insert(node, TextSpan::new(s, lo, hi));
-                order.push(node);
+                if let Some(map) = live_to_mirror.as_ref() {
+                    if let Some(&mirror_node) = map.get(&node) {
+                        text.insert(mirror_node, TextSpan::new(s, lo, hi));
+                        order.push(node);
+                    }
+                } else {
+                    text.insert(node, TextSpan::new(s, lo, hi));
+                    order.push(node);
+                }
             }
             NodeKind::Element(_)
                 if !partial.contains(&node)
@@ -196,10 +270,25 @@ fn measure(rt: &mut JsRuntime, r: &RangeState) -> Vec<Rect> {
         cursor = next_node_in_tree_order(&rt.doc, root, node);
     }
     if !text.is_empty() {
-        for (node, rect) in layout.selected_text_rects(rt.scroll_pos, &rt.view.scroll_axes(), |run| {
+        let axes = if realm == 0 {
+            rt.view.scroll_axes()
+        } else {
+            ferrum_layout::ScrollAxes {
+                x: &child_off_x,
+                y: &child_off_y,
+            }
+        };
+        for (node, rect) in layout.selected_text_rects(scroll, &axes, |run| {
             text.get_mut(&run.text_node)?.fragment(run, &mut rt.fonts)
         }) {
-            append(by_node.entry(node).or_default(), rect);
+            let live_node = match mirror_to_live.as_ref() {
+                Some(map) => match map.get(&node) {
+                    Some(&l) => l,
+                    None => continue,
+                },
+                None => node,
+            };
+            append(by_node.entry(live_node).or_default(), rect);
         }
     }
     let mut out = Vec::new();

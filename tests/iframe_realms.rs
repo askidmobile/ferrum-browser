@@ -5626,3 +5626,268 @@ fn srcdoc_with_nested_blank_and_sibling_srcdoc_completes_load_lifecycle() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn child_range_get_client_rects_and_bounding_rect_measure_child_layout() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:180px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <style>
+                  body { margin: 0; height: 600px; font-size: 16px; }
+                  #box { width: 100px; height: 40px; }
+                  #shifted { width: 50px; height: 20px; transform: translateX(60px); }
+                  #para { margin: 0; }
+                </style>
+                <body>
+                  <div id="box"></div>
+                  <div id="shifted"></div>
+                  <p id="para">Hello World</p>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const d = f.contentDocument;
+                const w = f.contentWindow;
+                const r1 = d.createRange();
+                r1.selectNode(d.getElementById('box'));
+                const list1 = r1.getClientRects();
+                const b1 = r1.getBoundingClientRect();
+
+                const r2 = d.createRange();
+                r2.selectNode(d.getElementById('shifted'));
+                const b2 = r2.getBoundingClientRect();
+
+                const textNode = d.getElementById('para').firstChild;
+                const rPart = d.createRange();
+                rPart.setStart(textNode, 0);
+                rPart.setEnd(textNode, 5);
+                const partRect = rPart.getBoundingClientRect();
+
+                const rFull = d.createRange();
+                rFull.setStart(textNode, 0);
+                rFull.setEnd(textNode, 11);
+                const fullRect = rFull.getBoundingClientRect();
+
+                const topBefore = b1.top;
+                w.scrollTo(0, 50);
+                const topAfter = r1.getBoundingClientRect().top;
+
+                return [
+                    list1 instanceof w.DOMRectList,
+                    b1 instanceof w.DOMRect,
+                    list1.length > 0,
+                    Math.round(b1.width),
+                    Math.round(b1.height),
+                    Math.round(b2.left),
+                    rPart.getClientRects().length > 0,
+                    partRect.width > 0 && partRect.height > 0,
+                    partRect.width < fullRect.width,
+                    Math.round(topBefore - topAfter),
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|true|100|40|60|true|true|true|50",
+        "ranges inside in-heap child documents must measure element, transformed, scrolled, and text-slice geometry through the child layout tree"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn tab_visibility_changes_deliver_visibilitychange_to_active_child_documents() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body>
+            <iframe id="f"></iframe>
+            <script>
+              window.__pLog = [];
+              document.addEventListener('visibilitychange', () => {
+                window.__pLog.push(document.visibilityState + ':' + document.hidden);
+              });
+              document.getElementById('f').srcdoc = `<!doctype html><body>
+                <iframe id="nested" srcdoc="<script>
+                  window.__nLog = [];
+                  document.addEventListener('visibilitychange', (e) => {
+                    window.__nLog.push(document.visibilityState + ':' + document.hidden + ':' + (e instanceof window.Event));
+                  });
+                <` + `/script>"></iframe>
+                <script>
+                  window.__cLog = [];
+                  document.addEventListener('visibilitychange', (e) => {
+                    window.__cLog.push(document.visibilityState + ':' + document.hidden + ':' + (e instanceof window.Event));
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    page.app
+        .handle_event(WindowEvent::VisibilityChanged(false), &mut page.win);
+    page.tick();
+    page.app
+        .handle_event(WindowEvent::VisibilityChanged(true), &mut page.win);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = document.getElementById('f').contentWindow;
+                const nw = cw.document.getElementById('nested').contentWindow;
+                return [
+                    window.__pLog.join(','),
+                    cw.__cLog.join(','),
+                    nw.__nLog.join(','),
+                ].join('|');
+            })()
+            "#
+        ),
+        "hidden:true,visible:false|hidden:true:true,visible:false:true|hidden:true:true,visible:false:true",
+        "tab hide/restore transitions must dispatch visibilitychange to active live child and nested child documents in their owning realms"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_autoplay_muted_audio_discovers_source_and_starts_playback_in_child_realm() {
+    let mut wav = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
+    wav.resize(32044, 0);
+    let wav_b64 = ferrum_net::base64::encode(&wav);
+
+    let (base, root_srv) = server(2, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = format!(
+            r##"<!doctype html><body>
+            <iframe id="f"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body>
+                <audio id="a" autoplay muted src="data:audio/wav;base64,{wav_b64}"></audio>
+                <script>
+                  window.__events = [];
+                  window.__realmOk = true;
+                  const a = document.getElementById('a');
+                  for (const ty of ['loadstart', 'play', 'loadedmetadata', 'playing']) {{
+                    a.addEventListener(ty, (e) => {{
+                      window.__events.push(ty);
+                      if (!(e instanceof window.Event)) window.__realmOk = false;
+                    }});
+                  }}
+                <\/script>
+              </body>`;
+            </script></body>"##
+        );
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", &html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while page.eval(
+        "(() => { const a = document.getElementById('f').contentDocument.getElementById('a'); return a && !a.paused && a.currentSrc.startsWith('data:audio/wav') && a.readyState >= 1; })()",
+    ) != "true"
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const w = document.getElementById('f').contentWindow;
+                const a = w.document.getElementById('a');
+                const started = !a.paused && a.currentSrc.startsWith('data:audio/wav') && a.readyState >= 1;
+                const hadLoadAndPlay = w.__events.includes('loadstart') && w.__events.includes('play');
+                const realmOk = w.__realmOk;
+                window.__savedAudio = a;
+                document.getElementById('f').remove();
+                return [started, hadLoadAndPlay, realmOk].join('|');
+            })()
+            "#
+        ),
+        "true|true|true",
+        "autoplay muted media inside an in-heap child iframe must discover its source, start playback, and dispatch events in the child realm"
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("window.__savedAudio.paused"),
+        "true",
+        "removing the hosting iframe must detach and pause child media playback"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_custom_element_clone_node_upgrades_with_child_registry() {
+    let mut rt = runtime("<!doctype html><body><iframe id='f'></iframe></body>");
+    rt.eval_script(
+        r#"
+        const f = document.getElementById('f');
+        f.srcdoc = `<!doctype html><body>
+          <child-widget id="orig"></child-widget>
+          <div id="wrap"><child-widget></child-widget></div>
+          <script>
+            class ChildWidget extends HTMLElement {
+              constructor() {
+                super();
+                this.upgraded = 'yes';
+              }
+            }
+            window.ChildWidget = ChildWidget;
+            customElements.define('child-widget', ChildWidget);
+          <\/script>
+        </body>`;
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const w = f.contentWindow;
+                const d = f.contentDocument;
+                const orig = d.getElementById('orig');
+                const shallow = orig.cloneNode(false);
+                const deep = orig.cloneNode(true);
+                const wrapClone = d.getElementById('wrap').cloneNode(true);
+                const inner = wrapClone.firstElementChild;
+                const crossClone = Node.prototype.cloneNode.call(orig, true);
+                return [
+                    orig instanceof w.ChildWidget && orig.upgraded === 'yes',
+                    shallow instanceof w.ChildWidget && shallow.upgraded === 'yes',
+                    deep instanceof w.ChildWidget && deep.upgraded === 'yes',
+                    inner instanceof w.ChildWidget && inner.upgraded === 'yes',
+                    crossClone instanceof w.ChildWidget && crossClone.upgraded === 'yes',
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|true|true|true",
+        "cloneNode on child custom elements and their ancestors must synchronously upgrade clones using the child realm's CustomElementRegistry"
+    );
+}
