@@ -47,6 +47,19 @@ pub struct View {
     pending_target: Option<(NodeId, Alignment)>,
 }
 impl View {
+    pub fn is_valid(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub fn sync_paint_styles(
+        &mut self,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        generation: u64,
+    ) {
+        self.styles = styles;
+        self.generation = Some(generation);
+    }
+
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
         ferrum_layout::ScrollAxes { x: &self.offsets_x, y: &self.offsets }
     }

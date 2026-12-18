@@ -471,6 +471,70 @@ mod tests {
     }
 
     #[test]
+    fn paint_only_css_animation_skips_view_invalidation_and_observer_reflow() {
+        let mut rt = JsRuntime::new(
+            parse_html(r#"<style>
+                @keyframes shimmer {
+                    from { background-position: 200% 0; opacity: 0.4; transform: translateX(0px); }
+                    to { background-position: -200% 0; opacity: 1; transform: translateX(10px); }
+                }
+                @keyframes grow {
+                    from { width: 40px; }
+                    to { width: 120px; }
+                }
+                #shimmer {
+                    width: 100px;
+                    height: 20px;
+                    background: linear-gradient(90deg, #eee, #ddd, #eee);
+                    background-size: 200% 100%;
+                    animation: shimmer 1s linear infinite;
+                }
+                #grow { width: 40px; height: 20px; }
+                #grow.active { animation: grow 1s linear infinite; }
+            </style><div id="shimmer"></div><div id="grow"></div>"#),
+            Url::parse("https://layout.example/").unwrap(),
+            HttpClient::new(),
+        );
+        rt.eval_script(
+            "window.__io = new IntersectionObserver(function() {}); \
+             window.__io.observe(document.getElementById('shimmer'));",
+        )
+        .unwrap();
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        // Let initial observer notification run once so `dirty` is cleared.
+        rt.tick_timers_and_raf();
+        rt.acknowledge_animation();
+        let layout_before = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+
+        // Subsequent paint-only shimmer tick must mark animation dirty for repaint
+        // WITHOUT invalidating `rt.view` or triggering `flush_for_observers()`.
+        rt.tick_timers_and_raf();
+        assert!(rt.animation_changed());
+        assert!(!rt.pending_layout());
+        assert_eq!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_before,
+            "paint-only CSS animation must not trigger observer full layout"
+        );
+
+        // A layout-affecting animation (`width`) MUST invalidate `rt.view` and
+        // rebuild layout during observer flush.
+        let grow = rt.doc.get_element_by_id("grow").unwrap();
+        rt.doc.set_attribute(grow, "class", "active");
+        rt.flush_for_observers();
+        rt.acknowledge_animation();
+        let layout_before_grow = Rc::as_ptr(rt.view.layout.as_ref().unwrap());
+        rt.tick_timers_and_raf();
+        assert!(rt.animation_changed());
+        assert_ne!(
+            Rc::as_ptr(rt.view.layout.as_ref().unwrap()),
+            layout_before_grow,
+            "layout-affecting width animation must invalidate layout"
+        );
+    }
+
+    #[test]
     fn clipped_text_measurements_and_trailing_offsets_follow_content_edits() {
         let mut rt = JsRuntime::new(
             parse_html(r#"<style>

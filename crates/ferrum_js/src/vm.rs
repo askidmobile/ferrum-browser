@@ -2097,6 +2097,7 @@ impl JsRuntime {
                     }
                 }};
             }
+            dispatch!(crate::requests::drain(self));
             dispatch!(crate::media_query::tick(self));
             if self.has_playing_media() {
                 dispatch!(crate::media::tick(self));
