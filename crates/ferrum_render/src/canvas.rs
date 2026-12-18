@@ -100,13 +100,192 @@ impl RoundedClip {
     }
 }
 
+/// A geometric clip shape in device pixels (rounded box, circle, or polygon).
+/// Shared by both the compositor and hit testing so painted pixels and pointer
+/// hit regions agree for `overflow: hidden` curves and CSS `clip-path` shapes.
+#[derive(Clone, Debug)]
+pub enum ClipShape {
+    Rounded(RoundedClip),
+    Circle { cx: f32, cy: f32, r: f32 },
+    Polygon { evenodd: bool, points: Vec<(f32, f32)> },
+}
+
+fn point_in_polygon_nonzero(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut winding = 0i32;
+    let n = points.len();
+    for i in 0..n {
+        let (x1, y1) = points[i];
+        let (x2, y2) = points[(i + 1) % n];
+        if y1 <= y {
+            if y2 > y && (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1) > 0.0 {
+                winding += 1;
+            }
+        } else if y2 <= y && (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1) < 0.0 {
+            winding -= 1;
+        }
+    }
+    winding != 0
+}
+
+fn point_in_polygon_evenodd(points: &[(f32, f32)], x: f32, y: f32) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let n = points.len();
+    for i in 0..n {
+        let (x1, y1) = points[i];
+        let (x2, y2) = points[(i + 1) % n];
+        if (y1 > y) != (y2 > y) {
+            let ix = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+            if x < ix {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn point_in_polygon(points: &[(f32, f32)], x: f32, y: f32, evenodd: bool) -> bool {
+    if evenodd {
+        point_in_polygon_evenodd(points, x, y)
+    } else {
+        point_in_polygon_nonzero(points, x, y)
+    }
+}
+
+fn polygon_coverage(points: &[(f32, f32)], x: f32, y: f32, evenodd: bool) -> f32 {
+    if points.len() < 3 {
+        return 0.0;
+    }
+    let inside = point_in_polygon(points, x, y, evenodd);
+    let mut min_dist_sq = f32::INFINITY;
+    let n = points.len();
+    for i in 0..n {
+        let (ax, ay) = points[i];
+        let (bx, by) = points[(i + 1) % n];
+        let (abx, aby) = (bx - ax, by - ay);
+        let len_sq = abx * abx + aby * aby;
+        let t = if len_sq > 1e-12 {
+            (((x - ax) * abx + (y - ay) * aby) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (px, py) = (ax + abx * t, ay + aby * t);
+        let d_sq = (x - px) * (x - px) + (y - py) * (y - py);
+        if d_sq < min_dist_sq {
+            min_dist_sq = d_sq;
+        }
+    }
+    let dist = min_dist_sq.sqrt();
+    let signed = if inside { -dist } else { dist };
+    (0.5 - signed).clamp(0.0, 1.0)
+}
+
+impl ClipShape {
+    pub fn mapped(&self, vp_x: f32, vp_y: f32, scale: f32) -> Self {
+        match self {
+            Self::Rounded(rc) => Self::Rounded(RoundedClip {
+                center: (vp_x + rc.center.0 * scale, vp_y + rc.center.1 * scale),
+                half: (rc.half.0 * scale, rc.half.1 * scale),
+                radii: rc.radii.map(|v| v * scale),
+                max_radius: rc.max_radius * scale,
+            }),
+            Self::Circle { cx, cy, r } => Self::Circle {
+                cx: vp_x + cx * scale,
+                cy: vp_y + cy * scale,
+                r: r * scale,
+            },
+            Self::Polygon { evenodd, points } => Self::Polygon {
+                evenodd: *evenodd,
+                points: points
+                    .iter()
+                    .map(|&(x, y)| (vp_x + x * scale, vp_y + y * scale))
+                    .collect(),
+            },
+        }
+    }
+
+    #[inline]
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        match self {
+            Self::Rounded(rc) => rc.contains(x, y),
+            Self::Circle { cx, cy, r } => {
+                if *r <= 0.0 {
+                    return false;
+                }
+                let (dx, dy) = (x - cx, y - cy);
+                dx * dx + dy * dy <= r * r
+            }
+            Self::Polygon { evenodd, points } => point_in_polygon(points, x, y, *evenodd),
+        }
+    }
+
+    #[inline]
+    pub fn coverage(&self, x: f32, y: f32) -> f32 {
+        match self {
+            Self::Rounded(rc) => rc.coverage(x, y),
+            Self::Circle { cx, cy, r } => {
+                if *r <= 0.0 {
+                    return 0.0;
+                }
+                (0.5 - ((x - cx).hypot(y - cy) - r)).clamp(0.0, 1.0)
+            }
+            Self::Polygon { evenodd, points } => polygon_coverage(points, x, y, *evenodd),
+        }
+    }
+
+    #[inline]
+    pub fn full_row(&self, x0: f32, x1: f32, y: f32) -> bool {
+        match self {
+            Self::Rounded(_) | Self::Circle { .. } => {
+                self.coverage(x0, y) == 1.0 && self.coverage(x1, y) == 1.0
+            }
+            // Polygons may be concave, so endpoint coverage does not guarantee interior coverage.
+            Self::Polygon { .. } => false,
+        }
+    }
+
+    #[inline]
+    fn interior_row_span(&self, py_f: f32, b: i32, e: i32) -> (i32, i32) {
+        match self {
+            Self::Rounded(clip) => interior_span(
+                clip.center.0,
+                clip.half.0,
+                clip.half.1,
+                py_f - clip.center.1,
+                clip.max_radius,
+                b,
+                e,
+            ),
+            Self::Circle { cx, cy, r } => {
+                let r_in = r - 0.5;
+                let dy = (py_f - cy).abs();
+                if r_in <= 0.0 || dy >= r_in {
+                    return (b, b);
+                }
+                let half_w = (r_in * r_in - dy * dy).sqrt();
+                let left = (cx - half_w + 0.5).ceil() as i32;
+                let right = (cx + half_w - 0.5).floor() as i32;
+                let nb = b.max(left);
+                let ne = e.min(right);
+                if nb < ne { (nb, ne) } else { (b, b) }
+            }
+            Self::Polygon { .. } => (b, b),
+        }
+    }
+}
+
 pub struct Painter {
     pub width: u32,
     pub height: u32,
     /// Top-down premultiplied 32-bit `0xAARRGGBB` (Win32 BGRA in little-endian memory).
     pub pixels: Vec<u32>,
     clip_stack: Vec<ClipRect>,
-    curves: Vec<(usize, RoundedClip)>,
+    curves: Vec<(usize, ClipShape)>,
     curve_base: usize,
     saved_bases: Vec<(usize, usize)>,
     sample_buf: Vec<ferrum_platform::pixels::Sample>,
@@ -191,7 +370,21 @@ impl Painter {
     pub fn push_rounded_clip(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4]) {
         self.push_clip(x, y, w, h);
         if radii.iter().any(|&r| r > 0.25) && !self.current_clip().is_empty() {
-            self.curves.push((self.clip_stack.len(), RoundedClip::new(x, y, w, h, radii)));
+            self.curves.push((
+                self.clip_stack.len(),
+                ClipShape::Rounded(RoundedClip::new(x, y, w, h, radii)),
+            ));
+        }
+    }
+
+    pub fn push_clip_shape(&mut self, x: f32, y: f32, w: f32, h: f32, shape: ClipShape) {
+        self.push_clip(x, y, w, h);
+        let needs_curve = match &shape {
+            ClipShape::Rounded(rc) => rc.max_radius > 0.25,
+            ClipShape::Circle { .. } | ClipShape::Polygon { .. } => true,
+        };
+        if needs_curve && !self.current_clip().is_empty() {
+            self.curves.push((self.clip_stack.len(), shape));
         }
     }
 
@@ -437,17 +630,14 @@ impl Painter {
 
     #[inline]
     fn full_span(&self, x0: i32, x1: i32, y: i32) -> bool {
-        // Horizontal intersections of a rounded rectangle are intervals.
-        // If both ends have full coverage, the entire row does.
-        self.curves[self.curve_base..].iter().all(|(_, clip)| {
-            clip.coverage(x0 as f32 + 0.5, y as f32 + 0.5) == 1.
-                && clip.coverage(x1 as f32 - 0.5, y as f32 + 0.5) == 1.
-        })
+        self.curves[self.curve_base..]
+            .iter()
+            .all(|(_, clip)| clip.full_row(x0 as f32 + 0.5, x1 as f32 - 0.5, y as f32 + 0.5))
     }
 
     /// Narrows `[x0, x1)` on row `y` to the largest sub-interval guaranteed to
-    /// have full `1.0` coverage across all active `RoundedClip`s so interior pixels
-    /// still hit AVX2 bulk kernels even on rounded-corner rows.
+    /// have full `1.0` coverage across all active clip shapes so interior pixels
+    /// still hit AVX2 bulk kernels even on rounded-corner or circular rows.
     #[inline]
     fn inner_clip_span(&self, x0: i32, x1: i32, y: i32) -> (i32, i32) {
         if self.curve_base == self.curves.len() || x0 >= x1 {
@@ -459,15 +649,7 @@ impl Painter {
         let py_f = y as f32 + 0.5;
         let (mut b, mut e) = (x0, x1);
         for (_, clip) in &self.curves[self.curve_base..] {
-            (b, e) = interior_span(
-                clip.center.0,
-                clip.half.0,
-                clip.half.1,
-                py_f - clip.center.1,
-                clip.max_radius,
-                b,
-                e,
-            );
+            (b, e) = clip.interior_row_span(py_f, b, e);
             if b >= e {
                 return (x0, x0);
             }

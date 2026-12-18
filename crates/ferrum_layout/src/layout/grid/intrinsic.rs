@@ -70,15 +70,16 @@ fn plan_increases(columns: &mut [Column], room: f32, flex: bool) {
     if extra <= 0. {
         return;
     }
-    let can_grow = |c: &Column| c.width < c.limit && (!flex || c.fr > 0.);
+    let can_grow = |c: &Column| (c.width < c.limit || (flex && c.fr > 0.)) && (!flex || c.fr > 0.);
     let mut count = 0;
     let mut weight = 0f32;
     let mut caps = Vec::new();
     for c in columns.iter().filter(|c| can_grow(c)) {
         count += 1;
         weight += c.fr;
-        if c.limit.is_finite() {
-            caps.push(c.limit - c.width);
+        let lim = if flex && c.fr > 0. { f32::INFINITY } else { c.limit };
+        if lim.is_finite() {
+            caps.push(lim - c.width);
         }
     }
     if count == 0 {
@@ -153,9 +154,13 @@ pub(in super::super) fn intrinsic_columns(
     spans.sort_unstable_by_key(|&(flex, n, _)| (flex, n));
     let mut unit = 0f32;
     for group in spans.chunk_by(|a, b| a.0 == b.0 && (a.0 || a.1 == b.1)) {
+        let flex_group = group[0].0;
         for &(flex, n, p) in group {
             let slice = &mut columns[p.c0..p.c1];
-            if slice.iter().all(|c| c.width == c.limit) {
+            if slice
+                .iter()
+                .all(|c| c.width >= c.limit && !(flex && c.fr > 0.))
+            {
                 continue;
             }
             let room = measure_grid_item(ctx, p.id, min_only) - style.column_gap * (n - 1) as f32;
@@ -166,7 +171,12 @@ pub(in super::super) fn intrinsic_columns(
             }
         }
         for c in &mut columns {
-            c.width = (c.width + c.increase).min(c.limit);
+            let lim = if flex_group && c.fr > 0. {
+                f32::INFINITY
+            } else {
+                c.limit
+            };
+            c.width = (c.width + c.increase).min(lim);
             c.increase = 0.;
         }
     }

@@ -20,7 +20,7 @@ mod grid;
 pub use grid::{GridLine, GridPlacement};
 mod background;
 pub use background::{BgBox, BgPattern, BgRepeat};
-mod vector;
+pub(crate) mod vector;
 pub use vector::VectorStyle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +268,30 @@ pub enum ObjectFit {
     ScaleDown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IntrinsicSize {
+    #[default]
+    None,
+    MinContent,
+    MaxContent,
+    FitContent,
+}
+
+impl IntrinsicSize {
+    pub fn is_intrinsic(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn css(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::MinContent => Some("min-content"),
+            Self::MaxContent => Some("max-content"),
+            Self::FitContent => Some("fit-content"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BgPos {
     Ratio(f32),
@@ -340,6 +364,103 @@ pub struct PositionedPseudo {
     pub line_height: f32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPath {
+    Inset {
+        edges: [LengthVal; 4],
+        round: [LengthVal; 4],
+    },
+    Circle {
+        radius: LengthVal,
+        cx: LengthVal,
+        cy: LengthVal,
+    },
+    Polygon {
+        evenodd: bool,
+        points: Vec<(LengthVal, LengthVal)>,
+    },
+}
+
+impl ClipPath {
+    pub fn as_inset(&self) -> Option<[LengthVal; 4]> {
+        match self {
+            Self::Inset { edges, .. } => Some(edges.clone()),
+            Self::Polygon { points: pts, .. }
+                if !pts.is_empty()
+                    && pts.iter().all(|(x, y)| {
+                        matches!(x, LengthVal::Px(v) | LengthVal::Percent(v) if *v == 0.)
+                            && matches!(y, LengthVal::Px(v) | LengthVal::Percent(v) if *v == 0.)
+                    }) =>
+            {
+                Some([
+                    LengthVal::Percent(50.0),
+                    LengthVal::Percent(50.0),
+                    LengthVal::Percent(50.0),
+                    LengthVal::Percent(50.0),
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    pub fn css_text(&self) -> String {
+        fn fmt_len(v: &LengthVal) -> String {
+            match v {
+                LengthVal::Px(n) => {
+                    let r = (n * 1000.).round() / 1000.;
+                    if r == 0. { "0px".into() } else { format!("{r}px") }
+                }
+                LengthVal::Percent(p) => {
+                    let r = (p * 1000.).round() / 1000.;
+                    if r == 0. { "0%".into() } else { format!("{r}%") }
+                }
+                LengthVal::Calc { px, percent } => format!("calc({percent}% + {px}px)"),
+                LengthVal::Math(m) => m.css_text(),
+                LengthVal::Auto => "closest-side".into(),
+                LengthVal::None => "farthest-side".into(),
+            }
+        }
+        match self {
+            Self::Inset { edges, round } => {
+                let base = format!(
+                    "{} {} {} {}",
+                    fmt_len(&edges[0]),
+                    fmt_len(&edges[1]),
+                    fmt_len(&edges[2]),
+                    fmt_len(&edges[3])
+                );
+                let has_round = round.iter().any(|r| !matches!(r, LengthVal::Px(v) | LengthVal::Percent(v) if *v <= 0.));
+                if has_round {
+                    format!(
+                        "inset({base} round {} {} {} {})",
+                        fmt_len(&round[0]),
+                        fmt_len(&round[1]),
+                        fmt_len(&round[2]),
+                        fmt_len(&round[3]),
+                    )
+                } else {
+                    format!("inset({base})")
+                }
+            }
+            Self::Circle { radius, cx, cy } => {
+                format!("circle({} at {} {})", fmt_len(radius), fmt_len(cx), fmt_len(cy))
+            }
+            Self::Polygon { evenodd, points } => {
+                let list = points
+                    .iter()
+                    .map(|(x, y)| format!("{} {}", fmt_len(x), fmt_len(y)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if *evenodd {
+                    format!("polygon(evenodd, {list})")
+                } else {
+                    format!("polygon({list})")
+                }
+            }
+        }
+    }
+}
+
 /// Inherited vector paint. currentColor is resolved on the painted shape,
 /// after the entire cascade (including its own color declaration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -391,6 +512,7 @@ pub struct StyleData {
     pub has_clip_path: bool,
     pub clip_rect: Option<[LengthVal; 4]>,
     pub clip_inset: Option<[LengthVal; 4]>,
+    pub clip_path: Option<ClipPath>,
     pub mix_blend_mode_non_normal: bool,
     pub has_perspective: bool,
     pub preserve_3d: bool,
@@ -430,6 +552,7 @@ pub struct StyleData {
     pub border_bottom_color: CssColor,
     pub border_left_color: CssColor,
     pub border_radius: [f32; 4],
+    pub border_radius_len: [LengthVal; 4],
 
     pub background_color: CssColor,
     pub background_gradient: Option<std::rc::Rc<[Gradient]>>,
@@ -537,8 +660,10 @@ pub struct StyleData {
     pub pointer_events_none: bool,
     pub background_clip_text: bool,
     pub aspect_ratio: Option<f32>,
-    pub width_fit_content: bool,
-    pub height_fit_content: bool,
+    pub width_intrinsic: IntrinsicSize,
+    pub min_width_intrinsic: IntrinsicSize,
+    pub max_width_intrinsic: IntrinsicSize,
+    pub height_intrinsic: IntrinsicSize,
     pub object_fit: ObjectFit,
     pub object_position: [LengthVal;2],
     pub custom_props: crate::variables::CustomProperties,
@@ -563,6 +688,7 @@ impl Default for StyleData {
             has_clip_path: false,
             clip_rect: None,
             clip_inset: None,
+            clip_path: None,
             mix_blend_mode_non_normal: false,
             has_perspective: false,
             preserve_3d: false,
@@ -602,6 +728,12 @@ impl Default for StyleData {
             border_bottom_color: CssColor::BLACK,
             border_left_color: CssColor::BLACK,
             border_radius: [0.0; 4],
+            border_radius_len: [
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+                LengthVal::Px(0.0),
+            ],
 
             background_color: CssColor::TRANSPARENT,
             background_gradient: None,
@@ -709,8 +841,10 @@ impl Default for StyleData {
             pointer_events_none: false,
             background_clip_text: false,
             aspect_ratio: None,
-            width_fit_content: false,
-            height_fit_content: false,
+            width_intrinsic: IntrinsicSize::None,
+            min_width_intrinsic: IntrinsicSize::None,
+            max_width_intrinsic: IntrinsicSize::None,
+            height_intrinsic: IntrinsicSize::None,
             object_fit: ObjectFit::Fill,
             object_position: [LengthVal::Percent(50.),LengthVal::Percent(50.)],
             custom_props: Default::default(),
@@ -732,6 +866,36 @@ impl StyleData {
             out.push(u.as_str());
         }
         out
+    }
+
+    pub fn set_border_radius_corner(&mut self, index: usize, value: LengthVal) {
+        self.border_radius[index] = radius_px_fallback(&value);
+        self.border_radius_len[index] = value;
+    }
+
+    pub fn set_border_radius(&mut self, values: [LengthVal; 4]) {
+        for (i, v) in values.into_iter().enumerate() {
+            self.set_border_radius_corner(i, v);
+        }
+    }
+
+    pub fn has_border_radius(&self) -> bool {
+        self.border_radius_len.iter().any(|r| match r {
+            LengthVal::Px(v) | LengthVal::Percent(v) => *v > 0.0,
+            LengthVal::Calc { px, percent } => *px > 0.0 || *percent > 0.0,
+            LengthVal::Math(_) => true,
+            LengthVal::Auto | LengthVal::None => false,
+        })
+    }
+
+    pub fn resolved_border_radius(&self, width: f32, height: f32) -> [f32; 4] {
+        let basis = width.min(height).max(0.0);
+        [
+            self.border_radius_len[0].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[1].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[2].resolve_or(basis, 0.0).max(0.0),
+            self.border_radius_len[3].resolve_or(basis, 0.0).max(0.0),
+        ]
     }
 
     /// Compact bitmask of non-layout stacking-context / containing-block flags
@@ -793,6 +957,36 @@ impl StyleData {
 }
 
 impl ComputedStyle {
+    /// Promotes a lightweight `after_positioned` text pseudo-element into a full
+    /// `after_block` when scripted WAAPI animations target `::after`, avoiding
+    /// double-rendering while exposing full animatable style properties.
+    pub fn promote_after_positioned(&mut self) -> Option<&mut ComputedStyle> {
+        if self.after_block.is_some() {
+            return self.after_block.as_deref_mut();
+        }
+        let ap = self.after_positioned.take()?;
+        let mut ast = ComputedStyle::inherit_from(self);
+        ast.display = Display::Block;
+        ast.position = Position::Absolute;
+        if let Some(t) = ap.top {
+            ast.top = LengthVal::Px(t);
+        }
+        if let Some(l) = ap.left {
+            ast.left = LengthVal::Px(l);
+        }
+        ast.background_color = ap.background_color;
+        ast.color = ap.color;
+        ast.font_family = ap.font_family;
+        ast.font_size = ap.font_size;
+        ast.line_height = ap.line_height;
+        if self.after_content.is_none() {
+            self.after_content = Some(ap.content);
+        }
+        self.after_out_of_flow = true;
+        self.after_block = Some(Box::new(ast));
+        self.after_block.as_deref_mut()
+    }
+
     pub fn has_normal_line_height(&self) -> bool {
         matches!(self.leading, FontLineHeight::Normal)
     }
@@ -1079,8 +1273,10 @@ fn cascade(
                 style.bottom = LengthVal::zero();
                 style.width = LengthVal::Px(viewport.width);
                 style.height = LengthVal::Px(viewport.height);
-                style.width_fit_content = false;
-                style.height_fit_content = false;
+                style.width_intrinsic = IntrinsicSize::None;
+                style.min_width_intrinsic = IntrinsicSize::None;
+                style.max_width_intrinsic = IntrinsicSize::None;
+                style.height_intrinsic = IntrinsicSize::None;
                 style.min_width = LengthVal::zero();
                 style.min_height = LengthVal::zero();
                 style.max_width = LengthVal::None;
@@ -1588,13 +1784,14 @@ fn compute_node<'a, 'b>(
                 || ast.has_z_index
                 || ast.opacity < 1.0
                 || ast.transforms.active()
+                || ast.motion.is_some()
                 || ast.filters.is_some()
                 || !ast.box_shadows.is_empty()
                 || ast.border_top_width > 0.0
                 || ast.border_right_width > 0.0
                 || ast.border_bottom_width > 0.0
                 || ast.border_left_width > 0.0
-                || ast.border_radius.iter().any(|&r| r > 0.0)
+                || ast.has_border_radius()
                 || !ast.width.is_auto()
                 || !ast.height.is_auto()
                 || !ast.right.is_auto()
@@ -1644,7 +1841,8 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
     if el.namespace == ferrum_html::Namespace::Svg {
         for name in [
             "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
-            "stroke-width", "fill-rule", "text-anchor", "dominant-baseline",
+            "stroke-width", "stroke-linecap", "stroke-dashoffset", "stroke-dasharray", "fill-rule",
+            "text-anchor", "dominant-baseline",
         ] {
             if let Some(v)=el.get_attr(name){
                 out.push(Declaration { property:name.to_owned(), value:v.to_owned(), important:false });
@@ -1768,7 +1966,7 @@ fn parse_pseudo_content(val: &str, el: &ferrum_html::ElementData) -> Option<Stri
     Some(result)
 }
 
-fn expand_box_4<T: Clone>(vals: &[T]) -> Option<[T; 4]> {
+pub(crate) fn expand_box_4<T: Clone>(vals: &[T]) -> Option<[T; 4]> {
     let indices = match vals.len() {
         1 => [0, 0, 0, 0],
         2 => [0, 1, 0, 1],
@@ -1781,7 +1979,7 @@ fn expand_box_4<T: Clone>(vals: &[T]) -> Option<[T; 4]> {
 
 // A shorthand is invalid as a whole if any component is invalid. Dropping
 // just one token can turn a single horizontal margin into four margins.
-fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool) -> Option<Vec<LengthVal>> {
+pub(crate) fn box_lengths(val: &str, ctx: UnitContext, max: usize, padding: bool) -> Option<Vec<LengthVal>> {
     let parts = split_top_level_spaces(val);
     if parts.is_empty() || parts.len() > max {
         return None;
@@ -1956,6 +2154,11 @@ fn apply_declaration(
             if low == "none" {
                 st.has_clip_path = false;
                 st.clip_inset = None;
+                st.clip_path = None;
+            } else if let Some(cp) = parse_clip_path(&low, ctx) {
+                st.has_clip_path = true;
+                st.clip_inset = cp.as_inset();
+                st.clip_path = Some(cp);
             } else if extract_css_url(val).is_some()
                 || split_top_level_spaces(&low).iter().any(|t| {
                     matches!(
@@ -1978,7 +2181,8 @@ fn apply_declaration(
                 })
             {
                 st.has_clip_path = true;
-                st.clip_inset = parse_clip_path_inset(&low, ctx);
+                st.clip_inset = None;
+                st.clip_path = None;
             }
         }
         "mix-blend-mode" => {
@@ -2200,40 +2404,52 @@ fn apply_declaration(
             let low = val.trim().to_ascii_lowercase();
             if low == "unset" || low == "initial" || low == "auto" {
                 st.width = LengthVal::Auto;
-                st.width_fit_content = false;
-            } else if low == "min-content" || low == "max-content" || low == "fit-content" {
+                st.width_intrinsic = IntrinsicSize::None;
+            } else if let Some(kind) = parse_intrinsic_size(&low) {
                 st.width = LengthVal::Auto;
-                st.width_fit_content = true;
+                st.width_intrinsic = kind;
             } else if let Some(l) = parse_length(val, ctx) {
                 st.width = l;
-                st.width_fit_content = false;
+                st.width_intrinsic = IntrinsicSize::None;
             }
         }
         "min-width" | "min-inline-size" => {
-            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+            let low = val.trim().to_ascii_lowercase();
+            if low == "unset" || low == "initial" || low == "auto" {
                 st.min_width = LengthVal::Auto;
+                st.min_width_intrinsic = IntrinsicSize::None;
+            } else if let Some(kind) = parse_intrinsic_size(&low) {
+                st.min_width = LengthVal::Auto;
+                st.min_width_intrinsic = kind;
             } else if let Some(l) = parse_length(val, ctx) {
                 st.min_width = l;
+                st.min_width_intrinsic = IntrinsicSize::None;
             }
         }
         "max-width" | "max-inline-size" => {
-            if val.eq_ignore_ascii_case("unset") || val.eq_ignore_ascii_case("initial") {
+            let low = val.trim().to_ascii_lowercase();
+            if low == "unset" || low == "initial" || low == "none" {
                 st.max_width = LengthVal::None;
+                st.max_width_intrinsic = IntrinsicSize::None;
+            } else if let Some(kind) = parse_intrinsic_size(&low) {
+                st.max_width = LengthVal::None;
+                st.max_width_intrinsic = kind;
             } else if let Some(l) = parse_length(val, ctx) {
                 st.max_width = l;
+                st.max_width_intrinsic = IntrinsicSize::None;
             }
         }
         "height" | "block-size" => {
             let low = val.trim().to_ascii_lowercase();
             if low == "unset" || low == "initial" || low == "auto" {
                 st.height = LengthVal::Auto;
-                st.height_fit_content = false;
-            } else if low == "min-content" || low == "max-content" || low == "fit-content" {
+                st.height_intrinsic = IntrinsicSize::None;
+            } else if let Some(kind) = parse_intrinsic_size(&low) {
                 st.height = LengthVal::Auto;
-                st.height_fit_content = true;
+                st.height_intrinsic = kind;
             } else if let Some(l) = parse_length(val, ctx) {
                 st.height = l;
-                st.height_fit_content = false;
+                st.height_intrinsic = IntrinsicSize::None;
             }
         }
         "min-height" | "min-block-size" => {
@@ -2487,58 +2703,79 @@ fn apply_declaration(
             }
         }
         "border-radius" => {
-            let before_slash = val.split('/').next().unwrap_or(val);
-            let parts: Vec<f32> = split_top_level_spaces(before_slash)
-                .into_iter()
-                .filter_map(|p| {
-                    if p.ends_with('%') {
-                        p.trim_end_matches('%')
-                            .parse::<f32>()
-                            .ok()
-                            .map(|pct| if pct >= 50.0 { 9999.0 } else { pct })
-                    } else {
-                        parse_px(p, ctx)
-                    }
-                })
-                .collect();
-            if let Some(r) = expand_box_4(&parts) {
-                st.border_radius = r;
+            if let Some(r) = parse_border_radius_lengths(val, ctx) {
+                st.set_border_radius(r);
             }
         }
         "border-top-left-radius" => {
-            if let Some(r) = parse_px(val, ctx) {
-                st.border_radius[0] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(0, r);
             }
         }
         "border-top-right-radius" => {
-            if let Some(r) = parse_px(val, ctx) {
-                st.border_radius[1] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(1, r);
             }
         }
         "border-bottom-right-radius" => {
-            if let Some(r) = parse_px(val, ctx) {
-                st.border_radius[2] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(2, r);
             }
         }
         "border-bottom-left-radius" => {
-            if let Some(r) = parse_px(val, ctx) {
-                st.border_radius[3] = r;
+            if let Some(r) = parse_single_border_radius_length(val, ctx) {
+                st.set_border_radius_corner(3, r);
             }
         }
-        "fill-opacity" | "stroke-opacity" | "stroke-width" | "fill-rule" | "text-anchor"
-        | "dominant-baseline" => vector::apply(st, prop, val, ctx),
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap"
+        | "stroke-dashoffset" | "stroke-dasharray" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => {
+            vector::apply(st, prop, val, ctx)
+        }
         "fill" | "stroke" => {
-            let value = if val.eq_ignore_ascii_case("none") {
-                Some(SvgPaint::Color(CssColor::TRANSPARENT))
-            } else if val.eq_ignore_ascii_case("currentcolor") {
-                Some(SvgPaint::CurrentColor)
-            } else if val.eq_ignore_ascii_case("initial") {
-                Some(SvgPaint::Color(if prop=="fill"{CssColor::BLACK}else{CssColor::TRANSPARENT}))
+            let trimmed = val.trim();
+            if trimmed
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+                && let Some((_, end)) = parse_url_fn_at(trimmed)
+            {
+                let rest = trimmed[end..].trim();
+                let rest_valid = rest.is_empty()
+                    || rest.eq_ignore_ascii_case("none")
+                    || rest.eq_ignore_ascii_case("currentcolor")
+                    || parse_color_themed(rest, cc, dark).is_some();
+                if rest_valid {
+                    if prop == "fill" {
+                        st.fill = SvgPaint::Unspecified;
+                        st.set_fill_url(Some(trimmed.to_owned()));
+                    } else {
+                        st.stroke = SvgPaint::Unspecified;
+                        st.set_stroke_url(Some(trimmed.to_owned()));
+                    }
+                }
             } else {
-                parse_color_themed(val, cc, dark).map(SvgPaint::Color)
-            };
-            if let Some(paint) = value {
-                if prop=="fill" { st.fill = paint; } else { st.stroke = paint; }
+                let value = if trimmed.eq_ignore_ascii_case("none") {
+                    Some(SvgPaint::Color(CssColor::TRANSPARENT))
+                } else if trimmed.eq_ignore_ascii_case("currentcolor") {
+                    Some(SvgPaint::CurrentColor)
+                } else if trimmed.eq_ignore_ascii_case("initial") {
+                    Some(SvgPaint::Color(if prop == "fill" {
+                        CssColor::BLACK
+                    } else {
+                        CssColor::TRANSPARENT
+                    }))
+                } else {
+                    parse_color_themed(trimmed, cc, dark).map(SvgPaint::Color)
+                };
+                if let Some(paint) = value {
+                    if prop == "fill" {
+                        st.fill = paint;
+                        st.set_fill_url(None);
+                    } else {
+                        st.stroke = paint;
+                        st.set_stroke_url(None);
+                    }
+                }
             }
         }
         "color" => {
@@ -3536,6 +3773,15 @@ fn parse_border_width_token(s: &str, ctx: UnitContext) -> Option<f32> {
     }
 }
 
+fn parse_intrinsic_size(low: &str) -> Option<IntrinsicSize> {
+    match low {
+        "min-content" => Some(IntrinsicSize::MinContent),
+        "max-content" => Some(IntrinsicSize::MaxContent),
+        "fit-content" => Some(IntrinsicSize::FitContent),
+        _ => None,
+    }
+}
+
 fn finalize_box_paint(st: &mut ComputedStyle) {
     // Resolve after the complete cascade. In particular, the winning color
     // can come from an inline rule after an inherited shadow was copied.
@@ -3809,12 +4055,61 @@ fn invert_bg_pos(pos: BgPos) -> BgPos {
     }
 }
 
+fn radius_px_fallback(len: &LengthVal) -> f32 {
+    match len {
+        LengthVal::Px(n) => n.max(0.0),
+        LengthVal::Percent(pct) => {
+            if *pct >= 50.0 {
+                9999.0
+            } else {
+                pct.max(0.0)
+            }
+        }
+        other => other.resolve_or(0.0, 0.0).max(0.0),
+    }
+}
+
+fn parse_border_radius_atom(tok: &str, ctx: UnitContext) -> Option<LengthVal> {
+    let len = parse_length(tok.trim(), ctx)?;
+    match len {
+        LengthVal::Auto | LengthVal::None => None,
+        LengthVal::Px(n) | LengthVal::Percent(n) if !n.is_finite() || n < 0.0 => None,
+        other => Some(other),
+    }
+}
+
+pub(crate) fn parse_single_border_radius_length(tok: &str, ctx: UnitContext) -> Option<LengthVal> {
+    let toks = split_top_level_spaces(tok.trim());
+    match toks.as_slice() {
+        [first] => parse_border_radius_atom(first, ctx),
+        [first, second] => {
+            let a = parse_border_radius_atom(first, ctx)?;
+            let _ = parse_border_radius_atom(second, ctx)?;
+            Some(a)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_border_radius_lengths(val: &str, ctx: UnitContext) -> Option<[LengthVal; 4]> {
+    let before_slash = val.split('/').next().unwrap_or(val);
+    let tokens = split_top_level_spaces(before_slash);
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        parts.push(parse_border_radius_atom(tok, ctx)?);
+    }
+    expand_box_4(&parts)
+}
+
 fn parse_background_pos_pair(
     val: &str,
     ctx: UnitContext,
     out_x: &mut BgPos,
     out_y: &mut BgPos,
-) {
+) -> bool {
     #[derive(Clone, Copy)]
     enum PosTok {
         Left,
@@ -3854,7 +4149,7 @@ fn parse_background_pos_pair(
         }
     }
     if toks.is_empty() {
-        return;
+        return false;
     }
     // CSS Backgrounds & Borders 3 §3.6: 3-value and 4-value edge-offset syntax
     // (e.g. `right 10px bottom 20px`, `left 12px center`).
@@ -3901,7 +4196,7 @@ fn parse_background_pos_pair(
         if ok && (hx.is_some() as u8) + (vy.is_some() as u8) + (center_seen as u8) == 2 {
             *out_x = hx.unwrap_or(BgPos::Ratio(0.5));
             *out_y = vy.unwrap_or(BgPos::Ratio(0.5));
-            return;
+            return true;
         }
     }
     let mut horiz: Option<BgPos> = None;
@@ -3931,6 +4226,13 @@ fn parse_background_pos_pair(
     } else {
         *out_y = positional.get(1).copied().unwrap_or(BgPos::Ratio(0.5));
     }
+    true
+}
+
+pub(crate) fn parse_background_pos_pair_opt(val: &str, ctx: UnitContext) -> Option<(BgPos, BgPos)> {
+    let mut x = BgPos::Ratio(0.0);
+    let mut y = BgPos::Ratio(0.0);
+    parse_background_pos_pair(val, ctx, &mut x, &mut y).then_some((x, y))
 }
 
 fn parse_background_pos_tokens(
@@ -3938,10 +4240,10 @@ fn parse_background_pos_tokens(
     ctx: UnitContext,
     style: &mut StyleData,
 ) {
-    parse_background_pos_pair(val, ctx, &mut style.background_pos_x, &mut style.background_pos_y);
+    let _ = parse_background_pos_pair(val, ctx, &mut style.background_pos_x, &mut style.background_pos_y);
 }
 
-fn parse_background_pos_single(val: &str, ctx: UnitContext, horizontal: bool) -> Option<BgPos> {
+pub(crate) fn parse_background_pos_single(val: &str, ctx: UnitContext, horizontal: bool) -> Option<BgPos> {
     let tok = first_top_level_comma_layer(val).trim();
     if tok.is_empty() {
         return None;
@@ -4157,39 +4459,100 @@ fn parse_grid_template_areas(val: &str) -> Vec<Vec<String>> {
     rows
 }
 
-fn parse_clip_path_inset(low: &str, ctx: UnitContext) -> Option<[LengthVal; 4]> {
-    // Handles `clip-path: inset(t [r [b [l]]] [round ...])` and empty degenerate `polygon(...)`.
+pub(crate) fn parse_clip_path(low: &str, ctx: UnitContext) -> Option<ClipPath> {
     if let Some(pos) = low.find("inset(") {
         let (inner, _) = parse_balanced_parens_inner(low, pos + 5)?;
-        let before_round = inner
-            .split_once("round")
-            .map(|(a, _)| a)
-            .unwrap_or(inner);
+        let (before_round, after_round) = match inner.split_once("round") {
+            Some((a, b)) => (a, Some(b)),
+            None => (inner, None),
+        };
         let parts: Vec<LengthVal> = split_top_level_spaces(before_round)
             .into_iter()
             .filter_map(|p| parse_length(p, ctx))
+            .filter(|l| !matches!(l, LengthVal::Auto | LengthVal::None))
             .collect();
-        return expand_box_4(&parts);
+        let edges = expand_box_4(&parts)?;
+        let round = after_round
+            .and_then(|r| parse_border_radius_lengths(r, ctx))
+            .unwrap_or_else(|| std::array::from_fn(|_| LengthVal::Px(0.0)));
+        return Some(ClipPath::Inset { edges, round });
     }
-    if let Some(pos) = low.find("polygon(")
-        && let Some((inner, _)) = parse_balanced_parens_inner(low, pos + 7)
-    {
-        let pts = crate::values::split_top_level_commas(inner);
-        if !pts.is_empty()
-            && pts.iter().all(|p| {
-                let coords = split_top_level_spaces(p);
-                !coords.is_empty()
-                    && coords
-                        .iter()
-                        .all(|c| c.trim_end_matches("px").trim_end_matches('%') == "0")
-            })
-        {
-            return Some([
-                LengthVal::Percent(50.0),
-                LengthVal::Percent(50.0),
-                LengthVal::Percent(50.0),
-                LengthVal::Percent(50.0),
-            ]);
+    if let Some(pos) = low.find("circle(") {
+        let (inner, _) = parse_balanced_parens_inner(low, pos + 6)?;
+        let inner = inner.trim();
+        let (rad_str, pos_str) = match inner.split_once("at") {
+            Some((a, b)) => (a.trim(), Some(b.trim())),
+            None => (inner, None),
+        };
+        let radius = if rad_str.is_empty() || rad_str == "closest-side" {
+            LengthVal::Auto
+        } else if rad_str == "farthest-side" {
+            LengthVal::None
+        } else {
+            let l = parse_length(rad_str, ctx)?;
+            if matches!(l, LengthVal::Auto | LengthVal::None) {
+                return None;
+            }
+            l
+        };
+        let parse_pos_tok = |tok: &str, horiz: bool| -> Option<LengthVal> {
+            match tok {
+                "center" => Some(LengthVal::Percent(50.0)),
+                "left" if horiz => Some(LengthVal::Percent(0.0)),
+                "right" if horiz => Some(LengthVal::Percent(100.0)),
+                "top" if !horiz => Some(LengthVal::Percent(0.0)),
+                "bottom" if !horiz => Some(LengthVal::Percent(100.0)),
+                _ => parse_length(tok, ctx)
+                    .filter(|l| !matches!(l, LengthVal::Auto | LengthVal::None)),
+            }
+        };
+        let (cx, cy) = if let Some(ps) = pos_str {
+            let toks = split_top_level_spaces(ps);
+            match toks.as_slice() {
+                [] => (LengthVal::Percent(50.0), LengthVal::Percent(50.0)),
+                [a] => {
+                    if matches!(*a, "top" | "bottom") {
+                        (LengthVal::Percent(50.0), parse_pos_tok(a, false)?)
+                    } else {
+                        (parse_pos_tok(a, true)?, LengthVal::Percent(50.0))
+                    }
+                }
+                [a, b, ..] => (parse_pos_tok(a, true)?, parse_pos_tok(b, false)?),
+            }
+        } else {
+            (LengthVal::Percent(50.0), LengthVal::Percent(50.0))
+        };
+        return Some(ClipPath::Circle { radius, cx, cy });
+    }
+    if let Some(pos) = low.find("polygon(") {
+        let (inner, _) = parse_balanced_parens_inner(low, pos + 7)?;
+        let raw_pts = crate::values::split_top_level_commas(inner);
+        let mut evenodd = false;
+        let mut pts = Vec::new();
+        for (idx, p) in raw_pts.iter().enumerate() {
+            let p = p.trim();
+            if idx == 0 && (p == "nonzero" || p == "evenodd") {
+                evenodd = p == "evenodd";
+                continue;
+            }
+            if pts.len() >= 256 {
+                return None;
+            }
+            let coords = split_top_level_spaces(p);
+            if coords.len() != 2 {
+                return None;
+            }
+            let x = parse_length(coords[0], ctx)
+                .filter(|l| !matches!(l, LengthVal::Auto | LengthVal::None))?;
+            let y = parse_length(coords[1], ctx)
+                .filter(|l| !matches!(l, LengthVal::Auto | LengthVal::None))?;
+            pts.push((x, y));
+        }
+        if !pts.is_empty() {
+            return Some(ClipPath::Polygon {
+                evenodd,
+                points: pts,
+            });
         }
     }
     None

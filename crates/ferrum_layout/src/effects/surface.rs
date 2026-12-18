@@ -2,7 +2,7 @@
 //! into its parent. All channels are premultiplied throughout interpolation.
 use super::{over, scale};
 use ferrum_css::matrix::Affine;
-use ferrum_render::{ClipRect, Painter, canvas::RoundedClip};
+use ferrum_render::{ClipRect, Painter, canvas::ClipShape};
 
 #[inline]
 fn lerp(a: u32, b: u32, t: u32) -> u32 {
@@ -43,7 +43,7 @@ pub(super) fn composite(
     area: ClipRect,
     inverse: Affine,
     alpha: u32,
-    curves: &[RoundedClip],
+    curves: &[ClipShape],
 ) {
     let stride = dest.width as usize;
     let pure_translate = inverse.a == 1.
@@ -59,10 +59,9 @@ pub(super) fn composite(
         let row = &mut dest.pixels[pos..pos + (area.x1 - area.x0) as usize];
         let fy = y as f32 + 0.5;
         let row_full_curve = curves.is_empty()
-            || curves.iter().all(|c| {
-                c.coverage(area.x0 as f32 + 0.5, fy) == 1.
-                    && c.coverage(area.x1 as f32 - 0.5, fy) == 1.
-            });
+            || curves
+                .iter()
+                .all(|c| c.full_row(area.x0 as f32 + 0.5, area.x1 as f32 - 0.5, fy));
         if pure_translate && row_full_curve {
             let sy = y.saturating_add(inverse.f as i32);
             let sx = area.x0.saturating_add(inverse.e as i32);

@@ -288,6 +288,7 @@ pub fn paint_with_sprites(
                 if place.local != Affine::IDENTITY {
                     place.clip = place.source_clip();
                     place.curved_parent = None;
+                    place.shape_parent = None;
                 }
                 Affine::IDENTITY
             };
@@ -387,6 +388,36 @@ pub fn paint_with_sprites(
             count += 1;
             ancestor = parent.curved_parent;
         }
+        let mut shape_anc = place.shape_parent;
+        while let Some(idx) = shape_anc {
+            let parent = placed.get(idx);
+            if !layers.is_deferred_shape(idx)
+                && let Some((r, shape)) = parent.clip_path_shape()
+            {
+                painter.push_clip_shape(
+                    cur_vp.x + r.x * scale,
+                    cur_vp.y + r.y * scale,
+                    r.width * scale,
+                    r.height * scale,
+                    shape.mapped(cur_vp.x, cur_vp.y, scale),
+                );
+                count += 1;
+            }
+            shape_anc = parent.shape_parent;
+        }
+        if sn.has_shape_clip
+            && !layers.is_deferred_shape(step.index)
+            && let Some((r, shape)) = place.clip_path_shape()
+        {
+            painter.push_clip_shape(
+                cur_vp.x + r.x * scale,
+                cur_vp.y + r.y * scale,
+                r.width * scale,
+                r.height * scale,
+                shape.mapped(cur_vp.x, cur_vp.y, scale),
+            );
+            count += 1;
+        }
         paint_node_pass(
             painter,
             fonts,
@@ -475,7 +506,7 @@ fn direct_image(place:&Placement<'_>, params:&PaintWebpageParams<'_>)->bool {
     let st=&ln.style;
     ln.children.is_empty() && ln.text_runs.is_empty() && st.filters.is_none()
         && st.background_color.a==0 && st.background_gradient.is_none() && st.background_image_url.is_none()
-        && !st.has_mask_image && st.box_shadows.is_empty() && st.border_radius==[0.;4]
+        && !st.has_mask_image && !st.has_clip_path && st.box_shadows.is_empty() && !st.has_border_radius()
         && ln.dims.border.horizontal()==0. && ln.dims.border.vertical()==0.
         && ln.dom_node.is_some_and(|id| {
             params.doc.as_element(id).is_some_and(|el|el.tag_name=="img")
@@ -517,11 +548,12 @@ fn paint_node_pass(
         && (sy + sh < visible.y0 as f32 - 64.0 || sy > visible.y1 as f32 + 64.0) {
         return;
     }
+    let raw_radii = ln.style.resolved_border_radius(bb.width, bb.height);
     let radii = [
-        ln.style.border_radius[0] * z,
-        ln.style.border_radius[1] * z,
-        ln.style.border_radius[2] * z,
-        ln.style.border_radius[3] * z,
+        raw_radii[0] * z,
+        raw_radii[1] * z,
+        raw_radii[2] * z,
+        raw_radii[3] * z,
     ];
 
     if phase == Phase::Box && !ln.style.visibility_hidden {
@@ -1412,6 +1444,13 @@ fn visit_hits(
         }
         // Each overflow clip belongs to the plane of its ancestor, not
         // that of the transformed content passing underneath it.
+        let sn = &layout.static_nodes[step.index];
+        if sn.has_shape_clip
+            && let Some((_, shape)) = placed.get(step.index).clip_path_shape()
+            && !shape.contains(x, y)
+        {
+            continue 'step;
+        }
         if it.plane_parent.is_none() && it.local == Affine::IDENTITY {
             let clip = it.clip;
             if clip.width <= 0. || clip.height <= 0. || !clip.contains(x, y) {
@@ -1425,6 +1464,16 @@ fn visit_hits(
                     continue 'step;
                 }
                 ancestor = parent.curved_parent;
+            }
+            let mut shape_anc = it.shape_parent;
+            while let Some(idx) = shape_anc {
+                let parent = placed.get(idx);
+                if let Some((_, shape)) = parent.clip_path_shape()
+                    && !shape.contains(x, y)
+                {
+                    continue 'step;
+                }
+                shape_anc = parent.shape_parent;
             }
         } else {
             let mut plane = it;
@@ -1443,6 +1492,16 @@ fn visit_hits(
                         continue 'step;
                     }
                     ancestor = parent.curved_parent;
+                }
+                let mut shape_anc = plane.shape_parent;
+                while let Some(idx) = shape_anc {
+                    let parent = placed.get(idx);
+                    if let Some((_, shape)) = parent.clip_path_shape()
+                        && !shape.contains(px, py)
+                    {
+                        continue 'step;
+                    }
+                    shape_anc = parent.shape_parent;
                 }
                 let Some(outer) = plane.plane_parent else {
                     break;
@@ -1477,7 +1536,9 @@ fn visit_hits(
                     }
                 }
             }
-            Phase::Box | Phase::Replaced if inside(bb, ln.style.border_radius) => {
+            Phase::Box | Phase::Replaced
+                if inside(bb, ln.style.resolved_border_radius(bb.width, bb.height)) =>
+            {
                 if let Some(id) = ln.dom_node && visit(step.index, id, bb) {
                     return;
                 }

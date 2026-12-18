@@ -65,7 +65,7 @@ impl Scene {
                 .unwrap_or_else(|| block.length("opacity", 1., 1.))
                 .clamp(0., 1.);
             let radii = style
-                .map(|st| st.border_radius)
+                .map(|st| st.resolved_border_radius(w, h))
                 .unwrap_or_else(|| [block.length("border-radius", w.min(h), 0.); 4]);
             if !b.spend(dst.width as usize * dst.height as usize * (1 + layers.len())) {
                 return;

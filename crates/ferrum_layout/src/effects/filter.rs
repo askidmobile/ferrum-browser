@@ -21,13 +21,6 @@ pub(super) fn apply(data: &mut [u32], stride: usize, w: usize, effects: &[Effect
     let mut scratch = Vec::new();
     for &f in effects {
         match f {
-            Effect::Matrix(m) => {
-                for row in data.chunks_mut(stride) {
-                    for p in &mut row[..w] {
-                        *p = matrix(*p, &m)
-                    }
-                }
-            }
             Effect::Opacity(op) => {
                 let a = (op * 255.).round().clamp(0., 255.) as u8;
                 for row in data.chunks_mut(stride) {
@@ -63,6 +56,15 @@ pub(super) fn apply(data: &mut [u32], stride: usize, w: usize, effects: &[Effect
                 for (fg, bg) in data.chunks_mut(stride).zip(layer.chunks_exact_mut(w)) {
                     ferrum_platform::pixels::composite_premul(bg, &fg[..w], 255);
                     fg[..w].copy_from_slice(bg);
+                }
+            }
+            other => {
+                if let Some(m) = other.color_matrix() {
+                    for row in data.chunks_mut(stride) {
+                        for p in &mut row[..w] {
+                            *p = matrix(*p, &m)
+                        }
+                    }
                 }
             }
         }

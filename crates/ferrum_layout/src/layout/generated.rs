@@ -117,7 +117,7 @@ pub(super) fn flex_box(
         (outer - edges).max(0.)
     } else {
         let natural = ctx.fonts.measure_style(&apply_text_transform(text, style.text_transform), &style);
-        resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), false)
+        resolve_box_width(&style, cw, containing_height, &pad, &border, &mut margin, Some(natural + edges), IntrinsicWidths::default(), false)
     };
     let mut node = LayoutNode::new(None, style);
     node.bfc_item = true;

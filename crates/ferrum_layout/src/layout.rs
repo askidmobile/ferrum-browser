@@ -244,10 +244,13 @@ pub fn is_paint_only_change(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         && old.after_positioned.is_none()
         && new.after_positioned.is_none()
         && old.aspect_ratio == new.aspect_ratio
-        && old.width_fit_content == new.width_fit_content
-        && old.height_fit_content == new.height_fit_content
+        && old.width_intrinsic == new.width_intrinsic
+        && old.min_width_intrinsic == new.min_width_intrinsic
+        && old.max_width_intrinsic == new.max_width_intrinsic
+        && old.height_intrinsic == new.height_intrinsic
         && old.clip_rect == new.clip_rect
         && old.clip_inset == new.clip_inset
+        && old.clip_path == new.clip_path
         && old.has_mask_image == new.has_mask_image
         && old.mask_image_url == new.mask_image_url
         && old.background_image_url == new.background_image_url
@@ -273,6 +276,9 @@ impl LayoutTree {
             if let Some(st) = node.dom_node.and_then(|id| changed.get(&id)) {
                 if (node.style.opacity - st.opacity).abs() > 1e-4
                     || node.style.border_radius != st.border_radius
+                    || node.style.border_radius_len != st.border_radius_len
+                    || node.style.clip_path != st.clip_path
+                    || node.style.clip_inset != st.clip_inset
                     || node.style.box_shadows.len() != st.box_shadows.len()
                     || node.style.stacking_context_flags() != st.stacking_context_flags()
                 {
@@ -740,6 +746,13 @@ fn transferred_width(style:&ComputedStyle, containing_h:f32, pad:&EdgeSizes, bdr
     width.is_finite().then_some(width)
 }
 
+#[derive(Clone, Copy, Default)]
+struct IntrinsicWidths {
+    width: Option<f32>,
+    min: Option<f32>,
+    max: Option<f32>,
+}
+
 fn resolve_box_width(
     style: &ComputedStyle,
     containing_w: f32,
@@ -748,11 +761,12 @@ fn resolve_box_width(
     bdr: &EdgeSizes,
     mar: &mut EdgeSizes,
     shrink_to_fit: Option<f32>,
+    intrinsic: IntrinsicWidths,
     allow_auto_margins: bool,
 ) -> f32 {
     let horiz_pb = pad.horizontal() + bdr.horizontal();
     let preferred = style.width.resolve(containing_w).or_else(|| {
-        if style.width.is_auto() && !style.width_fit_content {
+        if style.width.is_auto() && !style.width_intrinsic.is_intrinsic() {
             transferred_width(style,containing_h,pad,bdr)
         } else {
             None
@@ -764,6 +778,8 @@ fn resolve_box_width(
         } else {
             explicit.max(0.0)
         }
+    } else if let Some(intr_w) = intrinsic.width {
+        intr_w.max(0.0)
     } else if let Some(fit_w) = shrink_to_fit {
         let raw_fit = (fit_w - horiz_pb - mar.horizontal()).max(0.0);
         // CSS2.1 §10.3.7: an abspos nowrap flex container's min-content width cannot wrap
@@ -788,6 +804,8 @@ fn resolve_box_width(
             max_w.max(0.0)
         };
         content_w = content_w.min(xw);
+    } else if let Some(xw) = intrinsic.max {
+        content_w = content_w.min(xw.max(0.0));
     }
     if let Some(min_w) = style.min_width.resolve(containing_w) {
         let mw = if style.box_sizing == BoxSizing::BorderBox {
@@ -796,6 +814,8 @@ fn resolve_box_width(
             min_w.max(0.0)
         };
         content_w = content_w.max(mw);
+    } else if let Some(mw) = intrinsic.min {
+        content_w = content_w.max(mw.max(0.0));
     }
 
     // Horizontal auto-margin centering for block boxes with constrained width
@@ -1202,19 +1222,45 @@ fn intrinsic_replaced_size(
         }
     };
 
-    let is_media_box = matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input;
-    if let Some(max_w) = style.max_width.resolve(containing_w) {
-        let mw = if style.box_sizing == BoxSizing::BorderBox {
-            (max_w - horiz_pb).max(0.0)
-        } else {
-            max_w.max(0.0)
-        };
-        if w > mw && mw > 0.0 {
-            if is_media_box && exp_h.is_none() && w > 0.01 {
-                h *= mw / w;
+    let intr_w = if let Some(eh) = exp_h {
+        if is_media_replaced {
+            if ratio_box {
+                ((eh + vert_pb) * aspect - horiz_pb).max(0.0)
+            } else {
+                eh * aspect
             }
-            w = mw;
+        } else if is_form_control {
+            (nat_w - horiz_pb).max(16.0)
+        } else {
+            nat_w
         }
+    } else if is_form_control {
+        (nat_w - horiz_pb).max(12.0)
+    } else {
+        nat_w
+    }
+    .max(0.0);
+
+    let is_media_box = matches!(tag, "img" | "svg" | "video" | "canvas") || is_image_input;
+    let resolved_max_w = style
+        .max_width
+        .resolve(containing_w)
+        .map(|max_w| {
+            if style.box_sizing == BoxSizing::BorderBox {
+                (max_w - horiz_pb).max(0.0)
+            } else {
+                max_w.max(0.0)
+            }
+        })
+        .or_else(|| style.max_width_intrinsic.is_intrinsic().then_some(intr_w));
+    if let Some(mw) = resolved_max_w
+        && w > mw
+        && mw > 0.0
+    {
+        if is_media_box && exp_h.is_none() && w > 0.01 {
+            h *= mw / w;
+        }
+        w = mw;
     }
     if let Some(max_h) = resolve_height_len(&style.max_height, containing_h) {
         let mh = if style.box_sizing == BoxSizing::BorderBox {
@@ -1229,18 +1275,24 @@ fn intrinsic_replaced_size(
             h = mh;
         }
     }
-    if let Some(min_w) = style.min_width.resolve(containing_w) {
-        let mw = if style.box_sizing == BoxSizing::BorderBox {
-            (min_w - horiz_pb).max(0.0)
-        } else {
-            min_w.max(0.0)
-        };
-        if w < mw {
-            if is_media_box && exp_h.is_none() && w > 0.01 {
-                h *= mw / w;
+    let resolved_min_w = style
+        .min_width
+        .resolve(containing_w)
+        .map(|min_w| {
+            if style.box_sizing == BoxSizing::BorderBox {
+                (min_w - horiz_pb).max(0.0)
+            } else {
+                min_w.max(0.0)
             }
-            w = mw;
+        })
+        .or_else(|| style.min_width_intrinsic.is_intrinsic().then_some(intr_w));
+    if let Some(mw) = resolved_min_w
+        && w < mw
+    {
+        if is_media_box && exp_h.is_none() && w > 0.01 {
+            h *= mw / w;
         }
+        w = mw;
     }
     if let Some(min_h) = resolve_height_len(&style.min_height, containing_h) {
         let mh = if style.box_sizing == BoxSizing::BorderBox {
@@ -1264,13 +1316,14 @@ fn is_css_collapsible_ws(c: char) -> bool {
 }
 
 fn measure_intrinsic_width(ctx: &mut LayoutSession<'_, '_>, node_id: NodeId) -> f32 {
-    measure_intrinsic_width_inner(ctx, node_id, true)
+    measure_intrinsic_width_inner(ctx, node_id, true, false)
 }
 
 fn measure_intrinsic_width_inner(
     ctx: &mut LayoutSession<'_, '_>,
     node_id: NodeId,
     is_root: bool,
+    ignore_self_width: bool,
 ) -> f32 {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
         return 0.0;
@@ -1286,7 +1339,23 @@ fn measure_intrinsic_width_inner(
     if !is_root && is_out_of_flow(&st) {
         return 0.0;
     }
-    if let Some(&cached) = ctx.intrinsic_cache.get(&node_id) {
+    let width_applies = st.display != Display::Inline
+        || st.float != FloatMode::None
+        || is_out_of_flow(&st);
+    if !is_root
+        && !ignore_self_width
+        && width_applies
+        && st.width.is_auto()
+        && st.width_intrinsic == IntrinsicSize::MinContent
+        && !matches!(st.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+        && st.container_type == ferrum_css::ContainerType::Normal
+    {
+        ctx.depth += 1;
+        let w = min_width_contribution(ctx, node_id, true, false, false);
+        ctx.depth -= 1;
+        return w;
+    }
+    if !ignore_self_width && let Some(&cached) = ctx.intrinsic_cache.get(&node_id) {
         return cached;
     }
     let (pad, bdr, mar) = resolve_edges(&st, ctx.viewport_w);
@@ -1299,50 +1368,88 @@ fn measure_intrinsic_width_inner(
         LengthVal::Percent(_) | LengthVal::Math(_) | LengthVal::Calc { .. } => true,
         _ => false,
     };
-    let st_intr = if indefinite(&st.width) || indefinite(&st.height)
+    let st_intr = if ignore_self_width
+        || indefinite(&st.width) || indefinite(&st.height)
         || indefinite(&st.max_width) || indefinite(&st.max_height)
         || indefinite(&st.min_width) || indefinite(&st.min_height)
     {
         let mut s = st.clone();
-        if indefinite(&st.width) { s.width = LengthVal::Auto; }
+        if ignore_self_width || indefinite(&st.width) {
+            s.width = LengthVal::Auto;
+            if ignore_self_width {
+                s.width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.height) { s.height = LengthVal::Auto; }
-        if indefinite(&st.max_width) { s.max_width = LengthVal::None; }
+        if ignore_self_width || indefinite(&st.max_width) {
+            s.max_width = LengthVal::None;
+            if ignore_self_width {
+                s.max_width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.max_height) { s.max_height = LengthVal::None; }
         // Cyclic percentage min constraints contribute zero while the
         // containing block is being sized intrinsically (e.g. a text input
         // with `min-width: calc(100% + 32px)` inside a shrink-to-fit dialog).
-        if indefinite(&st.min_width) { s.min_width = LengthVal::Auto; }
+        if ignore_self_width || indefinite(&st.min_width) {
+            s.min_width = LengthVal::Auto;
+            if ignore_self_width {
+                s.min_width_intrinsic = IntrinsicSize::None;
+            }
+        }
         if indefinite(&st.min_height) { s.min_height = LengthVal::Auto; }
         s
     } else {
         st.clone()
     };
     if let Some((rw, _)) = intrinsic_replaced_size(ctx, node_id, &st_intr, vw, vh) {
-        let w = rw + extra;
-        ctx.intrinsic_cache.insert(node_id, w);
+        let mut w = rw + extra;
+        if !ignore_self_width
+            && width_applies
+            && (st.max_width_intrinsic.is_intrinsic() || st.min_width_intrinsic.is_intrinsic())
+        {
+            let mut unconstrained = st_intr.clone();
+            unconstrained.width = LengthVal::Auto;
+            unconstrained.width_intrinsic = IntrinsicSize::None;
+            unconstrained.min_width = LengthVal::Auto;
+            unconstrained.min_width_intrinsic = IntrinsicSize::None;
+            unconstrained.max_width = LengthVal::None;
+            unconstrained.max_width_intrinsic = IntrinsicSize::None;
+            let raw_outer = intrinsic_replaced_size(ctx, node_id, &unconstrained, vw, vh)
+                .map(|(urw, _)| urw + extra)
+                .unwrap_or(w);
+            w = apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), w);
+        }
+        if !ignore_self_width {
+            ctx.intrinsic_cache.insert(node_id, w);
+        }
         return w;
     }
     // CSS2.1 §10.2: `width` does not apply to non-replaced `display: inline` elements
     // unless floated or out-of-flow (which compute `display: block` per §9.7).
-    let width_applies = st.display != Display::Inline
-        || st.float != FloatMode::None
-        || is_out_of_flow(&st);
-    let definite_w = match &st.width {
-        w if indefinite(w) => None,
-        _ => st.width.resolve(ctx.viewport_w),
+    let definite_w = if ignore_self_width {
+        None
+    } else {
+        match &st.width {
+            w if indefinite(w) => None,
+            _ => st.width.resolve(ctx.viewport_w),
+        }
     };
     if width_applies && let Some(ew) = definite_w {
-        let w = if st.box_sizing == BoxSizing::BorderBox {
+        let mut w = if st.box_sizing == BoxSizing::BorderBox {
             ew + mar.horizontal()
         } else {
             ew + extra
         };
+        if st.max_width_intrinsic.is_intrinsic() || st.min_width_intrinsic.is_intrinsic() {
+            w = apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, None, w);
+        }
         ctx.intrinsic_cache.insert(node_id, w);
         return w;
     }
 
     if st.container_type != ferrum_css::ContainerType::Normal && width_applies {
-        let floor = st.min_width.resolve_or(0., 0.);
+        let floor = if ignore_self_width { 0. } else { st.min_width.resolve_or(0., 0.) };
         return if st.box_sizing == BoxSizing::BorderBox {
             (floor + mar.horizontal()).max(extra)
         } else { floor.max(0.) + extra };
@@ -1351,30 +1458,15 @@ fn measure_intrinsic_width_inner(
         ctx.depth += 1;
         let content_w = measure_grid_intrinsic_width(ctx, node_id, &st, false);
         ctx.depth -= 1;
-        let mut result = content_w + extra;
-        if width_applies
-            && !indefinite(&st.max_width)
-            && let Some(xw) = st.max_width.resolve(ctx.viewport_w)
-        {
-            let cap = if st.box_sizing == BoxSizing::BorderBox {
-                xw + mar.horizontal()
-            } else {
-                xw + extra
-            };
-            result = result.min(cap);
+        let raw_outer = content_w + extra;
+        let result = if !ignore_self_width && width_applies {
+            apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+        } else {
+            raw_outer
+        };
+        if !ignore_self_width {
+            ctx.intrinsic_cache.insert(node_id, result);
         }
-        if width_applies
-            && !indefinite(&st.min_width)
-            && let Some(mw) = st.min_width.resolve(ctx.viewport_w)
-        {
-            let floor = if st.box_sizing == BoxSizing::BorderBox {
-                mw + mar.horizontal()
-            } else {
-                mw + extra
-            };
-            result = result.max(floor);
-        }
-        ctx.intrinsic_cache.insert(node_id, result);
         return result;
     }
     ctx.depth += 1;
@@ -1413,7 +1505,7 @@ fn measure_intrinsic_width_inner(
                     pending = 0.;
                     continue;
                 }
-                let cw = measure_intrinsic_width_inner(ctx, child, false);
+                let cw = measure_intrinsic_width_inner(ctx, child, false, false);
                 // A column's flex items are blockified. Adding the widths
                 // of inline siblings would make a shrink-to-fit dialog as wide
                 // as all of its labels laid out on a single line.
@@ -1446,36 +1538,142 @@ fn measure_intrinsic_width_inner(
     if st.display == Display::Inline && (leading > 0. || pending > 0.) {
         ctx.inline_spaces.insert(node_id, (leading,pending));
     }
-    let mut result = sum_inline.max(max_block) + extra;
-    if width_applies && !indefinite(&st.max_width)
+    let raw_outer = sum_inline.max(max_block) + extra;
+    let result = if !ignore_self_width && width_applies {
+        apply_intrinsic_max_constraints(ctx, node_id, &st, mar, extra, Some(raw_outer), raw_outer)
+    } else {
+        raw_outer
+    };
+    if !ignore_self_width {
+        ctx.intrinsic_cache.insert(node_id, result);
+    }
+    result
+}
+
+fn apply_intrinsic_max_constraints(
+    ctx: &mut LayoutSession<'_, '_>,
+    node_id: NodeId,
+    st: &ComputedStyle,
+    mar: EdgeSizes,
+    extra: f32,
+    mut raw_outer: Option<f32>,
+    mut result: f32,
+) -> f32 {
+    let indefinite = |length: &LengthVal| {
+        matches!(
+            length,
+            LengthVal::Percent(_) | LengthVal::Math(_) | LengthVal::Calc { .. }
+        )
+    };
+    let mut get_raw_max = |ctx: &mut LayoutSession<'_, '_>| -> f32 {
+        *raw_outer.get_or_insert_with(|| measure_intrinsic_width_inner(ctx, node_id, true, true))
+    };
+    if !indefinite(&st.max_width)
         && let Some(xw) = st.max_width.resolve(ctx.viewport_w)
     {
         let cap = if st.box_sizing == BoxSizing::BorderBox {
-            xw + mar.horizontal()
+            (xw + mar.horizontal()).max(extra)
         } else {
             xw + extra
         };
         result = result.min(cap);
+    } else {
+        match st.max_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+                let cap = get_raw_max(ctx);
+                result = result.min(cap);
+            }
+            IntrinsicSize::MinContent => {
+                let cap = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                result = result.min(cap);
+            }
+        }
     }
-    if width_applies && !indefinite(&st.min_width)
+    if !indefinite(&st.min_width)
         && let Some(mw) = st.min_width.resolve(ctx.viewport_w)
     {
         let floor = if st.box_sizing == BoxSizing::BorderBox {
-            mw + mar.horizontal()
+            (mw + mar.horizontal()).max(extra)
         } else {
             mw + extra
         };
         result = result.max(floor);
+    } else {
+        match st.min_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MaxContent | IntrinsicSize::FitContent => {
+                let floor = get_raw_max(ctx);
+                result = result.max(floor);
+            }
+            IntrinsicSize::MinContent => {
+                let floor = intrinsic_min_content_box_width(ctx, node_id, st, true) + extra;
+                result = result.max(floor);
+            }
+        }
     }
-    ctx.intrinsic_cache.insert(node_id, result);
     result
+}
+
+fn apply_intrinsic_min_constraints(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    horizontal_pb: f32,
+    raw_min: f32,
+) -> f32 {
+    let mut content = raw_min;
+    // An absolute max-width constrains the intrinsic contribution. A
+    // cyclic percentage is resolved later against the resulting float.
+    if let LengthVal::Px(max) = style.max_width {
+        let cap = if style.box_sizing == BoxSizing::BorderBox {
+            max - horizontal_pb
+        } else {
+            max
+        };
+        content = content.min(cap.max(0.));
+    } else {
+        match style.max_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+                content = content.min(raw_min);
+            }
+            IntrinsicSize::MaxContent => {
+                let cap = intrinsic_max_content_box_width(ctx, id, style, true);
+                content = content.min(cap);
+            }
+        }
+    }
+    // The automatic minimum size of a flex/grid item includes its own
+    // min-width constraint (e.g. Market footer columns rely on a 280px
+    // minimum so flex shrinking never squeezes a grid below its columns).
+    if let Some(min_w) = style.min_width.resolve(0.0) {
+        let floor = if style.box_sizing == BoxSizing::BorderBox {
+            (min_w - horizontal_pb).max(0.0)
+        } else {
+            min_w.max(0.0)
+        };
+        content = content.max(floor);
+    } else {
+        match style.min_width_intrinsic {
+            IntrinsicSize::None => {}
+            IntrinsicSize::MinContent | IntrinsicSize::FitContent => {
+                content = content.max(raw_min);
+            }
+            IntrinsicSize::MaxContent => {
+                let floor = intrinsic_max_content_box_width(ctx, id, style, true);
+                content = content.max(floor);
+            }
+        }
+    }
+    content
 }
 
 fn measure_grid_item(ctx: &mut LayoutSession<'_, '_>, cid: NodeId, min_only: bool) -> f32 {
     if min_only {
         min_content_width(ctx, cid)
     } else {
-        measure_intrinsic_width_inner(ctx, cid, false)
+        measure_intrinsic_width_inner(ctx, cid, false, false)
     }
 }
 
@@ -1499,7 +1697,11 @@ fn measure_grid_intrinsic_width(
 /// Minimum inline space before unbreakable text or a replaced element
 /// would overflow. Percentages are indefinite during intrinsic measurement.
 fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
-    min_width_contribution(ctx, id, true)
+    min_width_contribution(ctx, id, true, false, false)
+}
+
+fn min_content_width_root(ctx: &mut LayoutSession<'_, '_>, id: NodeId, ignore_self_width: bool) -> f32 {
+    min_width_contribution(ctx, id, true, true, ignore_self_width)
 }
 
 // Flexbox §4.5 uses the content size capped by the specified size. A
@@ -1507,19 +1709,40 @@ fn min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
 // isn't itself the minimum of an item that is allowed to shrink.
 fn flex_min_content_width(ctx: &mut LayoutSession<'_, '_>, id: NodeId) -> f32 {
     let fixed = ctx.styles.get(&id).is_some_and(|s| matches!(s.width, LengthVal::Px(_)));
-    min_width_contribution(ctx, id, !fixed)
+    min_width_contribution(ctx, id, !fixed, false, false)
 }
 
-fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred: bool) -> f32 {
-    if preferred && let Some(&width) = ctx.min_cache.get(&id) {
-        return width;
-    }
+fn min_width_contribution(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    preferred: bool,
+    is_root: bool,
+    ignore_self_width: bool,
+) -> f32 {
     if ctx.depth >= 256 || ferrum_platform::stack_is_low() {
         return 0.;
     }
     let Some(style) = ctx.styles.get(&id).cloned() else { return 0. };
-    if style.display == Display::None || is_out_of_flow(&style) {
+    if style.display == Display::None || (!is_root && is_out_of_flow(&style)) {
         return 0.;
+    }
+    let width_applies = style.display != Display::Inline
+        || style.float != FloatMode::None
+        || is_out_of_flow(&style);
+    if !is_root
+        && !ignore_self_width
+        && preferred
+        && width_applies
+        && style.width.is_auto()
+        && style.width_intrinsic == IntrinsicSize::MaxContent
+    {
+        ctx.depth += 1;
+        let w = measure_intrinsic_width_inner(ctx, id, false, false);
+        ctx.depth -= 1;
+        return w;
+    }
+    if preferred && !ignore_self_width && let Some(&width) = ctx.min_cache.get(&id) {
+        return width;
     }
     // CSS Sizing 3 §5.2.1. A cyclic percentage contributes its value at
     // zero to the minimum of a replaced item. Only the maximum contribution
@@ -1531,14 +1754,26 @@ fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred
             if style.box_sizing == BoxSizing::BorderBox { (size - edges).max(0.) }
             else { size.max(0.) }
         };
-        if let Some((width, _)) = intrinsic_replaced_size(ctx, id, &style, 0., 0.) {
-            let cap = style.max_width.resolve(0.).map(content).unwrap_or(f32::INFINITY);
-            let mut floor = content(style.min_width.resolve_or(0., 0.));
+        let eff_style = if ignore_self_width {
+            let mut s = style.clone();
+            s.width = LengthVal::Auto;
+            s.width_intrinsic = IntrinsicSize::None;
+            s.min_width = LengthVal::Auto;
+            s.min_width_intrinsic = IntrinsicSize::None;
+            s.max_width = LengthVal::None;
+            s.max_width_intrinsic = IntrinsicSize::None;
+            s
+        } else {
+            style.clone()
+        };
+        if let Some((width, _)) = intrinsic_replaced_size(ctx, id, &eff_style, 0., 0.) {
+            let cap = if ignore_self_width { f32::INFINITY } else { style.max_width.resolve(0.).map(content).unwrap_or(f32::INFINITY) };
+            let mut floor = if ignore_self_width { 0. } else { content(style.min_width.resolve_or(0., 0.)) };
             if let Some(min_h) = style.min_height.resolve(0.).filter(|h| *h > 0.)
                 && ctx.doc.as_element(id).is_some_and(|e|
                     matches!(e.tag_name.as_str(), "img" | "video" | "canvas" | "object" | "svg"))
             {
-                let mut transferred = style.clone();
+                let mut transferred = eff_style.clone();
                 transferred.width = LengthVal::Auto;
                 transferred.height = LengthVal::Px(min_h);
                 transferred.max_width = LengthVal::None;
@@ -1547,32 +1782,57 @@ fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred
                     floor = floor.max(w);
                 }
             }
-            let result = width.min(cap).max(floor) + edges + margin.horizontal();
-            if preferred { ctx.min_cache.insert(id, result); }
+            let mut clamped = width.min(cap).max(floor);
+            if !ignore_self_width
+                && width_applies
+                && (style.max_width_intrinsic.is_intrinsic()
+                    || style.min_width_intrinsic.is_intrinsic())
+            {
+                let mut unconstrained = eff_style.clone();
+                unconstrained.width = LengthVal::Auto;
+                unconstrained.width_intrinsic = IntrinsicSize::None;
+                unconstrained.min_width = LengthVal::Auto;
+                unconstrained.min_width_intrinsic = IntrinsicSize::None;
+                unconstrained.max_width = LengthVal::None;
+                unconstrained.max_width_intrinsic = IntrinsicSize::None;
+                let intr = intrinsic_replaced_size(ctx, id, &unconstrained, 0., 0.)
+                    .map(|(w, _)| w)
+                    .unwrap_or(width);
+                if style.max_width.resolve(0.).is_none()
+                    && style.max_width_intrinsic.is_intrinsic()
+                {
+                    clamped = clamped.min(intr);
+                }
+                if style.min_width.resolve(0.).is_none()
+                    && style.min_width_intrinsic.is_intrinsic()
+                {
+                    clamped = clamped.max(intr);
+                }
+            }
+            let result = clamped + edges + margin.horizontal();
+            if preferred && !ignore_self_width { ctx.min_cache.insert(id, result); }
             return result;
         }
     }
     if style.container_type != ferrum_css::ContainerType::Normal && style.display != Display::Inline
         || matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
-        || (preferred && matches!(style.width, LengthVal::Px(_))) {
-        return measure_intrinsic_width_inner(ctx, id, false);
+        || (preferred && !ignore_self_width && matches!(style.width, LengthVal::Px(_))) {
+        return measure_intrinsic_width_inner(ctx, id, is_root, ignore_self_width);
     }
     let (pad, border, margin) = resolve_edges(&style, 0.);
     let horizontal_pb = pad.horizontal() + border.horizontal();
     let edges = horizontal_pb + margin.horizontal();
     if matches!(style.display, Display::Grid | Display::InlineGrid) {
         ctx.depth += 1;
-        let mut value = measure_grid_intrinsic_width(ctx, id, &style, true) + edges;
-        if let Some(min_w) = style.min_width.resolve(0.0) {
-            let floor = if style.box_sizing == BoxSizing::BorderBox {
-                (min_w - horizontal_pb).max(0.0) + edges
-            } else {
-                min_w.max(0.0) + edges
-            };
-            value = value.max(floor);
-        }
+        let raw_min = measure_grid_intrinsic_width(ctx, id, &style, true);
         ctx.depth -= 1;
-        if preferred { ctx.min_cache.insert(id, value); }
+        let content = if !ignore_self_width && width_applies {
+            apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+        } else {
+            raw_min
+        };
+        let value = content + edges;
+        if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
         return value;
     }
     let row = matches!(style.display, Display::Flex | Display::InlineFlex)
@@ -1607,27 +1867,66 @@ fn min_width_contribution(ctx: &mut LayoutSession<'_, '_>, id: NodeId, preferred
         }
     }
     ctx.depth -= 1;
-    let mut content = width.max(row_sum);
-    // An absolute max-width constrains the intrinsic contribution. A
-    // cyclic percentage is resolved later against the resulting float.
-    if let LengthVal::Px(max) = style.max_width {
-        let cap = if style.box_sizing == BoxSizing::BorderBox { max - horizontal_pb } else { max };
-        content = content.min(cap.max(0.));
-    }
-    // The automatic minimum size of a flex/grid item includes its own
-    // min-width constraint (e.g. Market footer columns rely on a 280px
-    // minimum so flex shrinking never squeezes a grid below its columns).
-    if let Some(min_w) = style.min_width.resolve(0.0) {
-        let floor = if style.box_sizing == BoxSizing::BorderBox {
-            (min_w - horizontal_pb).max(0.0)
-        } else {
-            min_w.max(0.0)
-        };
-        content = content.max(floor);
-    }
+    let raw_min = width.max(row_sum);
+    let content = if !ignore_self_width && width_applies {
+        apply_intrinsic_min_constraints(ctx, id, &style, horizontal_pb, raw_min)
+    } else {
+        raw_min
+    };
     let value = content + edges;
-    if preferred { ctx.min_cache.insert(id, value); }
+    if preferred && !ignore_self_width { ctx.min_cache.insert(id, value); }
     value
+}
+
+fn intrinsic_max_content_box_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    ignore_self_width: bool,
+) -> f32 {
+    let outer = measure_intrinsic_width_inner(ctx, id, true, ignore_self_width);
+    let (pad, bdr, mar) = resolve_edges(style, ctx.viewport_w);
+    (outer - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0)
+}
+
+fn intrinsic_min_content_box_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    ignore_self_width: bool,
+) -> f32 {
+    let outer = min_content_width_root(ctx, id, ignore_self_width);
+    let uses_vp = style.container_type != ferrum_css::ContainerType::Normal
+        && style.display != Display::Inline
+        || matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+        || (!ignore_self_width && matches!(style.width, LengthVal::Px(_)));
+    let basis = if uses_vp { ctx.viewport_w } else { 0.0 };
+    let (pad, bdr, mar) = resolve_edges(style, basis);
+    (outer - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0)
+}
+
+fn resolve_intrinsic_content_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: NodeId,
+    style: &ComputedStyle,
+    kind: IntrinsicSize,
+    avail_content: f32,
+    ignore_self_width: bool,
+) -> f32 {
+    match kind {
+        IntrinsicSize::None => avail_content.max(0.0),
+        IntrinsicSize::MaxContent => {
+            intrinsic_max_content_box_width(ctx, id, style, ignore_self_width)
+        }
+        IntrinsicSize::MinContent => {
+            intrinsic_min_content_box_width(ctx, id, style, ignore_self_width)
+        }
+        IntrinsicSize::FitContent => {
+            let max_c = intrinsic_max_content_box_width(ctx, id, style, ignore_self_width);
+            let min_c = intrinsic_min_content_box_width(ctx, id, style, ignore_self_width);
+            max_c.min(avail_content.max(0.0).max(min_c))
+        }
+    }
 }
 
 fn layout_block(
@@ -1712,10 +2011,55 @@ fn layout_normal_flow(
     }
 
     let allow_auto_margins = shrink_to_fit.is_none();
-    let eff_shrink = if shrink_to_fit.is_none() && ln.style.width_fit_content {
-        ln.dom_node.map(|id| measure_intrinsic_width(ctx, id))
-    } else {
-        shrink_to_fit
+    let avail_content = (containing_w - pad.horizontal() - bdr.horizontal() - mar.horizontal()).max(0.0);
+    let intrinsic = IntrinsicWidths {
+        width: if shrink_to_fit.is_none()
+            && ln.style.width.is_auto()
+            && ln.style.width_intrinsic.is_intrinsic()
+        {
+            ln.dom_node.map(|id| {
+                resolve_intrinsic_content_width(
+                    ctx,
+                    id,
+                    &ln.style,
+                    ln.style.width_intrinsic,
+                    avail_content,
+                    false,
+                )
+            })
+        } else {
+            None
+        },
+        min: if ln.style.min_width.is_auto() && ln.style.min_width_intrinsic.is_intrinsic() {
+            ln.dom_node.map(|id| {
+                resolve_intrinsic_content_width(
+                    ctx,
+                    id,
+                    &ln.style,
+                    ln.style.min_width_intrinsic,
+                    avail_content,
+                    true,
+                )
+            })
+        } else {
+            None
+        },
+        max: if matches!(ln.style.max_width, LengthVal::None)
+            && ln.style.max_width_intrinsic.is_intrinsic()
+        {
+            ln.dom_node.map(|id| {
+                resolve_intrinsic_content_width(
+                    ctx,
+                    id,
+                    &ln.style,
+                    ln.style.max_width_intrinsic,
+                    avail_content,
+                    true,
+                )
+            })
+        } else {
+            None
+        },
     };
     let content_w = resolve_box_width(
         &ln.style,
@@ -1724,7 +2068,8 @@ fn layout_normal_flow(
         &pad,
         &bdr,
         &mut mar,
-        eff_shrink,
+        shrink_to_fit,
+        intrinsic,
         allow_auto_margins,
     );
     let content_x = origin_x + mar.left + bdr.left + pad.left;
@@ -2132,7 +2477,7 @@ fn place_absolute(
     let is_replaced = child_id
         .and_then(|id| intrinsic_replaced_size(ctx, id, cst, cb.width, cb.height))
         .is_some();
-    let fit = if cst.width.is_auto() && (!both_x || cst.width_fit_content) {
+    let fit = if cst.width.is_auto() && !both_x && !cst.width_intrinsic.is_intrinsic() {
         Some(child_id.map_or(0., |id| measure_intrinsic_width(ctx, id)))
     } else {
         None
@@ -2163,7 +2508,7 @@ fn place_absolute(
     // CSS2.1 §10.6.4: non-replaced abspos/fixed element with `height: auto` (and not
     // `height: fit-content`) and both `top` and `bottom` specified stretches between them.
     let stretched_inset_h = if cst.height.is_auto()
-        && !cst.height_fit_content
+        && !cst.height_intrinsic.is_intrinsic()
         && (!is_replaced || stretchable_form_control)
         && let (Some(t), Some(b)) = (top_opt, bottom_opt)
     {
@@ -2427,16 +2772,21 @@ fn place_float_box(
     if *cursor_y >= *right_float_bottom {
         *right_float_x = cw;
     }
-    let preferred = measure_intrinsic_width(ctx, child_id);
-    let fit_w = if cst.width.is_auto() && preferred > cw {
-        // CSS 2.2 §10.3.5: a float can overflow a narrower containing
-        // block, including a zero-width one, down to its min-content size.
-        preferred.min(cw.max(min_content_width(ctx, child_id)))
+    let fit_w = if cst.width.is_auto() && cst.width_intrinsic.is_intrinsic() {
+        None
     } else {
-        preferred.min(cw)
+        let preferred = measure_intrinsic_width(ctx, child_id);
+        let w = if cst.width.is_auto() && preferred > cw {
+            // CSS 2.2 §10.3.5: a float can overflow a narrower containing
+            // block, including a zero-width one, down to its min-content size.
+            preferred.min(cw.max(min_content_width(ctx, child_id)))
+        } else {
+            preferred.min(cw)
+        };
+        Some(w)
     };
     let mut fbox = LayoutNode::new(Some(child_id), cst.clone());
-    layout_box_internal(ctx, &mut fbox, cx, cy + *cursor_y, cw, pos_cb, Some(fit_w));
+    layout_box_internal(ctx, &mut fbox, cx, cy + *cursor_y, cw, pos_cb, fit_w);
     let mb = fbox.dims.margin_box();
     if cst.float == FloatMode::Left {
         if *left_float_x + mb.width > *right_float_x && *left_float_x > 0.0 {
@@ -3062,7 +3412,7 @@ fn collect_inline_atoms(
                 if is_replaced_or_atomic_inline(ctx, nid)
                     || !matches!(cst.display, Display::Inline)
                 {
-                    let fit = if cst.width.is_auto() {
+                    let fit = if cst.width.is_auto() && !cst.width_intrinsic.is_intrinsic() {
                         Some(measure_intrinsic_width(ctx, nid).min(containing_w))
                     } else {
                         None
@@ -4420,8 +4770,11 @@ fn layout_grid_item(
     let justify = item.style.justify_self.unwrap_or(parent.justify_items);
     let auto_left = item.style.margin_left.is_auto();
     let auto_right = item.style.margin_right.is_auto();
-    if (justify != AlignItems::Stretch || auto_left || auto_right) && item.style.width.is_auto() {
-        item.style.width_fit_content = true;
+    if (justify != AlignItems::Stretch || auto_left || auto_right)
+        && item.style.width.is_auto()
+        && !item.style.width_intrinsic.is_intrinsic()
+    {
+        item.style.width_intrinsic = IntrinsicSize::FitContent;
     }
     item.bfc_item = true;
     layout_block(ctx, item, x, y, width, cb);

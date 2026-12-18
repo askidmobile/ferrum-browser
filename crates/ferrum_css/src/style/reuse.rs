@@ -7,8 +7,8 @@ use super::{
 };
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
 use crate::{
-    BoxSizing, ComputedStyle, Display, InteractionState, LengthVal, MediaViewport, ObjectFit,
-    Position, Stylesheet,
+    BoxSizing, ComputedStyle, Display, InteractionState, IntrinsicSize, LengthVal, MediaViewport,
+    ObjectFit, Position, Stylesheet,
 };
 use ferrum_html::{Document, ElementData, Namespace, NodeId, NodeKind};
 use std::{
@@ -417,8 +417,10 @@ impl StyleCache {
                     style.bottom = LengthVal::zero();
                     style.width = LengthVal::Px(viewport.width);
                     style.height = LengthVal::Px(viewport.height);
-                    style.width_fit_content = false;
-                    style.height_fit_content = false;
+                    style.width_intrinsic = IntrinsicSize::None;
+                    style.min_width_intrinsic = IntrinsicSize::None;
+                    style.max_width_intrinsic = IntrinsicSize::None;
+                    style.height_intrinsic = IntrinsicSize::None;
                     style.min_width = LengthVal::zero();
                     style.min_height = LengthVal::zero();
                     style.max_width = LengthVal::None;
@@ -507,7 +509,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.z_index != new.z_index
         || old.has_z_index != new.has_z_index
         || old.transforms != new.transforms
-        || old.motion.is_some() != new.motion.is_some()
+        || old.motion != new.motion
         || old.stacking_context_flags() != new.stacking_context_flags()
         || old.float != new.float
         || old.clear != new.clear
@@ -534,12 +536,17 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.border_bottom_color != new.border_bottom_color
         || old.border_left_color != new.border_left_color
         || old.border_radius != new.border_radius
+        || old.border_radius_len != new.border_radius_len
         || old.color != new.color
         || old.background_color != new.background_color
         || old.background_image_url != new.background_image_url
         || old.background_pattern != new.background_pattern
+        || old.background_pos_x != new.background_pos_x
+        || old.background_pos_y != new.background_pos_y
         || old.background_layers.len() != new.background_layers.len()
-        || old.background_layers.iter().zip(&new.background_layers).any(|(a, b)| a.pattern != b.pattern)
+        || old.background_layers.iter().zip(&new.background_layers).any(|(a, b)| {
+            a.pattern != b.pattern || a.pos_x != b.pos_x || a.pos_y != b.pos_y
+        })
         || !match (&old.background_gradient, &new.background_gradient) {
             (None, None) => true,
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
@@ -549,7 +556,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.stroke != new.stroke
         || old.vector != new.vector
         || old.opacity != new.opacity
-        || old.filters.is_some() != new.filters.is_some()
+        || old.filters != new.filters
         || old.visibility_hidden != new.visibility_hidden
         || old.overflow_x != new.overflow_x
         || old.overflow_y != new.overflow_y
@@ -585,8 +592,16 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.box_shadows != new.box_shadows
         || old.before_content != new.before_content
         || old.after_content != new.after_content
-        || old.before_block.is_some() != new.before_block.is_some()
-        || old.after_block.is_some() != new.after_block.is_some()
+        || match (&old.before_block, &new.before_block) {
+            (Some(a), Some(b)) => hover_style_differs(a, b),
+            (None, None) => false,
+            _ => true,
+        }
+        || match (&old.after_block, &new.after_block) {
+            (Some(a), Some(b)) => hover_style_differs(a, b),
+            (None, None) => false,
+            _ => true,
+        }
         || old.after_positioned.is_some() != new.after_positioned.is_some()
         || old.mask_image_url != new.mask_image_url
         || match (&old.mask_gradients, &new.mask_gradients) {
@@ -597,9 +612,13 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.content_url != new.content_url
         || old.appearance_none != new.appearance_none
         || old.accent_color != new.accent_color
-        || old.height_fit_content != new.height_fit_content
+        || old.width_intrinsic != new.width_intrinsic
+        || old.min_width_intrinsic != new.min_width_intrinsic
+        || old.max_width_intrinsic != new.max_width_intrinsic
+        || old.height_intrinsic != new.height_intrinsic
         || old.clip_rect != new.clip_rect
         || old.clip_inset != new.clip_inset
+        || old.clip_path != new.clip_path
         || old.object_fit != new.object_fit
         || old.object_position != new.object_position
 }

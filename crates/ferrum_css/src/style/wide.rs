@@ -17,6 +17,9 @@ fn inherited(name: &str) -> bool {
             | "fill-opacity"
             | "stroke-opacity"
             | "stroke-width"
+            | "stroke-linecap"
+            | "stroke-dashoffset"
+            | "stroke-dasharray"
             | "fill-rule"
             | "text-anchor"
             | "dominant-baseline"
@@ -97,7 +100,7 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "isolation" => fields!(isolate),
         "backdrop-filter" | "-webkit-backdrop-filter" => fields!(has_backdrop_filter),
         "clip" => fields!(clip_rect),
-        "clip-path" | "-webkit-clip-path" => fields!(has_clip_path, clip_inset),
+        "clip-path" | "-webkit-clip-path" => fields!(has_clip_path, clip_inset, clip_path),
         "mix-blend-mode" => fields!(mix_blend_mode_non_normal),
         "perspective" | "-webkit-perspective" => fields!(has_perspective),
         "transform-style" | "-webkit-transform-style" => fields!(preserve_3d),
@@ -109,10 +112,24 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
             st.transforms.set(name, from.transforms.get(name).clone());
         }
         "transform-origin" | "-webkit-transform-origin" => st.transforms.origin = from.transforms.origin.clone(),
-        "width" | "inline-size" => fields!(width, width_fit_content),
-        "min-width" | "min-inline-size" => fields!(min_width),
-        "max-width" | "max-inline-size" => fields!(max_width),
-        "height" | "block-size" => fields!(height, height_fit_content),
+        prop if {
+            let p = prop.strip_prefix("-webkit-").unwrap_or(prop);
+            p == "animation"
+                || p == "transition"
+                || p.starts_with("animation-")
+                || p.starts_with("transition-")
+        } =>
+        {
+            if from.motion.is_some() || st.motion.is_some() {
+                st.motion
+                    .get_or_insert_with(Default::default)
+                    .reset_property(prop, from.motion.as_deref());
+            }
+        }
+        "width" | "inline-size" => fields!(width, width_intrinsic),
+        "min-width" | "min-inline-size" => fields!(min_width, min_width_intrinsic),
+        "max-width" | "max-inline-size" => fields!(max_width, max_width_intrinsic),
+        "height" | "block-size" => fields!(height, height_intrinsic),
         "min-height" | "min-block-size" => fields!(min_height),
         "max-height" | "max-block-size" => fields!(max_height),
         "aspect-ratio" => fields!(aspect_ratio),
@@ -132,11 +149,11 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "padding-right" | "padding-inline-end" => fields!(padding_right),
         "padding-bottom" | "padding-block-end" => fields!(padding_bottom),
         "padding-left" | "padding-inline-start" => fields!(padding_left),
-        "border-radius" | "-webkit-border-radius" => fields!(border_radius),
-        "border-top-left-radius" => st.border_radius[0] = from.border_radius[0],
-        "border-top-right-radius" => st.border_radius[1] = from.border_radius[1],
-        "border-bottom-right-radius" => st.border_radius[2] = from.border_radius[2],
-        "border-bottom-left-radius" => st.border_radius[3] = from.border_radius[3],
+        "border-radius" | "-webkit-border-radius" => fields!(border_radius, border_radius_len),
+        "border-top-left-radius" => st.set_border_radius_corner(0, from.border_radius_len[0].clone()),
+        "border-top-right-radius" => st.set_border_radius_corner(1, from.border_radius_len[1].clone()),
+        "border-bottom-right-radius" => st.set_border_radius_corner(2, from.border_radius_len[2].clone()),
+        "border-bottom-left-radius" => st.set_border_radius_corner(3, from.border_radius_len[3].clone()),
         "border" => fields!(
             raw_border_width,
             border_style_none,
@@ -242,10 +259,19 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "appearance" | "-webkit-appearance" | "-moz-appearance" => fields!(appearance_none),
         "accent-color" => fields!(accent_color),
         "color" => fields!(color),
-        "fill" => fields!(fill),
-        "stroke" => fields!(stroke),
-        "fill-opacity" | "stroke-opacity" | "stroke-width" | "fill-rule" | "text-anchor"
-        | "dominant-baseline" => vector::copy(st, from, name),
+        "fill" => {
+            fields!(fill);
+            st.set_fill_url(from.vector_style().fill_url.clone());
+        }
+        "stroke" => {
+            fields!(stroke);
+            st.set_stroke_url(from.vector_style().stroke_url.clone());
+        }
+        "fill-opacity" | "stroke-opacity" | "stroke-width" | "stroke-linecap"
+        | "stroke-dashoffset" | "stroke-dasharray" | "fill-rule" | "text-anchor"
+        | "dominant-baseline" => {
+            vector::copy(st, from, name)
+        }
         "color-scheme" => fields!(dark_color_scheme),
         "opacity" => fields!(opacity),
         "filter" | "-webkit-filter" => fields!(filters),

@@ -59,12 +59,67 @@ impl Line {
     }
 }
 
+fn clamp_stretched_content_width(
+    ctx: &mut LayoutSession<'_, '_>,
+    id: Option<NodeId>,
+    style: &ComputedStyle,
+    cw: f32,
+    pb: f32,
+    avail_c: f32,
+) -> f32 {
+    let border_box = style.box_sizing == BoxSizing::BorderBox;
+    let mut content_w = avail_c;
+    if let Some(max) = style.max_width.resolve(cw) {
+        let xw = if border_box {
+            (max - pb).max(0.)
+        } else {
+            max.max(0.)
+        };
+        content_w = content_w.min(xw);
+    } else if matches!(style.max_width, LengthVal::None)
+        && style.max_width_intrinsic.is_intrinsic()
+        && let Some(id) = id
+    {
+        let xw = resolve_intrinsic_content_width(
+            ctx,
+            id,
+            style,
+            style.max_width_intrinsic,
+            avail_c,
+            true,
+        );
+        content_w = content_w.min(xw.max(0.));
+    }
+    if let Some(min) = style.min_width.resolve(cw) {
+        let mw = if border_box {
+            (min - pb).max(0.)
+        } else {
+            min.max(0.)
+        };
+        content_w = content_w.max(mw);
+    } else if style.min_width.is_auto()
+        && style.min_width_intrinsic.is_intrinsic()
+        && let Some(id) = id
+    {
+        let mw = resolve_intrinsic_content_width(
+            ctx,
+            id,
+            style,
+            style.min_width_intrinsic,
+            avail_c,
+            true,
+        );
+        content_w = content_w.max(mw.max(0.));
+    }
+    content_w
+}
+
 fn stretch(item: &ComputedStyle, parent: &ComputedStyle) -> bool {
     item.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
         && !item.margin_left.is_auto()
         && !item.margin_right.is_auto()
         && item.width.is_auto()
-        && !item.width_fit_content
+        && !item.width_intrinsic.is_intrinsic()
 }
 
 fn initial(
@@ -106,7 +161,7 @@ fn initial(
         item.style.margin_right = LengthVal::zero();
     }
     let mut fit = None;
-    if style.width.is_auto() {
+    if style.width.is_auto() && !style.width_intrinsic.is_intrinsic() {
         if !single || !stretch(&style, &parent.style) {
             fit = Some(
                 measure_intrinsic_width(ctx, id)
@@ -130,19 +185,17 @@ fn initial(
         }) {
             // Constrain a replaced element before computing its intrinsic ratio.
             let (pad, border, margin) = resolve_edges(&style, cw);
-            let pb = if style.box_sizing == BoxSizing::BorderBox {
-                0.
-            } else {
-                pad.horizontal() + border.horizontal()
-            };
-            let mut target = (cw - margin.horizontal() - pb).max(0.);
-            if let Some(max) = style.max_width.resolve(cw) {
-                target = target.min(max);
-            }
-            if let Some(min) = style.min_width.resolve(cw) {
-                target = target.max(min);
-            }
-            item.style.width = LengthVal::Px(target);
+            let pb = pad.horizontal() + border.horizontal();
+            let avail_c = (cw - margin.horizontal() - pb).max(0.);
+            let content_w = clamp_stretched_content_width(ctx, Some(id), &style, cw, pb, avail_c);
+            item.style.width = LengthVal::Px(
+                content_w
+                    + if style.box_sizing == BoxSizing::BorderBox {
+                        pb
+                    } else {
+                        0.
+                    },
+            );
         }
     }
     layout_box_internal(ctx, &mut item, 0., 0., cw.max(fit.unwrap_or(0.)), cb, fit);
@@ -162,14 +215,8 @@ fn resize(
     let border_box = forced.box_sizing == BoxSizing::BorderBox;
     let pb = item.dims.padding.horizontal() + item.dims.border.horizontal();
     let content_width = if let Some(w) = outer_width {
-        let mut w = (w - item.dims.margin.horizontal() - if border_box { 0. } else { pb }).max(0.);
-        if let Some(max) = forced.max_width.resolve(cw) {
-            w = w.min(max);
-        }
-        if let Some(min) = forced.min_width.resolve(cw) {
-            w = w.max(min);
-        }
-        if border_box { (w - pb).max(0.) } else { w }
+        let avail_c = (w - item.dims.margin.horizontal() - pb).max(0.);
+        clamp_stretched_content_width(ctx, item.dom_node, &forced, cw, pb, avail_c)
     } else {
         item.dims.content.width
     };
