@@ -10,7 +10,7 @@ use crate::value::{
 use crate::vm::JsRuntime;
 use dsp::{
     BufferSnapshot, FilterType, GraphNode, GraphNodeKind, MAX_RENDER_NODES, MAX_RENDER_WORK_BYTES,
-    ParamEvent, ParamSnapshot, Waveform, cancel_and_hold, render_graph,
+    ParamEvent, ParamSnapshot, SAMPLE_TIME_EPS, Waveform, cancel_and_hold, render_graph,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -87,6 +87,8 @@ enum NodeKind {
 struct AudioNodeData {
     ctx: ObjId,
     kind: NodeKind,
+    num_inputs: u32,
+    num_outputs: u32,
     outputs: Vec<ObjId>,
     param_outputs: Vec<ObjId>,
     inputs: Vec<ObjId>,
@@ -126,6 +128,7 @@ struct PendingRender {
     ctx: ObjId,
     buffer: ObjId,
     promise: ObjId,
+    ended_sources: Vec<(f64, ObjId)>,
 }
 
 #[derive(Default)]
@@ -135,14 +138,18 @@ pub(crate) struct State {
     nodes: HashMap<ObjId, AudioNodeData>,
     params: HashMap<ObjId, AudioParamData>,
     pending_renders: VecDeque<PendingRender>,
+    active_renders: Vec<PendingRender>,
 }
 
 impl State {
     pub(crate) fn trace(&self, mut mark: impl FnMut(ObjId)) {
-        for r in &self.pending_renders {
+        for r in self.pending_renders.iter().chain(self.active_renders.iter()) {
             mark(r.ctx);
             mark(r.buffer);
             mark(r.promise);
+            for &(_, src_id) in &r.ended_sources {
+                mark(src_id);
+            }
         }
     }
 
@@ -636,6 +643,8 @@ fn make_audio_node(rt: &mut JsRuntime, ctx_id: ObjId, method: &str) -> ObjId {
         AudioNodeData {
             ctx: ctx_id,
             kind,
+            num_inputs: num_inputs as u32,
+            num_outputs: num_outputs as u32,
             outputs: Vec::new(),
             param_outputs: Vec::new(),
             inputs: Vec::new(),
@@ -661,6 +670,8 @@ fn make_destination(rt: &mut JsRuntime, ctx_id: ObjId, max_channels: u32) -> Obj
         AudioNodeData {
             ctx: ctx_id,
             kind: NodeKind::Destination,
+            num_inputs: 1,
+            num_outputs: 0,
             outputs: Vec::new(),
             param_outputs: Vec::new(),
             inputs: Vec::new(),
@@ -729,11 +740,12 @@ fn read_prop_bool(rt: &JsRuntime, id: ObjId, key: &str) -> bool {
 
 fn build_and_render_offline_graph(
     rt: &mut JsRuntime,
+    ctx_id: ObjId,
     destination: ObjId,
     channels: u32,
     length: u32,
     sample_rate: f32,
-) -> Result<Vec<Vec<f32>>, JsVal> {
+) -> Result<(Vec<Vec<f32>>, Vec<(f64, ObjId)>), JsVal> {
     // Discover all upstream nodes reachable from `destination` (including AudioParam modulators).
     let mut visited = HashSet::new();
     let mut queue = VecDeque::new();
@@ -938,30 +950,199 @@ fn build_and_render_offline_graph(
         graph.insert(node_id, GraphNode { inputs, kind });
     }
 
+    let sr = f64::from(sample_rate);
     let output = render_graph(
         &graph,
         destination,
         channels as usize,
         length as usize,
-        f64::from(sample_rate),
+        sr,
         snapshot_bytes,
     )
     .map_err(|msg| rt.throw_str(msg))?;
     for (comp_id, reduction) in output.compressor_reductions {
         rt.set_prop_raw(comp_id, "reduction", JsVal::Number(reduction));
     }
-    Ok(output.channels)
+
+    let mut ended_sources = output.ended_sources;
+    let render_dur = f64::from(length) / sr.max(1.0);
+    // Also detect started sources belonging to this context that were not
+    // evaluated by `render_graph` (e.g. disconnected or inside a silenced cycle).
+    let extra_sources: Vec<(ObjId, NodeKind)> = rt
+        .web_audio
+        .nodes
+        .iter()
+        .filter(|(id, node)| node.ctx == ctx_id && !output.evaluated_nodes.contains(id))
+        .filter_map(|(&id, node)| match node.kind {
+            NodeKind::Oscillator {
+                frequency,
+                detune,
+                start_time: Some(t0),
+                stop_time,
+            } => Some((
+                id,
+                NodeKind::Oscillator {
+                    frequency,
+                    detune,
+                    start_time: Some(t0),
+                    stop_time,
+                },
+            )),
+            NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                start_time: Some(t0),
+                start_offset,
+                start_duration,
+                stop_time,
+            } => Some((
+                id,
+                NodeKind::BufferSource {
+                    playback_rate,
+                    detune,
+                    start_time: Some(t0),
+                    start_offset,
+                    start_duration,
+                    stop_time,
+                },
+            )),
+            _ => None,
+        })
+        .collect();
+
+    for (node_id, kind) in extra_sources {
+        match kind {
+            NodeKind::Oscillator {
+                stop_time: Some(t1),
+                ..
+            } => {
+                let stop_sec = t1.max(0.0);
+                if stop_sec * sr <= f64::from(length) + SAMPLE_TIME_EPS {
+                    ended_sources.push((stop_sec.min(render_dur), node_id));
+                }
+            }
+            NodeKind::BufferSource {
+                playback_rate,
+                detune,
+                start_time: Some(t0),
+                start_offset,
+                start_duration,
+                stop_time,
+            } => {
+                let start_sec = t0.max(0.0);
+                let start_frame = start_sec * sr;
+                if let Some(t1) = stop_time
+                    && t1.max(0.0) * sr <= f64::from(length) + SAMPLE_TIME_EPS
+                {
+                    ended_sources.push((t1.max(0.0).min(render_dur), node_id));
+                } else if start_frame <= f64::from(length) + SAMPLE_TIME_EPS {
+                    let buf_meta = match rt.heap[node_id.0].props.get("buffer").map(|s| &s.value) {
+                        Some(&JsVal::Object(buf_id)) => rt
+                            .web_audio
+                            .buffers
+                            .get(&buf_id)
+                            .map(|b| (b.length as usize, f64::from(b.sample_rate))),
+                        _ => None,
+                    };
+                    match buf_meta {
+                        None | Some((0, _)) => {
+                            ended_sources.push((start_sec.min(render_dur), node_id));
+                        }
+                        Some((src_len, buf_sr)) => {
+                            let loop_playback = read_prop_bool(rt, node_id, "loop");
+                            let max_content = start_duration.map(|d| d.max(0.0) * buf_sr);
+                            if max_content.is_some_and(|limit| limit <= 0.0) {
+                                ended_sources.push((start_sec.min(render_dur), node_id));
+                            } else {
+                                let pos0 = start_offset.max(0.0) * buf_sr;
+                                if !loop_playback && (pos0 < 0.0 || pos0 >= src_len as f64) {
+                                    ended_sources.push((start_sec.min(render_dur), node_id));
+                                } else {
+                                    let rate = param_base_value(rt, playback_rate)
+                                        * 2.0_f64.powf(param_base_value(rt, detune) / 1200.0)
+                                        * (buf_sr / sr);
+                                    if rate.is_finite() && rate.abs() > 0.0 {
+                                        let edge_frames = if !loop_playback {
+                                            if rate > 0.0 {
+                                                Some(((src_len as f64 - pos0).max(0.0) / rate).ceil())
+                                            } else {
+                                                Some((pos0 / (-rate)).floor() + 1.0)
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        let dur_frames =
+                                            max_content.map(|limit| limit / rate.abs());
+                                        let frames_needed = match (edge_frames, dur_frames) {
+                                            (Some(a), Some(b)) => Some(a.min(b)),
+                                            (a, b) => a.or(b),
+                                        };
+                                        if let Some(frames_needed) = frames_needed {
+                                            let end_frame = start_frame + frames_needed;
+                                            if end_frame <= f64::from(length) + SAMPLE_TIME_EPS {
+                                                ended_sources.push((
+                                                    (end_frame / sr).min(render_dur),
+                                                    node_id,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ended_sources.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
+    let mut seen_ended = HashSet::with_capacity(ended_sources.len());
+    ended_sources.retain(|(_, id)| seen_ended.insert(*id));
+    Ok((output.channels, ended_sources))
+}
+
+fn disconnect_all_outputs(rt: &mut JsRuntime, src_id: ObjId) {
+    let (outs, pouts) = {
+        let node = rt.web_audio.nodes.get_mut(&src_id).unwrap();
+        (
+            std::mem::take(&mut node.outputs),
+            std::mem::take(&mut node.param_outputs),
+        )
+    };
+    for dst in outs {
+        if let Some(n) = rt.web_audio.nodes.get_mut(&dst) {
+            n.inputs.retain(|&id| id != src_id);
+        }
+    }
+    for p in pouts {
+        if let Some(param) = rt.web_audio.params.get_mut(&p) {
+            param.inputs.retain(|&id| id != src_id);
+        }
+    }
 }
 
 fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<JsVal, JsVal> {
-    let Some(PendingRender {
-        ctx,
-        buffer,
-        promise,
-    }) = rt.web_audio.pending_renders.pop_front()
-    else {
+    let Some(render) = rt.web_audio.pending_renders.pop_front() else {
         return Ok(JsVal::Undefined);
     };
+    let ctx = render.ctx;
+    let buffer = render.buffer;
+    let promise = render.promise;
+    let ended_sources = render.ended_sources.clone();
+    // Keep `ctx`, `buffer`, `promise`, and `ended_sources` GC-rooted across all
+    // JS `onended` / `oncomplete` callbacks triggered below.
+    rt.web_audio.active_renders.push(render);
+
+    for (ended_time, src_id) in ended_sources {
+        if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
+            data.current_time = ended_time;
+        }
+        let ev = crate::events::create(rt, "ended", true);
+        crate::events::dispatch(rt, src_id, ev);
+    }
+
     if let Some(data) = rt.web_audio.contexts.get_mut(&ctx) {
         data.state = "closed";
         if let Some(off) = &data.offline {
@@ -977,6 +1158,7 @@ fn finish_offline_render(rt: &mut JsRuntime, _: JsVal, _: &[JsVal]) -> Result<Js
     rt.heap[ev.0].put("renderedBuffer", slot);
     crate::events::dispatch(rt, ctx, ev);
     rt.settle_promise(promise, JsVal::Object(buffer), false);
+    rt.web_audio.active_renders.retain(|r| r.promise != promise);
     Ok(JsVal::Undefined)
 }
 
@@ -1103,8 +1285,27 @@ pub(super) fn install(rt: &mut JsRuntime) {
                 "TypeError: Failed to execute 'connect' on 'AudioNode': destination must be an AudioNode or AudioParam.",
             ));
         };
-        let src_ctx = rt.web_audio.nodes[&src_id].ctx;
-        if let Some(dst_ctx) = rt.web_audio.nodes.get(&dst_id).map(|n| n.ctx) {
+        let (src_ctx, src_outputs_count) = {
+            let src = &rt.web_audio.nodes[&src_id];
+            (src.ctx, src.num_outputs)
+        };
+        let output_idx = match args.get(1) {
+            Some(v) if !matches!(v, JsVal::Undefined) => integer_bits(rt.number_checked(v)?),
+            _ => 0,
+        };
+        if let Some((dst_ctx, dst_inputs_count)) = rt
+            .web_audio
+            .nodes
+            .get(&dst_id)
+            .map(|n| (n.ctx, n.num_inputs))
+        {
+            let input_idx = match args.get(2) {
+                Some(v) if !matches!(v, JsVal::Undefined) => integer_bits(rt.number_checked(v)?),
+                _ => 0,
+            };
+            if output_idx >= src_outputs_count || input_idx >= dst_inputs_count {
+                return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+            }
             if src_ctx != dst_ctx {
                 return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
             }
@@ -1119,6 +1320,9 @@ pub(super) fn install(rt: &mut JsRuntime) {
             return Ok(JsVal::Object(dst_id));
         }
         if let Some(param_ctx) = rt.web_audio.params.get(&dst_id).map(|p| p.ctx) {
+            if output_idx >= src_outputs_count {
+                return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+            }
             if src_ctx != param_ctx {
                 return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
             }
@@ -1138,63 +1342,96 @@ pub(super) fn install(rt: &mut JsRuntime) {
     });
     rt.set_native_method(node_proto, "disconnect", |rt, this, args| {
         let src_id = require_node(rt, &this)?;
+        let src_outputs_count = rt.web_audio.nodes[&src_id].num_outputs;
         match args.first() {
-            None | Some(JsVal::Undefined) => {
-                let (outs, pouts) = {
-                    let node = rt.web_audio.nodes.get_mut(&src_id).unwrap();
-                    (
-                        std::mem::take(&mut node.outputs),
-                        std::mem::take(&mut node.param_outputs),
-                    )
-                };
-                for dst in outs {
-                    if let Some(n) = rt.web_audio.nodes.get_mut(&dst) {
-                        n.inputs.retain(|&id| id != src_id);
-                    }
-                }
-                for p in pouts {
-                    if let Some(param) = rt.web_audio.params.get_mut(&p) {
-                        param.inputs.retain(|&id| id != src_id);
-                    }
-                }
+            None => {
+                disconnect_all_outputs(rt, src_id);
                 Ok(JsVal::Undefined)
             }
-            Some(&JsVal::Object(dst_id)) => {
-                let removed_node = {
-                    let outs = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().outputs;
-                    if let Some(pos) = outs.iter().position(|&id| id == dst_id) {
-                        outs.remove(pos);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if removed_node {
-                    if let Some(n) = rt.web_audio.nodes.get_mut(&dst_id) {
-                        n.inputs.retain(|&id| id != src_id);
-                    }
-                    return Ok(JsVal::Undefined);
-                }
-                let removed_param = {
-                    let pouts = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().param_outputs;
-                    if let Some(pos) = pouts.iter().position(|&id| id == dst_id) {
-                        pouts.remove(pos);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if removed_param {
-                    if let Some(param) = rt.web_audio.params.get_mut(&dst_id) {
-                        param.inputs.retain(|&id| id != src_id);
-                    }
-                    return Ok(JsVal::Undefined);
-                }
-                Err(throw_dom_exception(rt, 15, "InvalidAccessError"))
+            Some(JsVal::Undefined) if args.len() == 1 => {
+                disconnect_all_outputs(rt, src_id);
+                Ok(JsVal::Undefined)
             }
-            _ => Err(rt.throw_str(
+            Some(JsVal::Undefined) => Err(rt.throw_str(
                 "TypeError: Failed to execute 'disconnect' on 'AudioNode': invalid destination.",
             )),
+            Some(&JsVal::Object(dst_id)) => {
+                if let Some(dst_inputs_count) =
+                    rt.web_audio.nodes.get(&dst_id).map(|n| n.num_inputs)
+                {
+                    if let Some(v) = args.get(1)
+                        && !matches!(v, JsVal::Undefined)
+                        && integer_bits(rt.number_checked(v)?) >= src_outputs_count
+                    {
+                        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+                    }
+                    if let Some(v) = args.get(2)
+                        && !matches!(v, JsVal::Undefined)
+                        && integer_bits(rt.number_checked(v)?) >= dst_inputs_count
+                    {
+                        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+                    }
+                    let removed_node = {
+                        let outs = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().outputs;
+                        if let Some(pos) = outs.iter().position(|&id| id == dst_id) {
+                            outs.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if removed_node {
+                        if let Some(n) = rt.web_audio.nodes.get_mut(&dst_id) {
+                            n.inputs.retain(|&id| id != src_id);
+                        }
+                        return Ok(JsVal::Undefined);
+                    }
+                    return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
+                }
+                if rt.web_audio.params.contains_key(&dst_id) {
+                    if let Some(v) = args.get(1)
+                        && !matches!(v, JsVal::Undefined)
+                        && integer_bits(rt.number_checked(v)?) >= src_outputs_count
+                    {
+                        return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+                    }
+                    let removed_param = {
+                        let pouts = &mut rt.web_audio.nodes.get_mut(&src_id).unwrap().param_outputs;
+                        if let Some(pos) = pouts.iter().position(|&id| id == dst_id) {
+                            pouts.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if removed_param {
+                        if let Some(param) = rt.web_audio.params.get_mut(&dst_id) {
+                            param.inputs.retain(|&id| id != src_id);
+                        }
+                        return Ok(JsVal::Undefined);
+                    }
+                    return Err(throw_dom_exception(rt, 15, "InvalidAccessError"));
+                }
+                Err(rt.throw_str(
+                    "TypeError: Failed to execute 'disconnect' on 'AudioNode': invalid destination.",
+                ))
+            }
+            Some(JsVal::Null) => Err(rt.throw_str(
+                "TypeError: Failed to execute 'disconnect' on 'AudioNode': invalid destination.",
+            )),
+            Some(val) => {
+                if args.len() > 1 && !matches!(args[1], JsVal::Undefined) {
+                    return Err(rt.throw_str(
+                        "TypeError: Failed to execute 'disconnect' on 'AudioNode': invalid destination.",
+                    ));
+                }
+                let output_idx = integer_bits(rt.number_checked(val)?);
+                if output_idx >= src_outputs_count {
+                    return Err(throw_dom_exception(rt, 1, "IndexSizeError"));
+                }
+                disconnect_all_outputs(rt, src_id);
+                Ok(JsVal::Undefined)
+            }
         }
     });
     idl::finish(rt, "AudioNode", Some("EventTarget"), 0, "connect", "");
@@ -1212,6 +1449,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
 
     // `OscillatorNode` (inherits `AudioNode`)
     let (_, osc_proto) = crate::channels::interface(rt, "OscillatorNode", illegal, false);
+    rt.set_hidden(osc_proto, "onended", JsVal::Null);
     rt.set_native_method(osc_proto, "start", |rt, this, args| {
         let id = require_node(rt, &this)?;
         let when = match args.first() {
@@ -1247,6 +1485,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
 
     // `AudioBufferSourceNode` (inherits `AudioNode`)
     let (_, src_proto) = crate::channels::interface(rt, "AudioBufferSourceNode", illegal, false);
+    rt.set_hidden(src_proto, "onended", JsVal::Null);
     rt.set_native_method(src_proto, "start", |rt, this, args| {
         let id = require_node(rt, &this)?;
         let when = match args.first() {
@@ -1721,16 +1960,22 @@ pub(super) fn install(rt: &mut JsRuntime) {
                 ctx.sample_rate,
             )
         };
-        let rendered_channels =
-            match build_and_render_offline_graph(rt, destination, channels, length, sample_rate) {
-                Ok(ch) => ch,
-                Err(err) => {
-                    if let Some(ctx) = rt.web_audio.contexts.get_mut(&id) {
-                        ctx.state = "closed";
-                    }
-                    return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        let (rendered_channels, ended_sources) = match build_and_render_offline_graph(
+            rt,
+            id,
+            destination,
+            channels,
+            length,
+            sample_rate,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(ctx) = rt.web_audio.contexts.get_mut(&id) {
+                    ctx.state = "closed";
                 }
-            };
+                return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+            }
+        };
         let buffer = alloc_audio_buffer(
             rt,
             None,
@@ -1744,6 +1989,7 @@ pub(super) fn install(rt: &mut JsRuntime) {
             ctx: id,
             buffer,
             promise,
+            ended_sources,
         });
         let cb = rt.alloc_native_fn("finishOfflineRender", finish_offline_render);
         rt.enqueue_callback_microtask(cb);

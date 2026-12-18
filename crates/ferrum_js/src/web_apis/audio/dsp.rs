@@ -10,6 +10,11 @@ use std::sync::Arc;
 
 pub(super) const MAX_RENDER_NODES: usize = 256;
 pub(super) const MAX_RENDER_WORK_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const SAMPLE_TIME_EPS: f64 = 1e-9;
+
+const WAVETABLE_SIZE: usize = 4096;
+const MAX_WAVETABLE_HARMONIC: usize = WAVETABLE_SIZE / 2 - 1;
+const DIRECT_FOURIER_THRESHOLD: usize = 64;
 
 #[derive(Clone)]
 pub(super) enum ParamEvent {
@@ -482,6 +487,270 @@ impl GraphNode {
 pub(super) struct RenderOutput {
     pub(super) channels: Vec<Vec<f32>>,
     pub(super) compressor_reductions: Vec<(ObjId, f64)>,
+    pub(super) ended_sources: Vec<(f64, ObjId)>,
+    pub(super) evaluated_nodes: HashSet<ObjId>,
+}
+
+/// First integer sample index `i` in `0..=length` whose sample time `i / sample_rate`
+/// is at or after `time_sec` (tolerating `SAMPLE_TIME_EPS` frames of float rounding).
+#[inline]
+pub(super) fn ceil_frame_index(time_sec: f64, sample_rate: f64, length: usize) -> usize {
+    let frame = time_sec.max(0.0) * sample_rate;
+    if frame <= SAMPLE_TIME_EPS {
+        0
+    } else {
+        (frame - SAMPLE_TIME_EPS).ceil().min(length as f64) as usize
+    }
+}
+
+/// Computes W3C Web Audio `AudioBufferSourceNode` loop bounds `(loop_lo, loop_hi)`
+/// in source-buffer samples.
+#[inline]
+fn compute_loop_bounds(
+    loop_playback: bool,
+    loop_start: f64,
+    loop_end: f64,
+    buf_sample_rate: f64,
+    src_len: usize,
+) -> (f64, f64) {
+    let dur = src_len as f64;
+    if !loop_playback || src_len == 0 {
+        return (0.0, dur);
+    }
+    let ls = (loop_start.max(0.0) * buf_sample_rate).clamp(0.0, dur);
+    let le = (loop_end.max(0.0) * buf_sample_rate).clamp(0.0, dur);
+    if le > ls {
+        (ls, le)
+    } else if loop_end == 0.0 && ls < dur {
+        (ls, dur)
+    } else {
+        (0.0, dur)
+    }
+}
+
+#[inline]
+fn wrap_into_loop(offset: f64, loop_lo: f64, loop_hi: f64, loop_span: f64) -> f64 {
+    let wrapped = loop_lo + offset.rem_euclid(loop_span);
+    if wrapped >= loop_hi { loop_lo } else { wrapped }
+}
+
+/// Tracks entry into `[loop_lo, loop_hi)` and wraps both forward (`>= loop_hi`)
+/// and reverse (`< loop_lo` once entered, or `< 0.0` before entry) playheads.
+#[inline]
+fn wrap_loop_pos(
+    pos: &mut f64,
+    entered_loop: &mut bool,
+    loop_lo: f64,
+    loop_hi: f64,
+    loop_span: f64,
+) {
+    if *entered_loop {
+        if *pos >= loop_hi || *pos < loop_lo {
+            *pos = wrap_into_loop(*pos - loop_lo, loop_lo, loop_hi, loop_span);
+        }
+    } else if *pos >= loop_hi {
+        *pos = wrap_into_loop(*pos - loop_lo, loop_lo, loop_hi, loop_span);
+        *entered_loop = true;
+    } else if *pos < 0.0 {
+        *pos = wrap_into_loop(loop_span + *pos, loop_lo, loop_hi, loop_span);
+        *entered_loop = true;
+    } else if *pos >= loop_lo {
+        *entered_loop = true;
+    }
+}
+
+/// Largest harmonic integer `k >= 0` strictly below Nyquist (`k * |f| < sample_rate / 2`).
+#[inline]
+fn max_bandlimited_harmonic(abs_freq: f64, sample_rate: f64) -> usize {
+    if !abs_freq.is_finite() || abs_freq < 0.0 || sample_rate <= 0.0 {
+        return 0;
+    }
+    let nyquist = 0.5 * sample_rate;
+    if abs_freq >= nyquist {
+        return 0;
+    }
+    if abs_freq == 0.0 {
+        return MAX_WAVETABLE_HARMONIC;
+    }
+    let ratio = nyquist / abs_freq;
+    if ratio > (MAX_WAVETABLE_HARMONIC + 1) as f64 {
+        return MAX_WAVETABLE_HARMONIC;
+    }
+    let mut k = ratio.floor() as usize;
+    while k > 0 && (k as f64) * abs_freq >= nyquist * (1.0 - 1e-12) {
+        k -= 1;
+    }
+    k.min(MAX_WAVETABLE_HARMONIC)
+}
+
+/// Quantizes `max_k` downward to 4 steps per octave for sweeping oscillators so
+/// wavetables never include harmonics at/above Nyquist while bounding table count.
+#[inline]
+fn quantize_harmonic_limit(max_k: usize) -> usize {
+    let clamped = max_k.min(MAX_WAVETABLE_HARMONIC);
+    if clamped <= DIRECT_FOURIER_THRESHOLD {
+        return clamped;
+    }
+    let top_bit = usize::BITS - 1 - clamped.leading_zeros();
+    let step = 1usize << top_bit.saturating_sub(2);
+    (clamped / step) * step
+}
+
+/// Evaluates the exact W3C Web Audio band-limited Fourier series for `max_k <= 64`
+/// using Chebyshev trig recurrence (zero DC component, zero aliasing).
+fn eval_bandlimited_direct(waveform: Waveform, phase: f64, max_k: usize) -> f64 {
+    if max_k == 0 {
+        return 0.0;
+    }
+    let theta = 2.0 * PI * phase;
+    let (s1, c1) = theta.sin_cos();
+    match waveform {
+        Waveform::Sine => s1,
+        Waveform::Square => {
+            let two_cos2 = 2.0 * (2.0 * c1 * c1 - 1.0);
+            let mut s_prev = -s1;
+            let mut s_curr = s1;
+            let mut sum = s_curr;
+            let mut k = 3usize;
+            while k <= max_k {
+                let s_next = two_cos2 * s_curr - s_prev;
+                sum += s_next / (k as f64);
+                s_prev = s_curr;
+                s_curr = s_next;
+                k += 2;
+            }
+            (4.0 / PI) * sum
+        }
+        Waveform::Sawtooth => {
+            let two_cos = 2.0 * c1;
+            let mut s_prev = 0.0_f64;
+            let mut s_curr = s1;
+            let mut sum = s_curr;
+            let mut sign = -1.0_f64;
+            for k in 2..=max_k {
+                let s_next = two_cos * s_curr - s_prev;
+                sum += sign * s_next / (k as f64);
+                sign = -sign;
+                s_prev = s_curr;
+                s_curr = s_next;
+            }
+            (2.0 / PI) * sum
+        }
+        Waveform::Triangle => {
+            let two_cos2 = 2.0 * (2.0 * c1 * c1 - 1.0);
+            let mut s_prev = -s1;
+            let mut s_curr = s1;
+            let mut sum = s_curr;
+            let mut sign = -1.0_f64;
+            let mut k = 3usize;
+            while k <= max_k {
+                let s_next = two_cos2 * s_curr - s_prev;
+                sum += sign * s_next / ((k * k) as f64);
+                sign = -sign;
+                s_prev = s_curr;
+                s_curr = s_next;
+                k += 2;
+            }
+            (8.0 / (PI * PI)) * sum
+        }
+    }
+}
+
+/// In-place radix-2 Cooley-Tukey forward DFT: `F[n] = sum_m c[m] e^{-i 2 pi m n / N}`.
+fn fft_forward(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let angle = -2.0 * PI / (len as f64);
+        let (w_sin, w_cos) = angle.sin_cos();
+        let mut start = 0usize;
+        while start < n {
+            let mut wr = 1.0_f64;
+            let mut wi = 0.0_f64;
+            for k in 0..half {
+                let u = start + k;
+                let v = u + half;
+                let tr = wr * re[v] - wi * im[v];
+                let ti = wr * im[v] + wi * re[v];
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+                let next_wr = wr * w_cos - wi * w_sin;
+                wi = wr * w_sin + wi * w_cos;
+                wr = next_wr;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Builds a 4096-sample zero-DC band-limited wavetable for `sum_{k=1..=limit} b_k sin(2 pi k phase)`.
+/// With `c[k] = i * b_k`, `Re(sum c[k] e^{-i 2 pi k n / N}) = sum b_k sin(2 pi k n / N)`.
+fn build_bandlimited_table(waveform: Waveform, max_k: usize) -> Vec<f64> {
+    let limit = max_k.min(MAX_WAVETABLE_HARMONIC);
+    let mut re = vec![0.0_f64; WAVETABLE_SIZE];
+    let mut im = vec![0.0_f64; WAVETABLE_SIZE];
+    match waveform {
+        Waveform::Sine => {
+            if limit >= 1 {
+                im[1] = 1.0;
+            }
+        }
+        Waveform::Square => {
+            let scale = 4.0 / PI;
+            let mut k = 1usize;
+            while k <= limit {
+                im[k] = scale / (k as f64);
+                k += 2;
+            }
+        }
+        Waveform::Sawtooth => {
+            let scale = 2.0 / PI;
+            for k in 1..=limit {
+                let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+                im[k] = sign * scale / (k as f64);
+            }
+        }
+        Waveform::Triangle => {
+            let scale = 8.0 / (PI * PI);
+            let mut k = 1usize;
+            let mut sign = 1.0_f64;
+            while k <= limit {
+                im[k] = sign * scale / ((k * k) as f64);
+                sign = -sign;
+                k += 2;
+            }
+        }
+    }
+    fft_forward(&mut re, &mut im);
+    re
+}
+
+#[inline]
+fn sample_wavetable(table: &[f64], phase: f64) -> f64 {
+    let pos = phase * (WAVETABLE_SIZE as f64);
+    let base = pos.floor();
+    let idx0 = (base as usize) & (WAVETABLE_SIZE - 1);
+    let idx1 = (idx0 + 1) & (WAVETABLE_SIZE - 1);
+    let frac = pos - base;
+    table[idx0] + (table[idx1] - table[idx0]) * frac
 }
 
 /// W3C Web Audio §1.27 speaker-layout up-mixing and down-mixing matrices
@@ -910,6 +1179,8 @@ pub(super) fn render_graph(
 
     let mut rendered: HashMap<ObjId, Vec<Vec<f32>>> = HashMap::with_capacity(order.len());
     let mut compressor_reductions = Vec::new();
+    let mut ended_sources: Vec<(f64, ObjId)> = Vec::new();
+    let render_dur = length as f64 / sample_rate;
 
     for id in order {
         let node = &nodes[&id];
@@ -932,45 +1203,85 @@ pub(super) fn render_graph(
             } => {
                 let mut ch = vec![0.0_f32; length];
                 if let Some(t0) = *start_time {
-                    let start_idx =
-                        (t0.max(0.0) * sample_rate).floor().min(length as f64) as usize;
-                    let end_idx = stop_time.map_or(length, |t1| {
-                        (t1.max(0.0) * sample_rate)
-                            .floor()
-                            .clamp(0.0, length as f64) as usize
+                    let start_sec = t0.max(0.0);
+                    let start_frame = start_sec * sample_rate;
+                    let start_idx = ceil_frame_index(start_sec, sample_rate, length);
+                    let end_idx =
+                        stop_time.map_or(length, |t1| ceil_frame_index(t1, sample_rate, length));
+                    let stop_before_or_at_start = stop_time.is_some_and(|t1| {
+                        t1.max(0.0) * sample_rate <= start_frame + SAMPLE_TIME_EPS
                     });
-                    if start_idx < end_idx {
+                    if !stop_before_or_at_start && start_idx < end_idx {
                         let freq_vals = frequency.sample(length, sample_rate, &rendered);
                         let detune_vals = detune.sample(length, sample_rate, &rendered);
-                        let mut phase = 0.0_f64;
+                        let is_const_freq =
+                            freq_vals.is_constant() && detune_vals.is_constant();
+                        let frac_frames = (start_idx as f64 - start_frame).max(0.0);
+                        let mut phase = if frac_frames > 0.0 {
+                            let f_init = if start_idx > 0 {
+                                let alpha = (start_frame + 0.5 * frac_frames
+                                    - (start_idx - 1) as f64)
+                                    .clamp(0.0, 1.0);
+                                let fr = freq_vals.at(start_idx - 1) * (1.0 - alpha)
+                                    + freq_vals.at(start_idx) * alpha;
+                                let dt = detune_vals.at(start_idx - 1) * (1.0 - alpha)
+                                    + detune_vals.at(start_idx) * alpha;
+                                fr * 2.0_f64.powf(dt / 1200.0)
+                            } else {
+                                freq_vals.at(0) * 2.0_f64.powf(detune_vals.at(0) / 1200.0)
+                            };
+                            if f_init.is_finite() {
+                                (frac_frames * f_init / sample_rate).rem_euclid(1.0)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        };
+                        let mut table_cache: HashMap<usize, Vec<f64>> = HashMap::new();
                         for (i, sample_slot) in ch[start_idx..end_idx].iter_mut().enumerate() {
                             let sample_i = start_idx + i;
                             let f = freq_vals.at(sample_i)
                                 * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0);
+                            let abs_f = f.abs();
+                            let max_k = max_bandlimited_harmonic(abs_f, sample_rate);
                             let sample = match waveform {
-                                Waveform::Sine => (2.0 * PI * phase).sin(),
-                                Waveform::Square => {
-                                    if phase < 0.5 {
-                                        1.0
+                                Waveform::Sine => {
+                                    if max_k >= 1 {
+                                        (2.0 * PI * phase).sin()
                                     } else {
-                                        -1.0
+                                        0.0
                                     }
                                 }
-                                Waveform::Sawtooth => 2.0 * phase - 1.0,
-                                Waveform::Triangle => {
-                                    if phase < 0.25 {
-                                        4.0 * phase
-                                    } else if phase < 0.75 {
-                                        2.0 - 4.0 * phase
+                                _ if max_k == 0 => 0.0,
+                                _ if max_k <= DIRECT_FOURIER_THRESHOLD => {
+                                    eval_bandlimited_direct(*waveform, phase, max_k)
+                                }
+                                _ => {
+                                    let table_k = if is_const_freq {
+                                        max_k.min(MAX_WAVETABLE_HARMONIC)
                                     } else {
-                                        4.0 * phase - 4.0
-                                    }
+                                        quantize_harmonic_limit(max_k)
+                                    };
+                                    let table = table_cache
+                                        .entry(table_k)
+                                        .or_insert_with(|| build_bandlimited_table(*waveform, table_k));
+                                    sample_wavetable(table, phase)
                                 }
                             };
                             *sample_slot = sample as f32;
                             if f.is_finite() {
                                 phase = (phase + f / sample_rate).rem_euclid(1.0);
+                                if phase >= 1.0 {
+                                    phase = 0.0;
+                                }
                             }
+                        }
+                    }
+                    if let Some(t1) = *stop_time {
+                        let stop_sec = t1.max(0.0);
+                        if stop_sec * sample_rate <= length as f64 + SAMPLE_TIME_EPS {
+                            ended_sources.push((stop_sec.min(render_dur), id));
                         }
                     }
                 }
@@ -988,83 +1299,198 @@ pub(super) fn render_graph(
                 playback_rate,
                 detune,
             } => {
+                let mut ended_at: Option<f64> = None;
                 let out = if let Some(buf) = buffer {
                     let src_ch = buf.channels.len().max(1);
                     let src_len = buf.channels.first().map_or(0, Vec::len);
                     let mut out = vec![vec![0.0_f32; length]; src_ch];
-                    if let Some(t0) = *start_time
-                        && src_len > 0
-                    {
+                    if let Some(t0) = *start_time {
                         let start_sec = t0.max(0.0);
-                        let start_idx =
-                            (start_sec * sample_rate).floor().min(length as f64) as usize;
-                        // `stop_time` bounds playback in context time; `start_duration`
-                        // bounds consumed buffer content per W3C Web Audio `start()`.
-                        let end_idx = stop_time.map_or(length, |t1| {
-                            (t1.max(0.0) * sample_rate)
-                                .floor()
-                                .clamp(0.0, length as f64) as usize
-                        });
-                        let max_content_samples =
-                            start_duration.map(|dur| dur.max(0.0) * buf.sample_rate);
-                        if start_idx < end_idx
-                            && max_content_samples.is_none_or(|limit| limit > 0.0)
-                        {
-                            let rate_vals = playback_rate.sample(length, sample_rate, &rendered);
-                            let detune_vals = detune.sample(length, sample_rate, &rendered);
-                            let loop_lo =
-                                (loop_start.max(0.0) * buf.sample_rate).clamp(0.0, src_len as f64);
-                            let loop_hi = if *loop_end > *loop_start {
-                                (loop_end * buf.sample_rate).clamp(0.0, src_len as f64)
-                            } else {
-                                src_len as f64
-                            };
+                        let start_frame = start_sec * sample_rate;
+                        if src_len == 0 {
+                            if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+                                ended_at = Some(start_sec.min(render_dur));
+                            }
+                        } else {
+                            let start_idx = ceil_frame_index(start_sec, sample_rate, length);
+                            let end_idx = stop_time
+                                .map_or(length, |t1| ceil_frame_index(t1, sample_rate, length));
+                            let stop_before_or_at_start = stop_time.is_some_and(|t1| {
+                                t1.max(0.0) * sample_rate <= start_frame + SAMPLE_TIME_EPS
+                            });
+                            let max_content_samples =
+                                start_duration.map(|dur| dur.max(0.0) * buf.sample_rate);
+                            let zero_duration =
+                                max_content_samples.is_some_and(|limit| limit <= 0.0);
+                            let (loop_lo, loop_hi) = compute_loop_bounds(
+                                *loop_playback,
+                                *loop_start,
+                                *loop_end,
+                                buf.sample_rate,
+                                src_len,
+                            );
                             let loop_active = *loop_playback && loop_hi > loop_lo;
                             let loop_span = loop_hi - loop_lo;
-                            let rate_scale = buf.sample_rate / sample_rate;
-                            let mut pos = start_offset.max(0.0) * buf.sample_rate;
-                            let mut consumed_samples = 0.0_f64;
-                            for sample_i in start_idx..end_idx {
-                                if max_content_samples
-                                    .is_some_and(|limit| consumed_samples + 1e-9 >= limit)
+
+                            if stop_before_or_at_start {
+                                if let Some(t1) = *stop_time
+                                    && t1.max(0.0) * sample_rate
+                                        <= length as f64 + SAMPLE_TIME_EPS
                                 {
-                                    break;
+                                    ended_at = Some(t1.max(0.0).min(render_dur));
                                 }
-                                if loop_active {
-                                    if pos >= loop_hi || pos < 0.0 {
-                                        pos = loop_lo + (pos - loop_lo).rem_euclid(loop_span);
+                            } else if zero_duration {
+                                if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+                                    ended_at = Some(start_sec.min(render_dur));
+                                }
+                            } else if start_idx < end_idx {
+                                let rate_vals =
+                                    playback_rate.sample(length, sample_rate, &rendered);
+                                let detune_vals = detune.sample(length, sample_rate, &rendered);
+                                let rate_scale = buf.sample_rate / sample_rate;
+                                let mut pos = start_offset.max(0.0) * buf.sample_rate;
+                                let mut consumed_samples = 0.0_f64;
+                                let mut entered_loop =
+                                    loop_active && pos >= loop_lo && pos < loop_hi;
+                                let mut exhausted =
+                                    !loop_active && (pos < 0.0 || pos >= src_len as f64);
+                                if exhausted {
+                                    ended_at = Some(start_sec.min(render_dur));
+                                }
+
+                                let frac_frames = (start_idx as f64 - start_frame).max(0.0);
+                                if !exhausted && frac_frames > 0.0 {
+                                    let step_init = if start_idx > 0 {
+                                        let alpha = (start_frame + 0.5 * frac_frames
+                                            - (start_idx - 1) as f64)
+                                            .clamp(0.0, 1.0);
+                                        let r = rate_vals.at(start_idx - 1) * (1.0 - alpha)
+                                            + rate_vals.at(start_idx) * alpha;
+                                        let d = detune_vals.at(start_idx - 1) * (1.0 - alpha)
+                                            + detune_vals.at(start_idx) * alpha;
+                                        r * 2.0_f64.powf(d / 1200.0) * rate_scale
+                                    } else {
+                                        rate_vals.at(0)
+                                            * 2.0_f64.powf(detune_vals.at(0) / 1200.0)
+                                            * rate_scale
+                                    };
+                                    if step_init.is_finite() {
+                                        if loop_active {
+                                            wrap_loop_pos(
+                                                &mut pos,
+                                                &mut entered_loop,
+                                                loop_lo,
+                                                loop_hi,
+                                                loop_span,
+                                            );
+                                        }
+                                        pos += frac_frames * step_init;
+                                        consumed_samples += (frac_frames * step_init).abs();
                                     }
-                                } else if pos < 0.0 || pos >= src_len as f64 {
-                                    break;
                                 }
-                                let idx0 = (pos.floor() as usize).min(src_len - 1);
-                                let frac = (pos - idx0 as f64) as f32;
-                                let idx1 = if idx0 + 1 < src_len {
-                                    idx0 + 1
-                                } else if loop_active {
-                                    (loop_lo.floor() as usize).min(src_len - 1)
-                                } else {
-                                    idx0
-                                };
-                                for c in 0..src_ch {
-                                    let s0 = buf.channels[c][idx0];
-                                    let s1 = buf.channels[c][idx1];
-                                    out[c][sample_i] = s0 + (s1 - s0) * frac;
+
+                                if !exhausted {
+                                    for sample_i in start_idx..end_idx {
+                                        if max_content_samples
+                                            .is_some_and(|limit| consumed_samples + 1e-9 >= limit)
+                                        {
+                                            exhausted = true;
+                                            ended_at = Some(
+                                                (sample_i as f64 / sample_rate).min(render_dur),
+                                            );
+                                            break;
+                                        }
+                                        if loop_active {
+                                            wrap_loop_pos(
+                                                &mut pos,
+                                                &mut entered_loop,
+                                                loop_lo,
+                                                loop_hi,
+                                                loop_span,
+                                            );
+                                        } else if pos < 0.0 || pos >= src_len as f64 {
+                                            exhausted = true;
+                                            ended_at = Some(
+                                                (sample_i as f64 / sample_rate).min(render_dur),
+                                            );
+                                            break;
+                                        }
+                                        let idx0 = (pos.floor() as usize).min(src_len - 1);
+                                        let frac = (pos - idx0 as f64) as f32;
+                                        let idx1 = if loop_active
+                                            && entered_loop
+                                            && (idx0 as f64) + 1.0 >= loop_hi
+                                        {
+                                            (loop_lo.floor() as usize).min(src_len - 1)
+                                        } else if idx0 + 1 < src_len {
+                                            idx0 + 1
+                                        } else if loop_active {
+                                            (loop_lo.floor() as usize).min(src_len - 1)
+                                        } else {
+                                            idx0
+                                        };
+                                        for c in 0..src_ch {
+                                            let s0 = buf.channels[c][idx0];
+                                            let s1 = buf.channels[c][idx1];
+                                            out[c][sample_i] = s0 + (s1 - s0) * frac;
+                                        }
+                                        let step = rate_vals.at(sample_i)
+                                            * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
+                                            * rate_scale;
+                                        if step.is_finite() {
+                                            pos += step;
+                                            consumed_samples += step.abs();
+                                        }
+                                    }
                                 }
-                                let step = rate_vals.at(sample_i)
-                                    * 2.0_f64.powf(detune_vals.at(sample_i) / 1200.0)
-                                    * rate_scale;
-                                if step.is_finite() {
-                                    pos += step;
-                                    consumed_samples += step.abs();
+
+                                if !exhausted {
+                                    let natural_end = max_content_samples
+                                        .is_some_and(|limit| consumed_samples + 1e-9 >= limit)
+                                        || (!loop_active
+                                            && (pos < 0.0 || pos >= src_len as f64));
+                                    if natural_end {
+                                        ended_at =
+                                            Some((end_idx as f64 / sample_rate).min(render_dur));
+                                    } else if let Some(t1) = *stop_time
+                                        && t1.max(0.0) * sample_rate
+                                            <= length as f64 + SAMPLE_TIME_EPS
+                                    {
+                                        ended_at = Some(t1.max(0.0).min(render_dur));
+                                    }
+                                }
+                            } else if let Some(t1) = *stop_time
+                                && t1.max(0.0) * sample_rate <= length as f64 + SAMPLE_TIME_EPS
+                            {
+                                ended_at = Some(t1.max(0.0).min(render_dur));
+                            } else if start_frame <= length as f64 + SAMPLE_TIME_EPS {
+                                let pos0 = start_offset.max(0.0) * buf.sample_rate;
+                                if !loop_active && (pos0 < 0.0 || pos0 >= src_len as f64) {
+                                    ended_at = Some(start_sec.min(render_dur));
+                                } else if let Some(limit) = max_content_samples {
+                                    let rem_frames = (length as f64 - start_frame).max(0.0);
+                                    let rate0 = playback_rate.base_value
+                                        * 2.0_f64.powf(detune.base_value / 1200.0)
+                                        * (buf.sample_rate / sample_rate);
+                                    if rem_frames * rate0.abs() + 1e-9 >= limit {
+                                        ended_at = Some(render_dur);
+                                    }
                                 }
                             }
                         }
                     }
                     out
                 } else {
+                    if let Some(t0) = *start_time
+                        && t0.max(0.0) * sample_rate <= length as f64 + SAMPLE_TIME_EPS
+                    {
+                        ended_at = Some(t0.max(0.0).min(render_dur));
+                    }
                     vec![vec![0.0_f32; length]]
                 };
+                if let Some(t_end) = ended_at {
+                    ended_sources.push((t_end, id));
+                }
                 out
             }
             GraphNodeKind::Gain { gain } => {
@@ -1207,6 +1633,8 @@ pub(super) fn render_graph(
     Ok(RenderOutput {
         channels,
         compressor_reductions,
+        ended_sources,
+        evaluated_nodes: acyclic_nodes,
     })
 }
 

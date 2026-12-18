@@ -946,3 +946,225 @@ fn navigator_uadata_high_entropy_values_and_media_session_api() {
         "https://media.test/poster.png"
     );
 }
+
+#[test]
+fn offline_audio_dsp_reverse_loop_disconnect_numeric_fractional_times_ended_and_bandlimited_osc() {
+    let mut rt = page("https://audio-dsp-r3.test/");
+    eval(
+        &mut rt,
+        r#"
+        var r3 = {};
+        function errName(fn) {
+            try { fn(); return 'none'; } catch (e) { return e.name; }
+        }
+
+        // 1. Reverse playback with nonzero loopStart wraps at loopStart (repeats [2, 1]).
+        var ctxRev = new OfflineAudioContext(1, 6, 3000);
+        var revBuf = ctxRev.createBuffer(1, 4, 3000);
+        revBuf.getChannelData(0).set([9, 1, 2, 9]);
+        var revSrc = ctxRev.createBufferSource();
+        revSrc.buffer = revBuf;
+        revSrc.loop = true;
+        revSrc.loopStart = 1 / 3000;
+        revSrc.loopEnd = 3 / 3000;
+        revSrc.playbackRate.value = -1;
+        revSrc.connect(ctxRev.destination);
+        revSrc.start(0, 2 / 3000);
+        ctxRev.startRendering().then(function(out) {
+            r3.revLoop = Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+        });
+
+        // Also check forward playback entering [1, 3) from offset 0 -> [9, 1, 2, 1, 2, 1].
+        var ctxFwd = new OfflineAudioContext(1, 6, 3000);
+        var fwdBuf = ctxFwd.createBuffer(1, 4, 3000);
+        fwdBuf.getChannelData(0).set([9, 1, 2, 9]);
+        var fwdSrc = ctxFwd.createBufferSource();
+        fwdSrc.buffer = fwdBuf;
+        fwdSrc.loop = true;
+        fwdSrc.loopStart = 1 / 3000;
+        fwdSrc.loopEnd = 3 / 3000;
+        fwdSrc.connect(ctxFwd.destination);
+        fwdSrc.start(0, 0);
+        ctxFwd.startRendering().then(function(out) {
+            r3.fwdLoop = Array.from(out.getChannelData(0)).map(x => Math.round(x)).join(',');
+        });
+
+        // 2. Numeric AudioNode.disconnect(output) overload + range validation.
+        var ctxDisc = new OfflineAudioContext(1, 16, 3000);
+        var discOsc = ctxDisc.createOscillator();
+        var discSrc = ctxDisc.createBufferSource();
+        var discGain = ctxDisc.createGain();
+        var oneBuf = ctxDisc.createBuffer(1, 16, 3000);
+        oneBuf.getChannelData(0).fill(1);
+        discSrc.buffer = oneBuf;
+        discOsc.connect(discGain);
+        discSrc.connect(discGain);
+        discGain.connect(ctxDisc.destination);
+        discOsc.start(0);
+        discSrc.start(0);
+        discOsc.disconnect(0);
+        discSrc.disconnect(0);
+        discGain.disconnect(0);
+        r3.discErrors = [
+            errName(() => discOsc.disconnect(1)),
+            errName(() => discOsc.disconnect(-1)),
+            errName(() => ctxDisc.destination.disconnect(0)),
+            errName(() => discOsc.disconnect(null)),
+            errName(() => discOsc.disconnect({})),
+            errName(() => discOsc.disconnect(0, 0))
+        ].join('|');
+        ctxDisc.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var peak = 0;
+            for (var i = 0; i < d.length; i++) peak = Math.max(peak, Math.abs(d[i]));
+            r3.discSilence = (peak === 0);
+        });
+
+        // 3. Fractional start() and stop() scheduling times (BufferSource & Oscillator).
+        var ctxStartFrac = new OfflineAudioContext(1, 4, 3000);
+        var constBuf = ctxStartFrac.createBuffer(1, 4, 3000);
+        constBuf.getChannelData(0).fill(1);
+        var sfSrc = ctxStartFrac.createBufferSource();
+        sfSrc.buffer = constBuf;
+        sfSrc.connect(ctxStartFrac.destination);
+        sfSrc.start(0.5 / 3000);
+        ctxStartFrac.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r3.bufStartFrac = [d[0], d[1], d[2], d[3]].join(',');
+        });
+
+        var ctxStopFrac = new OfflineAudioContext(1, 4, 3000);
+        var stBuf = ctxStopFrac.createBuffer(1, 4, 3000);
+        stBuf.getChannelData(0).fill(1);
+        var stSrc = ctxStopFrac.createBufferSource();
+        stSrc.buffer = stBuf;
+        stSrc.connect(ctxStopFrac.destination);
+        stSrc.start(0);
+        stSrc.stop(0.5 / 3000);
+        ctxStopFrac.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            r3.bufStopFrac = [d[0], d[1], d[2], d[3]].join(',');
+        });
+
+        var ctxOscFrac = new OfflineAudioContext(1, 4, 4000);
+        var oscFrac = ctxOscFrac.createOscillator();
+        oscFrac.type = 'sine';
+        oscFrac.frequency.value = 1000;
+        oscFrac.connect(ctxOscFrac.destination);
+        oscFrac.start(0.5 / 4000);
+        oscFrac.stop(2.5 / 4000);
+        ctxOscFrac.startRendering().then(function(out) {
+            var d = out.getChannelData(0);
+            var s = Math.SQRT1_2;
+            r3.oscFrac = [
+                d[0] === 0,
+                Math.abs(d[1] - s) < 1e-5,
+                Math.abs(d[2] - s) < 1e-5,
+                d[3] === 0
+            ].join('|');
+        });
+
+        // 4. `ended` event dispatching for natural buffer exhaustion and explicit stops,
+        //    ordered before `complete`, and NOT firing for sources still active at render end.
+        var ctxEnd = new OfflineAudioContext(1, 64, 3000);
+        var eventsOrder = [];
+        var shortBuf = ctxEnd.createBuffer(1, 10, 3000);
+        shortBuf.getChannelData(0).fill(0.5);
+        var longBuf = ctxEnd.createBuffer(1, 200, 3000);
+        longBuf.getChannelData(0).fill(0.5);
+
+        var sShort = ctxEnd.createBufferSource();
+        sShort.buffer = shortBuf;
+        sShort.connect(ctxEnd.destination);
+        sShort.onended = function(e) { eventsOrder.push('short-prop:' + e.type); };
+        sShort.addEventListener('ended', function(e) { eventsOrder.push('short-ev:' + e.type); });
+        sShort.start(0);
+
+        var oscStop = ctxEnd.createOscillator();
+        oscStop.connect(ctxEnd.destination);
+        oscStop.onended = function(e) { eventsOrder.push('osc-stop:' + e.type); };
+        oscStop.start(0);
+        oscStop.stop(20 / 3000);
+
+        var sLong = ctxEnd.createBufferSource();
+        sLong.buffer = longBuf;
+        sLong.connect(ctxEnd.destination);
+        sLong.onended = function() { eventsOrder.push('long-should-not-fire'); };
+        sLong.start(0);
+
+        var oscRun = ctxEnd.createOscillator();
+        oscRun.connect(ctxEnd.destination);
+        oscRun.onended = function() { eventsOrder.push('osc-run-should-not-fire'); };
+        oscRun.start(0);
+
+        ctxEnd.oncomplete = function() { eventsOrder.push('complete'); };
+        ctxEnd.startRendering().then(function() {
+            eventsOrder.push('promise');
+            r3.endedOrder = eventsOrder.join('|');
+        });
+
+        // 5. Band-limited oscillators: 1000 Hz square/sawtooth/triangle at 3000 Hz have zero DC
+        //    (no aliasing); 100 Hz at 48000 Hz exercises FFT wavetable path with zero DC;
+        //    >= Nyquist outputs exact silence.
+        function renderOscStats(type, freq, sr, len) {
+            var c = new OfflineAudioContext(1, len, sr);
+            var o = c.createOscillator();
+            o.type = type;
+            o.frequency.value = freq;
+            o.connect(c.destination);
+            o.start(0);
+            return c.startRendering().then(function(out) {
+                var d = out.getChannelData(0);
+                var sum = 0, peak = 0;
+                for (var i = 0; i < d.length; i++) {
+                    sum += d[i];
+                    peak = Math.max(peak, Math.abs(d[i]));
+                }
+                return { mean: sum / d.length, peak: peak, d0: d[0], d1: d[1], d2: d[2] };
+            });
+        }
+        renderOscStats('square', 1000, 3000, 3000).then(function(s) {
+            var expected = (4 / Math.PI) * Math.sin(2 * Math.PI / 3);
+            r3.sq1k = [
+                Math.abs(s.mean) < 1e-5,
+                Math.abs(s.d0) < 1e-6,
+                Math.abs(s.d1 - expected) < 1e-4,
+                Math.abs(s.d2 + expected) < 1e-4
+            ].join('|');
+        });
+        renderOscStats('sawtooth', 1000, 3000, 3000).then(function(s) {
+            r3.saw1k = [Math.abs(s.mean) < 1e-5, s.peak > 0.5 && s.peak < 0.7].join('|');
+        });
+        renderOscStats('triangle', 1000, 3000, 3000).then(function(s) {
+            r3.tri1k = [Math.abs(s.mean) < 1e-5, s.peak > 0.6 && s.peak < 0.8].join('|');
+        });
+        renderOscStats('square', 100, 48000, 4800).then(function(s) {
+            r3.sqWavetable = [Math.abs(s.mean) < 1e-4, s.peak > 0.9 && s.peak < 1.3].join('|');
+        });
+        renderOscStats('square', 1500, 3000, 300).then(function(s) {
+            r3.sqNyquist = (s.peak === 0);
+        });
+        "#,
+    );
+    rt.drain_microtasks();
+
+    assert_eq!(eval(&mut rt, "r3.revLoop"), "2,1,2,1,2,1");
+    assert_eq!(eval(&mut rt, "r3.fwdLoop"), "9,1,2,1,2,1");
+    assert_eq!(
+        eval(&mut rt, "r3.discErrors"),
+        "IndexSizeError|IndexSizeError|IndexSizeError|TypeError|TypeError|TypeError"
+    );
+    assert_eq!(eval(&mut rt, "r3.discSilence"), "true");
+    assert_eq!(eval(&mut rt, "r3.bufStartFrac"), "0,1,1,1");
+    assert_eq!(eval(&mut rt, "r3.bufStopFrac"), "1,0,0,0");
+    assert_eq!(eval(&mut rt, "r3.oscFrac"), "true|true|true|true");
+    assert_eq!(
+        eval(&mut rt, "r3.endedOrder"),
+        "short-prop:ended|short-ev:ended|osc-stop:ended|complete|promise"
+    );
+    assert_eq!(eval(&mut rt, "r3.sq1k"), "true|true|true|true");
+    assert_eq!(eval(&mut rt, "r3.saw1k"), "true|true");
+    assert_eq!(eval(&mut rt, "r3.tri1k"), "true|true");
+    assert_eq!(eval(&mut rt, "r3.sqWavetable"), "true|true");
+    assert_eq!(eval(&mut rt, "r3.sqNyquist"), "true");
+}
