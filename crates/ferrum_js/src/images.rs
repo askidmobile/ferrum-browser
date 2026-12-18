@@ -62,6 +62,19 @@ impl JsRuntime {
     }
 
     pub fn select_image(&mut self, id: NodeId, vp: MediaViewport, scale: f32) -> Option<String> {
+        let owner_doc = self.doc.nodes.get(id.0)?.owner_doc;
+        let in_child_doc = owner_doc != self.doc.root();
+        if in_child_doc
+            && self
+                .realms
+                .connected_realm_for_node(&self.doc, id)
+                .is_some_and(|r| r != 0)
+        {
+            // Connected in-heap child <img> elements are selected and fetched by
+            // their visual mirror (using the child's own base URL and CSP) and
+            // synchronized back through `sync_mirror_images()`.
+            return None;
+        }
         let next = ferrum_layout::select_image_source(&self.doc, id, vp, scale)
             .filter(|(url, _)| !url.contains('\0'));
         let mode = self
@@ -69,20 +82,32 @@ impl JsRuntime {
             .as_element(id)
             .and_then(|e| e.get_attr("crossorigin"))
             .map(|s| s.eq_ignore_ascii_case("use-credentials"));
+        let next_resolved = next.map(|(src, d)| {
+            let resolved = if in_child_doc {
+                self.node_base_url(id)
+                    .join_subresource(src)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| src.to_owned())
+            } else {
+                src.to_owned()
+            };
+            (resolved, d)
+        });
         let previous = self.doc.image_sources.get(&id);
-        if let (Some((src, d)), Some(old)) = (next, previous)
+        if let (Some((src, d)), Some(old)) = (&next_resolved, previous)
             && old.matches(src, mode)
         {
             if let Some(record) = self.doc.image_sources.get_mut(&id) {
-                if record.density != d {
-                    record.density = d;
+                if record.density != *d {
+                    record.density = *d;
                     self.view.invalidate();
                     self.dom_mutated = true;
                 }
             }
             return None;
         }
-        let selection = next.map(|(s, d)| ferrum_html::dom::SelectedImage::new(s, d, mode));
+        let selection =
+            next_resolved.map(|(s, d)| ferrum_html::dom::SelectedImage::new(&s, d, mode));
         if previous.is_some() {
             self.reset_image(id);
         }
@@ -168,17 +193,24 @@ impl JsRuntime {
             {
                 continue;
             }
-            let key = selected.key();
-            if let Some(res) = mirror_images.get(key)
-                && !self.images.contains_key(key)
-            {
-                self.images.insert(key.to_owned(), res.clone());
-            }
+            let resolved_source = self
+                .node_base_url(live_nid)
+                .join_subresource(&selected.source)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| selected.source.clone());
+            let normalized = selected.with_source(&resolved_source);
+            let mirror_key = selected.key();
+            let live_key = normalized.key();
             let same_selection = self.doc.image_sources.get(&live_nid).is_some_and(|old| {
-                old.key() == selected.key() && old.density == selected.density
+                old.key() == live_key && old.density == normalized.density
             });
+            if let Some(res) = mirror_images.get(mirror_key)
+                && (!same_selection || !self.images.contains_key(live_key))
+            {
+                self.images.insert(live_key.to_owned(), res.clone());
+            }
             if !same_selection {
-                self.doc.image_sources.insert(live_nid, selected.clone());
+                self.doc.image_sources.insert(live_nid, normalized);
                 self.image_tasks.done.remove(&live_nid);
                 self.image_tasks.ready.remove(&live_nid);
                 self.image_tasks.active.insert(live_nid);

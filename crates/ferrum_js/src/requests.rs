@@ -138,6 +138,23 @@ impl Requests {
         self.pending.remove(&id);
         self.queue.retain(|job| job.id != id);
     }
+    pub(crate) fn discard_realm(&mut self, realm: u16, heap: &[crate::value::JsObject]) {
+        if realm == 0 {
+            return;
+        }
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, p)| (p.realm == realm).then_some(id))
+            .collect();
+        for id in ids {
+            self.cancel(id);
+        }
+        self.xhr
+            .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
+        self.targets
+            .retain(|id, _| heap.get(id.0).is_none_or(|o| o.realm != realm));
+    }
 }
 pub(crate) fn encode_body(rt: &mut JsRuntime, body: &JsVal) -> Result<(String, Vec<u8>), JsVal> {
     if let JsVal::Object(o) = body

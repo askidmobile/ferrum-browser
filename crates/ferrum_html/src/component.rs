@@ -8,7 +8,7 @@ pub(crate) struct Components {
     templates: HashMap<NodeId, NodeId>,
     shadows: HashMap<NodeId, ShadowRoot>,
     attached: HashMap<NodeId, NodeId>,
-    manual: HashMap<NodeId, Vec<NodeId>>,
+    pub(crate) manual: HashMap<NodeId, Vec<NodeId>>,
     slots: Vec<NodeId>,
     hosts: HashMap<NodeId, NodeId>,
     inert: Option<NodeId>,

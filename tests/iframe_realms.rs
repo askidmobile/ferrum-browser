@@ -6697,3 +6697,795 @@ fn child_document_get_animations_enumerates_descendants_scoped_to_own_document()
         "Document.getAnimations() and ShadowRoot.getAnimations() must enumerate connected descendants strictly scoped to the receiver document/shadow tree"
     );
 }
+
+#[test]
+fn child_mirror_contextmenu_dispatches_and_opens_or_cancels_browser_menu() {
+    use ferrum_browser::ui::ContextMenuAction;
+
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:160px;border:0"></iframe>
+            <script>
+              window.__ctxLog = [];
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <a id="lnk" href="/target-link" style="display:block;width:200px;height:40px">Link</a>
+                <div id="block" style="display:block;width:200px;height:40px">Blocked</div>
+                <script>
+                  document.getElementById('lnk').addEventListener('contextmenu', (e) => {
+                    parent.__ctxLog.push('lnk:' + e.button + ':' + e.isTrusted + ':' + (e instanceof Event));
+                  });
+                  document.getElementById('block').addEventListener('contextmenu', (e) => {
+                    e.preventDefault();
+                    parent.__ctxLog.push('block:' + e.defaultPrevented);
+                  });
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let right_click = |p: &mut Page, x: f32, y: f32| {
+        let mods = Modifiers::default();
+        p.app.handle_event(
+            WindowEvent::MouseDown {
+                button: MouseButton::Right,
+                x,
+                y,
+                modifiers: mods,
+            },
+            &mut p.win,
+        );
+        p.app.handle_event(
+            WindowEvent::MouseUp {
+                button: MouseButton::Right,
+                x,
+                y,
+                modifiers: mods,
+            },
+            &mut p.win,
+        );
+        p.app.tick(&mut p.win);
+    };
+
+    // 1. Uncanceled right-click on a link inside the child mirror opens the browser
+    // context menu with the resolved link URL.
+    let (lx, ly) = page.frame_point("f", 40.0, 20.0);
+    right_click(&mut page, lx, ly);
+    assert_eq!(page.eval("window.__ctxLog.join('|')"), "lnk:2:true:true");
+    let menu = page
+        .app
+        .context_menu
+        .as_ref()
+        .expect("uncanceled right-click inside visual mirror must open browser context menu");
+    let expected_url = format!("{base}/target-link");
+    assert!(
+        menu.items.iter().any(|(_, act)| matches!(
+            act,
+            ContextMenuAction::OpenLinkNewTab(u) if u == &expected_url
+        )),
+        "context menu must expose the child link target {expected_url}"
+    );
+
+    // 2. Dismiss menu and right-click the canceled target -> browser context menu stays closed.
+    page.app.context_menu = None;
+    let (bx, by) = page.frame_point("f", 40.0, 60.0);
+    right_click(&mut page, bx, by);
+    assert_eq!(
+        page.eval("window.__ctxLog.join('|')"),
+        "lnk:2:true:true|block:true"
+    );
+    assert!(
+        page.app.context_menu.is_none(),
+        "preventDefault() on child contextmenu must suppress the browser context menu"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_mirror_ctrl_and_middle_click_open_new_tab_and_honor_link_referrer_policy() {
+    use std::sync::{Arc, Mutex};
+
+    let referers: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let referers_srv = Arc::clone(&referers);
+    let (base, root_srv) = server(12, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_owned();
+        let referer = req.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("referer")
+                .then(|| v.trim().to_owned())
+        });
+        if path != "/" {
+            referers_srv.lock().unwrap().push((path.clone(), referer));
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><body>dest:{path}</body>"),
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:180px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <a id="a1" href="/open-ctrl" style="display:block;width:200px;height:40px">Ctrl</a>
+                <a id="a2" href="/open-mid" style="display:block;width:200px;height:40px">Mid</a>
+                <a id="a3" href="/dest-noref" referrerpolicy="no-referrer" style="display:block;width:200px;height:40px">NoRef</a>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.app.tabs.len(), 1);
+
+    let click_btn = |p: &mut Page, button: MouseButton, x: f32, y: f32, mods: Modifiers| {
+        p.app.handle_event(
+            WindowEvent::MouseDown {
+                button,
+                x,
+                y,
+                modifiers: mods,
+            },
+            &mut p.win,
+        );
+        p.app.handle_event(
+            WindowEvent::MouseUp {
+                button,
+                x,
+                y,
+                modifiers: mods,
+            },
+            &mut p.win,
+        );
+        p.tick();
+    };
+
+    // 1. Ctrl+left-click opens a new tab without navigating the child iframe.
+    let (x1, y1) = page.frame_point("f", 40.0, 20.0);
+    click_btn(
+        &mut page,
+        MouseButton::Left,
+        x1,
+        y1,
+        Modifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(page.app.tabs.len(), 2, "Ctrl+click on child link must open a new tab");
+    assert!(
+        page.app.tabs[1].url.to_string().ends_with("/open-ctrl"),
+        "Ctrl+click new tab URL mismatch: {}",
+        page.app.tabs[1].url
+    );
+    // Switch back to tab 0 (original page) and confirm iframe stayed on srcdoc.
+    page.app.active_tab = 0;
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.location.href"),
+        "about:srcdoc"
+    );
+
+    // 2. Middle-click opens a new tab without navigating the child iframe.
+    let (x2, y2) = page.frame_point("f", 40.0, 60.0);
+    click_btn(&mut page, MouseButton::Middle, x2, y2, Modifiers::default());
+    assert_eq!(page.app.tabs.len(), 3, "Middle-click on child link must open a new tab");
+    assert!(
+        page.app.tabs[2].url.to_string().ends_with("/open-mid"),
+        "Middle-click new tab URL mismatch: {}",
+        page.app.tabs[2].url
+    );
+    page.app.active_tab = 0;
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.location.href"),
+        "about:srcdoc"
+    );
+
+    // 3. Plain left-click on referrerpolicy="no-referrer" navigates child iframe with no Referer.
+    let (x3, y3) = page.frame_point("f", 40.0, 100.0);
+    click_btn(&mut page, MouseButton::Left, x3, y3, Modifiers::default());
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        page.app.tick(&mut page.win);
+        if referers.lock().unwrap().iter().any(|(p, _)| p == "/dest-noref") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let noref_seen = referers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(p, _)| p == "/dest-noref")
+        .cloned();
+    assert_eq!(
+        noref_seen,
+        Some(("/dest-noref".to_owned(), None)),
+        "per-link referrerpolicy='no-referrer' in child iframe must omit Referer header"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_srcdoc_applies_initial_autofocus_once_without_clobbering_script_focus() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f1" style="display:block;width:240px;height:60px;border:0"></iframe>
+            <script>
+              document.getElementById('f1').srcdoc =
+                '<!doctype html><body style="margin:0"><input id="af" autofocus style="width:160px;height:28px"></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            "document.getElementById('f1').contentDocument.activeElement.id + '|' + (document.activeElement === document.getElementById('f1'))"
+        ),
+        "af|true",
+        "initial [autofocus] in child srcdoc must focus the control and sync parent activeElement"
+    );
+
+    // Typing directly without clicking must route to the autofocused child input.
+    for ch in ['x', 'y'] {
+        page.app.handle_event(WindowEvent::CharInput(ch), &mut page.win);
+    }
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f1').contentDocument.getElementById('af').value"),
+        "xy",
+        "keyboard typing must immediately reach an autofocused child input without prior clicking"
+    );
+
+    // Explicit script .focus() during parsing must NOT be clobbered by [autofocus].
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        const f2 = document.createElement('iframe');
+        f2.srcdoc = '<!doctype html><body><input id="first" autofocus><input id="explicit"><script>document.getElementById("explicit").focus();<\/script></body>';
+        document.body.appendChild(f2);
+        window.__f2 = f2;
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 10);
+    assert_eq!(
+        eval(&mut rt, "window.__f2.contentDocument.activeElement.id"),
+        "explicit",
+        "initial [autofocus] must not override an element already focused by script"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_images_with_distinct_base_hrefs_do_not_collide_and_inherit_parent_base() {
+    let svg_a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+    let svg_b = r##"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"><rect width="30" height="20" fill="#0000ff"/></svg>"##;
+    let svg_p = r##"<svg xmlns="http://www.w3.org/2000/svg" width="44" height="12"><rect width="44" height="12" fill="#00ff00"/></svg>"##;
+
+    let (base, root_srv) = server(12, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /a/pic.svg ") {
+            return response("200 OK", "Content-Type: image/svg+xml\r\n", svg_a);
+        }
+        if req.starts_with("GET /b/pic.svg ") {
+            return response("200 OK", "Content-Type: image/svg+xml\r\n", svg_b);
+        }
+        if req.starts_with("GET /parent-dir/pic.svg ") {
+            return response("200 OK", "Content-Type: image/svg+xml\r\n", svg_p);
+        }
+        let html = r##"<!doctype html><head><base href="/parent-dir/"></head><body style="margin:0">
+            <iframe id="fa" style="display:block;width:120px;height:60px;border:0"></iframe>
+            <iframe id="fb" style="display:block;width:120px;height:60px;border:0"></iframe>
+            <iframe id="fc" style="display:block;width:120px;height:60px;border:0"></iframe>
+            <script>
+              document.getElementById('fa').srcdoc =
+                '<!doctype html><head><base href="/a/"></head><body style="margin:0"><img id="i" src="pic.svg"></body>';
+              document.getElementById('fb').srcdoc =
+                '<!doctype html><head><base href="/b/"></head><body style="margin:0"><img id="i" src="pic.svg"></body>';
+              document.getElementById('fc').srcdoc =
+                '<!doctype html><body style="margin:0"><img id="i" src="pic.svg"></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        page.app.tick(&mut page.win);
+        let ready = page.eval(
+            r#"
+            (() => {
+                const ia = document.getElementById('fa').contentDocument.getElementById('i');
+                const ib = document.getElementById('fb').contentDocument.getElementById('i');
+                const ic = document.getElementById('fc').contentDocument.getElementById('i');
+                return String(Boolean(ia && ib && ic && ia.naturalWidth > 0 && ib.naturalWidth > 0 && ic.naturalWidth > 0));
+            })()
+            "#,
+        );
+        if ready == "true" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let summary = page.eval(
+        r#"
+        (() => {
+            const sample = (img) => {
+                const c = document.createElement('canvas');
+                c.width = 4; c.height = 4;
+                const ctx = c.getContext('2d');
+                ctx.drawImage(img, 0, 0);
+                const d = ctx.getImageData(1, 1, 1, 1).data;
+                return `${img.naturalWidth}x${img.naturalHeight}:${img.offsetWidth}:${d[0]},${d[1]},${d[2]}:${img.currentSrc.split('/').slice(-2).join('/')}`;
+            };
+            return [
+                sample(document.getElementById('fa').contentDocument.getElementById('i')),
+                sample(document.getElementById('fb').contentDocument.getElementById('i')),
+                sample(document.getElementById('fc').contentDocument.getElementById('i')),
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        summary,
+        "10x10:10:255,0,0:a/pic.svg|30x20:30:0,0,255:b/pic.svg|44x12:44:0,255,0:parent-dir/pic.svg",
+        "child iframes with distinct <base href> (or inherited parent <base>) must resolve and store image resources independently without collision"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_mirror_pointer_cancel_suppress_mouse_active_and_shadow_click_lca() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:200px;border:0"></iframe>
+            <script>
+              window.__log = [];
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="sup" style="width:200px;height:40px">Suppress</div>
+                <div id="cap" style="width:200px;height:40px">Cap</div>
+                <div id="host" style="width:200px;height:60px"></div>
+                <script>
+                  const sup = document.getElementById('sup');
+                  sup.addEventListener('pointerdown', (e) => { e.preventDefault(); parent.__log.push('pd'); });
+                  sup.addEventListener('mousedown', () => parent.__log.push('md'));
+                  sup.addEventListener('mousemove', () => parent.__log.push('mm'));
+                  sup.addEventListener('mouseup', () => parent.__log.push('mu'));
+
+                  const cap = document.getElementById('cap');
+                  cap.addEventListener('pointerdown', (e) => { cap.setPointerCapture(e.pointerId); parent.__log.push('cap-down'); });
+                  cap.addEventListener('pointercancel', () => parent.__log.push('cap-cancel'));
+
+                  const host = document.getElementById('host');
+                  const sr = host.attachShadow({ mode: 'open' });
+                  sr.innerHTML = '<div id="wrap" style="display:flex;width:200px;height:60px"><span id="s1" style="display:inline-block;width:100px;height:60px">1</span><span id="s2" style="display:inline-block;width:100px;height:60px">2</span></div>';
+                  sr.getElementById('wrap').addEventListener('click', (e) => parent.__log.push('shadow-click:' + e.currentTarget.id));
+                  document.addEventListener('pointerenter', () => parent.__log.push('doc-pe'), true);
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let mods = Modifiers::default();
+
+    // 1. Canceled pointerdown suppresses mousedown, mousemove, and mouseup.
+    let (sx, sy) = page.frame_point("f", 30.0, 20.0);
+    page.app.handle_event(WindowEvent::MouseDown { button: MouseButton::Left, x: sx, y: sy, modifiers: mods }, &mut page.win);
+    page.app.handle_event(WindowEvent::MouseMove { x: sx + 10.0, y: sy, modifiers: mods }, &mut page.win);
+    page.app.handle_event(WindowEvent::MouseUp { button: MouseButton::Left, x: sx + 10.0, y: sy, modifiers: mods }, &mut page.win);
+    page.tick();
+    let log1 = page.eval("window.__log.filter(x => x !== 'doc-pe').join(',')");
+    assert_eq!(
+        log1, "pd",
+        "preventDefault() on child pointerdown must suppress mousedown, mousemove, and mouseup"
+    );
+
+    // 2. Window blur mid-drag with pointer capture dispatches pointercancel in child realm and clears mask.
+    page.eval("window.__log = []");
+    let (cx, cy) = page.frame_point("f", 30.0, 60.0);
+    page.app.handle_event(WindowEvent::MouseDown { button: MouseButton::Left, x: cx, y: cy, modifiers: mods }, &mut page.win);
+    page.app.handle_event(WindowEvent::FocusChanged(false), &mut page.win);
+    page.app.handle_event(WindowEvent::FocusChanged(true), &mut page.win);
+    page.tick();
+    assert_eq!(page.app.cur_tab().mouse_buttons_mask, 0);
+    assert_eq!(
+        page.eval("window.__log.filter(x => x !== 'doc-pe').join(',')"),
+        "cap-down,cap-cancel",
+        "window blur mid-capture in child realm must dispatch pointercancel in the child realm"
+    );
+
+    // 3. Mousedown on s1 and mouseup on sibling s2 inside Shadow DOM dispatches click on shared parent #wrap,
+    // and non-bubbling capture pointerenter on child document fires.
+    page.eval("window.__log = []");
+    let (x1, y1) = page.frame_point("f", 30.0, 110.0);
+    let (x2, y2) = page.frame_point("f", 150.0, 110.0);
+    page.app.handle_event(WindowEvent::MouseDown { button: MouseButton::Left, x: x1, y: y1, modifiers: mods }, &mut page.win);
+    page.app.handle_event(WindowEvent::MouseMove { x: x2, y: y2, modifiers: mods }, &mut page.win);
+    page.app.handle_event(WindowEvent::MouseUp { button: MouseButton::Left, x: x2, y: y2, modifiers: mods }, &mut page.win);
+    page.tick();
+    let log3 = page.eval("window.__log.join(',')");
+    assert!(
+        log3.contains("shadow-click:wrap"),
+        "mousedown->mouseup across shadow siblings must dispatch click on their shadow LCA, got: {log3}"
+    );
+    assert!(
+        log3.contains("doc-pe"),
+        "capture pointerenter listener on child document must fire across shadow boundaries, got: {log3}"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn tab_navigation_enters_in_heap_iframe_and_shadow_dom_with_window_focus_blur_and_scroll() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <input id="p1" style="display:block;width:120px;height:24px">
+            <div id="shost" style="display:block;width:120px;height:30px"></div>
+            <iframe id="f" style="display:block;width:240px;height:120px;border:0"></iframe>
+            <input id="p2" style="display:block;width:120px;height:24px">
+            <script>
+              window.__winEv = [];
+              const sr = document.getElementById('shost').attachShadow({ mode: 'open' });
+              sr.innerHTML = '<button id="sbtn" style="display:block;width:100px;height:24px">S</button>';
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <input id="c1" style="display:block;width:120px;height:24px">
+                <div style="height:360px"></div>
+                <input id="c2" style="display:block;width:120px;height:24px">
+                <script>
+                  window.addEventListener('focus', () => parent.__winEv.push('win-focus'));
+                  window.addEventListener('blur', () => parent.__winEv.push('win-blur'));
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    let send_tab = |p: &mut Page, shift: bool| {
+        let mods = Modifiers { shift, ..Default::default() };
+        for e in [
+            WindowEvent::KeyDown { key: Key::Tab, code: "Tab".into(), key_code: 9, repeat: false, modifiers: mods },
+            WindowEvent::KeyUp { key: Key::Tab, code: "Tab".into(), key_code: 9, modifiers: mods },
+        ] {
+            p.app.handle_event(e, &mut p.win);
+        }
+        p.tick();
+    };
+
+    // Focus p1 -> Tab -> Shadow button sbtn -> Tab -> enters iframe c1 (+ child window focus)
+    // -> Tab -> c2 (+ scrolls child viewport, no extra window blur/focus) -> Tab -> exits to p2 (+ child window blur).
+    page.eval("document.getElementById('p1').focus()");
+    page.tick();
+    send_tab(&mut page, false);
+    assert_eq!(
+        page.eval("document.getElementById('shost').shadowRoot.activeElement.id"),
+        "sbtn",
+        "Tab must enter Shadow DOM focusable controls"
+    );
+    send_tab(&mut page, false);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c1",
+        "Tab from main document must enter in-heap child iframe controls"
+    );
+    assert_eq!(page.eval("window.__winEv.join(',')"), "win-focus");
+
+    send_tab(&mut page, false);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c2"
+    );
+    assert_eq!(
+        page.eval("window.__winEv.join(',')"),
+        "win-focus",
+        "moving focus within the same child realm must not refire window focus/blur"
+    );
+    let scroll_y: f64 = page
+        .eval("String(document.getElementById('f').contentWindow.scrollY)")
+        .parse()
+        .unwrap();
+    assert!(
+        scroll_y > 100.0,
+        "Tabbing to off-screen child control c2 must scroll child viewport, got scrollY={scroll_y}"
+    );
+
+    send_tab(&mut page, false);
+    assert_eq!(page.eval("document.activeElement.id"), "p2");
+    assert_eq!(
+        page.eval("window.__winEv.join(',')"),
+        "win-focus,win-blur",
+        "exiting child iframe via Tab must fire child window blur"
+    );
+
+    // Shift+Tab from p2 re-enters child iframe at c2 and fires child window focus again.
+    send_tab(&mut page, true);
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.activeElement.id"),
+        "c2"
+    );
+    assert_eq!(page.eval("window.__winEv.join(',')"), "win-focus,win-blur,win-focus");
+    drop(root_srv);
+}
+
+#[test]
+fn child_form_target_top_and_blank_enforce_sandbox_activation_and_popups() {
+    let (base, root_srv) = server(10, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /popup-ok") {
+            return response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", "<!doctype html><body>popup</body>");
+        }
+        if req.starts_with("GET /top-ok") {
+            return response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", "<!doctype html><body>top-nav-ok</body>");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f_blocked" sandbox="allow-same-origin allow-scripts allow-forms" style="display:block;width:200px;height:40px;border:0"></iframe>
+            <iframe id="f_pop" sandbox="allow-same-origin allow-scripts allow-forms allow-popups" style="display:block;width:200px;height:40px;border:0"></iframe>
+            <iframe id="f_top" sandbox="allow-same-origin allow-scripts allow-forms allow-top-navigation-by-user-activation" style="display:block;width:200px;height:40px;border:0"></iframe>
+            <script>
+              document.getElementById('f_blocked').srcdoc =
+                '<!doctype html><body style="margin:0"><form id="fm" action="/popup-ok" target="_blank"><button id="b" type="submit" style="width:160px;height:30px">Go</button></form></body>';
+              document.getElementById('f_pop').srcdoc =
+                '<!doctype html><body style="margin:0"><form id="fm" action="/popup-ok" target="_blank"><button id="b" type="submit" style="width:160px;height:30px">Go</button></form></body>';
+              document.getElementById('f_top').srcdoc =
+                '<!doctype html><body style="margin:0"><form id="fm" action="/top-ok" target="_top"><button id="b" type="submit" style="width:160px;height:30px">Top</button></form><script>document.getElementById("fm").submit();<\/script></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // 1. Unactivated script form.submit() with target="_top" must be blocked under allow-top-navigation-by-user-activation.
+    assert!(
+        !page.app.cur_tab().url.to_string().contains("/top-ok"),
+        "scripted target=_top form.submit() without user activation must be blocked"
+    );
+
+    // 2. target="_blank" form without allow-popups must NOT open a new tab.
+    let (bx, by) = page.frame_point("f_blocked", 40.0, 15.0);
+    page.click_at(bx, by);
+    page.tick();
+    assert_eq!(
+        page.app.tabs.len(),
+        1,
+        "target=_blank form in sandboxed iframe without allow-popups must not open a new tab"
+    );
+
+    // 3. target="_blank" form WITH allow-popups opens a new tab.
+    let (px, py) = page.frame_point("f_pop", 40.0, 15.0);
+    page.click_at(px, py);
+    page.tick();
+    assert_eq!(
+        page.app.tabs.len(),
+        2,
+        "target=_blank form with allow-popups must open a new tab"
+    );
+    assert!(page.app.tabs[1].url.to_string().contains("/popup-ok"));
+    page.app.active_tab = 0;
+
+    // 4. User-activated submit click on target="_top" WITH allow-top-navigation-by-user-activation navigates top!
+    let (tx, ty) = page.frame_point("f_top", 40.0, 15.0);
+    page.click_at(tx, ty);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        page.app.tick(&mut page.win);
+        if page.app.cur_tab().url.to_string().contains("/top-ok") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        page.app.cur_tab().url.to_string().contains("/top-ok"),
+        "user-activated target=_top form submit must navigate top under allow-top-navigation-by-user-activation"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_mirror_preserves_cached_stylesheets_across_mutations_and_propagates_dark_mode() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let css_hits = Arc::new(AtomicUsize::new(0));
+    let css_hits_srv = Arc::clone(&css_hits);
+    let (base, root_srv) = server(10, move |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /child-style.css ") {
+            css_hits_srv.fetch_add(1, Ordering::SeqCst);
+            return response(
+                "200 OK",
+                "Content-Type: text/css\r\n",
+                "#box { width: 123px; height: 24px; } @media (prefers-color-scheme: dark) { #box { width: 211px; } }",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:100px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc =
+                '<!doctype html><head><link rel="stylesheet" href="/child-style.css"></head><body style="margin:0"><div id="box"></div><span id="m">a</span></body>';
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let initial_dark = page.app.cur_tab().dark_mode;
+    let initial_expected = if initial_dark { "211" } else { "123" };
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(4) {
+        page.app.tick(&mut page.win);
+        if page.eval("String(document.getElementById('f').contentDocument.getElementById('box').offsetWidth)") == initial_expected {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        page.eval("String(document.getElementById('f').contentDocument.getElementById('box').offsetWidth)"),
+        initial_expected
+    );
+    let hits_before = css_hits.load(Ordering::SeqCst);
+    assert_eq!(hits_before, 1, "external child stylesheet must be fetched once initially");
+
+    // Mutate unrelated child DOM node and tick: cached stylesheet must be preserved without refetching!
+    page.eval("document.getElementById('f').contentDocument.getElementById('m').textContent = 'updated'");
+    page.tick();
+    assert_eq!(
+        css_hits.load(Ordering::SeqCst),
+        hits_before,
+        "mutating child DOM must reuse preserved mirror stylesheets without refetching"
+    );
+    assert_eq!(
+        page.eval("String(document.getElementById('f').contentDocument.getElementById('box').offsetWidth)"),
+        initial_expected
+    );
+
+    // Toggle dark mode on the tab (both light and dark): child matchMedia & mirror CSS @media(prefers-color-scheme: dark) must update!
+    let (vw, vh) = {
+        let t = page.app.cur_tab();
+        (t.viewport_w, t.viewport_h)
+    };
+    let toggled = !initial_dark;
+    let toggled_expected = format!("{}|{}", toggled, if toggled { "211" } else { "123" });
+    page.app.cur_tab_mut().set_viewport(vw, vh, toggled);
+    page.tick();
+    assert_eq!(
+        page.eval(
+            "String(document.getElementById('f').contentWindow.matchMedia('(prefers-color-scheme: dark)').matches) + '|' + document.getElementById('f').contentDocument.getElementById('box').offsetWidth"
+        ),
+        toggled_expected,
+        "toggling tab dark_mode must propagate to child realms and visual mirrors"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_manual_slot_container_queries_inline_write_import_node_and_teardown_gc() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        // 1. Manual slot assignment + @container query in synchronous child layout + inline document.write('<script>').
+        const f = document.createElement('iframe');
+        f.style.cssText = 'display:block;width:240px;height:140px;border:0';
+        f.srcdoc = `<!doctype html><head><style>
+          #cq { container-type: inline-size; width: 200px; }
+          #inner { width: 40px; height: 20px; }
+          @container (min-width: 150px) { #inner { width: 175px; } }
+        </style></head><body style="margin:0">
+          <div id="cq"><div id="inner"></div></div>
+          <div id="mhost"><span id="slotted" style="display:block;height:33px">Hi</span></div>
+          <script>
+            const host = document.getElementById('mhost');
+            const sr = host.attachShadow({ mode: 'open', slotAssignment: 'manual' });
+            const slot = document.createElement('slot');
+            sr.appendChild(slot);
+            slot.assign(document.getElementById('slotted'));
+            document.write('<div id="wdiv">written</div><script>window.__inlineWriteRan = 42;</scr' + 'ipt>');
+          <\/script>
+        </body>`;
+        document.body.appendChild(f);
+        window.__f = f;
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 12);
+
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cd = window.__f.contentDocument;
+                const cw = window.__f.contentWindow;
+                return [
+                    cw.getComputedStyle(cd.getElementById('inner')).width,
+                    Math.round(cd.getElementById('slotted').getBoundingClientRect().height),
+                    cd.getElementById('wdiv').textContent,
+                    cw.__inlineWriteRan,
+                ].join('|');
+            })()
+            "#
+        ),
+        "175px|33|written|42",
+        "child realm must support @container queries, manual slot.assign() in mirrors, and inline document.write('<script>')"
+    );
+
+    // 2. importNode(script, true) preserves script executability when appended to child document.
+    rt.eval_script(
+        r#"
+        const pScript = document.createElement('script');
+        pScript.textContent = 'window.__importedRan = (window === parent.__f.contentWindow);';
+        const cloned = window.__f.contentDocument.importNode(pScript, true);
+        window.__f.contentDocument.body.appendChild(cloned);
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 4);
+    assert_eq!(
+        eval(&mut rt, "String(window.__f.contentWindow.__importedRan)"),
+        "true",
+        "document.importNode(script, true) must remain executable when inserted into a child document"
+    );
+
+    // 3. Detaching an iframe with a pending ReadableStream reader releases stream roots so GC reclaims the realm.
+    let before_active = rt.active_child_realm_count();
+    rt.eval_script(
+        r#"
+        const f2 = document.createElement('iframe');
+        document.body.appendChild(f2);
+        f2.contentWindow.eval(`
+          const rs = new ReadableStream({ start() {} });
+          window.__reader = rs.getReader();
+          window.__pendingRead = window.__reader.read();
+        `);
+        f2.remove();
+        "#,
+    )
+    .unwrap();
+    rt.collect_garbage();
+    assert_eq!(
+        rt.active_child_realm_count(),
+        before_active,
+        "detaching a child iframe with pending stream readers must drop realm task roots cleanly"
+    );
+}

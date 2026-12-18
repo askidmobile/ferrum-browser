@@ -41,6 +41,16 @@ impl JsRuntime {
             let name = if self.page_focused { "focus" } else { "blur" };
             let ev = events::create(self, name, true);
             events::dispatch(self, self.global_obj, ev);
+            let child_realms = self.realms.active_child_realms();
+            for realm in child_realms {
+                if !self.realms.is_active(realm) {
+                    continue;
+                }
+                self.with_realm(realm, |rt| {
+                    let ev = events::create(rt, name, true);
+                    events::dispatch(rt, rt.global_obj, ev);
+                });
+            }
         }
     }
 }

@@ -412,8 +412,16 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
         .or_else(|| rt.doc.get_attribute(form, "target"))
         .unwrap_or_default();
     let nav_target = nav_target.trim();
+    if nav_target.eq_ignore_ascii_case("_blank") {
+        if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-popups")
+            && matches!(req.url.scheme.as_str(), "http" | "https")
+        {
+            rt.pending_open_url = Some(req.url);
+        }
+        return;
+    }
     if nav_target.eq_ignore_ascii_case("_top") {
-        if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-top-navigation") {
+        if crate::realms::sandbox_allows_top_nav(rt, form_realm, rt.fullscreen.transient()) {
             rt.pending_form = Some(req);
         }
         return;
@@ -422,7 +430,8 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
         let parent_realm = rt.realms.meta(form_realm).and_then(|m| m.parent_realm);
         match parent_realm {
             Some(0) => {
-                if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-top-navigation") {
+                if crate::realms::sandbox_allows_top_nav(rt, form_realm, rt.fullscreen.transient())
+                {
                     rt.pending_form = Some(req);
                 }
             }

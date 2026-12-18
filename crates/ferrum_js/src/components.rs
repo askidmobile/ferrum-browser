@@ -34,6 +34,16 @@ fn transfer(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], clone: bool) -> Res
     };
     rt.doc.set_subtree_owner_doc(id, owner);
     if clone {
+        for node_id in std::iter::once(id).chain(rt.doc.descendant_ids(id)) {
+            if rt.doc.as_element(node_id).is_some_and(|e| {
+                e.namespace == ferrum_html::Namespace::Html && e.tag_name == "script"
+            }) {
+                rt.created_scripts.insert(node_id);
+                if rt.doc.get_attribute(node_id, "async").is_none() {
+                    rt.force_async_scripts.insert(node_id);
+                }
+            }
+        }
         if owner == rt.doc.root() {
             rt.with_realm(0, |rt| upgrade_tree(rt, id));
         } else if let Some(realm) = rt.realms.active_realm_for_doc(owner) {

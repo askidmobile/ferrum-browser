@@ -251,6 +251,7 @@ pub(crate) enum ChildParserScript {
 pub struct MirrorDoc {
     pub realm: u16,
     pub doc: Document,
+    pub base_url: Url,
     pub csp: Option<CspPolicy>,
     pub focused: Option<NodeId>,
     pub scroll_pos: (f32, f32),
@@ -310,6 +311,7 @@ pub(crate) struct RealmMeta {
     pub pending_in_heap_children: HashSet<NodeId>,
     pub awaiting_mirror_resources: bool,
     pub mirror_resources_checked: bool,
+    pub autofocus_applied: bool,
     pub fired_mirror_links: HashMap<NodeId, String>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
 }
@@ -420,6 +422,7 @@ impl RealmTable {
                 pending_in_heap_children: HashSet::new(),
                 awaiting_mirror_resources: false,
                 mirror_resources_checked: false,
+                autofocus_applied: true,
                 fired_mirror_links: HashMap::new(),
                 defer_finish_frame: None,
             },
@@ -871,6 +874,14 @@ impl RealmTable {
     }
 
     #[inline]
+    pub(crate) fn saved_csp(&self, realm: RealmId) -> Option<CspPolicy> {
+        self.slots
+            .get(realm as usize)
+            .and_then(|s| s.as_ref())
+            .and_then(|s| s.saved.as_ref())
+            .and_then(|i| i.csp.clone())
+    }
+
     pub(crate) fn scroll_pos_for(&self, realm: RealmId, current_scroll: (f32, f32)) -> (f32, f32) {
         if realm == self.current {
             return current_scroll;
@@ -988,6 +999,7 @@ impl RealmTable {
             slot.meta.pending_in_heap_children.clear();
             slot.meta.awaiting_mirror_resources = false;
             slot.meta.mirror_resources_checked = false;
+            slot.meta.autofocus_applied = false;
             slot.meta.fired_mirror_links.clear();
             slot.meta.external_stylesheets.clear();
             slot.meta.layout_version = None;
@@ -1216,16 +1228,59 @@ pub(crate) fn top_in_heap_frame_for_realm(rt: &JsRuntime, mut realm: RealmId) ->
     None
 }
 
-/// If `rt.focused_node` resides inside an active in-heap child realm, returns
+/// If `rt.focused_node` resides inside an active in-heap child realm (or is an
+/// embedding `<iframe>` element whose in-heap child realm is active), returns
 /// `(top_iframe_in_main_doc, focused_realm_id)`.
 pub(crate) fn focused_in_heap_frame_chain(rt: &JsRuntime) -> Option<(NodeId, RealmId)> {
     let focused = rt.focused_node?;
-    let realm = active_realm_for_node(rt, focused)?;
-    if realm == 0 {
-        return None;
-    }
+    let realm = rt
+        .realms
+        .realm_for_frame(focused)
+        .filter(|&r| rt.realms.is_active(r))
+        .or_else(|| active_realm_for_node(rt, focused).filter(|&r| r != 0))?;
     let top_frame = top_in_heap_frame_for_realm(rt, realm)?;
     Some((top_frame, realm))
+}
+
+/// Returns the active child-realm focus chain for `nid` (excluding realm 0),
+/// ordered from outermost child realm to innermost child realm.
+pub(crate) fn focused_child_realm_chain(rt: &JsRuntime, nid: NodeId) -> Vec<RealmId> {
+    let innermost = rt
+        .realms
+        .realm_for_frame(nid)
+        .filter(|&r| rt.realms.is_active(r))
+        .or_else(|| active_realm_for_node(rt, nid).filter(|&r| r != 0));
+    let Some(mut cur) = innermost else {
+        return Vec::new();
+    };
+    let mut chain = Vec::new();
+    for _ in 0..=MAX_REALM_DEPTH {
+        if cur == 0 || !rt.realms.is_active(cur) {
+            break;
+        }
+        chain.push(cur);
+        match rt.realms.meta(cur).and_then(|m| m.parent_realm) {
+            Some(p) if p != 0 => cur = p,
+            _ => break,
+        }
+    }
+    chain.reverse();
+    chain
+}
+
+/// Dispatches a trusted non-bubbling `focus` or `blur` event on an active
+/// in-heap child realm's `Window`.
+pub(crate) fn dispatch_window_focus_blur(rt: &mut JsRuntime, realm: RealmId, kind: &str) {
+    if realm == 0 || !rt.realms.is_active(realm) || !rt.scripting_enabled {
+        return;
+    }
+    if rt.realms.meta(realm).is_some_and(|m| !m.scripts_allowed) {
+        return;
+    }
+    rt.with_realm(realm, |rt| {
+        let ev = crate::events::create(rt, kind, true);
+        crate::events::dispatch(rt, rt.global_obj, ev);
+    });
 }
 
 /// Returns whether `nid` is connected to either the main document or an active
@@ -2188,6 +2243,7 @@ fn create_child_realm(
             pending_in_heap_children: HashSet::new(),
             awaiting_mirror_resources: false,
             mirror_resources_checked: false,
+            autofocus_applied: false,
             fired_mirror_links: HashMap::new(),
             defer_finish_frame,
         },
@@ -2409,7 +2465,44 @@ pub(crate) fn reconcile_pending_remote_frames(rt: &mut JsRuntime, active_pending
     }
 }
 
-fn subdoc_has_load_blocking_resources(doc: &Document, sub_doc: NodeId, skip_noscript: bool) -> bool {
+fn find_autofocus_node(doc: &Document, sub_doc: NodeId, skip_noscript: bool) -> Option<NodeId> {
+    for nid in doc.descendant_ids(sub_doc) {
+        let Some(el) = doc.as_element(nid) else {
+            continue;
+        };
+        if !matches!(
+            el.tag_name.as_str(),
+            "input" | "textarea" | "select" | "button"
+        ) || el.get_attr("autofocus").is_none()
+            || (el.tag_name == "input"
+                && el
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
+            || crate::forms::disabled(doc, nid)
+        {
+            continue;
+        }
+        if doc.ancestors(nid).iter().any(|&a| {
+            doc.as_element(a).is_some_and(|ae| {
+                ae.tag_name == "template"
+                    || (skip_noscript && ae.tag_name == "noscript")
+                    || ae.get_attr("hidden").is_some()
+                    || ae.get_attr("inert").is_some()
+            })
+        }) {
+            continue;
+        }
+        return Some(nid);
+    }
+    None
+}
+
+fn subdoc_has_load_blocking_resources(
+    doc: &Document,
+    sub_doc: NodeId,
+    skip_noscript: bool,
+    vp: ferrum_css::MediaViewport,
+) -> bool {
     for nid in doc.descendant_ids(sub_doc) {
         let Some(el) = doc.as_element(nid) else {
             continue;
@@ -2428,6 +2521,10 @@ fn subdoc_has_load_blocking_resources(doc: &Document, sub_doc: NodeId, skip_nosc
                     && el.get_attr("rel").is_some_and(|rel| {
                         rel.split_ascii_whitespace()
                             .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                    })
+                    && el.get_attr("media").is_none_or(|m| {
+                        let m = m.trim();
+                        m.is_empty() || ferrum_css::parser::matches_media_query(m, vp)
                     })
                 {
                     return true;
@@ -2457,6 +2554,15 @@ fn subdoc_has_load_blocking_resources(doc: &Document, sub_doc: NodeId, skip_nosc
                     return true;
                 }
             }
+            "input" => {
+                if el
+                    .get_attr("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                    && el.get_attr("src").is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+            }
             "style" => {
                 if doc.text_content(nid).to_ascii_lowercase().contains("@import") {
                     return true;
@@ -2467,6 +2573,16 @@ fn subdoc_has_load_blocking_resources(doc: &Document, sub_doc: NodeId, skip_nosc
                     .get_attr("href")
                     .or_else(|| el.get_attr("xlink:href"))
                     .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            "use" if el.namespace == ferrum_html::Namespace::Svg => {
+                if el
+                    .get_attr("href")
+                    .or_else(|| el.get_attr("xlink:href"))
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !s.starts_with('#'))
                 {
                     return true;
                 }
@@ -2579,12 +2695,30 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         }
         if !slot.meta.dcl_completed {
             slot.meta.dcl_completed = true;
-            Some((slot.meta.document_root, slot.meta.document_obj))
+            let apply_af = !slot.meta.autofocus_applied;
+            slot.meta.autofocus_applied = true;
+            Some((
+                slot.meta.document_root,
+                slot.meta.document_obj,
+                slot.meta.frame_node,
+                slot.meta.scripts_allowed,
+                apply_af,
+            ))
         } else {
             None
         }
     };
-    if let Some((doc_root, doc_obj)) = dcl_target {
+    if let Some((doc_root, doc_obj, frame_node, scripts_allowed, apply_af)) = dcl_target {
+        if apply_af
+            && (rt.focused_node.is_none() || rt.focused_node == frame_node)
+            && let Some(af) =
+                find_autofocus_node(&rt.doc, doc_root, rt.scripting_enabled && scripts_allowed)
+        {
+            rt.focused_node = Some(af);
+            rt.focus_changed = true;
+            rt.doc.mark_tree_mutated(af);
+            rt.doc.mark_dirty();
+        }
         rt.with_realm(realm, |rt| {
             set_child_ready_state(rt, doc_root, doc_obj, "interactive");
             if !rt.realms.is_active(realm) {
@@ -2616,11 +2750,20 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         if !slot.meta.active || slot.meta.load_completed {
             return true;
         }
-        (rt.frames.host_managed && !slot.meta.mirror_resources_checked)
-            .then_some((slot.meta.document_root, rt.scripting_enabled && slot.meta.scripts_allowed))
+        (rt.frames.host_managed && !slot.meta.mirror_resources_checked).then_some((
+            slot.meta.document_root,
+            rt.scripting_enabled && slot.meta.scripts_allowed,
+            slot.meta.viewport_size,
+        ))
     };
-    if let Some((doc_root, skip_noscript)) = check_mirror_resources {
-        let has_blocking = subdoc_has_load_blocking_resources(&rt.doc, doc_root, skip_noscript);
+    if let Some((doc_root, skip_noscript, vp_size)) = check_mirror_resources {
+        let vp = ferrum_css::MediaViewport {
+            width: vp_size.0.max(1.0),
+            height: vp_size.1.max(1.0),
+            dark_mode: rt.dark_mode,
+            reduced_motion: rt.reduced_motion,
+        };
+        let has_blocking = subdoc_has_load_blocking_resources(&rt.doc, doc_root, skip_noscript, vp);
         if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
             slot.meta.mirror_resources_checked = true;
             if has_blocking {
@@ -2963,6 +3106,17 @@ pub(crate) fn navigate_location_inner(
     replace: bool,
     user_activation: bool,
 ) -> Result<(), JsVal> {
+    navigate_location_with_referrer(rt, realm, raw_url, replace, user_activation, None)
+}
+
+pub(crate) fn navigate_location_with_referrer(
+    rt: &mut JsRuntime,
+    realm: RealmId,
+    raw_url: String,
+    replace: bool,
+    user_activation: bool,
+    referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+) -> Result<(), JsVal> {
     if realm == 0 {
         let initiator = if rt.realms.current != 0 {
             rt.realms.current
@@ -3078,7 +3232,7 @@ pub(crate) fn navigate_location_inner(
         || !rt.base_url.same_origin(&resolved);
     rt.frames
         .nav_overrides
-        .insert(frame, (seq, FrameNav::Url(resolved)));
+        .insert(frame, (seq, FrameNav::Url(resolved, referrer_policy)));
     if restricted {
         rt.frames.restricted.insert(frame);
     } else {
@@ -3418,10 +3572,16 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             }
         }
     }
+    let parent_realm = meta.parent_realm.unwrap_or(0);
+    let base_url = rt
+        .realms
+        .document_base_url_for(parent_realm, &rt.document_base_url)
+        .clone();
     let animations = rt.collect_mirrored_animations(meta.document_root, &mirror_to_live);
     Some(MirrorDoc {
         realm,
         doc: out,
+        base_url,
         csp,
         focused,
         scroll_pos,

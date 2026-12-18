@@ -2194,9 +2194,22 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         }
         if rt.focused_node != Some(nid) {
             let prev = rt.focused_node;
+            let old_chain = prev
+                .map(|p| crate::realms::focused_child_realm_chain(rt, p))
+                .unwrap_or_default();
+            let new_chain = crate::realms::focused_child_realm_chain(rt, nid);
+            let common = old_chain
+                .iter()
+                .zip(new_chain.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
             rt.focused_node = Some(nid);
             rt.focus_changed = true;
             rt.dom_mutated = true;
+            if let Some(p) = prev {
+                rt.doc.mark_tree_mutated(p);
+            }
+            rt.doc.mark_tree_mutated(nid);
             rt.doc.mark_dirty();
             if let Some(p) = prev {
                 let p_realm = crate::realms::active_realm_for_node(rt, p).unwrap_or(rt.realms.current);
@@ -2221,27 +2234,43 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                     );
                 });
             }
-            let n_realm = crate::realms::active_realm_for_node(rt, nid).unwrap_or(rt.realms.current);
-            rt.with_realm(n_realm, |rt| {
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("focus"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
-                let _ = dispatch_dom_event(
-                    rt,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("focusin"),
-                        bubbles: true,
-                        ..Default::default()
-                    },
-                );
-            });
+            for &r in old_chain[common..].iter().rev() {
+                if rt.focused_node != Some(nid) {
+                    break;
+                }
+                crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+            }
+            for &r in &new_chain[common..] {
+                if rt.focused_node != Some(nid) {
+                    break;
+                }
+                crate::realms::dispatch_window_focus_blur(rt, r, "focus");
+            }
+            if rt.focused_node == Some(nid) {
+                let n_realm = crate::realms::active_realm_for_node(rt, nid).unwrap_or(rt.realms.current);
+                rt.with_realm(n_realm, |rt| {
+                    let _ = dispatch_dom_event(
+                        rt,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("focus"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
+                    if rt.focused_node == Some(nid) {
+                        let _ = dispatch_dom_event(
+                            rt,
+                            Some(nid),
+                            DomEventInit {
+                                event_type: String::from("focusin"),
+                                bubbles: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                });
+            }
         }
         Ok(JsVal::Undefined)
     });
@@ -2257,9 +2286,11 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             cur == nid || crate::realms::focused_node_for_root(rt, owner_doc) == Some(nid)
         });
         if let Some(cur) = matching_focused {
+            let old_chain = crate::realms::focused_child_realm_chain(rt, cur);
             rt.focused_node = None;
             rt.focus_changed = true;
             rt.dom_mutated = true;
+            rt.doc.mark_tree_mutated(cur);
             rt.doc.mark_dirty();
             let cur_realm =
                 crate::realms::active_realm_for_node(rt, cur).unwrap_or(rt.realms.current);
@@ -2283,6 +2314,14 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                     },
                 );
             });
+            if rt.focused_node.is_none() {
+                for &r in old_chain.iter().rev() {
+                    if rt.focused_node.is_some() {
+                        break;
+                    }
+                    crate::realms::dispatch_window_focus_blur(rt, r, "blur");
+                }
+            }
         }
         Ok(JsVal::Undefined)
     });
@@ -2865,6 +2904,40 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
     });
     rt.set_prop_raw(doc_obj, "getSelection", JsVal::Object(get_sel_fn));
     rt.set_global("getSelection", JsVal::Object(get_sel_fn));
+    fn insert_child_write(rt: &mut JsRuntime, doc_nid: NodeId, sid: NodeId, html: &str) {
+        if html.is_empty() {
+            return;
+        }
+        let frag = ferrum_html::parse_fragment(html, Namespace::Html);
+        let insert_target = rt
+            .doc
+            .nodes
+            .get(sid.0)
+            .and_then(|n| n.parent.map(|p| (p, n.next_sibling)));
+        let mut inserted = Vec::new();
+        for c in frag.children(frag.root()) {
+            let imp = rt.doc.import_subtree(&frag, c);
+            rt.doc.set_subtree_owner_doc(imp, doc_nid);
+            if let Some((parent, after_ref)) = insert_target {
+                rt.doc.insert_before(parent, imp, after_ref);
+            } else {
+                rt.doc.append_child(doc_nid, imp);
+            }
+            inserted.push(imp);
+        }
+        for imp in inserted {
+            for nid in std::iter::once(imp).chain(rt.doc.descendant_ids(imp)) {
+                if is_html_script(rt, nid) {
+                    rt.created_scripts.insert(nid);
+                }
+            }
+            if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
+                rt.with_realm(realm, |rt| crate::components::upgrade_tree(rt, imp));
+            }
+            process_connected_nodes(rt, imp);
+        }
+        rt.dom_mutated = true;
+    }
     rt.set_native_method(doc_obj, "write", |rt, this, args| {
         let doc_nid = unwrap_dom_node(rt, &this).unwrap_or_else(|| rt.current_doc_root());
         let html = crate::trusted::document_write(rt,args,"Document write")?;
@@ -2873,24 +2946,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 && let Some(sid) = rt.current_script
                 && rt.doc.nodes[sid.0].owner_doc == doc_nid
             {
-                if !html.is_empty() {
-                    let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
-                    let insert_target = rt
-                        .doc
-                        .nodes
-                        .get(sid.0)
-                        .and_then(|n| n.parent.map(|p| (p, n.next_sibling)));
-                    for c in frag.children(frag.root()) {
-                        let imp = rt.doc.import_subtree(&frag, c);
-                        rt.doc.set_subtree_owner_doc(imp, doc_nid);
-                        if let Some((parent, after_ref)) = insert_target {
-                            rt.doc.insert_before(parent, imp, after_ref);
-                        } else {
-                            rt.doc.append_child(doc_nid, imp);
-                        }
-                    }
-                    rt.dom_mutated = true;
-                }
+                insert_child_write(rt, doc_nid, sid, &html);
                 return Ok(JsVal::Undefined);
             }
             if !rt.open_doc_buffers.contains_key(&doc_nid) {
@@ -2930,24 +2986,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                 && let Some(sid) = rt.current_script
                 && rt.doc.nodes[sid.0].owner_doc == doc_nid
             {
-                if !html.is_empty() {
-                    let frag = ferrum_html::parse_fragment(&html, Namespace::Html);
-                    let insert_target = rt
-                        .doc
-                        .nodes
-                        .get(sid.0)
-                        .and_then(|n| n.parent.map(|p| (p, n.next_sibling)));
-                    for c in frag.children(frag.root()) {
-                        let imp = rt.doc.import_subtree(&frag, c);
-                        rt.doc.set_subtree_owner_doc(imp, doc_nid);
-                        if let Some((parent, after_ref)) = insert_target {
-                            rt.doc.insert_before(parent, imp, after_ref);
-                        } else {
-                            rt.doc.append_child(doc_nid, imp);
-                        }
-                    }
-                    rt.dom_mutated = true;
-                }
+                insert_child_write(rt, doc_nid, sid, &html);
                 return Ok(JsVal::Undefined);
             }
             if !rt.open_doc_buffers.contains_key(&doc_nid) {

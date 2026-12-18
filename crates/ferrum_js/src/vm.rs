@@ -274,6 +274,7 @@ pub struct JsRuntime {
     pub(crate) history: crate::history::Session,
     pub pending_navigation: Option<String>,
     pub pending_form: Option<ferrum_net::HttpRequest>,
+    pub pending_open_url: Option<ferrum_net::Url>,
     pub(crate) submitting: Vec<NodeId>,
     pub(crate) form_data_stack: Vec<NodeId>,
     pub replace_navigation: bool,
@@ -609,6 +610,7 @@ impl JsRuntime {
             history: Default::default(),
             pending_navigation: None,
             pending_form: None,
+            pending_open_url: None,
             submitting: Vec::new(),
             form_data_stack: Vec::new(),
             replace_navigation: false,
@@ -822,7 +824,7 @@ impl JsRuntime {
     }
 
     /// Returns the effective base URL of `nid`'s owning document realm.
-    pub(crate) fn node_base_url(&self, nid: NodeId) -> &Url {
+    pub fn node_base_url(&self, nid: NodeId) -> &Url {
         let doc_root = if matches!(self.doc.nodes[nid.0].kind, ferrum_html::NodeKind::Document) {
             nid
         } else {
@@ -864,7 +866,112 @@ impl JsRuntime {
 
     /// Navigates an in-heap child browsing context via a user link activation (`<a href>`).
     pub fn navigate_child_realm(&mut self, realm: u16, raw_url: String) {
-        let _ = crate::realms::navigate_location_inner(self, realm, raw_url, false, true);
+        self.navigate_child_realm_with_referrer(realm, raw_url, None);
+    }
+
+    /// Navigates an in-heap child browsing context via a user link activation,
+    /// preserving any per-link `referrerpolicy` or `rel="noreferrer"` policy.
+    pub fn navigate_child_realm_with_referrer(
+        &mut self,
+        realm: u16,
+        raw_url: String,
+        referrer_policy: Option<ferrum_net::ReferrerPolicy>,
+    ) {
+        let _ = crate::realms::navigate_location_with_referrer(
+            self,
+            realm,
+            raw_url,
+            false,
+            true,
+            referrer_policy,
+        );
+    }
+
+    /// Returns the effective base URL of an active realm (`0` = main document).
+    pub fn realm_base_url(&self, realm: u16) -> ferrum_net::Url {
+        if realm == 0 {
+            return self.document_base_url.clone();
+        }
+        if let Some(sub_doc) = self.realms.meta(realm).map(|m| m.document_root) {
+            return self.node_base_url(sub_doc).clone();
+        }
+        self.document_base_url.clone()
+    }
+
+    /// Returns the active realm's CSP policy (`0` = main document).
+    pub fn realm_csp(&self, realm: u16) -> Option<ferrum_net::CspPolicy> {
+        if realm == 0 {
+            return self.csp.clone();
+        }
+        if self.realms.current == realm {
+            return self.csp.clone();
+        }
+        self.realms.saved_csp(realm)
+    }
+
+    /// Returns the active child realm ID owning `doc_root`, if any.
+    pub fn realm_for_doc(&self, doc_root: NodeId) -> Option<u16> {
+        self.realms.active_realm_for_doc(doc_root)
+    }
+
+    /// Returns the active in-heap child realm ID embedded by `frame`, if any.
+    pub fn realm_for_frame(&self, frame: NodeId) -> Option<u16> {
+        self.realms
+            .realm_for_frame(frame)
+            .filter(|&r| self.realms.is_active(r))
+    }
+
+    /// Invalidates cached style/layout snapshots for an active realm (`0` = main document).
+    pub fn invalidate_child_layout(&mut self, realm: u16) {
+        if realm == 0 {
+            self.view.invalidate();
+        } else {
+            self.realms.invalidate_layout(realm);
+        }
+    }
+
+    /// Scrolls an active in-heap child realm vertically so `node` is visible inside
+    /// its viewport (e.g. when sequential keyboard navigation focuses a child control).
+    pub fn scroll_child_node_into_view(&mut self, realm: u16, node: NodeId) {
+        if realm == 0 || !self.realms.is_active(realm) {
+            return;
+        }
+        self.flush_child_realm_layout(realm);
+        let Some(&(_, y, _, h)) = self.node_bounds.get(&node) else {
+            return;
+        };
+        let vp = self.realms.viewport_size_resolved(realm, self.viewport_size);
+        let (scroll_x, scroll_y) = self.realms.scroll_pos_for(realm, self.scroll_pos);
+        let content_h = self.realms.meta(realm).map_or(0.0, |m| m.content_size.1);
+        let max_y = (content_h - vp.1).max(0.0);
+        let bottom = y + h;
+        let next_y = if y < scroll_y {
+            (y - 16.0).max(0.0)
+        } else if bottom > scroll_y + vp.1 {
+            (bottom - vp.1 + 16.0).min(max_y).max(0.0)
+        } else {
+            return;
+        };
+        if (next_y - scroll_y).abs() > 0.5 {
+            let pos = (scroll_x, next_y);
+            self.realms
+                .set_scroll_pos_for(realm, pos, &mut self.scroll_pos);
+            self.realms
+                .set_pending_scroll_for(realm, Some(pos), &mut self.pending_scroll);
+            self.doc.mark_dirty();
+        }
+    }
+
+    /// Returns the active child-realm focus chain for `nid` (excluding realm 0),
+    /// ordered from outermost child realm to innermost child realm.
+    pub fn focused_child_realm_chain(&self, nid: NodeId) -> Vec<u16> {
+        crate::realms::focused_child_realm_chain(self, nid)
+    }
+
+    /// Dispatches a trusted non-bubbling `focus` or `blur` event on an active
+    /// in-heap child realm's `Window`.
+    pub fn dispatch_window_focus_blur(&mut self, realm: u16, kind: &str) {
+        crate::realms::dispatch_window_focus_blur(self, realm, kind);
     }
 
     /// Returns whether `realm` and all enclosing in-heap iframes allow sandbox `token`.

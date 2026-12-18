@@ -42,7 +42,7 @@ impl State {
         self.activated = true;
         self.gesture = Some(Instant::now());
     }
-    fn transient(&self) -> bool {
+    pub(crate) fn transient(&self) -> bool {
         self.gesture
             .is_some_and(|then| then.elapsed() < Duration::from_secs(5))
     }

@@ -355,6 +355,9 @@ impl SelectedImage {
     fn encoded_key(url:&str,credentials:bool)->String{
         format!("\0cors:{}:{}",u8::from(credentials),url)
     }
+    pub fn with_source(&self, url: &str) -> Self {
+        Self::new(url, self.density, self.mode)
+    }
     pub fn key(&self)->&str{self.cors_key.as_deref().unwrap_or(&self.source)}
     pub fn absolute_key(&self,absolute:String)->String{
         if let Some(credentials)=self.mode {Self::encoded_key(&absolute,credentials)}else{absolute}
@@ -1210,6 +1213,9 @@ impl Document {
             copy.gpu_overlay = false;
             self.media_surfaces.insert(new_id, copy);
         }
+        let manual_shadow = other
+            .shadow_root(other_id)
+            .filter(|&root| other.shadow(root).is_some_and(|s| s.manual));
         if let Some(root) = other.shadow_root(other_id)
             && let Some(config) = other.shadow(root)
             && let Some(target) = self.attach_shadow(crate::ShadowRoot {
@@ -1227,6 +1233,27 @@ impl Document {
         for c in other.children(other.content_target(other_id)) {
             let ic = self.import_mirror_subtree(other, c, map);
             self.append_from_parser(new_id, ic);
+        }
+        if let Some(src_root) = manual_shadow
+            && !other.components.manual.is_empty()
+        {
+            let mut live_to_mirror: HashMap<NodeId, NodeId> = HashMap::new();
+            for (&m, &l) in map.iter() {
+                live_to_mirror.insert(l, m);
+            }
+            for src_slot in other.descendants(src_root) {
+                if let Some(src_items) = other.components.manual.get(&src_slot)
+                    && let Some(&dst_slot) = live_to_mirror.get(&src_slot)
+                {
+                    let dst_items: Vec<NodeId> = src_items
+                        .iter()
+                        .filter_map(|l| live_to_mirror.get(l).copied())
+                        .collect();
+                    if !dst_items.is_empty() {
+                        self.components.manual.insert(dst_slot, dst_items);
+                    }
+                }
+            }
         }
         new_id
     }

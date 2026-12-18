@@ -554,9 +554,16 @@ impl JsRuntime {
         if self.realms.layout_version_for(realm) == Some(ver) {
             return;
         }
-        let Some(mirror) = crate::realms::clone_in_heap_frame_doc(self, frame_node) else {
+        let Some(mut mirror) = crate::realms::clone_in_heap_frame_doc(self, frame_node) else {
             return;
         };
+        if !self.doc.image_sources.is_empty() {
+            for (&mirror_nid, &live_nid) in &mirror.mirror_to_live {
+                if let Some(selected) = self.doc.image_sources.get(&live_nid) {
+                    mirror.doc.image_sources.insert(mirror_nid, selected.clone());
+                }
+            }
+        }
         let vp = MediaViewport {
             width: vp_size.0.max(1.0),
             height: vp_size.1.max(1.0),
@@ -596,20 +603,41 @@ impl JsRuntime {
             focused: mirror.focused,
             ..Default::default()
         };
-        let mut styles = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
+        let mut styles_map = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
         if !mirror.animations.is_empty() {
-            Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut styles);
+            Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut styles_map);
         }
-        ferrum_layout::resolve_line_heights(&mut styles, &mut self.fonts);
-        let styles = Rc::new(styles);
-        let tree = build_layout_tree(LayoutContext {
-            doc: &mirror.doc,
-            styles: &styles,
-            fonts: &mut self.fonts,
-            images: &self.images,
-            viewport_w: vp.width,
-            viewport_h: vp.height,
-        });
+        ferrum_layout::resolve_line_heights(&mut styles_map, &mut self.fonts);
+        let mut styles = Rc::new(styles_map);
+        let tree = {
+            let mut round = 0usize;
+            loop {
+                let candidate = build_layout_tree(LayoutContext {
+                    doc: &mirror.doc,
+                    styles: &styles,
+                    fonts: &mut self.fonts,
+                    images: &self.images,
+                    viewport_w: vp.width,
+                    viewport_h: vp.height,
+                });
+                if round >= 8
+                    || (!cascade.has_sizes()
+                        && !styles
+                            .values()
+                            .any(|s| s.container_type != ferrum_css::ContainerType::Normal))
+                    || !cascade.update_sizes(candidate.container_sizes())
+                {
+                    break candidate;
+                }
+                round += 1;
+                let mut next = cascade.compute(&mirror.doc, &sheets, vp, &interaction);
+                if !mirror.animations.is_empty() {
+                    Self::apply_mirrored_effects_for(&mirror.animations, vp_size, &mut next);
+                }
+                ferrum_layout::resolve_line_heights(&mut next, &mut self.fonts);
+                styles = Rc::new(next);
+            }
+        };
         self.publish_mirror_layout_inner(
             realm,
             Rc::new(mirror.doc),

@@ -28,6 +28,8 @@ pub(super) struct MirrorPointer {
     pub(super) last_init: Option<DomEventInit>,
     pub(super) last_client: Option<(f32, f32)>,
     pub(super) remote_child: Option<NodeId>,
+    pub(super) active: Option<(u16, NodeId)>,
+    pub(super) suppress_mouse: bool,
 }
 
 #[derive(Default)]
@@ -46,7 +48,6 @@ pub(super) struct Host {
     pub(super) mirror_pointer: MirrorPointer,
     pub(super) mirror_press: Option<(u16, NodeId, MouseButton)>,
     pub(super) mirror_press_remote: Option<(NodeId, Rect, f32, f32)>,
-    pub(super) mirror_edited_field: Option<NodeId>,
 }
 
 // Only the duration of a parent callback may see a child's runtime.
@@ -133,7 +134,6 @@ impl Host {
         self.mirror_pointer = MirrorPointer::default();
         self.mirror_press = None;
         self.mirror_press_remote = None;
-        self.mirror_edited_field = None;
         self.denied = false;
     }
     pub(super) fn has_child(&self, id: NodeId) -> bool {
@@ -270,9 +270,13 @@ impl Spec {
                 referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             });
         }
+        let mut nav_referrer = None;
         let source = if let Some((seq, nav)) = nav_override {
             match nav {
-                bridge::FrameNav::Url(url) => Source::Remote(*seq, url.clone()),
+                bridge::FrameNav::Url(url, rpol) => {
+                    nav_referrer = *rpol;
+                    Source::Remote(*seq, url.clone())
+                }
                 bridge::FrameNav::Form(req) => Source::RemoteForm(*seq, req.url.clone()),
             }
         } else if let Some(html) = e.get_attr("srcdoc") {
@@ -296,7 +300,8 @@ impl Spec {
         Some(Self {
             source,
             sandbox: e.get_attr("sandbox").map(str::to_owned),
-            referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
+            referrer: nav_referrer
+                .or_else(|| e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse)),
         })
     }
     fn allows(&self, token: &str) -> bool {
@@ -487,7 +492,6 @@ impl Tab {
                     let (realm, to_live, remote_slots) = install_mirror_doc(
                         &mut tab,
                         mirror,
-                        &self.url,
                         self.csp.as_ref(),
                         storage,
                         None,
@@ -551,7 +555,7 @@ impl Tab {
                     .and_then(|js| js.frames.nav_overrides.get(&id))
                     .and_then(|(_, nav)| match nav {
                         bridge::FrameNav::Form(req) => Some(req.clone()),
-                        bridge::FrameNav::Url(_) => None,
+                        bridge::FrameNav::Url(_, _) => None,
                     })
                 {
                     if req.referrer_policy.is_none() {
@@ -729,7 +733,6 @@ impl Tab {
                 let (realm, to_live, remote_slots) = install_mirror_doc(
                     &mut child.tab,
                     mirror,
-                    &self.url,
                     self.csp.as_ref(),
                     storage,
                     Some(preserved),
@@ -1048,7 +1051,9 @@ impl Tab {
             }
             child.caret = visible_caret;
             tab.zoom = self.zoom;
-            tab.dark_mode = self.dark_mode;
+            if tab.dark_mode != self.dark_mode {
+                tab.set_dark_mode(self.dark_mode);
+            }
             if tab.reduced_motion != self.reduced_motion {
                 tab.set_reduced_motion(self.reduced_motion);
             }
@@ -1122,7 +1127,9 @@ impl Tab {
             }
             child.caret = visible_caret;
             tab.zoom = self.zoom;
-            tab.dark_mode = self.dark_mode;
+            if tab.dark_mode != self.dark_mode {
+                tab.set_dark_mode(self.dark_mode);
+            }
             if tab.reduced_motion != self.reduced_motion {
                 tab.set_reduced_motion(self.reduced_motion);
             }
@@ -1154,6 +1161,32 @@ impl Tab {
                 if let Some(child) = self.frames.children.get_mut(&id) {
                     publish_mirror_layouts_recursive(js, child);
                 }
+            }
+        }
+    }
+
+    pub(super) fn set_dark_mode(&mut self, dark_mode: bool) {
+        let changed = self.dark_mode != dark_mode;
+        self.dark_mode = dark_mode;
+        if changed {
+            self.layout_deferrable = false;
+            self.needs_style_and_layout = true;
+            self.last_link_scan_gen = u64::MAX;
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            if let Some(js) = &mut self.js {
+                let z = self.zoom.max(0.1);
+                js.resize_viewport((self.viewport_w / z, self.viewport_h / z), dark_mode);
+            }
+        }
+        self.propagate_dark_mode(dark_mode);
+    }
+
+    pub(super) fn propagate_dark_mode(&mut self, dark_mode: bool) {
+        for child in self.frames.children.values_mut() {
+            if child.tab.dark_mode != dark_mode {
+                child.tab.set_dark_mode(dark_mode);
             }
         }
     }
@@ -1421,19 +1454,14 @@ impl Tab {
             && let Some(prev) = js.enter_active_realm(realm)
         {
             let prev_focused = js.focused_node;
-            input::move_focus(js, None, &mut self.frames.mirror_edited_field);
+            input::move_focus(js, None, &mut self.edited_field);
             if let Some(pid) = prev_focused {
                 js.doc.mark_tree_mutated(pid);
             }
             js.doc.mark_dirty();
             js.leave_realm(prev);
-            js.focus_changed = false;
-            let next_main_focus = js.focused_node_in_main_doc();
-            if self.interaction.focused != next_main_focus {
-                self.interaction.focused = next_main_focus;
-                self.needs_style_and_layout = true;
-            }
         }
+        let _ = self.sync_focus_from_js();
         self.needs_repaint = true;
     }
 
@@ -1491,19 +1519,123 @@ impl Tab {
             else {
                 break;
             };
-            if let Some(rect) = child
-                .tab
-                .layout
-                .as_ref()
-                .and_then(|l| l.node_bounds.get(&dst_f))
-            {
-                let c_zoom = child.tab.zoom.max(0.1);
-                cx = cx + child.tab.scroll_x / c_zoom - rect.x;
-                cy = cy + child.tab.scroll_y / c_zoom - rect.y;
+            let c_zoom = child.tab.zoom.max(0.1);
+            let c_offsets = ScrollAxes {
+                x: &child.tab.elem_scroll_x,
+                y: &child.tab.elem_scroll_y,
+            };
+            if let Some((nx, ny)) = child.tab.layout.as_ref().and_then(|l| {
+                l.viewport_point_to_node_offset(
+                    dst_f,
+                    cx,
+                    cy,
+                    child.tab.scroll_x / c_zoom,
+                    child.tab.scroll_y / c_zoom,
+                    Some(&c_offsets),
+                )
+            }) {
+                cx = nx;
+                cy = ny;
             }
             cur_child = child.tab.frames.children.get(&dst_f);
         }
         (cx, cy)
+    }
+
+    pub(super) fn set_mirror_active_node(&mut self, next: Option<(u16, NodeId)>) {
+        if self.frames.mirror_pointer.active == next {
+            return;
+        }
+        self.frames.mirror_pointer.active = next;
+        for child in self.frames.children.values_mut() {
+            if child.is_visual_mirror() && sync_mirror_active_recursive(next, child) {
+                self.needs_repaint = true;
+            }
+        }
+    }
+
+    pub(super) fn mirror_captured_pointer_down(
+        &mut self,
+        realm: u16,
+        button: MouseButton,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+    ) -> bool {
+        let bit = match button {
+            MouseButton::Left => 1,
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+        };
+        let btn_num = match button {
+            MouseButton::Left => 0,
+            MouseButton::Middle => 1,
+            MouseButton::Right => 2,
+        };
+        let next_buttons = self.mouse_buttons_mask | bit;
+        let suppress_mouse = self.frames.mirror_pointer.suppress_mouse;
+        let inside = vp_rect.contains(sx, sy);
+        let (client_x, client_y) = self.mirror_client_coords(realm, vp_rect, sx, sy);
+        let mut handled = false;
+        if let Some(js) = &mut self.js
+            && let Some(prev) = js.enter_active_realm(realm)
+        {
+            let base_init = DomEventInit {
+                button: btn_num,
+                buttons: next_buttons,
+                client_x,
+                client_y,
+                offset_x: client_x,
+                offset_y: client_y,
+                bubbles: true,
+                cancelable: true,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            if let Some(cap_node) = js.process_pending_pointer_capture(1, &base_init) {
+                handled = true;
+                self.mouse_buttons_mask = next_buttons;
+                js.set_pointer_active(1, inside || next_buttons != 0, next_buttons != 0);
+                let target_realm = js.pointer_capture_realm(1).map_or(realm, |(r, _)| r);
+                if let Some(prev_cap) = js.enter_active_realm(target_realm) {
+                    let (ox, oy) = js
+                        .client_box(cap_node)
+                        .map_or((client_x, client_y), |(l, t, _, _)| (client_x - l, client_y - t));
+                    dispatch_dom_event(
+                        js,
+                        Some(cap_node),
+                        DomEventInit {
+                            event_type: String::from("pointermove"),
+                            offset_x: ox,
+                            offset_y: oy,
+                            ..base_init.clone()
+                        },
+                    );
+                    if !suppress_mouse {
+                        dispatch_dom_event(
+                            js,
+                            Some(cap_node),
+                            DomEventInit {
+                                event_type: String::from("mousedown"),
+                                offset_x: ox,
+                                offset_y: oy,
+                                ..base_init
+                            },
+                        );
+                    }
+                    js.leave_realm(prev_cap);
+                }
+            }
+            js.leave_realm(prev);
+        }
+        if handled {
+            self.needs_repaint = true;
+        }
+        handled
     }
 
     pub(super) fn mirror_captured_pointer_move(
@@ -1517,6 +1649,7 @@ impl Tab {
         let (client_x, client_y) = self.mirror_client_coords(realm, vp_rect, sx, sy);
         let buttons = self.mouse_buttons_mask;
         let inside = vp_rect.contains(sx, sy);
+        let suppress_mouse = self.frames.mirror_pointer.suppress_mouse;
         let mut dispatched = false;
         if let Some(js) = &mut self.js
             && let Some(prev) = js.enter_active_realm(realm)
@@ -1526,6 +1659,8 @@ impl Tab {
                 buttons,
                 client_x,
                 client_y,
+                offset_x: client_x,
+                offset_y: client_y,
                 bubbles: true,
                 cancelable: true,
                 ctrl_key: mods.ctrl,
@@ -1538,12 +1673,21 @@ impl Tab {
                 dispatched = true;
                 let target_realm = js.pointer_capture_realm(1).map_or(realm, |(r, _)| r);
                 if let Some(prev_cap) = js.enter_active_realm(target_realm) {
-                    for kind in ["pointermove", "mousemove"] {
+                    let (ox, oy) = js
+                        .client_box(cap_node)
+                        .map_or((client_x, client_y), |(l, t, _, _)| (client_x - l, client_y - t));
+                    for (kind, btn) in [("pointermove", -1), ("mousemove", 0)] {
+                        if btn == 0 && suppress_mouse {
+                            continue;
+                        }
                         dispatch_dom_event(
                             js,
                             Some(cap_node),
                             DomEventInit {
                                 event_type: kind.into(),
+                                button: btn,
+                                offset_x: ox,
+                                offset_y: oy,
                                 ..base_init.clone()
                             },
                         );
@@ -1577,6 +1721,8 @@ impl Tab {
             MouseButton::Right => 2,
         };
         let next_buttons = self.mouse_buttons_mask & !bit;
+        let release = next_buttons == 0;
+        let suppress_mouse = self.frames.mirror_pointer.suppress_mouse;
         let inside = vp_rect.contains(sx, sy);
         let (client_x, client_y) = self.mirror_client_coords(realm, vp_rect, sx, sy);
         let mut handled = false;
@@ -1588,6 +1734,8 @@ impl Tab {
                 buttons: next_buttons,
                 client_x,
                 client_y,
+                offset_x: client_x,
+                offset_y: client_y,
                 bubbles: true,
                 cancelable: true,
                 ctrl_key: mods.ctrl,
@@ -1599,29 +1747,57 @@ impl Tab {
             if let Some(cap_node) = js.process_pending_pointer_capture(1, &base_init) {
                 handled = true;
                 self.mouse_buttons_mask = next_buttons;
-                self.frames.mirror_press = None;
+                if release {
+                    self.frames.mirror_pointer.suppress_mouse = false;
+                    self.frames.mirror_press = None;
+                }
                 let target_realm = js.pointer_capture_realm(1).map_or(realm, |(r, _)| r);
+                let (ox, oy) = js
+                    .client_box(cap_node)
+                    .map_or((client_x, client_y), |(l, t, _, _)| (client_x - l, client_y - t));
+                if release {
+                    js.set_pointer_active(1, true, false);
+                }
                 if let Some(prev_cap) = js.enter_active_realm(target_realm) {
-                    for kind in ["pointerup", "mouseup"] {
+                    dispatch_dom_event(
+                        js,
+                        Some(cap_node),
+                        DomEventInit {
+                            event_type: if release { "pointerup" } else { "pointermove" }.into(),
+                            offset_x: ox,
+                            offset_y: oy,
+                            ..base_init.clone()
+                        },
+                    );
+                    if !suppress_mouse {
                         dispatch_dom_event(
                             js,
                             Some(cap_node),
                             DomEventInit {
-                                event_type: kind.into(),
+                                event_type: String::from("mouseup"),
+                                offset_x: ox,
+                                offset_y: oy,
                                 ..base_init.clone()
                             },
                         );
                     }
                     js.leave_realm(prev_cap);
                 }
-                if next_buttons == 0 {
-                    js.set_pointer_active(1, true, false);
-                    js.implicit_release_pointer_capture(1, &base_init);
+                if release {
+                    let release_init = DomEventInit {
+                        offset_x: ox,
+                        offset_y: oy,
+                        ..base_init
+                    };
+                    js.implicit_release_pointer_capture(1, &release_init);
                     js.set_pointer_active(1, inside, false);
                 }
             }
             js.doc.mark_dirty();
             js.leave_realm(prev);
+        }
+        if button == MouseButton::Left {
+            self.set_mirror_active_node(None);
         }
         self.needs_repaint = true;
         handled
@@ -1661,6 +1837,7 @@ impl Tab {
     /// exits visual mirror frames.
     pub(super) fn mirror_leave_pointer(&mut self) {
         self.mirror_leave_pointer_events();
+        self.set_mirror_active_node(None);
         for child in self.frames.children.values_mut() {
             if child.is_visual_mirror() {
                 clear_mirror_hover_recursive(child);
@@ -1753,7 +1930,11 @@ impl Tab {
                 base_init.movement = (client_x - px, client_y - py);
             }
             let move_target = target.unwrap_or(live_node);
+            let suppress_mouse = self.frames.mirror_pointer.suppress_mouse;
             for (kind, button) in [("pointermove", -1), ("mousemove", 0)] {
+                if button == 0 && suppress_mouse {
+                    continue;
+                }
                 if js.pointer_event_observed(move_target, kind, true) {
                     dispatch_dom_event(
                         js,
@@ -1870,18 +2051,43 @@ impl Tab {
             MirrorHit::Live {
                 realm,
                 live_node,
+                mirror_node,
                 client_x,
                 client_y,
                 offset_x,
                 offset_y,
                 cursor,
                 link_url,
+                layout,
+                zoom,
                 ..
             } => {
                 self.hovered_link = link_url;
                 self.mirror_update_live_pointer(
                     realm, live_node, client_x, client_y, offset_x, offset_y, mods, true,
                 );
+                if self.mouse_buttons_mask & 1 != 0
+                    && self.frames.mirror_pointer.active == Some((realm, live_node))
+                    && let (Some(l), Some(js)) = (&layout, &mut self.js)
+                    && js.focused_node == Some(live_node)
+                    && let Some(el) = js
+                        .doc
+                        .as_element_mut(live_node)
+                        .filter(|e| e.is_text_control())
+                    && let Some(pos) = ferrum_layout::text_control_offset(
+                        l,
+                        &mut js.fonts,
+                        mirror_node,
+                        el,
+                        (offset_x, offset_y),
+                        zoom,
+                        true,
+                    )
+                {
+                    el.selection = Some((el.selection_ends().0, pos));
+                    js.doc.mark_tree_mutated(live_node);
+                    js.doc.mark_dirty();
+                }
                 self.needs_repaint = true;
                 cursor
             }
@@ -2031,13 +2237,11 @@ impl Tab {
                 self.mirror_update_live_pointer(
                     realm, live_node, client_x, client_y, offset_x, offset_y, mods, false,
                 );
-                if self.frames.mirror_focus_realm.is_some_and(|r| r != realm) {
-                    self.mirror_blur();
-                }
-                self.frames.focus = Some(id);
                 self.frames.pressed = Some(id);
-                self.frames.mirror_focus_realm = Some(realm);
-                self.frames.mirror_press = Some((realm, live_node, button));
+                let start = self.mouse_buttons_mask == 0;
+                if start || button == MouseButton::Left {
+                    self.frames.mirror_press = Some((realm, live_node, button));
+                }
                 let btn_num = match button {
                     MouseButton::Left => 0,
                     MouseButton::Middle => 1,
@@ -2052,6 +2256,7 @@ impl Tab {
                 let buttons = self.mouse_buttons_mask;
                 let mut open_select_node = None;
                 let mut start_range_node: Option<(u16, NodeId, String)> = None;
+                let mut active_target = None;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -2076,28 +2281,47 @@ impl Tab {
                     };
                     let captured = js.process_pending_pointer_capture(1, &base_init);
                     let target = captured.unwrap_or(live_node);
-                    let mut prevented = false;
-                    for kind in ["pointerdown", "mousedown"] {
-                        prevented |= dispatch_dom_event(
+                    let (ox, oy) = if let Some(cap) = captured
+                        && let Some((l, t, _, _)) = js.client_box(cap)
+                    {
+                        (client_x - l, client_y - t)
+                    } else {
+                        (offset_x, offset_y)
+                    };
+                    if button == MouseButton::Left {
+                        active_target = Some((realm, target));
+                    }
+                    let pointer_cancelled = dispatch_dom_event(
+                        js,
+                        Some(target),
+                        DomEventInit {
+                            event_type: if start { "pointerdown" } else { "pointermove" }.into(),
+                            offset_x: ox,
+                            offset_y: oy,
+                            ..base_init.clone()
+                        },
+                    );
+                    if start {
+                        self.frames.mirror_pointer.suppress_mouse = pointer_cancelled;
+                    }
+                    let mouse_cancelled = self.frames.mirror_pointer.suppress_mouse
+                        || dispatch_dom_event(
                             js,
                             Some(target),
                             DomEventInit {
-                                event_type: kind.into(),
-                                ..base_init.clone()
+                                event_type: String::from("mousedown"),
+                                offset_x: ox,
+                                offset_y: oy,
+                                ..base_init
                             },
                         );
-                    }
+                    let prevented = pointer_cancelled || mouse_cancelled;
                     if button == MouseButton::Left && !prevented {
                         let focus_target = resolve_live_focus_target(&js.doc, live_node);
+                        let effective_focus = focus_target.or_else(|| js.realm_frame_node(realm));
                         let prev_focused = js.focused_node;
-                        input::move_focus(js, focus_target, &mut self.frames.mirror_edited_field);
-                        if focus_target.is_none()
-                            && js.focused_node.is_none()
-                            && let Some(frame_node) = js.realm_frame_node(realm)
-                        {
-                            js.focused_node = Some(frame_node);
-                            js.focus_changed = true;
-                        }
+                        let was_focused = prev_focused == focus_target;
+                        input::move_focus(js, effective_focus, &mut self.edited_field);
                         if prev_focused != js.focused_node {
                             if let Some(pid) = prev_focused {
                                 js.doc.mark_tree_mutated(pid);
@@ -2120,12 +2344,17 @@ impl Tab {
                                             el,
                                             (offset_x, offset_y),
                                             zoom,
-                                            false,
+                                            was_focused,
                                         )
                                     })
                                     .unwrap_or(el.input_value.len());
                                 if let Some(el_mut) = js.doc.as_element_mut(fid) {
-                                    el_mut.selection = Some((pos, pos));
+                                    let sel_start = if mods.shift {
+                                        el_mut.selection_ends().0
+                                    } else {
+                                        pos
+                                    };
+                                    el_mut.selection = Some((sel_start, pos));
                                 }
                                 js.doc.mark_tree_mutated(fid);
                             } else if el.tag_name == "select"
@@ -2148,11 +2377,10 @@ impl Tab {
                     }
                     js.doc.mark_dirty();
                     js.leave_realm(prev);
-                    let next_main_focus = js.focused_node_in_main_doc();
-                    if self.interaction.focused != next_main_focus {
-                        self.interaction.focused = next_main_focus;
-                        self.needs_style_and_layout = true;
-                    }
+                }
+                let _ = self.sync_focus_from_js();
+                if button == MouseButton::Left {
+                    self.set_mirror_active_node(active_target);
                 }
                 if let Some((range_realm, range_id, initial_value)) = start_range_node {
                     let thumb_grab = self.js.as_ref().and_then(|js| {
@@ -2231,31 +2459,67 @@ impl Tab {
             .get_mut(&id)
             .and_then(|c| resolve_mirror_hit(c, vp, x, y, false));
         let Some(hit) = resolved else {
+            if button == MouseButton::Left {
+                self.set_mirror_active_node(None);
+            }
             if let Some(drag) = finished_range {
                 self.finish_range_drag_change(drag);
             }
             if let Some((frame_id, r_vp, rx, ry)) = press_remote
                 && self.frames.has_child(frame_id)
             {
-                let action = self.in_frame(frame_id, |child| {
-                    child.release_mouse(r_vp, button, rx, ry, mods, storage, menu)
+                let (action, reply) = self.in_frame(frame_id, |child| {
+                    let action = child.release_mouse(r_vp, button, rx, ry, mods, storage, menu);
+                    (action, child.context_reply.take())
                 });
+                if let Some(mut reply) = reply {
+                    reply.node = Some(id.0);
+                    self.context_reply = Some(reply);
+                }
                 self.needs_repaint = true;
                 return action;
+            }
+            if let Some(serial) = menu
+                && button == MouseButton::Right
+            {
+                self.context_reply = Some(ContextReply {
+                    serial,
+                    allowed: false,
+                    node: Some(id.0),
+                    link: None,
+                });
             }
             return TabAction::None;
         };
         match hit {
             MirrorHit::Remote { frame_id, vp, x, y } => {
+                if button == MouseButton::Left {
+                    self.set_mirror_active_node(None);
+                }
                 if let Some(drag) = finished_range {
                     self.finish_range_drag_change(drag);
                 }
                 if self.frames.has_child(frame_id) {
-                    let action = self.in_frame(frame_id, |child| {
-                        child.release_mouse(vp, button, x, y, mods, storage, menu)
+                    let (action, reply) = self.in_frame(frame_id, |child| {
+                        let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
+                        (action, child.context_reply.take())
                     });
+                    if let Some(mut reply) = reply {
+                        reply.node = Some(id.0);
+                        self.context_reply = Some(reply);
+                    }
                     self.needs_repaint = true;
                     return action;
+                }
+                if let Some(serial) = menu
+                    && button == MouseButton::Right
+                {
+                    self.context_reply = Some(ContextReply {
+                        serial,
+                        allowed: false,
+                        node: Some(id.0),
+                        link: None,
+                    });
                 }
                 TabAction::None
             }
@@ -2264,17 +2528,29 @@ impl Tab {
                 live_node,
                 client_x,
                 client_y,
+                offset_x,
+                offset_y,
+                link_url,
+                media_action,
                 ..
             } => {
+                if button == MouseButton::Left {
+                    self.set_mirror_active_node(None);
+                }
                 if let Some((frame_id, r_vp, rx, ry)) = press_remote
                     && self.frames.has_child(frame_id)
                 {
                     if let Some(drag) = finished_range {
                         self.finish_range_drag_change(drag);
                     }
-                    let action = self.in_frame(frame_id, |child| {
-                        child.release_mouse(r_vp, button, rx, ry, mods, storage, menu)
+                    let (action, reply) = self.in_frame(frame_id, |child| {
+                        let action = child.release_mouse(r_vp, button, rx, ry, mods, storage, menu);
+                        (action, child.context_reply.take())
                     });
+                    if let Some(mut reply) = reply {
+                        reply.node = Some(id.0);
+                        self.context_reply = Some(reply);
+                    }
                     self.needs_repaint = true;
                     return action;
                 }
@@ -2284,13 +2560,23 @@ impl Tab {
                     MouseButton::Right => 2,
                     MouseButton::Middle => 4,
                 };
+                let pressed = self.mouse_buttons_mask & bit != 0;
                 self.mouse_buttons_mask &= !bit;
                 let buttons = self.mouse_buttons_mask;
+                let release = buttons == 0;
+                let suppress_mouse = self.frames.mirror_pointer.suppress_mouse;
+                if release {
+                    self.frames.mirror_pointer.suppress_mouse = false;
+                }
                 let btn_num = match button {
                     MouseButton::Left => 0,
                     MouseButton::Middle => 1,
                     MouseButton::Right => 2,
                 };
+                let right_click =
+                    pressed && button == MouseButton::Right && outer_vp.contains(sx, sy);
+                let mut allow_menu = right_click;
+                let mut context_link: Option<String> = None;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -2299,6 +2585,8 @@ impl Tab {
                         buttons,
                         client_x,
                         client_y,
+                        offset_x,
+                        offset_y,
                         bubbles: true,
                         cancelable: true,
                         ctrl_key: mods.ctrl,
@@ -2314,22 +2602,49 @@ impl Tab {
                     } else {
                         realm
                     };
+                    let (ox, oy) = if let Some(cap) = captured
+                        && let Some((l, t, _, _)) = js.client_box(cap)
+                    {
+                        (client_x - l, client_y - t)
+                    } else {
+                        (offset_x, offset_y)
+                    };
+                    if release {
+                        js.set_pointer_active(1, true, false);
+                    }
                     if let Some(prev_up) = js.enter_active_realm(up_realm) {
-                        for kind in ["pointerup", "mouseup"] {
+                        dispatch_dom_event(
+                            js,
+                            Some(up_target),
+                            DomEventInit {
+                                event_type: if release { "pointerup" } else { "pointermove" }
+                                    .into(),
+                                offset_x: ox,
+                                offset_y: oy,
+                                ..base_init.clone()
+                            },
+                        );
+                        if !suppress_mouse {
                             dispatch_dom_event(
                                 js,
                                 Some(up_target),
                                 DomEventInit {
-                                    event_type: kind.into(),
+                                    event_type: String::from("mouseup"),
+                                    offset_x: ox,
+                                    offset_y: oy,
                                     ..base_init.clone()
                                 },
                             );
                         }
                         js.leave_realm(prev_up);
                     }
-                    if buttons == 0 {
-                        js.set_pointer_active(1, true, false);
-                        js.implicit_release_pointer_capture(1, &base_init);
+                    if release {
+                        let release_init = DomEventInit {
+                            offset_x: ox,
+                            offset_y: oy,
+                            ..base_init.clone()
+                        };
+                        js.implicit_release_pointer_capture(1, &release_init);
                     }
                     if let Some(drag) = finished_range.take() {
                         let connected_match = if drag.realm == 0 {
@@ -2360,21 +2675,75 @@ impl Tab {
                             js.leave_realm(prev_drag);
                         }
                     }
+                    if right_click {
+                        let ctx_target = resolve_live_pointer_element(&js.doc, up_target)
+                            .or(Some(up_target));
+                        allow_menu = !dispatch_dom_event(
+                            js,
+                            ctx_target,
+                            DomEventInit {
+                                event_type: String::from("contextmenu"),
+                                client_x,
+                                client_y,
+                                offset_x: ox,
+                                offset_y: oy,
+                                button: 2,
+                                buttons,
+                                ctrl_key: mods.ctrl,
+                                shift_key: mods.shift,
+                                alt_key: mods.alt,
+                                bubbles: true,
+                                cancelable: true,
+                                ..Default::default()
+                            },
+                        ) && js.pending_navigation.is_none()
+                            && js.pending_form.is_none()
+                            && !js.has_pending_iframe_nav();
+                        let raw_href = resolve_live_anchor(&js.doc, up_target)
+                            .map(|(_, h)| h)
+                            .or(link_url);
+                        context_link = raw_href
+                            .and_then(|href| js.document_base_url.join(href.trim()).ok())
+                            .map(|u| u.to_string())
+                            .filter(|s| s.len() <= 64 * 1024);
+                    }
+                    if pressed
+                        && button == MouseButton::Middle
+                        && let Some((aid, href)) = resolve_live_anchor(&js.doc, up_target)
+                        && !ferrum_js::forms::disabled(&js.doc, aid)
+                        && let Ok(u) = js.document_base_url.join(href.trim())
+                        && js.base_url.allows_navigation_to(&u)
+                        && matches!(u.scheme.as_str(), "http" | "https")
+                    {
+                        tab_action = TabAction::OpenNewTab(u);
+                    }
                     if button == MouseButton::Left
                         && let Some((press_realm, press_node, MouseButton::Left)) = press
                         && press_realm == realm
+                        && let Some(target) = if let Some(cap) = captured {
+                            js.doc.as_element(cap).map(|_| cap)
+                        } else {
+                            Tab::lowest_common_inclusive_ancestor(&js.doc, press_node, live_node)
+                        }
                     {
-                        let target = common_live_ancestor(&js.doc, press_node, live_node)
-                            .unwrap_or(live_node);
+                        let (cx, cy) = if target != live_node
+                            && let Some((l, t, _, _)) = js.client_box(target)
+                        {
+                            (client_x - l, client_y - t)
+                        } else {
+                            (ox, oy)
+                        };
                         let prevented = ferrum_js::forms::click(
                             js,
                             target,
                             DomEventInit {
                                 event_type: "click".into(),
                                 button: 0,
-                                buttons: 0,
+                                buttons,
                                 client_x,
                                 client_y,
+                                offset_x: cx,
+                                offset_y: cy,
                                 bubbles: true,
                                 cancelable: true,
                                 ctrl_key: mods.ctrl,
@@ -2384,25 +2753,48 @@ impl Tab {
                             },
                         );
                         if !prevented
-                            && let Some(aid) = resolve_live_activation_target(&js.doc, target)
-                            && !ferrum_js::forms::disabled(&js.doc, aid)
-                            && let Some((href, link_target)) = js.doc.as_element(aid).and_then(|el| {
-                                (el.tag_name == "a")
-                                    .then(|| {
-                                        el.get_attr("href").map(|h| {
-                                            (
-                                                h.to_owned(),
-                                                el.get_attr("target").map(str::to_owned),
-                                            )
-                                        })
-                                    })
-                                    .flatten()
-                            })
+                            && target == live_node
+                            && let Some(media) = media_action
                         {
+                            input::move_focus(
+                                js,
+                                Some(live_node),
+                                &mut self.edited_field,
+                            );
+                            js.media_action(live_node, media);
+                        } else if !prevented
+                            && let Some((aid, href)) = resolve_live_anchor(&js.doc, target)
+                            && !ferrum_js::forms::disabled(&js.doc, aid)
+                        {
+                            let (link_target, ref_pol) = js
+                                .doc
+                                .as_element(aid)
+                                .map(|el| {
+                                    let t = el.get_attr("target").map(str::to_owned);
+                                    let rp = if el.get_attr("rel").is_some_and(|v| {
+                                        v.split_ascii_whitespace()
+                                            .any(|tok| tok.eq_ignore_ascii_case("noreferrer"))
+                                    }) {
+                                        Some(ReferrerPolicy::NoReferrer)
+                                    } else {
+                                        el.get_attr("referrerpolicy")
+                                            .and_then(ReferrerPolicy::parse)
+                                    };
+                                    (t, rp)
+                                })
+                                .unwrap_or((None, None));
                             let target_str = link_target.as_deref().unwrap_or("").trim();
-                            if target_str.eq_ignore_ascii_case("_blank") {
+                            if mods.ctrl {
+                                if let Ok(u) = js.document_base_url.join(href.trim())
+                                    && js.base_url.allows_navigation_to(&u)
+                                    && matches!(u.scheme.as_str(), "http" | "https")
+                                {
+                                    tab_action = TabAction::OpenNewTab(u);
+                                }
+                            } else if target_str.eq_ignore_ascii_case("_blank") {
                                 if js.realm_sandbox_allows(realm, "allow-popups")
                                     && let Ok(u) = js.document_base_url.join(href.trim())
+                                    && js.base_url.allows_navigation_to(&u)
                                     && matches!(u.scheme.as_str(), "http" | "https")
                                 {
                                     tab_action = TabAction::OpenNewTab(u);
@@ -2414,7 +2806,7 @@ impl Tab {
                                         .join(href.trim())
                                         .map(|u| u.to_string())
                                         .unwrap_or(href);
-                                    js.navigate_child_realm(0, resolved);
+                                    js.navigate_child_realm_with_referrer(0, resolved, ref_pol);
                                 }
                             } else if target_str.eq_ignore_ascii_case("_parent") {
                                 match js.realm_parent(realm) {
@@ -2425,7 +2817,9 @@ impl Tab {
                                                 .join(href.trim())
                                                 .map(|u| u.to_string())
                                                 .unwrap_or(href);
-                                            js.navigate_child_realm(0, resolved);
+                                            js.navigate_child_realm_with_referrer(
+                                                0, resolved, ref_pol,
+                                            );
                                         }
                                     }
                                     Some(pr) => {
@@ -2434,17 +2828,35 @@ impl Tab {
                                             .join(href.trim())
                                             .map(|u| u.to_string())
                                             .unwrap_or(href);
-                                        js.navigate_child_realm(pr, resolved);
+                                        js.navigate_child_realm_with_referrer(
+                                            pr, resolved, ref_pol,
+                                        );
                                     }
                                     None => {}
                                 }
                             } else {
-                                js.navigate_child_realm(realm, href);
+                                js.navigate_child_realm_with_referrer(realm, href, ref_pol);
                             }
+                        }
+                        if matches!(tab_action, TabAction::None)
+                            && let Some(open_url) = js.pending_open_url.take()
+                            && matches!(open_url.scheme.as_str(), "http" | "https")
+                        {
+                            tab_action = TabAction::OpenNewTab(open_url);
                         }
                     }
                     js.doc.mark_dirty();
                     js.leave_realm(prev);
+                }
+                if let Some(serial) = menu
+                    && button == MouseButton::Right
+                {
+                    self.context_reply = Some(ContextReply {
+                        serial,
+                        allowed: allow_menu,
+                        node: Some(id.0),
+                        link: context_link,
+                    });
                 }
                 self.needs_repaint = true;
                 tab_action
@@ -2455,24 +2867,48 @@ impl Tab {
 
 struct PreservedMirrorTree {
     css: Option<ferrum_js::PreservedMirrorCssState>,
+    stylesheets: HashMap<String, Rc<Stylesheet>>,
+    font_set: fonts::FontSet,
+    fonts: Option<FontSystem>,
     children: HashMap<NodeId, PreservedMirrorTree>,
 }
 
-fn snapshot_mirror_css_tree(child: &Child) -> PreservedMirrorTree {
+fn snapshot_mirror_css_tree(child: &mut Child) -> PreservedMirrorTree {
     let css = child
         .tab
         .js
         .as_ref()
         .map(|js| js.snapshot_mirror_css_animations(&child.mirror_to_live));
+    let mut stylesheets = HashMap::new();
+    for (_, sheet) in &child.tab.external_stylesheets {
+        if let Some((_, href)) = &sheet.owner
+            && let Ok(resolved) = child.tab.resolve_base_url.join_subresource(href)
+        {
+            stylesheets.insert(resolved.to_string(), Rc::clone(sheet));
+        }
+    }
+    let mut font_set = std::mem::take(&mut child.tab.font_set);
+    font_set.retain_ready();
+    let fonts = child
+        .tab
+        .js
+        .as_mut()
+        .map(|js| std::mem::replace(&mut js.fonts, FontSystem::new()));
     let mut children = HashMap::new();
-    for (&dst_f, nested) in &child.tab.frames.children {
+    for (&dst_f, nested) in &mut child.tab.frames.children {
         if nested.is_visual_mirror()
             && let Some(&live_f) = child.mirror_to_live.get(&dst_f)
         {
             children.insert(live_f, snapshot_mirror_css_tree(nested));
         }
     }
-    PreservedMirrorTree { css, children }
+    PreservedMirrorTree {
+        css,
+        stylesheets,
+        font_set,
+        fonts,
+        children,
+    }
 }
 
 fn sync_mirror_focus_recursive(js: &JsRuntime, child: &mut Child) -> bool {
@@ -2504,27 +2940,36 @@ fn sync_mirror_focus_recursive(js: &JsRuntime, child: &mut Child) -> bool {
 fn install_mirror_doc(
     tab: &mut Tab,
     mirror: ferrum_js::MirrorDoc,
-    url: &Url,
     fallback_csp: Option<&CspPolicy>,
     storage: &mut BrowserStorage,
     preserved: Option<PreservedMirrorTree>,
 ) -> (u16, HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
-    let (preserved_css, mut preserved_children) = match preserved {
-        Some(p) => (p.css, p.children),
-        None => (None, HashMap::new()),
-    };
+    let (preserved_css, preserved_sheets, preserved_font_set, preserved_fonts, mut preserved_children) =
+        match preserved {
+            Some(p) => (p.css, p.stylesheets, Some(p.font_set), p.fonts, p.children),
+            None => (None, HashMap::new(), None, None, HashMap::new()),
+        };
     let csp = mirror.csp.or_else(|| fallback_csp.cloned());
+    let mirror_url = mirror.base_url;
     tab.frames.is_visual_mirror = true;
+    tab.preserved_mirror_css = preserved_sheets;
     tab.install_document(
-        url.clone(),
+        mirror_url.clone(),
         String::new(),
         mirror.doc,
         None,
         csp.clone(),
         storage,
     );
+    tab.preserved_mirror_css.clear();
+    if let Some(fs) = preserved_font_set {
+        tab.font_set = fs;
+    }
     tab.interaction.focused = mirror.focused;
     if let Some(js) = tab.js.as_mut() {
+        if let Some(fonts) = preserved_fonts {
+            js.fonts = fonts;
+        }
         if let Some(css_state) = preserved_css {
             js.restore_mirror_css_animations(css_state, &mirror.mirror_to_live);
         }
@@ -2539,7 +2984,7 @@ fn install_mirror_doc(
         let nested_preserved = preserved_children.remove(&src_f);
         let mut nested_tab = Box::new(Tab::empty(
             tab.id,
-            url.clone(),
+            nested_mirror.base_url.clone(),
             tab.http.clone(),
             storage,
             300.,
@@ -2555,7 +3000,6 @@ fn install_mirror_doc(
         let (n_realm, n_to_live, n_remote_slots) = install_mirror_doc(
             &mut nested_tab,
             nested_mirror,
-            url,
             csp.as_ref(),
             storage,
             nested_preserved,
@@ -2887,7 +3331,9 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
         let mirror_loading = child.tab.pending_requests > 0;
-        if let Some(mirror_js) = child.tab.js.as_ref() {
+        if child.tab.pending_css_requests == 0
+            && let Some(mirror_js) = child.tab.js.as_ref()
+        {
             js.publish_mirror_layout(
                 child.mirror_realm,
                 &mirror_js.doc,
@@ -2980,6 +3426,7 @@ enum MirrorHit {
         offset_y: f32,
         cursor: CursorIcon,
         link_url: Option<String>,
+        media_action: Option<ferrum_layout::MediaAction>,
         layout: Option<Rc<LayoutTree>>,
         zoom: f32,
     },
@@ -3085,6 +3532,7 @@ fn resolve_mirror_hit(
     let zoom = child.tab.zoom.max(0.1);
     let client_x = (x - vp.x) / zoom;
     let client_y = (y - vp.y) / zoom;
+    let media_action = hit.as_ref().and_then(|h| h.media_action);
     Some(MirrorHit::Live {
         realm: child.mirror_realm,
         live_node,
@@ -3095,6 +3543,7 @@ fn resolve_mirror_hit(
         offset_y: hit.as_ref().map_or(client_y, |h| h.offset_y),
         cursor,
         link_url: hit.and_then(|h| h.link_href),
+        media_action,
         layout: child.tab.layout.clone(),
         zoom: child.tab.zoom,
     })
@@ -3196,6 +3645,53 @@ pub(super) fn mirror_range_hit_parts(
         cur_child.tab.zoom,
         Some(&l_offsets),
     )
+}
+
+fn sync_mirror_active_recursive(active: Option<(u16, NodeId)>, child: &mut Child) -> bool {
+    let mut changed = false;
+    let target_active = active.and_then(|(realm, live_id)| {
+        (child.mirror_realm == realm).then(|| {
+            child
+                .mirror_to_live
+                .iter()
+                .find_map(|(&m, &l)| (l == live_id).then_some(m))
+        })?
+    });
+    if child.tab.interaction.active != target_active {
+        child.tab.interaction.active = target_active;
+        child.tab.needs_style_and_layout = true;
+        child.tab.needs_repaint = true;
+        changed = true;
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() && sync_mirror_active_recursive(active, nested) {
+            child.tab.needs_repaint = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn resolve_live_anchor(doc: &Document, start: NodeId) -> Option<(NodeId, String)> {
+    let mut cur = Some(start);
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        if let Some(el) = doc.as_element(id)
+            && el.tag_name == "a"
+            && let Some(href) = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))
+        {
+            return Some((id, href.to_owned()));
+        }
+        hops += 1;
+        if hops > doc.nodes.len() {
+            break;
+        }
+        cur = doc
+            .assigned_slot(id)
+            .or_else(|| doc.nodes.get(id.0).and_then(|n| n.parent))
+            .or_else(|| doc.shadow(id).map(|s| s.host));
+    }
+    None
 }
 
 fn clear_mirror_hover_recursive(child: &mut Child) {
@@ -3411,43 +3907,6 @@ fn resolve_live_focus_target(doc: &Document, start: NodeId) -> Option<NodeId> {
                     return Some(t);
                 }
             }
-        }
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
-    }
-    None
-}
-
-fn resolve_live_activation_target(doc: &Document, start: NodeId) -> Option<NodeId> {
-    let mut cur = Some(start);
-    while let Some(id) = cur {
-        if let Some(el) = doc.as_element(id)
-            && (matches!(el.tag_name.as_str(), "button" | "input" | "label")
-                || (el.tag_name == "a" && el.get_attr("href").is_some()))
-        {
-            if el.tag_name == "label" {
-                return resolve_live_focus_target(doc, id);
-            }
-            return Some(id);
-        }
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
-    }
-    None
-}
-
-fn common_live_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
-    if a == b {
-        return Some(a);
-    }
-    let mut ancestors_a = HashSet::new();
-    let mut cur = Some(a);
-    while let Some(id) = cur {
-        ancestors_a.insert(id);
-        cur = doc.nodes.get(id.0).and_then(|n| n.parent);
-    }
-    let mut cur = Some(b);
-    while let Some(id) = cur {
-        if ancestors_a.contains(&id) {
-            return Some(id);
         }
         cur = doc.nodes.get(id.0).and_then(|n| n.parent);
     }

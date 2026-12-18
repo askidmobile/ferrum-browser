@@ -27,14 +27,14 @@ pub enum Endpoint {
 /// realm's `Location` API or `<form>` submission without mutating the `src` attribute.
 #[derive(Clone)]
 pub enum FrameNav {
-    Url(Url),
+    Url(Url, Option<ferrum_net::ReferrerPolicy>),
     Form(ferrum_net::HttpRequest),
 }
 
 impl FrameNav {
     pub fn url(&self) -> &Url {
         match self {
-            Self::Url(u) => u,
+            Self::Url(u, _) => u,
             Self::Form(req) => &req.url,
         }
     }

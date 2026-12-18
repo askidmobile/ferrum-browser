@@ -1906,10 +1906,11 @@ impl JsRuntime {
                 .get(&self.global_obj)
                 .and_then(|m| m.get(name))
         };
+        let doc_lookup = (self.current_doc_root(), name.to_owned());
         let doc_list = if self.realms.current == 0 {
             self.doc_listeners.get(name)
         } else {
-            None
+            self.node_listeners.get(&doc_lookup)
         };
         if listens(win_list, false)
             || listens(doc_list, false)
