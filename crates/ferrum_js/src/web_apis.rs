@@ -2919,8 +2919,9 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             }
             if let Some(realm) = rt.realms.active_realm_for_doc(doc_nid) {
                 crate::realms::connect_subdoc_iframes(rt, doc_nid, realm);
-                crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm);
-                crate::realms::finish_child_document_lifecycle(rt, realm);
+                if crate::realms::run_parsed_subdoc_scripts(rt, doc_nid, realm, None) {
+                    crate::realms::finish_child_document_lifecycle(rt, realm);
+                }
             }
             if let Some(iframe_nid) = rt
                 .iframe_docs
@@ -3673,9 +3674,14 @@ fn prepare_created_script(rt: &mut JsRuntime, nid: NodeId) {
         return;
     }
     if let Some(src) = el.get_attr("src") {
-        if src.trim().is_empty() || target_realm != 0 { return; }
+        let src = src.trim().to_owned();
+        if src.is_empty() { return; }
+        if target_realm != 0 && (!rt.frames.host_managed || !rt.realms.scripts_allowed(target_realm)) {
+            return;
+        }
         rt.created_scripts.remove(&nid);
-        if let Ok(url) = rt.document_base_url.join(src)
+        let base = rt.with_realm(target_realm, |rt| rt.document_base_url.clone());
+        if let Ok(url) = base.join(&src)
             && rt.pending_scripts.len() < 128
         {
             let ordered = !script_is_async(rt, nid);

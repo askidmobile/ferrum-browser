@@ -37,17 +37,7 @@ fn attach(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
     if !rt.doc.shadow_host_allowed(id) {
         return Err(unsupported(rt));
     }
-    if rt
-        .custom
-        .elements
-        .get(&id)
-        .is_some_and(|d| d.shadow_disabled)
-        || rt
-            .doc
-            .custom_name(id)
-            .and_then(|name| rt.custom.definitions.get(name))
-            .is_some_and(|d| d.shadow_disabled)
-    {
+    if super::shadow_disabled_for(rt, id) {
         return Err(unsupported(rt));
     }
     let root = rt

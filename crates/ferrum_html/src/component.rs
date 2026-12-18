@@ -144,7 +144,9 @@ impl Document {
         }
     }
     pub(crate) fn component_connection(&mut self, parent: NodeId, child: NodeId, added: bool) {
-        if self.components.registered.is_empty() || self.composed_root(parent) != self.root() {
+        if self.components.registered.is_empty()
+            || !matches!(self.nodes[self.composed_root(parent).0].kind, NodeKind::Document)
+        {
             return;
         }
         if !matches!(self.nodes[child.0].kind, NodeKind::Element(_)) {

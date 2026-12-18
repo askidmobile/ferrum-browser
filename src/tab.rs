@@ -2805,6 +2805,7 @@ impl Tab {
                         if let Some(seq) = order_id {
                             self.scripts_ready.insert(seq, ready_script);
                             self.flush_ordered_scripts_budgeted(script_deadline);
+                            self.spawn_pending_dynamic_scripts();
                         } else if let Some(js) = &mut self.js {
                             Self::run_external_script(js, script_nid, ready_script);
                             if js.focus_changed {
@@ -2817,6 +2818,7 @@ impl Tab {
                                 self.needs_style_and_layout = true;
                                 self.needs_repaint = true;
                             }
+                            self.spawn_pending_dynamic_scripts();
                         }
                     }
                 }
@@ -4397,40 +4399,41 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return;
         }
+        let Some(prev_realm) = js.enter_script_node_realm(nid) else {
+            return;
+        };
         match ready {
             ReadyScript::PreParsed(parsed) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_pre_parsed_result(parsed);
                 js.current_script = previous;
-                if ferrum_js::Interrupt::requested() {
-                    return;
+                if !ferrum_js::Interrupt::requested() {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("load"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
                 }
-                let _ = dispatch_dom_event(
-                    js,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("load"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
             }
             ReadyScript::Source(code) => {
                 let previous = js.current_script.replace(nid);
                 let _ = js.eval_script(&code);
                 js.current_script = previous;
-                if ferrum_js::Interrupt::requested() {
-                    return;
+                if !ferrum_js::Interrupt::requested() {
+                    let _ = dispatch_dom_event(
+                        js,
+                        Some(nid),
+                        DomEventInit {
+                            event_type: String::from("load"),
+                            bubbles: false,
+                            ..Default::default()
+                        },
+                    );
                 }
-                let _ = dispatch_dom_event(
-                    js,
-                    Some(nid),
-                    DomEventInit {
-                        event_type: String::from("load"),
-                        bubbles: false,
-                        ..Default::default()
-                    },
-                );
             }
             ReadyScript::Failed => {
                 let _ = dispatch_dom_event(
@@ -4443,6 +4446,10 @@ impl Tab {
                     },
                 );
             }
+        }
+        js.leave_realm(prev_realm);
+        if !ferrum_js::Interrupt::requested() {
+            js.finish_child_external_script(nid);
         }
     }
 

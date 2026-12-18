@@ -120,9 +120,13 @@ impl JsRuntime {
                 if target == ctor { underlying } else { target },
             );
         }
-        if self.custom.defined(target)
-            && let Some(result) = crate::components::construct(self, ctor, target, args)
-        {
+        let target_realm = self.heap[target.0].realm;
+        if let Some(result) = self.with_realm(target_realm, |rt| {
+            rt.custom
+                .defined(target)
+                .then(|| crate::components::construct(rt, ctor, target, args))
+                .flatten()
+        }) {
             return result;
         }
         let ctor_realm = self.heap[ctor.0].realm;

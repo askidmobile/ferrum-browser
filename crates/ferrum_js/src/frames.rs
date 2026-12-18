@@ -23,6 +23,23 @@ pub enum Endpoint {
     Child(NodeId),
 }
 
+/// Host-facing navigation override for an `<iframe>` initiated by a child
+/// realm's `Location` API or `<form>` submission without mutating the `src` attribute.
+#[derive(Clone)]
+pub enum FrameNav {
+    Url(Url),
+    Form(ferrum_net::HttpRequest),
+}
+
+impl FrameNav {
+    pub fn url(&self) -> &Url {
+        match self {
+            Self::Url(u) => u,
+            Self::Form(req) => &req.url,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct FrameState {
     pub restricted: HashSet<NodeId>,
@@ -34,7 +51,7 @@ pub struct FrameState {
     pub waiting: usize,
     pub written_docs: HashMap<NodeId, (u64, String)>,
     pub write_seq: u64,
-    pub nav_overrides: HashMap<NodeId, (u64, Url)>,
+    pub nav_overrides: HashMap<NodeId, (u64, FrameNav)>,
     pub nav_seq: u64,
     mirrors: HashMap<NodeId, live::Mirror>,
     functions: live::Functions,

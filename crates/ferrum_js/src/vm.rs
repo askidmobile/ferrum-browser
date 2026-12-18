@@ -700,7 +700,8 @@ impl JsRuntime {
         self.global_obj = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
         self.heap[self.global_obj.0].invalidate_shape();
 
-        self.global_env = self.alloc_env(None, true);
+        self.global_env = self.alloc_env_inner(None, true, false);
+        self.retained_scopes[self.global_env.0] = true;
 
         self.install_es_stdlib();
         atomics::install(self);
@@ -754,6 +755,7 @@ impl JsRuntime {
             &mut other.trusted_factory,
             &mut other.trusted_default,
             &mut other.trusted_empty,
+            &mut other.trusted_names,
         );
         self.indexed.swap_realm_handles(
             &mut other.indexed_factory,
@@ -762,9 +764,10 @@ impl JsRuntime {
         );
         self.web_storage.swap_realm_handles(&mut other.storage_objects);
         std::mem::swap(&mut self.history, &mut other.history);
+        self.custom.swap_realm(&mut other.custom_registry);
         self.animations.swap_realm_handles(&mut other.animations_timeline);
         self.queries.swap_realm_handles(&mut other.queries_orientation);
-        self.timeline.swap_realm_handles(&mut other.perf_handles);
+        std::mem::swap(&mut self.timeline, &mut other.timeline);
     }
 
     #[inline]
@@ -818,9 +821,44 @@ impl JsRuntime {
         crate::realms::clone_in_heap_frame_doc(self, frame)
     }
 
-    /// Returns `true` if any in-heap iframe navigation or `load` task is pending.
+    /// Returns `true` if any in-heap iframe navigation, external child script,
+    /// or `load` task is pending.
     pub fn has_pending_iframe_nav(&self) -> bool {
         self.realms.has_pending_nav()
+    }
+
+    /// Switches to the active realm owning `script_nid` (returning the previous
+    /// realm ID), or `None` if the script's owning child realm was detached or
+    /// disallows scripts.
+    pub fn enter_script_node_realm(&mut self, script_nid: NodeId) -> Option<u16> {
+        let owner_doc = self.doc.nodes.get(script_nid.0)?.owner_doc;
+        let target_realm = if owner_doc == self.doc.root() {
+            0
+        } else {
+            let r = self.realms.active_realm_for_doc(owner_doc)?;
+            if !self.realms.scripts_allowed(r) {
+                return None;
+            }
+            r
+        };
+        let prev = self.realms.current;
+        if prev != target_realm {
+            self.switch_realm(target_realm);
+        }
+        Some(prev)
+    }
+
+    /// Restores the active realm previously returned by `enter_script_node_realm`.
+    pub fn leave_realm(&mut self, prev: u16) {
+        if self.realms.current != prev {
+            self.switch_realm(prev);
+        }
+    }
+
+    /// Resumes any child-realm parser script queue waiting on `script_nid` and
+    /// completes the child document lifecycle once all parser scripts finish.
+    pub fn finish_child_external_script(&mut self, script_nid: NodeId) {
+        crate::realms::on_child_external_script_done(self, script_nid);
     }
 
     /// Number of currently live in-heap realms (including main realm 0).
@@ -2453,7 +2491,7 @@ impl JsRuntime {
 
     pub fn has_active_animations(&self) -> bool {
         !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || self.crypto_jobs.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
-            || self.timeline.busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
+            || self.timeline.busy() || self.realms.any_timeline_busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
     }
 
     fn flush_mutations(&mut self) {

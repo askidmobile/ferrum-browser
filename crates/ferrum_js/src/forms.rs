@@ -337,6 +337,17 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
     {
         return;
     }
+    let owner_doc = rt.doc.nodes[form.0].owner_doc;
+    let form_realm = if owner_doc == rt.doc.root() {
+        0
+    } else if let Some(r) = rt.realms.active_realm_for_doc(owner_doc) {
+        r
+    } else {
+        return;
+    };
+    if form_realm != 0 && !crate::realms::sandbox_allows_chain(rt, form_realm, "allow-forms") {
+        return;
+    }
     if fire {
         if rt.submitting.contains(&form) {
             return;
@@ -344,25 +355,66 @@ pub fn submit(rt: &mut JsRuntime, form: NodeId, submitter: Option<NodeId>, fire:
         rt.submitting.push(form);
         let skip = rt.doc.get_attribute(form, "novalidate").is_some()
             || submitter.is_some_and(|n| rt.doc.get_attribute(n, "formnovalidate").is_some());
-        let cancelled = (!skip && !validate(rt, form, true))
-            || dispatch_dom_event(
-                rt,
-                Some(form),
-                DomEventInit {
-                    event_type: "submit".into(),
-                    submitter,
-                    cancelable: true,
-                    bubbles: true,
-                    ..Default::default()
-                },
-            );
+        let cancelled = rt.with_realm(form_realm, |rt| {
+            (!skip && !validate(rt, form, true))
+                || dispatch_dom_event(
+                    rt,
+                    Some(form),
+                    DomEventInit {
+                        event_type: "submit".into(),
+                        submitter,
+                        cancelable: true,
+                        bubbles: true,
+                        ..Default::default()
+                    },
+                )
+        });
         rt.submitting.pop();
         if cancelled {
             return;
         }
+        if form_realm != 0 && !rt.realms.is_active(form_realm) {
+            return;
+        }
     }
-    if let Some(req) = request(rt, form, submitter) {
+    let req = rt.with_realm(form_realm, |rt| request(rt, form, submitter));
+    let Some(req) = req else {
+        return;
+    };
+    if form_realm == 0 {
         rt.pending_form = Some(req);
+        return;
+    }
+    let nav_target = submitter
+        .and_then(|n| rt.doc.get_attribute(n, "formtarget"))
+        .or_else(|| rt.doc.get_attribute(form, "target"))
+        .unwrap_or_default();
+    let nav_target = nav_target.trim();
+    if nav_target.eq_ignore_ascii_case("_top") {
+        if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-top-navigation") {
+            rt.pending_form = Some(req);
+        }
+        return;
+    }
+    if nav_target.eq_ignore_ascii_case("_parent") {
+        let parent_realm = rt.realms.meta(form_realm).and_then(|m| m.parent_realm);
+        match parent_realm {
+            Some(0) => {
+                if crate::realms::sandbox_allows_chain(rt, form_realm, "allow-top-navigation") {
+                    rt.pending_form = Some(req);
+                }
+            }
+            Some(pr) => {
+                if let Some(parent_frame) = rt.realms.meta(pr).and_then(|m| m.frame_node) {
+                    crate::realms::submit_form_in_frame(rt, parent_frame, req);
+                }
+            }
+            None => {}
+        }
+        return;
+    }
+    if let Some(frame) = rt.realms.meta(form_realm).and_then(|m| m.frame_node) {
+        crate::realms::submit_form_in_frame(rt, frame, req);
     }
 }
 

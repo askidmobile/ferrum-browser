@@ -1072,3 +1072,356 @@ fn nested_srcdoc_and_child_lifecycle_events_run_before_iframe_load() {
         "99"
     );
 }
+
+#[test]
+fn unicode_location_assign_never_panics_on_multibyte_boundaries() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            let ok = true;
+            // Byte offset 11 falls inside a multibyte UTF-8 character in each string.
+            for (const u of ['https://éé.com/', 'about:bléé', 'javascrïpt:1']) {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                try {
+                    f.contentWindow.location.assign(u);
+                } catch (e) {
+                    if (e.name !== 'SyntaxError') ok = false;
+                }
+            }
+            return String(ok);
+        })()
+        "#,
+    );
+    assert_eq!(res, "true");
+}
+
+#[test]
+fn external_scripts_load_and_execute_in_order_inside_child_realms() {
+    let (base, root_srv) = server(5, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /lib.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.fromLib = 'lib-ok'; window.libArr = [1, 2]; if (window.seq) window.seq.push('lib');",
+            );
+        }
+        if req.starts_with("GET /dyn.js ") {
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.fromDyn = 'dyn-ok'; window.dynArr = [3];",
+            );
+        }
+        let html = r#"<!doctype html><body><script>
+            window.__order = [];
+            window.__done = false;
+            const fr = document.createElement('iframe');
+            fr.addEventListener('load', () => {
+                window.__order.push('iframe-load');
+                window.__done = true;
+            });
+            document.body.appendChild(fr);
+            window.__fr = fr;
+            fr.srcdoc =
+                '<!doctype html><body>' +
+                '<script>window.seq = ["inline1"]; parent.__order.push("inline1");' +
+                'document.addEventListener("DOMContentLoaded", () => parent.__order.push("dcl"));' +
+                'window.addEventListener("load", () => parent.__order.push("win-load"));<\/script>' +
+                '<script src="/lib.js"><\/script>' +
+                '<script>window.seq.push("inline2:" + window.fromLib); parent.__order.push("inline2:" + window.fromLib);<\/script>' +
+                '</body>';
+        </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(page.eval("window.__done"), "true");
+    assert_eq!(
+        page.eval("window.__order.join(',')"),
+        "inline1,inline2:lib-ok,dcl,win-load,iframe-load"
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = window.__fr.contentWindow;
+                return [
+                    cw.seq.join(','),
+                    cw.fromLib,
+                    window.fromLib === undefined,
+                    cw.libArr instanceof cw.Array,
+                    !(cw.libArr instanceof window.Array)
+                ].join('|');
+            })()
+            "#
+        ),
+        "inline1,lib,inline2:lib-ok|lib-ok|true|true|true"
+    );
+
+    // Dynamically appended external <script src="/dyn.js"> inside a blank iframe.
+    page.eval(
+        r#"
+        (() => {
+            window.__dynLoaded = false;
+            const b = document.createElement('iframe');
+            document.body.appendChild(b);
+            window.__b = b;
+            const s = b.contentDocument.createElement('script');
+            s.src = '/dyn.js';
+            s.addEventListener('load', () => { window.__dynLoaded = true; });
+            b.contentDocument.body.appendChild(s);
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = window.__b.contentWindow;
+                return [
+                    window.__dynLoaded,
+                    cw.fromDyn,
+                    window.fromDyn === undefined,
+                    cw.dynArr instanceof cw.Array,
+                    !(cw.dynArr instanceof window.Array)
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|dyn-ok|true|true|true"
+    );
+
+    // Also verify external <script src="/lib.js"> inside document.open()/write()/close().
+    page.eval(
+        r#"
+        (() => {
+            const w = document.createElement('iframe');
+            document.body.appendChild(w);
+            window.__w = w;
+            w.contentDocument.open();
+            w.contentDocument.write('<!doctype html><script src="/lib.js"><\/script><script>window.afterWrite = window.fromLib;<\/script>');
+            w.contentDocument.close();
+        })();
+        "#,
+    );
+    page.tick();
+    assert_eq!(
+        page.eval("window.__w.contentWindow.afterWrite"),
+        "lib-ok"
+    );
+
+    root_srv.join().unwrap();
+}
+
+#[test]
+fn child_form_submission_navigates_owning_iframe_not_parent_tab() {
+    let (base, root_srv) = server(3, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("POST /submit ") {
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                &format!("<!doctype html><p id=\"echo\">{body}</p>"),
+            );
+        }
+        let html = r#"<!doctype html><body>
+            <p id="top">parent-still-here</p>
+            <iframe id="sandboxed" sandbox="allow-same-origin allow-scripts"></iframe>
+            <script>
+              window.__frameEcho = '';
+              const f = document.createElement('iframe');
+              document.body.appendChild(f);
+              window.__f = f;
+              f.srcdoc =
+                '<!doctype html><body>' +
+                '<form id="fm" method="POST" action="/submit"><input name="msg" value="hello"></form>' +
+                '</body>';
+              let stage = 0;
+              f.addEventListener('load', () => {
+                stage++;
+                if (stage === 1) {
+                  f.contentDocument.getElementById('fm').submit();
+                } else if (stage === 2) {
+                  window.__frameEcho = f.contentDocument.getElementById('echo').textContent;
+                }
+              });
+              // Sandboxed iframe without allow-forms must not submit a form.
+              const sb = document.getElementById('sandboxed');
+              sb.contentDocument.open();
+              sb.contentDocument.write('<!doctype html><form id="sbf" method="POST" action="/submit"><input name="x" value="1"></form>');
+              sb.contentDocument.close();
+              sb.contentDocument.getElementById('sbf').submit();
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    root_srv.join().unwrap();
+
+    // Top-level Tab must NOT have navigated to /submit.
+    assert_eq!(page.app.cur_tab().url.path, "/");
+    assert_eq!(page.eval("document.getElementById('top').textContent"), "parent-still-here");
+    // Owning iframe received the POST response.
+    assert_eq!(page.eval("window.__frameEcho"), "msg=hello");
+}
+
+#[test]
+fn performance_trusted_types_and_custom_elements_are_isolated_per_realm() {
+    use ferrum_net::CspPolicy;
+
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.csp = Some(CspPolicy::parse("trusted-types view"));
+
+    // 1. Performance timeline + PerformanceObserver isolation.
+    rt.eval_script(
+        r#"
+        (() => {
+            window.__pObs = [];
+            new PerformanceObserver(list => {
+                for (const e of list.getEntries()) window.__pObs.push(e.name);
+            }).observe({ type: 'mark' });
+            performance.mark('parent-start');
+
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            window.__f = f;
+            const cw = f.contentWindow;
+            cw.__cObs = [];
+            new cw.PerformanceObserver(list => {
+                for (const e of list.getEntries()) cw.__cObs.push(e.name);
+            }).observe({ type: 'mark' });
+            cw.performance.mark('child-mark');
+            cw.performance.clearMarks();
+            cw.performance.mark('child-after-clear');
+            cw.performance.setResourceTimingBufferSize(5);
+
+            // Parent mark must survive child clearMarks() so parent measure() works.
+            performance.measure('p-meas', 'parent-start');
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 6);
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cw = window.__f.contentWindow;
+                return [
+                    performance.getEntriesByName('parent-start').length,
+                    performance.getEntriesByName('child-after-clear').length,
+                    cw.performance.getEntriesByName('parent-start').length,
+                    cw.performance.getEntriesByName('child-after-clear').length,
+                    window.__pObs.join(','),
+                    cw.__cObs.join(',')
+                ].join('|');
+            })()
+            "#
+        ),
+        "1|0|0|1|parent-start|child-mark,child-after-clear"
+    );
+
+    // 2. Trusted Types policy names scoped per factory (with CSP `trusted-types view`, no allow-duplicates).
+    let tt_res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const p1 = trustedTypes.createPolicy('view', { createHTML: s => s });
+            let pDupErr = false;
+            try { trustedTypes.createPolicy('view', { createHTML: s => s }); } catch (e) { pDupErr = e instanceof TypeError; }
+
+            const cw = window.__f.contentWindow;
+            const c1 = cw.trustedTypes.createPolicy('view', { createHTML: s => s });
+            let cDupErr = false;
+            try { cw.trustedTypes.createPolicy('view', { createHTML: s => s }); } catch (e) { cDupErr = e instanceof cw.TypeError; }
+            return [p1.name, pDupErr, c1.name, cDupErr].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(tt_res, "view|true|view|true");
+
+    // Replacing child via srcdoc resets child factory names so 'view' can be created again.
+    rt.eval_script(
+        r#"
+        window.__f.srcdoc = '<!doctype html><script>window.recreated = trustedTypes.createPolicy("view", { createHTML: s => s }).name;<\/script>';
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 6);
+    assert_eq!(eval(&mut rt, "window.__f.contentWindow.recreated"), "view");
+
+    // 3. Independent CustomElementRegistry per window.
+    rt.eval_script(
+        r#"
+        (() => {
+            window.__parentConnected = 0;
+            window.__parentSharedResolved = false;
+            class ParentCard extends HTMLElement {
+                connectedCallback() { window.__parentConnected++; }
+            }
+            customElements.define('x-card', ParentCard);
+            customElements.whenDefined('x-shared').then(() => { window.__parentSharedResolved = true; });
+            window.__ParentCard = ParentCard;
+
+            const f2 = document.createElement('iframe');
+            document.body.appendChild(f2);
+            window.__f2 = f2;
+            const cw = f2.contentWindow;
+            cw.__childConnected = 0;
+            cw.eval(`
+                class ChildCard extends HTMLElement {
+                    connectedCallback() { window.__childConnected++; }
+                }
+                class ChildShared extends HTMLElement {}
+                customElements.define('x-card', ChildCard);
+                customElements.define('x-shared', ChildShared);
+                window.ChildCard = ChildCard;
+                const el = document.createElement('x-card');
+                document.body.appendChild(el);
+                window.elIsChild = el instanceof ChildCard;
+            `);
+            const pel = document.createElement('x-card');
+            document.body.appendChild(pel);
+            window.__pelIsParent = pel instanceof ParentCard;
+        })();
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 6);
+    assert_eq!(
+        eval(
+            &mut rt,
+            r#"
+            (() => {
+                const cw = window.__f2.contentWindow;
+                return [
+                    customElements.get('x-card') === window.__ParentCard,
+                    cw.customElements.get('x-card') === cw.ChildCard,
+                    customElements.get('x-card') !== cw.customElements.get('x-card'),
+                    customElements.get('x-shared') === undefined,
+                    window.__parentSharedResolved,
+                    window.__parentConnected,
+                    cw.__childConnected,
+                    window.__pelIsParent,
+                    cw.elIsChild
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|true|true|true|false|1|1|true|true"
+    );
+}

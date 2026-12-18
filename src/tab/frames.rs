@@ -177,6 +177,7 @@ enum Source {
     /// Live scriptless visual surface mirror for an in-heap child realm `(sub_doc, live_gen)`.
     VisualMirror(NodeId, u64),
     Remote(u64, Url),
+    RemoteForm(u64, Url),
     Blocked,
 }
 impl Spec {
@@ -186,7 +187,7 @@ impl Spec {
         base: &Url,
         written: Option<&(u64, String)>,
         live_mirror: Option<(NodeId, u64)>,
-        nav_override: Option<&(u64, Url)>,
+        nav_override: Option<&(u64, bridge::FrameNav)>,
         in_heap: bool,
     ) -> Option<Self> {
         let e = doc.as_element(id)?;
@@ -201,8 +202,11 @@ impl Spec {
                 referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
             });
         }
-        let source = if let Some((seq, url)) = nav_override {
-            Source::Remote(*seq, url.clone())
+        let source = if let Some((seq, nav)) = nav_override {
+            match nav {
+                bridge::FrameNav::Url(url) => Source::Remote(*seq, url.clone()),
+                bridge::FrameNav::Form(req) => Source::RemoteForm(*seq, req.url.clone()),
+            }
         } else if let Some(html) = e.get_attr("srcdoc") {
             Source::Inline(html.to_string())
         } else {
@@ -408,13 +412,44 @@ impl Tab {
                 req.referrer_policy = spec.referrer;
                 tab.send_request(req, false, storage);
             }
+            Source::RemoteForm(_, url)
+                if tab.frames.context.as_ref().unwrap().policy.allows(url)
+                    && !tab
+                        .frames
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .policy
+                        .ancestors
+                        .iter()
+                        .any(|a| a == url) =>
+            {
+                if let Some(mut req) = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| js.frames.nav_overrides.get(&id))
+                    .and_then(|(_, nav)| match nav {
+                        bridge::FrameNav::Form(req) => Some(req.clone()),
+                        bridge::FrameNav::Url(_) => None,
+                    })
+                {
+                    if req.referrer_policy.is_none() {
+                        req.referrer_policy = spec.referrer;
+                    }
+                    tab.send_request(req, false, storage);
+                } else {
+                    tab.frames.denied = true;
+                }
+            }
             _ => {
                 tab.frames.denied = true;
                 if let Some(js) = self.js.as_mut()
                     && js.console.len() < 512
                 {
                     let detail = match &spec.source {
-                        Source::Remote(_, url) => format!("Blocked iframe navigation: {url}"),
+                        Source::Remote(_, url) | Source::RemoteForm(_, url) => {
+                            format!("Blocked iframe navigation: {url}")
+                        }
                         _ => String::from("Blocked iframe with invalid or disallowed source"),
                     };
                     js.console.push(ConsoleEntry {
