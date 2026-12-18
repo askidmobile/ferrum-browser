@@ -391,7 +391,9 @@ pub fn paint_with_sprites(
         let mut shape_anc = place.shape_parent;
         while let Some(idx) = shape_anc {
             let parent = placed.get(idx);
-            if let Some((r, shape)) = parent.clip_path_shape() {
+            if !layers.is_deferred_shape(idx)
+                && let Some((r, shape)) = parent.clip_path_shape()
+            {
                 painter.push_clip_shape(
                     cur_vp.x + r.x * scale,
                     cur_vp.y + r.y * scale,
@@ -404,6 +406,7 @@ pub fn paint_with_sprites(
             shape_anc = parent.shape_parent;
         }
         if sn.has_shape_clip
+            && !layers.is_deferred_shape(step.index)
             && let Some((r, shape)) = place.clip_path_shape()
         {
             painter.push_clip_shape(

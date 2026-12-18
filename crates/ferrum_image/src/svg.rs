@@ -1284,4 +1284,25 @@ mod dash_tests {
         assert!(!dashed.is_empty());
         assert!(dashed.len() <= 8192);
     }
+
+    #[test]
+    fn stroke_dasharray_splits_in_user_space_before_nonuniform_scale() {
+        // Horizontal line scaled (2, 1): user-space 10px dash becomes 20px dash -> (17, 10) opaque, (25, 10) gap.
+        let svg_x = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20" viewBox="0 0 80 20">
+            <line x1="0" y1="10" x2="40" y2="10" stroke="#ff0000" stroke-width="4" stroke-dasharray="10 10" transform="scale(2,1)"/>
+        </svg>"##;
+        // Horizontal line scaled (1, 2): user-space 10px dash stays 10px wide along x -> (8, 10) opaque, (13, 10) gap.
+        let svg_y = br##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20" viewBox="0 0 80 20">
+            <line x1="0" y1="5" x2="40" y2="5" stroke="#ff0000" stroke-width="4" stroke-dasharray="10 10" transform="scale(1,2)"/>
+        </svg>"##;
+        let img_x = decode_svg_sized(svg_x, Some(80), Some(20), [0, 0, 0, 255]).unwrap();
+        let img_y = decode_svg_sized(svg_y, Some(80), Some(20), [0, 0, 0, 255]).unwrap();
+        let alpha = |img: &RgbaImage, x: u32, y: u32| -> u8 {
+            img.data[((y * img.width + x) * 4 + 3) as usize]
+        };
+        assert!(alpha(&img_x, 17, 10) > 200, "scale(2,1) pixel (17,10) must be inside 20px dash");
+        assert_eq!(alpha(&img_x, 25, 10), 0, "scale(2,1) pixel (25,10) must be inside 20px gap");
+        assert!(alpha(&img_y, 8, 10) > 200, "scale(1,2) pixel (8,10) must be inside 10px dash");
+        assert_eq!(alpha(&img_y, 13, 10), 0, "scale(1,2) pixel (13,10) must be inside 10px gap");
+    }
 }

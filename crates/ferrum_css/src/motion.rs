@@ -185,6 +185,7 @@ pub enum Value {
     Scalar(f32),
     Color(CssColor),
     Color4([CssColor; 4]),
+    SvgPaint(SvgPaint, CssColor),
     Radii([LengthVal; 4]),
     Length(LengthVal),
     BgPosAxis(Vec<BgPos>),
@@ -426,21 +427,26 @@ impl Value {
                 if s.vector_style().fill_url.is_some() {
                     return None;
                 }
-                Self::Color(match s.fill {
-                    SvgPaint::Color(c) => c,
-                    SvgPaint::CurrentColor => s.color,
-                    SvgPaint::Unspecified => CssColor::BLACK,
-                })
+                match s.fill {
+                    SvgPaint::Color(c) => Self::SvgPaint(SvgPaint::Color(c), c),
+                    SvgPaint::CurrentColor => Self::SvgPaint(SvgPaint::CurrentColor, s.color),
+                    SvgPaint::Unspecified => {
+                        Self::SvgPaint(SvgPaint::Color(CssColor::BLACK), CssColor::BLACK)
+                    }
+                }
             }
             "stroke" => {
                 if s.vector_style().stroke_url.is_some() {
                     return None;
                 }
-                Self::Color(match s.stroke {
-                    SvgPaint::Color(c) => c,
-                    SvgPaint::CurrentColor => s.color,
-                    SvgPaint::Unspecified => CssColor::TRANSPARENT,
-                })
+                match s.stroke {
+                    SvgPaint::Color(c) => Self::SvgPaint(SvgPaint::Color(c), c),
+                    SvgPaint::CurrentColor => Self::SvgPaint(SvgPaint::CurrentColor, s.color),
+                    SvgPaint::Unspecified => Self::SvgPaint(
+                        SvgPaint::Color(CssColor::TRANSPARENT),
+                        CssColor::TRANSPARENT,
+                    ),
+                }
             }
             "stroke-dashoffset" => Self::Length(
                 s.vector_style()
@@ -535,9 +541,15 @@ impl Value {
             }
             "fill" | "stroke" => {
                 if v.eq_ignore_ascii_case("none") {
-                    Self::Color(CssColor::TRANSPARENT)
+                    Self::SvgPaint(
+                        SvgPaint::Color(CssColor::TRANSPARENT),
+                        CssColor::TRANSPARENT,
+                    )
+                } else if v.eq_ignore_ascii_case("currentcolor") {
+                    Self::SvgPaint(SvgPaint::CurrentColor, s.color)
                 } else {
-                    Self::Color(parse_color(v, s.color)?)
+                    let c = parse_color(v, s.color)?;
+                    Self::SvgPaint(SvgPaint::Color(c), c)
                 }
             }
             "stroke-dashoffset" => Self::Length(vector::parse_svg_length(v, ctx, true)?),
@@ -627,6 +639,14 @@ impl Value {
                 mix_color(a[2], b[2], p),
                 mix_color(a[3], b[3], p),
             ]),
+            (Self::SvgPaint(pa, ca), Self::SvgPaint(pb, cb)) => {
+                if pa == SvgPaint::CurrentColor && pb == SvgPaint::CurrentColor {
+                    Self::SvgPaint(SvgPaint::CurrentColor, mix_color(ca, cb, p))
+                } else {
+                    let c = mix_color(ca, cb, p);
+                    Self::SvgPaint(SvgPaint::Color(c), c)
+                }
+            }
             (Self::Radii([a0, a1, a2, a3]), Self::Radii([b0, b1, b2, b3])) => Self::Radii([
                 clamp_non_negative_length(length(a0, b0, p)),
                 clamp_non_negative_length(length(a1, b1, p)),
@@ -739,6 +759,14 @@ impl Value {
                 s.border_bottom_color = b;
                 s.border_left_color = l;
                 s.border_current_color = [false; 4];
+            }
+            ("fill", Self::SvgPaint(paint, _)) => {
+                s.fill = paint;
+                s.set_fill_url(None);
+            }
+            ("stroke", Self::SvgPaint(paint, _)) => {
+                s.stroke = paint;
+                s.set_stroke_url(None);
             }
             ("fill", Self::Color(c)) => {
                 s.fill = SvgPaint::Color(c);
@@ -1695,8 +1723,16 @@ mod tests {
             let sampled = sample(&frames, t, &st, ctx, Some("linear"));
             let fill = sampled.iter().find(|(k, _)| k == "fill").map(|(_, v)| v.clone());
             let stroke = sampled.iter().find(|(k, _)| k == "stroke").map(|(_, v)| v.clone());
-            assert_eq!(fill, Some(Value::Color(exp_fill)), "fill at t={t}");
-            assert_eq!(stroke, Some(Value::Color(exp_stroke)), "stroke at t={t}");
+            assert_eq!(
+                fill,
+                Some(Value::SvgPaint(SvgPaint::Color(exp_fill), exp_fill)),
+                "fill at t={t}"
+            );
+            assert_eq!(
+                stroke,
+                Some(Value::SvgPaint(SvgPaint::Color(exp_stroke), exp_stroke)),
+                "stroke at t={t}"
+            );
         }
 
         // Missing endpoint still skips non-interpolable paint-server base cleanly.
@@ -1751,5 +1787,40 @@ mod tests {
         assert_eq!(st.min_width_intrinsic, IntrinsicSize::None);
         assert_eq!(st.max_width_intrinsic, IntrinsicSize::None);
         assert_eq!(st.height_intrinsic, IntrinsicSize::None);
+    }
+
+    #[test]
+    fn animated_svg_paint_preserves_current_color_dependency() {
+        let mut st = ComputedStyle::default();
+        st.color = CssColor::BLACK;
+        let ctx = UnitContext::default();
+        let frames = vec![
+            Frame {
+                offset: 0.0,
+                easing: "linear".into(),
+                values: vec![
+                    ("color".into(), "rgb(255, 0, 0)".into()),
+                    ("fill".into(), "currentColor".into()),
+                    ("stroke".into(), "currentColor".into()),
+                ],
+            },
+            Frame {
+                offset: 1.0,
+                easing: "linear".into(),
+                values: vec![
+                    ("color".into(), "rgb(0, 0, 255)".into()),
+                    ("fill".into(), "currentColor".into()),
+                    ("stroke".into(), "currentColor".into()),
+                ],
+            },
+        ];
+        for (k, v) in sample(&frames, 0.5, &st, ctx, Some("linear")) {
+            v.apply(&k, &mut st);
+        }
+        assert_eq!(st.color, CssColor::rgb(128, 0, 128));
+        assert_eq!(st.fill, SvgPaint::CurrentColor);
+        assert_eq!(st.stroke, SvgPaint::CurrentColor);
+        assert_eq!(st.fill.rgba(st.color), Some([128, 0, 128, 255]));
+        assert_eq!(st.stroke.rgba(st.color), Some([128, 0, 128, 255]));
     }
 }

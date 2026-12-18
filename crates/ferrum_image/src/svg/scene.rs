@@ -539,6 +539,26 @@ impl Scene {
             return;
         }
         let bounds = geometry::bounds(&paths);
+        let need_stroke = !clip
+            && state.stroke_width > 0.
+            && state.stroke_alpha > 0.
+            && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0));
+        // Split stroke dashes in the shape's original user coordinate system before
+        // applying transforms so nonuniform scales (e.g. `scale(2, 1)`) scale each
+        // dash along its actual direction instead of distorting lengths by `avg_scale`.
+        let dashed_raw = if need_stroke && !state.stroke_dasharray.is_empty() {
+            let mut segs = dash_subpaths(&paths, &state.stroke_dasharray, state.stroke_dashoffset);
+            for (pts, _) in &mut segs {
+                for p in pts.iter_mut() {
+                    *p = state.transform.apply(p.0, p.1);
+                }
+                pts.retain(|p| p.0.is_finite() && p.1.is_finite());
+            }
+            segs.retain(|(pts, _)| pts.len() >= 2);
+            Some(segs)
+        } else {
+            None
+        };
         for (pts, _) in &mut paths {
             for p in pts.iter_mut() {
                 *p = state.transform.apply(p.0, p.1);
@@ -579,11 +599,7 @@ impl Scene {
                 rasterize_fill(dst, &paths, |_, _| c, even);
             }
         }
-        if !clip
-            && state.stroke_width > 0.
-            && state.stroke_alpha > 0.
-            && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0))
-        {
+        if need_stroke {
             let avg_scale = state.transform.avg_scale();
             let sw = (state.stroke_width * avg_scale).max(0.75);
             let diagonal =
@@ -591,18 +607,7 @@ impl Scene {
             if !b.spend(diagonal as usize) {
                 return;
             }
-            let dashed;
-            let stroke_paths: &[(Vec<(f32, f32)>, bool)] = if !state.stroke_dasharray.is_empty() {
-                let scaled: Vec<f32> = state
-                    .stroke_dasharray
-                    .iter()
-                    .map(|&v| (v * avg_scale).max(0.))
-                    .collect();
-                dashed = dash_subpaths(&paths, &scaled, state.stroke_dashoffset * avg_scale);
-                &dashed
-            } else {
-                &paths
-            };
+            let stroke_paths: &[(Vec<(f32, f32)>, bool)] = dashed_raw.as_deref().unwrap_or(&paths);
             if let Some(brush) = self.gradient(state.stroke_link.as_deref(), state, bounds, b) {
                 rasterize_stroke(
                     dst,

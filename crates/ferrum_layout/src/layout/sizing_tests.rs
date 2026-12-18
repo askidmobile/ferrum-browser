@@ -316,4 +316,25 @@ fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
             e[idx]
         );
     }
+
+    // `minmax(0px, 1fr)` grid tracks must keep their fixed 0px minimum during min-content measurement.
+    let f = boxes(
+        r#"
+        <div id="frow">
+            <div id="gitem"><div class="wide"></div></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #frow { display: flex; width: 100px; }
+        #gitem { display: grid; grid-template-columns: minmax(0px, 1fr); flex: 1; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["gitem"],
+    );
+    assert!(
+        (f[0].width - 100.0).abs() < 0.5,
+        "grid flex item with minmax(0px, 1fr) must shrink to 100px flex row, got {:?}",
+        f[0]
+    );
 }
