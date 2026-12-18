@@ -184,11 +184,11 @@ impl ImageAnimations {
     }
 
     /// Advances all due rendered animated tracks at `now` and updates matching `ImageResource`
-    /// instances in both `images` and `js_images`. Returns `true` if any frame changed.
+    /// instances in `images`. Script-side `js.images` keeps its cursor untouched so canvas
+    /// `drawImage` / `createPattern` stay independent of display playback.
     pub(super) fn advance(
         &mut self,
         images: &mut HashMap<String, ImageResource>,
-        mut js_images: Option<&mut HashMap<String, ImageResource>>,
         now: std::time::Instant,
     ) -> bool {
         if self.tracks.is_empty() {
@@ -271,15 +271,6 @@ impl ImageAnimations {
                 && let Some(&(_, idx)) = updated.iter().find(|&&(id, _)| id == img.identity())
             {
                 any_applied |= img.set_frame_index(idx);
-            }
-        }
-        if let Some(js_imgs) = js_images.as_deref_mut() {
-            for img in js_imgs.values_mut() {
-                if img.is_animated()
-                    && let Some(&(_, idx)) = updated.iter().find(|&&(id, _)| id == img.identity())
-                {
-                    img.set_frame_index(idx);
-                }
             }
         }
         any_applied
@@ -552,79 +543,104 @@ impl Tab {
     }
 
     /// Reconciles which animated image tracks currently have at least one rendered
-    /// consumer in the connected document or computed styles. Detached `new Image()`
-    /// probes and removed/replaced `<img>` elements are paused and excluded from
-    /// repaint-driving scheduling until attached again.
+    /// consumer in the active flat tree. Detached `new Image()` probes, removed/replaced
+    /// `<img>` elements, and consumers hidden with `display:none` (directly or on any
+    /// ancestor) are paused and excluded from repaint-driving scheduling until rendered.
     pub(super) fn sync_rendered_image_animations(&mut self, now: std::time::Instant) {
         if self.image_animations.is_empty() {
             return;
         }
         let mut rendered_ids: HashSet<usize> = HashSet::new();
-        let mut mark_key = |key: &str| {
-            if let Some(img) = self.images.get(key)
+        let images = &self.images;
+        fn mark_key(
+            images: &HashMap<String, ImageResource>,
+            rendered_ids: &mut HashSet<usize>,
+            key: &str,
+        ) {
+            if let Some(img) = images.get(key)
                 && img.is_animated()
             {
                 rendered_ids.insert(img.identity());
             }
-        };
-        if let Some(js) = &self.js {
-            for (&nid, sel) in &js.doc.image_sources {
-                if js.doc.composed_root(nid) == js.doc.root() {
-                    mark_key(sel.key());
-                }
-            }
-            for (nid, _) in js.doc.active_elements(self.js_enabled) {
-                let Some(el) = js.doc.as_element(nid) else {
-                    continue;
-                };
-                match el.tag_name.as_str() {
-                    "input"
-                        if el
-                            .get_attr("type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
-                    {
-                        if let Some(src) = el.get_attr("src") {
-                            mark_key(src);
-                        }
-                    }
-                    "object" => {
-                        if let Some(data) = el.get_attr("data") {
-                            mark_key(data);
-                        }
-                    }
-                    "video" => {
-                        if let Some(poster) = el.get_attr("poster") {
-                            mark_key(poster);
-                        }
-                    }
-                    "image" if el.namespace == ferrum_html::Namespace::Svg => {
-                        if let Some(href) = el.get_attr("href").or_else(|| el.get_attr("xlink:href"))
-                        {
-                            mark_key(href);
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
-        let mut mark_style = |s: &ComputedStyle| {
+        fn mark_style(
+            images: &HashMap<String, ImageResource>,
+            rendered_ids: &mut HashSet<usize>,
+            s: &ComputedStyle,
+        ) {
             for u in s.background_image_urls() {
-                mark_key(u);
+                mark_key(images, rendered_ids, u);
             }
             if let Some(ref u) = s.mask_image_url {
-                mark_key(u);
+                mark_key(images, rendered_ids, u);
             }
             if let Some(ref u) = s.content_url {
-                mark_key(u);
+                mark_key(images, rendered_ids, u);
             }
-        };
-        for st in self.styles.values() {
-            mark_style(st);
-            if let Some(ref b) = st.before_block {
-                mark_style(b);
-            }
-            if let Some(ref a) = st.after_block {
-                mark_style(a);
+        }
+        if let Some(js) = &self.js {
+            let mut stack = vec![js.doc.root()];
+            while let Some(nid) = stack.pop() {
+                if let Some(st) = self.styles.get(&nid) {
+                    if st.display == ferrum_css::Display::None {
+                        continue;
+                    }
+                    if st.display != ferrum_css::Display::Contents {
+                        mark_style(images, &mut rendered_ids, st);
+                    }
+                    if let Some(ref b) = st.before_block
+                        && b.display != ferrum_css::Display::None
+                    {
+                        mark_style(images, &mut rendered_ids, b);
+                    }
+                    if let Some(ref a) = st.after_block
+                        && a.display != ferrum_css::Display::None
+                    {
+                        mark_style(images, &mut rendered_ids, a);
+                    }
+                }
+                if let Some(el) = js.doc.as_element(nid) {
+                    if matches!(el.tag_name.as_str(), "head" | "script" | "style" | "template")
+                        || (self.js_enabled && el.tag_name == "noscript")
+                    {
+                        continue;
+                    }
+                    if let Some(sel) = js.doc.image_sources.get(&nid) {
+                        mark_key(images, &mut rendered_ids, sel.key());
+                    }
+                    match el.tag_name.as_str() {
+                        "input"
+                            if el
+                                .get_attr("type")
+                                .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+                        {
+                            if let Some(src) = el.get_attr("src") {
+                                mark_key(images, &mut rendered_ids, src);
+                            }
+                        }
+                        "object" => {
+                            if let Some(data) = el.get_attr("data") {
+                                mark_key(images, &mut rendered_ids, data);
+                            }
+                        }
+                        "video" => {
+                            if let Some(poster) = el.get_attr("poster") {
+                                mark_key(images, &mut rendered_ids, poster);
+                            }
+                        }
+                        "image" if el.namespace == ferrum_html::Namespace::Svg => {
+                            if let Some(href) =
+                                el.get_attr("href").or_else(|| el.get_attr("xlink:href"))
+                            {
+                                mark_key(images, &mut rendered_ids, href);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for child in js.doc.flat_children(nid) {
+                    stack.push(child);
+                }
             }
         }
         self.image_animations
@@ -689,10 +705,7 @@ impl Tab {
     }
 
     pub(super) fn advance_animated_images_at_inner(&mut self, now: std::time::Instant) -> bool {
-        let js_images = self.js.as_mut().map(|js| &mut js.images);
-        let own_changed = self
-            .image_animations
-            .advance(&mut self.images, js_images, now);
+        let own_changed = self.image_animations.advance(&mut self.images, now);
         let child_changed = self.advance_child_image_animations_at(now);
         let changed = own_changed || child_changed;
         if changed {
@@ -842,7 +855,8 @@ mod stop_loading_tests {
         assert_eq!(tab.images["https://example.test/anim.gif"].frame_index(), 1);
         assert_eq!(
             tab.js.as_ref().unwrap().images["https://example.test/anim.gif"].frame_index(),
-            1
+            0,
+            "script/canvas image cache must keep its frame cursor independent of display playback"
         );
         tab.paint(&mut painter, &mut fonts, vp, false);
         tab.needs_repaint = false;
@@ -1193,5 +1207,228 @@ mod stop_loading_tests {
             0
         );
         assert!(tab.needs_repaint);
+    }
+
+    #[test]
+    fn display_none_self_or_ancestor_pauses_and_resumes_animated_images() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/hidden_anim.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'><style>#wrap{display:none}#bg{width:16px;height:16px;background-image:url(https://example.test/bg.gif)}</style></head><body style='margin:0'><div id='wrap'><img id='a' src='https://example.test/a.gif'><div id='bg'></div></div><img id='b' style='display:none' src='https://example.test/b.gif'></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        let mut painter = Painter::new(64, 64);
+        let vp = Rect { x: 0., y: 0., width: 64., height: 64. };
+        tab.stop_loading();
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+
+        let make_anim = || {
+            ImageResource::from_frames(
+                vec![
+                    ferrum_image::AnimationFrame {
+                        image: solid_rgba(8, 8, [255, 0, 0, 255]),
+                        delay_ms: 100,
+                    },
+                    ferrum_image::AnimationFrame {
+                        image: solid_rgba(8, 8, [0, 255, 0, 255]),
+                        delay_ms: 100,
+                    },
+                ],
+                0,
+            )
+            .unwrap()
+        };
+        tab.decoded_image("https://example.test/a.gif".into(), Some(make_anim()));
+        tab.decoded_image("https://example.test/b.gif".into(), Some(make_anim()));
+        tab.decoded_image("https://example.test/bg.gif".into(), Some(make_anim()));
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+
+        // Hidden via self `display:none` (`#b`) or ancestor `display:none` (`#a`, `#bg`):
+        // none may schedule wakeups or request repaints.
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(!tab.advance_animated_images_at(future));
+        assert!(!tab.needs_repaint);
+
+        // Showing `#wrap` activates both `#a` and `#bg` while `#b` stays paused.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').style.display = 'block';")
+            .unwrap();
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        assert!(tab.has_active_image_animations());
+        let d0 = tab
+            .next_image_animation_deadline()
+            .expect("deadline after showing ancestor");
+        assert!(tab.advance_animated_images_at(d0));
+        assert!(tab.needs_repaint);
+        assert_eq!(tab.images["https://example.test/a.gif"].frame_index(), 1);
+        assert_eq!(tab.images["https://example.test/bg.gif"].frame_index(), 1);
+        assert_eq!(tab.images["https://example.test/b.gif"].frame_index(), 0);
+
+        // Hiding `#wrap` again immediately pauses both `#a` and `#bg`.
+        tab.js
+            .as_mut()
+            .unwrap()
+            .eval_script("document.getElementById('wrap').style.display = 'none';")
+            .unwrap();
+        tab.tick(&mut storage);
+        tab.paint(&mut painter, &mut fonts, vp, false);
+        tab.needs_repaint = false;
+        assert!(!tab.has_active_image_animations());
+        assert!(tab.next_image_animation_deadline().is_none());
+        assert!(!tab.advance_animated_images_at(d0 + std::time::Duration::from_secs(5)));
+        assert!(!tab.needs_repaint);
+    }
+
+    #[test]
+    fn canvas_draw_image_uses_default_image_after_animation_advances() {
+        let mut storage = BrowserStorage::in_memory();
+        let url = Url::parse("https://example.test/canvas_anim.html").unwrap();
+        let mut tab = Tab::empty(1, url.clone(), HttpClient::new(), &storage, 128., 128.);
+        tab.install_html_document(
+            url,
+            "<!doctype html><head><link rel='icon' href='data:,'></head><body style='margin:0'><img id='gif' src='https://example.test/a.gif' width='4' height='4'><img id='apng' src='https://example.test/a.png' width='4' height='4'><canvas id='c' width='4' height='4'></canvas></body>".into(),
+            None,
+            None,
+            &mut storage,
+        );
+        tab.stop_loading();
+        tab.tick(&mut storage);
+
+        // 1. GIF-like animation (no distinct default image => frame 0 is Red, frame 1 is Green).
+        let gif_anim = ImageResource::from_frames(
+            vec![
+                ferrum_image::AnimationFrame {
+                    image: solid_rgba(4, 4, [255, 0, 0, 255]),
+                    delay_ms: 100,
+                },
+                ferrum_image::AnimationFrame {
+                    image: solid_rgba(4, 4, [0, 255, 0, 255]),
+                    delay_ms: 100,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        // 2. APNG with distinct IDAT default image (Blue) outside animation frames ([Yellow, Cyan]).
+        fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        fn zlib_rgba(w: usize, h: usize, px: [u8; 4]) -> Vec<u8> {
+            let mut raw = Vec::with_capacity(h * (1 + w * 4));
+            for _ in 0..h {
+                raw.push(0);
+                for _ in 0..w {
+                    raw.extend_from_slice(&px);
+                }
+            }
+            let mut z = vec![0x78, 0x01, 0x01];
+            let len = raw.len() as u16;
+            z.extend_from_slice(&len.to_le_bytes());
+            z.extend_from_slice(&(!len).to_le_bytes());
+            z.extend_from_slice(&raw);
+            let mut s1 = 1u32;
+            let mut s2 = 0u32;
+            for &b in &raw {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            z.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+            z
+        }
+        fn fctl(seq: u32) -> Vec<u8> {
+            let mut b = Vec::with_capacity(26);
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&4u32.to_be_bytes());
+            b.extend_from_slice(&4u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(&1u16.to_be_bytes());
+            b.extend_from_slice(&10u16.to_be_bytes());
+            b.push(0);
+            b.push(0);
+            b
+        }
+        fn fdat(seq: u32, z: &[u8]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(4 + z.len());
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(z);
+            b
+        }
+        let mut apng_bytes = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&4u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        write_chunk(&mut apng_bytes, b"IHDR", &ihdr);
+        let mut actl = [0u8; 8];
+        actl[0..4].copy_from_slice(&2u32.to_be_bytes());
+        write_chunk(&mut apng_bytes, b"acTL", &actl);
+        write_chunk(&mut apng_bytes, b"IDAT", &zlib_rgba(4, 4, [0, 0, 255, 255]));
+        write_chunk(&mut apng_bytes, b"fcTL", &fctl(0));
+        write_chunk(&mut apng_bytes, b"fdAT", &fdat(1, &zlib_rgba(4, 4, [255, 255, 0, 255])));
+        write_chunk(&mut apng_bytes, b"fcTL", &fctl(2));
+        write_chunk(&mut apng_bytes, b"fdAT", &fdat(3, &zlib_rgba(4, 4, [0, 255, 255, 255])));
+        write_chunk(&mut apng_bytes, b"IEND", &[]);
+        let apng_anim = ferrum_image::decode_image_resource(&apng_bytes).unwrap();
+
+        tab.decoded_image("https://example.test/a.gif".into(), Some(gif_anim));
+        tab.decoded_image("https://example.test/a.png".into(), Some(apng_anim));
+
+        // Advance both animations past frame 0 so display cursors are on frame 1!
+        let d0 = tab.next_image_animation_deadline().unwrap();
+        assert!(tab.advance_animated_images_at(d0 + std::time::Duration::from_millis(10)));
+        assert_eq!(tab.images["https://example.test/a.gif"].frame_index(), 1);
+        assert_eq!(tab.images["https://example.test/a.png"].frame_index(), 1);
+        assert_eq!(tab.images["https://example.test/a.gif"].get_pixel(0, 0), [0, 255, 0, 255]);
+        assert_eq!(tab.images["https://example.test/a.png"].get_pixel(0, 0), [0, 255, 255, 255]);
+
+        // Canvas drawImage MUST sample frame 0 (Red) for GIF and distinct IDAT (Blue) for APNG.
+        let res = tab
+            .js
+            .as_mut()
+            .unwrap()
+            .eval_script(
+                "var c = document.getElementById('c'); \
+                 var ctx = c.getContext('2d'); \
+                 ctx.drawImage(document.getElementById('gif'), 0, 0); \
+                 var g = ctx.getImageData(0, 0, 1, 1).data; \
+                 ctx.clearRect(0, 0, 4, 4); \
+                 ctx.drawImage(document.getElementById('apng'), 0, 0); \
+                 var p = ctx.getImageData(0, 0, 1, 1).data; \
+                 [g[0],g[1],g[2],g[3],p[0],p[1],p[2],p[3]].join(',');",
+            )
+            .unwrap();
+        assert!(
+            res.strict_eq(&ferrum_js::JsVal::str("255,0,0,255,0,0,255,255")),
+            "expected GIF frame 0 (red) and APNG default IDAT (blue), got {res:?}"
+        );
     }
 }

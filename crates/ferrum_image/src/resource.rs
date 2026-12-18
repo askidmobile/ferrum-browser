@@ -81,6 +81,9 @@ struct AnimatedFrameLevel {
 #[derive(Debug)]
 struct AnimatedImage {
     frames: Vec<AnimatedFrameLevel>,
+    /// Optional distinct default image (e.g. APNG `IDAT` when no `fcTL` precedes `IDAT`).
+    /// When `None`, `frames[0]` is the default image.
+    default_image: Option<RgbaImage>,
     /// Total number of plays (`0` = infinite, `1` = play once, `N` = play `N` times).
     loop_count: u32,
     total_bytes: usize,
@@ -128,10 +131,26 @@ impl ImageResource {
         max_frames: usize,
         max_total_bytes: usize,
     ) -> Result<Self, String> {
+        Self::from_frames_with_default_and_limits(
+            frames,
+            None,
+            loop_count,
+            max_frames,
+            max_total_bytes,
+        )
+    }
+
+    pub(crate) fn from_frames_with_default_and_limits(
+        frames: Vec<AnimationFrame>,
+        default_image: Option<RgbaImage>,
+        loop_count: u32,
+        max_frames: usize,
+        max_total_bytes: usize,
+    ) -> Result<Self, String> {
         if frames.is_empty() {
             return Err(String::from("Animated image contains no frames"));
         }
-        if frames.len() == 1 {
+        if frames.len() == 1 && default_image.is_none() {
             let first = frames.into_iter().next().unwrap();
             return Ok(Self::from(first.image));
         }
@@ -149,6 +168,20 @@ impl ImageResource {
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| String::from("Animated image dimensions overflow"))?;
         let mut total_bytes = 0usize;
+        if let Some(ref def) = default_image {
+            if def.width != canvas_w || def.height != canvas_h || def.data.len() != expected_len {
+                return Err(String::from("Animated image default bitmap dimension mismatch"));
+            }
+            total_bytes = total_bytes
+                .checked_add(def.data.len())
+                .filter(|&n| n <= max_total_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "Animated image decoded bytes exceed limit {} bytes",
+                        max_total_bytes
+                    )
+                })?;
+        }
         for f in &frames {
             if f.image.width != canvas_w || f.image.height != canvas_h || f.image.data.len() != expected_len {
                 return Err(String::from("Animated image frame dimension mismatch"));
@@ -179,6 +212,7 @@ impl ImageResource {
             inner: ResourceInner::Animated {
                 data: Arc::new(AnimatedImage {
                     frames: levels,
+                    default_image,
                     loop_count,
                     total_bytes,
                 }),
@@ -201,7 +235,24 @@ impl ImageResource {
 
     #[inline]
     pub fn is_animated(&self) -> bool {
-        matches!(self.inner, ResourceInner::Animated { .. })
+        match &self.inner {
+            ResourceInner::Static(_) => false,
+            ResourceInner::Animated { data, .. } => data.frames.len() > 1,
+        }
+    }
+
+    /// Returns the default static bitmap for canvas image sources (`drawImage` / `createPattern`),
+    /// independent of the current animation playback cursor: the distinct default image when one
+    /// exists (e.g. APNG `IDAT` outside the animation sequence), otherwise the first frame.
+    #[inline]
+    pub fn default_image(&self) -> &RgbaImage {
+        match &self.inner {
+            ResourceInner::Static(level) => &level.image,
+            ResourceInner::Animated { data, .. } => data
+                .default_image
+                .as_ref()
+                .unwrap_or(&data.frames[0].level.image),
+        }
     }
 
     #[inline]

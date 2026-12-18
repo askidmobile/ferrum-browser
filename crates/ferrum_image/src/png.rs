@@ -452,13 +452,32 @@ fn composite_apng_frames(
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| String::from("APNG canvas byte size overflow"))?;
 
+    let default_image = if parsed.idat_fctl.is_none() && !parsed.idat.is_empty() {
+        match decode_png_scanlines(
+            parsed.idat.as_slice(),
+            parsed.width,
+            parsed.height,
+            parsed.bit_depth,
+            parsed.color_type,
+            parsed.interlace,
+            &parsed.palette,
+            &parsed.trns,
+        ) {
+            Ok(img) if img.data.len().saturating_add(canvas_bytes) <= max_total_bytes => Some(img),
+            Ok(_) => None,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        None
+    };
+
     let mut canvas = RgbaImage::try_new(parsed.width, parsed.height)?;
     let mut frames: Vec<AnimationFrame> = Vec::new();
     let prealloc = sources.len().min(max_frames).min(64);
     frames
         .try_reserve(prealloc)
         .map_err(|_| String::from("APNG frame list allocation failed"))?;
-    let mut total_bytes = 0usize;
+    let mut total_bytes = default_image.as_ref().map_or(0, |img| img.data.len());
 
     for &(fctl, compressed) in sources {
         if !frames.is_empty()
@@ -532,12 +551,18 @@ fn composite_apng_frames(
     if frames.is_empty() {
         return Ok(None);
     }
-    if frames.len() == 1 {
+    if frames.len() == 1 && default_image.is_none() {
         return Ok(Some(ImageResource::from(
             frames.into_iter().next().unwrap().image,
         )));
     }
-    let res = ImageResource::from_frames_with_limits(frames, num_plays, max_frames, max_total_bytes)?;
+    let res = ImageResource::from_frames_with_default_and_limits(
+        frames,
+        default_image,
+        num_plays,
+        max_frames,
+        max_total_bytes,
+    )?;
     Ok(Some(res))
 }
 
@@ -1090,13 +1115,18 @@ mod tests {
         let static_img = decode_png(&out).unwrap();
         assert_eq!(static_img.get_pixel(0, 0), [255, 0, 0, 255]);
 
-        // APNG resource decoder skips IDAT and produces [Green, Blue].
-        let res = decode_png_resource(&out).unwrap();
+        // APNG resource decoder skips IDAT in playback ([Green, Blue]) while retaining
+        // IDAT (Red) as `default_image()` for HTML canvas `drawImage` / `createPattern`.
+        let mut res = decode_png_resource(&out).unwrap();
         assert!(res.is_animated());
         assert_eq!(res.frame_count(), 2);
         assert_eq!(res.loop_count(), 0);
         assert_eq!(res.frame_image(0).unwrap().get_pixel(0, 0), [0, 255, 0, 255]);
         assert_eq!(res.frame_image(1).unwrap().get_pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(res.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
+        assert!(res.set_frame_index(1));
+        assert_eq!(res.get_pixel(0, 0), [0, 0, 255, 255]);
+        assert_eq!(res.default_image().get_pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(res.frame_delay_ms(0), Some(100));
         assert_eq!(res.frame_delay_ms(1), Some(200));
     }
