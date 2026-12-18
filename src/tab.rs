@@ -3927,15 +3927,35 @@ impl Tab {
         mods: Modifiers,
         dispatch_wheel: bool,
     ) -> bool {
-        if dispatch_wheel {
-            let hit = self.hit_test(vp_rect, screen_x, screen_y);
+        let (mut dx, mut dy) = (dx, dy);
+        let needs_wheel_dispatch = dispatch_wheel
+            && self
+                .js
+                .as_mut()
+                .is_some_and(JsRuntime::has_wheel_listener);
+        let precomputed_targets = if needs_wheel_dispatch {
+            let (hit, targets) = if let (Some(js), Some(layout)) = (&self.js, &self.layout) {
+                let (hit, targets) = layout.wheel_hit_and_targets(
+                    &js.doc,
+                    &self.styles,
+                    Some(&self.svg_sprites),
+                    vp_rect,
+                    (screen_x, screen_y),
+                    (self.scroll_x, self.scroll_y),
+                    self.zoom,
+                    &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y },
+                    (dx, dy),
+                );
+                (hit, Some(targets))
+            } else {
+                (None, None)
+            };
             if let Some(js) = &mut self.js {
                 let zoom = self.zoom.max(0.1);
                 let client_x = (screen_x - vp_rect.x) / zoom;
                 let client_y = (screen_y - vp_rect.y) / zoom;
                 let target = hit
-                    .as_ref()
-                    .map(|h| h.node)
+                    .map(|(node, _, _)| node)
                     .or_else(|| js.doc.body())
                     .or_else(|| js.doc.document_element());
                 let cancelled = dispatch_dom_event(
@@ -3945,8 +3965,8 @@ impl Tab {
                         event_type: String::from("wheel"),
                         client_x,
                         client_y,
-                        offset_x: hit.as_ref().map(|h| h.offset_x).unwrap_or(client_x),
-                        offset_y: hit.as_ref().map(|h| h.offset_y).unwrap_or(client_y),
+                        offset_x: hit.map(|(_, ox, _)| ox).unwrap_or(client_x),
+                        offset_y: hit.map(|(_, _, oy)| oy).unwrap_or(client_y),
                         buttons: self.mouse_buttons_mask,
                         ctrl_key: mods.ctrl,
                         shift_key: mods.shift,
@@ -3964,13 +3984,21 @@ impl Tab {
                     return true;
                 }
             }
-        }
-        let (mut dx, mut dy) = (dx, dy);
+            targets
+        } else {
+            None
+        };
         if let Some(layout) = &self.layout {
-            let targets = layout.wheel_targets(
-                vp_rect, (screen_x, screen_y), (self.scroll_x, self.scroll_y), self.zoom,
-                &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y }, (dx, dy),
-            );
+            let targets = precomputed_targets.unwrap_or_else(|| {
+                layout.wheel_targets(
+                    vp_rect,
+                    (screen_x, screen_y),
+                    (self.scroll_x, self.scroll_y),
+                    self.zoom,
+                    &ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y },
+                    (dx, dy),
+                )
+            });
             let mut changed = [None, None];
             for (axis, target) in targets.into_iter().enumerate() {
                 let Some((id, next)) = target else { continue };
