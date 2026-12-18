@@ -350,6 +350,10 @@ pub struct Tab {
     navigation_started: std::time::Instant,
     navigation_network: Option<(ferrum_net::NetworkTiming, u16)>,
     pub pending_requests: usize,
+    /// Standalone `<link rel="preload">` requests in flight. Tracked separately
+    /// from `pending_requests` so speculative preloads do not delay `window.onload`
+    /// or `document.readyState === "complete"` (HTML spec).
+    pending_preload_requests: usize,
     pub net_logs: Vec<NetLogEntry>,
 
     pub external_stylesheets: Vec<(usize, Rc<Stylesheet>)>,
@@ -366,7 +370,7 @@ pub struct Tab {
     fetched_css_urls: HashSet<(NodeId,String)>,
     fetched_img_urls: HashSet<String>,
     preloaded_resources: HashMap<PreloadKey, PreloadedResource>,
-    in_flight_preloads: HashMap<PreloadKey, Vec<NodeId>>,
+    in_flight_preloads: HashMap<PreloadKey, Vec<(NodeId, HttpRequest)>>,
     preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
     preload_links: HashMap<NodeId, PreloadKey>,
     pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
@@ -501,6 +505,7 @@ impl Tab {
             navigation_started: std::time::Instant::now(),
             navigation_network: None,
             pending_requests: 0,
+            pending_preload_requests: 0,
             net_logs: Vec::new(),
             external_stylesheets: Vec::new(),
             stylesheets: Vec::new(),
@@ -726,7 +731,7 @@ impl Tab {
 
     pub fn is_loading(&self) -> bool {
         self.pending_requests > 0
-            || !self.pending_link_events.is_empty()
+            || self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
                 rt.frames.waiting > 0
@@ -741,6 +746,8 @@ impl Tab {
 
     pub(super) fn has_fast_active_work(&self) -> bool {
         self.is_loading()
+            || self.pending_preload_requests > 0
+            || !self.pending_link_events.is_empty()
             || self.deferred_tick_work
             || (self.page_visible
                 && (self.pointer.has_pending_retest() || self.wheel_retest_after.is_some()))
@@ -846,11 +853,13 @@ impl Tab {
         if let Some(w) = &mut self.worker {
             w.stop();
             self.pending_requests = 0;
+            self.pending_preload_requests = 0;
             self.needs_repaint = true;
             return;
         }
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
@@ -1033,6 +1042,7 @@ impl Tab {
         self.nav_generation = self.nav_generation.wrapping_add(1);
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
         self.pending_requests = 0;
+        self.pending_preload_requests = 0;
         self.active_downloads = 0;
         self.loading = Arc::new(());
         self.queue.clear();
@@ -1225,7 +1235,11 @@ impl Tab {
         stylesheet: Option<Stylesheet>,
         parsed_script: Option<Result<ferrum_js::PreParsedScript, String>>,
     ) {
-        self.pending_requests += 1;
+        if matches!(kind, NetResourceKind::Preload { .. }) {
+            self.pending_preload_requests += 1;
+        } else {
+            self.pending_requests += 1;
+        }
         let _ = self.tx.send(NetWorkerMsg {
             generation: self.fetch_generation,
             kind,
@@ -1269,8 +1283,10 @@ impl Tab {
             return;
         }
         if let Some(waiters) = self.in_flight_preloads.get_mut(&key) {
-            if !waiters.contains(&nid) {
-                waiters.push(nid);
+            if let Some(existing) = waiters.iter_mut().find(|(id, _)| *id == nid) {
+                existing.1 = req;
+            } else {
+                waiters.push((nid, req));
             }
             return;
         }
@@ -1278,7 +1294,8 @@ impl Tab {
             return;
         }
         let integrity = req.integrity.clone();
-        self.in_flight_preloads.insert(key.clone(), vec![nid]);
+        self.in_flight_preloads
+            .insert(key.clone(), vec![(nid, req.clone())]);
         self.spawn_net_task(req, NetResourceKind::Preload { key, integrity });
     }
 
@@ -1535,7 +1552,11 @@ impl Tab {
             Ok(()) => return,
             Err(pair) => pair,
         };
-        self.pending_requests += 1;
+        if matches!(kind, NetResourceKind::Preload { .. }) {
+            self.pending_preload_requests += 1;
+        } else {
+            self.pending_requests += 1;
+        }
         // Dynamic scripts and stylesheets should not get stuck behind a
         // document full of images. Execution order is tracked separately.
         if matches!(
@@ -2453,7 +2474,11 @@ impl Tab {
             if msg.generation != self.fetch_generation {
                 continue;
             }
-            self.pending_requests = self.pending_requests.saturating_sub(1);
+            if matches!(msg.kind, NetResourceKind::Preload { .. }) {
+                self.pending_preload_requests = self.pending_preload_requests.saturating_sub(1);
+            } else {
+                self.pending_requests = self.pending_requests.saturating_sub(1);
+            }
             if !msg.from_preload {
                 self.active_downloads = self.active_downloads.saturating_sub(1);
             }
@@ -2724,10 +2749,11 @@ impl Tab {
                     }
                 }
                 (NetResourceKind::Preload { key, integrity }, res) => {
-                    let (ok, failed_res) = match res {
+                    let (ok, resp_body, failed_res) = match res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);
                             let ok = (200..300).contains(&resp.status);
+                            let resp_body = ok.then(|| resp.body.clone());
                             let failed_res = (!ok).then(|| Ok(resp.clone()));
                             if ok || integrity.is_empty() {
                                 self.preloaded_resources.insert(
@@ -2742,7 +2768,7 @@ impl Tab {
                                     },
                                 );
                             }
-                            (ok, failed_res)
+                            (ok, resp_body, failed_res)
                         }
                         Err(err) => {
                             self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
@@ -2761,14 +2787,14 @@ impl Tab {
                                     },
                                 );
                             }
-                            (false, Some(Err(err)))
+                            (false, None, Some(Err(err)))
                         }
                     };
                     let waiters = self.in_flight_preloads.remove(&key).unwrap_or_default();
                     let consumers = self.preload_consumers.remove(&key).unwrap_or_default();
+                    let mut retry_waiters: Vec<(NodeId, HttpRequest)> = Vec::new();
                     if self.js_enabled && let Some(js) = &mut self.js {
-                        let ev = if ok { "load" } else { "error" };
-                        for lnid in waiters {
+                        for (lnid, waiter_req) in waiters {
                             if ferrum_js::Interrupt::requested() {
                                 break;
                             }
@@ -2777,6 +2803,18 @@ impl Tab {
                             if self.preload_links.get(&lnid) != Some(&key) {
                                 continue;
                             }
+                            if !ok && waiter_req.integrity != integrity {
+                                // This waiter had different integrity metadata than the failed preload;
+                                // retry it independently rather than propagating an inapplicable SRI error.
+                                retry_waiters.push((lnid, waiter_req));
+                                continue;
+                            }
+                            let waiter_ok = ok
+                                && (waiter_req.integrity.is_empty()
+                                    || resp_body.as_deref().is_some_and(|b| {
+                                        ferrum_net::verify_integrity(&waiter_req.integrity, b)
+                                    }));
+                            let ev = if waiter_ok { "load" } else { "error" };
                             let _ = dispatch_dom_event(
                                 js,
                                 Some(lnid),
@@ -2792,6 +2830,10 @@ impl Tab {
                                 self.needs_repaint = true;
                             }
                         }
+                    }
+                    for (lnid, waiter_req) in retry_waiters {
+                        let url = waiter_req.url.clone();
+                        self.start_preload(lnid, url, key.as_kind, waiter_req);
                     }
                     for (req, consumer_kind) in consumers {
                         self.pending_requests = self.pending_requests.saturating_sub(1);
@@ -4422,7 +4464,8 @@ impl Tab {
         }
 
         if self.dom_load_events_fired && !self.window_load_fired
-            && self.pending_requests == 0 && self.pending_link_events.is_empty()
+            && self.pending_requests == 0
+            && !self.pending_link_events.iter().any(|(_, _, k)| k.is_none())
             && js.pending_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0

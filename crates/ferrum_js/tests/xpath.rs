@@ -474,6 +474,14 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         if (xdoc.evaluate('count(/ex:root/ex:item/@a:*)', xdoc, attrRes, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
             throw new Error('same prefix wildcard with different URI must not match');
 
+        // 5. XML document with XHTML-namespace elements must NOT use HTML unprefixed matching
+        const xhtmlDoc = document.implementation.createDocument('http://www.w3.org/1999/xhtml', 'html', null);
+        if (xhtmlDoc.evaluate('count(/html)', xhtmlDoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('XML doc with XHTML element must not match unprefixed /html');
+        const xhtmlRes = (p) => p === 'x' ? 'http://www.w3.org/1999/xhtml' : null;
+        if (xhtmlDoc.evaluate('count(/x:html)', xhtmlDoc, xhtmlRes, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
+            throw new Error('XML doc with XHTML element must match prefixed /x:html');
+
         'ok';
         "#,
     );

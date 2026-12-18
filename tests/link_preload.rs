@@ -616,3 +616,70 @@ fn preload_bad_integrity_does_not_break_valid_consumer_and_superseded_href_suppr
     let events = page.eval("window.__events.slice().sort().join('|')");
     assert_eq!(events, "pre:error|swap:/fast-b.css");
 }
+
+#[test]
+fn preload_preserves_per_waiter_integrity_and_does_not_delay_window_load() {
+    let payload = "window.__script_ran = true;";
+    let exact_sri = "sha256-oh+uRtjnMrV6YGvDSeKLRk5qYnhDOCtwZztwFzuNbjs=";
+    let bad_sri = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &format!(
+                r#"<!doctype html><html><head>
+                <script>
+                window.__log = [];
+                window.addEventListener('load', () => window.__log.push('win:load:' + document.readyState));
+                </script>
+                <!-- Pair 1: good first, bad second -> good gets load, bad gets error -->
+                <link rel="preload" as="style" href="/pair1.css" integrity="{exact_sri}"
+                    onload="window.__log.push('p1-good:load')" onerror="window.__log.push('p1-good:error')">
+                <link rel="preload" as="style" href="/pair1.css" integrity="{bad_sri}"
+                    onload="window.__log.push('p1-bad:load')" onerror="window.__log.push('p1-bad:error')">
+                <!-- Pair 2: bad first, good second -> bad gets error, good retries & gets load -->
+                <link rel="preload" as="style" href="/pair2.css" integrity="{bad_sri}"
+                    onload="window.__log.push('p2-bad:load')" onerror="window.__log.push('p2-bad:error')">
+                <link rel="preload" as="style" href="/pair2.css" integrity="{exact_sri}"
+                    onload="window.__log.push('p2-good:load')" onerror="window.__log.push('p2-good:error')">
+                <!-- Slow standalone preload must NOT delay window.onload -->
+                <link rel="preload" as="style" href="/very-slow.css"
+                    onload="window.__log.push('slow:load')">
+                </head><body>ok</body></html>"#
+            ),
+        ),
+        "/pair1.css" | "/pair2.css" => {
+            std::thread::sleep(Duration::from_millis(60));
+            http_response(
+                "200 OK",
+                "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+                payload,
+            )
+        }
+        "/very-slow.css" => {
+            std::thread::sleep(Duration::from_millis(350));
+            http_response(
+                "200 OK",
+                "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+                "body {}",
+            )
+        }
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    page.wait_until("String(window.__log.length)", "6", Duration::from_secs(5));
+    let ordered = page.eval("window.__log.join('|')");
+    let win_idx = ordered.find("win:load:complete").expect("window.onload must fire");
+    let slow_idx = ordered.find("slow:load").expect("slow preload must fire load");
+    assert!(
+        win_idx < slow_idx,
+        "standalone slow preload must not delay window.onload: {ordered}"
+    );
+    let sorted = page.eval("window.__log.slice().sort().join('|')");
+    assert_eq!(
+        sorted,
+        "p1-bad:error|p1-good:load|p2-bad:error|p2-good:load|slow:load|win:load:complete"
+    );
+}

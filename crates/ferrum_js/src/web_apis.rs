@@ -1478,8 +1478,16 @@ fn install_modern_web_platform_apis(rt: &mut JsRuntime) {
         rt.set_native_method(o, "parseFromString", |rt, _, args| {
             let value=args.first().ok_or_else(||rt.throw_str("TypeError: expected markup"))?;
             let src=crate::trusted::html(rt,value,"DOMParser parseFromString")?;
+            let mime = args
+                .get(1)
+                .map(|v| rt.val_to_string(v))
+                .unwrap_or_else(|| String::from("text/html"));
             let sub_doc = ferrum_html::parser::parse_inert_subdocument(&mut rt.doc, &src);
-            Ok(wrap_sub_document(rt, sub_doc))
+            let wrapped = wrap_sub_document(rt, sub_doc);
+            if let JsVal::Object(oid) = wrapped {
+                rt.set_prop_raw(oid, "contentType", JsVal::str(mime));
+            }
+            Ok(wrapped)
         });
         Ok(JsVal::Object(o))
     });
@@ -2896,12 +2904,25 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
             rt.doc.nodes[root_el.0].owner_doc = sub_doc;
             rt.doc.append_child(sub_doc, root_el);
         }
-        Ok(wrap_sub_document(rt, sub_doc))
+        let wrapped = wrap_sub_document(rt, sub_doc);
+        if let JsVal::Object(oid) = wrapped {
+            let content_type = match ns_opt.as_deref() {
+                Some("http://www.w3.org/1999/xhtml") => "application/xhtml+xml",
+                Some("http://www.w3.org/2000/svg") => "image/svg+xml",
+                _ => "application/xml",
+            };
+            rt.set_prop_raw(oid, "contentType", JsVal::str(content_type));
+        }
+        Ok(wrapped)
     });
     rt.set_native_method(impl_obj, "createHTMLDocument", |rt, _, args| {
         let title = args.first().map(|v| rt.val_to_string(v)).unwrap_or_default();
         let sub_doc = create_blank_html_subdoc(rt, &title);
-        Ok(wrap_sub_document(rt, sub_doc))
+        let wrapped = wrap_sub_document(rt, sub_doc);
+        if let JsVal::Object(oid) = wrapped {
+            rt.set_prop_raw(oid, "contentType", JsVal::str("text/html"));
+        }
+        Ok(wrapped)
     });
     rt.set_prop_raw(doc_obj, "implementation", JsVal::Object(impl_obj));
 

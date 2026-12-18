@@ -105,7 +105,7 @@ fn wrap_xpath_node(rt: &mut JsRuntime, node: &XPathNode) -> JsVal {
             let val = rt.doc.get_attribute(*owner, name).unwrap_or_default();
             let o = rt.alloc_obj(
                 Some(rt.dom_interfaces["Attr"]),
-                ObjectKind::Attribute(Some(*owner), name.clone(), val),
+                ObjectKind::Attribute(Box::new((Some(*owner), name.clone(), val))),
             );
             rt.attributes.insert((*owner, name.clone()), o);
             JsVal::Object(o)
@@ -118,9 +118,10 @@ fn unwrap_context_node(rt: &mut JsRuntime, val: &JsVal) -> Result<XPathNode, JsV
         return Ok(XPathNode::Dom(nid));
     }
     if let JsVal::Object(oid) = val
-        && let ObjectKind::Attribute(Some(owner), name, _) = &rt.heap[oid.0].kind
+        && let ObjectKind::Attribute(attr_data) = &rt.heap[oid.0].kind
+        && let Some(owner) = attr_data.0
     {
-        return Ok(XPathNode::Attr(*owner, name.clone()));
+        return Ok(XPathNode::Attr(owner, attr_data.1.clone()));
     }
     Err(rt.throw_str("TypeError: contextNode is not a Node"))
 }
@@ -271,6 +272,28 @@ fn result_doc_gen(rt: &JsRuntime, oid: ObjId) -> u64 {
     }
 }
 
+fn context_is_html_document(rt: &JsRuntime, context_node: &XPathNode) -> bool {
+    let nid = match *context_node {
+        XPathNode::Dom(id) | XPathNode::Attr(id, _) => id,
+    };
+    let doc_id = if matches!(rt.doc.nodes.get(nid.0).map(|n| &n.kind), Some(NodeKind::Document)) {
+        nid
+    } else {
+        rt.doc
+            .nodes
+            .get(nid.0)
+            .map(|n| n.owner_doc)
+            .unwrap_or_else(|| rt.doc.root())
+    };
+    let wrapper = rt.dom_wrappers.get(&doc_id).copied();
+    if let Some(oid) = wrapper
+        && let Some(JsVal::Str(ct)) = rt.heap[oid.0].props.get("contentType").map(|s| &s.value)
+    {
+        return ct.eq_ignore_ascii_case("text/html");
+    }
+    doc_id == rt.doc.root()
+}
+
 fn eval_compiled(
     rt: &mut JsRuntime,
     expr: &ast::Expr,
@@ -280,9 +303,10 @@ fn eval_compiled(
     result_arg: Option<&JsVal>,
 ) -> Result<JsVal, JsVal> {
     let context_node = unwrap_context_node(rt, context_val)?;
+    let is_html_doc = context_is_html_document(rt, &context_node);
     // Evaluate in a sub-scope so the immutable borrow of `rt.doc` ends before allocating JS objects.
     let eval_res: Result<(XPathValue, f64, String, bool), XPathError> = (|| {
-        let mut ctx = EvalContext::new(&rt.doc, &context_node, namespaces);
+        let mut ctx = EvalContext::new(&rt.doc, &context_node, namespaces, is_html_doc);
         let val = ctx.evaluate(expr, context_node)?;
         let n = ctx.to_number(&val);
         let s = ctx.to_string(&val);

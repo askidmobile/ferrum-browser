@@ -17,6 +17,7 @@ pub(crate) struct EvalContext<'a> {
     doc: &'a Document,
     root: NodeId,
     namespaces: &'a HashMap<String, String>,
+    is_html_doc: bool,
     preorder: Option<HashMap<NodeId, usize>>,
     depth: usize,
     steps: usize,
@@ -34,12 +35,14 @@ impl<'a> EvalContext<'a> {
         doc: &'a Document,
         context_node: &XPathNode,
         namespaces: &'a HashMap<String, String>,
+        is_html_doc: bool,
     ) -> Self {
         let root = tree_root(doc, context_node);
         Self {
             doc,
             root,
             namespaces,
+            is_html_doc,
             preorder: None,
             depth: 0,
             steps: 0,
@@ -610,10 +613,11 @@ impl<'a> EvalContext<'a> {
                         }
                     } else if attr_name.contains(':') {
                         Ok(false)
-                    } else if self
-                        .doc
-                        .as_element(*owner)
-                        .is_some_and(|e| e.namespace_uri.as_deref() == Some(HTML_NS))
+                    } else if self.is_html_doc
+                        && self
+                            .doc
+                            .as_element(*owner)
+                            .is_some_and(|e| e.namespace_uri.as_deref() == Some(HTML_NS))
                     {
                         Ok(attr_name.eq_ignore_ascii_case(local))
                     } else {
@@ -628,7 +632,7 @@ impl<'a> EvalContext<'a> {
                     if let Some(p) = prefix.as_deref() {
                         let uri = self.resolve_prefix(p)?;
                         Ok(el.namespace_uri.as_deref() == Some(uri) && el.local_name() == local)
-                    } else if el.namespace_uri.as_deref() == Some(HTML_NS) {
+                    } else if self.is_html_doc && el.namespace_uri.as_deref() == Some(HTML_NS) {
                         // Per DOM spec for HTML documents: unprefixed name tests match
                         // HTML-namespace elements ASCII case-insensitively.
                         Ok(el.local_name().eq_ignore_ascii_case(local))
