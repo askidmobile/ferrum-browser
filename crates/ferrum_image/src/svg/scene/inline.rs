@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 /// Document-local inert sprite documents. The network layer is responsible
 /// for same-origin checks, redirects, CSP, and response MIME validation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SvgSprites {
     aliases: HashMap<String, Rc<str>>,
     requested: HashSet<Rc<str>>,

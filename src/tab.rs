@@ -238,7 +238,7 @@ pub struct Tab {
     next_dynamic_style_order: usize,
     font_set: fonts::FontSet,
     pub svg_cache: HashMap<(NodeId, u32, u32), RgbaImage>,
-    svg_sprites: ferrum_image::svg::SvgSprites,
+    svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub layout: Option<Rc<LayoutTree>>,
     pub js: Option<JsRuntime>,
     session_storage: ferrum_js::StorageNamespace,
@@ -1443,7 +1443,7 @@ impl Tab {
                 "use" if el.namespace == ferrum_html::Namespace::Svg => {
                     if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
                         && let Some(req) = images::sprite_request(
-                            &mut self.svg_sprites, el, &resolve_base, &final_url, csp.as_ref(),
+                            Rc::make_mut(&mut self.svg_sprites), el, &resolve_base, &final_url, csp.as_ref(),
                         )
                     {
                         sprite_requests.push(req);
@@ -1698,6 +1698,7 @@ impl Tab {
             .or(fallback_title)
             .unwrap_or_else(|| final_url.to_string());
 
+        rt.view.svg_sprites = Rc::clone(&self.svg_sprites);
         self.js = Some(rt);
 
         // Concurrent subresource fetches (respecting SameSite cookie policy via `subresource_get`)
@@ -2125,10 +2126,20 @@ impl Tab {
                             && resp.content_type().is_some_and(|v| {
                                 v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/svg+xml")
                             })
-                            && self.svg_sprites.insert(&msg.req_url, &resp.body)
                         {
-                            self.svg_cache.clear();
-                            self.needs_repaint = true;
+                            if let Some(js) = &mut self.js {
+                                js.view.svg_sprites = Rc::default();
+                            }
+                            let inserted =
+                                Rc::make_mut(&mut self.svg_sprites).insert(&msg.req_url, &resp.body);
+                            if let Some(js) = &mut self.js {
+                                js.view.svg_sprites = Rc::clone(&self.svg_sprites);
+                            }
+                            if inserted {
+                                self.svg_cache.clear();
+                                self.pointer.request_retest();
+                                self.needs_repaint = true;
+                            }
                         }
                     }
                     Err(err) => self.record_failed_net_log(&msg.req_method, &msg.req_url, &err),
@@ -3337,12 +3348,15 @@ impl Tab {
                     }
                 }
                 "use" if el.namespace == ferrum_html::Namespace::Svg => {
-                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque)
-                        && let Some(req) = images::sprite_request(
-                            &mut self.svg_sprites, el, &self.resolve_base_url, &self.url, js.csp.as_ref(),
-                        )
-                    {
-                        pending_sprites.push(req);
+                    if self.frames.context.as_ref().is_none_or(|ctx| !ctx.opaque) {
+                        js.view.svg_sprites = Rc::default();
+                        let req = images::sprite_request(
+                            Rc::make_mut(&mut self.svg_sprites), el, &self.resolve_base_url, &self.url, js.csp.as_ref(),
+                        );
+                        js.view.svg_sprites = Rc::clone(&self.svg_sprites);
+                        if let Some(req) = req {
+                            pending_sprites.push(req);
+                        }
                     }
                 }
                 "image" if el.namespace == ferrum_html::Namespace::Svg => {
@@ -3451,6 +3465,7 @@ impl Tab {
         ));
         js.acknowledge_animation();
         view::publish(js, &tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        js.view.svg_sprites = Rc::clone(&self.svg_sprites);
         js.view.layout = Some(Rc::clone(&tree));
         self.layout = Some(tree);
         self.has_fixed_bg = self.styles.values().any(|s| {

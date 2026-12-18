@@ -1,5 +1,6 @@
 //! Integration tests for interactive controls, pointer capture, `:active` & click LCA,
 //! SVG child hit-testing, and `<select>` dropdown popup menus.
+mod common;
 use ferrum_browser::app::BrowserApp;
 use ferrum_platform::{Key, Modifiers, MouseButton, PlatformWindow, WindowConfig, WindowEvent};
 use std::time::{Duration, Instant};
@@ -1086,4 +1087,56 @@ fn select_popup_drag_release_clears_pointer_capture_and_captured_button_does_not
     p.mouse_up(mute_x, mute_y);
     assert_eq!(p.eval("String(document.getElementById('vid').muted)"), "false");
     assert_eq!(p.eval("log.join('|')"), "sel-lost|btn-click");
+}
+
+#[test]
+fn cssom_elements_from_point_resolves_external_svg_sprite_use() {
+    let (base, server_handle) = common::server(3, |req| {
+        if req.starts_with("GET /sprite.svg ") {
+            common::response(
+                "200 OK",
+                "Content-Type: image/svg+xml\r\n",
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><symbol id="icon" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#2563eb"/></symbol></svg>"##,
+            )
+        } else if req.starts_with("GET /favicon.ico ") {
+            common::response("404 Not Found", "", "")
+        } else {
+            assert!(req.starts_with("GET / "), "unexpected request: {req}");
+            common::response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                r##"<!doctype html><body style="margin:0">
+                <svg id="s" viewBox="0 0 100 100" style="position:absolute;left:0;top:0;width:100px;height:100px">
+                    <rect id="bg" x="0" y="0" width="100" height="100" fill="#f8fafc"/>
+                    <use id="u" href="sprite.svg#icon" x="20" y="20" width="40" height="40"/>
+                </svg>
+                </body>"##,
+            )
+        }
+    });
+    let url = format!("{base}/");
+    let window = PlatformWindow::new_headless(WindowConfig {
+        width: 400,
+        height: 300,
+        ..Default::default()
+    });
+    let app = BrowserApp::new_isolated(400, 300, Some(&url));
+    let mut p = Page { app, window };
+    p.load();
+    // Wait briefly for the async same-origin SVG sprite to arrive and register.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+        if p.eval("document.elementFromPoint(40, 40).id") == "u" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(p.eval("document.elementFromPoint(40, 40).id"), "u");
+    assert_eq!(
+        p.eval("document.elementsFromPoint(40, 40).map(e => e.id || e.tagName).join(',')"),
+        "u,bg,s,HTML"
+    );
+    server_handle.join().unwrap();
 }

@@ -353,88 +353,102 @@ impl Scene {
     }
 
     fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
-        let key = (std::ptr::from_ref(self), clip_id);
-        let clip_el = &self.nodes[clip_id];
+        self.hit_clip_node(clip_id, base, px, py, b)
+    }
+
+    fn hit_clip_node(&self, id: usize, parent: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
+        let key = (std::ptr::from_ref(self), id);
+        let e = &self.nodes[id];
         if b.commands == 0
-            || is_display_none(clip_el)
+            || is_display_none(e)
+            || e.css.hidden
             || b.active.len() >= 48
             || b.active.contains(&key)
         {
             return false;
         }
         b.commands -= 1;
-        let clip_state = apply_style_attrs(base, &clip_el.attrs, &clip_el.css);
-        if clip_state.transform.m.iter().any(|x| !x.is_finite()) {
+        let mut state = apply_style_attrs(parent, &e.attrs, &e.css);
+        if !state.visible
+            || state.opacity <= 0.0
+            || state.transform.m.iter().any(|x| !x.is_finite())
+        {
             return false;
         }
-        b.active.push(key);
-        let mut matched = false;
-        if self.check_element_clip(clip_el, &clip_state, px, py, b) {
-            for child in self.children(clip_id) {
-                if b.commands == 0 {
-                    break;
-                }
-                let ce = &self.nodes[child];
-                if is_display_none(ce) {
-                    continue;
-                }
-                let st = apply_style_attrs(&clip_state, &ce.attrs, &ce.css);
-                if st.transform.m.iter().any(|x| !x.is_finite()) {
-                    continue;
-                }
-                if !self.check_element_clip(ce, &st, px, py, b) {
-                    continue;
-                }
-                if matches!(
-                    ce.name.as_str(),
-                    "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path"
-                ) {
-                    if let Some(inv) = st.transform.inverse() {
-                        let (ux, uy) = inv.apply(px, py);
-                        if hit_shape_local(ce, &st, ux, uy, true, false, true) {
-                            matched = true;
-                            break;
-                        }
-                    }
-                } else if ce.name == "text" {
-                    if self.hit_test_text(child, &st, px, py, b, true, None).is_some() {
-                        matched = true;
-                        break;
-                    }
-                } else if ce.name == "use" {
-                    let target = ce
-                        .href()
-                        .and_then(|h| self.ids.get(h).map(|&idx| (self, idx)))
-                        .or_else(|| self.external.get(&child).map(|(s, idx)| (s.as_ref(), *idx)));
-                    if let Some((scene, next)) = target {
-                        let (w, h) = st.viewport;
-                        let mut ubase = st.clone();
-                        ubase.transform = ubase
-                            .transform
-                            .translated(ce.length("x", w, 0.0), ce.length("y", h, 0.0));
-                        let te = &scene.nodes[next];
-                        let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
-                        if tst.transform.m.iter().all(|x| x.is_finite())
-                            && scene.check_element_clip(te, &tst, px, py, b)
-                        {
-                            if te.name == "text" {
-                                if scene.hit_test_text(next, &tst, px, py, b, true, None).is_some()
-                                {
-                                    matched = true;
-                                    break;
-                                }
-                            } else if let Some(inv) = tst.transform.inverse() {
-                                let (ux, uy) = inv.apply(px, py);
-                                if hit_shape_local(te, &tst, ux, uy, true, false, true) {
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
+        let (w, h) = state.viewport;
+        if e.name == "svg" && id != 0 {
+            state.transform = state
+                .transform
+                .translated(e.length("x", w, 0.0), e.length("y", h, 0.0));
+            let (nw, nh) = (e.length("width", w, w), e.length("height", h, h));
+            if nw <= 0.0 || nh <= 0.0 {
+                return false;
+            }
+            if nested_svg_clips_viewport(e)
+                && let Some(inv) = state.transform.inverse()
+            {
+                let (lx, ly) = inv.apply(px, py);
+                if lx < 0.0 || lx > nw || ly < 0.0 || ly > nh {
+                    return false;
                 }
             }
+            let vb = geometry::view_box(e).unwrap_or([0.0, 0.0, nw, nh]);
+            state.transform = state.transform.then(geometry::viewport(e, vb, nw, nh));
+            state.viewport = (vb[2], vb[3]);
         }
+        b.active.push(key);
+        let matched = if !self.check_element_clip(e, &state, px, py, b) {
+            false
+        } else {
+            match e.name.as_str() {
+                "#text" | "defs" | "title" | "desc" | "metadata" | "pattern" | "filter"
+                | "style" | "script" | "lineargradient" | "radialgradient" | "mask" | "symbol"
+                | "image" | "foreignobject" | "line" => false,
+                "use" => {
+                    let target = e
+                        .href()
+                        .and_then(|h| self.ids.get(h).map(|&idx| (self, idx)))
+                        .or_else(|| self.external.get(&id).map(|(s, idx)| (s.as_ref(), *idx)));
+                    if let Some((scene, next)) = target {
+                        let target_el = &scene.nodes[next];
+                        let (uw, uh) = state.viewport;
+                        let mut ubase = state.clone();
+                        ubase.transform = ubase
+                            .transform
+                            .translated(e.length("x", uw, 0.0), e.length("y", uh, 0.0));
+                        let mut valid = true;
+                        if (target_el.name == "symbol" || (target_el.name == "svg" && next == 0))
+                            && let Some(vb) = geometry::view_box(target_el)
+                        {
+                            let (width, height) =
+                                (e.length("width", uw, uw), e.length("height", uh, uh));
+                            if width <= 0.0 || height <= 0.0 {
+                                valid = false;
+                            } else {
+                                ubase.transform = ubase
+                                    .transform
+                                    .then(geometry::viewport(target_el, vb, width, height));
+                                ubase.viewport = (vb[2], vb[3]);
+                            }
+                        }
+                        valid && scene.hit_clip_node(next, &ubase, px, py, b)
+                    } else {
+                        false
+                    }
+                }
+                "text" => self.hit_test_text(id, &state, px, py, b, true, None).is_some(),
+                "path" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => state
+                    .transform
+                    .inverse()
+                    .is_some_and(|inv| {
+                        let (ux, uy) = inv.apply(px, py);
+                        hit_shape_local(e, &state, ux, uy, true, false, true)
+                    }),
+                _ => self
+                    .children(id)
+                    .any(|child| b.commands > 0 && self.hit_clip_node(child, &state, px, py, b)),
+            }
+        };
         b.active.pop();
         matched
     }
@@ -866,5 +880,54 @@ mod tests {
             svg.hit_test(root, 100.0, 100.0, 75.0, 50.0),
             doc.get_element_by_id("under")
         );
+    }
+
+    #[test]
+    fn hit_tests_clip_path_respects_hidden_child_visibility() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100">
+                <defs>
+                    <rect id="hid-ref" x="0" y="0" width="100" height="100" visibility="hidden"/>
+                    <rect id="vis-ref" x="60" y="0" width="40" height="100"/>
+                    <clipPath id="hid-clip">
+                        <rect x="0" y="0" width="100" height="100" visibility="hidden"/>
+                    </clipPath>
+                    <clipPath id="hid-use-clip">
+                        <use href="#hid-ref"/>
+                    </clipPath>
+                    <clipPath id="zero-op-clip">
+                        <rect x="0" y="0" width="100" height="100" opacity="0"/>
+                    </clipPath>
+                    <clipPath id="grouped-clip">
+                        <g transform="translate(10, 0)">
+                            <use href="#vis-ref"/>
+                        </g>
+                    </clipPath>
+                </defs>
+                <rect id="clipped-a" x="0" y="0" width="100" height="100" fill="#ef4444" clip-path="url(#hid-clip)"/>
+                <rect id="clipped-b" x="0" y="0" width="100" height="100" fill="#3b82f6" clip-path="url(#hid-use-clip)"/>
+                <rect id="clipped-c" x="0" y="0" width="100" height="100" fill="#10b981" clip-path="url(#zero-op-clip)"/>
+                <rect id="clipped-d" x="0" y="0" width="100" height="100" fill="#8b5cf6" clip-path="url(#grouped-clip)"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        assert_eq!(svg.hit_test(root, 100.0, 100.0, 50.0, 50.0), None);
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 80.0, 50.0),
+            doc.get_element_by_id("clipped-d")
+        );
+        let img = svg.image(root, 100, 100, [0, 0, 0, 255]).unwrap();
+        assert_eq!(img.data[((50 * 100 + 50) * 4 + 3) as usize], 0);
+        assert_eq!(img.data[((50 * 100 + 80) * 4 + 3) as usize], 255);
     }
 }

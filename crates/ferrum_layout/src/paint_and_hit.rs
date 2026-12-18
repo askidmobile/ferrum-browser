@@ -1573,6 +1573,7 @@ impl LayoutTree {
         &self,
         doc: &Document,
         styles: &HashMap<NodeId, ComputedStyle>,
+        svg_sprites: Option<&ferrum_image::svg::SvgSprites>,
         x: f32,
         y: f32,
         scroll: (f32, f32),
@@ -1591,7 +1592,7 @@ impl LayoutTree {
         }
         let placed = self.placements(scroll.0, scroll.1, Some(offsets));
         let mut seen = std::collections::HashSet::new();
-        let mut svg = InlineSvg::new(doc, styles);
+        let mut svg = InlineSvg::new(doc, styles).with_sprites(svg_sprites);
         visit_hits(self, &placed, x, y, Some((doc, &mut svg)), !first, |_, id, _| {
             if seen.insert(id) {
                 ids.push(id);
