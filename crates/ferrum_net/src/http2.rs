@@ -9,32 +9,69 @@ use crate::{
     http1::{Fields, Head},
     transport::Stream,
 };
+use ferrum_platform::{SocketWaiter, SocketWaker};
 use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 
-const MAX_POOLED: usize = 24;
+const MAX_POOLED: usize = 36;
+const MAX_CONNS_PER_ORIGIN: usize = 3;
+const LOW_STREAMS_THRESHOLD: usize = 16;
 const MAX_WAITING: usize = 64;
 const MAX_ACTIVE: usize = 32;
+pub(super) const PEER_STREAMS_UNKNOWN: usize = usize::MAX;
+pub(super) const PEER_STREAMS_UNLIMITED: usize = usize::MAX - 1;
 
 #[derive(Default, Clone)]
 pub struct Http2Pool {
-    sessions: Arc<Mutex<HashMap<String, Handle>>>,
+    sessions: Arc<Mutex<HashMap<String, Vec<Handle>>>>,
     connecting: Flights,
 }
 
 #[derive(Clone)]
 struct Handle {
     jobs: mpsc::SyncSender<Job>,
+    waker: SocketWaker,
     open: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+    peer_max_streams: Arc<AtomicUsize>,
     used: Instant,
     tls: Option<String>,
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct Lease {
+    handle: Handle,
+    _guard: InFlightGuard,
+}
+
+impl Lease {
+    fn acquire(handle: Handle) -> Self {
+        handle.in_flight.fetch_add(1, Ordering::AcqRel);
+        let guard = InFlightGuard(Arc::clone(&handle.in_flight));
+        Self {
+            handle,
+            _guard: guard,
+        }
+    }
+}
+
+enum Lookup {
+    Ready(Lease),
+    OpenFirst,
+    OpenExtra(usize),
 }
 
 pub(crate) enum Negotiated {
@@ -75,45 +112,111 @@ pub(crate) fn fields(client: &HttpClient, req: &HttpRequest) -> Result<Fields, S
 }
 
 impl Http2Pool {
-    fn lookup(&self, key: &str) -> Result<Option<Handle>, String> {
+    fn lookup(&self, key: &str) -> Result<Lookup, String> {
         let mut pool = self.sessions.lock().map_err(|_| "HTTP/2 pool closed")?;
-        let Some(h) = pool.get_mut(key).filter(|h| h.open.load(Ordering::Acquire)) else {
-            return Ok(None);
+        let Some(handles) = pool.get_mut(key) else {
+            return Ok(Lookup::OpenFirst);
         };
-        h.used = Instant::now();
-        Ok(Some(h.clone()))
+        handles.retain(|h| h.open.load(Ordering::Acquire));
+        if handles.is_empty() {
+            pool.remove(key);
+            return Ok(Lookup::OpenFirst);
+        }
+        let mut best_idx = 0;
+        let mut best_load = usize::MAX;
+        let mut best_cap = MAX_ACTIVE;
+        let mut low_peer = false;
+        for (i, h) in handles.iter().enumerate() {
+            let load = h.in_flight.load(Ordering::Acquire);
+            let peer_max = h.peer_max_streams.load(Ordering::Acquire);
+            let cap = if peer_max >= MAX_ACTIVE {
+                MAX_ACTIVE
+            } else {
+                peer_max.max(1)
+            };
+            if (1..=LOW_STREAMS_THRESHOLD).contains(&peer_max) {
+                low_peer = true;
+            }
+            if load < best_load {
+                best_idx = i;
+                best_load = load;
+                best_cap = cap;
+            }
+        }
+        // When a peer advertises a low SETTINGS_MAX_CONCURRENT_STREAMS (e.g. <= 16)
+        // and all active H2 connections for this origin are saturated, open an
+        // additional pooled connection (up to MAX_CONNS_PER_ORIGIN) so image/asset
+        // bursts do not serialize into tiny waves.
+        if best_load >= best_cap && low_peer && handles.len() < MAX_CONNS_PER_ORIGIN {
+            return Ok(Lookup::OpenExtra(handles.len()));
+        }
+        handles[best_idx].used = Instant::now();
+        Ok(Lookup::Ready(Lease::acquire(handles[best_idx].clone())))
     }
 
-    fn install(&self, key: &str, stream: Stream, timeout: Duration) -> Result<Handle, String> {
+    fn install(
+        &self,
+        key: &str,
+        expected_slot: usize,
+        stream: Stream,
+        timeout: Duration,
+    ) -> Result<Lease, String> {
         let mut pool = self.sessions.lock().map_err(|_| "HTTP/2 pool closed")?;
-        pool.retain(|_, h| h.open.load(Ordering::Acquire));
+        pool.retain(|_, list| {
+            list.retain(|h| h.open.load(Ordering::Acquire));
+            !list.is_empty()
+        });
         // A slow handshake may have outlived the bounded wait below.
-        if let Some(h) = pool.get_mut(key) {
-            h.used = Instant::now();
-            return Ok(h.clone());
-        }
-        if pool.len() >= MAX_POOLED
-            && let Some(old) = pool
-                .iter()
-                .min_by_key(|(_, h)| h.used)
-                .map(|(k, _)| k.clone())
+        if let Some(list) = pool.get_mut(key)
+            && (list.len() > expected_slot || list.len() >= MAX_CONNS_PER_ORIGIN)
         {
-            pool.remove(&old);
+            let best = list
+                .iter_mut()
+                .min_by_key(|h| h.in_flight.load(Ordering::Acquire))
+                .unwrap();
+            best.used = Instant::now();
+            return Ok(Lease::acquire(best.clone()));
         }
+        let total: usize = pool.values().map(Vec::len).sum();
+        if total >= MAX_POOLED {
+            let victim = pool
+                .iter()
+                .flat_map(|(k, list)| {
+                    list.iter()
+                        .enumerate()
+                        .map(move |(idx, h)| (k.clone(), idx, h.used))
+                })
+                .min_by_key(|(_, _, used)| *used);
+            if let Some((old_key, old_idx, _)) = victim
+                && let Some(list) = pool.get_mut(&old_key)
+            {
+                list.swap_remove(old_idx);
+                if list.is_empty() {
+                    pool.remove(&old_key);
+                }
+            }
+        }
+        let (waiter, waker) = SocketWaiter::new().map_err(|e| e.to_string())?;
         let (jobs, rx) = mpsc::sync_channel(MAX_WAITING);
         let open = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peer_max_streams = Arc::new(AtomicUsize::new(PEER_STREAMS_UNKNOWN));
         let handle = Handle {
             jobs,
+            waker,
             open: open.clone(),
-            tls: stream.summary(),
+            in_flight,
+            peer_max_streams: peer_max_streams.clone(),
             used: Instant::now(),
+            tls: stream.summary(),
         };
         std::thread::Builder::new()
             .name("ferrum-h2".into())
-            .spawn(move || session::drive(stream, rx, open, timeout))
+            .spawn(move || session::drive(stream, rx, waiter, open, peer_max_streams, timeout))
             .map_err(|e| e.to_string())?;
-        pool.insert(key.to_owned(), handle.clone());
-        Ok(handle)
+        let lease = Lease::acquire(handle.clone());
+        pool.entry(key.to_owned()).or_default().push(handle);
+        Ok(lease)
     }
 
     /// Share the first TCP/TLS negotiation within an origin and top-level
@@ -128,38 +231,66 @@ impl Http2Pool {
         let mut retry =
             req.body.is_none() && !req.stream_body && matches!(req.method.as_str(), "GET" | "HEAD");
         loop {
-            let handle = if let Some(h) = self.lookup(&key)? {
-                h
-            } else {
-                let delay = client.connect_timeout.min(Duration::from_millis(1400));
-                let _opening = self.connecting.enter(&key, delay, || client.request_cancelled(req));
-                if client.request_cancelled(req) {
-                    return Err("Request cancelled".into());
-                }
-                if let Some(h) = self.lookup(&key)? {
-                    h
-                } else {
-                    let stream = client.open_stream(req, true)?;
-                    // Plain HTTP/2 is only reached with explicit prior knowledge.
-                    if let Stream::Secure(tls) = &stream
-                        && tls.negotiated_protocol() != b"h2"
-                    {
-                        return Ok(Negotiated::Http1(stream));
+            let lease = match self.lookup(&key)? {
+                Lookup::Ready(l) => l,
+                Lookup::OpenFirst => {
+                    let delay = client.connect_timeout.min(Duration::from_millis(1400));
+                    let _opening =
+                        self.connecting
+                            .enter(&key, delay, || client.request_cancelled(req));
+                    if client.request_cancelled(req) {
+                        return Err("Request cancelled".into());
                     }
-                    retry = false;
-                    self.install(&key, stream, client.read_timeout)?
+                    match self.lookup(&key)? {
+                        Lookup::Ready(l) => l,
+                        Lookup::OpenFirst | Lookup::OpenExtra(_) => {
+                            let stream = client.open_stream(req, true)?;
+                            // Plain HTTP/2 is only reached with explicit prior knowledge.
+                            if let Stream::Secure(tls) = &stream
+                                && tls.negotiated_protocol() != b"h2"
+                            {
+                                return Ok(Negotiated::Http1(stream));
+                            }
+                            retry = false;
+                            self.install(&key, 0, stream, client.read_timeout)?
+                        }
+                    }
+                }
+                Lookup::OpenExtra(slot) => {
+                    let flight_key = format!("{key}\0h2-slot-{slot}");
+                    let delay = client.connect_timeout.min(Duration::from_millis(1400));
+                    let opening = self.connecting.enter(&flight_key, delay, || {
+                        client.request_cancelled(req)
+                    });
+                    if client.request_cancelled(req) {
+                        return Err("Request cancelled".into());
+                    }
+                    match self.lookup(&key)? {
+                        Lookup::Ready(l) => l,
+                        Lookup::OpenExtra(new_slot) if new_slot == slot && opening.is_some() => {
+                            let stream = client.open_stream(req, true)?;
+                            if let Stream::Secure(tls) = &stream
+                                && tls.negotiated_protocol() != b"h2"
+                            {
+                                return Ok(Negotiated::Http1(stream));
+                            }
+                            retry = false;
+                            self.install(&key, new_slot, stream, client.read_timeout)?
+                        }
+                        Lookup::OpenFirst | Lookup::OpenExtra(_) => continue,
+                    }
                 }
             };
             if client.request_cancelled(req) {
                 return Err("Request cancelled".into());
             }
-            match handle.send(client, req, start) {
+            match lease.handle.send(client, req, start) {
                 Ok(response) => return Ok(Negotiated::Http2(response)),
                 Err(Failure::NotSent(_)) if retry => {
                     // The idle worker died with this job still in its queue.
                     // Never retry a stream which might have been written.
                     retry = false;
-                    handle.open.store(false, Ordering::Release);
+                    lease.handle.open.store(false, Ordering::Release);
                 }
                 Err(Failure::Failed(e) | Failure::NotSent(e)) => return Err(e),
             }
@@ -189,7 +320,9 @@ impl Handle {
             tx,
         };
         match self.jobs.try_send(job) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.waker.wake();
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 return Err(Failure::NotSent("HTTP/2 connection closed".into()));
             }
@@ -199,16 +332,23 @@ impl Handle {
         }
         // Stream idle timeouts are enforced by the worker. Bound the total
         // lifetime as well even if a peer sends just enough data to keep going.
-        let (result, sent) = rx
-            .wait(
-                client,
-                req,
-                self.tls.as_deref(),
-                start,
-                Instant::now() + timeout.saturating_mul(8),
-                "HTTP/2 connection ended before response",
-            )
-            .map_err(Failure::Failed)?;
+        let wait_res = rx.wait(
+            client,
+            req,
+            self.tls.as_deref(),
+            start,
+            Instant::now() + timeout.saturating_mul(8),
+            "HTTP/2 connection ended before response",
+        );
+        let (result, sent) = match wait_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                // Wake the H2 worker immediately so abandoned/cancelled streams
+                // send RST_STREAM(CANCEL) without waiting for a poll timeout.
+                self.waker.wake();
+                return Err(Failure::Failed(e));
+            }
+        };
         let (head, bytes) = result?;
         client
             .finish_multiplexed(req, head, bytes, self.tls.clone(), start, sent)

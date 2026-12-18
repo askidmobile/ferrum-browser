@@ -78,6 +78,18 @@ fn handshake(listener: &TcpListener) -> TcpStream {
     write_frame(&mut c, 4, 0, 0, &[]);
     c
 }
+fn finish_server_socket(mut c: TcpStream) {
+    // Graceful half-close so unread client SETTINGS ACK frames do not cause
+    // Windows TCP to emit RST and wipe in-flight server responses.
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let _ = c.set_read_timeout(Some(Duration::from_millis(50)));
+    let mut drain = [0u8; 256];
+    while let Ok(n) = c.read(&mut drain) {
+        if n == 0 {
+            break;
+        }
+    }
+}
 fn server(f: impl FnOnce(TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -205,6 +217,7 @@ fn parallel_cold_requests_open_one_connection() {
     const REQUESTS: usize = 12;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
     let peer = thread::spawn(move || {
         // Count TCP accepts too. Losing simultaneous handshakes can be dropped
         // before they send a preface even if the actual streams all share one.
@@ -229,6 +242,8 @@ fn parallel_cold_requests_open_one_connection() {
             let (id, _) = next_headers(&mut socket);
             write_frame(&mut socket, 1, 5, id, &[0x88]);
         }
+        let _ = done_rx.recv_timeout(Duration::from_secs(4));
+        finish_server_socket(socket);
         listener.set_nonblocking(true).unwrap();
         while listener.accept().is_ok() {
             accepted += 1;
@@ -251,6 +266,7 @@ fn parallel_cold_requests_open_one_connection() {
     for job in jobs {
         assert_eq!(job.join().unwrap(), 200);
     }
+    let _ = done_tx.send(());
     assert_eq!(peer.join().unwrap(), 1, "redundant TCP connections");
 }
 
@@ -340,6 +356,8 @@ fn goaway_reconnects_for_an_unprocessed_get_only() {
         let (id, _) = next_headers(&mut second);
         assert_eq!(id, 1);
         write_frame(&mut second, 1, 5, id, &[0x88]);
+        finish_server_socket(second);
+        finish_server_socket(first);
     });
     assert_eq!(client().fetch_url(&target).unwrap().status, 200);
     peer.join().unwrap();
@@ -358,11 +376,18 @@ fn a_refusal_after_post_or_response_headers_does_not_replay() {
                 write_frame(&mut socket, 1, 4, id, &[0x88]);
             }
             write_frame(&mut socket, 3, 0, id, &7u32.to_be_bytes());
+            socket
+                .set_read_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
             let mut next = [0; 9];
-            assert!(
-                socket.read_exact(&mut next).is_err(),
-                "request was replayed"
-            );
+            while socket.read_exact(&mut next).is_ok() {
+                assert_ne!(next[3], 1, "request was replayed");
+                let len = u32::from_be_bytes([0, next[0], next[1], next[2]]) as usize;
+                let mut skip = vec![0; len];
+                if socket.read_exact(&mut skip).is_err() {
+                    break;
+                }
+            }
         });
         let url = Url::parse(&base).unwrap();
         let result = if post {
@@ -704,6 +729,7 @@ fn header_values_enforce_rfc9113_security_and_allow_fetch_bytes_over_http2() {
         resp_block.push(2);
         resp_block.extend_from_slice(b"\x0b\x0c");
         write_frame(&mut c, 1, 5, id, &resp_block);
+        finish_server_socket(c);
     });
     let mut req = HttpRequest::get(Url::parse(&base).unwrap());
     for (i, &b) in sample_bytes.iter().enumerate() {
@@ -720,4 +746,366 @@ fn header_values_enforce_rfc9113_security_and_allow_fetch_bytes_over_http2() {
     }
     assert_eq!(resp.header("heya"), Some("\x0b\x0c"));
     peer.join().unwrap();
+}
+
+#[test]
+fn cold_h2_sends_first_headers_without_waiting_for_server_settings() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/cold-zero-rtt", listener.local_addr().unwrap())).unwrap();
+    let peer = thread::spawn(move || {
+        let (mut c, _) = listener.accept().unwrap();
+        c.set_nodelay(true).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut p = [0; 24];
+        c.read_exact(&mut p).unwrap();
+        assert_eq!(&p, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        assert_eq!(read_frame(&mut c).0, 4); // client SETTINGS
+        // Deliberately do NOT send server SETTINGS yet! Client MUST still
+        // transmit stream 1 HEADERS immediately per RFC 9113 §3.4.
+        let (id, _) = next_headers(&mut c);
+        assert_eq!(id, 1);
+        write_frame(&mut c, 4, 0, 0, &[]);
+        write_frame(&mut c, 1, 4, id, &[0x88]);
+        write_frame(&mut c, 0, 1, id, b"fast-cold");
+        finish_server_socket(c);
+    });
+    let resp = client().fetch_url(&url).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"fast-cold");
+    peer.join().unwrap();
+}
+
+#[test]
+fn concurrent_warm_h2_request_transmits_without_read_timeout_stall() {
+    use std::time::Instant;
+    let (stream1_open_tx, stream1_open_rx) = mpsc::channel();
+    let (stream2_sent_tx, stream2_sent_rx) = mpsc::channel::<Instant>();
+    let (base, peer) = server(move |mut c| {
+        // Warm request so session is established and idle.
+        let (warm_id, _) = next_headers(&mut c);
+        write_frame(&mut c, 1, 5, warm_id, &[0x88]);
+
+        // Stream 1: hold response open with zero server writes so Session::run
+        // is parked waiting on socket readability + waker.
+        let (s1, _) = next_headers(&mut c);
+        stream1_open_tx.send(()).unwrap();
+        let submit_at = stream2_sent_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (s2, _) = next_headers(&mut c);
+        let latency = submit_at.elapsed();
+        assert!(
+            latency < Duration::from_millis(12),
+            "warm H2 concurrent HEADERS stalled by {latency:?} (expected < 12ms, old SO_RCVTIMEO stall was >= 15ms)"
+        );
+        write_frame(&mut c, 1, 5, s2, &[0x88]);
+        write_frame(&mut c, 1, 5, s1, &[0x88]);
+        finish_server_socket(c);
+    });
+
+    let http = client();
+    let warm_url = Url::parse(&format!("{base}/warm")).unwrap();
+    assert_eq!(http.fetch_url(&warm_url).unwrap().status, 200);
+
+    let http1 = http.clone();
+    let u1 = Url::parse(&format!("{base}/hold")).unwrap();
+    let t1 = thread::spawn(move || http1.fetch_url(&u1).unwrap().status);
+    stream1_open_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    // Give Session::run a couple ms to enter WaitForMultipleObjects cleanly.
+    thread::sleep(Duration::from_millis(3));
+
+    stream2_sent_tx.send(Instant::now()).unwrap();
+    let u2 = Url::parse(&format!("{base}/burst")).unwrap();
+    assert_eq!(http.fetch_url(&u2).unwrap().status, 200);
+    assert_eq!(t1.join().unwrap(), 200);
+    peer.join().unwrap();
+}
+
+#[test]
+fn low_max_concurrent_streams_opens_additional_pooled_connections() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const LOW_LIMIT: u32 = 6;
+    const BURST: usize = 18;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = Arc::clone(&accepted);
+    let completed = Arc::new(AtomicUsize::new(0));
+    let completed_srv = Arc::clone(&completed);
+
+    let peer = thread::spawn(move || {
+        let mut workers = Vec::new();
+        listener
+            .set_nonblocking(true)
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while completed_srv.load(Ordering::Acquire) < BURST + 1
+            && std::time::Instant::now() < deadline
+        {
+            match listener.accept() {
+                Ok((mut c, _)) => {
+                    accepted_srv.fetch_add(1, Ordering::AcqRel);
+                    let done = Arc::clone(&completed_srv);
+                    workers.push(thread::spawn(move || {
+                        c.set_nonblocking(false).unwrap();
+                        c.set_nodelay(true).unwrap();
+                        c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                        let mut p = [0; 24];
+                        if c.read_exact(&mut p).is_err() {
+                            return;
+                        }
+                        assert_eq!(&p, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                        assert_eq!(read_frame(&mut c).0, 4);
+                        // Advertise SETTINGS_MAX_CONCURRENT_STREAMS = 6 (like avatars.mds.yandex.net).
+                        let mut settings = Vec::new();
+                        settings.extend_from_slice(&3u16.to_be_bytes());
+                        settings.extend_from_slice(&LOW_LIMIT.to_be_bytes());
+                        write_frame(&mut c, 4, 0, 0, &settings);
+
+                        let mut held = Vec::new();
+                        loop {
+                            let _ = c.set_read_timeout(Some(Duration::from_millis(60)));
+                            let mut h = [0; 9];
+                            match c.read_exact(&mut h) {
+                                Ok(()) => {
+                                    let len = u32::from_be_bytes([0, h[0], h[1], h[2]]) as usize;
+                                    let mut payload = vec![0; len];
+                                    if c.read_exact(&mut payload).is_err() {
+                                        break;
+                                    }
+                                    if h[3] == 1 {
+                                        let id = u32::from_be_bytes(h[5..9].try_into().unwrap())
+                                            & 0x7fff_ffff;
+                                        if done.load(Ordering::Acquire) == 0 {
+                                            // Answer the initial warm-up request immediately.
+                                            write_frame(&mut c, 1, 5, id, &[0x88]);
+                                            done.fetch_add(1, Ordering::AcqRel);
+                                        } else {
+                                            held.push(id);
+                                            if held.len() >= LOW_LIMIT as usize {
+                                                // Hold briefly so remaining burst requests see saturation.
+                                                thread::sleep(Duration::from_millis(40));
+                                                for sid in held.drain(..) {
+                                                    write_frame(&mut c, 1, 5, sid, &[0x88]);
+                                                    done.fetch_add(1, Ordering::AcqRel);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    if !held.is_empty() {
+                                        for sid in held.drain(..) {
+                                            write_frame(&mut c, 1, 5, sid, &[0x88]);
+                                            done.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    if done.load(Ordering::Acquire) >= BURST + 1 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        finish_server_socket(c);
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let http = client();
+    // 1. Warm up conn #1 so peer_max_streams = 6 is learned.
+    let warm = Url::parse(&format!("{base}/warm")).unwrap();
+    assert_eq!(http.fetch_url(&warm).unwrap().status, 200);
+    assert_eq!(accepted.load(Ordering::Acquire), 1);
+
+    // 2. Fire 18 concurrent requests -> pool should open additional connections (2..=3).
+    let barrier = Arc::new(Barrier::new(BURST));
+    let handles: Vec<_> = (0..BURST)
+        .map(|i| {
+            let c = http.clone();
+            let b = Arc::clone(&barrier);
+            let u = Url::parse(&format!("{base}/img/{i}")).unwrap();
+            thread::spawn(move || {
+                b.wait();
+                c.fetch_url(&u).unwrap().status
+            })
+        })
+        .collect();
+    for h in handles {
+        assert_eq!(h.join().unwrap(), 200);
+    }
+    peer.join().unwrap();
+    let total_conns = accepted.load(Ordering::Acquire);
+    assert!(
+        (2..=3).contains(&total_conns),
+        "expected 2..=3 pooled H2 connections for peer MAX_CONCURRENT_STREAMS=6, got {total_conns}"
+    );
+}
+
+#[test]
+#[ignore = "Live benchmark against market.yandex.ru / avatars.mds.yandex.net"]
+fn bench_live_avatars_h2_and_disk_cache() {
+    use ferrum_net::{HttpCache, ResourceKind, ResourcePolicy};
+    use std::sync::{Arc, Barrier};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let page = Url::parse("https://market.yandex.ru/").unwrap();
+    let probe = HttpClient::new();
+    let html = probe.fetch_url(&page).unwrap().text();
+    let mut urls = Vec::new();
+    for piece in html.split("https://avatars.mds.yandex.net/").skip(1) {
+        let end = piece
+            .find(|c: char| matches!(c, '"' | '\'' | ')' | ' ' | '\\' | '<' | '>'))
+            .unwrap_or(piece.len());
+        let candidate = format!("https://avatars.mds.yandex.net/{}", &piece[..end]);
+        if !urls.contains(&candidate) && Url::parse(&candidate).is_ok() {
+            urls.push(candidate);
+            if urls.len() == 20 {
+                break;
+            }
+        }
+    }
+    assert!(
+        urls.len() >= 10,
+        "expected at least 10 avatars.mds.yandex.net image URLs from market.yandex.ru, got {}",
+        urls.len()
+    );
+    let parsed: Vec<Url> = urls.iter().map(|u| Url::parse(u).unwrap()).collect();
+
+    // 1. Warm H2 concurrent burst #1 (opens extra H2 conns) & burst #2 (all pooled H2 conns warm)
+    let h2 = HttpClient {
+        force_version: Some(HttpVersion::Http2),
+        ..Default::default()
+    };
+    let warm_t0 = Instant::now();
+    let first = h2.fetch_url(&parsed[0]).unwrap();
+    assert_eq!(first.version, Some(HttpVersion::Http2));
+    let cold_single_ms = warm_t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "avatars sample headers: Vary={:?} CC={:?} TLS={:?}",
+        first.header("vary"),
+        first.header("cache-control"),
+        first.tls_info
+    );
+
+    let run_burst = |client: &HttpClient| -> (f64, usize) {
+        let n = parsed.len();
+        let barrier = Arc::new(Barrier::new(n));
+        let t0 = Instant::now();
+        let mut total_bytes = 0usize;
+        let handles: Vec<_> = parsed
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(i, u)| {
+                let c = client.clone();
+                let b = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut req = HttpRequest::get(u);
+                    req.bypass_cache = true;
+                    b.wait();
+                    (i, c.send(req))
+                })
+            })
+            .collect();
+        let mut errors = Vec::new();
+        for h in handles {
+            let (i, res) = h.join().unwrap();
+            match res {
+                Ok(r) => {
+                    assert_eq!(r.status, 200);
+                    assert_eq!(r.version, Some(HttpVersion::Http2));
+                    total_bytes += r.body.len();
+                }
+                Err(e) => {
+                    eprintln!("img[{i}] {} failed: {e}", parsed[i]);
+                    errors.push((i, e));
+                }
+            }
+        }
+        assert!(errors.is_empty(), "H2 burst had {} errors: {errors:?}", errors.len());
+        (t0.elapsed().as_secs_f64() * 1000.0, total_bytes)
+    };
+    let (burst1_ms, total_bytes) = run_burst(&h2);
+    let (burst2_ms, _) = run_burst(&h2);
+
+    // 2. Persistent cache: populate -> 20 RAM hits -> reopen #1 & #2 -> 20 disk hits
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-bench-avatars-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cached_client = HttpClient {
+        cache: HttpCache::new_persistent(dir.clone()),
+        ..Default::default()
+    };
+    let reqs: Vec<HttpRequest> = parsed
+        .iter()
+        .cloned()
+        .map(|u| {
+            let mut r = HttpRequest::subresource_get(u, &page);
+            r.resource = Some(ResourcePolicy::new(ResourceKind::Image, None));
+            r
+        })
+        .collect();
+    for r in &reqs {
+        let resp = cached_client.send(r.clone()).unwrap();
+        assert_eq!(resp.status, 200);
+    }
+    let t_ram = Instant::now();
+    let mut ram_hits = 0usize;
+    for r in &reqs {
+        let resp = cached_client.send(r.clone()).unwrap();
+        if resp.from_cache {
+            ram_hits += 1;
+        }
+    }
+    let ram_ms = t_ram.elapsed().as_secs_f64() * 1000.0;
+
+    // Reopen cache from disk (cold RAM, warm disk) twice to measure steady-state read-only disk hits.
+    let mut disk_runs = Vec::new();
+    let mut disk_hits = 0usize;
+    let mut disk_bytes = 0usize;
+    let mut disk_entries = 0usize;
+    for _ in 0..2 {
+        cached_client.cache = HttpCache::new_persistent(dir.clone());
+        disk_entries = cached_client.cache.stats().disk_entries;
+        let t_disk = Instant::now();
+        disk_hits = 0;
+        disk_bytes = 0;
+        for r in &reqs {
+            let resp = cached_client.send(r.clone()).unwrap();
+            if resp.from_cache {
+                disk_hits += 1;
+                disk_bytes += resp.body.len();
+            }
+        }
+        disk_runs.push(t_disk.elapsed().as_secs_f64() * 1000.0);
+    }
+    cached_client.cache.clear();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    println!(
+        "LIVE BENCH ({} avatars.mds.yandex.net imgs, {} KB): cold_single={cold_single_ms:.1} ms | h2_burst1={burst1_ms:.1} ms | h2_burst2_warm={burst2_ms:.1} ms | ram_hits={ram_hits}/{} in {ram_ms:.2} ms | disk_hits={disk_hits}/{} (entries={disk_entries}, {} KB) in run1={:.2} ms, run2={:.2} ms",
+        parsed.len(),
+        total_bytes / 1024,
+        parsed.len(),
+        parsed.len(),
+        disk_bytes / 1024,
+        disk_runs[0],
+        disk_runs[1]
+    );
 }

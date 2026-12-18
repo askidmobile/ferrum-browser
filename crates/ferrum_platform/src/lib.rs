@@ -24,8 +24,11 @@ pub mod sandbox;
 pub mod schannel;
 #[cfg(windows)]
 pub mod shm;
+pub mod socket_wait;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use socket_wait::{SocketWaiter, SocketWaker, WaitResult};
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -575,18 +578,32 @@ pub struct TlsStream {
 
 impl TlsStream {
     pub fn connect(host: &str, stream: TcpStream) -> io::Result<Self> {
-        Self::connect_alpn(host, stream, &[])
+        Self::connect_alpn_partitioned(host, stream, &[], "")
+    }
+
+    pub fn connect_partitioned(host: &str, stream: TcpStream, partition: &str) -> io::Result<Self> {
+        Self::connect_alpn_partitioned(host, stream, &[], partition)
     }
 
     pub fn connect_alpn(host: &str, stream: TcpStream, protocols: &[&[u8]]) -> io::Result<Self> {
+        Self::connect_alpn_partitioned(host, stream, protocols, "")
+    }
+
+    pub fn connect_alpn_partitioned(
+        host: &str,
+        stream: TcpStream,
+        protocols: &[&[u8]],
+        partition: &str,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            let inner = schannel::SchannelStream::connect_alpn(host, stream, protocols)?;
+            let inner =
+                schannel::SchannelStream::connect_alpn_partitioned(host, stream, protocols, partition)?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (host, stream, protocols);
+            let _ = (host, stream, protocols, partition);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Native TLS backend is not yet wired for this non-Windows platform",
@@ -603,6 +620,26 @@ impl TlsStream {
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.inner.set_read_timeout(timeout)
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.inner.set_nonblocking(nonblocking)
+    }
+
+    pub fn tcp_ref(&self) -> &TcpStream {
+        #[cfg(target_os = "windows")]
+        { self.inner.tcp_ref() }
+        #[cfg(not(target_os = "windows"))]
+        { &self.inner }
+    }
+
+    /// True if decrypted application data or EOF is already buffered locally
+    /// without needing to wait on the underlying TCP socket.
+    pub fn has_buffered_data(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        { self.inner.has_buffered_data() }
+        #[cfg(not(target_os = "windows"))]
+        { false }
     }
 
     /// Also check decrypted and partially received TLS records. A quiet TCP

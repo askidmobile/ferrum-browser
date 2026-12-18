@@ -46,14 +46,17 @@ fn byte_range_vary_cookies_and_reload() {
                     .map_or("", |p| p.1)
             };
             let mut status = "200 OK";
-            let mut extra = String::new();
+            let extra;
             let mut control = "max-age=600";
             let body = match path {
                 "/vary" => {
                     extra = "Vary: X-Theme\r\n".into();
                     get("X-Theme")
                 }
-                "/auth" => get("Cookie"),
+                "/auth" => {
+                    extra = "Vary: Cookie\r\n".into();
+                    get("Cookie")
+                }
                 "/stream" | "/bad" | "/live" | "/weak" => {
                     assert_eq!(get("Accept-Encoding"), "identity");
                     status = "206 Partial Content";
@@ -663,10 +666,11 @@ fn cookie_static_assets_use_only_their_exact_private_context_on_disk() {
             .cookies
             .store_from_header(&page, "session=changed; HttpOnly; Path=/")
     );
+    // Without `Vary: Cookie`, rotating cookies reuses the cached static asset (RFC 9111).
     let changed = client.send(asset("/main.js")).unwrap();
-    assert_eq!(changed.body, b"v2");
-    assert!(!changed.from_cache);
-    assert_eq!(live.count_path("/main.js"), 2);
+    assert_eq!(changed.body, b"v1");
+    assert!(changed.from_cache);
+    assert_eq!(live.count_path("/main.js"), 1);
     let disk_entries = client.cache.stats().disk_entries;
     for path in [
         "/private.js",
@@ -735,40 +739,32 @@ fn concurrent_no_store_responses_are_never_shared() {
 }
 
 #[test]
-fn changed_cookie_requires_server_confirmation_for_static_validators() {
+fn vary_cookie_isolates_sessions_while_tracking_cookie_rotation_hits_cache() {
     use ferrum_net::{ResourceKind, ResourcePolicy};
     let live = Live::new(|head| {
         let path = head.split_ascii_whitespace().nth(1).unwrap();
         let lower = head.to_ascii_lowercase();
-        let conditional = lower.contains("if-none-match: \"static\"")
-            || lower.contains("if-modified-since: wed, 21 oct 2015 07:28:00 gmt");
         let b = lower.contains("cookie: sid=b");
-        if conditional && b {
-            let vary = if path == "/changed.js" {
-                "Vary: Cookie\r\n"
-            } else {
-                ""
-            };
-            return format!(
-                "HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=600\r\n{vary}Connection: close\r\n\r\n"
-            ).into_bytes();
-        }
         let metadata = match path {
             "/date.js" => "Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
             "/personal.js" => "ETag: \"static\"\r\nVary: Cookie\r\n",
+            "/private.js" => "Cache-Control: private, max-age=600\r\n",
             _ => "ETag: \"static\"\r\n",
+        };
+        let cc = if path == "/private.js" {
+            ""
+        } else {
+            "Cache-Control: max-age=600\r\n"
         };
         raw_response(
             "200 OK",
-            &format!(
-                "Content-Type: application/javascript\r\nCache-Control: max-age=600\r\n{metadata}"
-            ),
+            &format!("Content-Type: application/javascript\r\n{cc}{metadata}"),
             if b { b"new" } else { b"old" },
         )
     });
     let client = HttpClient::new();
     let page = Url::parse(&live.base).unwrap();
-    for path in ["/app.js", "/date.js", "/changed.js", "/personal.js"] {
+    for path in ["/app.js", "/date.js", "/personal.js", "/private.js"] {
         let mut req = HttpRequest::subresource_get(page.join(path).unwrap(), &page);
         req.resource = Some(ResourcePolicy::new(ResourceKind::Script, None));
         assert!(client.cookies.store_from_header(&page, "sid=a; Path=/"));
@@ -777,45 +773,33 @@ fn changed_cookie_requires_server_confirmation_for_static_validators() {
         let mut offline = req.clone();
         offline.same_origin_only = true;
         offline.cache_mode = CacheMode::OnlyIfCached;
-        assert!(
-            client.send(offline).is_err(),
-            "cross-cookie local reuse: {path}"
-        );
-        assert_eq!(live.count_path(path), 1);
-        let response = client.send(req.clone()).unwrap();
-        assert!(
-            response.version.is_some(),
-            "new cookie must reach the server"
-        );
-        if matches!(path, "/app.js" | "/date.js") {
-            assert_eq!(response.body, b"old");
-            assert!(response.from_cache);
-        } else {
+        if matches!(path, "/personal.js" | "/private.js") {
+            assert!(
+                client.send(offline).is_err(),
+                "Vary: Cookie / private must not reuse across cookies: {path}"
+            );
+            let response = client.send(req.clone()).unwrap();
             assert_eq!(response.body, b"new");
             assert!(!response.from_cache);
+            assert_eq!(client.send(req).unwrap().body, b"new");
+            assert_eq!(live.count_path(path), 2);
+        } else {
+            // Tracking cookie rotation without Vary: Cookie hits local cache directly.
+            let hit = client.send(offline).unwrap();
+            assert_eq!(hit.body, b"old");
+            assert!(hit.from_cache);
+            let response = client.send(req).unwrap();
+            assert_eq!(response.body, b"old");
+            assert!(response.from_cache && response.version.is_none());
+            assert_eq!(live.count_path(path), 1);
         }
-        assert_eq!(client.send(req).unwrap().body, response.body);
-        assert_eq!(
-            live.count_path(path),
-            if path == "/changed.js" { 3 } else { 2 }
-        );
     }
 }
 
 #[test]
-fn restarted_asset_cache_validates_anonymous_and_rotated_cookies() {
+fn restarted_asset_cache_reuses_across_cookie_rotation_and_honors_vary_header() {
     use ferrum_net::{ResourceKind, ResourcePolicy};
-    let live = Live::new(|head| {
-        let valid = head
-            .to_ascii_lowercase()
-            .contains("if-none-match: \"original\"");
-        if valid {
-            return raw_response(
-                "304 Not Modified",
-                "Cache-Control: max-age=600\r\nETag: \"original\"\r\nVary: X-Mode\r\n",
-                b"",
-            );
-        }
+    let live = Live::new(|_| {
         raw_response(
             "200 OK",
             "Content-Type: text/css\r\nCache-Control: max-age=600\r\nETag: \"original\"\r\nVary: X-Mode\r\n",
@@ -854,27 +838,13 @@ fn restarted_asset_cache_validates_anonymous_and_rotated_cookies() {
                 );
             }
             req.headers.reverse();
-            if matches!(i, 1 | 2) {
-                let mut offline = req.clone();
-                offline.cache_mode = CacheMode::OnlyIfCached;
-                offline.same_origin_only = true;
-                assert!(client.send(offline).is_err(), "wrong Cookie used offline");
-            }
             let r = client.send(req.clone()).unwrap();
             assert_eq!(r.body, b"body{color:green}");
             assert_eq!(r.from_cache, i != 0, "{path}, phase {i}");
-            assert_eq!(r.version.is_some(), i != 3, "{path}, phase {i}");
-            if matches!(i, 1 | 2) {
-                assert_eq!(r.transfer_size(), 300);
-                assert_eq!(client.cache.stats().revalidations, 1);
-                assert!(
-                    live.last()
-                        .contains(&format!("Cookie: sid={}", value.unwrap()))
-                );
-            }
+            assert_eq!(r.version.is_some(), i == 0, "{path}, phase {i}");
         }
-        assert_eq!(live.count_path(path), 3);
-        // Changing a selected header must not even offer the previous ETag.
+        assert_eq!(live.count_path(path), 1);
+        // Changing a Vary-selected header MUST miss disk cache.
         req.headers
             .iter_mut()
             .find(|(k, _)| k == "X-Mode")
@@ -886,7 +856,7 @@ fn restarted_asset_cache_validates_anonymous_and_rotated_cookies() {
         };
         assert!(changed.cookies.store_from_header(&page, "sid=D; Path=/"));
         assert!(!changed.send(req).unwrap().from_cache);
-        assert!(!live.last().to_ascii_lowercase().contains("if-none-match:"));
+        assert_eq!(live.count_path(path), 2);
     }
     HttpCache::new_persistent(dir.clone()).clear();
     fs::remove_dir(dir).unwrap();
@@ -958,7 +928,7 @@ fn static_set_cookie_is_never_replayed_from_a_disk_candidate_or_304() {
 }
 
 #[test]
-fn mismatched_static_validator_after_restart_requires_an_unconditional_body() {
+fn mismatched_static_validator_after_restart_is_rejected_and_invalidated() {
     use ferrum_net::{ResourceKind, ResourcePolicy};
     let live = Live::new(|head| {
         if head.contains("If-None-Match: \"old\"") {
@@ -990,6 +960,10 @@ fn mismatched_static_validator_after_restart_requires_an_unconditional_body() {
     assert_eq!(client.send(req.clone()).unwrap().body, b"old");
     client.cache = HttpCache::new_persistent(dir.clone());
     assert!(client.cookies.store_from_header(&page, "sid=B; Path=/"));
+    // Force revalidation: a 304 returning a conflicting ETag must be rejected and invalidate the entry.
+    let mut reval = req.clone();
+    reval.cache_mode = CacheMode::NoCache;
+    assert!(client.send(reval).is_err());
     let r = client.send(req).unwrap();
     assert!(!r.from_cache);
     assert_eq!(r.body, b"new");
@@ -999,15 +973,9 @@ fn mismatched_static_validator_after_restart_requires_an_unconditional_body() {
 }
 
 #[test]
-fn rotating_cookies_replace_the_static_variant_and_keep_the_disk_bound() {
+fn rotating_tracking_cookies_hit_cache_and_keep_the_disk_bound() {
     use ferrum_net::{ResourceKind, ResourcePolicy};
-    let live = Live::new(|head| {
-        if head
-            .to_ascii_lowercase()
-            .contains("if-none-match: \"stable\"")
-        {
-            return b"HTTP/1.1 304 Not Modified\r\nETag: \"stable\"\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n".to_vec();
-        }
+    let live = Live::new(|_| {
         raw_response(
             "200 OK",
             "Content-Type: text/css\r\nCache-Control: max-age=600\r\nETag: \"stable\"\r\n",
@@ -1038,9 +1006,7 @@ fn rotating_cookies_replace_the_static_variant_and_keep_the_disk_bound() {
         let r = client.send(req.clone()).unwrap();
         assert_eq!(r.body, b"body{color:navy}");
         assert_eq!(r.from_cache, n != 0);
-        assert!(r.version.is_some(), "context change requires a wire check");
-        let local = client.send(req.clone()).unwrap();
-        assert!(local.version.is_none() && local.from_cache);
+        assert_eq!(r.version.is_some(), n == 0, "tracking cookie rotation must hit local cache");
         assert_eq!(client.cache.stats().entries, 1, "RAM grew at rotation {n}");
         assert_eq!(
             client.cache.stats().disk_entries,
@@ -1049,8 +1015,7 @@ fn rotating_cookies_replace_the_static_variant_and_keep_the_disk_bound() {
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
-    assert_eq!(client.cache.stats().revalidations, 15);
-    assert_eq!(live.count(), 16);
+    assert_eq!(live.count(), 1);
     client.cache = HttpCache::new_persistent(dir.clone());
     let mut offline = req.clone();
     offline.cache_mode = CacheMode::OnlyIfCached;
@@ -1058,18 +1023,10 @@ fn rotating_cookies_replace_the_static_variant_and_keep_the_disk_bound() {
     assert!(
         client
             .cookies
-            .store_from_js(&page, "preference=wrong; Path=/")
+            .store_from_js(&page, "preference=rotated; Path=/")
     );
-    assert!(
-        client.send(offline.clone()).is_err(),
-        "a shared slot is not a shared response"
-    );
-    assert_eq!(client.cache.stats().disk_entries, 1);
-    assert!(client.cookies.store_from_js(&page, "preference=15; Path=/"));
     assert!(client.send(offline).unwrap().from_cache);
-    assert!(client.cookies.store_from_js(&page, "preference=16; Path=/"));
-    assert!(client.send(req).unwrap().from_cache);
-    assert_eq!(live.count(), 17);
+    assert_eq!(live.count(), 1);
     assert_eq!(client.cache.stats().entries, 1);
     assert_eq!(client.cache.stats().disk_entries, 1);
     client.cache.clear();

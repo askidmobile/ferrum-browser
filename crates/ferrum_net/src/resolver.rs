@@ -1,5 +1,6 @@
-//! Only overlap in-flight system lookups. Completed addresses and negative
-//! responses are never cached here. The operating system owns DNS and TTL.
+//! Coalesces concurrent in-flight system DNS lookups and maintains a bounded,
+//! top-level-site-partitioned in-process TTL cache so repeat connections avoid
+//! redundant OS `ToSocketAddrs` calls.
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
@@ -12,10 +13,84 @@ type Answer = Result<Vec<SocketAddr>, String>;
 type Task = Box<dyn FnOnce() + Send>;
 type Queries = Arc<Mutex<HashMap<String, Weak<Query>>>>;
 const QUEUE_LIMIT: usize = 128;
+const POSITIVE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_TTL: Duration = Duration::from_secs(3);
+const MAX_CACHE_ENTRIES: usize = 512;
 pub(crate) const CANCEL_CHECK: Duration = Duration::from_millis(20);
 /// Only outstanding requests with a lifetime token need a periodic wake
 /// while the remote server has stopped sending. Other reads stay blocking.
 pub(crate) const RESPONSE_CANCEL_CHECK: Duration = Duration::from_millis(100);
+
+struct CacheEntry {
+    answer: Answer,
+    expires: Instant,
+    used: u64,
+}
+
+#[derive(Default)]
+struct DnsCache {
+    entries: HashMap<String, CacheEntry>,
+    seq: u64,
+}
+
+impl DnsCache {
+    fn get(&mut self, key: &str, now: Instant) -> Option<Answer> {
+        let next_seq = self.seq + 1;
+        if let Some(entry) = self.entries.get_mut(key) {
+            if now < entry.expires {
+                entry.used = next_seq;
+                let answer = entry.answer.clone();
+                self.seq = next_seq;
+                return Some(answer);
+            }
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn put(&mut self, key: String, answer: Answer, ttl: Duration, now: Instant) {
+        if ttl.is_zero() {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CACHE_ENTRIES {
+            // Evict expired entries first, then LRU.
+            self.entries.retain(|_, e| now < e.expires);
+            if self.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some(victim) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&victim);
+            }
+        }
+        self.seq += 1;
+        let used = self.seq;
+        self.entries.insert(
+            key,
+            CacheEntry {
+                answer,
+                expires: now + ttl,
+                used,
+            },
+        );
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
+
+fn cacheable_negative(err: &str) -> bool {
+    !matches!(
+        err,
+        "DNS lookup cancelled"
+            | "DNS lookup timed out"
+            | "DNS queue unavailable"
+            | "DNS lookup failed"
+    )
+}
 
 /// Keep blocking OS calls off the HTTP workers. A timed out or abandoned
 /// caller must be able to return even when it initiated the lookup.
@@ -51,9 +126,25 @@ struct Query {
 }
 
 impl Query {
-    fn finish(active: &Queries, key: &str, subscribers: &Weak<Query>, answer: Answer) {
-        // Remove before waking anyone. A later request must consult the OS
-        // even when it arrives while a previous subscriber is returning.
+    fn finish(
+        active: &Queries,
+        cache: &Arc<Mutex<DnsCache>>,
+        positive_ttl: Duration,
+        negative_ttl: Duration,
+        key: &str,
+        subscribers: &Weak<Query>,
+        answer: Answer,
+    ) {
+        let ttl = match &answer {
+            Ok(_) => positive_ttl,
+            Err(err) if cacheable_negative(err) => negative_ttl,
+            Err(_) => Duration::ZERO,
+        };
+        if !ttl.is_zero() {
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            guard.put(key.to_owned(), answer.clone(), ttl, Instant::now());
+        }
+        // Remove in-flight entry before waking waiters.
         {
             let mut table = active.lock().unwrap_or_else(|p| p.into_inner());
             if table.get(key).is_some_and(|q| q.ptr_eq(subscribers)) {
@@ -88,11 +179,27 @@ impl Query {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Resolver {
     active: Queries,
+    cache: Arc<Mutex<DnsCache>>,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
     pub(crate) document: Option<Weak<()>>,
     request: Option<Weak<()>>,
+}
+
+impl Default for Resolver {
+    fn default() -> Self {
+        Self {
+            active: Queries::default(),
+            cache: Arc::new(Mutex::new(DnsCache::default())),
+            positive_ttl: POSITIVE_TTL,
+            negative_ttl: NEGATIVE_TTL,
+            document: None,
+            request: None,
+        }
+    }
 }
 
 impl crate::HttpClient {
@@ -127,6 +234,13 @@ impl crate::HttpClient {
 }
 
 impl Resolver {
+    pub(crate) fn invalidate(&self, key: &str) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate(key);
+    }
+
     pub(crate) fn resolve(
         &self,
         key: &str,
@@ -177,6 +291,14 @@ impl Resolver {
         if timeout.is_zero() {
             return Err("DNS lookup timed out".into());
         }
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key, start)
+        {
+            return cached;
+        }
         let mut table = self.active.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(query) = table.get(key).and_then(Weak::upgrade) {
             drop(table);
@@ -187,6 +309,9 @@ impl Resolver {
         table.insert(key.to_owned(), subscribers.clone());
         drop(table);
         let active = self.active.clone();
+        let cache = self.cache.clone();
+        let positive_ttl = self.positive_ttl;
+        let negative_ttl = self.negative_ttl;
         let owner = key.to_owned();
         let waiters = subscribers.clone();
         let task = Box::new(move || {
@@ -198,11 +323,22 @@ impl Resolver {
                 catch_unwind(AssertUnwindSafe(lookup))
                     .unwrap_or_else(|_| Err("DNS lookup failed".into()))
             };
-            Query::finish(&active, &owner, &waiters, result);
+            Query::finish(
+                &active,
+                &cache,
+                positive_ttl,
+                negative_ttl,
+                &owner,
+                &waiters,
+                result,
+            );
         });
         if pool().try_send(task).is_err() {
             Query::finish(
                 &self.active,
+                &self.cache,
+                self.positive_ttl,
+                self.negative_ttl,
                 key,
                 &subscribers,
                 Err("DNS queue unavailable".into()),
@@ -244,8 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn eight_subscribers_one_lookup_and_no_positive_or_negative_ttl() {
-        let resolver = Resolver::default();
+    fn eight_subscribers_coalesce_and_reuse_cached_ttl_until_expiry() {
+        let mut resolver = Resolver::default();
+        resolver.positive_ttl = Duration::from_millis(60);
+        resolver.negative_ttl = Duration::from_millis(35);
         let invocations = Arc::new(AtomicUsize::new(0));
         let (release, gate) = mpsc::channel();
         let owner = resolver.clone();
@@ -288,14 +426,56 @@ mod tests {
         }
         assert_eq!(invocations.load(Ordering::Relaxed), 1);
         assert!(resolver.active.lock().unwrap().is_empty());
+
+        // Immediate repeat MUST hit the in-process TTL cache without invoking lookup.
+        let cached = resolver.query("example", WAIT, || false, || {
+            panic!("should hit positive DNS TTL cache");
+        });
+        assert_eq!(cached, answer(443));
+
+        // After positive TTL expires, lookup runs again and refreshes the cache.
+        thread::sleep(Duration::from_millis(75));
         assert_eq!(
             resolver.query("example", WAIT, || false, || Err("temporary".into())),
             Err("temporary".into())
         );
+        // Short negative TTL caches real resolution errors briefly...
+        assert_eq!(
+            resolver.query("example", WAIT, || false, || {
+                panic!("should hit negative DNS TTL cache");
+            }),
+            Err("temporary".into())
+        );
+        // ...and expires promptly so recovery succeeds.
+        thread::sleep(Duration::from_millis(45));
         assert_eq!(
             resolver.query("example", WAIT, || false, || answer(8443)),
             answer(8443)
         );
+        // Manual invalidation forces a fresh lookup immediately.
+        resolver.invalidate("example");
+        assert_eq!(
+            resolver.query("example", WAIT, || false, || answer(9443)),
+            answer(9443)
+        );
+    }
+
+    #[test]
+    fn dns_cache_enforces_entry_cap_and_does_not_cache_cancellations() {
+        let resolver = Resolver::default();
+        for i in 0..(MAX_CACHE_ENTRIES + 32) {
+            let key = format!("host-{i}.test:443\0site");
+            assert_eq!(
+                resolver.query(&key, WAIT, || false, move || answer((1000 + i) as u16)),
+                answer((1000 + i) as u16)
+            );
+        }
+        assert!(resolver.cache.lock().unwrap().entries.len() <= MAX_CACHE_ENTRIES);
+
+        // Cancelled lookups must never poison the cache.
+        let err = resolver.query("cancelled.test", WAIT, || true, || answer(443));
+        assert!(err.unwrap_err().contains("cancelled"));
+        assert!(!resolver.cache.lock().unwrap().entries.contains_key("cancelled.test"));
     }
 
     #[test]

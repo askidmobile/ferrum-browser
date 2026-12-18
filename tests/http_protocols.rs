@@ -156,40 +156,32 @@ fn h2_settings(max_streams: u32) -> Vec<u8> {
 }
 
 #[test]
-fn http2_waits_for_server_settings_before_opening_streams() {
+fn http2_sends_first_headers_immediately_and_honors_server_settings() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
         h2_read_preface(&mut conn);
         let mut raw = Vec::new();
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(150);
-        while Instant::now() < deadline {
+        let mut first_stream = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // Per RFC 9113 §3.4, the client sends the first HEADERS immediately
+        // after its preface + SETTINGS without waiting +1 RTT for server SETTINGS.
+        while first_stream.is_none() && Instant::now() < deadline {
             if h2_read_more(&mut conn, &mut raw, Duration::from_millis(20)) {
-                seen.extend(h2_take_frames(&mut raw));
-            }
-        }
-        assert!(
-            seen.iter().all(|(kind, _, _, _)| *kind != 1),
-            "client opened a stream before receiving SETTINGS_MAX_CONCURRENT_STREAMS"
-        );
-        conn.write_all(&h2_settings(1)).unwrap();
-        conn.flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut answered = false;
-        while !answered && Instant::now() < deadline {
-            if h2_read_more(&mut conn, &mut raw, Duration::from_millis(50)) {
                 for (kind, _, id, _) in h2_take_frames(&mut raw) {
                     if kind == 1 && id > 0 {
-                        h2_respond_ok(&mut conn, id);
-                        answered = true;
+                        first_stream = Some(id);
                         break;
                     }
                 }
             }
         }
-        assert!(answered, "client never sent request HEADERS after SETTINGS");
+        let id = first_stream.expect("client must send initial HEADERS without waiting +1 RTT for server SETTINGS");
+        conn.write_all(&h2_settings(1)).unwrap();
+        h2_respond_ok(&mut conn, id);
+        let _ = conn.shutdown(std::net::Shutdown::Write);
+        let _ = h2_read_more(&mut conn, &mut raw, Duration::from_millis(50));
     });
     let client = HttpClient {
         force_version: Some(HttpVersion::Http2),
