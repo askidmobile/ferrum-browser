@@ -89,12 +89,17 @@ pub enum CacheLookup {
     Miss,
 }
 
+struct VaryEntry {
+    fields: Vec<String>,
+    used: u64,
+}
+
 #[derive(Default)]
 struct CacheInner {
     entries: HashMap<String, CacheEntry>,
-    /// Maps a primary cache key (`Key::name`) to the sorted lowercase RFC 9111
-    /// `Vary` header names last observed for that resource.
-    vary_map: HashMap<String, Vec<String>>,
+    /// Bounded LRU index mapping a primary cache key (`Key::name`) to the
+    /// sorted lowercase RFC 9111 `Vary` header names last observed for it.
+    vary_map: HashMap<String, VaryEntry>,
     removals: Removals,
     sizes: [usize; 2],
     counts: [usize; 2],
@@ -108,11 +113,36 @@ struct CacheInner {
     mse_appended: u64,
 }
 
-#[derive(Clone, Default)]
+const PUBLISH_STRIPES: usize = 64;
+
+fn publish_stripe(name: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (PUBLISH_STRIPES - 1)
+}
+
+#[derive(Clone)]
 pub struct HttpCache {
-    pub(crate) preflight:crate::web_request::preflight::Cache,
+    pub(crate) preflight: crate::web_request::preflight::Cache,
     inner: Arc<Mutex<CacheInner>>,
+    /// Per-key striped locks serialize `is_write_current` + `fs::rename` +
+    /// `finish_write` for the same variant without holding `inner` over I/O.
+    publish: Arc<[Mutex<()>; PUBLISH_STRIPES]>,
     loading: crate::flights::Flights,
+}
+
+impl Default for HttpCache {
+    fn default() -> Self {
+        Self {
+            preflight: Default::default(),
+            inner: Arc::new(Mutex::new(CacheInner::default())),
+            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            loading: Default::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -785,22 +815,90 @@ impl CacheInner {
             .as_mut()
             .and_then(|disk| disk.forget_detached(variant_name))
     }
+    fn vary_limit(&self) -> usize {
+        if self.disk.is_some() {
+            DISK[0].entries + DISK[1].entries
+        } else {
+            RAM[0].entries + RAM[1].entries
+        }
+    }
+    fn get_vary(&mut self, base_name: &str) -> Option<Vec<String>> {
+        let next_seq = self.seq + 1;
+        let entry = self.vary_map.get_mut(base_name)?;
+        entry.used = next_seq;
+        let fields = entry.fields.clone();
+        self.seq = next_seq;
+        Some(fields)
+    }
     fn remember(
         &mut self,
         base_name: &str,
+        slot_prefix: &str,
         variant_name: &str,
         vary_fields: &[String],
         mut entry: CacheEntry,
-    ) {
+        prune_incompatible: bool,
+    ) -> Vec<PathBuf> {
+        let mut stale_disk = Vec::new();
+        if prune_incompatible {
+            let prev_vary = self.vary_map.get(base_name).map(|v| v.fields.as_slice());
+            if !vary_fields.is_empty() && prev_vary.is_none() {
+                // Transition from a non-varying record (stored under `base_name`)
+                // to a varying representation: remove only the superseded exact
+                // `base_name` copy without affecting other Ranges, Origins, or
+                // sibling variants of the same Vary shape.
+                self.forget(base_name);
+                if let Some(disk) = &mut self.disk
+                    && let Some(p) = disk.forget_detached(base_name)
+                {
+                    stale_disk.push(p);
+                }
+            } else if let Some(prev) = prev_vary
+                && prev != vary_fields
+                && !slot_prefix.starts_with('r')
+            {
+                // Explicit Vary shape change for a non-range resource: drop
+                // prior RAM/disk variants of the same slot so restarts never
+                // encounter superseded Vary shapes.
+                let old_ram = self
+                    .entries
+                    .keys()
+                    .filter(|k| k.starts_with(slot_prefix) && k.as_str() != variant_name)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for old in old_ram {
+                    self.forget(&old);
+                }
+                if let Some(disk) = &mut self.disk {
+                    stale_disk.extend(disk.forget_slot_except(slot_prefix, variant_name));
+                }
+            }
+        }
         self.forget(variant_name);
+        self.seq += 1;
+        let used = self.seq;
         if vary_fields.is_empty() {
             self.vary_map.remove(base_name);
         } else {
-            self.vary_map
-                .insert(base_name.to_owned(), vary_fields.to_vec());
+            let limit = self.vary_limit();
+            if !self.vary_map.contains_key(base_name) && self.vary_map.len() >= limit
+                && let Some(victim) = self
+                    .vary_map
+                    .iter()
+                    .min_by_key(|(_, v)| v.used)
+                    .map(|(k, _)| k.clone())
+            {
+                self.vary_map.remove(&victim);
+            }
+            self.vary_map.insert(
+                base_name.to_owned(),
+                VaryEntry {
+                    fields: vary_fields.to_vec(),
+                    used,
+                },
+            );
         }
-        self.seq += 1;
-        entry.last_access_seq = self.seq;
+        entry.last_access_seq = used;
         let group = (entry.status == 206) as usize;
         self.sizes[group] += entry.size();
         self.counts[group] += 1;
@@ -817,6 +915,7 @@ impl CacheInner {
             };
             self.forget(&victim);
         }
+        stale_disk
     }
 }
 
@@ -869,7 +968,8 @@ impl HttpCache {
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
-            preflight:Default::default(),
+            publish: Arc::new(std::array::from_fn(|_| Mutex::new(()))),
+            preflight: Default::default(),
             loading: Default::default(),
         }
     }
@@ -983,7 +1083,7 @@ impl HttpCache {
             let variant = g
                 .vary_map
                 .get(&key.name)
-                .map(|v| key.variant_name(v))
+                .map(|v| key.variant_name(&v.fields))
                 .unwrap_or_else(|| key.name.clone());
             g.discard_variant(&variant)
         });
@@ -1029,7 +1129,7 @@ impl HttpCache {
         let Ok(mut g) = self.inner.lock() else {
             return CacheLookup::Miss;
         };
-        let known_vary = g.vary_map.get(&key.name).cloned();
+        let known_vary = g.get_vary(&key.name);
         let mut variant_name = known_vary
             .as_deref()
             .map(|v| key.variant_name(v))
@@ -1043,9 +1143,10 @@ impl HttpCache {
                         disk.start_read_name(&variant_name).into_iter().collect::<Vec<_>>(),
                         true,
                     )
-                } else {
-                    // Cold lookup (e.g. after browser restart): try common Vary
-                    // shapes in O(1) first, then fall back to slot-indexed files.
+                } else if key.range.is_some() || disk.slot_count(&key.slot_prefix) <= 1 {
+                    // Cold lookup (e.g. after browser restart) for byte ranges
+                    // (which share slot_prefix across distinct Range offsets) or
+                    // single-record slots: try common Vary shapes in O(1) first.
                     let common_variants = [
                         key.name.clone(),
                         key.variant_name(&["accept-encoding".to_owned()]),
@@ -1064,6 +1165,10 @@ impl HttpCache {
                     } else {
                         (disk.slot_tickets(&key.slot_prefix, 8), false)
                     }
+                } else {
+                    // Multiple variants exist for this slot on disk: inspect
+                    // newest-first so a newer Vary selection always wins.
+                    (disk.slot_tickets(&key.slot_prefix, 8), false)
                 }
             };
             if !tickets.is_empty() {
@@ -1082,30 +1187,33 @@ impl HttpCache {
                     return CacheLookup::Miss;
                 };
                 g = locked;
-                let mut cleanup = None;
+                let mut cleanup = Vec::new();
                 if let Some((ticket, decoded)) = matched {
                     if !g.entries.contains_key(&decoded.variant_name)
                         && g.disk.as_ref().is_some_and(|disk| disk.current(&ticket))
                     {
                         variant_name = decoded.variant_name.clone();
-                        g.remember(
+                        cleanup.extend(g.remember(
                             &key.name,
+                            &key.slot_prefix,
                             &decoded.variant_name,
                             &decoded.vary_fields,
                             decoded.entry,
-                        );
+                            false,
+                        ));
                     } else if g.entries.contains_key(&decoded.variant_name) {
                         variant_name = decoded.variant_name;
                     }
                 } else if let Some(ticket) = corrupt
                     && !g.entries.contains_key(&ticket.name)
                     && g.disk.as_ref().is_some_and(|disk| disk.current(&ticket))
+                    && let Some(path) = g.discard_variant(&ticket.name)
                 {
-                    cleanup = g.discard_variant(&ticket.name);
+                    cleanup.push(path);
                 }
-                if let Some(path) = cleanup {
+                if !cleanup.is_empty() {
                     drop(g);
-                    let _ = std::fs::remove_file(path);
+                    remove_files(cleanup);
                     let Ok(locked) = self.inner.lock() else {
                         return CacheLookup::Miss;
                     };
@@ -1185,7 +1293,7 @@ impl HttpCache {
             .and_then(|e| disk::encode(key, &variant_name, &vary_fields, e));
 
         let stored = entry.is_some();
-        let (write_plan, forget_path) = {
+        let (write_plan, mut stale_paths) = {
             let Ok(mut g) = self.inner.lock() else {
                 return false;
             };
@@ -1194,27 +1302,36 @@ impl HttpCache {
             }) {
                 return false;
             }
-            if let Some(e) = entry {
-                g.remember(&key.name, &variant_name, &vary_fields, e);
+            let mut stale = if let Some(e) = entry {
+                g.remember(
+                    &key.name,
+                    &key.slot_prefix,
+                    &variant_name,
+                    &vary_fields,
+                    e,
+                    true,
+                )
             } else {
                 g.forget(&variant_name);
-            }
+                Vec::new()
+            };
             if let Some(disk) = &mut g.disk {
                 if let Some(rec) = record {
                     let ticket = disk.begin_write(&variant_name);
-                    (Some((ticket, rec)), None)
+                    (Some((ticket, rec)), stale)
                 } else {
-                    (None, disk.forget_detached(&variant_name))
+                    if let Some(p) = disk.forget_detached(&variant_name) {
+                        stale.push(p);
+                    }
+                    (None, stale)
                 }
             } else {
-                (None, None)
+                (None, stale)
             }
         };
 
         // Release `self.inner` Mutex BEFORE all synchronous disk I/O!
-        if let Some(path) = forget_path {
-            let _ = std::fs::remove_file(path);
-        }
+        remove_files(std::mem::take(&mut stale_paths));
         if let Some((ticket, rec)) = write_plan {
             let record_len = rec.len();
             let tmp = match ticket.write_temp(&rec) {
@@ -1234,12 +1351,19 @@ impl HttpCache {
                     return stored;
                 }
             };
+            // Serialize validation + atomic rename + commit per variant stripe
+            // so a paused older writer can never overwrite a newer publication,
+            // while keeping `self.inner` completely unlocked during `fs::rename`.
+            let _stripe_guard = self.publish[publish_stripe(&ticket.name)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let still_valid = self.inner.lock().is_ok_and(|g| {
                 !g.removals.removed(key.created, |s| {
                     in_scope(&key.name, scope_hash(s).as_deref())
                 }) && g.disk.as_ref().is_some_and(|d| d.is_write_current(&ticket))
             });
             if !still_valid {
+                drop(_stripe_guard);
                 let _ = std::fs::remove_file(&tmp);
                 return stored;
             }
@@ -1260,6 +1384,7 @@ impl HttpCache {
                         .map(|d| d.finish_write(ticket, record_len, rename_ok, removed))
                 })
                 .unwrap_or_default();
+            drop(_stripe_guard);
             remove_files(cleanup);
         }
         stored

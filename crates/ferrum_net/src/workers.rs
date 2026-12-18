@@ -58,11 +58,17 @@ fn spawn_worker(p: Arc<Pool>) -> bool {
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
             loop {
-                let job = {
+                let (job, spawn_extra) = {
                     let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(job) = st.queue.pop_front() {
-                            break Some(job);
+                            let extra = if st.queue.len() > st.idle && st.workers < MAX_WORKERS {
+                                st.workers += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            break (Some(job), extra);
                         }
                         st.idle += 1;
                         if st.workers > CORE_WORKERS {
@@ -74,7 +80,7 @@ fn spawn_worker(p: Arc<Pool>) -> bool {
                             st.idle -= 1;
                             if res.timed_out() && st.queue.is_empty() && st.workers > CORE_WORKERS {
                                 st.workers -= 1;
-                                break None;
+                                break (None, false);
                             }
                         } else {
                             st = p.wake.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -82,6 +88,10 @@ fn spawn_worker(p: Arc<Pool>) -> bool {
                         }
                     }
                 };
+                if spawn_extra && !spawn_worker(Arc::clone(&p)) {
+                    let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.workers = st.workers.saturating_sub(1);
+                }
                 let Some(job) = job else {
                     break;
                 };
@@ -114,11 +124,13 @@ pub fn dispatch_http(
             return;
         }
         st.queue.push_back(job);
-        if st.idle == 0 && st.workers < MAX_WORKERS {
+        if st.idle > 0 {
+            p.wake.notify_one();
+        }
+        if st.queue.len() > st.idle && st.workers < MAX_WORKERS {
             st.workers += 1;
             true
         } else {
-            p.wake.notify_one();
             false
         }
     };
@@ -179,6 +191,16 @@ mod tests {
     #[test]
     fn burst_of_twenty_concurrent_jobs_runs_simultaneously() {
         const BURST: usize = 20;
+        // Warm up at least one worker and let it go idle before submitting the burst
+        // to ensure queued demand grows the pool even while idle > 0.
+        let (warm_tx, warm_rx) = mpsc::channel();
+        dispatch_http(
+            || Err("warm".into()),
+            move |r| warm_tx.send(r.err().unwrap()).unwrap(),
+        );
+        assert_eq!(warm_rx.recv_timeout(Duration::from_secs(5)).unwrap(), "warm");
+        std::thread::sleep(Duration::from_millis(10));
+
         let barrier = Arc::new(Barrier::new(BURST));
         let (tx, rx) = mpsc::channel();
         for _ in 0..BURST {

@@ -572,6 +572,51 @@ fn concurrent_disk_writes_and_reads_do_not_deadlock_or_corrupt() {
 }
 
 #[test]
+fn vary_index_is_bounded_and_newer_vary_shape_replaces_old_across_restart() {
+    // 1. RAM-only cache must bound vary_map size when many distinct Vary URLs are evicted.
+    let ram_cache = HttpCache::new();
+    let cap = RAM[0].entries + RAM[1].entries;
+    for i in 0..(cap + 64) {
+        let url = format!("https://vary-bound.test/item/{i}");
+        let mut resp = response(&url, "max-age=600");
+        resp.headers.push(("Vary".into(), "X-Theme".into()));
+        let key = Key::new(&url, "", &[("X-Theme".into(), "dark".into())]);
+        assert!(ram_cache.save(&key, &resp));
+    }
+    assert!(
+        ram_cache.inner.lock().unwrap().vary_map.len() <= cap,
+        "vary_map exceeded RAM cache bound"
+    );
+
+    // 2. Replacing a non-varying disk entry with a newer Vary: X-Mode entry
+    // must select the newer representation after a persistent cache restart.
+    let tmp = Temp::new("vary-upgrade");
+    let url = "https://vary-upgrade.test/config";
+    let k_one = Key::new(url, "", &[("X-Mode".into(), "one".into())]);
+    let k_two = Key::new(url, "", &[("X-Mode".into(), "two".into())]);
+    {
+        let cache = HttpCache::new_persistent(tmp.0.clone());
+        let mut old = response(url, "max-age=600");
+        old.body = b"old-no-vary".to_vec();
+        assert!(cache.save(&k_one, &old));
+
+        let mut newer = response(url, "max-age=600");
+        newer.headers.push(("Vary".into(), "X-Mode".into()));
+        newer.body = b"new-vary-one".to_vec();
+        assert!(cache.save(&k_one, &newer));
+    }
+    let reopened = HttpCache::new_persistent(tmp.0.clone());
+    let CacheLookup::Fresh(hit) = reopened.find(&k_one, false) else {
+        panic!("expected fresh hit for newer Vary: X-Mode entry after restart");
+    };
+    assert_eq!(hit.body, b"new-vary-one");
+    assert!(
+        matches!(reopened.find(&k_two, false), CacheLookup::Miss),
+        "different X-Mode must not hit old non-varying record after restart"
+    );
+}
+
+#[test]
 fn static_cookie_effect_requires_revalidation_and_is_removed_in_memory() {
     let cache = HttpCache::new();
     let key = style_key("A", "1");

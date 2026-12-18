@@ -296,10 +296,20 @@ impl Disk {
         })
     }
 
+    pub fn slot_count(&self, slot_prefix: &str) -> usize {
+        self.by_slot.get(slot_prefix).map_or(0, Vec::len)
+    }
+
     pub fn slot_tickets(&mut self, slot_prefix: &str, limit: usize) -> Vec<ReadTicket> {
-        let Some(names) = self.by_slot.get(slot_prefix).cloned() else {
+        let Some(mut names) = self.by_slot.get(slot_prefix).cloned() else {
             return Vec::new();
         };
+        // Inspect newest records first so a newer Vary shape always beats an older record.
+        names.sort_by(|a, b| {
+            let ua = self.files.get(a).map_or(0, |i| i.used);
+            let ub = self.files.get(b).map_or(0, |i| i.used);
+            ub.cmp(&ua)
+        });
         let mut tickets = Vec::new();
         for name in names.into_iter().take(limit) {
             if let Some(t) = self.start_read_name(&name) {
@@ -307,6 +317,21 @@ impl Disk {
             }
         }
         tickets
+    }
+
+    pub fn forget_slot_except(&mut self, slot_prefix: &str, keep: &str) -> Vec<PathBuf> {
+        let Some(names) = self.by_slot.get(slot_prefix).cloned() else {
+            return Vec::new();
+        };
+        let mut paths = Vec::new();
+        for name in names {
+            if name != keep
+                && let Some(p) = self.forget_detached(&name)
+            {
+                paths.push(p);
+            }
+        }
+        paths
     }
 
     pub fn current(&self, ticket: &ReadTicket) -> bool {
