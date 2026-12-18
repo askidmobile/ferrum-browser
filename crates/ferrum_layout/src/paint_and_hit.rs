@@ -1709,6 +1709,50 @@ pub fn find_scrollable_container_at(
 }
 
 impl LayoutTree {
+    fn wheel_targets_from_index(
+        &self,
+        placed: &PlacedView<'_>,
+        mut index: usize,
+        zoom: f32,
+        delta: (f32, f32),
+    ) -> [Option<(NodeId, f32)>; 2] {
+        use ferrum_css::style::Overflow;
+        let mut targets = [None, None];
+        let mut need_x = delta.0.abs() > 0.01;
+        let mut need_y = delta.1.abs() > 0.01;
+        while need_x || need_y {
+            let node = placed.node(index);
+            let try_x = need_x
+                && node.style.overflow_hidden
+                && matches!(node.style.overflow_x, Overflow::Scroll | Overflow::Auto);
+            let try_y = need_y && node.style.overflow_y_scrollable;
+            if (try_x || try_y)
+                && let Some(id) = node.dom_node
+            {
+                let (max_x, max_y) = self.static_nodes[index].scroll_limits;
+                let item = placed.item(index);
+                for (axis, enabled, current, limit, d, need) in [
+                    (0, try_x, item.local_x, max_x, delta.0, &mut need_x),
+                    (1, try_y, item.local_y, max_y, delta.1, &mut need_y),
+                ] {
+                    if !enabled || limit == 0. {
+                        continue;
+                    }
+                    let next = (current + d / zoom).clamp(limit.min(0.), limit.max(0.));
+                    if (next - current).abs() > 0.01 || node.is_fixed {
+                        targets[axis] = Some((id, next));
+                        *need = false;
+                    }
+                }
+            }
+            let Some(parent) = placed.item(index).parent else {
+                break;
+            };
+            index = parent;
+        }
+        targets
+    }
+
     /// Resolve both wheel axes with one hit test. An exhausted inner axis
     /// can bubble to a scrollable ancestor without moving the other axis.
     pub fn wheel_targets(
@@ -1720,41 +1764,58 @@ impl LayoutTree {
         offsets: &dyn ElementScroll,
         delta: (f32, f32),
     ) -> [Option<(NodeId, f32)>; 2] {
-        use ferrum_css::style::Overflow;
-        let mut targets = [None, None];
         if !viewport.contains(point.0, point.1) {
-            return targets;
+            return [None, None];
         }
         let z = zoom.max(0.1);
         let placed = self.placements(page.0 / z, page.1 / z, Some(offsets));
         let (x, y) = ((point.0 - viewport.x) / z, (point.1 - viewport.y) / z);
-        let Some((mut index, _, _)) = front_hit(self, &placed, x, y) else { return targets };
-        let mut need_x = delta.0.abs() > 0.01;
-        let mut need_y = delta.1.abs() > 0.01;
-        while need_x || need_y {
-            let node = placed.node(index);
-            let try_x = need_x && node.style.overflow_hidden
-                && matches!(node.style.overflow_x, Overflow::Scroll | Overflow::Auto);
-            let try_y = need_y && node.style.overflow_y_scrollable;
-            if (try_x || try_y) && let Some(id) = node.dom_node {
-                let (max_x, max_y) = self.static_nodes[index].scroll_limits;
-                let item = placed.item(index);
-                for (axis, enabled, current, limit, d, need) in [
-                    (0, try_x, item.local_x, max_x, delta.0, &mut need_x),
-                    (1, try_y, item.local_y, max_y, delta.1, &mut need_y),
-                ] {
-                    if !enabled || limit == 0. { continue; }
-                    let next = (current + d / z).clamp(limit.min(0.), limit.max(0.));
-                    if (next - current).abs() > 0.01 || node.is_fixed {
-                        targets[axis] = Some((id, next));
-                        *need = false;
-                    }
-                }
-            }
-            let Some(parent) = placed.item(index).parent else { break };
-            index = parent;
+        let Some((index, _, _)) = front_hit(self, &placed, x, y) else {
+            return [None, None];
+        };
+        self.wheel_targets_from_index(&placed, index, z, delta)
+    }
+
+    /// Perform both wheel event hit-testing and scrollable-target resolution
+    /// using a single `PlacedView` and hit-test traversal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wheel_hit_and_targets(
+        &self,
+        doc: &Document,
+        styles: &HashMap<NodeId, ComputedStyle>,
+        sprites: Option<&ferrum_image::svg::SvgSprites>,
+        viewport: Rect,
+        point: (f32, f32),
+        page: (f32, f32),
+        zoom: f32,
+        offsets: &dyn ElementScroll,
+        delta: (f32, f32),
+    ) -> (Option<(NodeId, f32, f32)>, [Option<(NodeId, f32)>; 2]) {
+        if !viewport.contains(point.0, point.1) {
+            return (None, [None, None]);
         }
-        targets
+        let z = zoom.max(0.1);
+        let placed = self.placements(page.0 / z, page.1 / z, Some(offsets));
+        let (x, y) = ((point.0 - viewport.x) / z, (point.1 - viewport.y) / z);
+        let mut svg = InlineSvg::new(doc, styles).with_sprites(sprites);
+        let Some((index, nid, bb)) =
+            front_hit_with_svg(self, &placed, x, y, Some((doc, &mut svg)))
+        else {
+            return (None, [None, None]);
+        };
+        let world = placed.item(index).world;
+        let hit = if world == Affine::IDENTITY {
+            Some((nid, x - bb.x, y - bb.y))
+        } else {
+            world
+                .inverse()
+                .map(|inv| {
+                    let (lx, ly) = inv.point(x, y);
+                    (nid, lx - bb.x, ly - bb.y)
+                })
+        };
+        let targets = self.wheel_targets_from_index(&placed, index, z, delta);
+        (hit, targets)
     }
 }
 
