@@ -1056,6 +1056,57 @@ fn extra_connection_refusal_falls_back_to_healthy_h2_session() {
 }
 
 #[test]
+fn large_upload_receives_early_413_with_large_peer_windows() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/upload", listener.local_addr().unwrap())).unwrap();
+
+    let peer = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut preface = [0; 24];
+        s.read_exact(&mut preface).unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+        // Advertise huge 64 MiB stream + connection windows so the client's H2
+        // flow-control window never closes during a 16 MiB POST.
+        let big_win: u32 = 64 * 1024 * 1024;
+        let mut settings = Vec::new();
+        settings.extend_from_slice(&4u16.to_be_bytes());
+        settings.extend_from_slice(&big_win.to_be_bytes());
+        write_frame(&mut s, 4, 0, 0, &settings);
+        write_frame(&mut s, 8, 0, 0, &(big_win - 65535).to_be_bytes());
+
+        // Read client frames until HEADERS arrives on stream 1, then immediately
+        // reply with 413 Payload Too Large and STOP reading the upload body!
+        loop {
+            let (kind, flags, id, _) = read_frame(&mut s);
+            if kind == 4 && flags & 1 == 0 {
+                write_frame(&mut s, 4, 1, 0, &[]);
+            } else if kind == 1 && id > 0 {
+                // Literal status 413 without indexing: 0x08 (index 8 = :status), len 3, "413"
+                write_frame(&mut s, 1, 4, id, &[0x08, 0x03, b'4', b'1', b'3']);
+                write_frame(&mut s, 0, 1, id, b"too large");
+                // Intentionally hold the socket open without draining the remaining
+                // 16 MiB upload body to reproduce early-response upload stall!
+                thread::sleep(Duration::from_millis(500));
+                break;
+            }
+        }
+    });
+
+    let mut http = client();
+    http.read_timeout = Duration::from_secs(3);
+    let body = vec![b'x'; 16 * 1024 * 1024];
+    let req = HttpRequest::post(url, "application/octet-stream", body);
+    let resp = http
+        .send(req)
+        .expect("early 413 must be serviced between upload batches without timing out");
+    assert_eq!(resp.status, 413);
+    assert_eq!(resp.body, b"too large");
+    peer.join().unwrap();
+}
+
+#[test]
 #[ignore = "Live benchmark against market.yandex.ru / avatars.mds.yandex.net"]
 fn bench_live_avatars_h2_and_disk_cache() {
     use ferrum_net::{HttpCache, ResourceKind, ResourcePolicy};

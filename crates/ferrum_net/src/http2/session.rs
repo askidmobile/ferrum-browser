@@ -623,9 +623,7 @@ impl Session {
                 }
             }
             first = false;
-            if self.has_writable_body() {
-                continue;
-            }
+            let more_upload = self.has_writable_body();
 
             let can_accept_jobs = !self.draining
                 && self.waiting.is_none()
@@ -651,7 +649,10 @@ impl Session {
                     .max(Duration::from_millis(1))
             };
 
-            let should_read = if stream.has_buffered_data() {
+            // Between bounded upload batches, poll the socket non-blocking without
+            // sleeping so early responses (e.g. 413), RST_STREAM, GOAWAY, or sibling
+            // stream frames are serviced immediately even with large peer windows.
+            let should_read = if stream.has_buffered_data() || more_upload {
                 true
             } else {
                 match waiter

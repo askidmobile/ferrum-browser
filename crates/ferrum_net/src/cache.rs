@@ -1193,12 +1193,47 @@ impl HttpCache {
                 drop(g);
                 let mut matched = None;
                 let mut corrupt = None;
+                let mut vary_hint: Option<Vec<String>> = None;
                 for ticket in tickets {
-                    if let Some(decoded) = ticket.read(key) {
-                        matched = Some((ticket, decoded));
-                        break;
-                    } else if exact_lookup {
-                        corrupt = Some(ticket);
+                    match ticket.read_outcome(key) {
+                        disk::ReadOutcome::Matched(decoded) => {
+                            matched = Some((ticket, decoded));
+                            break;
+                        }
+                        disk::ReadOutcome::VaryHint(fields) => {
+                            // Found the slot's newest valid Vary header shape: jump
+                            // directly in O(1) to this request's exact variant name.
+                            if !exact_lookup {
+                                vary_hint = Some(fields);
+                                break;
+                            }
+                        }
+                        disk::ReadOutcome::InvalidOrOtherKey => {
+                            if exact_lookup {
+                                corrupt = Some(ticket);
+                            }
+                        }
+                    }
+                }
+                if matched.is_none()
+                    && let Some(fields) = vary_hint
+                {
+                    let direct_name = key.variant_name(&fields);
+                    let direct_ticket = self
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|mut locked| locked.disk.as_mut()?.start_read_name(&direct_name));
+                    if let Some(ticket) = direct_ticket {
+                        match ticket.read_outcome(key) {
+                            disk::ReadOutcome::Matched(decoded) => {
+                                matched = Some((ticket, decoded));
+                            }
+                            disk::ReadOutcome::InvalidOrOtherKey => {
+                                corrupt = Some(ticket);
+                            }
+                            disk::ReadOutcome::VaryHint(_) => {}
+                        }
                     }
                 }
                 let Ok(locked) = self.inner.lock() else {
@@ -1207,6 +1242,9 @@ impl HttpCache {
                 g = locked;
                 let mut cleanup = Vec::new();
                 if let Some((ticket, decoded)) = matched {
+                    if let Some(disk) = &mut g.disk {
+                        disk.touch_name(&ticket.name);
+                    }
                     if !g.entries.contains_key(&decoded.variant_name)
                         && g.disk.as_ref().is_some_and(|disk| disk.current(&ticket))
                     {

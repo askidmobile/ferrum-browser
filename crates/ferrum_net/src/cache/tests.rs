@@ -738,3 +738,50 @@ fn forget_slot_except_cancels_unpublished_pending_writes_of_older_vary_shape() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cold_restart_discovers_oldest_variant_beyond_eight_vary_entries() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-cold-vary-many-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let url = "https://cdn.example/localized";
+    {
+        let cache = HttpCache::new_persistent(dir.clone());
+        for i in 0..12 {
+            let lang = format!("lang-{i:02}");
+            let key = Key::new(
+                url,
+                "https://app.example",
+                &[("Accept-Language".into(), lang.clone())],
+            );
+            let mut resp = response(url, "public, max-age=600");
+            resp.headers.push(("Vary".into(), "Accept-Language".into()));
+            resp.body = format!("body-{lang}").into_bytes();
+            assert!(cache.save(&key, &resp));
+        }
+        assert_eq!(cache.stats().disk_entries, 12);
+    }
+
+    // Reopen cold cache (`vary_map` empty) and immediately fetch the OLDEST
+    // variant (`lang-00`, well beyond the first 8 entries).
+    let reopened = HttpCache::new_persistent(dir.clone());
+    assert_eq!(reopened.stats().disk_entries, 12);
+    for idx in [0usize, 1, 11, 5] {
+        let lang = format!("lang-{idx:02}");
+        let key = Key::new(
+            url,
+            "https://app.example",
+            &[("Accept-Language".into(), lang.clone())],
+        );
+        let CacheLookup::Fresh(hit) = reopened.find(&key, false) else {
+            panic!("expected cold disk hit for {lang} among 12 Vary variants");
+        };
+        assert_eq!(hit.body, format!("body-{lang}").into_bytes());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

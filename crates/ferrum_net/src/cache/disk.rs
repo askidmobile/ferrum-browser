@@ -300,11 +300,20 @@ impl Disk {
         self.by_slot.get(slot_prefix).map_or(0, Vec::len)
     }
 
-    pub fn slot_tickets(&mut self, slot_prefix: &str, limit: usize) -> Vec<ReadTicket> {
+    pub fn touch_name(&mut self, name: &str) {
+        let next_seq = self.seq + 1;
+        if let Some(item) = self.files.get_mut(name) {
+            item.used = next_seq;
+            self.seq = next_seq;
+        }
+    }
+
+    pub fn slot_tickets(&self, slot_prefix: &str, limit: usize) -> Vec<ReadTicket> {
         let Some(mut names) = self.by_slot.get(slot_prefix).cloned() else {
             return Vec::new();
         };
-        // Inspect newest records first so a newer Vary shape always beats an older record.
+        // Inspect newest records first so a newer Vary shape always beats an
+        // older record, without mutating LRU `used` counters during probing.
         names.sort_by(|a, b| {
             let ua = self.files.get(a).map_or(0, |i| i.used);
             let ub = self.files.get(b).map_or(0, |i| i.used);
@@ -312,8 +321,13 @@ impl Disk {
         });
         let mut tickets = Vec::new();
         for name in names.into_iter().take(limit) {
-            if let Some(t) = self.start_read_name(&name) {
-                tickets.push(t);
+            if let Some(item) = self.files.get(&name) {
+                tickets.push(ReadTicket {
+                    path: self.dir.join(&name),
+                    name,
+                    bytes: item.bytes,
+                    revision: item.revision,
+                });
             }
         }
         tickets
@@ -423,20 +437,40 @@ impl WriteTicket {
     }
 }
 
+pub(super) enum ReadOutcome {
+    Matched(DecodedRecord),
+    VaryHint(Vec<String>),
+    InvalidOrOtherKey,
+}
+
 impl ReadTicket {
-    /// Strictly read-only file open with no `set_modified` NTFS metadata write.
-    /// LRU recency is tracked in memory by `Disk::start_read_name`.
+    #[cfg(test)]
     pub fn read(&self, key: &Key) -> Option<DecodedRecord> {
-        let file = fs::File::open(&self.path).ok()?;
-        if file.metadata().ok()?.len() != self.bytes as u64 || self.bytes as u64 > MAX_RECORD {
-            return None;
+        match self.read_outcome(key) {
+            ReadOutcome::Matched(decoded) => Some(decoded),
+            _ => None,
+        }
+    }
+
+    /// Strictly read-only file open with no `set_modified` NTFS metadata write.
+    /// LRU recency is tracked in memory by `Disk::start_read_name` / `touch_name`.
+    pub fn read_outcome(&self, key: &Key) -> ReadOutcome {
+        let Ok(file) = fs::File::open(&self.path) else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
+        let Ok(meta) = file.metadata() else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
+        if meta.len() != self.bytes as u64 || self.bytes as u64 > MAX_RECORD {
+            return ReadOutcome::InvalidOrOtherKey;
         }
         let mut bytes = Vec::with_capacity(self.bytes);
-        (&file).take(MAX_RECORD + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() != self.bytes {
-            return None;
+        if (&file).take(MAX_RECORD + 1).read_to_end(&mut bytes).is_err()
+            || bytes.len() != self.bytes
+        {
+            return ReadOutcome::InvalidOrOtherKey;
         }
-        decode(key, bytes)
+        decode_outcome(key, bytes)
     }
 }
 
@@ -499,45 +533,81 @@ fn string(input: &mut &[u8]) -> Option<String> {
     Some(std::str::from_utf8(head).ok()?.to_owned())
 }
 
-fn decode(key: &Key, mut bytes: Vec<u8>) -> Option<DecodedRecord> {
-    let (mut input, hash) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+fn decode_outcome(key: &Key, bytes: Vec<u8>) -> ReadOutcome {
+    let Some((mut input, hash)) = bytes.len().checked_sub(32).and_then(|n| bytes.split_at_checked(n))
+    else {
+        return ReadOutcome::InvalidOrOtherKey;
+    };
     if Sha2::Sha256.hash(input) != hash {
-        return None;
+        return ReadOutcome::InvalidOrOtherKey;
     }
     let legacy = input.starts_with(b"FRC4");
     let (stored_variant, vary_fields) = if legacy {
-        input = input.strip_prefix(b"FRC4")?;
-        let stored = string(&mut input)?;
+        let Some(rest) = input.strip_prefix(b"FRC4") else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
+        input = rest;
+        let Some(stored) = string(&mut input) else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
         if stored != key.name {
-            return None;
+            return ReadOutcome::InvalidOrOtherKey;
         }
         (stored, Vec::new())
     } else {
-        input = input.strip_prefix(MAGIC)?;
-        let stored_variant = string(&mut input)?;
-        let stored_base = string(&mut input)?;
+        let Some(rest) = input.strip_prefix(MAGIC) else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
+        input = rest;
+        let (Some(stored_variant), Some(stored_base)) = (string(&mut input), string(&mut input))
+        else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
         if stored_base != key.name || !owned(&stored_variant) {
-            return None;
+            return ReadOutcome::InvalidOrOtherKey;
         }
-        let vary_len = u32::from_be_bytes(take(&mut input)?) as usize;
+        let Some(vary_len_bytes) = take(&mut input) else {
+            return ReadOutcome::InvalidOrOtherKey;
+        };
+        let vary_len = u32::from_be_bytes(vary_len_bytes) as usize;
         if vary_len > 64 {
-            return None;
+            return ReadOutcome::InvalidOrOtherKey;
         }
         let mut vary_fields = Vec::with_capacity(vary_len);
         for _ in 0..vary_len {
-            let f = string(&mut input)?;
+            let Some(f) = string(&mut input) else {
+                return ReadOutcome::InvalidOrOtherKey;
+            };
             if !is_valid_header_name(&f) || f.eq_ignore_ascii_case("cookie") {
-                return None;
+                return ReadOutcome::InvalidOrOtherKey;
             }
             vary_fields.push(f);
         }
         // Verify the current request's Vary-nominated headers produce the exact
-        // variant digest stored inside the checksummed record.
+        // variant digest stored inside the checksummed record. If not, return
+        // `VaryHint` so cold discovery can jump directly in O(1) to the exact
+        // variant for this request even when a slot holds >8 persisted variants.
         if key.variant_name(&vary_fields) != stored_variant {
-            return None;
+            return ReadOutcome::VaryHint(vary_fields);
         }
         (stored_variant, vary_fields)
     };
+    let remaining_offset = bytes.len() - 32 - input.len();
+    match decode_rest(key, legacy, stored_variant, vary_fields, remaining_offset, bytes) {
+        Some(decoded) => ReadOutcome::Matched(decoded),
+        None => ReadOutcome::InvalidOrOtherKey,
+    }
+}
+
+fn decode_rest(
+    key: &Key,
+    legacy: bool,
+    stored_variant: String,
+    vary_fields: Vec<String>,
+    offset: usize,
+    mut bytes: Vec<u8>,
+) -> Option<DecodedRecord> {
+    let mut input = &bytes[offset..bytes.len() - 32];
     let status = u16::from_be_bytes(take(&mut input)?);
     if if key.range.is_some() {
         status != 206
