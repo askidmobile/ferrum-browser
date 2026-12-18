@@ -80,21 +80,6 @@ fn point_in_rounded_rect(x: f32, y: f32, x0: f32, y0: f32, w: f32, h: f32, rx: f
     dx * dx + dy * dy <= 1.0
 }
 
-fn dist_sq_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let len_sq = abx * abx + aby * aby;
-    if len_sq <= 1e-12 {
-        let dx = px - ax;
-        let dy = py - ay;
-        return dx * dx + dy * dy;
-    }
-    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
-    let dx = px - (ax + t * abx);
-    let dy = py - (ay + t * aby);
-    dx * dx + dy * dy
-}
-
 fn point_in_paths(px: f32, py: f32, paths: &Paths, even_odd: bool) -> bool {
     let mut winding = 0i32;
     let mut crossings = 0u32;
@@ -131,24 +116,62 @@ fn point_in_paths(px: f32, py: f32, paths: &Paths, even_odd: bool) -> bool {
     }
 }
 
-fn point_near_paths(px: f32, py: f32, paths: &Paths, half_stroke: f32) -> bool {
+fn point_near_paths(
+    px: f32,
+    py: f32,
+    paths: &Paths,
+    half_stroke: f32,
+    linecap: StrokeLineCap,
+) -> bool {
     if half_stroke <= 0.0 {
         return false;
     }
-    let limit_sq = half_stroke * half_stroke;
     for (pts, closed) in paths {
         if pts.len() < 2 {
             continue;
         }
-        for w in pts.windows(2) {
-            if dist_sq_to_segment(px, py, w[0].0, w[0].1, w[1].0, w[1].1) <= limit_sq {
-                return true;
+        let seg_count = if *closed { pts.len() } else { pts.len() - 1 };
+        for k in 0..seg_count {
+            let a = pts[k];
+            let b = pts[(k + 1) % pts.len()];
+            let abx = b.0 - a.0;
+            let aby = b.1 - a.1;
+            let ab_len2 = abx * abx + aby * aby;
+            let open_start = !*closed && k == 0;
+            let open_end = !*closed && k + 1 == seg_count;
+
+            if ab_len2 <= 1e-10 {
+                if !(open_start && open_end) || linecap == StrokeLineCap::Butt {
+                    continue;
+                }
+                let dx = px - a.0;
+                let dy = py - a.1;
+                let dist = match linecap {
+                    StrokeLineCap::Round => dx.hypot(dy),
+                    StrokeLineCap::Square => dx.abs().max(dy.abs()),
+                    StrokeLineCap::Butt => unreachable!(),
+                };
+                if dist <= half_stroke {
+                    return true;
+                }
+                continue;
             }
-        }
-        if *closed {
-            let first = pts[0];
-            let last = pts[pts.len() - 1];
-            if dist_sq_to_segment(px, py, last.0, last.1, first.0, first.1) <= limit_sq {
+            let ab_len = ab_len2.sqrt();
+            let ux = abx / ab_len;
+            let uy = aby / ab_len;
+            if stroke_segment_sd(
+                px,
+                py,
+                a,
+                ux,
+                uy,
+                ab_len,
+                half_stroke,
+                linecap,
+                open_start,
+                open_end,
+            ) <= 0.0
+            {
                 return true;
             }
         }
@@ -248,14 +271,19 @@ fn hit_shape(
         && let Some((paths, _)) = transformed_shape_paths(e, state)
     {
         let half_stroke = transformed_stroke_width(state) * 0.5;
+        let pad = if state.stroke_linecap == StrokeLineCap::Square {
+            half_stroke * std::f32::consts::SQRT_2
+        } else {
+            half_stroke
+        };
         let [bx, by, bw, bh] = geometry::bounds(&paths);
         if bx.is_finite()
             && by.is_finite()
-            && px >= bx - half_stroke
-            && px <= bx + bw + half_stroke
-            && py >= by - half_stroke
-            && py <= by + bh + half_stroke
-            && point_near_paths(px, py, &paths, half_stroke)
+            && px >= bx - pad
+            && px <= bx + bw + pad
+            && py >= by - pad
+            && py <= by + bh + pad
+            && point_near_paths(px, py, &paths, half_stroke, state.stroke_linecap)
         {
             return true;
         }
@@ -958,5 +986,57 @@ mod tests {
         // top is y=75, bottom is y=85, distance from (80, 80) is exactly 5.0 == half_w! So check (80, 68) outside).
         assert_eq!(img.data[((68 * 160 + 80) * 4 + 3) as usize], 0);
         assert_eq!(svg.hit_test(root, 160.0, 100.0, 80.0, 68.0), None);
+    }
+
+    #[test]
+    fn hit_tests_stroke_linecaps_match_painted_butt_round_and_square_caps() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 150 150">
+                <line id="butt" x1="20" y1="20" x2="80" y2="20" stroke="#ff0000" stroke-width="10"/>
+                <line id="round" x1="20" y1="50" x2="80" y2="50" stroke="#0000ff" stroke-width="10" stroke-linecap="round"/>
+                <line id="square" x1="20" y1="80" x2="80" y2="80" stroke="#00aa00" stroke-width="10" stroke-linecap="square"/>
+                <line id="diag" x1="50" y1="100" x2="100" y2="150" stroke="#9333ea" stroke-width="40" stroke-linecap="square"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+        let img = svg.image(root, 150, 150, [0, 0, 0, 255]).unwrap();
+        let alpha = |x: u32, y: u32| img.data[((y * 150 + x) * 4 + 3) as usize];
+
+        // Default butt cap: (17, 20) is outside x=20 and transparent -> must NOT hit.
+        assert_eq!(alpha(17, 20), 0);
+        assert_eq!(svg.hit_test(root, 150.0, 150.0, 17.0, 20.0), None);
+        assert_eq!(
+            svg.hit_test(root, 150.0, 150.0, 20.0, 20.0),
+            doc.get_element_by_id("butt")
+        );
+
+        // Round cap: (17.5, 50.5) has dist=2.55 <= 5 -> hits; (15.5, 46.5) has dist=5.70 > 5 -> misses.
+        assert!(alpha(17, 50) > 200);
+        assert_eq!(
+            svg.hit_test(root, 150.0, 150.0, 17.5, 50.5),
+            doc.get_element_by_id("round")
+        );
+        assert_eq!(alpha(15, 46), 0);
+        assert_eq!(svg.hit_test(root, 150.0, 150.0, 15.5, 46.5), None);
+
+        // Square cap: same corner offset (15.5, 76.5) has |dx|=4.5<=5, |dy|=3.5<=5 -> hits; (14.5, 80.5) -> misses.
+        assert!(alpha(15, 76) > 200);
+        assert_eq!(
+            svg.hit_test(root, 150.0, 150.0, 15.5, 76.5),
+            doc.get_element_by_id("square")
+        );
+        assert_eq!(alpha(14, 80), 0);
+        assert_eq!(svg.hit_test(root, 150.0, 150.0, 14.5, 80.5), None);
+
+        // Diagonal 45-degree square cap corner at (24, 100) lies beyond half_w=20 (up to 20*sqrt(2)~28.3).
+        assert!(alpha(24, 100) > 200);
+        assert_eq!(
+            svg.hit_test(root, 150.0, 150.0, 24.0, 100.0),
+            doc.get_element_by_id("diag")
+        );
     }
 }

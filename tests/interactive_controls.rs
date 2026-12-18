@@ -1215,3 +1215,84 @@ fn pointer_capture_in_reflected_iframe_preserves_inverse_transform_coordinates()
         "down:120|move:110|move:-20|up:110"
     );
 }
+
+#[test]
+fn outer_pointer_capture_keeps_chorded_press_over_iframe_and_releases_cleanly() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><body style="margin:0">
+        <button id="cap" style="position:absolute;left:10px;top:10px;width:80px;height:40px">Drag</button>
+        <iframe id="f" style="position:absolute;left:120px;top:10px;width:160px;height:100px;border:0"
+            srcdoc="<!doctype html><body style='margin:0'><div id='inner' style='width:160px;height:100px;background:#e2e8f0'></div>
+            <script>
+            document.getElementById('inner').addEventListener('pointerdown', () => parent.postMessage('iframe-down', '*'));
+            document.getElementById('inner').addEventListener('mousedown', () => parent.postMessage('iframe-mousedown', '*'));
+            </script></body>"></iframe>
+        <script>
+        window.__log = [];
+        window.addEventListener('message', e => window.__log.push(String(e.data)));
+        const cap = document.getElementById('cap');
+        cap.addEventListener('pointerdown', e => {
+            cap.setPointerCapture(e.pointerId);
+            window.__log.push('down:' + e.button + ':' + e.buttons);
+        });
+        cap.addEventListener('pointermove', e => {
+            if (e.buttons === 5 || e.buttons === 4) {
+                window.__log.push('chord:' + e.button + ':' + e.buttons);
+            }
+        });
+        cap.addEventListener('pointerup', e => {
+            window.__log.push('up:' + e.button + ':' + e.buttons);
+        });
+        cap.addEventListener('lostpointercapture', () => {
+            window.__log.push('lost:' + cap.hasPointerCapture(1));
+        });
+        </script>
+        </body>"##,
+        400,
+        300,
+    );
+    let vp = p.vp();
+    for _ in 0..20 {
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // 1. Press Left on #cap (acquires pointer capture).
+    p.mouse_down(vp.x + 40.0, vp.y + 30.0);
+    // 2. Move over iframe.
+    p.mouse_move(vp.x + 180.0, vp.y + 50.0);
+    // 3. Press Middle button over iframe (chorded press must stay on #cap, not enter iframe).
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Middle,
+            x: vp.x + 180.0,
+            y: vp.y + 50.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.app.tick(&mut p.window);
+    // 4. Release Left, then release Middle over iframe.
+    p.mouse_up(vp.x + 180.0, vp.y + 50.0);
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Middle,
+            x: vp.x + 180.0,
+            y: vp.y + 50.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    for _ in 0..5 {
+        p.app.tick(&mut p.window);
+    }
+    assert_eq!(
+        p.eval("window.__log.join('|')"),
+        "down:0:1|chord:1:5|chord:0:4|up:1:0|lost:false"
+    );
+    assert_eq!(
+        p.eval("String(document.getElementById('cap').hasPointerCapture(1))"),
+        "false"
+    );
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+}

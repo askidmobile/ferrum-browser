@@ -1313,6 +1313,58 @@ fn dash_subpaths(
     out
 }
 
+/// Signed distance from `(fx, fy)` to a stroked segment `(a, b)` with half-width `half_w`
+/// and `linecap` (shared between `rasterize_stroke` and SVG stroke hit-testing).
+#[inline]
+fn stroke_segment_sd(
+    fx: f32,
+    fy: f32,
+    a: (f32, f32),
+    ux: f32,
+    uy: f32,
+    ab_len: f32,
+    half_w: f32,
+    linecap: StrokeLineCap,
+    open_start: bool,
+    open_end: bool,
+) -> f32 {
+    let rx = fx - a.0;
+    let ry = fy - a.1;
+    let s = rx * ux + ry * uy;
+    let d_perp = (rx * uy - ry * ux).abs();
+    if s < 0.0 {
+        if !open_start || linecap == StrokeLineCap::Round {
+            (-s).hypot(d_perp) - half_w
+        } else if linecap == StrokeLineCap::Butt {
+            (-s).hypot((d_perp - half_w).max(0.0))
+        } else {
+            let ex = -s - half_w;
+            let ey = d_perp - half_w;
+            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+        }
+    } else if s > ab_len {
+        let past = s - ab_len;
+        if !open_end || linecap == StrokeLineCap::Round {
+            past.hypot(d_perp) - half_w
+        } else if linecap == StrokeLineCap::Butt {
+            past.hypot((d_perp - half_w).max(0.0))
+        } else {
+            let ex = past - half_w;
+            let ey = d_perp - half_w;
+            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
+        }
+    } else {
+        let mut sd = d_perp - half_w;
+        if open_start && linecap == StrokeLineCap::Butt {
+            sd = sd.max(-s);
+        }
+        if open_end && linecap == StrokeLineCap::Butt {
+            sd = sd.max(s - ab_len);
+        }
+        sd
+    }
+}
+
 /// Anti-aliased SDF stroke rasterizer supporting butt, round, and square linecaps.
 fn rasterize_stroke(
     img: &mut RgbaImage,
@@ -1403,41 +1455,9 @@ fn rasterize_stroke(
                 let fy = py as f32 + 0.5;
                 for px in x0..x1 {
                     let fx = px as f32 + 0.5;
-                    let rx = fx - a.0;
-                    let ry = fy - a.1;
-                    let s = rx * ux + ry * uy;
-                    let d_perp = (rx * uy - ry * ux).abs();
-                    let sd = if s < 0.0 {
-                        if !open_start || linecap == StrokeLineCap::Round {
-                            (-s).hypot(d_perp) - half_w
-                        } else if linecap == StrokeLineCap::Butt {
-                            (-s).hypot((d_perp - half_w).max(0.0))
-                        } else {
-                            let ex = -s - half_w;
-                            let ey = d_perp - half_w;
-                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
-                        }
-                    } else if s > ab_len {
-                        let past = s - ab_len;
-                        if !open_end || linecap == StrokeLineCap::Round {
-                            past.hypot(d_perp) - half_w
-                        } else if linecap == StrokeLineCap::Butt {
-                            past.hypot((d_perp - half_w).max(0.0))
-                        } else {
-                            let ex = past - half_w;
-                            let ey = d_perp - half_w;
-                            ex.max(0.0).hypot(ey.max(0.0)) + ex.max(ey).min(0.0)
-                        }
-                    } else {
-                        let mut sd = d_perp - half_w;
-                        if open_start && linecap == StrokeLineCap::Butt {
-                            sd = sd.max(-s);
-                        }
-                        if open_end && linecap == StrokeLineCap::Butt {
-                            sd = sd.max(s - ab_len);
-                        }
-                        sd
-                    };
+                    let sd = stroke_segment_sd(
+                        fx, fy, a, ux, uy, ab_len, half_w, linecap, open_start, open_end,
+                    );
                     let cov = (0.5 - sd).clamp(0.0, 1.0);
                     if cov > 0.002 {
                         blend_pixel(img, px, py, col(fx, fy), cov);

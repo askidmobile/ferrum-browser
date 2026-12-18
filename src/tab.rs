@@ -5316,7 +5316,23 @@ impl Tab {
                 self.needs_repaint = true;
             }
         }
-        if let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy) {
+        if let Some(id) = self.frames.pressed
+            && self.frames.child_is_capturing(id)
+            && let Some((vp, x, y)) = self.frame_coords(id, vp_rect, sx, sy)
+        {
+            self.in_frame(id, |child| child.handle_mouse_down(vp, button, x, y, mods, fonts));
+            self.needs_repaint = true;
+            return;
+        }
+        let outer_capturing = self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.has_any_pointer_capture(1))
+            || self.active_range.is_some();
+        if !outer_capturing
+            && self.mouse_buttons_mask == 0
+            && let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy)
+        {
             self.frames.focus = Some(id);
             self.frames.pressed = Some(id);
             if let Some(js) = &mut self.js {
