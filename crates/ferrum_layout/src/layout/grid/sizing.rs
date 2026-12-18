@@ -108,7 +108,7 @@ pub(super) fn flex(values: &mut [f32], fr: &[f32], available: Option<f32>, track
 
 fn stretch(st: &mut ComputedStyle, parent: &ComputedStyle, w: f32, h: f32) {
     if st.height.is_auto()
-        && !st.height_fit_content
+        && !st.height_intrinsic.is_intrinsic()
         && st.align_self.unwrap_or(parent.align_items) == AlignItems::Stretch
         && !st.margin_top.is_auto()
         && !st.margin_bottom.is_auto()
@@ -151,7 +151,7 @@ fn accommodate(
                 if let Some(height) = constraint
                     && fr[p.r0] > 0.
                     && item.style.height.is_auto()
-                    && !item.style.height_fit_content
+                    && !item.style.height_intrinsic.is_intrinsic()
                     && (!item.style.min_height.is_auto() || matches!(
                         item.style.overflow_y,
                         ferrum_css::style::Overflow::Auto | ferrum_css::style::Overflow::Scroll

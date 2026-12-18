@@ -667,7 +667,7 @@ pub fn parse_box_shadows(
     out
 }
 
-fn parse_single_shadow(
+pub(crate) fn parse_single_shadow(
     s: &str,
     ctx: UnitContext,
     current_color: CssColor,

@@ -141,3 +141,246 @@ fn column_lines_stretch_before_resolving_descendant_widths() {
         (0., 110., 120., 110., 55.)
     );
 }
+
+#[test]
+fn width_max_content_exceeds_container_while_fit_content_clamps_and_min_content_shrinks() {
+    let b = boxes(
+        r#"
+        <div id="wrap">
+            <div id="track">
+                <div class="item"></div>
+                <div class="item"></div>
+                <div class="item"></div>
+                <div class="item"></div>
+            </div>
+            <div id="fit">
+                <span class="chip"></span> <span class="chip"></span> <span class="chip"></span>
+            </div>
+            <div id="minc">
+                <span class="chip"></span> <span class="chip"></span> <span class="chip"></span>
+            </div>
+        </div>
+        <div id="narrow">
+            <div id="fit_narrow">
+                <span class="chip"></span> <span class="chip"></span>
+            </div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #wrap { width: 300px; }
+        #track { display: flex; gap: 20px; width: max-content; }
+        .item { width: 280px; height: 20px; flex-shrink: 0; }
+        #fit { width: fit-content; }
+        #minc { width: min-content; }
+        .chip { display: inline-block; width: 140px; height: 20px; }
+        #narrow { width: 80px; }
+        #fit_narrow { width: fit-content; }
+        "#,
+        &["track", "fit", "minc", "fit_narrow"],
+    );
+    // 4 * 280 + 3 * 20 = 1180px unclamped (exceeds 300px container).
+    assert!(
+        (b[0].width - 1180.0).abs() < 0.5,
+        "width: max-content must not clamp to 300px container: {:?}",
+        b[0]
+    );
+    // fit-content inside 300px container with three 140px inline-blocks clamps to 300px.
+    assert!(
+        (b[1].width - 300.0).abs() < 0.5,
+        "width: fit-content must clamp to available 300px: {:?}",
+        b[1]
+    );
+    // min-content shrinks to the widest unbreakable child (140px).
+    assert!(
+        (b[2].width - 140.0).abs() < 0.5,
+        "width: min-content must shrink to 140px: {:?}",
+        b[2]
+    );
+    // fit-content inside 80px container must not shrink below min-content (140px).
+    assert!(
+        (b[3].width - 140.0).abs() < 0.5,
+        "width: fit-content must respect min-content floor 140px: {:?}",
+        b[3]
+    );
+}
+
+#[test]
+fn min_width_and_max_width_intrinsic_keywords_constrain_boxes() {
+    let b = boxes(
+        r#"
+        <div id="outer">
+            <div id="min_max"><div class="child"></div><div class="child"></div></div>
+            <div id="max_min"><span class="part"></span> <span class="part"></span></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #outer { width: 200px; }
+        #min_max { display: flex; width: 50px; min-width: max-content; }
+        .child { width: 180px; height: 10px; }
+        #max_min { width: 400px; max-width: min-content; }
+        .part { display: inline-block; width: 90px; height: 10px; }
+        "#,
+        &["min_max", "max_min"],
+    );
+    assert!(
+        (b[0].width - 360.0).abs() < 0.5,
+        "min-width: max-content must expand 50px box to 360px: {:?}",
+        b[0]
+    );
+    assert!(
+        (b[1].width - 90.0).abs() < 0.5,
+        "max-width: min-content must cap 400px box to 90px: {:?}",
+        b[1]
+    );
+
+    // Intrinsic min-width must be measured independently of smaller max-width on auto-width boxes & flex items.
+    let c = boxes(
+        r#"
+        <div id="blk"><div class="wide"></div></div>
+        <div id="row"><div id="flex_item"><div class="wide"></div></div></div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #blk { width: auto; min-width: max-content; max-width: 100px; }
+        #row { display: flex; width: 500px; }
+        #flex_item { width: auto; min-width: max-content; max-width: 100px; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["blk", "flex_item"],
+    );
+    assert!(
+        (c[0].width - 300.0).abs() < 0.5,
+        "min-width: max-content must override smaller max-width on block: {:?}",
+        c[0]
+    );
+    assert!(
+        (c[1].width - 300.0).abs() < 0.5,
+        "min-width: max-content must override smaller max-width on flex item: {:?}",
+        c[1]
+    );
+
+    // Ancestor intrinsic sizing must include a child's intrinsic min-width override.
+    let d = boxes(
+        r#"
+        <div id="p_max">
+            <div id="c_max"><div class="wide"></div></div>
+        </div>
+        <div id="p_def">
+            <div id="c_def"><div class="wide"></div></div>
+        </div>
+        <div id="p_min">
+            <div id="c_min"><div class="wide"></div></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #p_max, #p_def { width: max-content; }
+        #p_min { width: min-content; }
+        #c_max, #c_min { max-width: 50px; min-width: max-content; }
+        #c_def { width: 50px; min-width: max-content; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["p_max", "c_max", "p_def", "c_def", "p_min", "c_min"],
+    );
+    for (idx, name) in ["p_max", "c_max", "p_def", "c_def", "p_min", "c_min"]
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            (d[idx].width - 300.0).abs() < 0.5,
+            "expected {name} width 300px, got {:?}",
+            d[idx]
+        );
+    }
+
+    // Replaced elements (e.g. inline SVG) must also honor intrinsic min-width and max-width constraints.
+    let e = boxes(
+        r#"
+        <div id="sp_min"><svg id="svg_min" width="300" height="100"></svg></div>
+        <div id="sp_max"><svg id="svg_max" width="300" height="100"></svg></div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #sp_min, #sp_max { width: max-content; }
+        #svg_min { display: block; width: 50px; min-width: max-content; }
+        #svg_max { display: block; width: 500px; max-width: max-content; }
+        "#,
+        &["sp_min", "svg_min", "sp_max", "svg_max"],
+    );
+    for (idx, name) in ["sp_min", "svg_min", "sp_max", "svg_max"].iter().enumerate() {
+        assert!(
+            (e[idx].width - 300.0).abs() < 0.5,
+            "expected {name} width 300px, got {:?}",
+            e[idx]
+        );
+    }
+
+    // `minmax(0px, 1fr)` grid tracks must keep their fixed 0px minimum during min-content measurement.
+    let f = boxes(
+        r#"
+        <div id="frow">
+            <div id="gitem"><div class="wide"></div></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #frow { display: flex; width: 100px; }
+        #gitem { display: grid; grid-template-columns: minmax(0px, 1fr); flex: 1; }
+        .wide { width: 300px; height: 10px; }
+        "#,
+        &["gitem"],
+    );
+    assert!(
+        (f[0].width - 100.0).abs() < 0.5,
+        "grid flex item with minmax(0px, 1fr) must shrink to 100px flex row, got {:?}",
+        f[0]
+    );
+
+    // Stretched column flex items must preserve intrinsic min-width and max-width constraints.
+    let g = boxes(
+        r#"
+        <div id="col_min">
+            <div id="col_item_min"><div class="wide"></div></div>
+            <div id="col_item_bb"><div class="wide"></div></div>
+            <svg id="col_svg_min" width="300" height="100"></svg>
+        </div>
+        <div id="col_max">
+            <div id="col_item_max"><span class="part"></span> <span class="part"></span></div>
+        </div>
+        "#,
+        r#"
+        body { margin: 0; }
+        #col_min { display: flex; flex-direction: column; width: 100px; }
+        #col_item_min { min-width: max-content; }
+        #col_item_bb { box-sizing: border-box; padding: 0 10px; min-width: max-content; }
+        #col_svg_min { min-width: max-content; }
+        #col_max { display: flex; flex-direction: column; width: 500px; }
+        #col_item_max { max-width: min-content; }
+        .wide { width: 300px; height: 10px; }
+        .part { display: inline-block; width: 90px; height: 10px; }
+        "#,
+        &["col_item_min", "col_item_bb", "col_svg_min", "col_item_max"],
+    );
+    assert!(
+        (g[0].width - 300.0).abs() < 0.5,
+        "stretched column flex item with min-width: max-content must stay 300px, got {:?}",
+        g[0]
+    );
+    assert!(
+        (g[1].width - 320.0).abs() < 0.5,
+        "border-box stretched column flex item with min-width: max-content + 20px padding must be 320px, got {:?}",
+        g[1]
+    );
+    assert!(
+        (g[2].width - 300.0).abs() < 0.5 && (g[2].height - 100.0).abs() < 0.5,
+        "stretched column flex replaced SVG with min-width: max-content must stay 300x100, got {:?}",
+        g[2]
+    );
+    assert!(
+        (g[3].width - 90.0).abs() < 0.5,
+        "stretched column flex item with max-width: min-content must cap at 90px, got {:?}",
+        g[3]
+    );
+}

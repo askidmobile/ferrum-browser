@@ -335,7 +335,7 @@ fn align_child(
         && !before
         && !after
         && child.style.height.is_auto()
-        && !child.style.height_fit_content
+        && !child.style.height_intrinsic.is_intrinsic()
         && child.style.aspect_ratio.is_none()
         && !is_media_replaced
         && free.abs() > 0.01

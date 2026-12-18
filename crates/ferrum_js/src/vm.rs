@@ -3477,8 +3477,13 @@ impl JsRuntime {
                 if obj_id == self.location && crate::url_api::supported(key) {
                     return Ok(crate::url_api::field(&self.base_url, key));
                 }
-                if matches!(self.heap[obj_id.0].kind, ObjectKind::Animation(_) | ObjectKind::DocumentTimeline)
-                    && let Some(v) = crate::animations::property(self,obj_id,key) {return Ok(v);}
+                if matches!(
+                    self.heap[obj_id.0].kind,
+                    ObjectKind::Animation(_) | ObjectKind::Effect(_) | ObjectKind::DocumentTimeline
+                ) && let Some(v) = crate::animations::property(self, obj_id, key)
+                {
+                    return Ok(v);
+                }
                 if let ObjectKind::Blob(blob) = &self.heap[obj_id.0].kind
                     && let Some(v) = blob.get(key) { return Ok(v); }
                 if let ObjectKind::WebUrl(url) = &self.heap[obj_id.0].kind
@@ -3699,8 +3704,13 @@ impl JsRuntime {
         if matches!(self.heap[obj_id.0].kind,ObjectKind::Proxy{..}|ObjectKind::RevokedProxy{..}){
             return self.assign_through(obj_id,key,val,target,strict);
         }
-        if matches!(self.heap[obj_id.0].kind, ObjectKind::Animation(_))
-            && crate::animations::write(self,obj_id,key,&val)? {return Ok(());}
+        if matches!(
+            self.heap[obj_id.0].kind,
+            ObjectKind::Animation(_) | ObjectKind::Effect(_)
+        ) && crate::animations::write(self, obj_id, key, &val)?
+        {
+            return Ok(());
+        }
         if self.history.object == Some(obj_id) && matches!(key,"length"|"state") { return Ok(()); }
         if matches!(self.heap[obj_id.0].kind, ObjectKind::WebUrl(_))
             && crate::url_api::set(self, obj_id, key, &val)? { return Ok(()); }

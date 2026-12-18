@@ -360,19 +360,23 @@ fn rasterize(scene: &Scene, width: Option<u32>, height: Option<u32>, color: [u8;
     out
 }
 
+fn transform_paths(paths: &mut Paths, transform: Affine2D) {
+    for (pts, _) in paths.iter_mut() {
+        for p in pts.iter_mut() {
+            *p = transform.apply(p.0, p.1);
+        }
+        pts.retain(|p| p.0.is_finite() && p.1.is_finite());
+    }
+    paths.retain(|(pts, _)| pts.len() >= 2);
+}
+
 fn transformed_shape_paths(e: &Element, state: &SvgStyle) -> Option<(Paths, [f32; 4])> {
     let mut paths = geometry::shape(e, state);
     if paths.is_empty() {
         return None;
     }
     let bounds = geometry::bounds(&paths);
-    for (pts, _) in &mut paths {
-        for p in pts.iter_mut() {
-            *p = state.transform.apply(p.0, p.1);
-        }
-        pts.retain(|p| p.0.is_finite() && p.1.is_finite());
-    }
-    paths.retain(|(pts, _)| pts.len() >= 2);
+    transform_paths(&mut paths, state.transform);
     if paths.is_empty() {
         None
     } else {
@@ -580,9 +584,34 @@ impl Scene {
         b: &mut Budget,
         clip: bool,
     ) {
-        let Some((paths, bounds)) = transformed_shape_paths(e, state) else {
+        let mut paths = geometry::shape(e, state);
+        if paths.is_empty() {
             return;
+        }
+        let bounds = geometry::bounds(&paths);
+        let need_stroke = !clip
+            && state.stroke_width > 0.
+            && state.stroke_alpha > 0.
+            && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0));
+        // Split stroke dashes in the shape's original user coordinate system before
+        // applying transforms so nonuniform scales (e.g. `scale(2, 1)`) scale each
+        // dash along its actual direction instead of distorting lengths by `avg_scale`.
+        let dashed_raw = if need_stroke && !state.stroke_dasharray.is_empty() {
+            let mut segs = dash_subpaths(
+                &paths,
+                &state.stroke_dasharray,
+                state.stroke_dashoffset,
+                state.stroke_linecap != StrokeLineCap::Butt,
+            );
+            transform_paths(&mut segs, state.transform);
+            Some(segs)
+        } else {
+            None
         };
+        transform_paths(&mut paths, state.transform);
+        if paths.is_empty() {
+            return;
+        }
         let [_, _, dx, dy] = geometry::bounds(&paths);
         let rows = (dy.min(dst.height as f32).ceil() as usize) + 1;
         let points = paths.iter().map(|(p, _)| p.len()).sum::<usize>();
@@ -613,28 +642,33 @@ impl Scene {
                 rasterize_fill(dst, &paths, |_, _| c, even);
             }
         }
-        if !clip
-            && state.stroke_width > 0.
-            && state.stroke_alpha > 0.
-            && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0))
-        {
+        if need_stroke {
             let sw = transformed_stroke_width(state);
             let diagonal =
                 (dx + sw + 3.).min(dst.width as f32) * (dy + sw + 3.).min(dst.height as f32);
             if !b.spend(diagonal as usize) {
                 return;
             }
+            let stroke_paths: &[(Vec<(f32, f32)>, bool)] = dashed_raw.as_deref().unwrap_or(&paths);
             if let Some(brush) = self.gradient(state.stroke_link.as_deref(), state, bounds, b) {
                 rasterize_stroke(
                     dst,
-                    &paths,
+                    stroke_paths,
                     |x, y| apply_alpha(brush.sample(x, y), state.stroke_alpha),
                     sw,
+                    state.stroke_linecap,
                     &mut b.samples,
                 );
             } else if let Some(color) = state.stroke {
                 let c = apply_alpha(color, state.stroke_alpha);
-                rasterize_stroke(dst, &paths, |_, _| c, sw, &mut b.samples);
+                rasterize_stroke(
+                    dst,
+                    stroke_paths,
+                    |_, _| c,
+                    sw,
+                    state.stroke_linecap,
+                    &mut b.samples,
+                );
             }
         }
     }

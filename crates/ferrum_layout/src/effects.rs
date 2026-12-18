@@ -7,7 +7,10 @@ use crate::{
 };
 use ferrum_css::effects::{Effect, Filters};
 use ferrum_css::matrix::Affine;
-use ferrum_render::{ClipRect, Painter, canvas::RoundedClip};
+use ferrum_render::{
+    ClipRect, Painter,
+    canvas::{ClipShape, RoundedClip},
+};
 mod filter;
 mod surface;
 
@@ -22,7 +25,9 @@ struct Layer {
     dest: ClipRect,
     parent: Painter,
     inverse: Affine,
-    curves: Vec<RoundedClip>,
+    curves: Vec<ClipShape>,
+    deferred_shape_owner: Option<usize>,
+    self_clip_shape: Option<ClipShape>,
     vp: Rect,
     opacity: f32,
     absolute_opacity: f32,
@@ -134,6 +139,13 @@ impl Layers {
         self.stack.is_empty()
     }
 
+    #[inline]
+    pub fn is_deferred_shape(&self, node_index: usize) -> bool {
+        self.stack
+            .iter()
+            .any(|l| l.deferred_shape_owner == Some(node_index))
+    }
+
     pub fn viewport(&self, root: Rect) -> Rect {
         self.stack.last().map_or(root, |layer| layer.vp)
     }
@@ -233,16 +245,40 @@ impl Layers {
             while let Some(index) = ancestor {
                 let parent = placed.get(index);
                 let (r, radii) = parent.overflow_curve();
-                curves.push(RoundedClip::new(
+                curves.push(ClipShape::Rounded(RoundedClip::new(
                     vp.x + r.x * z,
                     vp.y + r.y * z,
                     r.width * z,
                     r.height * z,
                     radii.map(|v| v * z),
-                ));
+                )));
                 ancestor = parent.curved_parent;
             }
         }
+        if transformed || p.shape_parent.is_some() {
+            let mut shape_anc = p.shape_parent;
+            while let Some(idx) = shape_anc {
+                let parent = placed.get(idx);
+                if !self.is_deferred_shape(idx)
+                    && let Some((_, shape)) = parent.clip_path_shape()
+                {
+                    curves.push(shape.mapped(vp.x, vp.y, z));
+                }
+                shape_anc = parent.shape_parent;
+            }
+        }
+        let layer_vp = Rect {
+            x: vp.x - area.x0 as f32,
+            y: vp.y - area.y0 as f32,
+            ..vp
+        };
+        let (deferred_shape_owner, self_clip_shape) = if effects.is_some()
+            && let Some((_, shape)) = p.clip_path_shape()
+        {
+            (Some(step.index), Some(shape.mapped(layer_vp.x, layer_vp.y, z)))
+        } else {
+            (None, None)
+        };
         inverse.e -= area.x0 as f32;
         inverse.f -= area.y0 as f32;
         self.pixels += pixels;
@@ -252,12 +288,10 @@ impl Layers {
             dest,
             inverse,
             curves,
+            deferred_shape_owner,
+            self_clip_shape,
             parent: std::mem::replace(painter, surface),
-            vp: Rect {
-                x: vp.x - area.x0 as f32,
-                y: vp.y - area.y0 as f32,
-                ..vp
-            },
+            vp: layer_vp,
             opacity: alpha,
             absolute_opacity: p.opacity,
             effects: effects.clone(),
@@ -277,6 +311,9 @@ impl Layers {
             if let Some(filters) = group.effects {
                 filter::apply(&mut src.pixels, width, width, &filters, z);
             }
+            if let Some(shape) = group.self_clip_shape {
+                apply_clip_shape(&mut src, &shape);
+            }
             if let Some((bounds, gradients)) = group.mask {
                 apply_gradient_mask(&mut src, bounds, group.vp, z, &gradients);
             }
@@ -288,6 +325,30 @@ impl Layers {
                 (group.opacity * 255.).round() as u32,
                 &group.curves,
             );
+        }
+    }
+}
+
+fn apply_clip_shape(src: &mut Painter, shape: &ClipShape) {
+    let w = src.width as usize;
+    if w == 0 {
+        return;
+    }
+    for (row, pixels) in src.pixels.chunks_exact_mut(w).enumerate() {
+        let y = row as f32 + 0.5;
+        if shape.full_row(0.5, w as f32 - 0.5, y) {
+            continue;
+        }
+        for (col, pixel) in pixels.iter_mut().enumerate() {
+            if *pixel == 0 {
+                continue;
+            }
+            let cov = shape.coverage(col as f32 + 0.5, y);
+            if cov <= 0.0 {
+                *pixel = 0;
+            } else if cov < 1.0 {
+                *pixel = scale(*pixel, (cov * 255.0).round() as u32);
+            }
         }
     }
 }

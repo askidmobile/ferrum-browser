@@ -22,8 +22,8 @@ pub use selector::{
 };
 pub use style::{
     compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
-    BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
-    GridPlacement, GridTrack, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
+    BoxSizing, ClearMode, ClipPath, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
+    GridPlacement, GridTrack, IntrinsicSize, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
     TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};
@@ -274,8 +274,8 @@ mod tests {
         let dlg_open = doc.get_element_by_id("dlg_open").unwrap();
         assert_eq!(styles[&dlg_open].display, Display::Block);
         assert_eq!(styles[&dlg_open].position, Position::Absolute);
-        assert!(styles[&dlg_open].width_fit_content);
-        assert!(styles[&dlg_open].height_fit_content);
+        assert_eq!(styles[&dlg_open].width_intrinsic, IntrinsicSize::FitContent);
+        assert_eq!(styles[&dlg_open].height_intrinsic, IntrinsicSize::FitContent);
         assert_eq!(styles[&dlg_modal].display, Display::Block);
         assert_eq!(styles[&dlg_modal].position, Position::Fixed);
 
