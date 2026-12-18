@@ -47,6 +47,7 @@ enum Node {
     View(usize, usize, Option<usize>),
     Boxed(Value),
     Geometry(Box<crate::geometry::Geometry>),
+    DomQuad(usize, usize, usize, usize),
     Image(u32, u32, usize),
     FileList(Vec<usize>),
     DomError(Box<crate::value::DomError>),
@@ -163,7 +164,11 @@ impl Encoder {
         Ok(fields)
     }
     fn encode(&mut self, rt: &mut JsRuntime, id: ObjId) -> Result<Node, JsVal> {
-        if rt.trusted.is_platform_object(id) || rt.events.is_event_or_signal(id) {
+        if rt.trusted.is_platform_object(id)
+            || rt.events.is_event_or_signal(id)
+            || rt.timeline.is_platform_object(id)
+            || rt.dom_interfaces.get("@nav.userAgentData") == Some(&id)
+        {
             return Err(throw_dom_exception(rt, 25, "DataCloneError"));
         }
         // Check container sizes before cloning their elements.
@@ -221,6 +226,18 @@ impl Encoder {
                 Node::Error(name, msg)
             }
             ObjectKind::Geometry(g) => Node::Geometry(g),
+            ObjectKind::DomQuad => {
+                let pts = crate::geometry::quad_points(rt, &JsVal::Object(id))
+                    .ok_or_else(|| invalid(rt))?;
+                let mut refs = [0usize; 4];
+                for (slot, pid) in refs.iter_mut().zip(pts) {
+                    let Value::Ref(index) = self.value(rt, &JsVal::Object(pid))? else {
+                        return Err(invalid(rt));
+                    };
+                    *slot = index;
+                }
+                Node::DomQuad(refs[0], refs[1], refs[2], refs[3])
+            }
             ObjectKind::ImageData => {
                 let (w, h, data) = crate::web_apis::bitmap::parts(rt, &JsVal::Object(id))
                     .ok_or_else(|| invalid(rt))?;
@@ -358,6 +375,7 @@ impl Snapshot {
                 Node::Record(_) => rt.alloc_plain_obj(),
                 Node::FileList(indices) => crate::blob::alloc_file_list(rt, indices.len()),
                 Node::Geometry(g) => g.restore(rt),
+                Node::DomQuad(..) => crate::geometry::alloc_quad_shell(rt),
                 Node::Image(..) => crate::web_apis::bitmap::image_obj(rt),
                 Node::Array(len, fields) => {
                     // Never expand a wire length into unbounded holes. Dense
@@ -442,6 +460,9 @@ impl Snapshot {
             match node {
                 Node::Image(w, h, index) => {
                     crate::web_apis::bitmap::init_image(rt, id, *w, *h, JsVal::Object(ids[*index]))
+                }
+                Node::DomQuad(p1, p2, p3, p4) => {
+                    crate::geometry::init_quad(rt, id, [ids[*p1], ids[*p2], ids[*p3], ids[*p4]])
                 }
                 Node::FileList(indices) => {
                     for (i, &idx) in indices.iter().enumerate() {

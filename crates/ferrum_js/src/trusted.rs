@@ -81,7 +81,7 @@ impl State {
     }
 }
 fn incompatible(rt: &mut JsRuntime) -> JsVal {
-    rt.throw_str("TypeError: invalid Trusted Types receiver")
+    rt.throw_str("TypeError: Illegal invocation")
 }
 fn factory(rt: &mut JsRuntime, this: JsVal) -> Result<(), JsVal> {
     if matches!(this,JsVal::Object(id) if Some(id)==rt.trusted.factory) {
@@ -220,6 +220,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             let stringify: NativeFn = |rt, t, _| to_string(rt, t, $ty);
             rt.set_native_method(proto, "toString", stringify);
             rt.set_native_method(proto, "toJSON", stringify);
+            crate::web_apis::idl::finish(rt, $ty.name(), None, 0, "", "");
             rt.set_native_method(p, $ty.method(), |rt, t, a| create(rt, t, a, $ty));
             rt.set_native_method(f, $query, |rt, t, a| check(rt, t, a, $ty));
         }};

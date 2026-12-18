@@ -828,6 +828,17 @@ fn native_getter_enum(
     rt.heap[getter.0].constructible = false;
     rt.heap[proto.0].accessor(key, getter, true, true);
 }
+fn ua_brands_array(rt: &mut JsRuntime) -> ObjId {
+    let b1 = ua_brand(rt, "Chromium", "158");
+    let b2 = ua_brand(rt, "Not.A/Brand", "24");
+    let b3 = ua_brand(rt, "Google Chrome", "158");
+    rt.alloc_array(vec![b1, b2, b3])
+}
+
+fn uadata_brand(rt: &JsRuntime, this: &JsVal) -> bool {
+    matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.userAgentData") == Some(id))
+}
+
 fn navigator_brand(rt: &JsRuntime, this: &JsVal) -> bool {
     matches!(this, JsVal::Object(id) if rt.dom_interfaces.get("@nav.navigator") == Some(id))
 }
@@ -923,23 +934,54 @@ fn install_navigator(rt: &mut JsRuntime) {
     rt.set_prop_raw(nav, "doNotTrack", JsVal::Null);
     rt.set_prop_raw(nav, "pdfViewerEnabled", JsVal::Bool(true));
     rt.set_prop_raw(nav, "globalPrivacyControl", JsVal::Bool(false));
-    let uad = rt.alloc_plain_obj();
-    let b1 = ua_brand(rt, "Chromium", "158");
-    let b2 = ua_brand(rt, "Not.A/Brand", "24");
-    let b3 = ua_brand(rt, "Google Chrome", "158");
-    let brands = rt.alloc_array(vec![b1, b2, b3]);
-    rt.set_prop_raw(uad, "brands", JsVal::Object(brands));
-    rt.set_prop_raw(uad, "mobile", JsVal::Bool(false));
-    rt.set_prop_raw(uad, "platform", JsVal::str("Windows"));
-    rt.set_native_method(uad, "getHighEntropyValues", |rt, _, _| {
+    let (_, uad_proto) = crate::channels::interface(
+        rt,
+        "NavigatorUAData",
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor")),
+        false,
+    );
+    let uad = rt.alloc_obj(Some(uad_proto), ObjectKind::Ordinary);
+    rt.dom_interfaces.insert("@nav.userAgentData", uad);
+    let brands = ua_brands_array(rt);
+    {
+        let obj = &mut rt.heap[brands.0];
+        obj.extensible = false;
+        obj.sealed_elements = true;
+        obj.frozen_elements = true;
+        obj.length_readonly = true;
+    }
+    rt.dom_interfaces.insert("@nav.uaBrands", brands);
+    native_getter_enum(rt, uad_proto, "brands", "get brands", |rt, this, _| {
+        if !uadata_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        match rt.dom_interfaces.get("@nav.uaBrands").copied() {
+            Some(id) => Ok(JsVal::Object(id)),
+            None => Err(rt.throw_str("TypeError: Illegal invocation")),
+        }
+    });
+    native_getter_enum(rt, uad_proto, "mobile", "get mobile", |rt, this, _| {
+        if !uadata_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::Bool(false))
+    });
+    native_getter_enum(rt, uad_proto, "platform", "get platform", |rt, this, _| {
+        if !uadata_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
+        }
+        Ok(JsVal::str("Windows"))
+    });
+    rt.set_native_method(uad_proto, "getHighEntropyValues", |rt, this, _| {
+        if !uadata_brand(rt, &this) {
+            let err = rt.throw_str("TypeError: Illegal invocation");
+            return Ok(JsVal::Object(rt.create_promise(PromiseState::Rejected(err))));
+        }
         let f1 = ua_brand(rt, "Chromium", "158.0.8127.108");
         let f2 = ua_brand(rt, "Not.A/Brand", "24.0.0.0");
         let f3 = ua_brand(rt, "Google Chrome", "158.0.8127.108");
         let full = rt.alloc_array(vec![f1, f2, f3]);
-        let b1 = ua_brand(rt, "Chromium", "158");
-        let b2 = ua_brand(rt, "Not.A/Brand", "24");
-        let b3 = ua_brand(rt, "Google Chrome", "158");
-        let brands = rt.alloc_array(vec![b1, b2, b3]);
+        let brands = ua_brands_array(rt);
         let forms = rt.alloc_array(vec![JsVal::str("Desktop")]);
         let o = rt.alloc_plain_obj();
         rt.set_prop_raw(o, "architecture", JsVal::str("x86"));
@@ -955,16 +997,33 @@ fn install_navigator(rt: &mut JsRuntime) {
         rt.set_prop_raw(o, "wow64", JsVal::Bool(false));
         Ok(resolved(rt, JsVal::Object(o)))
     });
-    rt.set_native_method(uad, "toJSON", |rt, this, _| {
-        let o = rt.alloc_plain_obj();
-        for k in ["brands", "mobile", "platform"] {
-            if let Ok(v) = rt.get_prop(&this, k) {
-                rt.set_prop_raw(o, k, v);
-            }
+    rt.set_native_method(uad_proto, "toJSON", |rt, this, _| {
+        if !uadata_brand(rt, &this) {
+            return Err(rt.throw_str("TypeError: Illegal invocation"));
         }
+        let o = rt.alloc_plain_obj();
+        let brands = ua_brands_array(rt);
+        rt.set_prop_raw(o, "brands", JsVal::Object(brands));
+        rt.set_prop_raw(o, "mobile", JsVal::Bool(false));
+        rt.set_prop_raw(o, "platform", JsVal::str("Windows"));
         Ok(JsVal::Object(o))
     });
-    rt.set_prop_raw(nav, "userAgentData", JsVal::Object(uad));
+    idl::finish(rt, "NavigatorUAData", None, 0, "getHighEntropyValues", "");
+    native_getter_enum(
+        rt,
+        proto,
+        "userAgentData",
+        "get userAgentData",
+        |rt, this, _| {
+            if !navigator_brand(rt, &this) {
+                return Err(rt.throw_str("TypeError: Illegal invocation"));
+            }
+            match rt.dom_interfaces.get("@nav.userAgentData").copied() {
+                Some(id) => Ok(JsVal::Object(id)),
+                None => Err(rt.throw_str("TypeError: Illegal invocation")),
+            }
+        },
+    );
     let mimes = make_mime_type_list(rt);
     let mime_arr = rt.alloc_plain_obj();
     rt.set_prop_raw(mime_arr, "length", JsVal::Number(mimes.len() as f64));
