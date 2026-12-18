@@ -5473,6 +5473,52 @@ impl Tab {
         }
     }
 
+    fn finish_popup_pointer_release(&mut self, vp_rect: Rect, sx: f32, sy: f32, mods: Modifiers) {
+        if self.mouse_buttons_mask != 0 {
+            return;
+        }
+        self.pointer.suppress_mouse = false;
+        if let Some(js) = &mut self.js {
+            let client_x = (sx - vp_rect.x) / self.zoom;
+            let client_y = (sy - vp_rect.y) / self.zoom;
+            let init = DomEventInit {
+                client_x,
+                client_y,
+                offset_x: client_x,
+                offset_y: client_y,
+                button: 0,
+                buttons: 0,
+                ctrl_key: mods.ctrl,
+                shift_key: mods.shift,
+                alt_key: mods.alt,
+                pointer_id: Some(1),
+                ..Default::default()
+            };
+            let captured = js.process_pending_pointer_capture(1, &init);
+            js.set_pointer_active(1, true, false);
+            if let Some(cap) = captured {
+                let (ox, oy) = js
+                    .client_box(cap)
+                    .map(|(l, t, _, _)| (client_x - l, client_y - t))
+                    .unwrap_or((client_x, client_y));
+                let _ = dispatch_dom_event(
+                    js,
+                    Some(cap),
+                    DomEventInit {
+                        event_type: String::from("pointerup"),
+                        cancelable: true,
+                        offset_x: ox,
+                        offset_y: oy,
+                        bubbles: true,
+                        ..init.clone()
+                    },
+                );
+                js.implicit_release_pointer_capture(1, &init);
+            }
+            js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
+        }
+    }
+
     pub fn handle_mouse_up(
         &mut self,
         vp_rect: Rect,
@@ -5514,6 +5560,7 @@ impl Tab {
             self.press_target = None;
             self.set_active_node(None);
             self.selecting_text = false;
+            self.finish_popup_pointer_release(vp_rect, sx, sy, mods);
             return TabAction::None;
         }
         if button == MouseButton::Left
@@ -5551,11 +5598,7 @@ impl Tab {
                 self.press_target = None;
                 self.set_active_node(None);
                 self.selecting_text = false;
-                if self.mouse_buttons_mask == 0
-                    && let Some(js) = &mut self.js
-                {
-                    js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
-                }
+                self.finish_popup_pointer_release(vp_rect, sx, sy, mods);
                 if let Some((select_id, Some(opt_id))) = popup_hit {
                     self.select_popup = None;
                     self.commit_select_option(select_id, opt_id);
@@ -5794,7 +5837,9 @@ impl Tab {
             }
 
             if !default_prevented && button == MouseButton::Left
-                && let Some(ref h) = hit && let Some(media) = h.media_action
+                && let Some(ref h) = hit
+                && resolved_click_target == Some(h.node)
+                && let Some(media) = h.media_action
             {
                 input::move_focus(js, Some(h.node), &mut self.edited_field);
                 js.media_action(h.node,media);

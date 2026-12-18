@@ -1012,3 +1012,78 @@ fn select_popup_excludes_hidden_options_and_textarea_keeps_text_on_remove_value_
     p.key(Key::Enter, 13);
     assert_eq!(p.eval("document.getElementById('sel').value"), "b");
 }
+
+#[test]
+fn select_popup_drag_release_clears_pointer_capture_and_captured_button_does_not_activate_video_controls() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <select id="sel" style="position:absolute;left:20px;top:20px;width:160px;height:30px;font-size:14px">
+            <option value="a">A</option>
+            <option value="b">B</option>
+        </select>
+        <button id="btn" style="position:absolute;left:220px;top:20px;width:80px;height:40px">Hold</button>
+        <video id="vid" controls style="position:absolute;left:220px;top:100px;width:300px;height:180px"></video>
+        <script>
+            window.log = [];
+            const sel = document.getElementById('sel');
+            sel.addEventListener('pointerdown', e => sel.setPointerCapture(e.pointerId));
+            sel.addEventListener('lostpointercapture', () => log.push('sel-lost'));
+            const btn = document.getElementById('btn');
+            btn.addEventListener('pointerdown', e => btn.setPointerCapture(e.pointerId));
+            btn.addEventListener('click', () => log.push('btn-click'));
+        </script></body>"#,
+    );
+    let vp = p.vp();
+    let sel_rect = p.elem_rect("sel");
+    let sel_cx = vp.x + sel_rect.x + sel_rect.width * 0.5;
+    let sel_cy = vp.y + sel_rect.y + sel_rect.height * 0.5;
+
+    // Press <select> (which calls setPointerCapture), drag onto option B, release:
+    // option B commits AND pointer capture is released cleanly!
+    p.mouse_down(sel_cx, sel_cy);
+    assert!(p.app.cur_tab().is_capturing_pointer());
+    let geom = {
+        let tab = p.app.cur_tab_mut();
+        let popup = tab.select_popup.clone().unwrap();
+        let layout = tab.layout.clone().unwrap();
+        let offsets = ferrum_layout::ScrollAxes {
+            x: &tab.elem_scroll_x,
+            y: &tab.elem_scroll_y,
+        };
+        let js = tab.js.as_mut().unwrap();
+        ferrum_layout::select_popup_geometry(
+            &layout,
+            &mut js.fonts,
+            &popup,
+            vp,
+            tab.scroll_x,
+            tab.scroll_y,
+            tab.zoom,
+            Some(&offsets),
+        )
+        .unwrap()
+    };
+    let opt_b_x = geom.popup_rect.x + geom.popup_rect.width * 0.5;
+    let opt_b_y = geom.popup_rect.y + geom.pad_y + 1.5 * geom.row_height;
+    p.mouse_move(opt_b_x, opt_b_y);
+    p.mouse_up(opt_b_x, opt_b_y);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "b");
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+    assert_eq!(
+        p.eval("String(document.getElementById('sel').hasPointerCapture(1))"),
+        "false"
+    );
+
+    // Press #btn (captures pointer), drag over #vid's mute button (bottom-right of control bar), release:
+    // #btn receives click while #vid.muted stays false!
+    let btn_rect = p.elem_rect("btn");
+    let vid_rect = p.elem_rect("vid");
+    p.mouse_down(vp.x + btn_rect.x + 20.0, vp.y + btn_rect.y + 20.0);
+    // Video controls mute button sits near the right side of the bottom control bar (y ~ bottom - 18).
+    let mute_x = vp.x + vid_rect.x + vid_rect.width - 20.0;
+    let mute_y = vp.y + vid_rect.y + vid_rect.height - 18.0;
+    p.mouse_move(mute_x, mute_y);
+    p.mouse_up(mute_x, mute_y);
+    assert_eq!(p.eval("String(document.getElementById('vid').muted)"), "false");
+    assert_eq!(p.eval("log.join('|')"), "sel-lost|btn-click");
+}
