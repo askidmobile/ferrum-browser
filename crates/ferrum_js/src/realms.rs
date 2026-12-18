@@ -344,6 +344,7 @@ pub(crate) struct RealmTable {
     next_nav_seq: u64,
     pending_messages: VecDeque<InHeapMessage>,
     pending_history: VecDeque<(RealmId, i32)>,
+    pending_resizes: VecDeque<RealmId>,
     active_child_count: usize,
 }
 
@@ -363,6 +364,7 @@ impl Default for RealmTable {
             next_nav_seq: 0,
             pending_messages: VecDeque::new(),
             pending_history: VecDeque::new(),
+            pending_resizes: VecDeque::new(),
             active_child_count: 0,
         }
     }
@@ -591,6 +593,7 @@ impl RealmTable {
         !self.pending_nav_seq.is_empty()
             || !self.pending_messages.is_empty()
             || !self.pending_history.is_empty()
+            || !self.pending_resizes.is_empty()
             || self.has_pending_child_scripts()
     }
 
@@ -1296,7 +1299,9 @@ pub(crate) fn connected_active_realm(rt: &JsRuntime, node: NodeId) -> Option<Rea
     rt.realms.active_realm_for_doc(root)
 }
 
-/// Returns all connected `<iframe>` elements in tree order inside `doc_root`.
+/// Returns all connected `<iframe>` elements in tree order inside `doc_root`,
+/// including iframes hosted inside open/closed shadow roots while skipping
+/// inert `<template>` / `<noscript>` subtrees and `<iframe>` fallback children.
 pub(crate) fn connected_iframes_in(doc: &Document, doc_root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack = Vec::new();
@@ -1320,6 +1325,13 @@ pub(crate) fn connected_iframes_in(doc: &Document, doc_root: NodeId) -> Vec<Node
         while let Some(c) = child {
             stack.push(c);
             child = doc.nodes[c.0].prev_sibling;
+        }
+        if let Some(sr) = doc.shadow_root(id) {
+            let mut s_child = doc.nodes[sr.0].last_child;
+            while let Some(c) = s_child {
+                stack.push(c);
+                s_child = doc.nodes[c.0].prev_sibling;
+            }
         }
     }
     out
@@ -1727,10 +1739,11 @@ fn detach_realm_by_id(rt: &mut JsRuntime, realm: RealmId, frame: Option<NodeId>)
         }
     }
     rt.set_prop_raw(doc_obj, "defaultView", JsVal::Null);
-    // Cancel pending timers, rAF, idle, pointer capture, and history tasks belonging to the discarded context.
+    // Cancel pending timers, rAF, idle, pointer capture, resize, and history tasks belonging to the discarded context.
     rt.release_disconnected_pointer_captures();
     rt.discard_realm_tasks(realm);
     rt.realms.pending_history.retain(|(r, _)| *r != realm);
+    rt.realms.pending_resizes.retain(|&r| r != realm);
 }
 
 fn initial_iframe_viewport(rt: &JsRuntime, frame: NodeId) -> (f32, f32) {
@@ -1830,10 +1843,17 @@ pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
         };
         let next_size = (w, h);
         let mut resized = false;
+        let mut notify_resize = false;
         if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
-            if slot.meta.viewport_size != next_size {
+            let prev_size = slot.meta.viewport_size;
+            if prev_size != next_size {
                 resized = true;
                 slot.meta.layout_version = None;
+                if (prev_size.0 - next_size.0).abs() > 0.5
+                    || (prev_size.1 - next_size.1).abs() > 0.5
+                {
+                    notify_resize = true;
+                }
             }
             slot.meta.viewport_size = next_size;
             if let Some(saved) = slot.saved.as_mut() {
@@ -1845,6 +1865,12 @@ pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
         }
         if resized {
             rt.view.observers.dirty = true;
+        }
+        if notify_resize
+            && !rt.realms.pending_resizes.contains(&realm)
+            && rt.realms.pending_resizes.len() < MAX_IN_HEAP_MESSAGES
+        {
+            rt.realms.pending_resizes.push_back(realm);
         }
     }
 }
@@ -2774,6 +2800,49 @@ pub(crate) fn reload_location(rt: &mut JsRuntime, realm: RealmId) -> Result<(), 
     Ok(())
 }
 
+/// Resolves a URL fragment within an active in-heap child document and scrolls
+/// both the live child realm (`scrollY`) and its visual mirror to the target.
+pub(crate) fn scroll_child_realm_to_fragment(rt: &mut JsRuntime, realm: RealmId, frag: &str) {
+    let Some(sub_doc) = rt
+        .realms
+        .meta(realm)
+        .filter(|m| m.active)
+        .map(|m| m.document_root)
+    else {
+        return;
+    };
+    let decoded = ferrum_net::url::percent_decode(frag);
+    let frag = std::str::from_utf8(&decoded).unwrap_or(frag);
+    let target_y = if frag.is_empty() {
+        Some(0.0f32)
+    } else {
+        let target_node = rt.doc.descendants(sub_doc).into_iter().find(|&id| {
+            rt.doc
+                .as_element(id)
+                .is_some_and(|e| e.id.as_deref() == Some(frag) || e.get_attr("name") == Some(frag))
+        });
+        if let Some(nid) = target_node {
+            rt.flush_child_realm_layout(realm);
+            let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+            let content_h = rt.realms.meta(realm).map_or(0.0, |m| m.content_size.1);
+            let max_y = (content_h - vp.1).max(0.0);
+            rt.node_bounds
+                .get(&nid)
+                .map(|&(_, y, _, _)| y.max(0.0).min(max_y))
+        } else {
+            None
+        }
+    };
+    if let Some(y) = target_y {
+        let pos = (0.0, y);
+        rt.realms
+            .set_scroll_pos_for(realm, pos, &mut rt.scroll_pos);
+        rt.realms
+            .set_pending_scroll_for(realm, Some(pos), &mut rt.pending_scroll);
+        rt.doc.mark_dirty();
+    }
+}
+
 /// Navigates an in-heap child browsing context via `Location` (`assign`, `replace`,
 /// `location.href = ...`, `window.location = ...`, `document.location = ...`).
 pub(crate) fn navigate_location(
@@ -2834,6 +2903,7 @@ pub(crate) fn navigate_location_inner(
             .split_once('#')
             .map_or(current_url.as_str(), |(b, _)| b);
         let new_url = format!("{base_no_hash}{trimmed}");
+        scroll_child_realm_to_fragment(rt, realm, &trimmed[1..]);
         if new_url != current_url {
             set_child_doc_url(rt, realm, new_url.clone());
             rt.with_realm(realm, |rt| {
@@ -2845,6 +2915,26 @@ pub(crate) fn navigate_location_inner(
             });
         }
         return Ok(());
+    }
+    if let Some((before_hash, frag)) = trimmed.split_once('#') {
+        let current_base = current_url
+            .split_once('#')
+            .map_or(current_url.as_str(), |(b, _)| b);
+        if before_hash.eq_ignore_ascii_case(current_base) {
+            let new_url = format!("{current_base}#{frag}");
+            scroll_child_realm_to_fragment(rt, realm, frag);
+            if new_url != current_url {
+                set_child_doc_url(rt, realm, new_url.clone());
+                rt.with_realm(realm, |rt| {
+                    rt.record_child_fragment(&current_url, &new_url, replace);
+                    let ev = crate::events::create(rt, "hashchange", true);
+                    rt.set_prop_raw(ev, "oldURL", JsVal::str(&current_url));
+                    rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
+                    crate::events::dispatch_dom(rt, None, ev);
+                });
+            }
+            return Ok(());
+        }
     }
     if trimmed.eq_ignore_ascii_case("about:blank")
         || trimmed
@@ -2942,6 +3032,7 @@ pub(crate) fn location_set_prop(
         .to_owned();
     if key == "hash" {
         let base_no_hash = current.split_once('#').map_or(current.as_str(), |(b, _)| b);
+        let frag = s.strip_prefix('#').unwrap_or(&s);
         let target = if s.is_empty() {
             base_no_hash.to_owned()
         } else if s.starts_with('#') {
@@ -2949,6 +3040,7 @@ pub(crate) fn location_set_prop(
         } else {
             format!("{base_no_hash}#{s}")
         };
+        scroll_child_realm_to_fragment(rt, realm, frag);
         if target != current {
             set_child_doc_url(rt, realm, target.clone());
             rt.with_realm(realm, |rt| {
@@ -3567,6 +3659,29 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
         }
         ran_any = true;
         rt.with_realm(realm, |rt| rt.traverse_child_history(delta));
+    }
+
+    // 2b. Deliver queued viewport `resize` events for in-heap child windows.
+    let resize_count = rt.realms.pending_resizes.len();
+    for _ in 0..resize_count {
+        let Some(realm) = rt.realms.pending_resizes.pop_front() else {
+            break;
+        };
+        if !rt.realms.is_active(realm) {
+            continue;
+        }
+        ran_any = true;
+        rt.with_realm(realm, |rt| {
+            let _ = dispatch_dom_event(
+                rt,
+                None,
+                DomEventInit {
+                    event_type: String::from("resize"),
+                    bubbles: false,
+                    ..Default::default()
+                },
+            );
+        });
     }
 
     // 3. Drain current batch of pending in-heap postMessage deliveries.

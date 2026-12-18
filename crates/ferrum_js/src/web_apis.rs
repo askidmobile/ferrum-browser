@@ -2346,12 +2346,15 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
                         None
                     };
                     if let Some(nr) = nav_realm {
-                        let resolved = rt
-                            .node_base_url(nid)
-                            .join(url.trim())
-                            .map(|u| u.to_string())
-                            .unwrap_or(url);
-                        let _ = crate::realms::navigate_location(rt, nr, resolved, false);
+                        let next = if nr == target_realm && url.trim().starts_with('#') {
+                            url
+                        } else {
+                            rt.node_base_url(nid)
+                                .join(url.trim())
+                                .map(|u| u.to_string())
+                                .unwrap_or(url)
+                        };
+                        let _ = crate::realms::navigate_location(rt, nr, next, false);
                     }
                 }
             }

@@ -92,6 +92,9 @@ impl JsRuntime {
         let hash_changed = old_frag != new_frag;
         let realm = self.realms.current;
         crate::realms::set_child_doc_url(self, realm, new_url.clone());
+        if hash_changed {
+            crate::realms::scroll_child_realm_to_fragment(self, realm, new_frag.unwrap_or(""));
+        }
         let len = self.history.child_entries.len();
         self.init_history(len, target, snapshot.as_deref());
         let ev = events::create(self, "popstate", true);

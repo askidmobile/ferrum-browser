@@ -21,6 +21,16 @@ struct Track {
     iteration: Option<u64>,
     ended: bool,
 }
+/// A CSS animation or transition lifecycle event queued by a scriptless visual
+/// mirror so `Tab` can forward it to the corresponding live node in its child realm.
+#[derive(Clone, Debug)]
+pub struct CssAnimationNotice {
+    pub node: NodeId,
+    pub pseudo: &'static str,
+    pub kind: &'static str,
+    pub name: String,
+    pub seconds: f64,
+}
 struct Notice {
     node: NodeId,
     pseudo: PseudoTarget,
@@ -50,6 +60,7 @@ pub(super) struct PreservedTrack {
 pub(super) struct Tracks {
     tracked: HashMap<Key, Track>,
     notices: VecDeque<Notice>,
+    pub(super) pending_mirror_notices: Vec<CssAnimationNotice>,
 }
 impl Tracks {
     pub(super) fn snapshot(
@@ -608,6 +619,21 @@ pub(super) fn tick(rt: &mut JsRuntime, now: f64) {
         }
     }
     let notices = std::mem::take(&mut tracks.notices);
+    if !rt.scripting_enabled {
+        for n in notices {
+            if tracks.pending_mirror_notices.len() < 4096 {
+                tracks.pending_mirror_notices.push(CssAnimationNotice {
+                    node: n.node,
+                    pseudo: n.pseudo.event_str(),
+                    kind: n.kind,
+                    name: n.name,
+                    seconds: n.seconds,
+                });
+            }
+        }
+        rt.animations.css = tracks;
+        return;
+    }
     rt.animations.css = tracks;
     for n in notices {
         let ev = events::create(rt, n.kind, true);

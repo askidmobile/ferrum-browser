@@ -5084,3 +5084,238 @@ fn child_css_animation_progress_and_completion_survive_unrelated_dom_mutations()
     }
     drop(root_srv);
 }
+
+#[test]
+fn child_css_animation_and_transition_lifecycle_events_fire_on_live_nodes() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:120px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><head><style>
+                body { margin: 0; }
+                @keyframes pulse { from { opacity: 0.2; } to { opacity: 1; } }
+                #anim { width: 60px; height: 40px; background: #22aa55; animation: pulse 60ms linear 1 forwards; }
+                #tr { width: 60px; height: 40px; background: #2266cc; opacity: 1; transition: opacity 60ms linear; }
+                #tr.fade { opacity: 0.25; }
+              </style></head><body>
+                <div id="anim"></div>
+                <div id="tr"></div>
+                <script>
+                  window.__events = [];
+                  const anim = document.getElementById('anim');
+                  anim.addEventListener('animationstart', e => window.__events.push('as:' + e.animationName));
+                  anim.addEventListener('animationend', e => window.__events.push('ae:' + e.animationName));
+                  const tr = document.getElementById('tr');
+                  tr.addEventListener('transitionend', e => window.__events.push('te:' + e.propertyName));
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Trigger CSS transition on #tr after initial paint has established baseline style.
+    page.eval("document.getElementById('f').contentDocument.getElementById('tr').classList.add('fade')");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        page.app.tick(&mut page.win);
+        page.app.render_and_present(&mut page.win);
+        let log = page.eval("document.getElementById('f').contentWindow.__events.join(',')");
+        if log.contains("as:pulse") && log.contains("ae:pulse") && log.contains("te:opacity") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "CSS animationstart/animationend/transitionend must forward to live child nodes (got: {log})"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    drop(root_srv);
+}
+
+#[test]
+fn child_fragment_navigation_and_location_hash_scroll_child_viewport() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:120px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body style="margin:0;background:#ffffff">
+                <a id="jump" href="#target" style="display:block;height:30px">Jump</a>
+                <div style="height:400px;background:#eeeeee"></div>
+                <div id="target" style="height:160px;background:#22aa55">Target</div>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Before navigation, top of iframe shows white/light-gray spacer, scrollY == 0.
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.scrollY"),
+        "0"
+    );
+
+    // Click fragment link inside child -> must update hash and scroll both live realm and mirror.
+    page.eval("document.getElementById('f').contentDocument.getElementById('jump').click()");
+    page.tick();
+    assert_eq!(
+        page.eval("(() => { const w = document.getElementById('f').contentWindow; return w.location.hash + '|' + (w.scrollY >= 400); })()"),
+        "#target|true",
+        "clicking #fragment link in child must scroll child viewport to #target"
+    );
+    assert_eq!(
+        page.frame_pixel("f", 40.0, 40.0),
+        0x22aa55,
+        "visual mirror must scroll #target into view after child fragment navigation"
+    );
+
+    // Clearing location.hash scrolls back to top (scrollY == 0).
+    page.eval("document.getElementById('f').contentWindow.location.hash = ''");
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.scrollY"),
+        "0",
+        "clearing location.hash in child must scroll back to top"
+    );
+
+    // Setting location.hash = '#target' scrolls down again, and history.back() returns to top.
+    page.eval("document.getElementById('f').contentWindow.location.hash = '#target'");
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.scrollY >= 400"),
+        "true",
+        "setting location.hash in child must scroll child viewport to #target"
+    );
+    page.eval("document.getElementById('f').contentWindow.history.back()");
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.scrollY"),
+        "0",
+        "history.back() across child fragment entries must restore top scroll position"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_window_receives_resize_event_when_iframe_viewport_changes() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:120px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html><body style="margin:0">
+                <iframe id="nested" style="display:block;width:50%;height:60px;border:0"></iframe>
+                <script>
+                  window.__resizes = [];
+                  window.addEventListener('resize', () => {
+                    window.__resizes.push(window.innerWidth + 'x' + window.innerHeight);
+                  });
+                  const nested = document.getElementById('nested');
+                  nested.srcdoc = '<!doctype html><body><script>' +
+                    'window.__nResizes = [];' +
+                    'window.addEventListener("resize", () => window.__nResizes.push(window.innerWidth));' +
+                    '<' + '/script></body>';
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    // Clear any initial layout sync notifications, then resize outer iframe via CSS.
+    page.eval(
+        "(() => { const f = document.getElementById('f'); f.contentWindow.__resizes = []; f.contentDocument.getElementById('nested').contentWindow.__nResizes = []; f.style.width = '340px'; f.style.height = '180px'; })()",
+    );
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const nw = f.contentDocument.getElementById('nested').contentWindow;
+                return [
+                    f.contentWindow.__resizes.join(','),
+                    nw.innerWidth,
+                    nw.__nResizes.includes(170),
+                ].join('|');
+            })()
+            "#
+        ),
+        "340x180|170|true",
+        "resizing an in-heap iframe must fire resize events on both the child window and %-sized nested child windows"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn shadow_hosted_iframes_inside_child_realms_render_in_visual_mirror() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /shadow-remote ") {
+            return response(
+                "200 OK",
+                "Content-Type: text/html; charset=utf-8\r\n",
+                "<!doctype html><body style='margin:0;background:#2266dd'><div style='width:100px;height:60px;background:#2266dd'></div></body>",
+            );
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="outer" style="display:block;width:240px;height:160px;border:0"></iframe>
+            <script>
+              document.getElementById('outer').srcdoc = `<!doctype html><body style="margin:0;background:#eeeeee">
+                <div id="host"></div>
+                <script>
+                  const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+                  const f1 = document.createElement('iframe');
+                  f1.id = 's_inheap';
+                  f1.style.cssText = 'display:block;width:120px;height:60px;border:0';
+                  f1.srcdoc = '<!doctype html><body style="margin:0;background:#22aa55"></body>';
+                  sr.appendChild(f1);
+
+                  const f2 = document.createElement('iframe');
+                  f2.id = 's_remote';
+                  f2.style.cssText = 'display:block;width:120px;height:60px;border:0';
+                  f2.src = '/shadow-remote';
+                  sr.appendChild(f2);
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval("document.getElementById('outer').contentWindow.length"),
+        "2",
+        "window.length must count connected iframes hosted inside shadow roots"
+    );
+    assert_eq!(
+        page.frame_pixel("outer", 40.0, 25.0),
+        0x22aa55,
+        "in-heap iframe inside a child shadow root must render its visual mirror"
+    );
+    assert_eq!(
+        page.frame_pixel("outer", 40.0, 85.0),
+        0x2266dd,
+        "remote iframe inside a child shadow root must receive a remote rendering slot and composite"
+    );
+    drop(root_srv);
+}

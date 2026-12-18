@@ -2,6 +2,7 @@
 //! cancelling an effect exposes the current cascade, even if a script changed
 //! the style while it was playing.
 mod css;
+pub use css::CssAnimationNotice;
 use crate::value::{ObjectKind, PromiseState};
 use crate::web_apis::{throw_dom_exception, unwrap_dom_node, wrap_dom_node};
 use crate::{JsRuntime, JsVal, ObjId, channels, declarations, events};
@@ -122,6 +123,7 @@ pub struct PreservedMirrorCssState {
     start_instant: std::time::Instant,
     tracks: Vec<css::PreservedTrack>,
     prev_styles: HashMap<NodeId, ComputedStyle>,
+    pending_notices: Vec<CssAnimationNotice>,
 }
 
 /// Evaluated snapshot of a live Web Animation effect remapped to a mirror
@@ -889,10 +891,20 @@ impl JsRuntime {
                 prev_styles.insert(live_id, style.clone());
             }
         }
+        let mut pending_notices = Vec::with_capacity(self.animations.css.pending_mirror_notices.len());
+        for notice in &self.animations.css.pending_mirror_notices {
+            if let Some(&live_id) = mirror_to_live.get(&notice.node) {
+                pending_notices.push(CssAnimationNotice {
+                    node: live_id,
+                    ..notice.clone()
+                });
+            }
+        }
         PreservedMirrorCssState {
             start_instant: self.start_instant,
             tracks,
             prev_styles,
+            pending_notices,
         }
     }
     /// Restores preserved CSS animation/transition playback tracks and prior computed
@@ -922,6 +934,53 @@ impl JsRuntime {
             tracks.restore(self, state.tracks, &live_to_mirror);
             self.animations.css = tracks;
         }
+        for notice in state.pending_notices {
+            if let Some(&mirror_id) = live_to_mirror.get(&notice.node)
+                && self.animations.css.pending_mirror_notices.len() < 4096
+            {
+                self.animations
+                    .css
+                    .pending_mirror_notices
+                    .push(CssAnimationNotice {
+                        node: mirror_id,
+                        ..notice
+                    });
+            }
+        }
+    }
+    /// Drains queued CSS animation/transition lifecycle notices produced by a
+    /// scriptless visual mirror so the host can forward them to live child nodes.
+    pub fn take_mirror_css_animation_notices(&mut self) -> Vec<CssAnimationNotice> {
+        std::mem::take(&mut self.animations.css.pending_mirror_notices)
+    }
+    /// Dispatches a remapped CSS animation/transition lifecycle event on `live_node`
+    /// inside its owning active child realm.
+    pub fn dispatch_css_animation_notice(
+        &mut self,
+        realm: u16,
+        live_node: NodeId,
+        notice: CssAnimationNotice,
+    ) {
+        if realm != 0 && !self.realms.is_active(realm) {
+            return;
+        }
+        if !crate::realms::is_connected_in_active_doc(self, live_node) {
+            return;
+        }
+        self.with_realm(realm, |rt| {
+            let ev = events::create(rt, notice.kind, true);
+            let attr = if notice.kind.starts_with("animation") {
+                "animationName"
+            } else {
+                "propertyName"
+            };
+            rt.set_prop_raw(ev, attr, JsVal::str(notice.name));
+            rt.set_prop_raw(ev, "elapsedTime", JsVal::Number(notice.seconds));
+            rt.set_prop_raw(ev, "pseudoElement", JsVal::str(notice.pseudo));
+            rt.set_prop_raw(ev, "bubbles", JsVal::Bool(true));
+            events::dispatch_dom(rt, Some(live_node), ev);
+            rt.drain_microtasks();
+        });
     }
     /// Collects currently active/forwards Web Animation samples targeting nodes inside
     /// `sub_doc`, remapped through `mirror_to_live` to the mirror document's `NodeId`s.

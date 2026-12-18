@@ -782,6 +782,7 @@ impl Tab {
         let mut dirty_mirrors: Vec<NodeId> = Vec::new();
         let mut loading_mirror_realms: HashSet<u16> = HashSet::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
+        let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
         for (&id, child) in &mut self.frames.children {
             let visual_mirror = child.is_visual_mirror();
             let parent_realm = child.parent_realm;
@@ -790,6 +791,7 @@ impl Tab {
             if visual_mirror {
                 child.tab.set_page_activity(self.page_visible, focused);
                 tick_visual_mirror_recursive(child, storage);
+                collect_mirror_css_animation_notices_recursive(child, &mut mirror_anim_notices);
                 let js = self.js.as_mut().unwrap();
                 sync_mirror_images_recursive(js, child);
                 if sync_mirror_stylesheets_recursive(js, child, &mut mirror_link_events) {
@@ -890,6 +892,9 @@ impl Tab {
             }
         }
         let js = self.js.as_mut().unwrap();
+        for (realm, live_node, notice) in mirror_anim_notices {
+            js.dispatch_css_animation_notice(realm, live_node, notice);
+        }
         for (realm, link_nid, event_type) in mirror_link_events {
             let href = js
                 .doc
@@ -2191,6 +2196,24 @@ fn visual_mirror_needs_repaint(child: &Child) -> bool {
         .children
         .values()
         .any(|n| n.is_visual_mirror() && visual_mirror_needs_repaint(n))
+}
+
+fn collect_mirror_css_animation_notices_recursive(
+    child: &mut Child,
+    out: &mut Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)>,
+) {
+    if let Some(mirror_js) = child.tab.js.as_mut() {
+        for notice in mirror_js.take_mirror_css_animation_notices() {
+            if let Some(&live_id) = child.mirror_to_live.get(&notice.node) {
+                out.push((child.mirror_realm, live_id, notice));
+            }
+        }
+    }
+    for nested in child.tab.frames.children.values_mut() {
+        if nested.is_visual_mirror() {
+            collect_mirror_css_animation_notices_recursive(nested, out);
+        }
+    }
 }
 
 fn collect_loading_mirror_realms_recursive(child: &Child, out: &mut HashSet<u16>) {
