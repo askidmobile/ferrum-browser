@@ -525,7 +525,7 @@ pub fn range_fraction_at_point(
 }
 
 /// One row in an open `<select>` dropdown popup (`option_node == None` for `<optgroup>` headers).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectPopupEntry {
     pub option_node: Option<NodeId>,
     pub label: String,
@@ -775,13 +775,11 @@ impl SelectPopup {
                 }
             }
         };
-        if self.highlighted != Some(next) {
-            self.highlighted = Some(next);
-            self.ensure_highlighted_visible(max_visible);
-            true
-        } else {
-            false
-        }
+        let prev_hi = self.highlighted;
+        let prev_scroll = self.scroll_offset;
+        self.highlighted = Some(next);
+        self.ensure_highlighted_visible(max_visible);
+        self.highlighted != prev_hi || self.scroll_offset != prev_scroll
     }
 
     pub fn highlight_edge(&mut self, end: bool, max_visible: usize) -> bool {
@@ -794,10 +792,12 @@ impl SelectPopup {
                 .iter()
                 .position(|it| it.option_node.is_some() && !it.disabled)
         };
-        if next.is_some() && self.highlighted != next {
-            self.highlighted = next;
+        if let Some(idx) = next {
+            let prev_hi = self.highlighted;
+            let prev_scroll = self.scroll_offset;
+            self.highlighted = Some(idx);
             self.ensure_highlighted_visible(max_visible);
-            true
+            self.highlighted != prev_hi || self.scroll_offset != prev_scroll
         } else {
             false
         }

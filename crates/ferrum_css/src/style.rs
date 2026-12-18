@@ -184,6 +184,20 @@ impl MultiColumn {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerEvents {
+    Auto,
+    None,
+    VisiblePainted,
+    VisibleFill,
+    VisibleStroke,
+    Visible,
+    Painted,
+    Fill,
+    Stroke,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextTransform {
     None,
     Uppercase,
@@ -535,6 +549,7 @@ pub struct StyleData {
     pub outline_offset: f32,
     pub outline_color: Option<CssColor>,
     pub pointer_events_none: bool,
+    pub pointer_events: Option<PointerEvents>,
     pub background_clip_text: bool,
     pub aspect_ratio: Option<f32>,
     pub width_fit_content: bool,
@@ -707,6 +722,7 @@ impl Default for StyleData {
             outline_offset: 0.,
             outline_color: None,
             pointer_events_none: false,
+            pointer_events: None,
             background_clip_text: false,
             aspect_ratio: None,
             width_fit_content: false,
@@ -837,6 +853,7 @@ impl ComputedStyle {
             cursor_pointer: parent.cursor_pointer,
             cursor: parent.cursor.clone(),
             pointer_events_none: parent.pointer_events_none,
+            pointer_events: parent.pointer_events,
             accent_color: parent.accent_color,
             dark_color_scheme: parent.dark_color_scheme,
             custom_props: parent.custom_props.clone(),
@@ -1644,7 +1661,7 @@ fn extract_presentational_attrs(el: &ferrum_html::ElementData) -> Vec<Declaratio
     if el.namespace == ferrum_html::Namespace::Svg {
         for name in [
             "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity",
-            "stroke-width", "fill-rule", "text-anchor", "dominant-baseline",
+            "stroke-width", "fill-rule", "text-anchor", "dominant-baseline", "pointer-events",
         ] {
             if let Some(v)=el.get_attr(name){
                 out.push(Declaration { property:name.to_owned(), value:v.to_owned(), important:false });
@@ -2900,10 +2917,22 @@ fn apply_declaration(
         }
         "pointer-events" => {
             let low = val.trim().to_ascii_lowercase();
-            if low == "none" {
-                st.pointer_events_none = true;
-            } else if !low.is_empty() && low != "inherit" {
-                st.pointer_events_none = false;
+            let parsed = match low.as_str() {
+                "none" => Some(PointerEvents::None),
+                "auto" => Some(PointerEvents::Auto),
+                "visiblepainted" => Some(PointerEvents::VisiblePainted),
+                "visiblefill" => Some(PointerEvents::VisibleFill),
+                "visiblestroke" => Some(PointerEvents::VisibleStroke),
+                "visible" => Some(PointerEvents::Visible),
+                "painted" => Some(PointerEvents::Painted),
+                "fill" => Some(PointerEvents::Fill),
+                "stroke" => Some(PointerEvents::Stroke),
+                "all" => Some(PointerEvents::All),
+                _ => None,
+            };
+            if let Some(pe) = parsed {
+                st.pointer_events = Some(pe);
+                st.pointer_events_none = pe == PointerEvents::None;
             }
         }
         "outline" => {

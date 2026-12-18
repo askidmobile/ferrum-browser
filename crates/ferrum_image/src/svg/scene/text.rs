@@ -562,7 +562,7 @@ impl Scene {
         px: f32,
         py: f32,
         b: &mut Budget,
-    ) -> Option<ferrum_html::NodeId> {
+    ) -> Option<hit::SvgHit> {
         let root = &self.nodes[id];
         let (vw, vh) = state.viewport;
         let preserve = root.attr("xml:space") == Some("preserve");
@@ -616,7 +616,7 @@ impl Scene {
             }
         }
 
-        let mut hit: Option<ferrum_html::NodeId> = None;
+        let mut hit: Option<hit::SvgHit> = None;
         for (chunk_x, chunk_y, anchor, indices) in chunks {
             let mut chunk_width = 0.0f32;
             for &si in &indices {
@@ -665,7 +665,11 @@ impl Scene {
                         && uy >= base_gy
                         && uy <= base_gy + gh + desc_pad
                     {
-                        hit = sp.dom_id.or(root.dom_id);
+                        hit = Some(
+                            sp.dom_id
+                                .or(root.dom_id)
+                                .map_or(hit::SvgHit::Geometry, hit::SvgHit::Dom),
+                        );
                     }
                 }
                 pen_x += span_w;

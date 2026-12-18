@@ -352,6 +352,7 @@ impl Tab {
             );
             return true;
         }
+        self.sync_select_popup();
         if self.select_popup.is_some() {
             match key {
                 Key::Escape => {
@@ -361,14 +362,16 @@ impl Tab {
                     return true;
                 }
                 Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
+                    let vis = self.select_popup_visible_count();
+                    let page = (vis as isize).max(1);
                     let delta = match key {
                         Key::Down => 1,
                         Key::Up => -1,
-                        Key::PageDown => 5,
-                        _ => -5,
+                        Key::PageDown => page,
+                        _ => -page,
                     };
                     if let Some(popup) = &mut self.select_popup
-                        && popup.move_highlight(delta, 10)
+                        && popup.move_highlight(delta, vis)
                     {
                         self.bump_paint_epoch();
                         self.needs_repaint = true;
@@ -376,8 +379,9 @@ impl Tab {
                     return true;
                 }
                 Key::Home | Key::End => {
+                    let vis = self.select_popup_visible_count();
                     if let Some(popup) = &mut self.select_popup
-                        && popup.highlight_edge(key == Key::End, 10)
+                        && popup.highlight_edge(key == Key::End, vis)
                     {
                         self.bump_paint_epoch();
                         self.needs_repaint = true;
@@ -553,12 +557,12 @@ impl Tab {
                 let next_val = match key {
                     Key::Home => spec.min,
                     Key::End => spec.max,
-                    Key::Left => cur + if rtl { spec.step_delta() } else { -spec.step_delta() },
-                    Key::Right => cur + if rtl { -spec.step_delta() } else { spec.step_delta() },
-                    Key::Down => cur - spec.step_delta(),
-                    Key::Up => cur + spec.step_delta(),
-                    Key::PageDown => cur - spec.page_delta(),
-                    Key::PageUp => cur + spec.page_delta(),
+                    Key::Left => spec.step_by(cur, if rtl { spec.step_delta() } else { -spec.step_delta() }),
+                    Key::Right => spec.step_by(cur, if rtl { -spec.step_delta() } else { spec.step_delta() }),
+                    Key::Down => spec.step_by(cur, -spec.step_delta()),
+                    Key::Up => spec.step_by(cur, spec.step_delta()),
+                    Key::PageDown => spec.step_by(cur, -spec.page_delta()),
+                    Key::PageUp => spec.step_by(cur, spec.page_delta()),
                     _ => cur,
                 };
                 let new_str = spec.format(next_val);

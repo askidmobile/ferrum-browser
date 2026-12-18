@@ -372,7 +372,10 @@ fn copy(st: &mut ComputedStyle, from: &ComputedStyle, name: &str) {
         "border-collapse" => fields!(border_collapse),
         "table-layout" => fields!(table_fixed),
         "cursor" => fields!(cursor_pointer, cursor),
-        "pointer-events" => fields!(pointer_events_none),
+        "pointer-events" => {
+            fields!(pointer_events_none);
+            st.pointer_events = from.pointer_events.or(Some(super::PointerEvents::Auto));
+        }
         "outline" => fields!(outline_none, outline_visible, outline_width, outline_color),
         "outline-style" => fields!(outline_none, outline_visible),
         "outline-width" => fields!(outline_width),

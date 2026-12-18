@@ -685,7 +685,9 @@ impl Tab {
             w.post(Command::CancelDrag);
             return;
         }
-        if let Some(id) = self.frames.pressed.take() {
+        if let Some(id) = self.frames.pressed.take()
+            && self.frames.has_child(id)
+        {
             self.child(id).cancel_pointer_drag();
         }
         self.selecting_text = false;
@@ -2306,14 +2308,6 @@ impl Tab {
                 }
             }
             js.release_disconnected_pointer_captures();
-            if let Some(sel) = self.select_popup.as_ref().map(|p| p.select_node)
-                && (js.doc.as_element(sel).is_none()
-                    || js.doc.composed_root(sel) != js.doc.root())
-            {
-                self.select_popup = None;
-                bump_epoch = true;
-                self.needs_repaint = true;
-            }
             js_scroll = js.pending_scroll.take();
             js_nav = js.pending_navigation.take();
             form_request = js.pending_form.take();
@@ -2326,6 +2320,7 @@ impl Tab {
         if ferrum_js::Interrupt::requested() {
             return action;
         }
+        self.sync_select_popup();
         self.spawn_pending_dynamic_scripts();
         if bump_epoch {
             self.bump_paint_epoch();
@@ -2482,16 +2477,9 @@ impl Tab {
                 }
             }
             js.release_disconnected_pointer_captures();
-            if let Some(sel) = self.select_popup.as_ref().map(|p| p.select_node)
-                && (js.doc.as_element(sel).is_none()
-                    || js.doc.composed_root(sel) != js.doc.root())
-            {
-                self.select_popup = None;
-                bump_epoch = true;
-                self.needs_repaint = true;
-            }
             js_scroll = js.pending_scroll.take();
         }
+        self.sync_select_popup();
         if let Some((sx, sy)) = js_scroll {
             let old = (self.scroll_x, self.scroll_y);
             self.scroll_x = sx * self.zoom;
@@ -3746,6 +3734,7 @@ impl Tab {
         if dx == 0. && dy == 0. {
             return false;
         }
+        self.sync_select_popup();
         if let (Some(popup), Some(layout), Some(js)) =
             (&mut self.select_popup, &self.layout, &mut self.js)
         {
@@ -4105,6 +4094,7 @@ impl Tab {
         self.set_viewport(vp_rect.width, vp_rect.height, self.dark_mode);
         self.ensure_layout(fonts);
         self.render_frames(fonts, caret_visible);
+        self.sync_select_popup();
 
         // Synchronize GPU NV12 video overlay surfaces so only a single eligible visible
         // `<video>` punches a transparent hole while non-eligible videos paint CPU RGBA.
@@ -4668,6 +4658,10 @@ impl Tab {
         }
         self.active_range.is_some()
             || self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1))
+            || self
+                .frames
+                .pressed
+                .is_some_and(|id| self.frames.child_is_capturing(id))
     }
 
     pub(super) fn set_active_node(&mut self, next: Option<NodeId>) -> bool {
@@ -4686,14 +4680,114 @@ impl Tab {
         true
     }
 
+    pub(super) fn select_popup_visible_count(&mut self) -> usize {
+        let vp = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport_w,
+            height: self.viewport_h,
+        };
+        if let (Some(popup), Some(layout), Some(js)) =
+            (&self.select_popup, &self.layout, &mut self.js)
+        {
+            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+            if let Some(geom) = select_popup_geometry(
+                layout,
+                &mut js.fonts,
+                popup,
+                vp,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            ) {
+                return geom.visible_count.max(1);
+            }
+        }
+        10
+    }
+
+    pub(super) fn sync_select_popup(&mut self) -> bool {
+        let Some(old) = self.select_popup.as_ref() else {
+            return false;
+        };
+        let select_id = old.select_node;
+        let Some(js) = &self.js else {
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            return false;
+        };
+        if js.doc.composed_root(select_id) != js.doc.root()
+            || ferrum_js::forms::disabled(&js.doc, select_id)
+        {
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            return false;
+        }
+        let Some(mut fresh) =
+            SelectPopup::from_dom(&js.doc, select_id, self.styles.get(&select_id), self.dark_mode)
+        else {
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            return false;
+        };
+        if fresh.items == old.items {
+            return true;
+        }
+        let old_opt = old.highlighted_option();
+        let old_idx = old.highlighted;
+        let old_scroll = old.scroll_offset;
+        let preserved = old_opt.and_then(|nid| {
+            fresh
+                .items
+                .iter()
+                .position(|it| it.option_node == Some(nid) && !it.disabled)
+        });
+        fresh.highlighted = preserved
+            .or_else(|| {
+                old_idx.and_then(|idx| {
+                    let start = idx.min(fresh.items.len());
+                    (start..fresh.items.len())
+                        .find(|&i| fresh.items[i].option_node.is_some() && !fresh.items[i].disabled)
+                        .or_else(|| {
+                            (0..start).rev().find(|&i| {
+                                fresh.items[i].option_node.is_some() && !fresh.items[i].disabled
+                            })
+                        })
+                })
+            })
+            .or(fresh.highlighted);
+        fresh.scroll_offset = old_scroll;
+        self.select_popup = Some(fresh);
+        let vis = self.select_popup_visible_count();
+        if let Some(p) = &mut self.select_popup {
+            p.ensure_highlighted_visible(vis);
+        }
+        self.bump_paint_epoch();
+        self.needs_repaint = true;
+        true
+    }
+
     pub(super) fn open_select_popup(&mut self, select_id: NodeId) -> bool {
         let Some(js) = &self.js else {
             return false;
         };
+        if js.doc.composed_root(select_id) != js.doc.root()
+            || ferrum_js::forms::disabled(&js.doc, select_id)
+        {
+            return false;
+        }
         if let Some(popup) =
             SelectPopup::from_dom(&js.doc, select_id, self.styles.get(&select_id), self.dark_mode)
         {
             self.select_popup = Some(popup);
+            let vis = self.select_popup_visible_count();
+            if let Some(p) = &mut self.select_popup {
+                p.ensure_highlighted_visible(vis);
+            }
             self.bump_paint_epoch();
             self.needs_repaint = true;
             true
@@ -4706,7 +4800,9 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
-        if ferrum_js::forms::disabled(&js.doc, select_id)
+        if js.doc.composed_root(select_id) != js.doc.root()
+            || !ferrum_js::forms::options(&js.doc, select_id).contains(&opt_id)
+            || ferrum_js::forms::disabled(&js.doc, select_id)
             || ferrum_js::forms::disabled(&js.doc, opt_id)
         {
             return;
@@ -4872,6 +4968,7 @@ impl Tab {
         mods: Modifiers,
         fonts: &mut FontSystem,
     ) -> (CursorIcon, Option<HitResult>) {
+        self.sync_select_popup();
         if let (Some(popup), Some(layout), Some(js)) =
             (&mut self.select_popup, &self.layout, &mut self.js)
         {
@@ -4899,6 +4996,15 @@ impl Tab {
                 }
                 return (CursorIcon::Pointer, None);
             }
+        }
+        if let Some(id) = self.frames.pressed
+            && self.frames.child_is_capturing(id)
+            && let Some((vp, x, y)) = self.frame_coords(id, vp_rect, sx, sy)
+        {
+            let cursor = self.in_frame(id, |child| child.handle_mouse_move(vp, x, y, mods, fonts));
+            self.hovered_link = self.child(id).hovered_link.clone();
+            self.needs_repaint = true;
+            return (cursor, None);
         }
         let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
         let range_drag_node = (self.mouse_buttons_mask & 1 != 0)
@@ -5008,6 +5114,7 @@ impl Tab {
             w.post(Command::MouseDown(vp_rect,button,sx,sy,mods));
             return;
         }
+        self.sync_select_popup();
         if self.select_popup.is_some() {
             if button == MouseButton::Left {
                 let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
@@ -5273,11 +5380,25 @@ impl Tab {
         }
         if let Some(id) = self.frames.pressed.take() {
             self.needs_repaint = true;
-            if let Some((hit, vp, x, y)) = self.frame_at(vp_rect, sx, sy) && hit == id {
-                let (action, reply) = self.in_frame(id, |child| {
+            let direct = self
+                .frame_at(vp_rect, sx, sy)
+                .filter(|(hit, _, _, _)| *hit == id)
+                .map(|(_, vp, x, y)| (vp, x, y));
+            let target = direct.or_else(|| {
+                self.frames
+                    .child_is_capturing(id)
+                    .then(|| self.frame_coords(id, vp_rect, sx, sy))
+                    .flatten()
+            });
+            if let Some((vp, x, y)) = target {
+                let (action, reply, keep_pressed) = self.in_frame(id, |child| {
                     let action = child.release_mouse(vp, button, x, y, mods, storage, menu);
-                    (action, child.context_reply.take())
+                    let keep = child.mouse_buttons_mask != 0 || child.is_capturing_pointer();
+                    (action, child.context_reply.take(), keep)
                 });
+                if keep_pressed {
+                    self.frames.pressed = Some(id);
+                }
                 if let Some(mut reply) = reply {
                     // Child NodeIds have no meaning in the outer inspector.
                     reply.node = Some(id.0);
@@ -5288,7 +5409,7 @@ impl Tab {
                 {
                     return TabAction::OpenNewTab(url);
                 }
-            } else {
+            } else if self.frames.has_child(id) {
                 self.child(id).cancel_pointer_drag();
             }
             return TabAction::None;
@@ -5437,12 +5558,16 @@ impl Tab {
             }
 
             if !default_prevented && button == MouseButton::Left && self.selected_text.is_empty() {
-                let up_node = captured.or_else(|| hit.as_ref().map(|h| h.node));
-                resolved_click_target = match (active, up_node) {
-                    (Some(down), Some(up)) => {
-                        Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
+                resolved_click_target = if let Some(cap) = captured {
+                    js.doc.as_element(cap).map(|_| cap)
+                } else {
+                    let up_node = hit.as_ref().map(|h| h.node);
+                    match (active, up_node) {
+                        (Some(down), Some(up)) => {
+                            Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
                 if let Some(id) = resolved_click_target {
                     let (cx, cy) = if Some(id) != hit.as_ref().map(|h| h.node)

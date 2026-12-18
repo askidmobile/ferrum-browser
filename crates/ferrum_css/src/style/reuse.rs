@@ -580,6 +580,7 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.outline_color != new.outline_color
         || old.outline_offset != new.outline_offset
         || old.pointer_events_none != new.pointer_events_none
+        || old.pointer_events != new.pointer_events
         || old.dark_color_scheme != new.dark_color_scheme
         || old.text_shadow != new.text_shadow
         || old.box_shadows != new.box_shadows

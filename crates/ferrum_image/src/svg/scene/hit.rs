@@ -3,6 +3,17 @@ use super::*;
 use ferrum_css::Display;
 use ferrum_html::NodeId;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SvgHit {
+    Dom(NodeId),
+    /// Geometric hit inside an external sprite scene without host DOM IDs.
+    Geometry,
+}
+
+fn hit_element(e: &Element) -> Option<SvgHit> {
+    Some(e.dom_id.map_or(SvgHit::Geometry, SvgHit::Dom))
+}
+
 fn is_display_none(e: &Element) -> bool {
     e.css
         .box_style
@@ -257,7 +268,10 @@ impl Scene {
         let mut style = SvgStyle::default();
         style.transform = geometry::viewport(root, rect, content_w.max(1.0), content_h.max(1.0));
         style.viewport = (rect[2], rect[3]);
-        self.hit_node(0, &style, local_x, local_y, &mut Budget::new(), Mode::Normal)
+        match self.hit_node(0, &style, local_x, local_y, &mut Budget::new(), Mode::Normal) {
+            Some(SvgHit::Dom(id)) => Some(id),
+            _ => None,
+        }
     }
 
     fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
@@ -313,7 +327,7 @@ impl Scene {
         py: f32,
         b: &mut Budget,
         mode: Mode,
-    ) -> Option<NodeId> {
+    ) -> Option<SvgHit> {
         let e = &self.nodes[id];
         if b.commands == 0 {
             return None;
@@ -401,7 +415,7 @@ impl Scene {
                         }
                     }
                     if valid && scene.hit_node(next, &base, px, py, b, Mode::Reference).is_some() {
-                        e.dom_id
+                        hit_element(e)
                     } else {
                         None
                     }
@@ -427,7 +441,7 @@ impl Scene {
                     let (x0, y0) = (e.length("x", w, 0.0), e.length("y", h, 0.0));
                     let (iw, ih) = (e.length("width", w, 0.0), e.length("height", h, 0.0));
                     if iw > 0.0 && ih > 0.0 && ux >= x0 && ux <= x0 + iw && uy >= y0 && uy <= y0 + ih {
-                        e.dom_id
+                        hit_element(e)
                     } else {
                         None
                     }
@@ -442,7 +456,7 @@ impl Scene {
                 {
                     let (ux, uy) = inv.apply(px, py);
                     if hit_shape_local(e, &state, ux, uy, test_fill, test_stroke, false) {
-                        e.dom_id
+                        hit_element(e)
                     } else {
                         None
                     }
@@ -523,6 +537,60 @@ mod tests {
         assert_eq!(
             svg.hit_test(root, 400.0, 200.0, 150.0, 160.0),
             doc.get_element_by_id("ln")
+        );
+    }
+
+    #[test]
+    fn hit_tests_external_sprite_use_and_css_pointer_events_override() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100">
+                <use id="ext-use" href="sprite.svg#icon" x="10" y="10" width="40" height="40"/>
+                <rect id="behind" x="60" y="10" width="30" height="30" fill="#00ff00"/>
+                <rect id="css-off" x="60" y="10" width="30" height="30" fill="#ff0000" pointer-events="all"/>
+                <rect id="css-on" x="60" y="60" width="30" height="30" fill="#0000ff" pointer-events="none"/>
+            </svg>
+            "##,
+        );
+        let sheet = ferrum_css::parse_stylesheet(
+            "#css-off { pointer-events: none; } #css-on { pointer-events: all; }",
+        );
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[sheet],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let mut sprites = crate::svg::SvgSprites::default();
+        sprites.register("sprite.svg", "https://example.test/sprite.svg");
+        assert!(sprites.insert(
+            "https://example.test/sprite.svg",
+            br##"<svg xmlns="http://www.w3.org/2000/svg">
+                <symbol id="icon" viewBox="0 0 20 20">
+                    <circle cx="10" cy="10" r="8" fill="#111"/>
+                </symbol>
+            </svg>"##,
+        ));
+
+        let root = doc.get_element_by_id("s").unwrap();
+        let mut svg = InlineSvg::new(&doc, &styles).with_sprites(Some(&sprites));
+
+        // Center of external sprite <circle> at (30, 30) hits the host <use id="ext-use">.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 30.0, 30.0),
+            doc.get_element_by_id("ext-use")
+        );
+        // Corner (11, 11) inside <use> bbox but outside the circle misses.
+        assert_eq!(svg.hit_test(root, 100.0, 100.0, 11.0, 11.0), None);
+        // CSS `pointer-events: none` overrides XML `pointer-events="all"`, falling through to #behind.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 75.0, 25.0),
+            doc.get_element_by_id("behind")
+        );
+        // CSS `pointer-events: all` overrides XML `pointer-events="none"`.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 75.0, 75.0),
+            doc.get_element_by_id("css-on")
         );
     }
 }

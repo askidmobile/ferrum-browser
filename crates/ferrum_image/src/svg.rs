@@ -62,6 +62,22 @@ pub(super) enum PointerEvents {
 }
 
 impl PointerEvents {
+    fn from_css(pe: ferrum_css::PointerEvents) -> Self {
+        match pe {
+            ferrum_css::PointerEvents::None => Self::None,
+            ferrum_css::PointerEvents::Auto | ferrum_css::PointerEvents::VisiblePainted => {
+                Self::VisiblePainted
+            }
+            ferrum_css::PointerEvents::VisibleFill => Self::VisibleFill,
+            ferrum_css::PointerEvents::VisibleStroke => Self::VisibleStroke,
+            ferrum_css::PointerEvents::Visible => Self::Visible,
+            ferrum_css::PointerEvents::Painted => Self::Painted,
+            ferrum_css::PointerEvents::Fill => Self::Fill,
+            ferrum_css::PointerEvents::Stroke => Self::Stroke,
+            ferrum_css::PointerEvents::All => Self::All,
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
@@ -93,7 +109,6 @@ struct SvgStyle {
     opacity: f32,
     visible: bool,
     pointer_events: PointerEvents,
-    css_pe_none: bool,
     transform: Affine2D,
     font_size: f32,
     text_anchor: u8,
@@ -116,7 +131,6 @@ impl Default for SvgStyle {
             opacity: 1.0,
             visible: true,
             pointer_events: PointerEvents::VisiblePainted,
-            css_pe_none: false,
             transform: Affine2D::default(),
             font_size: 16.0,
             text_anchor: 0,
@@ -281,7 +295,6 @@ fn apply_style_attrs(
     }
     let mut transform = None;
     let mut hidden = css.hidden;
-    let mut explicit_pe = None;
     for (k, v) in attrs {
         let value = v.trim();
         if value.eq_ignore_ascii_case("inherit") {
@@ -356,7 +369,6 @@ fn apply_style_attrs(
             }
             "pointer-events" => {
                 if let Some(pe) = PointerEvents::parse(value) {
-                    explicit_pe = Some(pe);
                     st.pointer_events = pe;
                 }
             }
@@ -375,15 +387,11 @@ fn apply_style_attrs(
         } else if !hidden {
             st.visible = true;
         }
-        let cur_css_pe_none = style.pointer_events_none;
-        if let Some(pe) = explicit_pe {
-            st.pointer_events = pe;
-        } else if cur_css_pe_none {
+        if let Some(pe) = style.pointer_events {
+            st.pointer_events = PointerEvents::from_css(pe);
+        } else if style.pointer_events_none {
             st.pointer_events = PointerEvents::None;
-        } else if parent.css_pe_none && !cur_css_pe_none {
-            st.pointer_events = PointerEvents::VisiblePainted;
         }
-        st.css_pe_none = cur_css_pe_none;
         // Presentation attributes participate in the cascade with zero
         // specificity. Author rules and inline style win over those attributes.
         if let Some(v) = &style.vector {

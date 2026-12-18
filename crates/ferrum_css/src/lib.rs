@@ -23,8 +23,8 @@ pub use selector::{
 pub use style::{
     compute_styles, AlignItems, BackgroundLayer, BackgroundLayerImage, BgBox, BgDim, BgPattern, BgPos, BgRepeat, BgSize,
     BoxSizing, ClearMode, ComputedStyle, Display, FlexDirection, FlexWrap, FloatMode, GridLine,
-    GridPlacement, GridTrack, JustifyContent, ListStyleType, ObjectFit, Position, TextAlign,
-    TextTransform, VerticalAlign, WhiteSpace,
+    GridPlacement, GridTrack, JustifyContent, ListStyleType, ObjectFit, PointerEvents, Position,
+    TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 pub use values::{BoxShadow, CssColor, LengthVal, LinearGradient, UnitContext};
 

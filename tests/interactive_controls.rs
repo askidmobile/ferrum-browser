@@ -11,14 +11,18 @@ struct Page {
 
 impl Page {
     fn new(html: &str) -> Self {
+        Self::new_sized(html, 1000, 760)
+    }
+
+    fn new_sized(html: &str, width: u32, height: u32) -> Self {
         let encoded = ferrum_net::url::percent_encode_query(html).replace('+', "%20");
         let url = format!("data:text/html;charset=utf-8,{encoded}");
         let window = PlatformWindow::new_headless(WindowConfig {
-            width: 1000,
-            height: 760,
+            width,
+            height,
             ..Default::default()
         });
-        let app = BrowserApp::new_isolated(1000, 760, Some(&url));
+        let app = BrowserApp::new_isolated(width, height, Some(&url));
         let mut page = Self { app, window };
         page.load();
         page
@@ -593,4 +597,177 @@ fn pointer_capture_validates_errors_and_tracks_outside_viewport() {
         p.eval("out.join('|')"),
         "badpid:NotFoundError|detached:InvalidStateError|mv:-30|up:-30|lost"
     );
+}
+
+#[test]
+fn range_step_base_without_min_preserves_validity() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <form id="f"><input id="r" type="range" step="2" value="1"></form>
+        </body>"#,
+    );
+    assert_eq!(p.eval("document.getElementById('r').value"), "1");
+    assert_eq!(
+        p.eval("String(document.getElementById('r').validity.stepMismatch)"),
+        "false"
+    );
+    assert_eq!(
+        p.eval("String(document.getElementById('f').checkValidity())"),
+        "true"
+    );
+    p.eval("document.getElementById('r').focus()");
+    p.key(Key::Right, 39);
+    assert_eq!(p.eval("document.getElementById('r').value"), "3");
+    assert_eq!(
+        p.eval("String(document.getElementById('r').validity.stepMismatch)"),
+        "false"
+    );
+    p.key(Key::End, 35);
+    assert_eq!(p.eval("document.getElementById('r').value"), "99");
+    assert_eq!(
+        p.eval("String(document.getElementById('f').checkValidity())"),
+        "true"
+    );
+}
+
+#[test]
+fn pointer_capture_click_targets_capturing_element_directly() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="a" style="position:absolute;left:20px;top:20px;width:80px;height:80px;background:#3b82f6"></div>
+        <div id="b" style="position:absolute;left:140px;top:20px;width:80px;height:80px;background:#10b981"></div>
+        <script>
+            window.clicked = [];
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            a.addEventListener('pointerdown', e => b.setPointerCapture(e.pointerId));
+            document.addEventListener('click', e => clicked.push(e.target.id || e.target.tagName));
+        </script></body>"#,
+    );
+    let vp = p.vp();
+    p.mouse_down(vp.x + 50.0, vp.y + 50.0);
+    p.mouse_up(vp.x + 50.0, vp.y + 50.0);
+    assert_eq!(p.eval("clicked.join(',')"), "b");
+}
+
+#[test]
+fn pointer_capture_routes_through_iframe_outside_bounds() {
+    let mut p = Page::new(
+        r##"<!doctype html><body style="margin:0">
+        <iframe id="f" style="position:absolute;left:120px;top:80px;width:160px;height:120px;border:0"
+                srcdoc="<!doctype html><body style='margin:0'><div id='drag' style='width:160px;height:120px;background:#3b82f6'></div><script>const push=s=>parent.postMessage(s,'*');const d=document.getElementById('drag');d.addEventListener('pointerdown',e=>{d.setPointerCapture(e.pointerId);push('down');});d.addEventListener('gotpointercapture',()=>push('got'));d.addEventListener('pointermove',e=>push('mv:'+Math.round(e.clientX)));d.addEventListener('pointerup',e=>push('up:'+Math.round(e.clientX)));d.addEventListener('pointercancel',()=>push('cancel'));d.addEventListener('lostpointercapture',()=>push('lost'));</script></body>"></iframe>
+        <script>
+            window.childLog = [];
+            window.outerLog = [];
+            window.addEventListener('message', e => childLog.push(e.data));
+            document.addEventListener('pointermove', () => outerLog.push('omv'));
+            document.addEventListener('pointerup', () => outerLog.push('oup'));
+        </script></body>"##,
+    );
+    // Let the srcdoc iframe settle and render its surface.
+    for _ in 0..8 {
+        p.app.tick(&mut p.window);
+        p.app.render_and_present(&mut p.window);
+    }
+    let vp = p.vp();
+    // Press inside iframe (left=120, top=80 -> local x=40, y=40).
+    p.mouse_down(vp.x + 160.0, vp.y + 120.0);
+    assert!(p.app.cur_tab().is_capturing_pointer());
+    // Move outside iframe to the left over outer document (local x=-20), then outside outer viewport (local x=-140).
+    p.mouse_move(vp.x + 100.0, vp.y + 120.0);
+    p.mouse_move(vp.x - 20.0, vp.y + 120.0);
+    p.mouse_up(vp.x - 20.0, vp.y + 120.0);
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+    for _ in 0..4 {
+        p.app.tick(&mut p.window);
+    }
+
+    assert_eq!(
+        p.eval("childLog.join('|')"),
+        "down|got|mv:-20|mv:-140|up:-140|lost"
+    );
+    assert_eq!(p.eval("outerLog.join('|')"), "");
+}
+
+#[test]
+fn select_popup_short_viewport_scrolls_keyboard_and_refreshes_stale_dom() {
+    let mut opts = String::new();
+    for i in 0..15 {
+        opts.push_str(&format!(r#"<option id="opt{i}" value="o{i}">Option {i}</option>"#));
+    }
+    let html = format!(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <select id="sel" style="position:absolute;left:20px;top:10px;width:160px;height:28px;font-size:14px">{opts}</select>
+        </body>"#
+    );
+    // Total window height 240 gives a short webpage viewport (~156px) fitting < 10 rows.
+    let mut p = Page::new_sized(&html, 600, 240);
+    let vp = p.vp();
+    let sel_rect = p.elem_rect("sel");
+    let sel_cx = vp.x + sel_rect.x + sel_rect.width * 0.5;
+    let sel_cy = vp.y + sel_rect.y + sel_rect.height * 0.5;
+
+    p.mouse_down(sel_cx, sel_cy);
+    p.mouse_up(sel_cx, sel_cy);
+    assert!(p.app.cur_tab().select_popup.is_some());
+
+    // Measure real visible row capacity in the short viewport.
+    let visible_count = {
+        let tab = p.app.cur_tab_mut();
+        let popup = tab.select_popup.clone().unwrap();
+        let layout = tab.layout.clone().unwrap();
+        let offsets = ferrum_layout::ScrollAxes {
+            x: &tab.elem_scroll_x,
+            y: &tab.elem_scroll_y,
+        };
+        let js = tab.js.as_mut().unwrap();
+        ferrum_layout::select_popup_geometry(
+            &layout,
+            &mut js.fonts,
+            &popup,
+            vp,
+            tab.scroll_x,
+            tab.scroll_y,
+            tab.zoom,
+            Some(&offsets),
+        )
+        .unwrap()
+        .visible_count
+    };
+    assert!(
+        visible_count < 10,
+        "expected short viewport to show fewer than 10 rows, got {visible_count}"
+    );
+
+    // Pressing End must scroll the popup so item 14 is inside [scroll_offset, scroll_offset + visible_count).
+    p.key(Key::End, 35);
+    {
+        let popup = p.app.cur_tab().select_popup.as_ref().unwrap();
+        assert_eq!(popup.highlighted, Some(14));
+        assert!(
+            14 >= popup.scroll_offset && 14 < popup.scroll_offset + visible_count,
+            "highlighted row 14 must be visible within scroll_offset={}..{}",
+            popup.scroll_offset,
+            popup.scroll_offset + visible_count
+        );
+    }
+    p.key(Key::Enter, 13);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "o14");
+
+    // Reopen popup, jump Home (opt0), then remove opt1 from DOM while popup stays open.
+    p.mouse_down(sel_cx, sel_cy);
+    p.mouse_up(sel_cx, sel_cy);
+    p.key(Key::Home, 36);
+    p.eval("document.getElementById('opt1').remove()");
+    // Down from opt0 must land on live opt2 (never removed opt1 or empty selection)!
+    p.key(Key::Down, 40);
+    p.key(Key::Enter, 13);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "o2");
+
+    // Reopen popup and disable the <select> from script: popup must auto-dismiss on sync.
+    p.mouse_down(sel_cx, sel_cy);
+    p.mouse_up(sel_cx, sel_cy);
+    assert!(p.app.cur_tab().select_popup.is_some());
+    p.eval("document.getElementById('sel').disabled = true");
+    assert!(p.app.cur_tab().select_popup.is_none());
 }

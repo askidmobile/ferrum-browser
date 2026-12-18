@@ -1770,7 +1770,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         {
             let spec = el.range_spec();
             let cur = el.range_value();
-            let next = spec.format(cur + n * spec.step_delta());
+            let next = spec.format(spec.step_by(cur, n * spec.step_delta()));
             el.assign_value(next);
             rt.dom_mutated = true;
         }
@@ -1784,7 +1784,7 @@ fn install_dom_and_document(rt: &mut JsRuntime) {
         {
             let spec = el.range_spec();
             let cur = el.range_value();
-            let next = spec.format(cur - n * spec.step_delta());
+            let next = spec.format(spec.step_by(cur, -n * spec.step_delta()));
             el.assign_value(next);
             rt.dom_mutated = true;
         }
