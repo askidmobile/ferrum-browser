@@ -297,6 +297,10 @@ pub(crate) struct RealmMeta {
     pub layout_nodes: Vec<NodeId>,
     pub layout_tree: Option<std::rc::Rc<ferrum_layout::LayoutTree>>,
     pub live_to_mirror: HashMap<NodeId, NodeId>,
+    pub mirror_to_live: HashMap<NodeId, NodeId>,
+    pub mirror_doc: Option<std::rc::Rc<Document>>,
+    pub mirror_styles: Option<std::rc::Rc<HashMap<NodeId, ferrum_css::ComputedStyle>>>,
+    pub mirror_svg_sprites: Option<std::rc::Rc<ferrum_image::svg::SvgSprites>>,
     pub external_stylesheets: Vec<(usize, std::rc::Rc<ferrum_css::Stylesheet>)>,
     pub doc_url: String,
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
@@ -403,6 +407,10 @@ impl RealmTable {
                 layout_nodes: Vec::new(),
                 layout_tree: None,
                 live_to_mirror: HashMap::new(),
+                mirror_to_live: HashMap::new(),
+                mirror_doc: None,
+                mirror_styles: None,
+                mirror_svg_sprites: None,
                 external_stylesheets: Vec::new(),
                 doc_url: String::new(),
                 pending_parser_scripts: VecDeque::new(),
@@ -652,6 +660,46 @@ impl RealmTable {
             .map(|t| (t, &meta.live_to_mirror))
     }
 
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn hit_test_layout_for(
+        &self,
+        realm: RealmId,
+    ) -> Option<(
+        &std::rc::Rc<ferrum_layout::LayoutTree>,
+        &HashMap<NodeId, NodeId>,
+        &HashMap<NodeId, NodeId>,
+        Option<&std::rc::Rc<Document>>,
+        Option<&std::rc::Rc<HashMap<NodeId, ferrum_css::ComputedStyle>>>,
+        Option<&std::rc::Rc<ferrum_image::svg::SvgSprites>>,
+    )> {
+        let meta = self.meta(realm)?;
+        let tree = meta.layout_tree.as_ref()?;
+        Some((
+            tree,
+            &meta.live_to_mirror,
+            &meta.mirror_to_live,
+            meta.mirror_doc.as_ref(),
+            meta.mirror_styles.as_ref(),
+            meta.mirror_svg_sprites.as_ref(),
+        ))
+    }
+
+    pub(crate) fn layout_matches(
+        &self,
+        realm: RealmId,
+        version: u64,
+        tree: &std::rc::Rc<ferrum_layout::LayoutTree>,
+    ) -> bool {
+        let Some(meta) = self.meta(realm) else {
+            return false;
+        };
+        meta.layout_version == Some(version)
+            && meta
+                .layout_tree
+                .as_ref()
+                .is_some_and(|cur| std::rc::Rc::ptr_eq(cur, tree))
+    }
+
     pub(crate) fn external_stylesheets_for(
         &self,
         realm: RealmId,
@@ -778,6 +826,7 @@ impl RealmTable {
         self.meta(realm).and_then(|m| m.layout_version)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_layout_cache(
         &mut self,
         realm: RealmId,
@@ -786,6 +835,10 @@ impl RealmTable {
         nodes: Vec<NodeId>,
         layout_tree: std::rc::Rc<ferrum_layout::LayoutTree>,
         live_to_mirror: HashMap<NodeId, NodeId>,
+        mirror_to_live: HashMap<NodeId, NodeId>,
+        mirror_doc: Option<std::rc::Rc<Document>>,
+        mirror_styles: Option<std::rc::Rc<HashMap<NodeId, ferrum_css::ComputedStyle>>>,
+        mirror_svg_sprites: Option<std::rc::Rc<ferrum_image::svg::SvgSprites>>,
     ) -> (Option<u64>, Vec<NodeId>) {
         let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
             return (None, Vec::new());
@@ -795,6 +848,10 @@ impl RealmTable {
         slot.meta.content_size = content_size;
         slot.meta.layout_tree = Some(layout_tree);
         slot.meta.live_to_mirror = live_to_mirror;
+        slot.meta.mirror_to_live = mirror_to_live;
+        slot.meta.mirror_doc = mirror_doc;
+        slot.meta.mirror_styles = mirror_styles;
+        slot.meta.mirror_svg_sprites = mirror_svg_sprites;
         (prev_ver, std::mem::replace(&mut slot.meta.layout_nodes, nodes))
     }
 
@@ -806,6 +863,10 @@ impl RealmTable {
         slot.meta.content_size = (0.0, 0.0);
         slot.meta.layout_tree = None;
         slot.meta.live_to_mirror.clear();
+        slot.meta.mirror_to_live.clear();
+        slot.meta.mirror_doc = None;
+        slot.meta.mirror_styles = None;
+        slot.meta.mirror_svg_sprites = None;
         std::mem::take(&mut slot.meta.layout_nodes)
     }
 
@@ -1413,7 +1474,12 @@ pub(crate) fn ensure_blank_iframe(
     }
     let scripts_allowed = sandbox_allows(&rt.doc, frame, "allow-scripts");
     match create_child_realm(rt, frame, parent_realm, "about:blank", scripts_allowed, None, None) {
-        Some(realm) => BlankOutcome::Realm(realm),
+        Some(realm) => {
+            if parent_realm != 0 {
+                rt.realms.queue_nav(frame, PendingNav::BlankLoad);
+            }
+            BlankOutcome::Realm(realm)
+        }
         None => BlankOutcome::DepthBlocked,
     }
 }
@@ -2112,6 +2178,10 @@ fn create_child_realm(
             layout_nodes: Vec::new(),
             layout_tree: None,
             live_to_mirror: HashMap::new(),
+            mirror_to_live: HashMap::new(),
+            mirror_doc: None,
+            mirror_styles: None,
+            mirror_svg_sprites: None,
             external_stylesheets: Vec::new(),
             doc_url: doc_url.to_owned(),
             pending_parser_scripts: VecDeque::new(),
@@ -2122,7 +2192,7 @@ fn create_child_realm(
             awaiting_mirror_resources: false,
             mirror_resources_checked: false,
             fired_mirror_links: HashMap::new(),
-            defer_finish_frame: None,
+            defer_finish_frame,
         },
         saved: Some(Box::new(RealmIntrinsics::empty(child_base, initial_vp, child_csp))),
     });
@@ -2618,8 +2688,18 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
             let Some(child_realm) = rt.realms.realm_for_frame(frame) else {
                 return false;
             };
-            finish_child_document_lifecycle(rt, child_realm);
-            if rt.realms.realm_for_frame(frame) == Some(child_realm)
+            let already_loaded = rt
+                .realms
+                .meta(child_realm)
+                .is_some_and(|m| m.load_completed);
+            if !already_loaded
+                && let Some(Some(slot)) = rt.realms.slots.get_mut(child_realm as usize)
+            {
+                slot.meta.defer_finish_frame = Some((frame, parent_realm));
+            }
+            if finish_child_document_lifecycle(rt, child_realm)
+                && already_loaded
+                && rt.realms.realm_for_frame(frame) == Some(child_realm)
                 && rt.realms.is_active(parent_realm)
             {
                 rt.with_realm(parent_realm, |rt| {
@@ -2645,24 +2725,10 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
                 &doc_url,
                 scripts_allowed,
                 None,
-                None,
+                Some((frame, parent_realm)),
             ) {
                 rt.doc.mark_dirty();
-                finish_child_document_lifecycle(rt, child_realm);
-                if rt.realms.realm_for_frame(frame) == Some(child_realm)
-                    && rt.realms.is_active(parent_realm)
-                {
-                    rt.with_realm(parent_realm, |rt| {
-                        dispatch_dom_event(
-                            rt,
-                            Some(frame),
-                            DomEventInit {
-                                event_type: String::from("load"),
-                                ..Default::default()
-                            },
-                        );
-                    });
-                }
+                let _ = finish_child_document_lifecycle(rt, child_realm);
                 return true;
             }
             false
@@ -2696,27 +2762,35 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
 }
 
 fn drain_subdoc_pending_navs(rt: &mut JsRuntime, parent_realm: RealmId) {
-    if rt.realms.pending_navs.is_empty() || ferrum_platform::stack_is_low() {
+    if ferrum_platform::stack_is_low() {
         return;
     }
     let Some(doc_root) = rt.realms.meta(parent_realm).map(|m| m.document_root) else {
         return;
     };
-    let mut deferred = VecDeque::new();
-    let mut matching = Vec::new();
-    while let Some(item) = rt.realms.pending_navs.pop_front() {
-        if rt.doc.composed_root(item.0) == doc_root {
-            matching.push(item);
-        } else {
-            deferred.push_back(item);
-        }
-    }
-    rt.realms.pending_navs = deferred;
-    for (frame, seq, nav) in matching {
-        if !rt.realms.is_active(parent_realm) {
+    for _ in 0..8 {
+        if rt.realms.pending_navs.is_empty() || !rt.realms.is_active(parent_realm) {
             break;
         }
-        let _ = process_pending_nav(rt, frame, seq, nav);
+        let mut deferred = VecDeque::new();
+        let mut matching = Vec::new();
+        while let Some(item) = rt.realms.pending_navs.pop_front() {
+            if rt.doc.composed_root(item.0) == doc_root {
+                matching.push(item);
+            } else {
+                deferred.push_back(item);
+            }
+        }
+        rt.realms.pending_navs = deferred;
+        if matching.is_empty() {
+            break;
+        }
+        for (frame, seq, nav) in matching {
+            if !rt.realms.is_active(parent_realm) {
+                break;
+            }
+            let _ = process_pending_nav(rt, frame, seq, nav);
+        }
     }
     // Track any nested in-heap child iframes in `doc_root` that are still loading
     // (e.g. awaiting external scripts, remote descendants, or deeper in-heap children)

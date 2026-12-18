@@ -146,6 +146,11 @@ impl Page {
             self.app.handle_event(e, &mut self.win);
         }
     }
+    fn wheel_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        let vp = self.app.chrome_layout.webpage_viewport;
+        self.app.cur_tab_mut().scroll_at(vp, x, y, dx, dy);
+        self.tick();
+    }
 }
 
 #[test]
@@ -5316,6 +5321,308 @@ fn shadow_hosted_iframes_inside_child_realms_render_in_visual_mirror() {
         page.frame_pixel("outer", 40.0, 85.0),
         0x2266dd,
         "remote iframe inside a child shadow root must receive a remote rendering slot and composite"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_geometry_projects_transforms_ancestors_and_sticky_through_child_layout() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:300px;height:200px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <style>
+                  body { margin: 0; height: 900px; }
+                  #moved { width: 40px; height: 20px; transform: translate(100px, 25px); }
+                  #anc { transform: translate(80px, 30px); }
+                  #nested { width: 20px; height: 20px; }
+                  #scroller { width: 120px; height: 60px; overflow: auto; }
+                  #in_scroll { margin-top: 50px; width: 30px; height: 20px; transform: translateX(45px); }
+                  #sticky { position: sticky; top: 12px; width: 50px; height: 20px; }
+                </style>
+                <body>
+                  <div id="moved"></div>
+                  <div id="anc"><div id="nested"></div></div>
+                  <div id="scroller">
+                    <div id="in_scroll"></div>
+                    <div style="height: 200px"></div>
+                  </div>
+                  <div style="height: 80px"></div>
+                  <div id="sticky"></div>
+                  <div style="height: 600px"></div>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const d = document.getElementById('f').contentDocument;
+                const w = document.getElementById('f').contentWindow;
+                const mr = d.getElementById('moved').getBoundingClientRect();
+                const nr = d.getElementById('nested').getBoundingClientRect();
+                const sc = d.getElementById('scroller');
+                const beforeScrollTop = d.getElementById('in_scroll').getBoundingClientRect().top;
+                sc.scrollTop = 40;
+                const afterScrollRect = d.getElementById('in_scroll').getBoundingClientRect();
+                const stickyBefore = d.getElementById('sticky').getBoundingClientRect().top;
+                w.scrollTo(0, 300);
+                const stickyAfter = d.getElementById('sticky').getBoundingClientRect().top;
+                return [
+                    Math.round(mr.left),
+                    Math.round(mr.top),
+                    Math.round(nr.left),
+                    Math.round(nr.top),
+                    Math.round(afterScrollRect.left),
+                    Math.round(beforeScrollTop - afterScrollRect.top),
+                    stickyBefore > 50,
+                    Math.round(stickyAfter),
+                ].join('|');
+            })()
+            "#
+        ),
+        "100|25|80|50|45|40|true|12",
+        "child getBoundingClientRect must project transforms, transformed ancestors, sticky elements, and child scroll offsets through the child layout tree"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_document_element_and_elements_from_point_hit_test_child_layout() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <div id="parent_banner" style="width:300px;height:40px;background:#ccc"></div>
+            <iframe id="f" style="display:block;width:240px;height:160px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <style>
+                  body { margin: 0; height: 600px; }
+                  #under { position: absolute; left: 10px; top: 10px; width: 60px; height: 40px; }
+                  #top_box { position: absolute; left: 10px; top: 10px; width: 60px; height: 40px; }
+                  #far { position: absolute; left: 10px; top: 240px; width: 60px; height: 40px; }
+                  #pic { position: absolute; left: 100px; top: 10px; width: 50px; height: 50px; display: block; }
+                </style>
+                <body>
+                  <div id="under"></div>
+                  <div id="top_box"></div>
+                  <div id="far"></div>
+                  <svg id="pic" viewBox="0 0 50 50"><rect id="svg_r" x="0" y="0" width="50" height="50" fill="red"></rect></svg>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const f = document.getElementById('f');
+                const d = f.contentDocument;
+                const w = f.contentWindow;
+                const hit1 = d.elementFromPoint(25, 25);
+                const stack = d.elementsFromPoint(25, 25).map(e => e.id || e.tagName.toLowerCase());
+                const svgHit = d.elementFromPoint(120, 30);
+                w.scrollTo(0, 200);
+                const scrolledHit = d.elementFromPoint(25, 55);
+                const oob = d.elementFromPoint(500, 500);
+                const sameEl = hit1 === d.getElementById('top_box');
+                const realmEl = hit1 instanceof w.Element;
+                f.remove();
+                const detachedOne = d.elementFromPoint(25, 25);
+                const detachedAll = d.elementsFromPoint(25, 25).length;
+                return [
+                    hit1 && hit1.id,
+                    sameEl,
+                    realmEl,
+                    stack.slice(0, 2).join(','),
+                    svgHit && svgHit.id,
+                    scrolledHit && scrolledHit.id,
+                    oob === null,
+                    detachedOne === null,
+                    detachedAll,
+                ].join('|');
+            })()
+            "#
+        ),
+        "top_box|true|true|top_box,under|svg_r|far|true|true|0",
+        "child document elementFromPoint/elementsFromPoint must hit-test child layout with child scroll state and remap to live child nodes"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn wheel_events_dispatch_to_live_child_realm_before_mirror_scroll_and_honor_prevent_default() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0;height:2400px">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              window.__parentWheel = 0;
+              window.addEventListener('wheel', () => { window.__parentWheel++; });
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <body style="margin:0;height:400px">
+                  <div id="pad" style="width:200px;height:120px;background:#eee"></div>
+                  <script>
+                    window.__log = [];
+                    window.__scrolls = 0;
+                    window.__block = true;
+                    window.__winBlock = false;
+                    document.getElementById('pad').addEventListener('wheel', (e) => {
+                      window.__log.push(e.target.id + ':' + Math.round(e.deltaY) + ':' + e.cancelable);
+                      if (window.__block) e.preventDefault();
+                    });
+                    window.addEventListener('wheel', (e) => {
+                      if (window.__winBlock) e.preventDefault();
+                    }, { passive: false });
+                    window.addEventListener('scroll', () => { window.__scrolls++; });
+                  <\/script>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let (fx, fy) = page.frame_point("f", 40.0, 40.0);
+
+    // 1. Canceled wheel listener on element blocks BOTH child scroll AND parent scroll chaining.
+    page.wheel_at(fx, fy, 0.0, 80.0);
+    assert_eq!(
+        page.eval(
+            "(() => { const w = document.getElementById('f').contentWindow; return [w.__log.join(','), w.scrollY, window.scrollY, window.__parentWheel].join('|'); })()"
+        ),
+        "pad:80:true|0|0|0",
+        "canceled wheel event in child realm must block native mirror scroll and parent scroll chaining"
+    );
+
+    // 2. Non-canceled wheel event allows child mirror to scroll and syncs scrollY + scroll event.
+    page.eval("document.getElementById('f').contentWindow.__block = false");
+    page.wheel_at(fx, fy, 0.0, 80.0);
+    assert_eq!(
+        page.eval(
+            "(() => { const w = document.getElementById('f').contentWindow; return [w.__log.length, Math.round(w.scrollY), w.__scrolls > 0, window.scrollY].join('|'); })()"
+        ),
+        "2|80|true|0",
+        "uncanceled wheel event must scroll child mirror, sync child scrollY, and fire child scroll event without moving parent"
+    );
+
+    // 3. At scroll boundary, child window-level preventDefault({passive:false}) blocks scroll chaining.
+    page.eval(
+        "(() => { const w = document.getElementById('f').contentWindow; w.scrollTo(0, 1000); w.__winBlock = true; })()"
+    );
+    page.tick();
+    page.wheel_at(fx, fy, 0.0, 120.0);
+    assert_eq!(
+        page.eval("window.scrollY"),
+        "0",
+        "preventDefault on child window wheel listener at scroll boundary must suppress scroll chaining to parent"
+    );
+
+    // 4. Without preventDefault at scroll boundary, native scroll chains to parent without duplicate parent wheel event.
+    page.eval("document.getElementById('f').contentWindow.__winBlock = false");
+    page.wheel_at(fx, fy, 0.0, 120.0);
+    assert_eq!(
+        page.eval(
+            "(() => [window.scrollY > 0, window.__parentWheel].join('|'))()"
+        ),
+        "true|0",
+        "uncanceled wheel at child scroll boundary must chain native scroll to parent without firing a duplicate parent wheel event"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn srcdoc_with_nested_blank_and_sibling_srcdoc_completes_load_lifecycle() {
+    let (base, root_srv) = server(4, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /slow.js ") {
+            std::thread::sleep(Duration::from_millis(80));
+            return response(
+                "200 OK",
+                "Content-Type: application/javascript; charset=utf-8\r\n",
+                "window.__slowRan = true;",
+            );
+        }
+        let html = r##"<!doctype html><body>
+            <iframe id="outer1"></iframe>
+            <iframe id="outer2"></iframe>
+            <script>
+              window.__o1 = false;
+              window.__o2 = false;
+              const o1 = document.getElementById('outer1');
+              o1.onload = () => { window.__o1 = true; };
+              o1.srcdoc = `<!doctype html><body>
+                <iframe id="blank1" onload="window.__b1 = true"></iframe>
+                <iframe id="sub1" onload="window.__s1 = true" srcdoc="<p>fast</p>"></iframe>
+                <script>window.addEventListener('load', () => { window.__w1 = true; });<\/script>
+              </body>`;
+
+              const o2 = document.getElementById('outer2');
+              o2.onload = () => { window.__o2 = true; };
+              o2.srcdoc = `<!doctype html><body>
+                <iframe id="blank2" onload="window.__b2 = true"></iframe>
+                <iframe id="sub2" onload="window.__s2 = true" srcdoc="<script src='/slow.js'><` + `/script>"></iframe>
+                <script>window.addEventListener('load', () => { window.__w2 = true; });<\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    let start = Instant::now();
+    while (page.eval("window.__o1 && window.__o2") != "true" || page.app.cur_tab().is_loading())
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        page.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !page.app.cur_tab().is_loading(),
+        "tab must finish loading when srcdoc contains both a nested blank iframe and a sibling srcdoc iframe"
+    );
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const w1 = document.getElementById('outer1').contentWindow;
+                const w2 = document.getElementById('outer2').contentWindow;
+                return [
+                    window.__o1,
+                    w1.document.readyState,
+                    w1.__b1,
+                    w1.__s1,
+                    w1.__w1,
+                    window.__o2,
+                    w2.document.readyState,
+                    w2.__b2,
+                    w2.__s2,
+                    w2.__w2,
+                    w2.document.getElementById('sub2').contentWindow.__slowRan,
+                ].join('|');
+            })()
+            "#
+        ),
+        "true|complete|true|true|true|true|complete|true|true|true|true",
+        "nested blank iframes alongside sibling srcdoc iframes must complete lifecycle so outer readyState, window.load, and iframe.load all fire"
     );
     drop(root_srv);
 }

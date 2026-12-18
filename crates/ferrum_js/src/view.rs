@@ -38,6 +38,7 @@ pub struct View {
     pub(crate) observers: crate::observers::Observations,
     pub layout: Option<Rc<ferrum_layout::LayoutTree>>,
     projected: std::cell::RefCell<Option<Projection>>,
+    child_projected: std::cell::RefCell<HashMap<u16, Projection>>,
     pub styles: Rc<HashMap<NodeId, ComputedStyle>>,
     pub svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
     pub boxes: HashMap<NodeId, BoxMetrics>,
@@ -179,6 +180,25 @@ fn is_document_body(doc: &ferrum_html::Document, id: NodeId) -> bool {
             .parent
             .is_some_and(|p| is_document_element(doc, p))
 }
+fn child_mirror_scroll_maps(
+    rt: &JsRuntime,
+    live_to_mirror: &HashMap<NodeId, NodeId>,
+) -> (HashMap<NodeId, f32>, HashMap<NodeId, f32>) {
+    let mut mirror_off_x = HashMap::new();
+    let mut mirror_off_y = HashMap::new();
+    for (&live, &v) in &rt.view.offsets_x {
+        if let Some(&mirror) = live_to_mirror.get(&live) {
+            mirror_off_x.insert(mirror, v);
+        }
+    }
+    for (&live, &v) in &rt.view.offsets {
+        if let Some(&mirror) = live_to_mirror.get(&live) {
+            mirror_off_y.insert(mirror, v);
+        }
+    }
+    (mirror_off_x, mirror_off_y)
+}
+
 pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     let &(mut x, mut y, w, h) = rt.node_bounds.get(&id)?;
     let realm = node_realm(rt, id);
@@ -188,50 +208,105 @@ pub(crate) fn rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
     // for this case and retain the direct path for ordinary flow boxes.
     let has_x = !rt.view.offsets_x.is_empty();
     let projected = |s: &ComputedStyle| {
-        realm == 0
-            && (s.position == Position::Sticky
-                || s.transforms.active()
-                || (has_x && s.position == Position::Absolute))
+        s.position == Position::Sticky
+            || s.transforms.active()
+            || (has_x && s.position == Position::Absolute)
     };
     if rt.view.styles.get(&id).is_some_and(projected) {
-        return projected_rect(rt, id);
+        return projected_rect(rt, id, realm);
     }
-    if !fixed(rt, id) {
-        let mut cur = rt.doc.nodes[id.0].parent;
+    let next_parent = |node: NodeId| {
+        rt.doc
+            .assigned_slot(node)
+            .or(rt.doc.nodes[node.0].parent)
+            .or_else(|| rt.doc.shadow(node).map(|r| r.host))
+    };
+    if fixed(rt, id) {
+        let mut cur = next_parent(id);
         while let Some(n) = cur {
-            if rt.view.styles.get(&n).is_some_and(projected) {
-                return projected_rect(rt, id);
+            if rt.view.styles.get(&n).is_some_and(|s| s.transforms.active()) {
+                return projected_rect(rt, id, realm);
             }
-            if has_x {
-                x -= rt.view.offsets_x.get(&n).copied().unwrap_or_default();
-            }
-            y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
-            if fixed(rt, n) {
-                return Some((x, y, w, h));
-            }
-            cur = rt.doc.nodes[n.0].parent;
+            cur = next_parent(n);
         }
-        x -= scroll.0;
-        y -= scroll.1;
+        return Some((x, y, w, h));
     }
+    let mut cur = next_parent(id);
+    while let Some(n) = cur {
+        if rt.view.styles.get(&n).is_some_and(projected) {
+            return projected_rect(rt, id, realm);
+        }
+        if has_x {
+            x -= rt.view.offsets_x.get(&n).copied().unwrap_or_default();
+        }
+        y -= rt.view.offsets.get(&n).copied().unwrap_or_default();
+        if fixed(rt, n) {
+            let mut anc = next_parent(n);
+            while let Some(a) = anc {
+                if rt.view.styles.get(&a).is_some_and(|s| s.transforms.active()) {
+                    return projected_rect(rt, id, realm);
+                }
+                anc = next_parent(a);
+            }
+            return Some((x, y, w, h));
+        }
+        cur = next_parent(n);
+    }
+    x -= scroll.0;
+    y -= scroll.1;
     Some((x, y, w, h))
 }
-fn projected_rect(rt: &JsRuntime, id: NodeId) -> Option<(f32, f32, f32, f32)> {
-    let tree = rt.view.layout.as_ref()?;
-    let mut cache = rt.view.projected.borrow_mut();
-    if cache.as_ref().is_none_or(|v| {
-        v.scroll != rt.scroll_pos || v.offsets != rt.view.offsets || v.offsets_x != rt.view.offsets_x
-            || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
-    }) {
-        *cache = Some(Projection {
-            tree: Rc::downgrade(tree),
-            scroll: rt.scroll_pos,
-            offsets: rt.view.offsets.clone(),
-            offsets_x: rt.view.offsets_x.clone(),
-            boxes: tree.client_boxes(rt.scroll_pos, &rt.view.scroll_axes()),
-        });
+
+fn projected_rect(rt: &JsRuntime, id: NodeId, realm: u16) -> Option<(f32, f32, f32, f32)> {
+    let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+    if realm == 0 {
+        let tree = rt.view.layout.as_ref()?;
+        let mut cache = rt.view.projected.borrow_mut();
+        if cache.as_ref().is_none_or(|v| {
+            v.scroll != scroll
+                || v.offsets != rt.view.offsets
+                || v.offsets_x != rt.view.offsets_x
+                || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
+        }) {
+            *cache = Some(Projection {
+                tree: Rc::downgrade(tree),
+                scroll,
+                offsets: rt.view.offsets.clone(),
+                offsets_x: rt.view.offsets_x.clone(),
+                boxes: tree.client_boxes(scroll, &rt.view.scroll_axes()),
+            });
+        }
+        let b = cache.as_ref()?.boxes.get(&id)?.bounds;
+        return Some((b.x, b.y, b.width, b.height));
     }
-    let b = cache.as_ref()?.boxes.get(&id)?.bounds;
+    let (tree, live_to_mirror) = rt.realms.layout_tree_for(realm)?;
+    let &mirror_id = live_to_mirror.get(&id)?;
+    let (mirror_off_x, mirror_off_y) = child_mirror_scroll_maps(rt, live_to_mirror);
+    let mut cache = rt.view.child_projected.borrow_mut();
+    let stale = cache.get(&realm).is_none_or(|v| {
+        v.scroll != scroll
+            || v.offsets != mirror_off_y
+            || v.offsets_x != mirror_off_x
+            || !std::rc::Weak::ptr_eq(&v.tree, &Rc::downgrade(tree))
+    });
+    if stale {
+        let axes = ferrum_layout::ScrollAxes {
+            x: &mirror_off_x,
+            y: &mirror_off_y,
+        };
+        let boxes = tree.client_boxes(scroll, &axes);
+        cache.insert(
+            realm,
+            Projection {
+                tree: Rc::downgrade(tree),
+                scroll,
+                offsets: mirror_off_y,
+                offsets_x: mirror_off_x,
+                boxes,
+            },
+        );
+    }
+    let b = cache.get(&realm)?.boxes.get(&mirror_id)?.bounds;
     Some((b.x, b.y, b.width, b.height))
 }
 fn offset_parent(rt: &JsRuntime, id: NodeId) -> Option<NodeId> {
@@ -593,35 +668,94 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
 
 pub(crate) fn install_document(rt: &mut JsRuntime) {
     let doc = rt.dom_interfaces["Document"];
-    rt.set_native_method(doc, "elementFromPoint", |rt, _, args| {
-        points(rt, args, true)
+    rt.set_native_method(doc, "elementFromPoint", |rt, this, args| {
+        points(rt, this, args, true)
     });
-    rt.set_native_method(doc, "elementsFromPoint", |rt, _, args| {
-        points(rt, args, false)
+    rt.set_native_method(doc, "elementsFromPoint", |rt, this, args| {
+        points(rt, this, args, false)
     });
 }
-fn points(rt: &mut JsRuntime, args: &[JsVal], first: bool) -> Result<JsVal, JsVal> {
+fn points(rt: &mut JsRuntime, this: JsVal, args: &[JsVal], first: bool) -> Result<JsVal, JsVal> {
     let [x, y, ..] = args else {
         return Err(rt.throw_str("TypeError: expected two coordinates"));
     };
-    rt.flush_layout();
-    let ids = rt
-        .view
-        .layout
-        .as_ref()
-        .map(|tree| {
-            tree.elements_from_point_in_doc(
-                &rt.doc,
-                &rt.view.styles,
-                Some(&rt.view.svg_sprites),
-                x.to_number() as f32,
-                y.to_number() as f32,
-                rt.scroll_pos,
-                &rt.view.scroll_axes(),
-                first,
-            )
-        })
-        .unwrap_or_default();
+    let x = x.to_number() as f32;
+    let y = y.to_number() as f32;
+    let receiver = unwrap_dom_node(rt, &this);
+    let target_realm = match receiver {
+        Some(nid) if nid == rt.doc.root() => Some(0u16),
+        Some(nid) => rt.realms.active_realm_for_doc(nid).or_else(|| {
+            rt.doc
+                .shadow(nid)
+                .and_then(|_| rt.realms.connected_realm_for_node(&rt.doc, nid))
+        }),
+        None => Some(rt.realms.current),
+    };
+    let Some(realm) = target_realm else {
+        return Ok(if first {
+            JsVal::Null
+        } else {
+            JsVal::Object(rt.alloc_array(Vec::new()))
+        });
+    };
+    let ids: Vec<NodeId> = if realm == 0 {
+        rt.flush_layout();
+        let scroll = rt.realms.scroll_pos_for(0, rt.scroll_pos);
+        rt.view
+            .layout
+            .as_ref()
+            .map(|tree| {
+                tree.elements_from_point_in_doc(
+                    &rt.doc,
+                    &rt.view.styles,
+                    Some(&rt.view.svg_sprites),
+                    x,
+                    y,
+                    scroll,
+                    &rt.view.scroll_axes(),
+                    first,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        rt.flush_child_realm_layout(realm);
+        let scroll = rt.realms.scroll_pos_for(realm, rt.scroll_pos);
+        if let Some((
+            tree,
+            live_to_mirror,
+            mirror_to_live,
+            mirror_doc,
+            mirror_styles,
+            mirror_sprites,
+        )) = rt.realms.hit_test_layout_for(realm)
+        {
+            let (mirror_off_x, mirror_off_y) = child_mirror_scroll_maps(rt, live_to_mirror);
+            let axes = ferrum_layout::ScrollAxes {
+                x: &mirror_off_x,
+                y: &mirror_off_y,
+            };
+            let mirror_ids = if let (Some(mdoc), Some(mstyles)) = (mirror_doc, mirror_styles) {
+                tree.elements_from_point_in_doc(
+                    mdoc,
+                    mstyles,
+                    mirror_sprites.map(|s| s.as_ref()),
+                    x,
+                    y,
+                    scroll,
+                    &axes,
+                    first,
+                )
+            } else {
+                tree.elements_from_point(x, y, scroll, &axes, first)
+            };
+            mirror_ids
+                .into_iter()
+                .filter_map(|mid| mirror_to_live.get(&mid).copied())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
     let mut values = Vec::with_capacity(ids.len());
     for id in ids {
         if rt.doc.as_element(id).is_some() {

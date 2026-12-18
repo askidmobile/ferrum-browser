@@ -254,8 +254,20 @@ pub(crate) fn add(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ValueResul
         name.as_str(),
         "touchstart" | "touchmove" | "wheel" | "mousewheel"
     ) && (target == rt.global_obj
+        || rt.realms.realm_for_global(target).is_some()
         || kind(rt, target).is_some_and(|n| {
-            n == rt.doc.root() || Some(n) == rt.doc.body() || Some(n) == rt.doc.document_element()
+            let owner = rt.doc.nodes.get(n.0).map_or(rt.doc.root(), |node| node.owner_doc);
+            if n == owner {
+                return true;
+            }
+            let doc_el = rt.doc.child_ids(owner).find(|&c| rt.doc.as_element(c).is_some());
+            if doc_el == Some(n) {
+                return true;
+            }
+            doc_el.is_some_and(|html| {
+                rt.doc.nodes[n.0].parent == Some(html)
+                    && rt.doc.as_element(n).is_some_and(|e| e.tag_name == "body")
+            })
         }));
     let mut once = false;
     let mut signal = None;
@@ -402,6 +414,10 @@ impl JsRuntime {
                     || self.doc_listeners.get(ty).is_some_and(|v| !v.is_empty())
             }) || self.node_listeners.iter().any(|((_, ty), v)| {
                 matches!(ty.as_str(), "wheel" | "mousewheel") && !v.is_empty()
+            }) || self.events.other.values().any(|m| {
+                ["wheel", "mousewheel"]
+                    .iter()
+                    .any(|&ty| m.get(ty).is_some_and(|v| !v.is_empty()))
             }) || self
                 .events
                 .handlers

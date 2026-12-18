@@ -1235,11 +1235,170 @@ impl Tab {
     /// Syncs wheel-driven scroll positions from a visual mirror subtree back into
     /// the live child realm(s) in `self.js`.
     pub(super) fn sync_mirror_scroll_to_js(&mut self, id: NodeId) {
-        if let Some(js) = self.js.as_mut()
+        if !self.frames.is_visual_mirror
+            && let Some(js) = self.js.as_mut()
             && let Some(child) = self.frames.children.get(&id)
             && child.is_visual_mirror()
         {
             sync_mirror_scroll_recursive(js, child);
+        }
+    }
+
+    /// Routes wheel input landing on an in-heap child visual mirror: dispatches
+    /// the cancelable DOM `wheel` event in the owning live child realm (or
+    /// forwards to a nested host-backed remote iframe), honors `preventDefault()`
+    /// to suppress both scrolling and scroll chaining, and otherwise scrolls the
+    /// mirror and syncs resulting offsets back to the live realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mirror_wheel(
+        &mut self,
+        id: NodeId,
+        vp: Rect,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        mods: Modifiers,
+        dispatch_wheel: bool,
+    ) -> ScrollOutcome {
+        if !self.frames.is_visual_mirror {
+            let resolved = self
+                .frames
+                .children
+                .get_mut(&id)
+                .and_then(|c| resolve_mirror_hit(c, vp, x, y, false));
+            match resolved {
+                Some(MirrorHit::Remote {
+                    frame_id,
+                    vp: r_vp,
+                    x: rx,
+                    y: ry,
+                }) => {
+                    if self.frames.has_child(frame_id) {
+                        let (outcome, child_repaint) = self.in_frame(frame_id, |child| {
+                            let outcome =
+                                child.scroll_at_inner(r_vp, rx, ry, dx, dy, mods, dispatch_wheel);
+                            (outcome, child.needs_repaint)
+                        });
+                        match outcome {
+                            ScrollOutcome::Prevented => {
+                                if child_repaint {
+                                    self.needs_repaint = true;
+                                }
+                                return ScrollOutcome::Prevented;
+                            }
+                            ScrollOutcome::Moved => {
+                                self.needs_repaint = true;
+                                return ScrollOutcome::Moved;
+                            }
+                            ScrollOutcome::Unhandled => {}
+                        }
+                    }
+                }
+                Some(MirrorHit::Live {
+                    realm,
+                    live_node,
+                    client_x,
+                    client_y,
+                    offset_x,
+                    offset_y,
+                    zoom,
+                    ..
+                }) => {
+                    if dispatch_wheel
+                        && self
+                            .js
+                            .as_mut()
+                            .is_some_and(JsRuntime::has_wheel_listener)
+                    {
+                        let mut cancelled = false;
+                        if let Some(js) = self.js.as_mut()
+                            && let Some(prev) = js.enter_active_realm(realm)
+                        {
+                            let target = if js.doc.as_element(live_node).is_some() {
+                                Some(live_node)
+                            } else {
+                                let doc_root = js
+                                    .doc
+                                    .nodes
+                                    .get(live_node.0)
+                                    .map_or(live_node, |n| n.owner_doc);
+                                js.doc
+                                    .child_ids(doc_root)
+                                    .find(|&c| js.doc.as_element(c).is_some())
+                                    .and_then(|html| {
+                                        js.doc
+                                            .child_ids(html)
+                                            .find(|&c| {
+                                                js.doc
+                                                    .as_element(c)
+                                                    .is_some_and(|e| e.tag_name == "body")
+                                            })
+                                            .or(Some(html))
+                                    })
+                                    .or(Some(live_node))
+                            };
+                            let z = zoom.max(0.1);
+                            cancelled = dispatch_dom_event(
+                                js,
+                                target,
+                                DomEventInit {
+                                    event_type: String::from("wheel"),
+                                    client_x,
+                                    client_y,
+                                    offset_x,
+                                    offset_y,
+                                    buttons: self.mouse_buttons_mask,
+                                    ctrl_key: mods.ctrl,
+                                    shift_key: mods.shift,
+                                    alt_key: mods.alt,
+                                    delta_x: dx / z,
+                                    delta_y: dy / z,
+                                    delta_z: 0.0,
+                                    delta_mode: 0,
+                                    bubbles: true,
+                                    cancelable: true,
+                                    ..Default::default()
+                                },
+                            );
+                            if js.dom_mutated {
+                                js.doc.mark_dirty();
+                                self.needs_repaint = true;
+                            }
+                            js.leave_realm(prev);
+                        }
+                        if let (Some(js), Some(child)) =
+                            (self.js.as_mut(), self.frames.children.get_mut(&id))
+                            && apply_mirror_pending_scrolls(js, child)
+                        {
+                            self.needs_repaint = true;
+                        }
+                        if cancelled {
+                            self.needs_repaint = true;
+                            return ScrollOutcome::Prevented;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        let (outcome, child_repaint) = self.in_frame(id, |child| {
+            let outcome = child.scroll_at_inner(vp, x, y, dx, dy, mods, false);
+            (outcome, child.needs_repaint)
+        });
+        match outcome {
+            ScrollOutcome::Prevented => {
+                if child_repaint {
+                    self.needs_repaint = true;
+                }
+                ScrollOutcome::Prevented
+            }
+            ScrollOutcome::Moved => {
+                self.sync_mirror_scroll_to_js(id);
+                self.needs_repaint = true;
+                ScrollOutcome::Moved
+            }
+            ScrollOutcome::Unhandled => ScrollOutcome::Unhandled,
         }
     }
 
@@ -2150,25 +2309,38 @@ fn copy_remapped_scroll(
 
 fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
     let zoom = child.tab.zoom.max(0.1);
-    js.set_child_scroll_pos(
-        child.mirror_realm,
-        (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom),
-    );
-    let mut elem_moved = false;
+    let next_pos = (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom);
+    let prev_pos = js.child_scroll_pos(child.mirror_realm);
+    js.set_child_scroll_pos(child.mirror_realm, next_pos);
+    let vp_moved =
+        (prev_pos.0 - next_pos.0).abs() > 0.01 || (prev_pos.1 - next_pos.1).abs() > 0.01;
+    let mut moved_elems = Vec::new();
     for (&mirror_id, &live_id) in &child.mirror_to_live {
-        elem_moved |= copy_remapped_scroll(
+        let mx = copy_remapped_scroll(
             &mut js.view.offsets_x,
             live_id,
             child.tab.elem_scroll_x.get(&mirror_id).copied(),
         );
-        elem_moved |= copy_remapped_scroll(
+        let my = copy_remapped_scroll(
             &mut js.view.offsets,
             live_id,
             child.tab.elem_scroll_y.get(&mirror_id).copied(),
         );
+        if mx || my {
+            moved_elems.push(live_id);
+        }
     }
-    if elem_moved {
+    if vp_moved || !moved_elems.is_empty() {
         js.view_changed();
+        if let Some(prev) = js.enter_active_realm(child.mirror_realm) {
+            if vp_moved {
+                view::notify(js, None);
+            }
+            for live_id in moved_elems {
+                view::notify(js, Some(live_id));
+            }
+            js.leave_realm(prev);
+        }
     }
     for nested in child.tab.frames.children.values() {
         if nested.is_visual_mirror() {
@@ -2358,7 +2530,8 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
                 &mirror_js.doc,
                 &child.mirror_to_live,
                 layout,
-                &child.tab.styles,
+                Rc::clone(&child.tab.styles),
+                Rc::clone(&child.tab.svg_sprites),
                 &mirror_js.view.sources.external,
                 mirror_loading,
             );
@@ -2542,14 +2715,16 @@ fn resolve_mirror_hit(
         }
     }
     let zoom = child.tab.zoom.max(0.1);
+    let client_x = (x - vp.x) / zoom;
+    let client_y = (y - vp.y) / zoom;
     Some(MirrorHit::Live {
         realm: child.mirror_realm,
         live_node,
         mirror_node,
-        client_x: (x - vp.x) / zoom,
-        client_y: (y - vp.y) / zoom,
-        offset_x: hit.as_ref().map_or(0.0, |h| h.offset_x),
-        offset_y: hit.as_ref().map_or(0.0, |h| h.offset_y),
+        client_x,
+        client_y,
+        offset_x: hit.as_ref().map_or(client_x, |h| h.offset_x),
+        offset_y: hit.as_ref().map_or(client_y, |h| h.offset_y),
         cursor,
         link_url: hit.and_then(|h| h.link_href),
         layout: child.tab.layout.clone(),

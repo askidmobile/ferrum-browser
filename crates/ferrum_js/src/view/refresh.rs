@@ -294,6 +294,7 @@ impl JsRuntime {
     }
 
     pub(crate) fn clear_child_layout_metrics(&mut self, realm: u16) {
+        self.view.child_projected.borrow_mut().remove(&realm);
         let old = self.realms.take_layout_nodes(realm);
         if old.is_empty() {
             return;
@@ -317,23 +318,27 @@ impl JsRuntime {
         h
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_mirror_layout_inner(
         &mut self,
         realm: u16,
-        mirror_doc: &Document,
+        mirror_doc: Rc<Document>,
         mirror_to_live: &HashMap<NodeId, NodeId>,
         tree: Rc<LayoutTree>,
-        styles: &HashMap<NodeId, ComputedStyle>,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        svg_sprites: Option<Rc<ferrum_image::svg::SvgSprites>>,
         version: Option<u64>,
     ) {
         if realm == 0 || !self.realms.is_active(realm) {
             return;
         }
+        self.view.child_projected.borrow_mut().remove(&realm);
         let mut tmp_boxes = HashMap::new();
-        let extent = visit_into(&mut tmp_boxes, mirror_doc, &tree.root, &mut self.fonts);
+        let extent = visit_into(&mut tmp_boxes, &mirror_doc, &tree.root, &mut self.fonts);
         let content_size = (extent.right, tree.content_height);
         let mut new_nodes = Vec::with_capacity(mirror_to_live.len());
         let mut live_to_mirror = HashMap::with_capacity(mirror_to_live.len());
+        let mut clean_mirror_to_live = HashMap::with_capacity(mirror_to_live.len());
         let main_root = self.doc.root();
         let live_styles = Rc::make_mut(&mut self.view.styles);
         for (&mirror_id, &live_id) in mirror_to_live {
@@ -347,6 +352,7 @@ impl JsRuntime {
                 continue;
             }
             live_to_mirror.insert(live_id, mirror_id);
+            clean_mirror_to_live.insert(mirror_id, live_id);
             let mut touched = false;
             if let Some(r) = tree.node_bounds.get(&mirror_id) {
                 self.node_bounds
@@ -373,6 +379,10 @@ impl JsRuntime {
             new_nodes,
             tree,
             live_to_mirror,
+            clean_mirror_to_live,
+            Some(mirror_doc),
+            Some(styles),
+            svg_sprites,
         );
         if prev_ver != version && !self.view.observers.active.is_empty() {
             self.view.observers.dirty = true;
@@ -440,13 +450,15 @@ impl JsRuntime {
     /// Publishes layout metrics and loaded external stylesheets computed by a
     /// visual mirror `Tab` back onto the corresponding live nodes of an active
     /// in-heap child realm.
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_mirror_layout(
         &mut self,
         realm: u16,
         mirror_doc: &Document,
         mirror_to_live: &HashMap<NodeId, NodeId>,
         tree: Rc<LayoutTree>,
-        styles: &HashMap<NodeId, ComputedStyle>,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        svg_sprites: Rc<ferrum_image::svg::SvgSprites>,
         external_sheets: &[(usize, Rc<Stylesheet>)],
         mirror_loading: bool,
     ) {
@@ -461,7 +473,18 @@ impl JsRuntime {
         let _ = self.sync_mirror_stylesheets(realm, mirror_to_live, external_sheets, mirror_loading);
         let vp = self.realms.viewport_size_resolved(realm, self.viewport_size);
         let ver = self.child_layout_version(sub_doc, vp);
-        self.publish_mirror_layout_inner(realm, mirror_doc, mirror_to_live, tree, styles, Some(ver));
+        if self.realms.layout_matches(realm, ver, &tree) {
+            return;
+        }
+        self.publish_mirror_layout_inner(
+            realm,
+            Rc::new(mirror_doc.clone()),
+            mirror_to_live,
+            tree,
+            styles,
+            Some(svg_sprites),
+            Some(ver),
+        );
     }
 
     pub(crate) fn ensure_realm_viewport_fresh(&mut self, realm: u16) {
@@ -589,10 +612,11 @@ impl JsRuntime {
         });
         self.publish_mirror_layout_inner(
             realm,
-            &mirror.doc,
+            Rc::new(mirror.doc),
             &mirror.mirror_to_live,
             Rc::new(tree),
-            &styles,
+            styles,
+            None,
             Some(ver),
         );
     }

@@ -136,6 +136,13 @@ enum PreloadCors {
     Cors(PreloadCredentials),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollOutcome {
+    Prevented,
+    Moved,
+    Unhandled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PreloadCspAuth {
     nonce: Option<String>,
@@ -4778,9 +4785,9 @@ impl Tab {
         dy: f32,
         mods: Modifiers,
         dispatch_wheel: bool,
-    ) -> bool {
+    ) -> ScrollOutcome {
         if dx == 0. && dy == 0. {
-            return false;
+            return ScrollOutcome::Unhandled;
         }
         self.sync_select_popup();
         if let (Some(popup), Some(layout), Some(js)) =
@@ -4803,39 +4810,43 @@ impl Tab {
                     self.bump_paint_epoch();
                     self.needs_repaint = true;
                 }
-                return true;
+                return ScrollOutcome::Prevented;
             }
             self.select_popup = None;
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
         if let Some((id, vp, x, y)) = self.frame_at(vp_rect, screen_x, screen_y) {
-            let (prevented, moved, child_repaint) = self.in_frame(id, |child| {
-                let old = (child.scroll_x, child.scroll_y);
-                let old_scrollers = child.elem_scroll_y.clone();
-                let old_x = child.elem_scroll_x.clone();
-                let prevented = child.scroll_at_inner(vp, x, y, dx, dy, mods, dispatch_wheel);
-                let moved = old != (child.scroll_x, child.scroll_y)
-                    || old_scrollers != child.elem_scroll_y
-                    || old_x != child.elem_scroll_x;
-                (prevented, moved, child.needs_repaint)
+            if self.frames.is_visual_mirror(id) {
+                match self.mirror_wheel(id, vp, x, y, dx, dy, mods, dispatch_wheel) {
+                    ScrollOutcome::Prevented => return ScrollOutcome::Prevented,
+                    ScrollOutcome::Moved => return ScrollOutcome::Moved,
+                    ScrollOutcome::Unhandled => {
+                        return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
+                    }
+                }
+            }
+            let (outcome, child_repaint) = self.in_frame(id, |child| {
+                let outcome = child.scroll_at_inner(vp, x, y, dx, dy, mods, dispatch_wheel);
+                (outcome, child.needs_repaint)
             });
-            if prevented {
-                if child_repaint {
+            match outcome {
+                ScrollOutcome::Prevented => {
+                    if child_repaint {
+                        self.needs_repaint = true;
+                    }
+                    return ScrollOutcome::Prevented;
+                }
+                ScrollOutcome::Moved => {
                     self.needs_repaint = true;
+                    return ScrollOutcome::Moved;
                 }
-                return true;
-            }
-            if moved {
-                if self.frames.is_visual_mirror(id) {
-                    self.sync_mirror_scroll_to_js(id);
+                ScrollOutcome::Unhandled => {
+                    // Iframe did not cancel the wheel event and hit its scroll boundary:
+                    // chain native scroll to the parent without firing a duplicate wheel event.
+                    return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
                 }
-                self.needs_repaint = true;
-                return false;
             }
-            // Iframe did not cancel the wheel event and hit its scroll boundary:
-            // chain native scroll to the parent without firing a duplicate wheel event.
-            return self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, false);
         }
         self.scroll_at_local(vp_rect, screen_x, screen_y, dx, dy, mods, dispatch_wheel)
     }
@@ -4850,8 +4861,9 @@ impl Tab {
         dy: f32,
         mods: Modifiers,
         dispatch_wheel: bool,
-    ) -> bool {
+    ) -> ScrollOutcome {
         let (mut dx, mut dy) = (dx, dy);
+        let mut moved = false;
         let needs_wheel_dispatch = dispatch_wheel
             && self
                 .js
@@ -4905,7 +4917,7 @@ impl Tab {
                     },
                 );
                 if cancelled {
-                    return true;
+                    return ScrollOutcome::Prevented;
                 }
             }
             targets
@@ -4946,6 +4958,7 @@ impl Tab {
                 }
             }
             if changed.iter().any(Option::is_some) {
+                moved = true;
                 self.pointer.defer_retest(std::time::Duration::from_millis(200));
                 self.wheel_retest_after =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
@@ -4958,14 +4971,20 @@ impl Tab {
                 self.needs_repaint = true;
             }
         }
-        if dx == 0. && dy == 0. { return false; }
-        let prev_scroll = (self.scroll_x, self.scroll_y);
-        self.scroll_by(dx, dy);
-        if (self.scroll_x, self.scroll_y) != prev_scroll {
-            self.wheel_retest_after =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+        if dx != 0. || dy != 0. {
+            let prev_scroll = (self.scroll_x, self.scroll_y);
+            self.scroll_by(dx, dy);
+            if (self.scroll_x, self.scroll_y) != prev_scroll {
+                moved = true;
+                self.wheel_retest_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(120));
+            }
         }
-        false
+        if moved {
+            ScrollOutcome::Moved
+        } else {
+            ScrollOutcome::Unhandled
+        }
     }
 
     pub fn scroll_by(&mut self, dx: f32, dy: f32) {
