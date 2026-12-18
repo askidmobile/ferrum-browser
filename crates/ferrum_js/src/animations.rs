@@ -844,10 +844,15 @@ fn is_connected_in_doc(doc: &ferrum_html::Document, mut cur: NodeId, doc_root: N
 }
 
 fn all(rt: &mut JsRuntime, t: JsVal, a: &[JsVal]) -> V {
-    rt.flush_layout();
     let Some(n) = unwrap_dom_node(rt, &t) else {
         return Err(rt.throw_str("TypeError: invalid animation target"));
     };
+    let owner_doc = rt.doc.host_including_root(n);
+    if let Some(realm) = rt.realms.active_realm_for_doc(owner_doc) {
+        rt.flush_child_realm_layout(realm);
+    } else if owner_doc == rt.doc.root() {
+        rt.flush_layout();
+    }
     let is_doc = matches!(
         rt.doc.nodes.get(n.0).map(|nd| &nd.kind),
         Some(ferrum_html::NodeKind::Document)

@@ -602,6 +602,9 @@ impl JsRuntime {
         self.realms.invalidate_all_layouts();
         self.view.observers.dirty = true;
         if let Some((id, block)) = self.view.pending_target.take() {
+            if !self.node_bounds.contains_key(&id) {
+                self.flush_element_layout(id);
+            }
             reveal(self, id, block)
         }
     }
@@ -656,8 +659,9 @@ pub(crate) fn install_elements(rt: &mut JsRuntime, proto: ObjId) {
             _ => Block::Start,
         };
         let alignment = Alignment { block, inline, nearest_container };
-        rt.flush_layout();
-        if rt.dom_mutated || !rt.node_bounds.contains_key(&id) {
+        rt.flush_element_layout(id);
+        let is_main = node_realm(rt, id) == 0;
+        if (is_main && rt.dom_mutated) || !rt.node_bounds.contains_key(&id) {
             rt.view.pending_target = Some((id, alignment));
         }
         if rt.node_bounds.contains_key(&id) {

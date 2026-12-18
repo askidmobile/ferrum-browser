@@ -61,6 +61,9 @@ impl JsRuntime {
         self.image_tasks.discard_realm(realm, &self.heap);
         self.requests.discard_realm(realm, &self.heap);
         self.streams.discard_realm(realm, &self.heap);
+        crate::file_reader::discard_realm(self, realm);
+        crate::events::discard_realm_signals(self, realm);
+        self.discard_realm_waiters(realm);
     }
     pub(crate) fn install_timers(&mut self) {
         install(self);

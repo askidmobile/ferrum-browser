@@ -7687,3 +7687,325 @@ fn child_parser_scripts_wait_for_preceding_blocking_stylesheets() {
     );
     drop(root_srv);
 }
+
+#[test]
+fn child_html_factory_constructors_and_cross_realm_url_strings_use_child_realm() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe></body>");
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.getElementById('f');
+            const cw = f.contentWindow;
+            const cd = f.contentDocument;
+
+            const base = cd.createElement('base');
+            base.setAttribute('href', 'https://example.test/assets/');
+            cd.head.appendChild(base);
+
+            // Construct via child constructors from BOTH child eval and parent directly.
+            const imgChild = cw.eval('new Image(10, 20)');
+            const imgParent = new cw.Image(30, 40);
+            imgChild.setAttribute('src', 'pic.svg');
+            imgParent.setAttribute('src', 'logo.png');
+
+            const aud = new cw.Audio('sound.ogg');
+            const opt = new cw.Option('Label', 'val');
+
+            // Verify Image/Audio/Option prototypes, ownerDocument, and child base URL resolution.
+            const imgOk =
+                imgChild.ownerDocument === cd &&
+                imgParent.ownerDocument === cd &&
+                imgChild instanceof cw.HTMLImageElement &&
+                imgChild instanceof cw.Image &&
+                !(imgChild instanceof window.HTMLImageElement) &&
+                imgParent instanceof cw.HTMLImageElement &&
+                imgParent instanceof cw.Image &&
+                imgChild.src === 'https://example.test/assets/pic.svg' &&
+                imgParent.src === 'https://example.test/assets/logo.png';
+
+            const audOk =
+                aud.ownerDocument === cd &&
+                aud instanceof cw.HTMLAudioElement &&
+                aud instanceof cw.Audio &&
+                !(aud instanceof window.HTMLAudioElement);
+
+            const optOk =
+                opt.ownerDocument === cd &&
+                opt.firstChild !== null &&
+                opt.firstChild.ownerDocument === cd &&
+                opt instanceof cw.HTMLOptionElement &&
+                opt instanceof cw.Option &&
+                !(opt instanceof window.HTMLOptionElement) &&
+                opt.textContent === 'Label' &&
+                opt.value === 'val';
+
+            // Anchor stringifiers from parent must resolve against child base URL.
+            const a = cd.createElement('a');
+            a.setAttribute('href', 'doc.html');
+            const anchorOk =
+                a.toString() === 'https://example.test/assets/doc.html' &&
+                String(a) === 'https://example.test/assets/doc.html';
+
+            // String(cw.location) and location.href/protocol from BOTH parent and child must
+            // return the child doc URL (`about:blank`), while parent.location.href returns parent URL.
+            const locOk =
+                String(cw.location) === 'about:blank' &&
+                cw.eval('String(location)') === 'about:blank' &&
+                cw.eval('location.href') === 'about:blank' &&
+                cw.eval('location.protocol') === 'about:' &&
+                cw.eval('parent.location.href') === 'https://example.test/page.html';
+
+            // Calling child EventTarget without `new` from parent must throw TypeError.
+            let etErr = '';
+            try { cw.EventTarget(); } catch (e) { etErr = e.name; }
+
+            // insertAdjacentHTML / outerHTML in child must keep child ownerDocument.
+            const host = cd.createElement('div');
+            cd.body.appendChild(host);
+            host.insertAdjacentHTML('beforeend', '<span id="ins">ok</span>');
+            const ins = cd.getElementById('ins');
+            const insOk = ins !== null && ins.ownerDocument === cd && ins instanceof cw.HTMLSpanElement;
+            ins.outerHTML = '<b id="rep">ok</b>';
+            const rep = cd.getElementById('rep');
+            const repOk = rep !== null && rep.ownerDocument === cd && rep instanceof cw.HTMLElement;
+
+            // Constructed CSSStyleSheet in child works cleanly.
+            const sheet = new cw.CSSStyleSheet();
+            sheet.replaceSync('body { color: rgb(1, 2, 3); }');
+            cd.adoptedStyleSheets = [sheet];
+            const sheetOk = sheet instanceof cw.CSSStyleSheet && cd.adoptedStyleSheets.length === 1;
+
+            return [imgOk, audOk, optOk, anchorOk, locOk, etErr, insOk, repOk, sheetOk].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res, "true|true|true|true|true|TypeError|true|true|true",
+        "child Image/Audio/Option constructors, hyperlink/location stringifiers, EventTarget, markup fragments, and constructed sheets must stay bound to the child realm"
+    );
+}
+
+#[test]
+fn child_file_reader_and_abort_signal_timeout_run_in_owning_realm_and_cancel_on_detach() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe><iframe id=\"f2\"></iframe></body>");
+
+    rt.eval_script(
+        r#"
+        const f = document.getElementById('f');
+        const cw = f.contentWindow;
+
+        window.__fr = 'pending';
+        cw.eval(`
+            const fr = new FileReader();
+            fr.onload = (ev) => {
+                parent.__fr = [
+                    fr.result instanceof ArrayBuffer,
+                    !(fr.result instanceof parent.ArrayBuffer),
+                    ev instanceof ProgressEvent,
+                    !(ev instanceof parent.ProgressEvent),
+                    new Uint8Array(fr.result).length,
+                ].join(',');
+            };
+            fr.readAsArrayBuffer(new Blob(['hello']));
+        `);
+
+        // Synchronous abort() called from parent via parent's FileReader.prototype must still fire child ProgressEvent.
+        const frAbort = new cw.FileReader();
+        window.__frAbort = 'pending';
+        frAbort.onabort = (ev) => {
+            window.__frAbort = (ev instanceof cw.ProgressEvent) + ',' + !(ev instanceof window.ProgressEvent);
+        };
+        frAbort.readAsArrayBuffer(new cw.Blob(['abc']));
+        FileReader.prototype.abort.call(frAbort);
+
+        // Child AbortSignal.timeout() must create TimeoutError and abort Event in child realm.
+        window.__timeout = 'pending';
+        cw.eval(`
+            const sig = AbortSignal.timeout(10);
+            sig.addEventListener('abort', (ev) => {
+                parent.__timeout = [
+                    sig.reason instanceof DOMException,
+                    !(sig.reason instanceof parent.DOMException),
+                    sig.reason.name,
+                    ev instanceof Event,
+                    !(ev instanceof parent.Event),
+                ].join(',');
+            });
+        `);
+
+        // Child AbortSignal.any([parentCtrl.signal]) must dispatch child Event when parent aborts.
+        const parentCtrl = new AbortController();
+        const linked = cw.AbortSignal.any([parentCtrl.signal]);
+        window.__linked = 'pending';
+        linked.addEventListener('abort', (ev) => {
+            window.__linked = (ev instanceof cw.Event) + ',' + !(ev instanceof window.Event);
+        });
+        parentCtrl.abort('stop');
+
+        // Detaching f2 before FileReader and AbortSignal.timeout fire must cancel both cleanly.
+        const f2 = document.getElementById('f2');
+        const cw2 = f2.contentWindow;
+        window.__detachedFired = 0;
+        const fr2 = new cw2.FileReader();
+        fr2.onload = () => { window.__detachedFired++; };
+        fr2.onloadend = () => { window.__detachedFired++; };
+        fr2.readAsArrayBuffer(new cw2.Blob(['drop']));
+        const sig2 = cw2.AbortSignal.timeout(10);
+        sig2.addEventListener('abort', () => { window.__detachedFired++; });
+        f2.remove();
+        "#,
+    )
+    .unwrap();
+
+    // Advance virtual/wall clock past the 10ms timeout and pump FileReader + events ticks.
+    std::thread::sleep(Duration::from_millis(25));
+    tick_rt(&mut rt, 10);
+
+    assert_eq!(
+        eval(&mut rt, "window.__fr"),
+        "true,true,true,true,5",
+        "FileReader.readAsArrayBuffer() in a child iframe must allocate its ArrayBuffer and ProgressEvent in the child realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__frAbort"),
+        "true,true",
+        "FileReader.abort() must dispatch ProgressEvent from the reader's owning realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__timeout"),
+        "true,true,TimeoutError,true,true",
+        "AbortSignal.timeout() in a child iframe must create TimeoutError and abort Event in the child realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__linked"),
+        "true,true",
+        "AbortSignal.any() dependent signal in a child iframe must receive abort Event from the child realm"
+    );
+    assert_eq!(
+        eval(&mut rt, "String(window.__detachedFired)"),
+        "0",
+        "pending FileReader reads and AbortSignal.timeout deadlines in a removed iframe must be discarded"
+    );
+}
+
+#[test]
+fn cross_realm_deferred_function_prototype_materializes_in_function_realm() {
+    let mut rt = runtime("<!doctype html><body><iframe id=\"f\"></iframe></body>");
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.getElementById('f');
+            const cw = f.contentWindow;
+
+            cw.eval(`
+                function F() {}
+                function* G() { yield 1; }
+                async function* AG() { yield 2; }
+                function DetachedFn() {}
+                window.F = F;
+                window.G = G;
+                window.AG = AG;
+                window.DetachedFn = DetachedFn;
+            `);
+
+            // Touch .prototype from the PARENT realm FIRST (before child constructs/calls them).
+            const fProto = cw.F.prototype;
+            const gProto = cw.G.prototype;
+            const agProto = cw.AG.prototype;
+
+            const fInstChild = cw.eval('new F()');
+            const fInstParent = new cw.F();
+
+            const childGenIterProto = Object.getPrototypeOf(cw.eval('(function*(){}).prototype'));
+            const childAsyncGenIterProto = Object.getPrototypeOf(cw.eval('(async function*(){}).prototype'));
+
+            const fOk =
+                fProto instanceof cw.Object &&
+                !(fProto instanceof window.Object) &&
+                fProto.constructor === cw.F &&
+                fInstChild instanceof cw.Object &&
+                !(fInstChild instanceof window.Object) &&
+                fInstParent instanceof cw.Object &&
+                !(fInstParent instanceof window.Object);
+
+            const gOk =
+                Object.getPrototypeOf(gProto) === childGenIterProto &&
+                Object.getPrototypeOf(gProto) !== Object.getPrototypeOf((function*(){}).prototype);
+
+            const agOk =
+                Object.getPrototypeOf(agProto) === childAsyncGenIterProto &&
+                Object.getPrototypeOf(agProto) !== Object.getPrototypeOf((async function*(){}).prototype);
+
+            // Even after detaching the iframe, reading an unmaterialized child function's prototype
+            // must still materialize using its owning realm's Object.prototype.
+            const childObj = cw.Object;
+            const detachedFn = cw.DetachedFn;
+            f.remove();
+            const dProto = detachedFn.prototype;
+            const dOk =
+                dProto instanceof childObj &&
+                !(dProto instanceof window.Object) &&
+                new detachedFn() instanceof childObj;
+
+            return [fOk, gOk, agOk, dOk].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res, "true|true|true|true",
+        "deferred function/generator prototypes accessed from another realm must materialize in the function's own realm"
+    );
+}
+
+#[test]
+fn child_scroll_into_view_and_get_animations_flush_child_layout_without_prior_rect() {
+    let mut rt = runtime(
+        "<!doctype html><body style=\"margin:0\"><iframe id=\"f\" style=\"display:block;width:300px;height:200px;border:0\"></iframe></body>",
+    );
+
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.getElementById('f');
+            const cw = f.contentWindow;
+            const cd = f.contentDocument;
+
+            cd.body.style.margin = '0';
+            const spacer = cd.createElement('div');
+            spacer.id = 'spacer';
+            spacer.style.height = '1500px';
+            const target = cd.createElement('div');
+            target.id = 'target';
+            target.style.height = '60px';
+            const tail = cd.createElement('div');
+            tail.style.height = '400px';
+            cd.body.appendChild(spacer);
+            cd.body.appendChild(target);
+            cd.body.appendChild(tail);
+
+            // Call scrollIntoView() directly with NO prior getBoundingClientRect().
+            target.scrollIntoView();
+            const y1 = Math.round(cw.scrollY);
+
+            // Calling child document.getAnimations() must not wipe child layout bounds.
+            const animsLen = cd.getAnimations().length;
+
+            // Resize spacer and call scrollIntoView() again — must flush fresh child layout.
+            spacer.style.height = '2000px';
+            target.scrollIntoView();
+            const y2 = Math.round(cw.scrollY);
+
+            return [y1, animsLen, y2].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res, "1500|0|2000",
+        "Element.scrollIntoView() inside a child iframe must flush child layout immediately and after mutations"
+    );
+}

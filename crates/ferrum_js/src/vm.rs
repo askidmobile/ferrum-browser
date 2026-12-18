@@ -2363,7 +2363,20 @@ impl JsRuntime {
             JsVal::BigInt(n) => n.to_string(),
             JsVal::Str(s) => s.to_string(),
             JsVal::Symbol(s) => symbols::display(s).to_string(),
-            JsVal::Object(id) if *id == self.location && id.0 != 0 => self.base_url.to_string(),
+            JsVal::Object(id)
+                if id.0 != 0
+                    && (*id == self.location || self.realms.realm_for_location(*id).is_some()) =>
+            {
+                let loc_realm = self
+                    .realms
+                    .realm_for_location(*id)
+                    .unwrap_or(self.realms.current);
+                if let Some(doc_url) = self.realms.doc_url_for(loc_realm) {
+                    doc_url.to_owned()
+                } else {
+                    self.base_url.to_string()
+                }
+            }
             JsVal::Object(id) => match &self.heap[id.0].kind {
                 ObjectKind::Date(ms) => crate::date::local_string(*ms),
                 ObjectKind::NodeCollection(c) if c.is_all() => "[object HTMLAllCollection]".into(),
@@ -2377,7 +2390,7 @@ impl JsRuntime {
                 ObjectKind::DomNode(nid) if self.doc.as_element(*nid)
                     .is_some_and(|e| matches!(e.tag_name.as_str(), "a" | "area")) => {
                     self.doc.get_attribute(*nid, "href").map(|href|
-                        self.document_base_url.join(&href).map(|u| u.to_string()).unwrap_or(href)
+                        self.node_base_url(*nid).join(&href).map(|u| u.to_string()).unwrap_or(href)
                     ).unwrap_or_default()
                 }
                 ObjectKind::Array(items) => {
@@ -3829,17 +3842,18 @@ impl JsRuntime {
 
     fn materialize_prototype(&mut self, id: ObjId) {
         if self.heap[id.0].deferred_prototype {
-            let proto = match &self.heap[id.0].kind {
-                ObjectKind::Function(JsFunction::User{ast,..}) if ast.is_generator => {
-                    let parent=coroutine::generator::iterator_proto(self,ast.is_async);
-                    self.alloc_obj(Some(parent),ObjectKind::Ordinary)
+            let owner_realm = self.heap[id.0].realm;
+            let proto = self.with_realm(owner_realm, |rt| match &rt.heap[id.0].kind {
+                ObjectKind::Function(JsFunction::User { ast, .. }) if ast.is_generator => {
+                    let parent = coroutine::generator::iterator_proto(rt, ast.is_async);
+                    rt.alloc_obj(Some(parent), ObjectKind::Ordinary)
                 }
                 _ => {
-                    let obj=self.alloc_plain_obj();
-                    self.set_hidden(obj, "constructor", JsVal::Object(id));
+                    let obj = rt.alloc_plain_obj();
+                    rt.set_hidden(obj, "constructor", JsVal::Object(id));
                     obj
                 }
-            };
+            });
             self.set_prop_raw(id, "prototype", JsVal::Object(proto));
         }
     }
@@ -4209,7 +4223,13 @@ impl JsRuntime {
                 {
                     return Ok(value);
                 }
-                if obj_id == self.location && crate::url_api::supported(key) {
+                if crate::url_api::supported(key)
+                    && ((obj_id == self.location && self.realms.current_doc_url().is_none())
+                        || self
+                            .realms
+                            .realm_for_location(obj_id)
+                            .is_some_and(|r| self.realms.doc_url_for(r).is_none()))
+                {
                     return Ok(crate::url_api::field(&self.base_url, key));
                 }
                 if matches!(

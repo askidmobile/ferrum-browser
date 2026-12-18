@@ -1755,8 +1755,9 @@ pub(crate) fn abort(rt: &mut JsRuntime, id: ObjId, reason: JsVal) {
     if rt.events.signals.get(&id).is_none_or(|s| s.aborted) {
         return;
     }
+    let sig_realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
     let why = if matches!(reason, JsVal::Undefined) {
-        throw_dom_exception(rt, 20, "AbortError")
+        rt.with_realm(sig_realm, |rt| throw_dom_exception(rt, 20, "AbortError"))
     } else {
         reason
     };
@@ -1789,9 +1790,19 @@ pub(crate) fn abort(rt: &mut JsRuntime, id: ObjId, reason: JsVal) {
         listeners.retain(|l| l.signal.is_none_or(|id| !affected.contains(&id)));
     }
     for o in affected {
-        crate::streams::signal_aborted(rt, o, why.clone());
-        let e = create(rt, "abort", true);
-        dispatch(rt, o, e);
+        let o_realm = rt.heap.get(o.0).map_or(0, |obj| obj.realm);
+        rt.with_realm(o_realm, |rt| {
+            crate::streams::signal_aborted(rt, o, why.clone());
+            let e = create(rt, "abort", true);
+            dispatch(rt, o, e);
+        });
+    }
+}
+pub(crate) fn discard_realm_signals(rt: &mut JsRuntime, realm: u16) {
+    for (&id, sig) in &mut rt.events.signals {
+        if rt.heap.get(id.0).map_or(0, |o| o.realm) == realm {
+            sig.deadline = None;
+        }
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
@@ -1801,11 +1812,22 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
         .iter()
         .filter_map(|(&id, s)| s.deadline.is_some_and(|d| now >= d).then_some(id))
         .collect::<Vec<_>>();
+    let mut fired = false;
     for &id in &due {
-        let why = throw_dom_exception(rt, 23, "TimeoutError");
-        abort(rt, id, why);
+        let realm = rt.heap.get(id.0).map_or(0, |o| o.realm);
+        if realm != 0 && !rt.realms.is_active(realm) {
+            if let Some(s) = rt.events.signals.get_mut(&id) {
+                s.deadline = None;
+            }
+            continue;
+        }
+        fired = true;
+        rt.with_realm(realm, |rt| {
+            let why = throw_dom_exception(rt, 23, "TimeoutError");
+            abort(rt, id, why);
+        });
     }
-    !due.is_empty()
+    fired
 }
 fn install_signals(rt: &mut JsRuntime) {
     let base = prototype(rt, "EventTarget").unwrap_or(rt.object_proto);

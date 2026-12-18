@@ -52,7 +52,7 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
     rt.set_hidden(proto, "@@toStringTag", JsVal::str(name));
     let ctor = match name {
         "EventTarget" => rt.alloc_native_fn(name, |rt, this, _| {
-            if matches!(this,JsVal::Object(o) if o!=rt.global_obj) {
+            if matches!(this, JsVal::Object(o) if o != rt.global_obj && rt.realms.realm_for_global(o).is_none()) {
                 Ok(this)
             } else {
                 Err(rt.throw_str("TypeError: EventTarget requires new"))
@@ -152,6 +152,21 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
             },
         );
     }
+    // WebIDL legacy factory functions share their interface prototype object.
+    for (alias, iface) in [
+        ("Image", "HTMLImageElement"),
+        ("Audio", "HTMLAudioElement"),
+        ("Option", "HTMLOptionElement"),
+    ] {
+        if let Some(JsVal::Object(ctor)) = rt.heap[rt.global_obj.0]
+            .props
+            .get(alias)
+            .map(|s| s.value.clone())
+            && let Some(&proto) = rt.dom_interfaces.get(iface)
+        {
+            rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
+        }
+    }
     // The hyperlink stringifier must participate in ordinary ToPrimitive.
     // An own toString still takes precedence, and non-links keep their tag.
     for name in ["HTMLAnchorElement","HTMLAreaElement"] {
@@ -161,7 +176,7 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
                 .filter(|&id|rt.doc.as_element(id).is_some_and(|el|matches!(el.tag_name.as_str(),"a"|"area")))
             else{return Err(rt.throw_str("TypeError: expected hyperlink element"));};
             let Some(raw)=rt.doc.get_attribute(id,"href") else{return Ok(JsVal::str(""))};
-            let href=ferrum_net::Url::parse_web(&raw,Some(&rt.document_base_url)).map(|u|u.to_string()).unwrap_or(raw);
+            let href=ferrum_net::Url::parse_web(&raw,Some(rt.node_base_url(id))).map(|u|u.to_string()).unwrap_or(raw);
             Ok(JsVal::str(href))
         });
     }

@@ -285,6 +285,7 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     // HTML5 `Image(width, height)` constructor
     let img_ctor = rt.alloc_native_fn("Image", |rt, _, args| {
         let nid = rt.doc.create_element("img", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = rt.current_doc_root();
         if let Some(w) = args.first()
             && !w.is_nullish()
         {
@@ -299,13 +300,12 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         }
         Ok(wrap_dom_node(rt, nid))
     });
-    let img_proto = rt.alloc_plain_obj();
-    rt.set_prop_raw(img_ctor, "prototype", JsVal::Object(img_proto));
     rt.set_global("Image", JsVal::Object(img_ctor));
 
     // HTML5 `Audio(src)` & `Option(text, value)` constructors
     let audio_ctor = rt.alloc_native_fn("Audio", |rt, _, args| {
         let nid = rt.doc.create_element("audio", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = rt.current_doc_root();
         if let Some(src) = args.first()
             && !src.is_nullish()
         {
@@ -317,12 +317,15 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
     rt.set_global("Audio", JsVal::Object(audio_ctor));
 
     let opt_ctor = rt.alloc_native_fn("Option", |rt, _, args| {
+        let doc_root = rt.current_doc_root();
         let nid = rt.doc.create_element("option", Namespace::Html, Vec::new());
+        rt.doc.nodes[nid.0].owner_doc = doc_root;
         if let Some(text) = args.first()
             && !text.is_nullish()
         {
             let t = rt.val_to_string(text);
             let tid = rt.doc.create_text(&t);
+            rt.doc.nodes[tid.0].owner_doc = doc_root;
             rt.doc.append_child(nid, tid);
         }
         if let Some(val) = args.get(1)
@@ -333,8 +336,6 @@ fn install_console_and_timers(rt: &mut JsRuntime) {
         }
         Ok(wrap_dom_node(rt, nid))
     });
-    let opt_proto = rt.alloc_plain_obj();
-    rt.set_prop_raw(opt_ctor, "prototype", JsVal::Object(opt_proto));
     rt.set_global("Option", JsVal::Object(opt_ctor));
 
     // `MediaRecorder` Web API stub with `isTypeSupported`
@@ -3603,6 +3604,7 @@ pub(crate) fn stylesheet_node(rt: &mut JsRuntime, this: JsVal) -> Result<NodeId,
 
 pub(crate) fn create_constructed_stylesheet(rt: &mut JsRuntime) -> JsVal {
     let style_nid = rt.doc.create_element("style", Namespace::Html, Vec::new());
+    rt.doc.nodes[style_nid.0].owner_doc = rt.current_doc_root();
     let sh = rt.alloc_obj(
         Some(rt.dom_interfaces["CSSStyleSheet"]),
         ObjectKind::CssStyleSheet(style_nid),
