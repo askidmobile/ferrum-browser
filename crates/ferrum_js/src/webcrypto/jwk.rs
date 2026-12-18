@@ -66,16 +66,8 @@ pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Returns `true` for internal JSON objects produced during `unwrapKey('jwk')`
-/// whose prototype has been stripped so page prototypes cannot interfere.
-fn is_isolated(rt: &JsRuntime, obj: &JsVal) -> bool {
-    matches!(*obj, JsVal::Object(oid) if rt.heap[oid.0].proto.is_none())
-}
-
-fn read_prop(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<JsVal, JsVal> {
-    if let JsVal::Object(oid) = *obj
-        && rt.heap[oid.0].proto.is_none()
-    {
+fn read_prop(rt: &mut JsRuntime, obj: &JsVal, key: &str, isolated: bool) -> Result<JsVal, JsVal> {
+    if isolated && let JsVal::Object(oid) = *obj {
         return Ok(rt.heap[oid.0]
             .props
             .get(key)
@@ -96,31 +88,45 @@ fn isolated_to_string(rt: &mut JsRuntime, v: &JsVal) -> String {
     }
 }
 
-pub(crate) fn str_opt(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Option<String>, JsVal> {
-    let v = read_prop(rt, obj, key)?;
+pub(crate) fn str_opt(
+    rt: &mut JsRuntime,
+    obj: &JsVal,
+    key: &str,
+    isolated: bool,
+) -> Result<Option<String>, JsVal> {
+    let v = read_prop(rt, obj, key, isolated)?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
     }
-    if is_isolated(rt, obj) {
+    if isolated {
         return Ok(Some(isolated_to_string(rt, &v)));
     }
     Ok(Some(rt.checked_text(&v)?.to_string()))
 }
 
-pub(crate) fn bool_opt(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Option<bool>, JsVal> {
-    let v = read_prop(rt, obj, key)?;
+pub(crate) fn bool_opt(
+    rt: &mut JsRuntime,
+    obj: &JsVal,
+    key: &str,
+    isolated: bool,
+) -> Result<Option<bool>, JsVal> {
+    let v = read_prop(rt, obj, key, isolated)?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
     }
     Ok(Some(v.to_bool()))
 }
 
-pub(crate) fn key_ops_opt(rt: &mut JsRuntime, obj: &JsVal) -> Result<Option<Vec<String>>, JsVal> {
-    let v = read_prop(rt, obj, "key_ops")?;
+pub(crate) fn key_ops_opt(
+    rt: &mut JsRuntime,
+    obj: &JsVal,
+    isolated: bool,
+) -> Result<Option<Vec<String>>, JsVal> {
+    let v = read_prop(rt, obj, "key_ops", isolated)?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
     }
-    if is_isolated(rt, obj) {
+    if isolated {
         let JsVal::Object(aid) = v else {
             return Err(rt.throw_str("TypeError: JWK 'key_ops' must be a sequence"));
         };
@@ -141,8 +147,13 @@ pub(crate) fn key_ops_opt(rt: &mut JsRuntime, obj: &JsVal) -> Result<Option<Vec<
     Ok(Some(ops))
 }
 
-pub(crate) fn b64url_field(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Vec<u8>, JsVal> {
-    let Some(text) = str_opt(rt, obj, key)? else {
+pub(crate) fn b64url_field(
+    rt: &mut JsRuntime,
+    obj: &JsVal,
+    key: &str,
+    isolated: bool,
+) -> Result<Vec<u8>, JsVal> {
+    let Some(text) = str_opt(rt, obj, key, isolated)? else {
         return Err(dom_err(rt, "DataError", &format!("JWK missing '{key}'")));
     };
     b64url_decode(&text)
@@ -155,14 +166,15 @@ pub(crate) fn check_common(
     expected_use: &str,
     extractable: bool,
     usages: u8,
+    isolated: bool,
 ) -> Result<(), JsVal> {
-    if let Some(u) = str_opt(rt, obj, "use")?
+    if let Some(u) = str_opt(rt, obj, "use", isolated)?
         && usages != 0
         && u != expected_use
     {
         return Err(dom_err(rt, "DataError", "JWK 'use' does not match algorithm"));
     }
-    if let Some(ops) = key_ops_opt(rt, obj)? {
+    if let Some(ops) = key_ops_opt(rt, obj, isolated)? {
         let mut seen = HashSet::with_capacity(ops.len());
         for op in &ops {
             if !seen.insert(op.as_str()) {
@@ -179,7 +191,7 @@ pub(crate) fn check_common(
             }
         }
     }
-    if let Some(false) = bool_opt(rt, obj, "ext")?
+    if let Some(false) = bool_opt(rt, obj, "ext", isolated)?
         && extractable
     {
         return Err(dom_err(rt, "DataError", "JWK 'ext' is false"));

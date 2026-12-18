@@ -2179,6 +2179,7 @@ fn import_jwk_obj(
     alg_val: &JsVal,
     extractable: bool,
     usages: u8,
+    isolated: bool,
 ) -> ResultVal {
     // Reject primitives, null, and BufferSource objects as JWK.
     if !matches!(jwk_val, JsVal::Object(id) if !matches!(
@@ -2192,10 +2193,10 @@ fn import_jwk_obj(
 
     if let Some(mode) = parse_aes_mode(&upper) {
         check_usages(rt, usages, mode.allowed_usages(), false)?;
-        if jwk::str_opt(rt, jwk_val, "kty")?.as_deref() != Some("oct") {
+        if jwk::str_opt(rt, jwk_val, "kty", isolated)?.as_deref() != Some("oct") {
             return Err(dom_err(rt, "DataError", "AES JWK 'kty' must be 'oct'"));
         }
-        let mut raw = jwk::b64url_field(rt, jwk_val, "k")?;
+        let mut raw = jwk::b64url_field(rt, jwk_val, "k", isolated)?;
         let length = match raw.len() {
             16 => 128,
             24 => 192,
@@ -2209,7 +2210,7 @@ fn import_jwk_obj(
                 ));
             }
         };
-        if let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg")?
+        if let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg", isolated)?
             && Some(jwk_alg.as_str()) != mode.jwk_alg(length)
         {
             wipe(&mut raw);
@@ -2219,7 +2220,7 @@ fn import_jwk_obj(
                 "AES JWK 'alg' does not match algorithm or key length",
             ));
         }
-        if let Err(e) = jwk::check_common(rt, jwk_val, "enc", extractable, usages) {
+        if let Err(e) = jwk::check_common(rt, jwk_val, "enc", extractable, usages, isolated) {
             wipe(&mut raw);
             return Err(e);
         }
@@ -2241,10 +2242,10 @@ fn import_jwk_obj(
             let obj = require_alg_obj(rt, alg_obj, "HMAC")?;
             let hash = require_hash_prop(rt, &obj)?;
             check_usages(rt, usages, USAGE_SIGN | USAGE_VERIFY, false)?;
-            if jwk::str_opt(rt, jwk_val, "kty")?.as_deref() != Some("oct") {
+            if jwk::str_opt(rt, jwk_val, "kty", isolated)?.as_deref() != Some("oct") {
                 return Err(dom_err(rt, "DataError", "HMAC JWK 'kty' must be 'oct'"));
             }
-            let mut raw = jwk::b64url_field(rt, jwk_val, "k")?;
+            let mut raw = jwk::b64url_field(rt, jwk_val, "k", isolated)?;
             let res = (|| -> Result<CryptoKeyData, JsVal> {
                 let length = parse_hmac_import_length(rt, &obj, raw.len())?;
                 let expected_alg = match hash {
@@ -2253,7 +2254,7 @@ fn import_jwk_obj(
                     Hash::Sha384 => "HS384",
                     Hash::Sha512 => "HS512",
                 };
-                if let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg")?
+                if let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg", isolated)?
                     && jwk_alg != expected_alg
                 {
                     return Err(dom_err(
@@ -2262,7 +2263,7 @@ fn import_jwk_obj(
                         "HMAC JWK 'alg' does not match hash",
                     ));
                 }
-                jwk::check_common(rt, jwk_val, "sig", extractable, usages)?;
+                jwk::check_common(rt, jwk_val, "sig", extractable, usages, isolated)?;
                 normalize_hmac_key_bits(&mut raw, length);
                 Ok(CryptoKeyData {
                     key_type: KeyType::Secret,
@@ -2279,7 +2280,7 @@ fn import_jwk_obj(
             let is_ecdsa = upper == "ECDSA";
             let obj = require_alg_obj(rt, alg_obj, if is_ecdsa { "ECDSA" } else { "ECDH" })?;
             let curve = require_curve_prop(rt, &obj)?;
-            let d_opt = jwk::str_opt(rt, jwk_val, "d")?;
+            let d_opt = jwk::str_opt(rt, jwk_val, "d", isolated)?;
             let is_private = d_opt.is_some();
             if is_private {
                 let allowed = if is_ecdsa {
@@ -2292,7 +2293,7 @@ fn import_jwk_obj(
                 let allowed = if is_ecdsa { USAGE_VERIFY } else { 0 };
                 check_usages(rt, usages, allowed, true)?;
             }
-            if jwk::str_opt(rt, jwk_val, "kty")?.as_deref() != Some("EC") {
+            if jwk::str_opt(rt, jwk_val, "kty", isolated)?.as_deref() != Some("EC") {
                 return Err(dom_err(rt, "DataError", "EC JWK 'kty' must be 'EC'"));
             }
             jwk::check_common(
@@ -2301,8 +2302,9 @@ fn import_jwk_obj(
                 if is_ecdsa { "sig" } else { "enc" },
                 extractable,
                 usages,
+                isolated,
             )?;
-            if jwk::str_opt(rt, jwk_val, "crv")?.as_deref() != Some(curve.name()) {
+            if jwk::str_opt(rt, jwk_val, "crv", isolated)?.as_deref() != Some(curve.name()) {
                 return Err(dom_err(
                     rt,
                     "DataError",
@@ -2310,7 +2312,7 @@ fn import_jwk_obj(
                 ));
             }
             if is_ecdsa
-                && let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg")?
+                && let Some(jwk_alg) = jwk::str_opt(rt, jwk_val, "alg", isolated)?
             {
                 let expected = match curve {
                     Curve::P256 => "ES256",
@@ -2324,8 +2326,8 @@ fn import_jwk_obj(
                     ));
                 }
             }
-            let x = jwk::b64url_field(rt, jwk_val, "x")?;
-            let y = jwk::b64url_field(rt, jwk_val, "y")?;
+            let x = jwk::b64url_field(rt, jwk_val, "x", isolated)?;
+            let y = jwk::b64url_field(rt, jwk_val, "y", isolated)?;
             if x.len() != curve.field_len() || y.len() != curve.field_len() {
                 return Err(dom_err(
                     rt,
@@ -2394,7 +2396,7 @@ fn subtle_import_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
     let extractable = args[3].to_bool();
     let usages = parse_key_usages(rt, &args[4])?;
     match format {
-        "jwk" => import_jwk_obj(rt, &args[1], &args[2], extractable, usages),
+        "jwk" => import_jwk_obj(rt, &args[1], &args[2], extractable, usages, false),
         "raw" => {
             let bytes = buffer_source(rt, &args[1], "keyData")?;
             import_raw_bytes(rt, &args[2], bytes, extractable, usages)
@@ -2611,6 +2613,11 @@ fn subtle_wrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVa
     };
     check_key_alg_and_usage(rt, &upper, &wrapping_key, USAGE_WRAP_KEY)?;
     let mut plaintext = export_key_bytes(rt, format, &key)?;
+    if format == "jwk" && mode == AesMode::Kw {
+        // RFC 3394 requires 64-bit blocks; trailing ASCII spaces are valid JSON whitespace.
+        let pad = (8 - (plaintext.len() % 8)) % 8;
+        plaintext.resize(plaintext.len() + pad, b' ');
+    }
     let wrapped = run_aes_encrypt(rt, mode, alg_obj, &wrapping_key, &plaintext);
     wipe(&mut plaintext);
     Ok(crate::blob::buffer(rt, wrapped?))
@@ -2652,7 +2659,7 @@ fn subtle_unwrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
             }
             // Isolate from page-controlled `Object.prototype` / `Array.prototype` hooks.
             rt.heap[oid.0].proto = None;
-            import_jwk_obj(rt, &parsed, &args[4], extractable, usages)
+            import_jwk_obj(rt, &parsed, &args[4], extractable, usages, true)
         }
         _ => unreachable!(),
     };

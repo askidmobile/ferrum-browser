@@ -821,7 +821,48 @@ fn webcrypto_wrap_and_unwrap_jwk_isolated_from_prototype_hooks() {
                 const sig = await crypto.subtle.sign({{ name: 'ECDSA', hash: 'SHA-256' }}, unwrappedEc, msg);
                 const verified = await crypto.subtle.verify({{ name: 'ECDSA', hash: 'SHA-256' }}, ecPair.publicKey, sig, msg);
 
-                return [hookCalls === 0, symRaw === '00112233445566778899aabbccddeeff', verified].join('|');
+                // AES-KW wrapping of JWK whose JSON length is not divisible by 8 (e.g. 91 bytes).
+                const kwKey = await crypto.subtle.generateKey({{ name: 'AES-KW', length: 128 }}, false, iterOf('wrapKey', 'unwrapKey'));
+                const symSingleUsage = await crypto.subtle.importKey(
+                    'raw', fromHex('00112233445566778899aabbccddeeff'), 'AES-GCM', true, iterOf('encrypt')
+                );
+                const kwWrappedJwk = await crypto.subtle.wrapKey('jwk', symSingleUsage, kwKey, 'AES-KW');
+                const kwUnwrappedJwk = await crypto.subtle.unwrapKey(
+                    'jwk', kwWrappedJwk, kwKey, 'AES-KW', 'AES-GCM', true, iterOf('encrypt')
+                );
+                const kwRaw = toHex(await crypto.subtle.exportKey('raw', kwUnwrappedJwk));
+                const kwWrappedEc = await crypto.subtle.wrapKey('jwk', ecPair.privateKey, kwKey, 'AES-KW');
+                const kwUnwrappedEc = await crypto.subtle.unwrapKey(
+                    'jwk', kwWrappedEc, kwKey, 'AES-KW', {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, iterOf('sign')
+                );
+                const kwEcSig = await crypto.subtle.sign({{ name: 'ECDSA', hash: 'SHA-256' }}, kwUnwrappedEc, msg);
+                const kwEcOk = await crypto.subtle.verify({{ name: 'ECDSA', hash: 'SHA-256' }}, ecPair.publicKey, kwEcSig, msg);
+
+                // Caller-supplied Object.create(null) JWK with own getters must invoke getters.
+                const nullProtoJwk = Object.create(null);
+                Object.defineProperty(nullProtoJwk, 'kty', {{ get() {{ return 'oct'; }}, enumerable: true }});
+                Object.defineProperty(nullProtoJwk, 'k', {{ get() {{ return 'ABEiM0RVZneImaq7zN3u_w'; }}, enumerable: true }});
+                Object.defineProperty(nullProtoJwk, 'alg', {{ get() {{ return 'A128GCM'; }}, enumerable: true }});
+                const importedNull = await crypto.subtle.importKey('jwk', nullProtoJwk, 'AES-GCM', true, iterOf('encrypt'));
+                const importedNullRaw = toHex(await crypto.subtle.exportKey('raw', importedNull));
+
+                const nullProtoNonExt = Object.create(null);
+                Object.defineProperty(nullProtoNonExt, 'kty', {{ get() {{ return 'oct'; }}, enumerable: true }});
+                Object.defineProperty(nullProtoNonExt, 'k', {{ get() {{ return 'ABEiM0RVZneImaq7zN3u_w'; }}, enumerable: true }});
+                Object.defineProperty(nullProtoNonExt, 'ext', {{ get() {{ return false; }}, enumerable: true }});
+                const nullExtErr = await rejectName(() => crypto.subtle.importKey(
+                    'jwk', nullProtoNonExt, 'AES-GCM', true, iterOf('encrypt')
+                ));
+
+                return [
+                    hookCalls === 0,
+                    symRaw === '00112233445566778899aabbccddeeff',
+                    verified,
+                    kwRaw === '00112233445566778899aabbccddeeff',
+                    kwEcOk,
+                    importedNullRaw === '00112233445566778899aabbccddeeff',
+                    nullExtErr
+                ].join('|');
             }} finally {{
                 delete Object.prototype.toJSON;
                 delete Array.prototype.toJSON;
@@ -832,5 +873,5 @@ fn webcrypto_wrap_and_unwrap_jwk_isolated_from_prototype_hooks() {
             "#
         ),
     );
-    assert_eq!(out, "true|true|true");
+    assert_eq!(out, "true|true|true|true|true|true|DataError");
 }
