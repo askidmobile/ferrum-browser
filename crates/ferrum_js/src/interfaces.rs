@@ -98,6 +98,16 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
 pub(crate) fn event_target(rt: &mut JsRuntime) -> ObjId {
     let target = interface(rt, "EventTarget", rt.object_proto);
     crate::events::methods(rt, target);
+    if let Some(&perf) = rt.dom_interfaces.get("Performance") {
+        rt.heap[perf.0].proto = Some(target);
+        if let Some(JsVal::Object(perf_ctor)) =
+            rt.heap[perf.0].props.get("constructor").map(|s| s.value.clone())
+            && let Some(JsVal::Object(et_ctor)) =
+                rt.heap[target.0].props.get("constructor").map(|s| s.value.clone())
+        {
+            rt.heap[perf_ctor.0].proto = Some(et_ctor);
+        }
+    }
     target
 }
 

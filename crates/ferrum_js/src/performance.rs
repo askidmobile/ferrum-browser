@@ -31,6 +31,7 @@ pub(crate) struct Timeline {
     resource_limit: usize,
     origin: f64,
     timing: Option<ObjId>,
+    old_navigation: Option<ObjId>,
     navigation: Option<ObjId>,
     performance: Option<ObjId>,
     painted: bool,
@@ -44,6 +45,7 @@ impl Default for Timeline {
             resource_limit: 250,
             origin: 0.,
             timing: None,
+            old_navigation: None,
             navigation: None,
             performance: None,
             painted: false,
@@ -58,11 +60,15 @@ impl Timeline {
             .copied()
             .chain(self.entries.iter().map(|e| e.id))
             .chain(self.timing)
+            .chain(self.old_navigation)
             .chain(self.navigation)
             .chain(self.performance)
     }
     pub fn busy(&self) -> bool {
         self.queued
+    }
+    pub(crate) fn is_platform_object(&self, id: ObjId) -> bool {
+        Some(id) == self.performance || Some(id) == self.timing || Some(id) == self.old_navigation
     }
 }
 fn queue(rt: &mut JsRuntime, e: Entry) {
@@ -108,7 +114,10 @@ fn entry(rt: &mut JsRuntime, kind: &'static str, name: &str, start: f64, duratio
         "measure" => "PerformanceMeasure",
         _ => "PerformancePaintTiming",
     };
-    let id = rt.alloc_obj(Some(rt.dom_interfaces[proto]), ObjectKind::Ordinary);
+    let id = rt.alloc_obj(
+        Some(rt.dom_interfaces[proto]),
+        ObjectKind::PerformanceEntry(proto),
+    );
     let name = JsString::from(name);
     rt.set_prop_raw(id, "name", JsVal::Str(name.clone()));
     rt.set_prop_raw(id, "entryType", JsVal::str(kind));
@@ -406,6 +415,106 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     ran
 }
 
+const ENTRY_JSON: [&str; 4] = ["name", "entryType", "startTime", "duration"];
+const RESOURCE_JSON: [&str; 19] = [
+    "initiatorType",
+    "deliveryType",
+    "nextHopProtocol",
+    "workerStart",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "secureConnectionStart",
+    "connectEnd",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "transferSize",
+    "encodedBodySize",
+    "decodedBodySize",
+    "responseStatus",
+];
+const NAV_ENTRY_JSON: [&str; 10] = [
+    "unloadEventStart",
+    "unloadEventEnd",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+    "type",
+    "redirectCount",
+];
+const TIMING_JSON: [&str; 21] = [
+    "navigationStart",
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "secureConnectionStart",
+    "connectEnd",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+const LEGACY_NAV_JSON: [&str; 2] = ["type", "redirectCount"];
+
+fn illegal(rt: &mut JsRuntime) -> JsVal {
+    rt.throw_str("TypeError: Illegal invocation")
+}
+
+fn entry_brand(rt: &JsRuntime, this: &JsVal) -> Option<(ObjId, &'static str)> {
+    if let JsVal::Object(id) = *this
+        && let ObjectKind::PerformanceEntry(kind) = rt.heap[id.0].kind
+    {
+        Some((id, kind))
+    } else {
+        None
+    }
+}
+
+fn copy_own_fields(rt: &mut JsRuntime, source: ObjId, groups: &[&[&str]]) -> JsVal {
+    let out = rt.alloc_plain_obj();
+    for &keys in groups {
+        for &key in keys {
+            let val = rt.heap[source.0]
+                .props
+                .get(key)
+                .map(|slot| slot.value.clone())
+                .unwrap_or(JsVal::Undefined);
+            rt.set_prop_raw(out, key, val);
+        }
+    }
+    JsVal::Object(out)
+}
+
+fn getter_enum(
+    rt: &mut JsRuntime,
+    proto: ObjId,
+    key: &str,
+    name: &'static str,
+    func: crate::value::NativeFn,
+) {
+    let getter = rt.alloc_native_fn(name, func);
+    rt.heap[getter.0].constructible = false;
+    rt.heap[proto.0].accessor(key, getter, true, true);
+}
+
 const NAV_TIMES: [&str; 19] = [
     "unloadEventStart",
     "unloadEventEnd",
@@ -473,14 +582,12 @@ impl JsRuntime {
     pub fn navigation_clock(&mut self, start: Instant, response: Option<(u64, usize, Option<ferrum_net::HttpVersion>)>) {
         self.start_instant = start;
         self.timeline.origin = wall_ms() - self.now_ms();
-        let (Some(perf), Some(timing), Some(nav)) = (
-            self.timeline.performance,
+        let (Some(timing), Some(nav)) = (
             self.timeline.timing,
             self.timeline.navigation,
         ) else {
             return;
         };
-        self.set_prop_raw(perf, "timeOrigin", JsVal::Number(self.timeline.origin));
         self.set_prop_raw(
             timing,
             "navigationStart",
@@ -515,10 +622,7 @@ impl JsRuntime {
         self.set_prop_raw(nav, "responseStatus", JsVal::Number(status as f64));
         let count = JsVal::Number(network.redirect_count as f64);
         self.set_prop_raw(nav, "redirectCount", count.clone());
-        if let Some(perf) = self.timeline.performance
-            && let Some(slot) = self.heap[perf.0].props.get("navigation")
-            && let JsVal::Object(old) = slot.value
-        {
+        if let Some(old) = self.timeline.old_navigation {
             self.set_prop_raw(old, "redirectCount", count);
         }
     }
@@ -592,6 +696,7 @@ impl JsRuntime {
         let readable = access.is_some_and(|a| a.readable);
         let secure = access.is_some_and(|a| a.secure);
         self.set_prop_raw(e.id, "initiatorType", JsVal::str(initiator));
+        self.set_prop_raw(e.id, "workerStart", JsVal::Number(0.));
         self.set_prop_raw(e.id, "responseEnd", JsVal::Number(end));
         for (key, stamp) in phases(resp.timing, start, end, secure, access.is_some()) {
             self.set_prop_raw(e.id, key, JsVal::Number(stamp.unwrap_or(0.)));
@@ -627,6 +732,8 @@ impl JsRuntime {
     }
 }
 pub(crate) fn install(rt: &mut JsRuntime) {
+    let illegal_ctor: crate::value::NativeFn =
+        |rt, _, _| Err(rt.throw_str("TypeError: Illegal constructor"));
     for name in [
         "PerformanceEntry",
         "PerformanceResourceTiming",
@@ -647,12 +754,11 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 user_entry(rt, args, "mark").map(|entry| JsVal::Object(entry.id))
             })
         } else {
-            rt.alloc_native_fn(name, |rt, _, _| {
-                Err(rt.throw_str("TypeError: illegal constructor"))
-            })
+            rt.alloc_native_fn(name, illegal_ctor)
         };
         rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
         rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
+        rt.set_hidden(proto, "@@toStringTag", JsVal::str(name));
         rt.set_global(name, JsVal::Object(ctor));
         rt.dom_interfaces.insert(name, proto);
     }
@@ -660,80 +766,236 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         rt.dom_interfaces["PerformanceEntry"],
         "toJSON",
         |rt, this, _| {
-            let obj = rt.alloc_plain_obj();
-            for key in rt.enumerable_keys(&this) {
-                let val = rt.get_prop(&this, &key)?;
-                rt.set_prop_raw(obj, &key, val);
+            let Some((id, _)) = entry_brand(rt, &this) else {
+                return Err(illegal(rt));
+            };
+            Ok(copy_own_fields(rt, id, &[&ENTRY_JSON]))
+        },
+    );
+    rt.set_native_method(
+        rt.dom_interfaces["PerformanceResourceTiming"],
+        "toJSON",
+        |rt, this, _| {
+            let Some((id, kind)) = entry_brand(rt, &this) else {
+                return Err(illegal(rt));
+            };
+            if !matches!(
+                kind,
+                "PerformanceResourceTiming" | "PerformanceNavigationTiming"
+            ) {
+                return Err(illegal(rt));
             }
-            Ok(JsVal::Object(obj))
+            Ok(copy_own_fields(rt, id, &[&ENTRY_JSON, &RESOURCE_JSON]))
+        },
+    );
+    rt.set_native_method(
+        rt.dom_interfaces["PerformanceNavigationTiming"],
+        "toJSON",
+        |rt, this, _| {
+            let Some((id, kind)) = entry_brand(rt, &this) else {
+                return Err(illegal(rt));
+            };
+            if kind != "PerformanceNavigationTiming" {
+                return Err(illegal(rt));
+            }
+            Ok(copy_own_fields(
+                rt,
+                id,
+                &[&ENTRY_JSON, &RESOURCE_JSON, &NAV_ENTRY_JSON],
+            ))
+        },
+    );
+    rt.set_native_method(
+        rt.dom_interfaces["PerformancePaintTiming"],
+        "toJSON",
+        |rt, this, _| {
+            let Some((id, kind)) = entry_brand(rt, &this) else {
+                return Err(illegal(rt));
+            };
+            if kind != "PerformancePaintTiming" {
+                return Err(illegal(rt));
+            }
+            Ok(copy_own_fields(rt, id, &[&ENTRY_JSON]))
         },
     );
     getters(rt, rt.dom_interfaces["PerformanceObserverEntryList"]);
-    let perf = rt.alloc_plain_obj();
+    for (name, parent, arity, one) in [
+        ("PerformanceEntry", None, 0, ""),
+        ("PerformanceResourceTiming", Some("PerformanceEntry"), 0, ""),
+        (
+            "PerformanceNavigationTiming",
+            Some("PerformanceResourceTiming"),
+            0,
+            "",
+        ),
+        ("PerformancePaintTiming", Some("PerformanceEntry"), 0, ""),
+        ("PerformanceMark", Some("PerformanceEntry"), 1, ""),
+        ("PerformanceMeasure", Some("PerformanceEntry"), 0, ""),
+        (
+            "PerformanceObserverEntryList",
+            None,
+            0,
+            "getEntriesByType getEntriesByName",
+        ),
+    ] {
+        crate::web_apis::idl::finish(rt, name, parent, arity, one, "");
+    }
+
+    let (_, perf_proto) = crate::channels::interface(rt, "Performance", illegal_ctor, false);
+    let perf = rt.alloc_obj(Some(perf_proto), ObjectKind::Ordinary);
     rt.timeline.performance = Some(perf);
     rt.set_global("performance", JsVal::Object(perf));
-    getters(rt, perf);
-    rt.set_native_method(perf, "now", |rt, _, _| Ok(JsVal::Number(rt.now_ms())));
-    rt.set_native_method(perf, "mark", |rt, _, args| user(rt, args, "mark"));
-    rt.set_native_method(perf, "measure", |rt, _, args| user(rt, args, "measure"));
-    rt.set_native_method(perf, "clearMarks", |rt, _, args| clear(rt, args, "mark"));
-    rt.set_native_method(perf, "clearMeasures", |rt, _, args| {
+    getters(rt, perf_proto);
+    getter_enum(rt, perf_proto, "timeOrigin", "get timeOrigin", |rt, this, _| {
+        if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+            return Err(illegal(rt));
+        }
+        Ok(JsVal::Number(rt.timeline.origin))
+    });
+    rt.set_native_method(perf_proto, "now", |rt, _, _| Ok(JsVal::Number(rt.now_ms())));
+    rt.set_native_method(perf_proto, "mark", |rt, _, args| user(rt, args, "mark"));
+    rt.set_native_method(perf_proto, "measure", |rt, _, args| user(rt, args, "measure"));
+    rt.set_native_method(perf_proto, "clearMarks", |rt, _, args| clear(rt, args, "mark"));
+    rt.set_native_method(perf_proto, "clearMeasures", |rt, _, args| {
         clear(rt, args, "measure")
     });
-    rt.set_native_method(perf, "clearResourceTimings", |rt, _, _| {
+    rt.set_native_method(perf_proto, "clearResourceTimings", |rt, _, _| {
         clear(rt, &[], "resource")
     });
-    rt.set_native_method(perf, "setResourceTimingBufferSize", |rt, _, args| {
+    rt.set_native_method(perf_proto, "setResourceTimingBufferSize", |rt, _, args| {
         rt.timeline.resource_limit =
             args.first().map_or(0, JsVal::to_u32).min(LIMIT as u32) as usize;
         Ok(JsVal::Undefined)
     });
-    let legacy = rt.alloc_plain_obj();
-    let nav = entry(rt, "navigation", &rt.base_url.to_string(), 0., 0.);
-    rt.timeline.timing = Some(legacy);
-    rt.timeline.navigation = Some(nav.id);
-    for key in NAV_TIMES {
-        rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
-        rt.set_prop_raw(legacy, key, JsVal::Number(0.));
-    }
-    for key in [
-        "redirectCount",
-        "transferSize",
-        "encodedBodySize",
-        "decodedBodySize",
-        "responseStatus",
-    ] {
-        rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
-    }
-    rt.set_prop_raw(nav.id, "type", JsVal::str("navigate"));
-    rt.set_prop_raw(nav.id, "initiatorType", JsVal::str("navigation"));
-    rt.set_prop_raw(nav.id, "deliveryType", JsVal::str(""));
-    rt.set_prop_raw(nav.id, "nextHopProtocol", JsVal::str(""));
-    rt.set_prop_raw(perf, "timing", JsVal::Object(legacy));
-    let mem = rt.alloc_plain_obj();
-    rt.set_prop_raw(mem, "jsHeapSizeLimit", JsVal::Number(4395630592.0));
-    rt.set_prop_raw(mem, "totalJSHeapSize", JsVal::Number(84000000.0));
-    rt.set_prop_raw(mem, "usedJSHeapSize", JsVal::Number(77000000.0));
-    rt.set_native_method(mem, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(mem, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
-    rt.set_native_method(mem, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
-    rt.set_prop_raw(perf, "memory", JsVal::Object(mem));
-    rt.set_native_method(perf, "toJSON", |rt, this, _| {
-        let o = rt.alloc_plain_obj();
-        if let Ok(v) = rt.get_prop(&this, "timing") {
-            rt.set_prop_raw(o, "timing", v);
+    rt.set_native_method(perf_proto, "toJSON", |rt, this, _| {
+        if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+            return Err(illegal(rt));
         }
-        if let Ok(v) = rt.get_prop(&this, "timeOrigin") {
-            rt.set_prop_raw(o, "timeOrigin", v);
+        let out = rt.alloc_plain_obj();
+        rt.set_prop_raw(out, "timeOrigin", JsVal::Number(rt.timeline.origin));
+        if let Some(timing) = rt.timeline.timing {
+            rt.set_prop_raw(out, "timing", JsVal::Object(timing));
         }
-        Ok(JsVal::Object(o))
+        if let Some(nav) = rt.timeline.old_navigation {
+            rt.set_prop_raw(out, "navigation", JsVal::Object(nav));
+        }
+        Ok(JsVal::Object(out))
     });
-    let oldnav = rt.alloc_plain_obj();
-    rt.set_prop_raw(oldnav, "type", JsVal::Number(0.));
-    rt.set_prop_raw(oldnav, "redirectCount", JsVal::Number(0.));
-    rt.set_prop_raw(perf, "navigation", JsVal::Object(oldnav));
+
+    if !rt.workers.dedicated() {
+        let (_, timing_proto) =
+            crate::channels::interface(rt, "PerformanceTiming", illegal_ctor, false);
+        rt.set_native_method(timing_proto, "toJSON", |rt, this, _| {
+            let JsVal::Object(id) = this else {
+                return Err(illegal(rt));
+            };
+            if rt.timeline.timing != Some(id) {
+                return Err(illegal(rt));
+            }
+            Ok(copy_own_fields(rt, id, &[&TIMING_JSON]))
+        });
+        crate::web_apis::idl::finish(rt, "PerformanceTiming", None, 0, "", "");
+
+        let (oldnav_ctor, oldnav_proto) =
+            crate::channels::interface(rt, "PerformanceNavigation", illegal_ctor, false);
+        for (key, value) in [
+            ("TYPE_NAVIGATE", 0.),
+            ("TYPE_RELOAD", 1.),
+            ("TYPE_BACK_FORWARD", 2.),
+            ("TYPE_RESERVED", 255.),
+        ] {
+            for target in [oldnav_ctor, oldnav_proto] {
+                rt.set_prop_raw(target, key, JsVal::Number(value));
+                if let Some(slot) = rt.heap[target.0].props.get_mut(key) {
+                    slot.writable = false;
+                    slot.enumerable = true;
+                    slot.configurable = false;
+                }
+            }
+        }
+        rt.set_native_method(oldnav_proto, "toJSON", |rt, this, _| {
+            let JsVal::Object(id) = this else {
+                return Err(illegal(rt));
+            };
+            if rt.timeline.old_navigation != Some(id) {
+                return Err(illegal(rt));
+            }
+            Ok(copy_own_fields(rt, id, &[&LEGACY_NAV_JSON]))
+        });
+        crate::web_apis::idl::finish(rt, "PerformanceNavigation", None, 0, "", "");
+
+        let legacy = rt.alloc_obj(Some(timing_proto), ObjectKind::Ordinary);
+        let nav = entry(rt, "navigation", &rt.base_url.to_string(), 0., 0.);
+        rt.timeline.timing = Some(legacy);
+        rt.timeline.navigation = Some(nav.id);
+        for key in NAV_TIMES {
+            rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
+            rt.set_prop_raw(legacy, key, JsVal::Number(0.));
+        }
+        for key in [
+            "workerStart",
+            "redirectCount",
+            "transferSize",
+            "encodedBodySize",
+            "decodedBodySize",
+            "responseStatus",
+        ] {
+            rt.set_prop_raw(nav.id, key, JsVal::Number(0.));
+        }
+        rt.set_prop_raw(nav.id, "type", JsVal::str("navigate"));
+        rt.set_prop_raw(nav.id, "initiatorType", JsVal::str("navigation"));
+        rt.set_prop_raw(nav.id, "deliveryType", JsVal::str(""));
+        rt.set_prop_raw(nav.id, "nextHopProtocol", JsVal::str(""));
+
+        let oldnav = rt.alloc_obj(Some(oldnav_proto), ObjectKind::Ordinary);
+        rt.set_prop_raw(oldnav, "type", JsVal::Number(0.));
+        rt.set_prop_raw(oldnav, "redirectCount", JsVal::Number(0.));
+        rt.timeline.old_navigation = Some(oldnav);
+
+        getter_enum(rt, perf_proto, "timing", "get timing", |rt, this, _| {
+            if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+                return Err(illegal(rt));
+            }
+            match rt.timeline.timing {
+                Some(id) => Ok(JsVal::Object(id)),
+                None => Err(illegal(rt)),
+            }
+        });
+        getter_enum(
+            rt,
+            perf_proto,
+            "navigation",
+            "get navigation",
+            |rt, this, _| {
+                if !matches!(this, JsVal::Object(id) if rt.timeline.performance == Some(id)) {
+                    return Err(illegal(rt));
+                }
+                match rt.timeline.old_navigation {
+                    Some(id) => Ok(JsVal::Object(id)),
+                    None => Err(illegal(rt)),
+                }
+            },
+        );
+        let mem = rt.alloc_plain_obj();
+        rt.set_prop_raw(mem, "jsHeapSizeLimit", JsVal::Number(4395630592.0));
+        rt.set_prop_raw(mem, "totalJSHeapSize", JsVal::Number(84000000.0));
+        rt.set_prop_raw(mem, "usedJSHeapSize", JsVal::Number(77000000.0));
+        rt.set_native_method(mem, "addEventListener", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(mem, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
+        rt.set_native_method(mem, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
+        rt.set_prop_raw(perf, "memory", JsVal::Object(mem));
+        queue(rt, nav);
+    }
+    crate::web_apis::idl::finish(
+        rt,
+        "Performance",
+        None,
+        0,
+        "mark measure getEntriesByType getEntriesByName setResourceTimingBufferSize",
+        "",
+    );
     rt.navigation_clock(rt.start_instant, None);
-    queue(rt, nav);
+
     let proto = rt.alloc_plain_obj();
     rt.dom_interfaces.insert("PerformanceObserver", proto);
     let ctor=rt.alloc_native_fn("PerformanceObserver",|rt,_,args|{
@@ -748,6 +1010,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     rt.set_prop_raw(ctor, "supportedEntryTypes", JsVal::Object(supported));
     rt.set_prop_raw(ctor, "prototype", JsVal::Object(proto));
     rt.set_hidden(proto, "constructor", JsVal::Object(ctor));
+    rt.set_hidden(proto, "@@toStringTag", JsVal::str("PerformanceObserver"));
     rt.set_native_method(proto, "observe", observe);
     rt.set_native_method(proto, "disconnect", |rt, this, _| {
         let id = receiver(rt, this)?;
@@ -767,4 +1030,5 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         Ok(JsVal::Object(rt.alloc_array(entries)))
     });
     rt.set_global("PerformanceObserver", JsVal::Object(ctor));
+    crate::web_apis::idl::finish(rt, "PerformanceObserver", None, 1, "observe", "");
 }
