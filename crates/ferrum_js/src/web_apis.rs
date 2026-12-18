@@ -80,6 +80,7 @@ pub fn install_web_apis(rt: &mut JsRuntime) {
     install_canvas2d_prototype(rt);
     install_webgl_prototype(rt);
     crate::vm::wasm::install(rt);
+    crate::xpath::install(rt);
 }
 
 /// `self.reportError(e)` (WHATWG HTML): runs "report an exception" so the
