@@ -433,14 +433,16 @@ impl JsRuntime {
         self.dark_mode=dark;
         self.view.invalidate();
         self.view.begin_tick();
-        self.view_changed();
-    }
-
-    pub fn view_changed(&mut self) {
         self.view.observers.dirty = true;
     }
+
+    /// Mark scroll-dependent observers (IntersectionObserver) dirty without
+    /// re-running ResizeObserver when box dimensions have not changed.
+    pub fn view_changed(&mut self) {
+        self.view.observers.scroll_dirty = true;
+    }
     pub fn after_layout(&mut self) {
-        self.view_changed();
+        self.view.observers.dirty = true;
         if let Some((id, block)) = self.view.pending_target.take() {
             reveal(self, id, block)
         }

@@ -1479,6 +1479,133 @@ impl LayoutTree {
         result
     }
 
+    /// Same values as `client_boxes`, restricted to `nodes`: uses `dom_to_index` + the
+    /// `clip_parent` chain (O(depth) per node) on the cached placements; nodes without
+    /// their own box (inline text-run elements) fall back to one scan of text runs.
+    pub fn client_boxes_for(
+        &self,
+        scroll: (f32, f32),
+        offsets: &dyn ElementScroll,
+        nodes: &[NodeId],
+    ) -> HashMap<NodeId, ClientBox> {
+        if nodes.is_empty() {
+            return HashMap::new();
+        }
+        let boxes = self.placements(scroll.0, scroll.1, Some(offsets));
+        let mut result = HashMap::with_capacity(nodes.len());
+        let mut clip_cache: HashMap<usize, Option<Rect>> = HashMap::new();
+        let mut chain: Vec<usize> = Vec::new();
+        let compute_self_clip = |start: usize,
+                                 cache: &mut HashMap<usize, Option<Rect>>,
+                                 chain: &mut Vec<usize>|
+         -> Option<Rect> {
+            chain.clear();
+            let mut cur = Some(start);
+            let mut acc: Option<Rect> = None;
+            while let Some(i) = cur {
+                if let Some(&cached) = cache.get(&i) {
+                    acc = cached;
+                    break;
+                }
+                chain.push(i);
+                if boxes.node(i).is_fixed {
+                    break;
+                }
+                cur = boxes.item(i).clip_parent;
+            }
+            for &i in chain.iter().rev() {
+                let place = boxes.get(i);
+                let ln = place.node;
+                if ln.style.overflow_hidden {
+                    let extent = Rect {
+                        x: -1e9,
+                        y: -1e9,
+                        width: 2e9,
+                        height: 2e9,
+                    };
+                    let local =
+                        overflow_bounds(&ln.style, place.client_rect(ln.dims.padding_box()), extent);
+                    let padding = mapped(local, place.world);
+                    acc = Some(acc.map_or(padding, |prev| intersect(padding, prev)));
+                }
+                cache.insert(i, acc);
+            }
+            acc
+        };
+
+        let mut missing_inline: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+        for &id in nodes {
+            if result.contains_key(&id) {
+                continue;
+            }
+            if let Some(&idx) = self.dom_to_index.get(&id) {
+                let place = boxes.get(idx);
+                let ln = place.node;
+                let ancestor = if ln.is_fixed {
+                    None
+                } else {
+                    place
+                        .clip_parent
+                        .and_then(|p| compute_self_clip(p, &mut clip_cache, &mut chain))
+                };
+                let border = place.client_rect(ln.dims.border_box());
+                let bounds = mapped(border, place.world);
+                result.insert(
+                    id,
+                    ClientBox {
+                        bounds,
+                        border,
+                        clip: ancestor,
+                        content: place.client_rect(ln.dims.content),
+                    },
+                );
+            } else if self.node_bounds.contains_key(&id) {
+                missing_inline.insert(id);
+            }
+        }
+
+        if !missing_inline.is_empty() {
+            for idx in 0..boxes.len() {
+                let ln = boxes.node(idx);
+                if ln.text_runs.is_empty() {
+                    continue;
+                }
+                let mut self_clip_computed: Option<Option<Rect>> = None;
+                for run in &ln.text_runs {
+                    if run.style_node == NodeId(0)
+                        || Some(run.style_node) == ln.dom_node
+                        || !missing_inline.contains(&run.style_node)
+                    {
+                        continue;
+                    }
+                    if let Some(r) = self.node_bounds.get(&run.style_node) {
+                        let place = boxes.get(idx);
+                        let clip = *self_clip_computed
+                            .get_or_insert_with(|| compute_self_clip(idx, &mut clip_cache, &mut chain));
+                        let mut rect = place.client_rect(*r);
+                        rect.x -= place.local_x;
+                        rect.y -= place.local_y;
+                        result.insert(
+                            run.style_node,
+                            ClientBox {
+                                bounds: mapped(rect, place.world),
+                                border: rect,
+                                content: rect,
+                                clip,
+                            },
+                        );
+                        missing_inline.remove(&run.style_node);
+                        if missing_inline.is_empty() {
+                            return result;
+                        }
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
     /// Map selected portions of text runs from page coordinates to client
     /// coordinates, using the same placement as painting. Range rectangles
     /// remain measurable outside a scrollport and are therefore not clipped.
@@ -2082,5 +2209,61 @@ mod tests {
         assert_eq!(rgb_at(&painter, 5, 450), (255, 255, 255));
         assert_eq!(rgb_at(&painter, 50, 450), (0, 0, 255));
         assert_ne!(hit_at(5.0, 450.0), Some(filtered_src));
+    }
+
+    #[test]
+    fn client_boxes_for_matches_client_boxes() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="outer" style="width:200px;height:120px;overflow:auto">
+                <div id="inner" style="width:180px;height:80px;overflow:hidden;padding:5px">
+                    <div id="target" style="width:100px;height:200px">
+                        <span id="inline">hello world</span>
+                    </div>
+                    <div id="fixed_in_clip" style="position:fixed;left:10px;top:15px;width:40px;height:30px"></div>
+                </div>
+                <div style="height:400px"></div>
+            </div>
+            <div id="shifted" style="transform:translate(12px, 8px);width:60px;height:50px"></div>
+        </body></html>"#;
+        let images = HashMap::new();
+        let (doc, tree, _) = render_scene(html, "", &images, 320, 240);
+        let outer = doc.get_element_by_id("outer").unwrap();
+        let inner = doc.get_element_by_id("inner").unwrap();
+        let target = doc.get_element_by_id("target").unwrap();
+        let inline = doc.get_element_by_id("inline").unwrap();
+        let fixed = doc.get_element_by_id("fixed_in_clip").unwrap();
+        let shifted = doc.get_element_by_id("shifted").unwrap();
+
+        let mut offsets_y = HashMap::new();
+        offsets_y.insert(outer, 35.0);
+        let offsets_x = HashMap::new();
+        let axes = crate::ScrollAxes { x: &offsets_x, y: &offsets_y };
+        let scroll = (4.0, 10.0);
+
+        let full = tree.client_boxes(scroll, &axes);
+        let queried = [outer, inner, target, inline, fixed, shifted];
+        let partial = tree.client_boxes_for(scroll, &axes, &queried);
+        assert_eq!(partial.len(), queried.len());
+        let eq_rect = |a: Rect, b: Rect| {
+            (a.x - b.x).abs() < 1e-3
+                && (a.y - b.y).abs() < 1e-3
+                && (a.width - b.width).abs() < 1e-3
+                && (a.height - b.height).abs() < 1e-3
+        };
+        for id in queried {
+            let a = full[&id];
+            let b = partial[&id];
+            assert!(eq_rect(a.bounds, b.bounds), "bounds mismatch for {id:?}: {a:?} vs {b:?}");
+            assert!(eq_rect(a.border, b.border), "border mismatch for {id:?}: {a:?} vs {b:?}");
+            assert!(eq_rect(a.content, b.content), "content mismatch for {id:?}: {a:?} vs {b:?}");
+            match (a.clip, b.clip) {
+                (None, None) => {}
+                (Some(ca), Some(cb)) => {
+                    assert!(eq_rect(ca, cb), "clip mismatch for {id:?}: {ca:?} vs {cb:?}");
+                }
+                _ => panic!("clip presence mismatch for {id:?}: {:?} vs {:?}", a.clip, b.clip),
+            }
+        }
+        assert!(tree.client_boxes_for(scroll, &axes, &[]).is_empty());
     }
 }

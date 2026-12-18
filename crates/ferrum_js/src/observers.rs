@@ -11,14 +11,17 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(crate) struct Observations {
     active: Vec<ObjId>,
+    /// Layout, viewport size, or ResizeObserver registration changed.
     pub dirty: bool,
+    /// Scroll offsets or IntersectionObserver registration changed (box sizes unchanged).
+    pub scroll_dirty: bool,
 }
 impl Observations {
     pub fn roots(&self) -> impl Iterator<Item = ObjId> + '_ {
         self.active.iter().copied()
     }
     pub fn pending(&self) -> bool {
-        self.dirty && !self.active.is_empty()
+        (self.dirty || self.scroll_dirty) && !self.active.is_empty()
     }
 }
 
@@ -163,7 +166,11 @@ fn observe(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsV
                 previous: Previous::None,
             });
         }
-        rt.view.observers.dirty = true;
+        if o.intersection.is_some() {
+            rt.view.observers.scroll_dirty = true;
+        } else {
+            rt.view.observers.dirty = true;
+        }
     }
     Ok(JsVal::Undefined)
 }
@@ -456,11 +463,30 @@ fn take(rt: &mut JsRuntime, id: ObjId) -> JsVal {
     JsVal::Object(rt.alloc_array(entries))
 }
 fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> bool {
-    if !rt.view.observers.active.iter().any(|id|matches!(&rt.heap[id.0].kind,ObjectKind::LayoutObserver(o) if o.intersection.is_some()==intersection)){return false}
+    let mut nodes = Vec::new();
+    for &id in &rt.view.observers.active {
+        if let ObjectKind::LayoutObserver(o) = &rt.heap[id.0].kind
+            && o.intersection.is_some() == intersection
+        {
+            if let Some(info) = &o.intersection
+                && let Some(root) = info.root.filter(|&n| n != rt.doc.root())
+            {
+                nodes.push(root);
+            }
+            for target in &o.targets {
+                nodes.push(target.node);
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return false;
+    }
     let Some(tree) = rt.view.layout.as_ref() else {
         return false;
     };
-    let boxes = tree.client_boxes(rt.scroll_pos, &rt.view.scroll_axes());
+    nodes.sort_unstable_by_key(|n| n.0);
+    nodes.dedup();
+    let boxes = tree.client_boxes_for(rt.scroll_pos, &rt.view.scroll_axes(), &nodes);
     let viewport = Rect {
         x: 0.,
         y: 0.,
@@ -500,7 +526,9 @@ fn broadcast(rt: &mut JsRuntime, intersection: bool, pass: &mut ResizePass) -> b
 /// Run after animation callbacks, before presentation. A mutation in a
 /// callback invalidates the snapshot used to compute intersection entries.
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
-    if rt.view.observers.active.is_empty() || (!rt.view.observers.dirty && !rt.pending_layout()) {
+    if rt.view.observers.active.is_empty()
+        || (!rt.view.observers.dirty && !rt.view.observers.scroll_dirty && !rt.pending_layout())
+    {
         return false;
     }
     let start = std::time::Instant::now();
@@ -509,43 +537,50 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     // Also bound pathological trees and long callback chains. Deferred
     // changes stay dirty and will be considered on the next frame.
     for _ in 0..32 {
-        rt.flush_for_observers();
-        if rt.pending_layout() {
-            return ran;
+        let layout_pending = rt.pending_layout();
+        if layout_pending || rt.view.layout.is_none() {
+            rt.flush_for_observers();
+            if rt.pending_layout() {
+                return ran;
+            }
         }
+        let check_resize = rt.view.observers.dirty || layout_pending;
         rt.view.observers.dirty = false;
+        rt.view.observers.scroll_dirty = false;
         let mut pass = ResizePass {
             after,
             ..Default::default()
         };
-        ran |= broadcast(rt, false, &mut pass);
-        if let Some(depth) = pass.shallowest {
-            after = depth;
-            if !rt.pending_layout() && !rt.view.observers.dirty {
-                return broadcast(rt, true, &mut pass) || ran;
+        if check_resize {
+            ran |= broadcast(rt, false, &mut pass);
+            if let Some(depth) = pass.shallowest {
+                after = depth;
+                if !rt.pending_layout() && !rt.view.observers.dirty {
+                    return broadcast(rt, true, &mut pass) || ran;
+                }
+                if start.elapsed().as_millis() > 80 {
+                    break;
+                }
+                continue;
             }
-            if start.elapsed().as_millis() > 80 {
-                break;
-            }
-            continue;
-        }
-        if pass.skipped {
-            rt.view.observers.dirty = true;
-            let message = "ResizeObserver loop completed with undelivered notifications.";
-            rt.step_budget = rt.task_budget();
-            let ev = crate::events::create_as(rt, "ErrorEvent", "error", true);
-            rt.set_prop_raw(ev, "message", JsVal::str(message));
-            rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
-            if !crate::events::dispatch_dom(rt, None, ev) {
-                rt.console.push(ConsoleEntry {
-                    level: LogLevel::Error,
-                    text: message.into(),
-                });
-            }
-            rt.drain_microtasks();
-            ran = true;
-            if rt.pending_layout() {
-                return ran;
+            if pass.skipped {
+                rt.view.observers.dirty = true;
+                let message = "ResizeObserver loop completed with undelivered notifications.";
+                rt.step_budget = rt.task_budget();
+                let ev = crate::events::create_as(rt, "ErrorEvent", "error", true);
+                rt.set_prop_raw(ev, "message", JsVal::str(message));
+                rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
+                if !crate::events::dispatch_dom(rt, None, ev) {
+                    rt.console.push(ConsoleEntry {
+                        level: LogLevel::Error,
+                        text: message.into(),
+                    });
+                }
+                rt.drain_microtasks();
+                ran = true;
+                if rt.pending_layout() {
+                    return ran;
+                }
             }
         }
         return broadcast(rt, true, &mut pass) || ran;
@@ -589,5 +624,100 @@ pub(crate) fn install(rt: &mut JsRuntime) {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    fn publish_layout(rt: &mut JsRuntime) {
+        let vp = ferrum_css::MediaViewport {
+            width: rt.viewport_size.0,
+            height: rt.viewport_size.1,
+            dark_mode: false,
+            reduced_motion: false,
+        };
+        let styles = Rc::new(ferrum_css::compute_styles(
+            &rt.doc,
+            &[],
+            vp,
+            &ferrum_css::InteractionState::default(),
+        ));
+        let images = HashMap::new();
+        let tree = Rc::new(ferrum_layout::build_layout_tree(ferrum_layout::LayoutContext {
+            doc: &rt.doc,
+            styles: &styles,
+            fonts: &mut rt.fonts,
+            images: &images,
+            viewport_w: vp.width,
+            viewport_h: vp.height,
+        }));
+        rt.view
+            .capture(&rt.doc, &mut rt.node_bounds, &tree, styles, &mut rt.fonts);
+        rt.view.layout = Some(tree);
+        rt.after_layout();
+    }
+
+    #[test]
+    fn io_fires_on_scroll_and_ro_skips_pure_scroll_but_fires_on_resize() {
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <div id="ro_box" style="width:120px;height:60px"></div>
+            <div style="height:600px"></div>
+            <div id="io_box" style="width:100px;height:80px"></div>
+        </body></html>"#;
+        let doc = ferrum_html::parse_html(html);
+        let mut rt = JsRuntime::new(
+            doc,
+            ferrum_net::Url::parse("https://example.test/").unwrap(),
+            ferrum_net::HttpClient::new(),
+        );
+        rt.viewport_size = (400.0, 300.0);
+        publish_layout(&mut rt);
+
+        rt.eval_script(
+            r#"
+            window.__io = [];
+            window.__ro = [];
+            new IntersectionObserver(entries => {
+                for (const e of entries) window.__io.push(e.isIntersecting);
+            }).observe(document.getElementById('io_box'));
+            new ResizeObserver(entries => {
+                for (const e of entries) window.__ro.push(Math.round(e.contentRect.height));
+            }).observe(document.getElementById('ro_box'));
+            "#,
+        )
+        .unwrap();
+
+        let eval_str = |rt: &mut JsRuntime, src: &str| -> String {
+            let v = rt.eval_script(src).unwrap();
+            rt.val_to_string(&v)
+        };
+
+        // Initial delivery: IO sees offscreen (false), RO sees initial height (60).
+        assert!(tick(&mut rt));
+        assert_eq!(eval_str(&mut rt, "window.__io.join(',')"), "false");
+        assert_eq!(eval_str(&mut rt, "window.__ro.join(',')"), "60");
+        assert!(!rt.view.observers.dirty);
+        assert!(!rt.view.observers.scroll_dirty);
+
+        // Pure scroll notification: sets scroll_dirty only (not dirty), IO fires, RO does not.
+        rt.scroll_pos = (0.0, 500.0);
+        rt.view_changed();
+        assert!(!rt.view.observers.dirty);
+        assert!(rt.view.observers.scroll_dirty);
+        assert!(tick(&mut rt));
+        assert_eq!(eval_str(&mut rt, "window.__io.join(',')"), "false,true");
+        assert_eq!(eval_str(&mut rt, "window.__ro.join(',')"), "60");
+
+        // Real resize: update element style & republish layout -> RO fires with new height.
+        rt.eval_script("document.getElementById('ro_box').style.height = '140px';")
+            .unwrap();
+        publish_layout(&mut rt);
+        assert!(rt.view.observers.dirty);
+        assert!(tick(&mut rt));
+        assert_eq!(eval_str(&mut rt, "window.__ro.join(',')"), "60,140");
     }
 }
