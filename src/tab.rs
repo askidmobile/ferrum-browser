@@ -2921,6 +2921,12 @@ impl Tab {
                 break;
             }
             if Self::paint_style_differs(old_st, new_st) {
+                if old_st.motion.is_some() || new_st.motion.is_some() {
+                    // Paint property changed on a motion-bearing node; run full
+                    // pass so `sample_animations` / `css::sync` creates transitions.
+                    need_full = true;
+                    break;
+                }
                 if old_st.color != new_st.color
                     || old_st.fill != new_st.fill
                     || old_st.stroke != new_st.stroke
@@ -6716,6 +6722,45 @@ mod scroll_blit_tests {
         ref_tab.bump_paint_epoch();
         ref_tab.paint(&mut ref_p, &mut fonts, vp, false);
         assert_eq!(fast_p.pixels, ref_p.pixels, "localized hover repaint must pixel-match full paint");
+    }
+
+    #[test]
+    fn hover_on_transition_link_synchronizes_css_transition_while_unrelated_hover_stays_fast() {
+        let html = r#"<!doctype html><html><head><style>
+            a { display: inline-block; color: rgb(0, 0, 255); }
+            #t { transition: color 1s linear; }
+            #t:hover { color: rgb(255, 0, 0); }
+            #plain:hover { color: rgb(0, 128, 0); }
+        </style></head><body><a id="t">T</a><a id="plain">P</a></body></html>"#;
+        let mut storage = BrowserStorage::in_memory();
+        let http = HttpClient::new();
+        let url = Url::parse("https://example.test/transition-hover").unwrap();
+        let mut fonts = FontSystem::new();
+        let mut tab = Tab::empty(12, url.clone(), http, &storage, 320.0, 120.0);
+        tab.install_html_document(url, html.to_string(), None, None, &mut storage);
+        tab.ensure_layout(&mut fonts);
+        let t = tab.doc().unwrap().get_element_by_id("t").unwrap();
+        let plain = tab.doc().unwrap().get_element_by_id("plain").unwrap();
+
+        // 1. Hovering `#plain` does NOT touch `#t` -> stays on localized fast path (`needs_style_and_layout == false`).
+        tab.interaction.hovered.insert(plain);
+        tab.hover_changed_nodes.push(plain);
+        tab.hover_style_dirty = true;
+        tab.apply_hover_styles();
+        assert!(!tab.needs_style_and_layout, "unrelated hover must not trigger full layout");
+
+        // 2. Hovering `#t` (which has `transition: color 1s linear` and changes color)
+        //    must fall back to full sync so `sample_animations` registers the transition.
+        tab.interaction.hovered.clear();
+        tab.interaction.hovered.insert(t);
+        tab.hover_changed_nodes.extend([plain, t]);
+        tab.hover_style_dirty = true;
+        tab.apply_hover_styles();
+        assert!(tab.needs_style_and_layout, "changed paint property on transition node must sync animations");
+        tab.ensure_layout(&mut fonts);
+        let js = tab.js.as_mut().unwrap();
+        let count = js.eval_script("document.getAnimations().length").unwrap();
+        assert_eq!(js.val_to_string(&count), "1", "CSS transition must be registered on hover");
     }
     #[test]
     fn scroll_blit_with_filtered_fixed_header_matches_full_paint() {

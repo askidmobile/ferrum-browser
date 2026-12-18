@@ -594,7 +594,7 @@ impl StyleCache {
                                 .nodes
                                 .entries
                                 .get(&node)
-                                .is_some_and(|e| !e.has_svg_descendant)
+                                .is_some_and(|e| e.svg_descendants == Some(false))
                         {
                             continue;
                         }
@@ -782,7 +782,7 @@ struct Entry {
     relations: u128,
     order_changed: bool,
     never_reuse: bool,
-    has_svg_descendant: bool,
+    svg_descendants: Option<bool>,
     invalid: bool,
     seen: bool,
     style: Option<ComputedStyle>,
@@ -801,7 +801,7 @@ impl Entry {
             relations: 0,
             order_changed: true,
             never_reuse: false,
-            has_svg_descendant: false,
+            svg_descendants: None,
             invalid: true,
             seen: false,
             style: None,
@@ -857,11 +857,11 @@ impl Elements {
             && self
                 .entries
                 .get(&id)
-                .is_some_and(|e| !e.has_svg_descendant)
+                .is_some_and(|e| e.svg_descendants == Some(false))
     }
     pub(super) fn set_has_svg(&mut self, id: NodeId, has_svg: bool) {
         if let Some(e) = self.entries.get_mut(&id) {
-            e.has_svg_descendant = has_svg;
+            e.svg_descendants = Some(has_svg);
         }
     }
     fn populate(
@@ -934,8 +934,12 @@ impl Elements {
             };
             let style = styles.get(&node).cloned();
             let is_hidden = style.as_ref().is_some_and(|s| s.display == Display::None);
-            let has_svg = is_hidden && has_styled_child(doc, node, styles);
-            let skip_children = relational.is_empty() && is_hidden && !has_svg;
+            let svg_descendants = if is_hidden {
+                Some(has_styled_child(doc, node, styles))
+            } else {
+                None
+            };
+            let skip_children = relational.is_empty() && svg_descendants == Some(false);
             let children = if skip_children {
                 Vec::new()
             } else {
@@ -952,7 +956,7 @@ impl Elements {
             entry.order_changed = false;
             entry.relations = relations;
             entry.never_reuse = shadow_affected;
-            entry.has_svg_descendant = has_svg;
+            entry.svg_descendants = svg_descendants;
             entry.invalid = shadow_affected || style.is_none();
             entry.style = if shadow_affected { None } else { style };
             visit.extend(children.iter().rev().copied());
@@ -1045,7 +1049,7 @@ impl Elements {
             }
             let skip_children = relational.is_empty()
                 && !changed
-                && !e.has_svg_descendant
+                && e.svg_descendants == Some(false)
                 && e.style.as_ref().is_some_and(|s| s.display == Display::None);
             let children = if skip_children {
                 Vec::new()
@@ -1659,5 +1663,33 @@ mod tests {
         check_delta(&mut cache, &mut styles, &interaction, &prev);
         assert!(!styles[&slotted].underline);
         assert_eq!(styles[&host].opacity, 1.0);
+    }
+
+    #[test]
+    fn visible_svg_wrapper_hidden_by_interaction_retains_svg_styles_in_cache() {
+        let doc = parse_html(
+            "<body><div id='wrap'><svg><defs><path id='p' d='M0 0'/></defs></svg></div></body>",
+        );
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let p = doc.get_element_by_id("p").unwrap();
+        let sheets = [Rc::new(parse_stylesheet(
+            "#wrap:hover { display: none; } #p { fill: rgb(12, 34, 56); }",
+        ))];
+        let vp = MediaViewport::default();
+        let mut cache = StyleCache::default();
+        let mut interaction = InteractionState::default();
+
+        // Initial cascade: `#wrap` is visible, so its SVG absence has NOT been scanned.
+        let initial = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(initial[&wrap].display, Display::Block);
+        assert_eq!(initial[&p].fill.rgba(initial[&p].color), Some([12, 34, 56, 255]));
+
+        // Interaction-only hide (unchanged DOM): `#p` MUST remain styled just like a fresh cascade.
+        interaction.hovered.insert(wrap);
+        let cached = cache.compute(&doc, &sheets, vp, &interaction);
+        let fresh = compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &interaction);
+        assert_eq!(cached[&wrap].display, Display::None);
+        assert_eq!(cached.len(), fresh.len());
+        assert_eq!(cached[&p].fill.rgba(cached[&p].color), Some([12, 34, 56, 255]));
     }
 }
