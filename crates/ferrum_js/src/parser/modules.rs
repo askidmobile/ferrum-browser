@@ -71,7 +71,7 @@ impl Module {
                 }
             }
             JsStmt::FuncDecl(f) => names.extend(f.name.clone()),
-            JsStmt::ClassDecl { name, .. } => names.push(name.clone()),
+            JsStmt::ClassDecl(c) => names.push(c.name.clone()),
             _ => {}
         }
         for name in names {
@@ -110,41 +110,46 @@ fn bindings(p: &BindingPattern, names: &mut Vec<String>) {
     }
 }
 
-impl Parser {
-    fn module_keyword(&mut self, name: &str) -> bool {
-        self.plain_keyword(name) && self.eat_kw(name)
+impl Parser<'_> {
+    fn module_keyword(&mut self, kw: Keyword) -> bool {
+        self.plain_keyword(kw) && self.eat_kw(kw)
     }
     fn module_name(&mut self) -> Result<String, String> {
-        if matches!(self.peek(), JsTok::Str(_)) {
+        if self.stream.current().is_str() {
             self.check_legacy_string()?;
         }
-        match self.bump() {
-            JsTok::Ident(n) => Ok(n),
-            JsTok::Str(n) if n.raw_units().is_none() => Ok(n.to_string()),
-            _ => Err("Expected a module binding".into()),
+        let tok = self.bump();
+        if let Some(res) = tok.clone().into_ident_string(self.source) {
+            return res;
         }
+        if let Some(s) = tok.into_js_string(self.source)
+            && s.raw_units().is_none()
+        {
+            return Ok(s.to_string());
+        }
+        Err("Expected a module binding".into())
     }
     fn from(&mut self, m: &mut Module, from: bool) -> Result<usize, String> {
         self.phase_from(m, from, Phase::Evaluation)
     }
     fn phase_from(&mut self, m: &mut Module, from: bool, phase: Phase) -> Result<usize, String> {
-        if from && !self.module_keyword("from") {
+        if from && !self.module_keyword(Keyword::From) {
             return Err("Expected 'from'".into());
         }
         self.check_legacy_string()?;
-        let JsTok::Str(path) = self.bump() else {
+        let Some(path) = self.bump().into_js_string(self.source) else {
             return Err("Expected a module specifier".into());
         };
         let mut kind = ModuleType::JavaScript;
-        if self.plain_keyword("with") {
+        if self.plain_keyword(Keyword::With) {
             self.bump();
-            self.expect(&JsTok::LBrace)?;
+            self.expect(&LexTok::LBrace)?;
             let mut names = HashSet::new();
-            while self.peek() != &JsTok::RBrace {
+            while self.peek() != &LexTok::RBrace {
                 let name = self.module_name()?;
-                self.expect(&JsTok::Colon)?;
+                self.expect(&LexTok::Colon)?;
                 self.check_legacy_string()?;
-                let JsTok::Str(value) = self.bump() else {
+                let Some(value) = self.bump().into_js_string(self.source) else {
                     return Err("Expected a string import attribute".into());
                 };
                 if !names.insert(name.clone()) {
@@ -155,22 +160,22 @@ impl Parser {
                 } else {
                     kind = ModuleType::from_attribute(&value);
                 }
-                if !self.eat(&JsTok::Comma) {
+                if !self.eat(&LexTok::Comma) {
                     break;
                 }
             }
-            self.expect(&JsTok::RBrace)?;
+            self.expect(&LexTok::RBrace)?;
         }
         self.consume_semicolon_asi()?;
         Ok(m.request(path.to_string(), kind, phase))
     }
     fn specifiers(&mut self, import: bool) -> Result<Vec<(String, String, bool)>, String> {
-        self.expect(&JsTok::LBrace)?;
+        self.expect(&LexTok::LBrace)?;
         let mut pairs = Vec::new();
-        while self.peek() != &JsTok::RBrace {
-            let string_name = matches!(self.peek(), JsTok::Str(_));
+        while self.peek() != &LexTok::RBrace {
+            let string_name = self.stream.current().is_str();
             let name = self.module_name()?;
-            let alias = if self.module_keyword("as") {
+            let alias = if self.module_keyword(Keyword::As) {
                 if import {
                     self.expect_ident()?
                 } else {
@@ -182,24 +187,24 @@ impl Parser {
                 }
                 name.clone()
             };
-            pairs.push((name, alias, string_name));
-            if !self.eat(&JsTok::Comma) {
+            self.push_ast(&mut pairs, (name, alias, string_name))?;
+            if !self.eat(&LexTok::Comma) {
                 break;
             }
         }
-        self.expect(&JsTok::RBrace)?;
+        self.expect(&LexTok::RBrace)?;
         Ok(pairs)
     }
     fn import_decl(&mut self, m: &mut Module) -> Result<(), String> {
         self.bump();
-        if matches!(self.peek(), JsTok::Str(_)) {
+        if self.stream.current().is_str() {
             self.from(m, false)?;
             return Ok(());
         }
         // "source" and "defer" remain valid ordinary default bindings.
-        let phase = if self.plain_keyword("source")
-            && matches!(self.peek_at(1), JsTok::Ident(_))
-            && self.is_kw_at(2, "from")
+        let phase = if self.plain_keyword(Keyword::Source)
+            && self.stream.get_at(1).is_ident_like()
+            && self.is_kw_at(2, Keyword::From)
         {
             self.bump();
             let local = self.expect_ident()?;
@@ -210,22 +215,22 @@ impl Parser {
                 name: None,
             });
             return Ok(());
-        } else if self.plain_keyword("defer") && self.peek_at(1) == &JsTok::Star {
+        } else if self.plain_keyword(Keyword::Defer) && self.peek_at(1) == &LexTok::Star {
             self.bump();
             Phase::Defer
         } else {
             Phase::Evaluation
         };
         let mut names = Vec::new();
-        let more = if matches!(self.peek(), JsTok::Ident(_)) {
+        let more = if self.stream.current().is_ident_like() {
             names.push((Some("default".to_string()), self.expect_ident()?));
-            self.eat(&JsTok::Comma)
+            self.eat(&LexTok::Comma)
         } else {
             true
         };
         if more {
-            if self.eat(&JsTok::Star) {
-                if !self.module_keyword("as") {
+            if self.eat(&LexTok::Star) {
+                if !self.module_keyword(Keyword::As) {
                     return Err("Expected a namespace alias".into());
                 }
                 names.push((None, self.expect_ident()?));
@@ -242,11 +247,11 @@ impl Parser {
         Ok(())
     }
     fn export_decl(&mut self, m: &mut Module) -> Result<(), String> {
-        if self.module_keyword("default") {
-            let asynchronous = self.plain_keyword("async")
-                && self.is_kw_at(1, "function")
-                && !self.tokens[self.pos + 1].had_newline_before;
-            let local = if self.plain_keyword("function") || asynchronous {
+        if self.module_keyword(Keyword::Default) {
+            let asynchronous = self.plain_keyword(Keyword::Async)
+                && self.is_kw_at(1, Keyword::Function)
+                && !self.had_newline_at(1);
+            let local = if self.plain_keyword(Keyword::Function) || asynchronous {
                 if asynchronous {
                     self.bump();
                 }
@@ -254,14 +259,15 @@ impl Parser {
                 let name = f.name.get_or_insert_with(|| "*default*".to_owned()).clone();
                 m.declare(JsStmt::FuncDecl(Arc::new(f)), false);
                 name
-            } else if self.plain_keyword("class") {
+            } else if self.plain_keyword(Keyword::Class) {
                 let (name, expr) = self.parse_class(false)?;
                 if let Some(name) = name {
+                    self.charge_ast(std::mem::size_of::<ClassDeclStmt>())?;
                     m.declare(
-                        JsStmt::ClassDecl {
+                        JsStmt::ClassDecl(Box::new(ClassDeclStmt {
                             name: name.clone(),
                             expr,
-                        },
+                        })),
                         false,
                     );
                     name
@@ -294,8 +300,8 @@ impl Parser {
                 from: None,
                 local: Some(local),
             });
-        } else if self.eat(&JsTok::Star) {
-            let alias = if self.module_keyword("as") {
+        } else if self.eat(&LexTok::Star) {
+            let alias = if self.module_keyword(Keyword::As) {
                 Some(self.module_name()?)
             } else {
                 None
@@ -310,9 +316,9 @@ impl Parser {
             } else {
                 m.stars.push(from);
             }
-        } else if self.peek() == &JsTok::LBrace {
+        } else if self.peek() == &LexTok::LBrace {
             let names = self.specifiers(false)?;
-            let from = if self.is_kw("from") {
+            let from = if self.is_kw(Keyword::From) {
                 Some(self.from(m, true)?)
             } else {
                 self.consume_semicolon_asi()?;
@@ -335,7 +341,7 @@ impl Parser {
             }
             if !matches!(
                 declaration,
-                JsStmt::VarDecl { .. } | JsStmt::FuncDecl(_) | JsStmt::ClassDecl { .. }
+                JsStmt::VarDecl { .. } | JsStmt::FuncDecl(_) | JsStmt::ClassDecl(_)
             ) {
                 return Err("Expected export declaration".into());
             }
@@ -345,12 +351,12 @@ impl Parser {
     }
     fn module(&mut self) -> Result<Module, String> {
         let mut m = Module::default();
-        while self.peek() != &JsTok::Eof {
-            if self.plain_keyword("import")
-                && !matches!(self.peek_at(1), JsTok::Dot | JsTok::LParen)
+        while self.peek() != &LexTok::Eof {
+            if self.plain_keyword(Keyword::Import)
+                && !matches!(self.peek_at(1), LexTok::Dot | LexTok::LParen)
             {
                 self.import_decl(&mut m)?;
-            } else if self.module_keyword("export") {
+            } else if self.module_keyword(Keyword::Export) {
                 self.export_decl(&mut m)?;
             } else {
                 let stmt = self.parse_stmt(None)?;
@@ -383,9 +389,9 @@ impl Parser {
 }
 pub(crate) fn parse(source: &str) -> Result<Module, String> {
     let mut parser = Parser {
-        source: Arc::from(source),
-        tokens: crate::lexer::tokenize_module(source)?,
-        pos: 0,
+        source_arc: None,
+        source,
+        stream: TokenStream::new(source, true, false)?,
         depth: 0,
         module_goal: true,
         in_async: true,
@@ -397,15 +403,13 @@ pub(crate) fn parse(source: &str) -> Result<Module, String> {
         private_refs: Vec::new(),
         allow_return: false,
         strict: true,
-        speculative: 0,
-        nodes: 0,
+        ast_bytes: 0,
+        max_ast_bytes: MAX_AST_BYTES,
         no_in: false,
     };
-    parser
-        .module()
-        .and_then(|m| {
-            parser.finish_cover()?;
-            Ok(m)
-        })
-        .map_err(|e| parser.annotate(source, e))
+    let result = parser.module().and_then(|m| {
+        parser.finish_cover()?;
+        Ok(m)
+    });
+    parser.finish_stream(result)
 }

@@ -19,32 +19,43 @@ pub(crate) struct EvalContext {
     pub private: Vec<String>,
 }
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn member_name(&mut self, object: &JsExpr) -> Result<String, String> {
-        match self.bump() {
-            JsTok::Private(name) if !matches!(object, JsExpr::Super) => {
-                self.private_refs.push(name.clone());
-                Ok(name)
+        let tok = self.bump();
+        if tok.is_private() {
+            if matches!(object, JsExpr::Super) {
+                return Err("SyntaxError: expected a property identifier".into());
             }
-            JsTok::Ident(name) => Ok(name),
-            _ => Err("SyntaxError: expected a property identifier".into()),
+            let name = tok.into_private_string(self.source).unwrap()?;
+            self.charge_ast(name.len() + 24)?;
+            self.private_refs.push(name.clone());
+            Ok(name)
+        } else if let Some(res) = tok.into_ident_string(self.source) {
+            let name = res?;
+            self.charge_ast(name.len() + 24)?;
+            Ok(name)
+        } else {
+            Err("SyntaxError: expected a property identifier".into())
         }
     }
 
     pub(super) fn private_in(&mut self, min_prec: u8) -> Result<JsExpr, String> {
         // The RHS of PrivateIdentifier in ShiftExpression binds more
         // tightly than a second relational operator.
-        let JsTok::Private(name) = self.bump() else {
+        let tok = self.bump();
+        let Some(res) = tok.into_private_string(self.source) else {
             unreachable!()
         };
-        if self.no_in || min_prec > 8 || !self.eat_kw("in") {
+        let name = res?;
+        self.charge_ast(name.len() + 24)?;
+        if self.no_in || min_prec > 8 || !self.eat_kw(Keyword::In) {
             return Err("SyntaxError: private name outside a member or 'in' expression".into());
         }
         self.private_refs.push(name.clone());
-        Ok(JsExpr::PrivateIn(
+        Ok(JsExpr::PrivateIn(Box::new((
             name,
-            Box::new(self.parse_binary_expr(9)?),
-        ))
+            self.parse_binary_expr(9)?,
+        ))))
     }
 
     pub(super) fn parse_class(
@@ -57,31 +68,26 @@ impl Parser {
         class
     }
 
-    pub(super) fn plain_keyword(&self, name: &str) -> bool {
-        self.is_kw(name)
-            && self
-                .tokens
-                .get(self.pos)
-                .is_some_and(|t| &self.source[t.start as usize..t.end as usize] == name)
+    pub(super) fn plain_keyword(&self, kw: Keyword) -> bool {
+        self.is_kw(kw)
     }
 
-    fn modifier(&self, name: &str) -> bool {
-        self.plain_keyword(name)
-            && !(matches!(name, "get" | "set") && self.peek_at(1) == &JsTok::Star)
+    fn modifier(&self, kw: Keyword) -> bool {
+        self.plain_keyword(kw)
+            && !(matches!(kw, Keyword::Get | Keyword::Set) && self.peek_at(1) == &LexTok::Star)
             && !matches!(
                 self.peek_at(1),
-                JsTok::LParen | JsTok::Eq | JsTok::Semi | JsTok::RBrace
+                LexTok::LParen | LexTok::Eq | LexTok::Semi | LexTok::RBrace
             )
     }
     fn class_key(&mut self) -> Result<ClassKey, String> {
-        if self.eat(&JsTok::LBracket) {
+        if self.eat(&LexTok::LBracket) {
             let expr = self.with_in(true, Self::parse_assign_expr)?;
-            self.expect(&JsTok::RBracket)?;
+            self.expect(&LexTok::RBracket)?;
             Ok(ClassKey::Computed(expr))
-        } else if matches!(self.peek(), JsTok::Private(_)) {
-            let JsTok::Private(k) = self.bump() else {
-                unreachable!()
-            };
+        } else if self.stream.current().is_private() {
+            let k = self.bump().into_private_string(self.source).unwrap()?;
+            self.charge_ast(k.len() + 24)?;
             if k == "#constructor" {
                 return Err("SyntaxError: invalid private name".into());
             }
@@ -131,9 +137,9 @@ impl Parser {
         &mut self,
         require_name: bool,
     ) -> Result<(Option<String>, JsExpr), String> {
-        let class_start = self.pos;
+        let class_start = self.current_start();
         self.bump();
-        let name = if !self.is_kw("extends") && matches!(self.peek(), JsTok::Ident(_)) {
+        let name = if !self.is_kw(Keyword::Extends) && self.stream.current().is_ident_like() {
             let name = self.expect_ident()?;
             if Self::reserved_word(&name)
                 || matches!(
@@ -159,52 +165,52 @@ impl Parser {
         } else {
             None
         };
-        let super_class = if self.eat_kw("extends") {
+        let super_class = if self.eat_kw(Keyword::Extends) {
             Some(Box::new(self.parse_left_hand_side_expr()?))
         } else {
             None
         };
-        self.expect(&JsTok::LBrace)?;
+        self.expect(&LexTok::LBrace)?;
         let first_use = self.private_refs.len();
         let mut private = HashMap::<String, (bool, u8)>::new();
         let mut constructor = None;
         let mut elements = Vec::new();
-        while !self.eat(&JsTok::RBrace) {
-            if self.eat(&JsTok::Semi) {
+        while !self.eat(&LexTok::RBrace) {
+            if self.eat(&LexTok::Semi) {
                 continue;
             }
-            let is_static = self.modifier("static");
+            let is_static = self.modifier(Keyword::Static);
             if is_static {
                 self.bump();
-                if self.peek() == &JsTok::LBrace {
+                if self.peek() == &LexTok::LBrace {
                     let body = self.initializer(true, Self::parse_block)?;
                     self.validate_scope(&body, &[], false)?;
-                    elements.push(ClassElement::StaticBlock(body));
+                    self.push_ast(&mut elements, ClassElement::StaticBlock(body))?;
                     continue;
                 }
             }
-            let start = self.pos;
-            let auto = self.modifier("accessor") && !self.tokens[self.pos + 1].had_newline_before;
+            let start = self.current_start();
+            let auto = self.modifier(Keyword::Accessor) && !self.had_newline_at(1);
             if auto {
                 self.bump();
             }
             let is_async =
-                !auto && self.modifier("async") && !self.tokens[self.pos + 1].had_newline_before;
+                !auto && self.modifier(Keyword::Async) && !self.had_newline_at(1);
             if is_async {
                 self.bump();
             }
-            let kind = if !auto && !is_async && self.modifier("get") {
+            let kind = if !auto && !is_async && self.modifier(Keyword::Get) {
                 self.bump();
                 MethodKind::Getter
-            } else if !auto && !is_async && self.modifier("set") {
+            } else if !auto && !is_async && self.modifier(Keyword::Set) {
                 self.bump();
                 MethodKind::Setter
             } else {
                 MethodKind::Method
             };
-            let is_generator = kind == MethodKind::Method && self.eat(&JsTok::Star);
+            let is_generator = kind == MethodKind::Method && self.eat(&LexTok::Star);
             let key = self.class_key()?;
-            let method = self.peek() == &JsTok::LParen;
+            let method = self.peek() == &LexTok::LParen;
             if method && auto {
                 return Err("SyntaxError: invalid auto-accessor".into());
             }
@@ -240,18 +246,21 @@ impl Parser {
                 if is_generator || is_async || kind != MethodKind::Method {
                     return Err("SyntaxError: expected a method".into());
                 }
-                let init = if self.eat(&JsTok::Eq) {
+                let init = if self.eat(&LexTok::Eq) {
                     Some(self.initializer(false, Self::parse_assign_expr)?)
                 } else {
                     None
                 };
                 self.consume_semicolon_asi()?;
-                elements.push(ClassElement::Field {
-                    auto,
-                    key,
-                    init,
-                    is_static,
-                });
+                self.push_ast(
+                    &mut elements,
+                    ClassElement::Field {
+                        auto,
+                        key,
+                        init,
+                        is_static,
+                    },
+                )?;
                 continue;
             }
             let old = self.home;
@@ -271,6 +280,7 @@ impl Parser {
             let has_declarations = FunctionAst::compute_has_declarations(&body);
             let simple_params = FunctionAst::compute_simple_params(&params);
             let fast_num = crate::fastnum::compile(&params, &body);
+            self.charge_ast(std::mem::size_of::<FunctionAst>())?;
             let func = Arc::new(FunctionAst {
                 implicit: false,
                 constructor: ctor.then_some(if super_class.is_some() {
@@ -295,12 +305,15 @@ impl Parser {
             if ctor {
                 constructor = Some(func);
             } else {
-                elements.push(ClassElement::Method {
-                    key,
-                    func,
-                    is_static,
-                    kind,
-                });
+                self.push_ast(
+                    &mut elements,
+                    ClassElement::Method {
+                        key,
+                        func,
+                        is_static,
+                        kind,
+                    },
+                )?;
             }
         }
         let used = self.private_refs.split_off(first_use);

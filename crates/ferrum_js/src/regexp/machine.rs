@@ -53,6 +53,40 @@ enum Op {
     },
 }
 impl Program {
+    pub(super) const fn min_op_bytes() -> usize {
+        4 * std::mem::size_of::<Op>() + 32
+    }
+
+    pub(super) fn estimated_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut stack = vec![self];
+        while let Some(prog) = stack.pop() {
+            total = total.saturating_add(
+                prog.ops
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Op>())
+                    .saturating_add(32),
+            );
+            for op in &prog.ops {
+                match op {
+                    Op::Assertion { inner, .. } => stack.push(inner),
+                    Op::Words(words, _) => {
+                        total = total.saturating_add(
+                            words.capacity().saturating_mul(std::mem::size_of::<Vec<char>>()),
+                        );
+                        for w in words {
+                            total = total.saturating_add(
+                                w.capacity().saturating_mul(std::mem::size_of::<char>()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        total
+    }
+
     pub(super) fn new(
         root: &Node,
         captures: usize,
