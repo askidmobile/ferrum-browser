@@ -1914,16 +1914,19 @@ impl JsRuntime {
         }
     }
 
-    fn report_window_error(&mut self, message: &str, error: Option<JsVal>) {
+    /// Fires the cancelable `ErrorEvent` of HTML "report an exception" at the
+    /// global object. Returns `true` when a listener canceled it (handled).
+    /// While already in error reporting mode the event is not dispatched.
+    fn report_window_error(&mut self, message: &str, error: Option<JsVal>) -> bool {
         if self.reporting_error {
-            return;
+            return false;
         }
         let has_onerror = self.heap[self.global_obj.0]
             .props
             .get("onerror")
             .is_some_and(|s| s.accessor || !s.value.is_nullish());
         if self.win_listeners.get("error").is_none_or(Vec::is_empty) && !has_onerror {
-            return;
+            return false;
         }
         self.reporting_error = true;
         let saved_budget = self.step_budget;
@@ -1941,9 +1944,31 @@ impl JsRuntime {
         self.set_prop_raw(ev, "colno", JsVal::Number(0.0));
         self.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
         self.set_prop_raw(ev, "error", error.unwrap_or(JsVal::Null));
-        crate::events::dispatch_dom(self, None, ev);
+        let canceled = crate::events::dispatch_dom(self, None, ev);
         self.step_budget = saved_budget;
         self.reporting_error = false;
+        canceled
+    }
+
+    /// WHATWG HTML "report an exception" for `self.reportError(e)`: fires a
+    /// cancelable `ErrorEvent` at the global and, unless a listener canceled
+    /// it, reports the error to the console. In a dedicated worker an
+    /// unhandled error is then fired at the owning `Worker` object.
+    pub(crate) fn report_exception(&mut self, error: JsVal) {
+        if crate::interrupt::requested() {
+            return;
+        }
+        let msg = self.format_console_val(&error, 0);
+        let text = format!("Uncaught {msg}");
+        if self.report_window_error(&text, Some(error)) {
+            return;
+        }
+        if !crate::workers::propagate_error(self, &text) {
+            self.console.push(ConsoleEntry {
+                level: LogLevel::Error,
+                text,
+            });
+        }
     }
 
     fn log_script_compile_error(&mut self, e: &str) {

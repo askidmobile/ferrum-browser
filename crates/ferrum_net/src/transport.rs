@@ -432,6 +432,7 @@ impl HttpClient {
                     Some(crate::ResourceKind::Script) => "script",
                     Some(crate::ResourceKind::Worker) => "worker",
                     Some(crate::ResourceKind::Media) => "video",
+                    Some(crate::ResourceKind::Font) => "font",
                     _ => "empty",
                 }
             };

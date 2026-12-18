@@ -255,7 +255,7 @@ fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
             rt.set_prop_raw(ev, "colno", JsVal::Number(0.0));
             rt.set_prop_raw(ev, "error", JsVal::Null);
             rt.set_prop_raw(ev, "cancelable", JsVal::Bool(true));
-            if events::dispatch(rt, id, ev) {
+            if !events::dispatch(rt, id, ev) {
                 rt.console.push(ConsoleEntry {
                     level: LogLevel::Error,
                     text: format!("Worker: {message}"),
@@ -264,6 +264,22 @@ fn deliver(rt: &mut JsRuntime, id: ObjId, task: Task) {
             rt.drain_microtasks();
         }
         Task::Log(entry) => rt.console.push(entry),
+    }
+}
+/// Dedicated-worker half of HTML "report an exception": an error the
+/// `WorkerGlobalScope` did not handle is fired at the owning `Worker`
+/// (with a null `error`, since values never cross realms). Returns `true`
+/// in a dedicated worker (where the parent decides whether to log if
+/// uncanceled) and `false` in a window realm.
+pub(crate) fn propagate_error(rt: &JsRuntime, message: &str) -> bool {
+    if let Some(scope) = &rt.workers.scope {
+        scope.outgoing.send(Task::Error(
+            message.to_owned(),
+            rt.document_base_url.to_string(),
+        ));
+        true
+    } else {
+        false
     }
 }
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
