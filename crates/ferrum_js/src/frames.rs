@@ -30,6 +30,7 @@ pub struct FrameState {
     pub outbox: VecDeque<Message>,
     pub opaque: bool,
     pub forms_disabled: bool,
+    pub host_managed: bool,
     pub waiting: usize,
     pub written_docs: HashMap<NodeId, (u64, String)>,
     pub write_seq: u64,
@@ -37,6 +38,12 @@ pub struct FrameState {
     functions: live::Functions,
     embedding: Option<(NodeId, NodeId)>,
     parent: Weak<RefCell<JsRuntime>>,
+}
+
+impl FrameState {
+    pub(crate) fn has_mirror(&self, sub: NodeId) -> bool {
+        self.mirrors.contains_key(&sub)
+    }
 }
 
 enum Data {
@@ -141,15 +148,14 @@ fn origin(rt: &JsRuntime) -> String {
         rt.base_url.origin()
     }
 }
+pub(crate) fn origin_string(rt: &JsRuntime) -> String {
+    origin(rt)
+}
 fn post(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
-    let to = match this {
-        JsVal::Object(o) if o != rt.global_obj => rt
-            .frames
-            .proxies
-            .iter()
-            .find_map(|(&target, &id)| (id == o).then_some(target))
-            .ok_or_else(|| rt.throw_str("TypeError: invalid window receiver"))?,
-        _ => Endpoint::Local,
+    let target_realm = match this {
+        JsVal::Object(o) => rt.realms.realm_for_global(o),
+        JsVal::Undefined | JsVal::Null => Some(rt.realms.current),
+        _ => None,
     };
     let sender = origin(rt);
     let target = match args.get(1) {
@@ -168,6 +174,42 @@ fn post(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal>
                 .map_err(|_| throw_dom_exception(rt, 12, "SyntaxError"))?
                 .origin(),
         ),
+    };
+    if let Some(to_realm) = target_realm
+        && (to_realm != 0 || rt.realms.caller != 0)
+    {
+        if !rt.realms.is_active(to_realm) {
+            return Ok(JsVal::Undefined);
+        }
+        let data = crate::structured::Snapshot::capture(
+            rt,
+            args.first().unwrap_or(&JsVal::Undefined),
+            512 * 1024,
+        )?;
+        let msg = crate::realms::InHeapMessage {
+            from_realm: rt.realms.caller,
+            to_realm,
+            data,
+            origin: sender,
+            destination,
+        };
+        if !rt.realms.enqueue_message(msg) {
+            return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
+        }
+        return Ok(JsVal::Undefined);
+    }
+    let to = if target_realm == Some(0) {
+        Endpoint::Local
+    } else {
+        match this {
+            JsVal::Object(o) => rt
+                .frames
+                .proxies
+                .iter()
+                .find_map(|(&target, &id)| (id == o).then_some(target))
+                .ok_or_else(|| rt.throw_str("TypeError: invalid window receiver"))?,
+            _ => Endpoint::Local,
+        }
     };
     if rt.frames.outbox.len() >= 128 {
         return Err(throw_dom_exception(rt, 22, "QuotaExceededError"));
@@ -258,7 +300,11 @@ fn frame_window_get(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
             rt.set_hidden(handler, "__post", JsVal::Object(id));
             return Ok(JsVal::Object(id));
         }
-        _ if rt.frames.restricted.contains(&frame) => return Ok(JsVal::Undefined),
+        _ if rt.frames.restricted.contains(&frame)
+            || crate::realms::is_restricted_iframe(rt, frame) =>
+        {
+            return Ok(JsVal::Undefined)
+        }
         "document" => {
             let sub = if let Some(&doc) = rt.iframe_docs.get(&frame) {
                 doc
@@ -322,7 +368,7 @@ fn frame_function_wrapper(rt: &mut JsRuntime, target: ObjId) -> ObjId {
 fn frame_window_set(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<JsVal, JsVal> {
     let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
     let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(false)) };
-    if rt.frames.restricted.contains(&frame) {
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
         return Ok(JsVal::Bool(false));
     }
     let Some(JsVal::Object(target)) = args.first() else {
@@ -344,7 +390,7 @@ fn frame_window_has(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> Result<J
     let key = args.get(1).map(|v| rt.val_to_string(v)).unwrap_or_default();
     let JsVal::Object(handler) = this else { return Ok(JsVal::Bool(false)) };
     let Some(frame) = current_frame(rt, handler) else { return Ok(JsVal::Bool(key == "closed")) };
-    if rt.frames.restricted.contains(&frame) {
+    if rt.frames.restricted.contains(&frame) || crate::realms::is_restricted_iframe(rt, frame) {
         return Ok(JsVal::Bool(matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage")));
     }
     if matches!(key.as_str(), "window" | "self" | "frames" | "top" | "parent" | "closed" | "postMessage" | "document" | "location") {
@@ -383,6 +429,7 @@ pub fn embedded(rt: &mut JsRuntime, depth: usize, opaque: bool, disable_forms: b
     rt.restrict_fullscreen(false);
     rt.frames.opaque = opaque;
     rt.frames.forms_disabled = disable_forms;
+    rt.realms.set_main_depth(depth.min(u8::MAX as usize) as u8);
     let parent = proxy(rt, Endpoint::Parent);
     let top = if depth == 1 {
         parent.clone()

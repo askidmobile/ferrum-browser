@@ -138,6 +138,10 @@ fn construct(rt: &mut JsRuntime, args: &[JsVal], file: bool) -> ResultVal {
     Ok(blob.into_value(rt))
 }
 fn slice(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
+    let receiver_realm = match &this {
+        JsVal::Object(o) => rt.heap[o.0].realm,
+        _ => rt.realms.current,
+    };
     let blob = read(rt, &this).ok_or_else(|| rt.throw_str("TypeError: Expected Blob"))?;
     let len = blob.range.len();
     let relative = |v: Option<&JsVal>, default: usize| {
@@ -160,13 +164,13 @@ fn slice(rt: &mut JsRuntime, this: JsVal, args: &[JsVal]) -> ResultVal {
         .filter(|v| !matches!(v, JsVal::Undefined))
         .map(|v| media_type(&rt.val_to_string(v)))
         .unwrap_or_default();
-    Ok(Blob {
+    let sliced = Blob {
         data: blob.data.clone(),
         range: (blob.range.start + begin)..(blob.range.start + end),
         file: None,
         mime,
-    }
-    .into_value(rt))
+    };
+    Ok(rt.with_realm(receiver_realm, |rt| sliced.into_value(rt)))
 }
 pub(crate) fn buffer(rt: &mut JsRuntime, bytes: Vec<u8>) -> JsVal {
     let proto = prototype(rt, "ArrayBuffer").unwrap_or(rt.object_proto);
@@ -193,12 +197,16 @@ pub(crate) fn promise(rt: &mut JsRuntime, result: ResultVal) -> ResultVal {
     Ok(JsVal::Object(rt.create_promise(state)))
 }
 fn convert(rt: &mut JsRuntime, this: JsVal, mode: &str) -> ResultVal {
+    let receiver_realm = match &this {
+        JsVal::Object(o) => rt.heap[o.0].realm,
+        _ => rt.realms.current,
+    };
     let blob = read(rt, &this).ok_or_else(|| rt.throw_str("TypeError: Expected Blob"))?;
-    let value = match mode {
+    let value = rt.with_realm(receiver_realm, |rt| match mode {
         "text" => JsVal::str(text(blob.bytes())),
         "bytes" => uint8(rt, blob.bytes().to_vec()),
         _ => buffer(rt, blob.bytes().to_vec()),
-    };
+    });
     promise(rt, Ok(value))
 }
 pub(crate) fn alloc_file_list(rt: &mut JsRuntime, count: usize) -> ObjId {

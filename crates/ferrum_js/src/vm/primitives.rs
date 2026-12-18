@@ -67,6 +67,27 @@ impl JsRuntime {
                         _ => break,
                     }
                 }
+                let target_realm = self.heap[id.0].realm;
+                if target_realm != self.realms.current {
+                    let mapped = if fallback == self.object_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.object_proto))
+                    } else if fallback == self.array_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.array_proto))
+                    } else if fallback == self.function_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.function_proto))
+                    } else if fallback == self.string_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.string_proto))
+                    } else if fallback == self.number_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.number_proto))
+                    } else if fallback == self.boolean_proto {
+                        Some(self.with_realm(target_realm, |rt| rt.boolean_proto))
+                    } else {
+                        None
+                    };
+                    if let Some(p) = mapped {
+                        return Ok(p);
+                    }
+                }
                 Ok(fallback)
             }
         }
@@ -104,6 +125,27 @@ impl JsRuntime {
         {
             return result;
         }
+        let ctor_realm = self.heap[ctor.0].realm;
+        let saved_realm = self.realms.current;
+        let saved_caller = self.realms.caller;
+        self.realms.caller = saved_realm;
+        if saved_realm != ctor_realm {
+            self.switch_realm(ctor_realm);
+        }
+        let outcome = self.construct_with_target_in_realm(ctor, args, target);
+        if self.realms.current != saved_realm {
+            self.switch_realm(saved_realm);
+        }
+        self.realms.caller = saved_caller;
+        outcome
+    }
+
+    fn construct_with_target_in_realm(
+        &mut self,
+        ctor: ObjId,
+        args: &[JsVal],
+        target: ObjId,
+    ) -> Result<JsVal, JsVal> {
         if matches!(&self.heap[ctor.0].kind,ObjectKind::Function(JsFunction::User{ast,..}) if ast.constructor==Some(ClassConstructor::Derived))
         {
             return self.invoke(ctor, JsVal::Undefined, args, Some(target));

@@ -704,6 +704,10 @@ pub struct JsObject {
     pub(crate) native_length: u8,
     pub(crate) alive: bool,
     pub(crate) dom_proto: bool,
+    /// ECMAScript Realm that allocated this object (0 is the main window).
+    /// Functions run in this realm; platform objects use it as their
+    /// relevant realm.
+    pub(crate) realm: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<PropSlot>() <= 40);
@@ -868,6 +872,7 @@ impl JsObject {
         self.native_length = 0;
         self.alive = false;
         self.dom_proto = false;
+        self.realm = 0;
         self.next_order = 0;
     }
 
@@ -898,6 +903,7 @@ impl JsObject {
         self.native_length = 0;
         self.alive = true;
         self.dom_proto = false;
+        self.realm = 0;
         self.next_order = if function { 2 } else { 0 };
     }
 
@@ -929,6 +935,7 @@ impl JsObject {
             native_length: 0,
             alive: true,
             dom_proto: false,
+            realm: 0,
         }
     }
 }

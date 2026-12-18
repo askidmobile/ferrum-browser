@@ -24,6 +24,9 @@ pub(super) struct Handles {
     caches: HashMap<ObjId, Cache>,
 }
 impl Handles {
+    pub(super) fn swap_realm_handles(&mut self, global: &mut Option<ObjId>) {
+        std::mem::swap(&mut self.global, global);
+    }
     pub(super) fn sweep(&mut self, live: &[bool], client: Option<&broker::Client>) {
         self.stores.retain(|id, _| live[id.0]);
         let mut released = std::collections::BTreeSet::new();

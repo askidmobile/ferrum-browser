@@ -64,6 +64,7 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
                 .map(|v| rt.val_to_string(v))
                 .unwrap_or_default();
             let node = rt.doc.create_text(&data);
+            rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
         }),
         "Comment" => rt.alloc_native_fn(name, |rt, _, args| {
@@ -72,10 +73,12 @@ fn interface(rt: &mut JsRuntime, name: &'static str, parent: ObjId) -> ObjId {
                 .map(|v| rt.val_to_string(v))
                 .unwrap_or_default();
             let node = rt.doc.create_comment(&data);
+            rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
         }),
         "DocumentFragment" => rt.alloc_native_fn(name, |rt, _, _| {
             let node = rt.doc.create_fragment();
+            rt.doc.nodes[node.0].owner_doc = rt.current_doc_root();
             Ok(wrap_dom_node(rt, node))
         }),
         "CSSStyleSheet" => rt.alloc_native_fn(name, |rt, _, _| {
@@ -316,8 +319,11 @@ pub(crate) fn install(rt: &mut JsRuntime, node_ctor: ObjId) {
     let window = interface(rt, "Window", target);
     rt.heap[rt.global_obj.0].proto = Some(window);
     descriptors(rt);
+    let cur_realm = rt.realms.current;
     for (&id, &obj) in &rt.dom_wrappers {
-        rt.heap[obj.0].proto = Some(prototype_for(rt, id));
+        if rt.heap[obj.0].realm == cur_realm {
+            rt.heap[obj.0].proto = Some(prototype_for(rt, id));
+        }
     }
     let prototypes: Vec<_> = rt.dom_interfaces.values().copied().collect();
     for proto in prototypes {

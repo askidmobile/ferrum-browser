@@ -95,6 +95,7 @@ impl JsRuntime {
         }
         let result = if !optional
             && matches!(callee,JsExpr::Ident(s) if s=="eval")
+            && self.heap[function.0].realm == self.realms.current
             && matches!(
                 self.heap[function.0].kind,
                 ObjectKind::Function(JsFunction::Native { name: "eval", .. })

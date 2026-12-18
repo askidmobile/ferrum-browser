@@ -157,6 +157,12 @@ impl JsRuntime {
             if self.own_slot(id, key).is_some() {
                 return Ok(true);
             }
+            if self.realms.realm_for_global(id).is_some()
+                && let Some(idx) = array::index(key)
+                && idx < crate::realms::window_frame_count(self, id)
+            {
+                return Ok(true);
+            }
             let Some(next) = self.heap[id.0].proto else {
                 return Ok(false);
             };

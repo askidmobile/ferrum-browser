@@ -359,6 +359,9 @@ pub(crate) struct State {
     objects: Option<[ObjId; 2]>,
 }
 impl State {
+    pub(crate) fn swap_realm_handles(&mut self, objects: &mut Option<[ObjId; 2]>) {
+        std::mem::swap(&mut self.objects, objects);
+    }
     pub(crate) fn busy(&self) -> bool {
         !self
             .inbox

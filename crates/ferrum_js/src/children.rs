@@ -19,6 +19,9 @@ enum Operation {
 
 fn detach(rt: &mut JsRuntime, node: NodeId) {
     if rt.doc.nodes[node.0].parent.is_some() {
+        if crate::realms::connected_active_realm(rt, node).is_some() {
+            crate::realms::detach_subtree(rt, node);
+        }
         notify_dom_pre_remove(rt, node);
         rt.doc.detach(node);
         rt.dom_mutated = true;

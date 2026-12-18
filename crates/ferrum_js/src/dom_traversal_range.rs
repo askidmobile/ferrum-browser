@@ -630,7 +630,8 @@ pub(crate) fn install_range(rt: &mut JsRuntime) {
         if !matches!(this, JsVal::Object(o) if o != rt.global_obj) {
             return Err(rt.throw_str("TypeError: Range requires new"));
         }
-        Ok(create_range(rt, rt.doc.root()))
+        let root = rt.current_doc_root();
+        Ok(create_range(rt, root))
     });
     rt.set_prop_raw(ctor, "prototype", JsVal::Object(obj));
     rt.set_hidden(obj, "constructor", JsVal::Object(ctor));

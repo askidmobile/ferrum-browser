@@ -161,29 +161,35 @@ pub(crate) fn wasm_stream(rt: &mut JsRuntime, response: &JsVal) -> Result<Option
     Ok(body.stream)
 }
 fn clone_body(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> ResultVal {
+    let receiver_realm = match &this {
+        JsVal::Object(o) => rt.heap[o.0].realm,
+        _ => rt.realms.current,
+    };
     let mut b = receiver(rt, &this)
         .ok_or_else(|| rt.throw_str("TypeError: Expected a Request or Response"))?;
-    if let Some(id) = b.stream {
-        if byte_stream::buffered(rt, id) {
-            let data = byte_stream::data(rt, id, false)?;
-            b.stream = Some(byte_stream::make(rt, data));
-        } else {
-            let (first, second) = streams::split(rt, id)?;
-            if let JsVal::Object(o) = this
-                && let ObjectKind::Body(original) = &mut rt.heap[o.0].kind
-            {
-                original.stream = Some(first)
+    rt.with_realm(receiver_realm, |rt| {
+        if let Some(id) = b.stream {
+            if byte_stream::buffered(rt, id) {
+                let data = byte_stream::data(rt, id, false)?;
+                b.stream = Some(byte_stream::make(rt, data));
+            } else {
+                let (first, second) = streams::split(rt, id)?;
+                if let JsVal::Object(o) = this
+                    && let ObjectKind::Body(original) = &mut rt.heap[o.0].kind
+                {
+                    original.stream = Some(first)
+                }
+                b.stream = Some(second);
             }
-            b.stream = Some(second);
         }
-    }
-    if let Kind::Request { signal, .. } = &mut b.kind {
-        *signal = events::follow_signal(rt, Some(*signal))?;
-    }
-    if let ObjectKind::Pairs(list) = &rt.heap[b.headers.0].kind {
-        b.headers = pairs::new(rt, list.kind, list.list.clone());
-    }
-    Ok(b.allocate(rt))
+        if let Kind::Request { signal, .. } = &mut b.kind {
+            *signal = events::follow_signal(rt, Some(*signal))?;
+        }
+        if let ObjectKind::Pairs(list) = &rt.heap[b.headers.0].kind {
+            b.headers = pairs::new(rt, list.kind, list.list.clone());
+        }
+        Ok(b.allocate(rt))
+    })
 }
 pub(crate) fn convert(rt: &mut JsRuntime, how: &str, mime: &str, data: Vec<u8>) -> ResultVal {
     Ok(match how {
@@ -196,6 +202,10 @@ pub(crate) fn convert(rt: &mut JsRuntime, how: &str, mime: &str, data: Vec<u8>) 
     })
 }
 fn read(rt: &mut JsRuntime, this: JsVal, how: &'static str) -> ResultVal {
+    let receiver_realm = match &this {
+        JsVal::Object(o) => rt.heap[o.0].realm,
+        _ => rt.realms.current,
+    };
     let result = (|| {
         let b =
             receiver(rt, &this).ok_or_else(|| rt.throw_str("TypeError: Invalid body receiver"))?;
@@ -205,13 +215,13 @@ fn read(rt: &mut JsRuntime, this: JsVal, how: &'static str) -> ResultVal {
             .unwrap_or_default();
         let data = if let Some(id) = b.stream {
             if !byte_stream::buffered(rt, id) {
-                return streams::consume(rt, id, streams::Target::Body(how, mime));
+                return streams::consume(rt, id, streams::Target::Body(how, mime, receiver_realm));
             }
             Rc::unwrap_or_clone(byte_stream::data(rt, id, true)?)
         } else {
             Vec::new()
         };
-        let result = convert(rt, how, &mime, data);
+        let result = rt.with_realm(receiver_realm, |rt| convert(rt, how, &mime, data));
         blob::promise(rt, result)
     })();
     match result {

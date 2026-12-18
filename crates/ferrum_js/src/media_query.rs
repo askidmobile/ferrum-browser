@@ -21,6 +21,9 @@ pub(crate) struct Queries {
     landscape: Option<bool>,
 }
 impl Queries {
+    pub(crate) fn swap_realm_handles(&mut self, orientation: &mut Option<ObjId>) {
+        std::mem::swap(&mut self.orientation, orientation);
+    }
     pub fn roots(&self, rt: &JsRuntime) -> impl Iterator<Item = ObjId> + '_ {
         let observed = self
             .changes

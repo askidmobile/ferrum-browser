@@ -768,6 +768,7 @@ impl Tab {
             || !self.dynamic_ordered_scripts.is_empty()
             || self.js.as_ref().is_some_and(|rt| {
                 rt.frames.waiting > 0
+                    || rt.has_pending_iframe_nav()
                     || rt.modules_pending()
                     || (self.js_enabled && !rt.pending_scripts.is_empty())
             })
@@ -2208,6 +2209,7 @@ impl Tab {
 
         let mut rt = JsRuntime::new_document(doc, final_url.clone(), self.http.clone(),
             self.cross_origin_isolated && self.frames.context.is_none());
+        rt.frames.host_managed = true;
         rt.set_gpu_video_overlay(self.gpu_video_overlay_enabled);
         rt.initialize_visibility(self.page_visible,self.page_focused);
         rt.restrict_fullscreen(self.allow_fullscreen);
@@ -2244,6 +2246,7 @@ impl Tab {
         if !opaque_frame {
             rt.connect_storage(&storage.origin_storage, &self.session_storage, top);
         }
+        rt.connect_initial_blank_iframes();
 
         // Start parser-inserted `<link rel="preload">` fetches before stylesheets
         // and scripts so subsequent consumers of the same URL reuse them.
@@ -4588,6 +4591,7 @@ impl Tab {
             && js.pending_scripts.is_empty()
             && self.dynamic_ordered_scripts.is_empty() && !js.modules_pending()
             && js.frames.waiting == 0 && js.pending_frame_count == 0
+            && !js.has_pending_iframe_nav()
         {
             self.window_load_fired = true;
             js.set_ready_state("complete");

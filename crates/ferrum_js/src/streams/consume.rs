@@ -7,7 +7,7 @@ use ferrum_net::{Credentials, HttpRequest};
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_TOTAL: usize = 128 * 1024 * 1024;
 pub(crate) enum Target {
-    Body(&'static str, String),
+    Body(&'static str, String, u16),
     Wasm(Option<JsVal>),
     Upload(Box<HttpRequest>, Credentials, Option<ObjId>),
     Cache(ObjId, Box<(body::cache::Key, body::cache::Reply)>),
@@ -31,6 +31,12 @@ pub(super) struct Job {
     data: Vec<u8>,
 }
 impl Job {
+    pub(super) fn target_realm(&self) -> Option<u16> {
+        match self.target {
+            Target::Body(_, _, realm) if realm != 0 => Some(realm),
+            _ => None,
+        }
+    }
     pub(super) fn edges(&self, visit: &mut dyn FnMut(ObjId)) {
         visit(self.reader);
         visit(self.promise);
@@ -47,7 +53,9 @@ impl Job {
     fn complete(self, rt: &mut JsRuntime) {
         let value = match self.target {
             Target::Wasm(imports) => crate::vm::wasm::finish_bytes(rt, &self.data, imports),
-            Target::Body(mode, mime) => body::convert(rt, mode, &mime, self.data),
+            Target::Body(mode, mime, realm) => {
+                rt.with_realm(realm, |rt| body::convert(rt, mode, &mime, self.data))
+            }
             Target::Upload(mut req, credentials, signal) => {
                 req.body = Some(self.data);
                 let network = requests::submit(rt, Ok((*req, credentials, signal)));

@@ -11,6 +11,7 @@ pub struct TimerTask {
     pub fire_at_ms: f64,
     pub interval_ms: Option<f64>,
     pub(super) nesting: u8,
+    pub(crate) realm: u16,
 }
 
 #[derive(Default)]
@@ -124,6 +125,10 @@ impl JsRuntime {
             let Some(task) = self.timers.get(&id).cloned() else {
                 continue;
             };
+            if !self.realms.is_active(task.realm) {
+                self.timers.remove(&id);
+                continue;
+            }
             if task.interval_ms.is_none() {
                 self.timers.remove(&id);
             }
@@ -313,6 +318,7 @@ fn schedule(rt: &mut JsRuntime, _: JsVal, args: &[JsVal], repeat: bool) -> Resul
             fire_at_ms: rt.now_ms() + delay,
             interval_ms: repeat.then_some(delay),
             nesting: rt.scheduling.nesting.saturating_add(1),
+            realm: rt.realms.current,
         },
     );
     Ok(JsVal::Number(id as f64))

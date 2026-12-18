@@ -36,6 +36,14 @@ pub(crate) struct Timeline {
     performance: Option<ObjId>,
     painted: bool,
 }
+impl Timeline {
+    pub(crate) fn swap_realm_handles(&mut self, handles: &mut [Option<ObjId>; 4]) {
+        std::mem::swap(&mut self.performance, &mut handles[0]);
+        std::mem::swap(&mut self.timing, &mut handles[1]);
+        std::mem::swap(&mut self.navigation, &mut handles[2]);
+        std::mem::swap(&mut self.old_navigation, &mut handles[3]);
+    }
+}
 impl Default for Timeline {
     fn default() -> Self {
         Self {
@@ -984,7 +992,9 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         rt.set_native_method(mem, "removeEventListener", |_, _, _| Ok(JsVal::Undefined));
         rt.set_native_method(mem, "dispatchEvent", |_, _, _| Ok(JsVal::Bool(true)));
         rt.set_prop_raw(perf, "memory", JsVal::Object(mem));
-        queue(rt, nav);
+        if rt.realms.current == 0 {
+            queue(rt, nav);
+        }
     }
     crate::web_apis::idl::finish(
         rt,

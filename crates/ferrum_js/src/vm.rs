@@ -217,6 +217,7 @@ pub struct JsRuntime {
     pub(crate) attributes: FxHashMap<(NodeId, String), ObjId>,
     pub iframe_docs: HashMap<NodeId, NodeId>,
     pub frames: crate::frames::FrameState,
+    pub(crate) realms: crate::realms::RealmTable,
     pub frame_tx: std::sync::mpsc::Sender<FrameLoadResult>,
     pub frame_rx: std::sync::mpsc::Receiver<FrameLoadResult>,
     pub loaded_frame_urls: HashMap<NodeId, String>,
@@ -551,6 +552,7 @@ impl JsRuntime {
             attributes: fx_hash_map(),
             iframe_docs: HashMap::new(),
             frames: crate::frames::FrameState::default(),
+            realms: crate::realms::RealmTable::default(),
             workers,
             frame_tx,
             frame_rx,
@@ -668,35 +670,153 @@ impl JsRuntime {
         // Inline scripts run before the first UI tick. Give them the
         // same reserve for geometry reads as subsequent event turns.
         rt.view.begin_tick();
-        rt.object_proto = rt.alloc_obj(None, ObjectKind::Ordinary);
-        let obj_p = rt.object_proto;
-        rt.function_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Function(JsFunction::Native {
+        rt.init_realm_intrinsics();
+        let doc_root = rt.doc.root();
+        let doc_obj = rt.dom_wrappers.get(&doc_root).copied().unwrap_or(ObjId::new(0));
+        rt.realms.init_main(rt.global_obj, rt.global_env, rt.location, doc_root, doc_obj);
+        rt
+    }
+
+    pub(crate) fn init_realm_intrinsics(&mut self) {
+        self.object_proto = self.alloc_obj(None, ObjectKind::Ordinary);
+        let obj_p = self.object_proto;
+        self.function_proto = self.alloc_obj(Some(obj_p), ObjectKind::Function(JsFunction::Native {
             name: "", func: |_,_,_| Ok(JsVal::Undefined)
         }));
-        rt.array_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Array(Vec::new()));
-        rt.string_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.number_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.bigint_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.promise_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.typed_array_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.dataview_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.map_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.set_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.dom_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.canvas2d_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.webgl_proto = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.global_obj = rt.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
-        rt.heap[rt.global_obj.0].invalidate_shape();
+        self.array_proto = self.alloc_obj(Some(obj_p), ObjectKind::Array(Vec::new()));
+        self.string_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.number_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.bigint_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.promise_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.typed_array_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.dataview_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.map_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.set_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.dom_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.canvas2d_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.webgl_proto = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.global_obj = self.alloc_obj(Some(obj_p), ObjectKind::Ordinary);
+        self.heap[self.global_obj.0].invalidate_shape();
 
-        rt.global_env = rt.alloc_env(None, true);
+        self.global_env = self.alloc_env(None, true);
 
-        rt.install_es_stdlib();
-        atomics::install(&mut rt);
-        crate::url_api::install_codecs(&mut rt);
-        rt.initialize_intrinsics();
-        arguments::install(&mut rt);
-        crate::web_apis::install_web_apis(&mut rt);
-        rt
+        self.install_es_stdlib();
+        atomics::install(self);
+        crate::url_api::install_codecs(self);
+        self.initialize_intrinsics();
+        arguments::install(self);
+        crate::web_apis::install_web_apis(self);
+    }
+
+    #[inline]
+    pub(crate) fn current_doc_root(&self) -> NodeId {
+        self.realms.current_doc_root(self.doc.root())
+    }
+
+    fn swap_realm_intrinsics(&mut self, other: &mut crate::realms::RealmIntrinsics) {
+        std::mem::swap(&mut self.global_obj, &mut other.global_obj);
+        std::mem::swap(&mut self.global_env, &mut other.global_env);
+        std::mem::swap(&mut self.object_proto, &mut other.object_proto);
+        std::mem::swap(&mut self.function_proto, &mut other.function_proto);
+        std::mem::swap(&mut self.array_proto, &mut other.array_proto);
+        std::mem::swap(&mut self.string_proto, &mut other.string_proto);
+        std::mem::swap(&mut self.number_proto, &mut other.number_proto);
+        std::mem::swap(&mut self.bigint_proto, &mut other.bigint_proto);
+        std::mem::swap(&mut self.promise_proto, &mut other.promise_proto);
+        std::mem::swap(&mut self.promise_ctor, &mut other.promise_ctor);
+        std::mem::swap(&mut self.error_prototypes, &mut other.error_prototypes);
+        std::mem::swap(&mut self.typed_array_proto, &mut other.typed_array_proto);
+        std::mem::swap(&mut self.dataview_proto, &mut other.dataview_proto);
+        std::mem::swap(&mut self.map_proto, &mut other.map_proto);
+        std::mem::swap(&mut self.set_proto, &mut other.set_proto);
+        std::mem::swap(&mut self.dom_proto, &mut other.dom_proto);
+        std::mem::swap(&mut self.dom_interfaces, &mut other.dom_interfaces);
+        std::mem::swap(&mut self.canvas2d_proto, &mut other.canvas2d_proto);
+        std::mem::swap(&mut self.webgl_proto, &mut other.webgl_proto);
+        std::mem::swap(&mut self.location, &mut other.location);
+        std::mem::swap(&mut self.boolean_proto, &mut other.boolean_proto);
+        std::mem::swap(&mut self.regexp_ctor, &mut other.regexp_ctor);
+        std::mem::swap(&mut self.regexp_proto, &mut other.regexp_proto);
+        std::mem::swap(&mut self.regexp_exec, &mut other.regexp_exec);
+        std::mem::swap(&mut self.regexp_iterator, &mut other.regexp_iterator);
+        std::mem::swap(&mut self.symbol_proto, &mut other.symbol_proto);
+        std::mem::swap(&mut self.string_iterator_proto, &mut other.string_iterator_proto);
+        std::mem::swap(&mut self.array_iterator_proto, &mut other.array_iterator_proto);
+        std::mem::swap(&mut self.array_next, &mut other.array_next);
+        std::mem::swap(&mut self.array_values, &mut other.array_values);
+        std::mem::swap(&mut self.visual_viewport, &mut other.visual_viewport);
+        std::mem::swap(&mut self.navigator_languages_obj, &mut other.navigator_languages_obj);
+        std::mem::swap(&mut self.document_base_url, &mut other.document_base_url);
+        self.streams.swap_realm_handles(&mut other.streams_sizes);
+        self.trusted.swap_realm_handles(
+            &mut other.trusted_factory,
+            &mut other.trusted_default,
+            &mut other.trusted_empty,
+        );
+        self.indexed.swap_realm_handles(
+            &mut other.indexed_factory,
+            &mut other.indexed_buckets_handles,
+            &mut other.indexed_cache_global,
+        );
+        self.web_storage.swap_realm_handles(&mut other.storage_objects);
+        std::mem::swap(&mut self.history.object, &mut other.history_object);
+        self.animations.swap_realm_handles(&mut other.animations_timeline);
+        self.queries.swap_realm_handles(&mut other.queries_orientation);
+        self.timeline.swap_realm_handles(&mut other.perf_handles);
+    }
+
+    #[inline]
+    pub(crate) fn switch_realm(&mut self, target: u16) {
+        let cur = self.realms.current;
+        if cur == target {
+            return;
+        }
+        let Some(mut saved) = self.realms.take_saved(target) else {
+            return;
+        };
+        self.swap_realm_intrinsics(&mut saved);
+        self.realms.put_saved(cur, saved);
+        self.realms.current = target;
+        self.ident_cache.clear();
+    }
+
+    #[inline]
+    pub(crate) fn with_realm<T>(&mut self, target: u16, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.realms.current;
+        if prev != target {
+            self.switch_realm(target);
+        }
+        let result = f(self);
+        if self.realms.current != prev {
+            self.switch_realm(prev);
+        }
+        result
+    }
+
+    /// Initializes parser-inserted blank `<iframe>` child realms once host
+    /// policy flags (`opaque`, `csp`, `depth`, `dark_mode`, `languages`) are set.
+    pub fn connect_initial_blank_iframes(&mut self) {
+        crate::realms::connect_initial_blank_iframes(self);
+    }
+
+    /// Returns `true` if the `<iframe>` node is owned by an in-heap child realm.
+    pub fn owns_in_heap_frame(&self, frame: NodeId) -> bool {
+        self.realms.owns_frame(frame)
+    }
+
+    /// Returns `true` if any in-heap iframe navigation or `load` task is pending.
+    pub fn has_pending_iframe_nav(&self) -> bool {
+        self.realms.has_pending_nav()
+    }
+
+    /// Number of currently live in-heap realms (including main realm 0).
+    pub fn live_realm_count(&self) -> usize {
+        self.realms.live_realm_count()
+    }
+
+    /// Number of active (connected) in-heap child realms.
+    pub fn active_child_realm_count(&self) -> usize {
+        self.realms.active_child_count()
     }
 
     /// Returns the primary BCP-47 locale tag for `navigator.language` and
@@ -776,6 +896,7 @@ impl JsRuntime {
             self.heap.push(JsObject::new(proto, kind));
             id
         };
+        self.heap[id.0].realm = self.realms.current;
         if let Some(key) = backing {
             self.buffer_objects.insert(key, id);
         }
@@ -1044,11 +1165,33 @@ impl JsRuntime {
         for root in self.requests.roots().chain(self.image_tasks.roots()).chain(self.media.roots()).chain(self.fullscreen.completions.iter().map(|p|p.0)).chain(self.custom.roots()).chain(self.queries.roots(self)) {
             mark_obj(root, &mut obj_marked, &mut obj_work);
         }
+        let mut realm_marked = vec![false; self.realms.slot_count()];
+        if (self.realms.current as usize) < realm_marked.len() {
+            realm_marked[self.realms.current as usize] = true;
+        }
+        // Mark all active (connected) realms, pending message endpoints, and
+        // active body-stream consumer target realms.
+        let mut mark_realm_ids: Vec<u16> = self.realms.active_realms().collect();
+        mark_realm_ids.extend(self.realms.pending_message_realms());
+        mark_realm_ids.extend(self.streams.consumer_realms());
+        for realm in mark_realm_ids {
+            let idx = realm as usize;
+            if idx < realm_marked.len() && !realm_marked[idx] {
+                realm_marked[idx] = true;
+                self.realms.trace_realm(
+                    realm,
+                    |o| mark_obj(o, &mut obj_marked, &mut obj_work),
+                    |e| mark_env(e, &mut env_marked, &mut env_work),
+                );
+            }
+        }
         // Connected trees own their wrappers, including template contents.
         // Detached subtrees need a live reference here or in the embedding VM.
         let mut has_detached = false;
         for (&nid, &w) in &self.dom_wrappers {
-            if self.doc.host_including_root(nid) == self.doc.root()
+            let root = self.doc.host_including_root(nid);
+            if root == self.doc.root()
+                || self.realms.is_connected_doc(root)
                 || crate::frames::live::connected(self, nid)
             {
                 mark_obj(w, &mut obj_marked, &mut obj_work);
@@ -1177,6 +1320,15 @@ impl JsRuntime {
                     }
                 }
                 let obj = &self.heap[oid.0];
+                let obj_realm = obj.realm as usize;
+                if obj_realm < realm_marked.len() && !realm_marked[obj_realm] {
+                    realm_marked[obj_realm] = true;
+                    self.realms.trace_realm(
+                        obj_realm as u16,
+                        |o| mark_obj(o, &mut obj_marked, &mut obj_work),
+                        |e| mark_env(e, &mut env_marked, &mut env_work),
+                    );
+                }
                 if edges[oid.0] & EXTERNAL != 0 {
                     self.classes.trace(oid,|obj|mark_obj(obj,&mut obj_marked,&mut obj_work));
                     if let Some(task) = self.async_arrays.get(&oid) {
@@ -1397,8 +1549,10 @@ impl JsRuntime {
         self.dom_collections.retain(|_, id| obj_marked[id.0]);
         self.node_listeners.retain(|(nid, _), _| {
             crate::web_apis::is_connected_to_main_doc(&self.doc, *nid)
+                || self.realms.is_connected_node(&self.doc, *nid)
                 || self.dom_wrappers.get(nid).is_some_and(|id| obj_marked[id.0])
         });
+        self.realms.sweep(&realm_marked, &mut self.doc, &mut self.open_doc_buffers);
         self.events.sweep(&obj_marked);
         self.trusted.sweep(&obj_marked);
         self.classes.sweep(&obj_marked);
@@ -1925,7 +2079,12 @@ impl JsRuntime {
             .props
             .get("onerror")
             .is_some_and(|s| s.accessor || !s.value.is_nullish());
-        if self.win_listeners.get("error").is_none_or(Vec::is_empty) && !has_onerror {
+        let has_listener = if self.realms.current == 0 {
+            self.win_listeners.get("error").is_some_and(|v| !v.is_empty())
+        } else {
+            self.events.observes(self.global_obj, "error")
+        };
+        if !has_listener && !has_onerror {
             return false;
         }
         self.reporting_error = true;
@@ -2191,6 +2350,7 @@ impl JsRuntime {
                 }
             }};
         }
+        dispatch!(crate::realms::tick(self));
         dispatch!(crate::web_apis::drain_completed_frame_loads(self));
         if self.doc.pending_reactions() {
             if crate::interrupt::requested() {
@@ -2270,7 +2430,7 @@ impl JsRuntime {
 
     pub fn has_active_animations(&self) -> bool {
         !self.reads.is_empty() || !self.cleanups.is_empty() || self.scheduling.busy() || self.animations.busy() || self.waiters_ready() || self.workers.busy() || self.channels.busy() || self.indexed.busy() || self.web_storage.busy() || self.realtime.busy() || self.media.busy() || !self.raf_queue.is_empty() || !self.timers.is_empty() || self.pending_frame_count > 0
-            || self.timeline.busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
+            || self.timeline.busy() || self.view.observers.pending() || self.queries.pending(self) || self.events.busy() || self.realms.busy() || self.has_pending_requests() || !self.microtasks.is_empty() || self.doc.mutations.busy() || self.doc.pending_reactions()
     }
 
     fn flush_mutations(&mut self) {
@@ -3529,8 +3689,7 @@ impl JsRuntime {
     #[inline]
     fn ordinary_properties(&self, id: ObjId) -> bool {
         matches!(self.heap[id.0].kind, ObjectKind::Ordinary)
-            && id != self.global_obj
-            && id != self.location
+            && !self.realms.is_global_or_location(id, self.global_obj, self.location)
             && self.frames.proxies.get(&crate::frames::Endpoint::Parent) != Some(&id)
     }
 
@@ -3740,8 +3899,20 @@ impl JsRuntime {
                     _ => {}
                 }
 
-                if obj_id == self.global_obj && let Some(v)=self.viewport_value(key) {
-                    return Ok(v);
+                if let Some(realm) = self.realms.realm_for_global(obj_id) {
+                    if let Some(v) = self.viewport_value(key) {
+                        return Ok(v);
+                    }
+                    if !self.heap[obj_id.0].props.contains_key(key)
+                        && let Some(idx) = array::index(key)
+                        && let Some(meta) = self.realms.meta(realm)
+                        && meta.active
+                    {
+                        let frames = crate::realms::connected_iframes_in(&self.doc, meta.document_root);
+                        if let Some(&frame_nid) = frames.get(idx) {
+                            return Ok(crate::web_apis::iframe_content_window(self, frame_nid));
+                        }
+                    }
                 }
 
                 self.lookup_proto_prop(obj_id, receiver.clone(), key)
@@ -3861,10 +4032,12 @@ impl JsRuntime {
         if let ObjectKind::Storage { persistent } = self.heap[obj_id.0].kind && !key.starts_with("@@") {
             return self.write_storage_item(persistent, key, &val);
         }
-        if obj_id == self.location && crate::url_api::location_target(self, key, &val) {
+        if self.realms.meta(0).is_some_and(|m| m.location == obj_id)
+            && crate::url_api::location_target(self, key, &val)
+        {
             return Ok(());
         }
-        if obj_id == self.global_obj && key == "location" {
+        if obj_id == self.realms.main_global_obj() && key == "location" {
             self.pending_navigation = Some(self.val_to_string(&val));
             self.replace_navigation = false;
             return Ok(());
@@ -4000,8 +4173,10 @@ impl JsRuntime {
             self.update_mapping(obj_id,key,Some(&val),false);
         }
         self.write_data(obj_id,key,val.clone(),false);
-        if obj_id == self.global_obj && !self.envs[self.global_env.0].bindings.get(key).is_some_and(|b|b.lexical) {
-            self.envs[self.global_env.0].bindings.insert(
+        if let Some(target_env) = self.realms.global_env_for_obj(obj_id)
+            && !self.envs[target_env.0].bindings.get(key).is_some_and(|b| b.lexical)
+        {
+            self.envs[target_env.0].bindings.insert(
                 JsString::from(key),
                 EnvEntry {
                     val,
@@ -4033,9 +4208,20 @@ impl JsRuntime {
                 .first()
                 .is_some_and(|b| !b.is_ascii_uppercase())
             {
+                let saved_realm = self.realms.current;
+                let saved_caller = self.realms.caller;
+                let target_realm = self.heap[getter.0].realm;
+                self.realms.caller = saved_realm;
+                if saved_realm != target_realm {
+                    self.switch_realm(target_realm);
+                }
                 self.call_depth += 1;
                 let result = func(self, receiver, &[]);
                 self.call_depth -= 1;
+                if self.realms.current != saved_realm {
+                    self.switch_realm(saved_realm);
+                }
+                self.realms.caller = saved_caller;
                 self.reset_canvas_buffers();
                 if self.doc.pending_reactions() {
                     crate::components::flush(self);
@@ -4054,6 +4240,9 @@ impl JsRuntime {
         if self.call_depth >= max_depth || ferrum_platform::stack_is_low() {
             return Err(self.throw_str("RangeError: Maximum call stack size exceeded"));
         }
+        let saved_realm = self.realms.current;
+        let saved_caller = self.realms.caller;
+        self.realms.caller = saved_realm;
         self.call_depth += 1;
         let first_scope=self.call_scopes.len();
         let mut next=None;
@@ -4074,6 +4263,10 @@ impl JsRuntime {
         }
         self.active_calls.pop();
         self.call_depth -= 1;
+        if self.realms.current != saved_realm {
+            self.switch_realm(saved_realm);
+        }
+        self.realms.caller = saved_caller;
         result
     }
 
@@ -4126,6 +4319,13 @@ impl JsRuntime {
             },
             _ => return Err(self.throw_str("TypeError: Value is not a function")),
         };
+
+        let fn_realm = self.heap[fn_obj.0].realm;
+        if self.realms.current != fn_realm
+            && !matches!(dispatch, DispatchFn::Bound { .. })
+        {
+            self.switch_realm(fn_realm);
+        }
 
         match dispatch {
             DispatchFn::Forward(mode)=>{
@@ -6213,9 +6413,20 @@ impl JsRuntime {
                                     .first()
                                     .is_some_and(|b| !b.is_ascii_uppercase())
                                 {
+                                    let saved_realm = self.realms.current;
+                                    let saved_caller = self.realms.caller;
+                                    let target_realm = self.heap[id.0].realm;
+                                    self.realms.caller = saved_realm;
+                                    if saved_realm != target_realm {
+                                        self.switch_realm(target_realm);
+                                    }
                                     self.call_depth += 1;
                                     let result = func(self, receiver, &vals[..count]);
                                     self.call_depth -= 1;
+                                    if self.realms.current != saved_realm {
+                                        self.switch_realm(saved_realm);
+                                    }
+                                    self.realms.caller = saved_caller;
                                     self.reset_canvas_buffers();
                                     if self.doc.pending_reactions() {
                                         crate::components::flush(self);

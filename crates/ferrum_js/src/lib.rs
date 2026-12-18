@@ -31,6 +31,7 @@ mod mutations;
 mod observers;
 mod performance;
 pub mod frames;
+pub(crate) mod realms;
 pub mod fullscreen;
 mod geometry;
 mod interfaces;

@@ -162,6 +162,12 @@ pub(crate) struct State {
     sizes: Option<(ObjId, ObjId)>,
 }
 impl State {
+    pub(crate) fn swap_realm_handles(&mut self, sizes: &mut Option<(ObjId, ObjId)>) {
+        std::mem::swap(&mut self.sizes, sizes);
+    }
+    pub(crate) fn consumer_realms(&self) -> impl Iterator<Item = u16> + '_ {
+        self.consumers.values().filter_map(|j| j.target_realm())
+    }
     pub(crate) fn consuming(&self) -> bool {
         !self.consumers.is_empty()
     }

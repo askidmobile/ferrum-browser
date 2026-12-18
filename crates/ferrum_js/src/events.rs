@@ -107,6 +107,12 @@ impl State {
         self.counters.retain(|o,_|marked[o.0]);
         self.storage.retain(|o, _| marked[o.0]);
     }
+    pub(crate) fn observes(&self, id: ObjId, name: &str) -> bool {
+        self.other
+            .get(&id)
+            .and_then(|m| m.get(name))
+            .is_some_and(|v| !v.is_empty())
+    }
     pub(crate) fn observes_any(&self, id: ObjId) -> bool {
         self.handlers.get(&id).is_some_and(|h| !h.is_empty())
             || self
@@ -156,7 +162,7 @@ fn event_type(rt: &JsRuntime, id: ObjId) -> String {
 }
 
 fn list<'a>(rt: &'a mut JsRuntime, id: ObjId, name: &str) -> &'a mut Vec<Listener> {
-    if id == rt.global_obj {
+    if id == rt.realms.main_global_obj() {
         return rt.win_listeners.entry(name.to_owned()).or_default();
     }
     match kind(rt, id) {
@@ -172,7 +178,7 @@ fn list<'a>(rt: &'a mut JsRuntime, id: ObjId, name: &str) -> &'a mut Vec<Listene
     }
 }
 fn get_list<'a>(rt: &'a JsRuntime, id: ObjId, name: &str) -> Option<&'a Vec<Listener>> {
-    if id == rt.global_obj {
+    if id == rt.realms.main_global_obj() {
         return rt.win_listeners.get(name);
     }
     match kind(rt, id) {
@@ -454,26 +460,56 @@ fn property(rt: &mut JsRuntime, id: ObjId, name: &str, event: ObjId) {
         }
         return;
     }
-    let node = if id == rt.global_obj && name == "load" {
-        rt.doc.body()
+    let node = if name == "load" && rt.realms.realm_for_global(id).is_some() {
+        let doc_root = rt
+            .realms
+            .realm_for_global(id)
+            .and_then(|r| rt.realms.meta(r))
+            .map_or_else(|| rt.doc.root(), |m| m.document_root);
+        rt.doc
+            .element_children(doc_root)
+            .into_iter()
+            .next()
+            .and_then(|de| {
+                rt.doc
+                    .element_children(de)
+                    .into_iter()
+                    .find(|&c| rt.doc.as_element(c).is_some_and(|e| e.tag_name == "body"))
+            })
     } else {
         kind(rt, id)
     };
     // Inline source belongs to the node's own realm and CSP. A frame copy
     // can expose attributes to its same-origin parent, but must never run
     // its handler a second time in that parent or revive sandboxed code.
-    if node.is_some_and(|n| rt.doc.nodes[n.0].owner_doc != rt.doc.root()) {
-        return;
-    }
+    let target_realm = if let Some(n) = node {
+        let owner = rt.doc.nodes[n.0].owner_doc;
+        if owner == rt.doc.root() {
+            0
+        } else if let Some(r) = rt.realms.active_realm_for_doc(owner) {
+            if !rt.realms.scripts_allowed(r) {
+                return;
+            }
+            r
+        } else {
+            return;
+        }
+    } else {
+        rt.realms.current
+    };
     if crate::trusted::handler(&key)
         && let Some(code) = node.and_then(|n| rt.doc.get_attribute(n, &key))
         && rt
             .csp
             .as_ref()
             .is_none_or(|p| p.allows_handler_source(&code))
-        && let Ok(JsVal::Object(f)) = rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
     {
-        call(rt, f, id, event, true);
+        let compiled = rt.with_realm(target_realm, |rt| {
+            rt.eval_script(&format!("(function(event) {{ {code}\n}})"))
+        });
+        if let Ok(JsVal::Object(f)) = compiled {
+            call(rt, f, id, event, true);
+        }
     }
 }
 fn phase(rt: &mut JsRuntime, id: ObjId, name: &str, ev: ObjId, capture: bool, at_target: bool) {
@@ -683,9 +719,12 @@ fn dispatch_inner(
             }
         }
         // Detached elements, fragments and documents without a browsing
-        // context never propagate events to this window.
-        if name != "load" && path.last().and_then(|&o| kind(rt, o)) == Some(rt.doc.root()) {
-            path.push(rt.global_obj);
+        // context never propagate events to any window.
+        if name != "load"
+            && let Some(doc_node) = path.last().and_then(|&o| kind(rt, o))
+            && let Some(win_obj) = rt.realms.window_for_doc(doc_node)
+        {
+            path.push(win_obj);
         }
     }
     // Compute targets before listeners run. A handler is allowed to
@@ -716,8 +755,12 @@ fn dispatch_inner(
     }
     path.truncate(positions.len());
     rt.events.paths.insert(ev, path);
-    let previous = own(rt, rt.global_obj, "event");
-    rt.set_prop_raw(rt.global_obj, "event", JsVal::Object(ev));
+    let event_window = rt
+        .realms
+        .meta(rt.heap[id.0].realm)
+        .map_or(rt.global_obj, |m| m.global_obj);
+    let previous = own(rt, event_window, "event");
+    rt.set_prop_raw(event_window, "event", JsVal::Object(ev));
     let run = |rt: &mut JsRuntime, (o, target, rel): &(ObjId, JsVal, JsVal), capture: bool| {
         let at_target = matches!(target,JsVal::Object(t) if *o==*t);
         if !capture && !bubbles && !at_target {
@@ -781,7 +824,7 @@ fn dispatch_inner(
             );
         }
     }
-    rt.set_prop_raw(rt.global_obj, "event", previous);
+    rt.set_prop_raw(event_window, "event", previous);
     set_event_field(rt, ev, "eventPhase", JsVal::Number(0.0));
     set_event_field(rt, ev, "currentTarget", JsVal::Null);
     for k in ["_stopped", "_imm_stopped", "cancelBubble"] {

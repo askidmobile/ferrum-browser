@@ -22,6 +22,11 @@ pub(super) struct Handles {
 }
 
 impl Handles {
+    pub(super) fn swap_realm_handles(&mut self, other: &mut [Option<ObjId>; 3]) {
+        std::mem::swap(&mut self.navigator, &mut other[0]);
+        std::mem::swap(&mut self.manager, &mut other[1]);
+        std::mem::swap(&mut self.storage, &mut other[2]);
+    }
     pub(super) fn roots(&self, visit: &mut dyn FnMut(ObjId)) {
         for id in [self.navigator, self.manager, self.storage]
             .into_iter()

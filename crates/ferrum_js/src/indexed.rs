@@ -186,6 +186,18 @@ struct Connection {
     closing: bool,
     closed: bool,
 }
+impl State {
+    pub(crate) fn swap_realm_handles(
+        &mut self,
+        factory: &mut Option<ObjId>,
+        buckets: &mut [Option<ObjId>; 3],
+        cache_global: &mut Option<ObjId>,
+    ) {
+        std::mem::swap(&mut self.factory, factory);
+        self.buckets.swap_realm_handles(buckets);
+        self.cache.swap_realm_handles(cache_global);
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Read,

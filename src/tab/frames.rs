@@ -71,6 +71,9 @@ impl Host {
         }
         let mut links = Vec::new();
         for (&id, child) in &mut self.children {
+            if child.is_visual_mirror() {
+                continue;
+            }
             let tab = &mut *child.tab;
             if child.loaded != Some(tab.nav_generation)
                 || tab.frames.denied
@@ -133,9 +136,10 @@ impl Host {
     }
     pub(super) fn stop_loading(&mut self, mut parent_js: Option<&mut JsRuntime>) {
         for (&id, child) in &mut self.children {
+            let mirror = child.is_visual_mirror();
             let uncommitted = child.loaded != Some(child.tab.nav_generation);
             child.tab.stop_loading();
-            if uncommitted {
+            if uncommitted && !mirror {
                 if let Some(js) = parent_js.as_deref_mut() {
                     bridge::set_document(js, id, None);
                 }
@@ -155,6 +159,11 @@ struct Child {
     loaded: Option<u64>,
     caret: bool,
 }
+impl Child {
+    fn is_visual_mirror(&self) -> bool {
+        matches!(self.spec.source, Source::VisualMirror(..))
+    }
+}
 #[derive(PartialEq, Eq)]
 struct Spec {
     source: Source,
@@ -165,6 +174,8 @@ struct Spec {
 enum Source {
     Inline(String),
     Written(u64, String),
+    /// Scriptless visual surface mirror for an in-heap child realm.
+    VisualMirror(u64, String),
     Remote(Url),
     Blocked,
 }
@@ -174,10 +185,19 @@ impl Spec {
         id: NodeId,
         base: &Url,
         written: Option<&(u64, String)>,
+        in_heap: bool,
     ) -> Option<Self> {
         let e = doc.as_element(id)?;
         if e.tag_name != "iframe" {
             return None;
+        }
+        if in_heap {
+            let (seq, html) = written?;
+            return Some(Self {
+                source: Source::VisualMirror(*seq, html.clone()),
+                sandbox: e.get_attr("sandbox").map(str::to_owned),
+                referrer: e.get_attr("referrerpolicy").and_then(ReferrerPolicy::parse),
+            });
         }
         let source = if let Some(html) = e.get_attr("srcdoc") {
             Source::Inline(html.to_string())
@@ -218,6 +238,9 @@ impl Tab {
     /// uncommitted child whose final post-redirect origin is unknown.
     pub fn embedded_tabs(&self) -> impl Iterator<Item = &Tab> {
         self.frames.children.iter().filter_map(|(&id, child)| {
+            if child.is_visual_mirror() {
+                return None;
+            }
             let parent = self.js.as_ref()?;
             let tab = child.tab.as_ref();
             let inner = tab.js.as_ref()?;
@@ -281,11 +304,14 @@ impl Tab {
             parent_policy: self.csp.clone(),
             object: false,
         };
+        let is_visual_mirror = matches!(spec.source, Source::VisualMirror(..));
         let allowed = policy.ancestors.len() <= MAX_DEPTH
             && Rc::strong_count(&self.frames.tree) <= MAX_FRAMES
             && !ferrum_platform::stack_is_low();
         if !allowed {
-            if let Some(js) = self.js.as_mut() {
+            if !is_visual_mirror
+                && let Some(js) = self.js.as_mut()
+            {
                 bridge::set_document(js, id, None);
             }
             return;
@@ -325,15 +351,26 @@ impl Tab {
         // Opaque sandboxed frames have isolated cookies, cache, sessionStorage,
         // and no synchronous parent VM bridge, so `sandbox="allow-scripts"` can
         // safely execute scripts inside the frame.
-        tab.js_enabled = self.js_enabled && spec.allows("allow-scripts");
+        tab.js_enabled = !is_visual_mirror && self.js_enabled && spec.allows("allow-scripts");
         tab.zoom = self.zoom;
         tab.dark_mode = self.dark_mode;
         tab.reduced_motion = self.reduced_motion;
         tab.language = self.language;
-        if let Some(js) = self.js.as_mut() {
+        if !is_visual_mirror
+            && let Some(js) = self.js.as_mut()
+        {
             bridge::set_document(js, id, None);
         }
         match &spec.source {
+            Source::VisualMirror(_, contents) => {
+                tab.install_html_document(
+                    self.url.clone(),
+                    contents.clone(),
+                    None,
+                    self.csp.clone(),
+                    storage,
+                );
+            }
             Source::Inline(contents) | Source::Written(_, contents) => {
                 tab.with_parent(&mut self.js, |frame| {
                     frame.install_html_document(
@@ -377,16 +414,19 @@ impl Tab {
                 }
             }
         }
+        let loaded = is_visual_mirror.then_some(tab.nav_generation);
         self.frames.children.insert(
             id,
             Child {
                 spec,
                 tab,
-                loaded: None,
+                loaded,
                 caret: false,
             },
         );
-        if let Some(js) = self.js.as_mut() {
+        if !is_visual_mirror
+            && let Some(js) = self.js.as_mut()
+        {
             js.frames.waiting += 1;
         }
     }
@@ -404,7 +444,9 @@ impl Tab {
                 continue;
             }
             if specs.len() >= MAX_FRAMES {
-                bridge::set_document(js, id, None);
+                if !js.owns_in_heap_frame(id) {
+                    bridge::set_document(js, id, None);
+                }
                 continue;
             }
             if let Some(spec) = Spec::read(
@@ -412,6 +454,7 @@ impl Tab {
                 id,
                 &self.resolve_base_url,
                 js.frames.written_docs.get(&id),
+                js.owns_in_heap_frame(id),
             ) {
                 specs.push((id, spec));
             }
@@ -421,9 +464,9 @@ impl Tab {
             .children
             .iter()
             .filter(|(id, child)| !specs.iter().any(|(n, s)| n == *id && *s == child.spec))
-            .map(|(&id, _)| id)
+            .map(|(&id, child)| (id, child.is_visual_mirror()))
             .collect::<Vec<_>>();
-        for id in stale {
+        for (id, was_mirror) in stale {
             self.frames.children.remove(&id);
             self.frames.surfaces.remove(&id);
             if self.frames.focus == Some(id) {
@@ -432,10 +475,12 @@ impl Tab {
             if self.frames.pressed == Some(id) {
                 self.frames.pressed = None;
             }
-            if !specs.iter().any(|(n, _)| *n == id) {
+            if !specs.iter().any(|(n, _)| *n == id) && !js.owns_in_heap_frame(id) {
                 js.frames.written_docs.remove(&id);
             }
-            bridge::detach(js, id);
+            if !was_mirror && !js.owns_in_heap_frame(id) {
+                bridge::detach(js, id);
+            }
         }
         self.frames.scanned = Some(js.doc.dirty_generation);
         js.frames.waiting = self
@@ -479,6 +524,7 @@ impl Tab {
         let mut waiting = 0;
         let mut loaded = Vec::new();
         for (&id, child) in &mut self.frames.children {
+            let visual_mirror = child.is_visual_mirror();
             let tab = &mut child.tab;
             let focused = self.page_focused && self.frames.focus == Some(id);
             tab.with_parent(&mut self.js, |child| {
@@ -510,6 +556,9 @@ impl Tab {
                         _ => rt.frames.outbox.push_back(m),
                     }
                 }
+            }
+            if visual_mirror {
+                continue;
             }
             if child.loaded == Some(tab.nav_generation) {
                 if let Some(rt) = &tab.js {

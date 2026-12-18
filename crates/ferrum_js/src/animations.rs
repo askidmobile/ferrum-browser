@@ -126,6 +126,9 @@ pub(crate) struct State {
     notices: VecDeque<(ObjId, &'static str)>,
 }
 impl State {
+    pub(crate) fn swap_realm_handles(&mut self, timeline: &mut Option<ObjId>) {
+        std::mem::swap(&mut self.timeline, timeline);
+    }
     pub(crate) fn busy(&self) -> bool {
         self.running || self.css.busy() || !self.notices.is_empty()
     }
@@ -1054,7 +1057,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
     );
     let clock = rt.alloc_obj(Some(timeline), ObjectKind::DocumentTimeline);
     rt.animations.timeline = Some(clock);
-    if let JsVal::Object(doc) = wrap_dom_node(rt, rt.doc.root()) {
+    if let JsVal::Object(doc) = wrap_dom_node(rt, rt.current_doc_root()) {
         rt.set_hidden(doc, "timeline", JsVal::Object(clock));
     }
     let (_, ep) = channels::interface(
