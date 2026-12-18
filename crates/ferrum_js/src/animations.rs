@@ -353,6 +353,86 @@ fn invalidate(rt: &mut JsRuntime) {
     rt.view.invalidate();
     rt.animations.dirty = true;
 }
+
+pub(crate) fn is_paint_only_property(name: &str) -> bool {
+    let name = name.strip_prefix("-webkit-").unwrap_or(name);
+    matches!(
+        name,
+        "opacity"
+            | "transform"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "background-color"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "box-shadow"
+            | "filter"
+            | "clip-path"
+    )
+}
+
+pub(crate) fn is_transform_property(name: &str) -> bool {
+    let name = name.strip_prefix("-webkit-").unwrap_or(name);
+    matches!(name, "transform" | "translate" | "rotate" | "scale")
+}
+
+fn effect_animates_transform(e: &Effect) -> bool {
+    if let Some((key, _, _)) = &e.transition {
+        return is_transform_property(key);
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| is_transform_property(k)))
+}
+
+fn effect_animates_filter(e: &Effect) -> bool {
+    let is_filter = |name: &str| {
+        let name = name.strip_prefix("-webkit-").unwrap_or(name);
+        name == "filter"
+    };
+    if let Some((key, _, _)) = &e.transition {
+        return is_filter(key);
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| is_filter(k)))
+}
+
+fn effect_needs_layout(rt: &JsRuntime, e: &Effect) -> bool {
+    let Some(target) = e.target else {
+        return false;
+    };
+    let Some(current) = rt.view.styles.get(&target) else {
+        return false;
+    };
+    if e.pseudo != PseudoTarget::None || !rt.animations.underlying.contains_key(&target) {
+        return true;
+    }
+    if effect_animates_filter(e) && current.filters.is_none() {
+        return true;
+    }
+    if effect_animates_transform(e) && !current.transforms.active() {
+        return true;
+    }
+    if let Some((key, _, _)) = &e.transition {
+        return !is_paint_only_property(key);
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| !is_paint_only_property(k)))
+}
 fn make_effect(
     rt: &mut JsRuntime,
     target: Option<NodeId>,
@@ -766,29 +846,104 @@ impl JsRuntime {
         }
         let mut samples = self.animations.underlying.clone();
         let mut paint_only=self.apply_effects(&mut samples) && self.animations.compositable;
-        if paint_only && samples.iter().any(|(id,st)|{
-            self.view.styles.get(id).is_none_or(|old|old.transforms.active()!=st.transforms.active())
-        }) {paint_only=false;}
+        if paint_only
+            && samples.iter().any(|(id, st)| {
+                self.view.styles.get(id).is_none_or(|old| {
+                    old.transforms.active() != st.transforms.active()
+                        || old.filters.is_some() != st.filters.is_some()
+                })
+            })
+        {
+            paint_only = false;
+        }
         Some((samples,paint_only))
     }
+    pub(crate) fn needs_transform_sync_for(&self, target: Option<NodeId>) -> bool {
+        if !self.animations.dirty || self.animations.active.is_empty() {
+            return false;
+        }
+        let mut transform_targets = Vec::new();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            if let Some(node) = e.target
+                && e.pseudo == PseudoTarget::None
+                && effect_animates_transform(e)
+            {
+                transform_targets.push(node);
+            }
+        }
+        if transform_targets.is_empty() {
+            return false;
+        }
+        let Some(mut cur) = target else {
+            return true;
+        };
+        for _ in 0..self.doc.nodes.len() {
+            if transform_targets.contains(&cur) {
+                return true;
+            }
+            let Some(parent) = self
+                .doc
+                .assigned_slot(cur)
+                .or(self.doc.nodes[cur.0].parent)
+                .or_else(|| self.doc.shadow(cur).map(|root| root.host))
+            else {
+                break;
+            };
+            cur = parent;
+        }
+        false
+    }
+
+    pub(crate) fn sample_node_animation(&self, node: NodeId) -> Option<ComputedStyle> {
+        let base = self.animations.underlying.get(&node)?;
+        let mut style = base.clone();
+        let time = self.now_ms();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            if e.target != Some(node) || e.pseudo != PseudoTarget::None {
+                continue;
+            }
+            let Some((progress, _)) = e.timing.sample(anim.time(time)) else {
+                continue;
+            };
+            let ctx = UnitContext {
+                font_size: style.font_size,
+                viewport_w: self.viewport_size.0,
+                viewport_h: self.viewport_size.1,
+                ..Default::default()
+            };
+            if let Some((key, from, to)) = &e.transition {
+                from.clone()
+                    .interpolate(to.clone(), progress as f32)
+                    .apply(key, &mut style);
+            } else {
+                for (key, val) in ferrum_css::motion::sample(
+                    &e.frames,
+                    progress,
+                    &style,
+                    ctx,
+                    e.interval_easing.as_deref(),
+                ) {
+                    val.apply(&key, &mut style);
+                }
+            }
+        }
+        Some(style)
+    }
+
     fn apply_effects(&self, styles: &mut HashMap<NodeId, ComputedStyle>) -> bool {
         let mut layers = true;
-        let simple = |name: &str| {
-            matches!(
-                name,
-                "opacity"
-                    | "transform"
-                    | "translate"
-                    | "rotate"
-                    | "scale"
-                    | "background-color"
-                    | "border-color"
-                    | "border-top-color"
-                    | "border-right-color"
-                    | "border-bottom-color"
-                    | "border-left-color"
-            )
-        };
         let time = self.now_ms();
         for &id in &self.animations.active {
             let Some(anim) = animation(self, id) else {
@@ -817,7 +972,7 @@ impl JsRuntime {
                 ..Default::default()
             };
             if let Some((key, from, to)) = &e.transition {
-                layers &= simple(key);
+                layers &= is_paint_only_property(key);
                 from.clone().interpolate(to.clone(), progress as f32).apply(key, style);
             } else {
                 for (key, val) in ferrum_css::motion::sample(
@@ -827,7 +982,7 @@ impl JsRuntime {
                     ctx,
                     e.interval_easing.as_deref(),
                 ) {
-                    layers &= simple(&key);
+                    layers &= is_paint_only_property(&key);
                     val.apply(&key, style);
                 }
             }
@@ -859,7 +1014,11 @@ pub(crate) fn tick(rt: &mut JsRuntime, now: f64) -> bool {
             }
         } else {
             if (!e.frames.is_empty() || e.transition.is_some()) && t >= e.timing.delay {
-                invalidate(rt);
+                if effect_needs_layout(rt, e) {
+                    invalidate(rt);
+                } else {
+                    rt.animations.dirty = true;
+                }
             }
             rt.animations.running = true;
         }

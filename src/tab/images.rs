@@ -476,6 +476,193 @@ impl Tab {
         self.spawn_net_task(request, NetResourceKind::Image { raw_src });
     }
 
+    fn parent_has_definite_height(&self, js: &JsRuntime, node_id: NodeId) -> bool {
+        use ferrum_css::{IntrinsicSize, LengthVal};
+        let mut cur = node_id;
+        for _ in 0..js.doc.nodes.len() {
+            let Some(parent) = js
+                .doc
+                .assigned_slot(cur)
+                .or(js.doc.nodes[cur.0].parent)
+                .or_else(|| js.doc.shadow(cur).map(|root| root.host))
+            else {
+                return false;
+            };
+            if parent == js.doc.root() {
+                return true;
+            }
+            let Some(pstyle) = self.styles.get(&parent) else {
+                return false;
+            };
+            if pstyle.height_intrinsic != IntrinsicSize::None {
+                return false;
+            }
+            match &pstyle.height {
+                LengthVal::Px(_) => return true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => return true,
+                LengthVal::Auto | LengthVal::None => return false,
+                _ => {
+                    // Percentage/calc heights are only definite if the ancestor
+                    // chain resolves to a definite containing-block height.
+                    cur = parent;
+                }
+            }
+        }
+        false
+    }
+
+    fn parent_has_definite_width(&self, js: &JsRuntime, node_id: NodeId) -> bool {
+        use ferrum_css::{Display, FloatMode, IntrinsicSize, LengthVal, Position};
+        let mut cur = node_id;
+        for _ in 0..js.doc.nodes.len() {
+            let Some(parent) = js
+                .doc
+                .assigned_slot(cur)
+                .or(js.doc.nodes[cur.0].parent)
+                .or_else(|| js.doc.shadow(cur).map(|root| root.host))
+            else {
+                return false;
+            };
+            if parent == js.doc.root() {
+                return true;
+            }
+            let Some(pstyle) = self.styles.get(&parent) else {
+                return false;
+            };
+            if pstyle.width_intrinsic != IntrinsicSize::None
+                || pstyle.min_width_intrinsic != IntrinsicSize::None
+                || pstyle.max_width_intrinsic != IntrinsicSize::None
+            {
+                return false;
+            }
+            match &pstyle.width {
+                LengthVal::Px(_) => return true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => return true,
+                LengthVal::Auto | LengthVal::None => {
+                    // Only a normal-flow block container fills its parent's
+                    // width without shrink-to-fit sizing.
+                    if pstyle.display != Display::Block
+                        || pstyle.float != FloatMode::None
+                        || matches!(pstyle.position, Position::Absolute | Position::Fixed)
+                    {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                _ => {
+                    cur = parent;
+                }
+            }
+        }
+        false
+    }
+
+    fn img_has_definite_box(&self, js: &JsRuntime, node_id: NodeId, style: &ComputedStyle) -> bool {
+        use ferrum_css::{IntrinsicSize, LengthVal};
+        if style.min_width_intrinsic != IntrinsicSize::None
+            || style.max_width_intrinsic != IntrinsicSize::None
+        {
+            return false;
+        }
+        let definite_w = style.width_intrinsic == IntrinsicSize::None
+            && match &style.width {
+                LengthVal::Px(_) => true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => true,
+                LengthVal::Auto | LengthVal::None => false,
+                _ => self.parent_has_definite_width(js, node_id),
+            };
+        let definite_h = style.height_intrinsic == IntrinsicSize::None
+            && match &style.height {
+                LengthVal::Px(_) => true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => true,
+                LengthVal::Auto | LengthVal::None => false,
+                _ => self.parent_has_definite_height(js, node_id),
+            };
+        if definite_w && definite_h {
+            return true;
+        }
+        if style.aspect_ratio.is_some() {
+            if definite_w && matches!(style.height, LengthVal::Auto | LengthVal::None) {
+                return true;
+            }
+            if definite_h && matches!(style.width, LengthVal::Auto | LengthVal::None) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn image_decode_needs_layout(
+        &self,
+        keys: &[&str],
+        old_dims: Option<(u32, u32)>,
+        new_dims: (u32, u32),
+    ) -> bool {
+        if self.layout.is_none() || self.needs_style_and_layout {
+            return true;
+        }
+        if old_dims == Some(new_dims) {
+            return false;
+        }
+        let Some(js) = self.js.as_ref() else {
+            return true;
+        };
+        for (&node_id, selection) in &js.doc.image_sources {
+            if !keys.contains(&selection.key()) {
+                continue;
+            }
+            let Some(style) = self.styles.get(&node_id) else {
+                continue;
+            };
+            if style.display == ferrum_css::Display::None {
+                continue;
+            }
+            if !self.img_has_definite_box(js, node_id, style) {
+                return true;
+            }
+        }
+        for (&node_id, style) in self.styles.iter() {
+            if style.display == ferrum_css::Display::None {
+                continue;
+            }
+            if style
+                .content_url
+                .as_deref()
+                .is_some_and(|u| keys.contains(&u))
+            {
+                return true;
+            }
+            if let Some(el) = js.doc.as_element(node_id) {
+                if el.tag_name == "input"
+                    && el
+                        .get_attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("image"))
+                    && el.get_attr("src").is_some_and(|u| keys.contains(&u))
+                {
+                    return true;
+                }
+                if el.tag_name == "object"
+                    && el.get_attr("data").is_some_and(|u| keys.contains(&u))
+                {
+                    return true;
+                }
+                if el.tag_name == "video"
+                    && el.get_attr("poster").is_some_and(|u| keys.contains(&u))
+                {
+                    return true;
+                }
+                if el.tag_name == "img"
+                    && !js.doc.image_sources.contains_key(&node_id)
+                    && el.get_attr("src").is_some_and(|u| keys.contains(&u))
+                    && !self.img_has_definite_box(js, node_id, style)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn decoded_image(&mut self, raw_src: String, image: Option<ImageResource>) {
         // Account for the decoded pixels across all frames, not the compressed response length.
         // Full-resolution pixels are shared by layout, scripting and painting.
@@ -493,16 +680,29 @@ impl Tab {
             });
         let is_animated = image.as_ref().is_some_and(ImageResource::is_animated);
         let success = image.is_some();
-        for alias in self
+        let aliases = self
             .image_queue
             .aliases
             .remove(&raw_src)
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let needs_layout = if let Some(img) = image.as_ref() {
+            let old_dims = self.images.get(&raw_src).map(|old| (old.width, old.height));
+            let mut keys: Vec<&str> = Vec::with_capacity(1 + aliases.len());
+            keys.push(&raw_src);
+            for alias in &aliases {
+                keys.push(alias);
+            }
+            self.image_decode_needs_layout(&keys, old_dims, (img.width, img.height))
+        } else {
+            false
+        };
+        for alias in aliases {
             if let Some(image) = image.as_ref() {
                 self.images.insert(alias.clone(), image.clone());
                 if let Some(js) = &mut self.js {
-                    js.view.invalidate();
+                    if needs_layout {
+                        js.view.invalidate();
+                    }
                     js.images.insert(alias.clone(), image.clone());
                 }
             } else {
@@ -524,11 +724,17 @@ impl Tab {
                 }
             }
             self.image_queue.bytes = self.image_queue.bytes.saturating_add(new_bytes);
-            self.needs_style_and_layout = true;
+            if needs_layout {
+                self.needs_style_and_layout = true;
+            }
+            self.video_only_nodes.clear();
+            self.bump_paint_epoch();
             self.needs_repaint = true;
             self.image_queue.failed.remove(&raw_src);
             if let Some(js) = &mut self.js {
-                js.view.invalidate();
+                if needs_layout {
+                    js.view.invalidate();
+                }
                 js.images.insert(raw_src.clone(), image);
             }
         } else {
@@ -1429,6 +1635,153 @@ mod stop_loading_tests {
         assert!(
             res.strict_eq(&ferrum_js::JsVal::str("255,0,0,255,0,0,255,255")),
             "expected GIF frame 0 (red) and APNG default IDAT (blue), got {res:?}"
+        );
+    }
+
+    #[test]
+    fn decoded_image_fixed_size_img_skips_relayout_while_auto_sized_triggers_relayout() {
+        let mut storage = BrowserStorage::in_memory();
+        let mut tab = Tab::empty(
+            1,
+            Url::parse("https://example.test/").unwrap(),
+            HttpClient::new(),
+            &storage,
+            800.0,
+            600.0,
+        );
+        tab.install_html_document(
+            Url::parse("https://example.test/").unwrap(),
+            r#"<!doctype html>
+            <img id="fixed" src="https://example.test/fixed.png" width="100" height="100">
+            <img id="auto" src="https://example.test/auto.png">
+            <div style="height:auto"><div style="height:50%"><img id="pct" src="https://example.test/pct.png" style="width:100px;height:100%"></div></div>
+            <object id="obj" data="https://example.test/obj.png">fallback</object>"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+        assert!(tab.layout.is_some());
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        assert!(tab.js.as_ref().unwrap().view.is_valid());
+
+        let img = ImageResource::from(RgbaImage::new(64, 48));
+        tab.decoded_image("https://example.test/fixed.png".into(), Some(img.clone()));
+        assert!(tab.needs_repaint, "fixed-size img decode must still trigger repaint");
+        assert!(
+            !tab.needs_style_and_layout,
+            "fixed-size img decode must not trigger full style+layout"
+        );
+        assert!(
+            tab.js.as_ref().unwrap().view.is_valid(),
+            "fixed-size img decode must not invalidate js.view"
+        );
+
+        tab.needs_repaint = false;
+        tab.decoded_image("https://example.test/auto.png".into(), Some(img.clone()));
+        assert!(tab.needs_repaint, "auto-sized img decode must trigger repaint");
+        assert!(
+            tab.needs_style_and_layout,
+            "auto-sized img decode must trigger style+layout"
+        );
+
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        tab.decoded_image("https://example.test/pct.png".into(), Some(img.clone()));
+        assert!(
+            tab.needs_style_and_layout,
+            "unresolved percentage-height ancestor chain must trigger style+layout"
+        );
+
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        tab.decoded_image("https://example.test/obj.png".into(), Some(img));
+        assert!(
+            tab.needs_style_and_layout,
+            "<object data=...> image decode must trigger style+layout"
+        );
+    }
+
+    #[test]
+    fn tick_input_drains_completed_rx_image_and_net_waker_fires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut storage = BrowserStorage::in_memory();
+        let mut tab = Tab::empty(
+            1,
+            Url::parse("https://example.test/").unwrap(),
+            HttpClient::new(),
+            &storage,
+            800.0,
+            600.0,
+        );
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        tab.set_net_waker(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        tab.install_html_document(
+            Url::parse("https://example.test/").unwrap(),
+            r#"<!doctype html><img id="card" src="https://example.test/card.png" width="120" height="120">"#
+                .into(),
+            None,
+            None,
+            &mut storage,
+        );
+        let mut fonts = FontSystem::new();
+        tab.ensure_layout(&mut fonts);
+        // Simulate a recent full JS tick so `tick_input` does NOT fall back to `tick()`.
+        tab.last_full_js_tick_at = Some(std::time::Instant::now());
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+
+        let decoded = ImageResource::from(RgbaImage::new(120, 120));
+        let raw_src = "https://example.test/card.png".to_string();
+        tab.tx
+            .send(NetWorkerMsg {
+                generation: tab.fetch_generation,
+                kind: NetResourceKind::Image {
+                    raw_src: raw_src.clone(),
+                },
+                req_method: "GET".into(),
+                req_url: raw_src.clone(),
+                result: Err("synthetic".into()),
+                decoded: Some(decoded),
+                favicon: None,
+                font: None,
+                stylesheet: None,
+                parsed_script: None,
+                from_preload: false,
+            })
+            .unwrap();
+        tab.tick_input(&mut storage);
+        assert!(
+            tab.images.contains_key(&raw_src),
+            "tick_input must drain completed image deliveries from self.rx immediately"
+        );
+        assert!(tab.needs_repaint);
+        assert!(
+            !tab.needs_style_and_layout,
+            "fixed-size img delivered during tick_input must stay repaint-only"
+        );
+
+        // Verify `net_waker` is invoked when a background network task completes.
+        let req = HttpRequest::get(Url::parse("http://127.0.0.1:1/unreachable-waker-test").unwrap());
+        tab.spawn_net_task(
+            req,
+            NetResourceKind::Image {
+                raw_src: "http://127.0.0.1:1/unreachable-waker-test".into(),
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while wakes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "net_waker must be invoked when a network task finishes"
         );
     }
 }

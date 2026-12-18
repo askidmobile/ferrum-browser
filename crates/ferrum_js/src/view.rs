@@ -45,8 +45,31 @@ pub struct View {
     pub pending_elements: HashSet<NodeId>,
     pub content_size: (f32, f32),
     pending_target: Option<(NodeId, Alignment)>,
+    /// Set when the script-side snapshot (`layout`/`styles`) was updated with
+    /// animated paint layers (copy-on-write fork). The host adopts the fork
+    /// instead of rebuilding layout.
+    forked: bool,
 }
 impl View {
+    /// Returns `true` once after the script runtime forked the layout snapshot
+    /// to apply animated layers synchronously.
+    pub fn take_forked(&mut self) -> bool {
+        std::mem::take(&mut self.forked)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.generation.is_some()
+    }
+
+    pub fn sync_paint_styles(
+        &mut self,
+        styles: Rc<HashMap<NodeId, ComputedStyle>>,
+        generation: u64,
+    ) {
+        self.styles = styles;
+        self.generation = Some(generation);
+    }
+
     pub(crate) fn scroll_axes(&self) -> ferrum_layout::ScrollAxes<'_> {
         ferrum_layout::ScrollAxes { x: &self.offsets_x, y: &self.offsets }
     }

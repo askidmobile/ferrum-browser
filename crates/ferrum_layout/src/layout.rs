@@ -603,23 +603,60 @@ impl LayoutTree {
 
     /// Apply a sample of paint-only properties without rebuilding line boxes.
     /// Hit testing, sticky positioning and the paint pass share this tree.
-    pub fn update_layers(&mut self, layers: &HashMap<NodeId, ComputedStyle>) {
+    /// Returns `true` if any box bounds changed (e.g. via `transform`).
+    pub fn update_layers(&mut self, layers: &HashMap<NodeId, ComputedStyle>) -> bool {
         if layers.is_empty() {
-            return;
+            return false;
         }
-        fn visit(node: &mut LayoutNode, layers: &HashMap<NodeId, ComputedStyle>) {
+        fn visit(
+            node: &mut LayoutNode,
+            layers: &HashMap<NodeId, ComputedStyle>,
+            bounds_changed: &mut bool,
+            stacking_changed: &mut bool,
+        ) {
             if let Some(style) = node.dom_node.and_then(|id| layers.get(&id)) {
                 let bb = node.dims.border_box();
                 let old = node.style.transforms.resolve(bb.width, bb.height);
                 let new = style.transforms.resolve(bb.width, bb.height);
-                node.translate_subtree(new.e - old.e, new.f - old.f);
+                let dx = new.e - old.e;
+                let dy = new.f - old.f;
+                if dx != 0.0 || dy != 0.0 {
+                    node.translate_subtree(dx, dy);
+                    *bounds_changed = true;
+                }
+                if node.style.transforms != style.transforms {
+                    *bounds_changed = true;
+                    *stacking_changed = true;
+                }
+                if node.style.opacity != style.opacity
+                    || node.style.filters != style.filters
+                    || node.style.box_shadows != style.box_shadows
+                    || node.style.has_clip_path != style.has_clip_path
+                    || node.style.clip_inset != style.clip_inset
+                    || node.style.clip_path != style.clip_path
+                    || node.style.border_radius != style.border_radius
+                    || node.style.border_radius_len != style.border_radius_len
+                {
+                    *stacking_changed = true;
+                }
                 node.style.transforms = style.transforms.clone();
                 node.style.opacity = style.opacity;
                 node.style.background_color = style.background_color;
+                node.style.background_pos_x = style.background_pos_x;
+                node.style.background_pos_y = style.background_pos_y;
+                node.style.background_layers = style.background_layers.clone();
                 node.style.border_top_color = style.border_top_color;
                 node.style.border_right_color = style.border_right_color;
                 node.style.border_bottom_color = style.border_bottom_color;
                 node.style.border_left_color = style.border_left_color;
+                node.style.border_current_color = style.border_current_color;
+                node.style.border_radius = style.border_radius;
+                node.style.border_radius_len = style.border_radius_len.clone();
+                node.style.box_shadows = style.box_shadows.clone();
+                node.style.filters = style.filters.clone();
+                node.style.has_clip_path = style.has_clip_path;
+                node.style.clip_inset = style.clip_inset.clone();
+                node.style.clip_path = style.clip_path.clone();
             }
             for run in &mut node.text_runs {
                 if let Some(style) = layers.get(&run.style_node) {
@@ -631,19 +668,25 @@ impl LayoutTree {
                 }
             }
             for c in &mut node.children {
-                visit(c, layers);
+                visit(c, layers, bounds_changed, stacking_changed);
             }
         }
-        visit(&mut self.root, layers);
-        // Opacity crossing 1 can create or remove a stacking context.
-        self.node_bounds.clear();
-        self.content_height = self.viewport_height;
-        record_bounds(&mut self.root, &mut self.node_bounds, &mut self.content_height, false, None);
-        let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
-        self.plan = prepared.steps;
-        self.static_nodes = prepared.static_nodes;
-        self.dom_to_index = prepared.dom_to_index;
-        self.invalidate_placements();
+        let mut bounds_changed = false;
+        let mut stacking_changed = false;
+        visit(&mut self.root, layers, &mut bounds_changed, &mut stacking_changed);
+        if bounds_changed || stacking_changed {
+            // Transforms or opacity/filter/clip-path changes can move boxes
+            // or create/remove a stacking context.
+            self.node_bounds.clear();
+            self.content_height = self.viewport_height;
+            record_bounds(&mut self.root, &mut self.node_bounds, &mut self.content_height, false, None);
+            let prepared = crate::stacking::prepare(&self.root, &self.modal_dialogs);
+            self.plan = prepared.steps;
+            self.static_nodes = prepared.static_nodes;
+            self.dom_to_index = prepared.dom_to_index;
+            self.invalidate_placements();
+        }
+        bounds_changed
     }
 }
 

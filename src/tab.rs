@@ -446,6 +446,8 @@ pub struct Tab {
     last_js_tick_at: Option<std::time::Instant>,
     last_js_tick_cost: std::time::Duration,
     layout_deferrable: bool,
+    last_img_scan_len: usize,
+    net_waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Tab {
@@ -591,6 +593,37 @@ impl Tab {
             last_js_tick_at: None,
             last_js_tick_cost: std::time::Duration::ZERO,
             layout_deferrable: false,
+            last_img_scan_len: 0,
+            net_waker: None,
+        }
+    }
+
+    pub(super) fn set_net_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.net_waker = Some(waker);
+    }
+
+    fn scan_eager_images(&mut self) {
+        let (new_imgs, has_changed) = {
+            let Some(js) = self.js.as_ref() else {
+                return;
+            };
+            let len = js.doc.nodes.len();
+            let start = self.last_img_scan_len.min(len);
+            let mut imgs = Vec::new();
+            for idx in start..len {
+                let nid = NodeId(idx);
+                let Some(el) = js.doc.as_element(nid) else {
+                    continue;
+                };
+                if el.tag_name == "img" && js.doc.composed_root(nid) == js.doc.root() {
+                    imgs.push(nid);
+                }
+            }
+            self.last_img_scan_len = len;
+            (imgs, js.has_changed_images())
+        };
+        if !new_imgs.is_empty() || has_changed {
+            self.select_images(new_imgs);
         }
     }
 
@@ -1086,6 +1119,7 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
+        self.last_img_scan_len = 0;
         self.bump_paint_epoch();
         self.styles = Rc::default();
         self.images.clear();
@@ -1253,6 +1287,9 @@ impl Tab {
             parsed_script,
             from_preload: true,
         });
+        if let Some(waker) = &self.net_waker {
+            waker();
+        }
     }
 
     fn start_preload(&mut self, nid: NodeId, url: Url, as_kind: PreloadAs, req: HttpRequest) {
@@ -1620,11 +1657,13 @@ impl Tab {
     }
 
     fn pump_network(&mut self) {
-        while self.active_downloads < 12 {
+        const MAX_ACTIVE_DOWNLOADS: usize = 28;
+        while self.active_downloads < MAX_ACTIVE_DOWNLOADS {
             let Some((req, kind)) = self.queue.pop_front() else { break; };
             self.active_downloads += 1;
             let generation = self.fetch_generation;
             let tx = self.tx.clone();
+            let net_waker = self.net_waker.clone();
             let client = self.http.clone();
             let req_method = req.method.clone();
             let req_url = req.url.to_string();
@@ -1680,6 +1719,9 @@ impl Tab {
                             parsed_script: None,
                             from_preload: false,
                         });
+                        if let Some(waker) = &net_waker {
+                            waker();
+                        }
                         return;
                     }
                     // Free the HTTP transport worker immediately and run CPU-bound
@@ -1813,6 +1855,9 @@ impl Tab {
                                 parsed_script,
                                 from_preload: false,
                             });
+                            if let Some(waker) = &net_waker {
+                                waker();
+                            }
                         }
                     });
                 },
@@ -1878,6 +1923,7 @@ impl Tab {
         self.last_js_tick_at = None;
         self.last_js_tick_cost = std::time::Duration::ZERO;
         self.layout_deferrable = false;
+        self.last_img_scan_len = 0;
         self.bump_paint_epoch();
         self.fetched_bg_urls.clear();
         self.fetched_css_urls.clear();
@@ -2332,6 +2378,7 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::SvgSprite);
         }
         self.select_images(image_nodes);
+        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in image_urls.into_iter().take(128) {
             let mut req = HttpRequest::subresource_get(img_url, &final_url);
@@ -2469,6 +2516,25 @@ impl Tab {
             self.wheel_retest_after = None;
             self.retest_pointer();
         }
+        self.drain_net_rx(storage, tick_start, net_budget_ms, script_deadline, &mut action);
+        self.tick_after_net(
+            storage,
+            script_deadline,
+            recent_scroll,
+            playing_media,
+            image_anim_changed,
+            action,
+        )
+    }
+
+    fn drain_net_rx(
+        &mut self,
+        storage: &mut BrowserStorage,
+        tick_start: std::time::Instant,
+        net_budget_ms: Option<u128>,
+        script_deadline: Option<std::time::Instant>,
+        action: &mut TabAction,
+    ) {
         // 1. Drain completed background network tasks (time-sliced once first layout or media is active)
         while let Ok(msg) = self.rx.try_recv() {
             if ferrum_js::Interrupt::requested() {
@@ -2555,7 +2621,7 @@ impl Tab {
                             let html = generate_download_failed_page(self.dark_mode, self.language);
                             self.install_html_document(final_url, html, None, None, storage);
                         }
-                        action = TabAction::TitleOrUrlChanged;
+                        *action = TabAction::TitleOrUrlChanged;
                         continue;
                     }
 
@@ -2596,7 +2662,7 @@ impl Tab {
                         } else { resp.text() };
                         self.install_html_document(final_url, html, None, resp.csp, storage);
                     }
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::MainDocument, Err(err)) => {
                     if self.frames.context.is_some() {
@@ -2626,7 +2692,7 @@ impl Tab {
                         None,
                         storage,
                     );
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Ok(resp)) => {
                     self.record_net_log(&msg.req_method, &resp);
@@ -2641,7 +2707,7 @@ impl Tab {
                         None,
                         storage,
                     );
-                    action = TabAction::TitleOrUrlChanged;
+                    *action = TabAction::TitleOrUrlChanged;
                 }
                 (NetResourceKind::ViewSourceDocument { original_url }, Err(err)) => {
                     let err_html =
@@ -2944,7 +3010,17 @@ impl Tab {
                 break;
             }
         }
+    }
 
+    fn tick_after_net(
+        &mut self,
+        storage: &mut BrowserStorage,
+        script_deadline: Option<std::time::Instant>,
+        recent_scroll: bool,
+        playing_media: bool,
+        image_anim_changed: bool,
+        mut action: TabAction,
+    ) -> TabAction {
         if ferrum_js::Interrupt::requested() {
             return action;
         }
@@ -3000,7 +3076,7 @@ impl Tab {
             let js_gap = if heavy_js && recent_scroll {
                 (self.last_js_tick_cost * 3).clamp(
                     std::time::Duration::from_millis(16),
-                    std::time::Duration::from_millis(400),
+                    std::time::Duration::from_millis(50),
                 )
             } else {
                 std::time::Duration::ZERO
@@ -3134,6 +3210,7 @@ impl Tab {
             }
         }
         if dom_mutated_in_tick {
+            self.scan_eager_images();
             self.sync_rendered_image_animations(std::time::Instant::now());
         }
         if ferrum_js::Interrupt::requested() {
@@ -3199,17 +3276,35 @@ impl Tab {
         }
         self.deferred_tick_work = false;
         let mut action = TabAction::None;
-        let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
+        let tick_start = std::time::Instant::now();
         let image_anim_changed = self.advance_animated_images();
         let playing_media = self.has_playing_media();
         // A continuous stream of wheel events must still allow network
         // completions, timers and MediaSource appends to make progress.
-        let max_gap = if playing_media { 48 } else { 120 };
+        let max_gap = 48;
         if self.last_full_js_tick_at.is_none_or(|last| {
             last.elapsed() >= std::time::Duration::from_millis(max_gap)
         }) && (playing_media || self.is_loading() || self.js.as_ref().is_some_and(|js| js.has_pending_requests())) {
             return self.tick(storage);
         }
+        // Drain completed network/image deliveries with a tight budget so
+        // loaded images and subresources are never trapped in `self.rx`
+        // during scroll gestures.
+        self.drain_net_rx(
+            storage,
+            tick_start,
+            Some(4),
+            Some(tick_start + std::time::Duration::from_millis(4)),
+            &mut action,
+        );
+        if ferrum_js::Interrupt::requested() {
+            return action;
+        }
+        self.nearby_images();
+        if let Some(js) = &mut self.js {
+            js.flush_image_events();
+        }
+        let was_non_video_dirty = self.needs_repaint && self.video_only_nodes.is_empty();
         let mut bump_epoch = false;
         let mut title_changed = false;
         let mut js_scroll = None;
@@ -3450,6 +3545,14 @@ impl Tab {
 
     fn refresh_animated_layers(&mut self) -> bool {
         let (Some(js), Some(tree)) = (&mut self.js, &mut self.layout) else { return false; };
+        if js.view.take_forked() && !js.dom_mutated {
+            // The script runtime applied animated layers to a copy-on-write fork of
+            // the snapshot (synchronous geometry reads / observers). Adopt it.
+            if let Some(forked) = js.view.layout.as_ref() {
+                *tree = Rc::clone(forked);
+                self.styles = Rc::clone(&js.view.styles);
+            }
+        }
         if js.dom_mutated || js.view.layout.as_ref().is_none_or(|previous| !Rc::ptr_eq(previous, tree))
             || !Rc::ptr_eq(&js.view.styles, &self.styles)
             || Rc::strong_count(tree) != 2 || Rc::strong_count(&self.styles) != 2
@@ -3463,7 +3566,11 @@ impl Tab {
         // Release the script snapshot while updating the same allocations.
         js.view.layout = None;
         js.view.styles = Rc::default();
-        if paint_only { Rc::make_mut(tree).update_layers(&layers); }
+        let bounds_changed = if paint_only {
+            Rc::make_mut(tree).update_layers(&layers)
+        } else {
+            true
+        };
         Rc::make_mut(&mut self.styles).extend(layers);
         if !paint_only {
             // Geometry changes need a new box tree, but the unchanged DOM,
@@ -3477,7 +3584,12 @@ impl Tab {
             }));
         }
         js.acknowledge_animation();
-        view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        if !paint_only || bounds_changed {
+            view::publish(js, tree, &self.styles, &mut self.elem_scroll_x, &mut self.elem_scroll_y);
+        } else {
+            js.view
+                .sync_paint_styles(Rc::clone(&self.styles), js.doc.dirty_generation);
+        }
         js.view.layout = Some(Rc::clone(tree));
         self.bump_paint_epoch();
         self.sync_rendered_image_animations(std::time::Instant::now());
@@ -3789,6 +3901,9 @@ impl Tab {
                 return;
             }
         }
+        // Kick off eager `<img>` downloads before the CSS cascade & layout pass
+        // so network fetches overlap with style/layout computation.
+        self.scan_eager_images();
         let Some(js) = &mut self.js else {
             return;
         };
@@ -4214,6 +4329,7 @@ impl Tab {
             self.spawn_net_task(req, NetResourceKind::Image { raw_src });
         }
         self.select_images(image_nodes);
+        self.last_img_scan_len = self.js.as_ref().map_or(0, |js| js.doc.nodes.len());
         self.nearby_images();
         self.sync_rendered_image_animations(std::time::Instant::now());
         for (raw_src, img_url) in pending_img_fetches {

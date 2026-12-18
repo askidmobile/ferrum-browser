@@ -333,7 +333,12 @@ fn keyword<T: std::fmt::Debug>(name: T) -> String {
 }
 pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> String {
     rt.flush_element_layout(n);
-    let fallback = if rt.view.styles.contains_key(&n) {
+    let animated_style = if rt.animation_changed() && pseudo == 0 {
+        rt.sample_node_animation(n)
+    } else {
+        None
+    };
+    let fallback = if animated_style.is_some() || rt.view.styles.contains_key(&n) {
         None
     } else if rt.doc.as_element(n).is_some() {
         crate::web_apis::compute_element_style_for_js(rt, n)
@@ -343,7 +348,11 @@ pub(crate) fn resolved(rt: &mut JsRuntime, n: NodeId, pseudo: i8, k: &str) -> St
     // If a document exceeded its layout-read budget in this task, retain
     // CSS initial values instead of returning an invalid empty dimension.
     let initial;
-    let style=if let Some(style)=rt.view.styles.get(&n).or(fallback.as_ref()){
+    let style = if let Some(style) = animated_style
+        .as_ref()
+        .or_else(|| rt.view.styles.get(&n))
+        .or(fallback.as_ref())
+    {
         style
     }else if rt.doc.composed_root(n)==rt.doc.root(){
         initial=ferrum_css::ComputedStyle::default();
