@@ -8,10 +8,14 @@
 //! - Simple lossless (`VP8L`) and simple lossy (`VP8 `)
 //! - Extended format (`VP8X`) with optional `ALPH` (uncompressed & lossless VP8L,
 //!   None / Horizontal / Vertical / Gradient unfiltering)
-//! - First-frame extraction for animated WebP (`ANMF` + `ANIM`)
+//! - Multi-frame animated WebP (`ANIM` background color & loop count + all `ANMF`
+//!   chunks with offset, duration, alpha-blending vs overwrite, and background disposal)
 //! - Skips metadata chunks (`ICCP`, `EXIF`, `XMP `, etc.)
 
-use crate::RgbaImage;
+use crate::anim::{clamp_frame_delay_ms, composite_subrect, fill_rect};
+use crate::{
+    AnimationFrame, ImageResource, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES, RgbaImage,
+};
 
 mod vp8;
 mod vp8_tables;
@@ -22,8 +26,47 @@ mod tests;
 pub(crate) const MAX_WEBP_DIM: u32 = 16384;
 pub(crate) const MAX_WEBP_PIXELS: u64 = 64 * 1024 * 1024;
 
-/// Decodes a RIFF `WEBP` byte buffer into an unpremultiplied 8-bit `RgbaImage`.
+/// Decodes a RIFF `WEBP` byte buffer into an unpremultiplied 8-bit `RgbaImage`
+/// (first frame for animated WebP).
 pub fn decode_webp(bytes: &[u8]) -> Result<RgbaImage, String> {
+    match decode_webp_internal(bytes, 1, MAX_ANIMATION_TOTAL_BYTES)? {
+        DecodedWebp::Static(img) => Ok(img),
+        DecodedWebp::Animated { mut frames, .. } => Ok(frames.remove(0).image),
+    }
+}
+
+/// Decodes a RIFF `WEBP` byte buffer into an `ImageResource`, preserving all
+/// animation frames (`ANIM` + `ANMF`) with bounded memory limits.
+pub fn decode_webp_resource(bytes: &[u8]) -> Result<ImageResource, String> {
+    decode_webp_resource_with_limits(bytes, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_BYTES)
+}
+
+pub(crate) fn decode_webp_resource_with_limits(
+    bytes: &[u8],
+    max_frames: usize,
+    max_total_bytes: usize,
+) -> Result<ImageResource, String> {
+    match decode_webp_internal(bytes, max_frames, max_total_bytes)? {
+        DecodedWebp::Static(img) => Ok(ImageResource::from(img)),
+        DecodedWebp::Animated { frames, loop_count } => {
+            ImageResource::from_frames_with_limits(frames, loop_count, max_frames, max_total_bytes)
+        }
+    }
+}
+
+enum DecodedWebp {
+    Static(RgbaImage),
+    Animated {
+        frames: Vec<AnimationFrame>,
+        loop_count: u32,
+    },
+}
+
+fn decode_webp_internal(
+    bytes: &[u8],
+    max_frames: usize,
+    max_total_bytes: usize,
+) -> Result<DecodedWebp, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err(String::from("WebP: invalid RIFF/WEBP header"));
     }
@@ -41,9 +84,9 @@ pub fn decode_webp(bytes: &[u8]) -> Result<RgbaImage, String> {
     };
 
     match &fourcc {
-        b"VP8L" => vp8l::decode_vp8l(payload),
-        b"VP8 " => vp8::decode_vp8(payload),
-        b"VP8X" => decode_vp8x(payload, &payload_area[pos..]),
+        b"VP8L" => vp8l::decode_vp8l(payload).map(DecodedWebp::Static),
+        b"VP8 " => vp8::decode_vp8(payload).map(DecodedWebp::Static),
+        b"VP8X" => decode_vp8x(payload, &payload_area[pos..], max_frames, max_total_bytes),
         _ => Err(format!(
             "WebP: unsupported primary chunk {:?}",
             std::str::from_utf8(&fourcc).unwrap_or("????")
@@ -91,7 +134,12 @@ fn validate_dims(width: u32, height: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_vp8x(vp8x: &[u8], rest: &[u8]) -> Result<RgbaImage, String> {
+fn decode_vp8x(
+    vp8x: &[u8],
+    rest: &[u8],
+    max_frames: usize,
+    max_total_bytes: usize,
+) -> Result<DecodedWebp, String> {
     if vp8x.len() < 10 {
         return Err(String::from("WebP: truncated VP8X header"));
     }
@@ -99,40 +147,141 @@ fn decode_vp8x(vp8x: &[u8], rest: &[u8]) -> Result<RgbaImage, String> {
     let canvas_h = read_u24_le(&vp8x[7..10]) + 1;
     validate_dims(canvas_w, canvas_h)?;
 
+    let canvas_bytes = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| String::from("WebP: canvas byte size overflow"))?;
+
     let mut pos = 0usize;
     let mut alph_chunk: Option<&[u8]> = None;
+    let mut anim_bg: [u8; 4] = [0, 0, 0, 0];
+    let mut loop_count: u32 = 0;
+    let mut canvas: Option<RgbaImage> = None;
+    let mut frames: Vec<AnimationFrame> = Vec::new();
+    let mut total_bytes = 0usize;
 
     while let Some((fourcc, payload)) = next_chunk(rest, &mut pos)? {
         match &fourcc {
-            b"ICCP" | b"EXIF" | b"XMP " | b"ANIM" => {}
+            b"ICCP" | b"EXIF" | b"XMP " => {}
+            b"ANIM" => {
+                if payload.len() >= 6 {
+                    // RFC 9649 §2.7.1: Background Color is stored in [B, G, R, A] byte order.
+                    anim_bg = [payload[2], payload[1], payload[0], payload[3]];
+                    loop_count = u16::from_le_bytes([payload[4], payload[5]]) as u32;
+                }
+            }
             b"ALPH" => {
                 alph_chunk = Some(payload);
             }
-            b"VP8 " => {
+            b"VP8 " if frames.is_empty() => {
                 let mut img = vp8::decode_vp8(payload)?;
                 if let Some(alph) = alph_chunk {
                     apply_alpha_chunk(&mut img, alph)?;
                 }
-                return Ok(img);
+                return Ok(DecodedWebp::Static(img));
             }
-            b"VP8L" => {
-                return vp8l::decode_vp8l(payload);
+            b"VP8L" if frames.is_empty() => {
+                return vp8l::decode_vp8l(payload).map(DecodedWebp::Static);
             }
             b"ANMF" => {
-                return decode_anmf_first_frame(payload, canvas_w, canvas_h);
+                if !frames.is_empty()
+                    && (frames.len() >= max_frames
+                        || total_bytes
+                            .checked_add(canvas_bytes)
+                            .is_none_or(|n| n > max_total_bytes))
+                {
+                    break;
+                }
+
+                let parsed = match decode_anmf_chunk(payload) {
+                    Ok(frame) => frame,
+                    Err(e) if frames.is_empty() => return Err(e),
+                    Err(_) => break,
+                };
+
+                // Zero-copy fast path for single-frame extraction when full-canvas opaque/overwrite.
+                if max_frames == 1
+                    && parsed.frame_x == 0
+                    && parsed.frame_y == 0
+                    && parsed.image.width == canvas_w
+                    && parsed.image.height == canvas_h
+                    && (!parsed.alpha_blend || anim_bg == [0, 0, 0, 0])
+                {
+                    return Ok(DecodedWebp::Static(parsed.image));
+                }
+
+                let canvas_img = match canvas.as_mut() {
+                    Some(c) => c,
+                    None => {
+                        let mut c = RgbaImage::try_new(canvas_w, canvas_h)?;
+                        if anim_bg != [0, 0, 0, 0] {
+                            fill_rect(&mut c, 0, 0, canvas_w, canvas_h, anim_bg);
+                        }
+                        canvas.insert(c)
+                    }
+                };
+
+                composite_subrect(
+                    canvas_img,
+                    &parsed.image,
+                    parsed.frame_x,
+                    parsed.frame_y,
+                    parsed.frame_w,
+                    parsed.frame_h,
+                    parsed.alpha_blend,
+                );
+
+                if max_frames == 1 {
+                    return Ok(DecodedWebp::Static(canvas.take().unwrap()));
+                }
+
+                let snapshot = canvas_img.try_clone()?;
+                frames.push(AnimationFrame {
+                    image: snapshot,
+                    delay_ms: parsed.delay_ms,
+                });
+                total_bytes = total_bytes.saturating_add(canvas_bytes);
+
+                if parsed.dispose_to_bg {
+                    fill_rect(
+                        canvas_img,
+                        parsed.frame_x,
+                        parsed.frame_y,
+                        parsed.frame_w,
+                        parsed.frame_h,
+                        anim_bg,
+                    );
+                }
+
+                if frames.len() >= max_frames {
+                    break;
+                }
             }
             _ => {}
         }
     }
 
-    Err(String::from("WebP: VP8X container contains no image frame"))
+    if frames.is_empty() {
+        return Err(String::from("WebP: VP8X container contains no image frame"));
+    }
+    if frames.len() == 1 {
+        return Ok(DecodedWebp::Static(frames.into_iter().next().unwrap().image));
+    }
+    Ok(DecodedWebp::Animated { frames, loop_count })
 }
 
-fn decode_anmf_first_frame(
-    anmf: &[u8],
-    canvas_w: u32,
-    canvas_h: u32,
-) -> Result<RgbaImage, String> {
+struct AnmfFrame {
+    image: RgbaImage,
+    frame_x: u32,
+    frame_y: u32,
+    frame_w: u32,
+    frame_h: u32,
+    delay_ms: u32,
+    alpha_blend: bool,
+    dispose_to_bg: bool,
+}
+
+fn decode_anmf_chunk(anmf: &[u8]) -> Result<AnmfFrame, String> {
     if anmf.len() < 16 {
         return Err(String::from("WebP: truncated ANMF chunk"));
     }
@@ -140,6 +289,11 @@ fn decode_anmf_first_frame(
     let frame_y = read_u24_le(&anmf[3..6]).saturating_mul(2);
     let frame_w = read_u24_le(&anmf[6..9]) + 1;
     let frame_h = read_u24_le(&anmf[9..12]) + 1;
+    let duration = read_u24_le(&anmf[12..15]);
+    let flags = anmf[15];
+    let dispose_to_bg = (flags & 0x01) != 0;
+    // RFC 9649 §2.7.1: Blending method bit (0x02): 0 = alpha-blend, 1 = do not blend (overwrite).
+    let alpha_blend = (flags & 0x02) == 0;
     validate_dims(frame_w, frame_h)?;
 
     let mut pos = 0usize;
@@ -166,33 +320,17 @@ fn decode_anmf_first_frame(
         }
     }
 
-    let frame = frame_img.ok_or_else(|| String::from("WebP: ANMF frame missing VP8/VP8L data"))?;
-    if frame_x == 0 && frame_y == 0 && frame.width == canvas_w && frame.height == canvas_h {
-        return Ok(frame);
-    }
-
-    // Place first frame onto transparent canvas, safely clipped to canvas bounds.
-    let mut canvas = RgbaImage::new(canvas_w, canvas_h);
-    let copy_w = frame.width.min(frame_w);
-    let copy_h = frame.height.min(frame_h);
-    for y in 0..copy_h {
-        let dy = frame_y.saturating_add(y);
-        if dy >= canvas_h {
-            break;
-        }
-        let src_row = (y as usize) * (frame.width as usize) * 4;
-        let dst_row = (dy as usize) * (canvas_w as usize) * 4;
-        for x in 0..copy_w {
-            let dx = frame_x.saturating_add(x);
-            if dx >= canvas_w {
-                break;
-            }
-            let si = src_row + (x as usize) * 4;
-            let di = dst_row + (dx as usize) * 4;
-            canvas.data[di..di + 4].copy_from_slice(&frame.data[si..si + 4]);
-        }
-    }
-    Ok(canvas)
+    let image = frame_img.ok_or_else(|| String::from("WebP: ANMF frame missing VP8/VP8L data"))?;
+    Ok(AnmfFrame {
+        image,
+        frame_x,
+        frame_y,
+        frame_w,
+        frame_h,
+        delay_ms: clamp_frame_delay_ms(duration),
+        alpha_blend,
+        dispose_to_bg,
+    })
 }
 
 fn apply_alpha_chunk(img: &mut RgbaImage, alph: &[u8]) -> Result<(), String> {

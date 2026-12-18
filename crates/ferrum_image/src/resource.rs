@@ -1,12 +1,43 @@
 //! Immutable decoded images shared between the document, layout and script.
 //! Lazily filter the source before bilinear sampling when reducing a large
 //! photo to a thumbnail. Mutating canvas pixels never changes this pyramid.
+//!
+//! Static single-frame images use a zero-overhead `Static` representation.
+//! Multi-frame animated images (GIF / WebP / APNG) store pre-composited RGBA
+//! frames with per-frame lazy thumbnail pyramids and bounded memory limits.
 use super::RgbaImage;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
 
+/// Maximum number of frames retained for a single animated image.
+pub const MAX_ANIMATION_FRAMES: usize = 2048;
+
+/// Maximum total decoded RGBA bytes across all frames of a single animated image (64 MiB).
+pub const MAX_ANIMATION_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// A single pre-composited frame of an animated image.
 #[derive(Debug, Clone)]
-pub struct ImageResource(Arc<Level>, bool);
+pub struct AnimationFrame {
+    pub image: RgbaImage,
+    pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageResource {
+    inner: ResourceInner,
+    tainted: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ResourceInner {
+    /// Zero-overhead fast path for static single-frame images.
+    Static(Arc<Level>),
+    /// Multi-frame animated image with independent per-instance frame cursor.
+    Animated {
+        data: Arc<AnimatedImage>,
+        frame: usize,
+    },
+}
 
 #[derive(Debug)]
 struct Level {
@@ -14,38 +45,17 @@ struct Level {
     smaller: OnceLock<Box<Level>>,
 }
 
-impl From<RgbaImage> for ImageResource {
-    fn from(image: RgbaImage) -> Self {
-        Self(
-            Arc::new(Level {
-                image,
-                smaller: OnceLock::new(),
-            }),
-            false,
-        )
+impl Level {
+    #[inline]
+    fn new(image: RgbaImage) -> Self {
+        Self {
+            image,
+            smaller: OnceLock::new(),
+        }
     }
-}
 
-impl Deref for ImageResource {
-    type Target = RgbaImage;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0.image
-    }
-}
-
-impl ImageResource {
-    /// Taint follows the decoded pixels through aliases, thumbnails and
-    /// redirects, independently of the attributes on a later DOM element.
-    pub fn with_origin_taint(mut self, taint: bool) -> Self {
-        self.1 |= taint;
-        self
-    }
-    pub fn tainted(&self) -> bool {
-        self.1
-    }
-    pub fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
-        let mut level = self.0.as_ref();
+    fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
+        let mut level = self;
         while level.image.width >= 2
             && level.image.height >= 2
             && level.image.width as f32 >= width.max(1.) * 1.75
@@ -59,6 +69,282 @@ impl ImageResource {
             });
         }
         &level.image
+    }
+}
+
+#[derive(Debug)]
+struct AnimatedFrameLevel {
+    level: Level,
+    delay_ms: u32,
+}
+
+#[derive(Debug)]
+struct AnimatedImage {
+    frames: Vec<AnimatedFrameLevel>,
+    /// Optional distinct default image (e.g. APNG `IDAT` when no `fcTL` precedes `IDAT`).
+    /// When `None`, `frames[0]` is the default image.
+    default_image: Option<RgbaImage>,
+    /// Total number of plays (`0` = infinite, `1` = play once, `N` = play `N` times).
+    loop_count: u32,
+    total_bytes: usize,
+}
+
+impl From<RgbaImage> for ImageResource {
+    fn from(image: RgbaImage) -> Self {
+        Self {
+            inner: ResourceInner::Static(Arc::new(Level::new(image))),
+            tainted: false,
+        }
+    }
+}
+
+impl Deref for ImageResource {
+    type Target = RgbaImage;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            ResourceInner::Static(level) => &level.image,
+            ResourceInner::Animated { data, frame } => &data.frames[*frame].level.image,
+        }
+    }
+}
+
+impl ImageResource {
+    /// Builds an `ImageResource` from one or more composited frames.
+    ///
+    /// - Single-frame inputs automatically take the zero-overhead `Static` fast path.
+    /// - `loop_count` is the total number of plays (`0` = infinite, `1` = play once, etc.).
+    /// - Enforces `MAX_ANIMATION_FRAMES` and `MAX_ANIMATION_TOTAL_BYTES` with fallible allocation.
+    pub fn from_frames(frames: Vec<AnimationFrame>, loop_count: u32) -> Result<Self, String> {
+        Self::from_frames_with_limits(
+            frames,
+            loop_count,
+            MAX_ANIMATION_FRAMES,
+            MAX_ANIMATION_TOTAL_BYTES,
+        )
+    }
+
+    pub(crate) fn from_frames_with_limits(
+        frames: Vec<AnimationFrame>,
+        loop_count: u32,
+        max_frames: usize,
+        max_total_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::from_frames_with_default_and_limits(
+            frames,
+            None,
+            loop_count,
+            max_frames,
+            max_total_bytes,
+        )
+    }
+
+    pub(crate) fn from_frames_with_default_and_limits(
+        frames: Vec<AnimationFrame>,
+        default_image: Option<RgbaImage>,
+        loop_count: u32,
+        max_frames: usize,
+        max_total_bytes: usize,
+    ) -> Result<Self, String> {
+        if frames.is_empty() {
+            return Err(String::from("Animated image contains no frames"));
+        }
+        if frames.len() == 1 && default_image.is_none() {
+            let first = frames.into_iter().next().unwrap();
+            return Ok(Self::from(first.image));
+        }
+        if frames.len() > max_frames {
+            return Err(format!(
+                "Animated image frame count {} exceeds limit {}",
+                frames.len(),
+                max_frames
+            ));
+        }
+
+        let (canvas_w, canvas_h) = (frames[0].image.width, frames[0].image.height);
+        let expected_len = (canvas_w as usize)
+            .checked_mul(canvas_h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| String::from("Animated image dimensions overflow"))?;
+        let mut total_bytes = 0usize;
+        if let Some(ref def) = default_image {
+            if def.width != canvas_w || def.height != canvas_h || def.data.len() != expected_len {
+                return Err(String::from("Animated image default bitmap dimension mismatch"));
+            }
+            total_bytes = total_bytes
+                .checked_add(def.data.len())
+                .filter(|&n| n <= max_total_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "Animated image decoded bytes exceed limit {} bytes",
+                        max_total_bytes
+                    )
+                })?;
+        }
+        for f in &frames {
+            if f.image.width != canvas_w || f.image.height != canvas_h || f.image.data.len() != expected_len {
+                return Err(String::from("Animated image frame dimension mismatch"));
+            }
+            total_bytes = total_bytes
+                .checked_add(f.image.data.len())
+                .filter(|&n| n <= max_total_bytes)
+                .ok_or_else(|| {
+                    format!(
+                        "Animated image decoded bytes exceed limit {} bytes",
+                        max_total_bytes
+                    )
+                })?;
+        }
+
+        let mut levels = Vec::new();
+        levels
+            .try_reserve_exact(frames.len())
+            .map_err(|_| String::from("Animated image frame table allocation failed"))?;
+        for f in frames {
+            levels.push(AnimatedFrameLevel {
+                level: Level::new(f.image),
+                delay_ms: f.delay_ms.max(1),
+            });
+        }
+
+        Ok(Self {
+            inner: ResourceInner::Animated {
+                data: Arc::new(AnimatedImage {
+                    frames: levels,
+                    default_image,
+                    loop_count,
+                    total_bytes,
+                }),
+                frame: 0,
+            },
+            tainted: false,
+        })
+    }
+
+    /// Taint follows the decoded pixels through aliases, thumbnails and
+    /// redirects, independently of the attributes on a later DOM element.
+    pub fn with_origin_taint(mut self, taint: bool) -> Self {
+        self.tainted |= taint;
+        self
+    }
+
+    pub fn tainted(&self) -> bool {
+        self.tainted
+    }
+
+    #[inline]
+    pub fn is_animated(&self) -> bool {
+        match &self.inner {
+            ResourceInner::Static(_) => false,
+            ResourceInner::Animated { data, .. } => data.frames.len() > 1,
+        }
+    }
+
+    /// Returns the default static bitmap for canvas image sources (`drawImage` / `createPattern`),
+    /// independent of the current animation playback cursor: the distinct default image when one
+    /// exists (e.g. APNG `IDAT` outside the animation sequence), otherwise the first frame.
+    #[inline]
+    pub fn default_image(&self) -> &RgbaImage {
+        match &self.inner {
+            ResourceInner::Static(level) => &level.image,
+            ResourceInner::Animated { data, .. } => data
+                .default_image
+                .as_ref()
+                .unwrap_or(&data.frames[0].level.image),
+        }
+    }
+
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(_) => 1,
+            ResourceInner::Animated { data, .. } => data.frames.len(),
+        }
+    }
+
+    /// Total number of animation plays (`0` = infinite, `1` = play once, `N` = play `N` times).
+    #[inline]
+    pub fn loop_count(&self) -> u32 {
+        match &self.inner {
+            ResourceInner::Static(_) => 0,
+            ResourceInner::Animated { data, .. } => data.loop_count,
+        }
+    }
+
+    #[inline]
+    pub fn frame_index(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(_) => 0,
+            ResourceInner::Animated { frame, .. } => *frame,
+        }
+    }
+
+    /// Updates the active frame index. Returns `true` if the displayed frame changed.
+    #[inline]
+    pub fn set_frame_index(&mut self, index: usize) -> bool {
+        match &mut self.inner {
+            ResourceInner::Static(_) => false,
+            ResourceInner::Animated { data, frame } => {
+                let next = index.min(data.frames.len() - 1);
+                if *frame != next {
+                    *frame = next;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn frame_delay_ms(&self, index: usize) -> Option<u32> {
+        match &self.inner {
+            ResourceInner::Static(_) => None,
+            ResourceInner::Animated { data, .. } => data.frames.get(index).map(|f| f.delay_ms),
+        }
+    }
+
+    #[inline]
+    pub fn current_delay_ms(&self) -> Option<u32> {
+        match &self.inner {
+            ResourceInner::Static(_) => None,
+            ResourceInner::Animated { data, frame } => Some(data.frames[*frame].delay_ms),
+        }
+    }
+
+    #[inline]
+    pub fn frame_image(&self, index: usize) -> Option<&RgbaImage> {
+        match &self.inner {
+            ResourceInner::Static(level) => (index == 0).then_some(&level.image),
+            ResourceInner::Animated { data, .. } => data.frames.get(index).map(|f| &f.level.image),
+        }
+    }
+
+    /// Total decoded RGBA pixel bytes across all frames (matches `self.data.len()` for static images).
+    #[inline]
+    pub fn decoded_byte_len(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(level) => level.image.data.len(),
+            ResourceInner::Animated { data, .. } => data.total_bytes,
+        }
+    }
+
+    /// Stable pointer identity of the underlying immutable pixel store so aliases
+    /// referencing the same animated resource share one synchronized playback timeline.
+    #[inline]
+    pub fn identity(&self) -> usize {
+        match &self.inner {
+            ResourceInner::Static(level) => Arc::as_ptr(level) as usize,
+            ResourceInner::Animated { data, .. } => Arc::as_ptr(data) as usize,
+        }
+    }
+
+    pub fn for_display(&self, width: f32, height: f32) -> &RgbaImage {
+        match &self.inner {
+            ResourceInner::Static(level) => level.for_display(width, height),
+            ResourceInner::Animated { data, frame } => data.frames[*frame].level.for_display(width, height),
+        }
     }
 }
 
@@ -119,5 +405,61 @@ mod tests {
         assert_eq!(small.get_pixel(2, 2), [0, 0, 255, 255]);
         assert!(std::ptr::eq(small, b.for_display(2., 2.)));
         assert!(std::ptr::eq(&*a, b.for_display(5., 5.)));
+    }
+
+    #[test]
+    fn animated_resource_single_frame_uses_static_fast_path_and_multi_frame_switches_pixels() {
+        let mut f0 = RgbaImage::new(2, 2);
+        f0.set_pixel(0, 0, [255, 0, 0, 255]);
+        let single = ImageResource::from_frames(
+            vec![AnimationFrame {
+                image: f0.clone(),
+                delay_ms: 100,
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(!single.is_animated());
+        assert_eq!(single.frame_count(), 1);
+        assert_eq!(single.decoded_byte_len(), 16);
+
+        let mut f1 = RgbaImage::new(2, 2);
+        f1.set_pixel(0, 0, [0, 255, 0, 255]);
+        let mut anim = ImageResource::from_frames(
+            vec![
+                AnimationFrame {
+                    image: f0,
+                    delay_ms: 80,
+                },
+                AnimationFrame {
+                    image: f1,
+                    delay_ms: 120,
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        assert!(anim.is_animated());
+        assert_eq!(anim.frame_count(), 2);
+        assert_eq!(anim.loop_count(), 2);
+        assert_eq!(anim.decoded_byte_len(), 32);
+        assert_eq!(anim.get_pixel(0, 0), [255, 0, 0, 255]);
+        assert_eq!(anim.current_delay_ms(), Some(80));
+        assert!(anim.set_frame_index(1));
+        assert!(!anim.set_frame_index(1));
+        assert_eq!(anim.get_pixel(0, 0), [0, 255, 0, 255]);
+        assert_eq!(anim.for_display(2.0, 2.0).get_pixel(0, 0), [0, 255, 0, 255]);
+        assert_eq!(anim.current_delay_ms(), Some(120));
+    }
+
+    #[test]
+    fn animated_resource_enforces_frame_and_byte_limits() {
+        let f = || AnimationFrame {
+            image: RgbaImage::new(4, 4), // 64 bytes
+            delay_ms: 50,
+        };
+        assert!(ImageResource::from_frames_with_limits(vec![f(), f(), f()], 0, 2, 1024).is_err());
+        assert!(ImageResource::from_frames_with_limits(vec![f(), f(), f()], 0, 10, 128).is_err());
+        assert!(ImageResource::from_frames_with_limits(vec![f(), f()], 0, 2, 128).is_ok());
     }
 }

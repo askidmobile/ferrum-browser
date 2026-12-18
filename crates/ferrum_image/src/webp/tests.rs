@@ -921,3 +921,129 @@ fn test_webp_malformed_inputs_reject_cleanly() {
     let bad_vp8l = make_riff_webp(&[(b"VP8L", &[0x00, 0, 0, 0, 0])]);
     assert!(decode_webp(&bad_vp8l).is_err());
 }
+
+fn make_solid_vp8l(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.write_vp8l_header(w, h, rgba[3] < 255);
+    bw.write_bits(0, 1); // no transforms
+    bw.write_bits(0, 1); // no color cache
+    bw.write_bits(0, 1); // no meta-prefix
+    bw.write_simple_huffman_1(rgba[1] as u16); // G
+    bw.write_simple_huffman_1(rgba[0] as u16); // R
+    bw.write_simple_huffman_1(rgba[2] as u16); // B
+    bw.write_simple_huffman_1(rgba[3] as u16); // A
+    bw.write_simple_huffman_1(0); // Dist
+    bw.finish()
+}
+
+fn make_anmf_vp8l(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    duration_ms: u32,
+    alpha_blend: bool,
+    dispose_to_bg: bool,
+    rgba: [u8; 4],
+) -> Vec<u8> {
+    let vp8l = make_solid_vp8l(w, h, rgba);
+    let mut anmf = Vec::new();
+    let x2 = x / 2;
+    let y2 = y / 2;
+    let wm1 = w - 1;
+    let hm1 = h - 1;
+    anmf.extend_from_slice(&[(x2 & 0xFF) as u8, ((x2 >> 8) & 0xFF) as u8, ((x2 >> 16) & 0xFF) as u8]);
+    anmf.extend_from_slice(&[(y2 & 0xFF) as u8, ((y2 >> 8) & 0xFF) as u8, ((y2 >> 16) & 0xFF) as u8]);
+    anmf.extend_from_slice(&[(wm1 & 0xFF) as u8, ((wm1 >> 8) & 0xFF) as u8, ((wm1 >> 16) & 0xFF) as u8]);
+    anmf.extend_from_slice(&[(hm1 & 0xFF) as u8, ((hm1 >> 8) & 0xFF) as u8, ((hm1 >> 16) & 0xFF) as u8]);
+    anmf.extend_from_slice(&[
+        (duration_ms & 0xFF) as u8,
+        ((duration_ms >> 8) & 0xFF) as u8,
+        ((duration_ms >> 16) & 0xFF) as u8,
+    ]);
+    let flags = u8::from(dispose_to_bg) | (u8::from(!alpha_blend) << 1);
+    anmf.push(flags);
+    anmf.extend_from_slice(b"VP8L");
+    anmf.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+    anmf.extend_from_slice(&vp8l);
+    if (vp8l.len() & 1) == 1 {
+        anmf.push(0);
+    }
+    anmf
+}
+
+#[test]
+fn test_vp8x_anim_multiframe_blend_dispose_bg_and_loop_count() {
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x12; // Animation + Alpha
+    vp8x[4] = 3; // canvas_w = 4
+    vp8x[7] = 3; // canvas_h = 4
+
+    // ANIM: BGRA = [40, 20, 10, 255] => RGBA [10, 20, 40, 255], loop_count = 4.
+    let anim = [40u8, 20, 10, 255, 4, 0];
+
+    // Frame 0: 2x2 at (0,0) opaque [200, 0, 0, 255], duration=0 (clamped to 100ms), overwrite, keep
+    let f0 = make_anmf_vp8l(0, 0, 2, 2, 0, false, false, [200, 0, 0, 255]);
+    // Frame 1: 2x2 at (0,0) semi-transparent [0, 0, 200, 128], duration=150ms, alpha-blend, dispose to BG
+    let f1 = make_anmf_vp8l(0, 0, 2, 2, 150, true, true, [0, 0, 200, 128]);
+    // Frame 2: 2x2 at (2,2) semi-transparent [0, 255, 0, 64], duration=80ms, overwrite (NO blend), keep
+    let f2 = make_anmf_vp8l(2, 2, 2, 2, 80, false, false, [0, 255, 0, 64]);
+
+    let webp = make_riff_webp(&[
+        (b"VP8X", &vp8x),
+        (b"ANIM", &anim),
+        (b"ANMF", &f0),
+        (b"ANMF", &f1),
+        (b"ANMF", &f2),
+    ]);
+
+    let res = crate::decode_image_resource(&webp).expect("Should decode multi-frame WebP");
+    assert!(res.is_animated());
+    assert_eq!(res.frame_count(), 3);
+    assert_eq!(res.loop_count(), 4);
+    assert_eq!(res.frame_delay_ms(0), Some(100));
+    assert_eq!(res.frame_delay_ms(1), Some(150));
+    assert_eq!(res.frame_delay_ms(2), Some(80));
+
+    // Frame 0: (0,0) Red, untouched (2,2) has ANIM background color [10, 20, 40, 255]
+    let img0 = res.frame_image(0).unwrap();
+    assert_eq!(img0.get_pixel(0, 0), [200, 0, 0, 255]);
+    assert_eq!(img0.get_pixel(2, 2), [10, 20, 40, 255]);
+
+    // Frame 1: [0, 0, 200, 128] blended over [200, 0, 0, 255] => [100, 0, 100, 255]
+    let img1 = res.frame_image(1).unwrap();
+    assert_eq!(img1.get_pixel(0, 0), [100, 0, 100, 255]);
+    assert_eq!(img1.get_pixel(2, 2), [10, 20, 40, 255]);
+
+    // Frame 2: disposal from Frame 1 restored (0,0) to ANIM bg [10, 20, 40, 255];
+    // (2,2) overwritten directly with [0, 255, 0, 64] (no alpha blending)
+    let img2 = res.frame_image(2).unwrap();
+    assert_eq!(img2.get_pixel(0, 0), [10, 20, 40, 255]);
+    assert_eq!(img2.get_pixel(2, 2), [0, 255, 0, 64]);
+}
+
+#[test]
+fn test_vp8x_anim_enforces_frame_and_byte_oom_limits() {
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x02;
+    vp8x[4] = 3; // 4x4 => 64 bytes/frame
+    vp8x[7] = 3;
+    let anim = [0u8; 6];
+    let frame = make_anmf_vp8l(0, 0, 4, 4, 50, false, false, [10, 20, 30, 255]);
+    let webp = make_riff_webp(&[
+        (b"VP8X", &vp8x),
+        (b"ANIM", &anim),
+        (b"ANMF", &frame),
+        (b"ANMF", &frame),
+        (b"ANMF", &frame),
+        (b"ANMF", &frame),
+        (b"ANMF", &frame),
+    ]);
+
+    let capped_frames = decode_webp_resource_with_limits(&webp, 2, 4096).unwrap();
+    assert_eq!(capped_frames.frame_count(), 2);
+
+    let capped_bytes = decode_webp_resource_with_limits(&webp, 100, 192).unwrap();
+    assert_eq!(capped_bytes.frame_count(), 3);
+    assert!(capped_bytes.decoded_byte_len() <= 192);
+}

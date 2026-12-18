@@ -301,10 +301,11 @@ fn bitmap<'a>(
     }
     let selected = doc.image_sources.get(&node)?;
     let image = images.get(selected.key())?;
+    let default_img = image.default_image();
     Some(Bitmap {
-        pixels: &image.data,
-        width: image.width,
-        height: image.height,
+        pixels: &default_img.data,
+        width: default_img.width,
+        height: default_img.height,
         tainted: image.tainted(),
         density: selected.density,
     })

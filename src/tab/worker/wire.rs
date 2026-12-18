@@ -176,6 +176,7 @@ wire_fields!(Status {
     forward_same_doc,
     loading,
     busy,
+    image_anim_delay_ms,
     height,
     scroll,
     zoom,
