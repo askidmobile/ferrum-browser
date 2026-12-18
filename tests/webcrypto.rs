@@ -775,3 +775,62 @@ fn webcrypto_pbkdf2_runs_off_interpreter_thread_and_respects_interrupt() {
     }
     assert!(!rt.has_active_animations());
 }
+
+#[test]
+fn webcrypto_wrap_and_unwrap_jwk_isolated_from_prototype_hooks() {
+    let mut rt = runtime("https://crypto.example/");
+    let out = eval_async(
+        &mut rt,
+        &format!(
+            r#"{HELPERS}
+            const wrappingKey = await crypto.subtle.generateKey({{ name: 'AES-GCM', length: 256 }}, false, ['wrapKey', 'unwrapKey']);
+            const symKey = await crypto.subtle.importKey(
+                'raw', fromHex('00112233445566778899aabbccddeeff'), 'AES-GCM', true, ['encrypt', 'decrypt']
+            );
+            const ecPair = await crypto.subtle.generateKey({{ name: 'ECDSA', namedCurve: 'P-256' }}, true, ['sign', 'verify']);
+            const iv1 = crypto.getRandomValues(new Uint8Array(12));
+            const iv2 = crypto.getRandomValues(new Uint8Array(12));
+
+            // Install hostile prototype hooks on Object.prototype and Array.prototype.
+            let hookCalls = 0;
+            Object.prototype.toJSON = function() {{ hookCalls++; return {{ hijacked: true }}; }};
+            Array.prototype.toJSON = function() {{ hookCalls++; return ['hijacked']; }};
+            Object.prototype.ext = false;
+            Object.prototype.use = 'wrong';
+            const origIter = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function() {{ hookCalls++; throw new Error('iterator hijacked'); }};
+
+            try {{
+                const iterOf = (...xs) => ({{
+                    [Symbol.iterator]() {{
+                        let i = 0;
+                        return {{ next() {{ return i < xs.length ? {{ value: xs[i++], done: false }} : {{ done: true }}; }} }};
+                    }}
+                }});
+                const wrappedSym = await crypto.subtle.wrapKey('jwk', symKey, wrappingKey, {{ name: 'AES-GCM', iv: iv1 }});
+                const unwrappedSym = await crypto.subtle.unwrapKey(
+                    'jwk', wrappedSym, wrappingKey, {{ name: 'AES-GCM', iv: iv1 }}, 'AES-GCM', true, iterOf('encrypt', 'decrypt')
+                );
+                const symRaw = toHex(await crypto.subtle.exportKey('raw', unwrappedSym));
+
+                const wrappedEc = await crypto.subtle.wrapKey('jwk', ecPair.privateKey, wrappingKey, {{ name: 'AES-GCM', iv: iv2 }});
+                const unwrappedEc = await crypto.subtle.unwrapKey(
+                    'jwk', wrappedEc, wrappingKey, {{ name: 'AES-GCM', iv: iv2 }}, {{ name: 'ECDSA', namedCurve: 'P-256' }}, true, iterOf('sign')
+                );
+                const msg = new TextEncoder().encode('isolated-jwk');
+                const sig = await crypto.subtle.sign({{ name: 'ECDSA', hash: 'SHA-256' }}, unwrappedEc, msg);
+                const verified = await crypto.subtle.verify({{ name: 'ECDSA', hash: 'SHA-256' }}, ecPair.publicKey, sig, msg);
+
+                return [hookCalls === 0, symRaw === '00112233445566778899aabbccddeeff', verified].join('|');
+            }} finally {{
+                delete Object.prototype.toJSON;
+                delete Array.prototype.toJSON;
+                delete Object.prototype.ext;
+                delete Object.prototype.use;
+                Array.prototype[Symbol.iterator] = origIter;
+            }}
+            "#
+        ),
+    );
+    assert_eq!(out, "true|true|true");
+}

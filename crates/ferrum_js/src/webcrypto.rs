@@ -2507,6 +2507,93 @@ fn subtle_export_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
 // SubtleCrypto.wrapKey / unwrapKey
 // ============================================================================
 
+fn export_key_bytes(rt: &mut JsRuntime, format: &str, key: &CryptoKeyData) -> Result<Vec<u8>, JsVal> {
+    if !key.extractable {
+        return Err(dom_err(rt, "InvalidAccessError", "Key is not extractable"));
+    }
+    match (&key.algorithm, &key.material) {
+        (KeyAlgorithm::Aes { mode, length }, KeyMaterial::Secret(secret)) => match format {
+            "raw" => Ok(secret.as_slice().to_vec()),
+            "jwk" => {
+                let alg = mode
+                    .jwk_alg(*length)
+                    .ok_or_else(|| dom_err(rt, "OperationError", "Invalid AES key length"))?;
+                Ok(jwk::export_oct_json(secret.as_slice(), alg, key.usages))
+            }
+            _ => Err(dom_err(
+                rt,
+                "NotSupportedError",
+                &format!("Format '{format}' is not supported for AES keys"),
+            )),
+        },
+        (KeyAlgorithm::Hmac { hash, .. }, KeyMaterial::Secret(secret)) => match format {
+            "raw" => Ok(secret.as_slice().to_vec()),
+            "jwk" => {
+                let alg = match hash {
+                    Hash::Sha1 => "HS1",
+                    Hash::Sha256 => "HS256",
+                    Hash::Sha384 => "HS384",
+                    Hash::Sha512 => "HS512",
+                };
+                Ok(jwk::export_oct_json(secret.as_slice(), alg, key.usages))
+            }
+            _ => Err(dom_err(
+                rt,
+                "NotSupportedError",
+                &format!("Format '{format}' is not supported for HMAC keys"),
+            )),
+        },
+        (KeyAlgorithm::Ecdsa { .. } | KeyAlgorithm::Ecdh { .. }, KeyMaterial::EcPublic(pk)) => {
+            match format {
+                "raw" => Ok(pk.to_sec1()),
+                "spki" => Ok(der::spki_encode(pk)),
+                "jwk" => Ok(jwk::export_ec_json(
+                    pk.curve(),
+                    pk.x(),
+                    pk.y(),
+                    None,
+                    key.usages,
+                )),
+                "pkcs8" => Err(dom_err(
+                    rt,
+                    "InvalidAccessError",
+                    "Cannot export a public key in 'pkcs8' format",
+                )),
+                _ => unreachable!(),
+            }
+        }
+        (KeyAlgorithm::Ecdsa { .. } | KeyAlgorithm::Ecdh { .. }, KeyMaterial::EcPrivate(sk)) => {
+            match format {
+                "pkcs8" => {
+                    let pk = sk.public_key();
+                    Ok(der::pkcs8_encode(sk, &pk))
+                }
+                "jwk" => {
+                    let pk = sk.public_key();
+                    Ok(jwk::export_ec_json(
+                        sk.curve(),
+                        pk.x(),
+                        pk.y(),
+                        Some(sk.d_bytes()),
+                        key.usages,
+                    ))
+                }
+                "raw" | "spki" => Err(dom_err(
+                    rt,
+                    "InvalidAccessError",
+                    &format!("Cannot export a private key in '{format}' format"),
+                )),
+                _ => unreachable!(),
+            }
+        }
+        _ => Err(dom_err(
+            rt,
+            "NotSupportedError",
+            "Export is not supported for this key",
+        )),
+    }
+}
+
 fn subtle_wrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVal {
     require_subtle(rt, this)?;
     let args = require_args(rt, args, 4, "wrapKey")?;
@@ -2523,15 +2610,7 @@ fn subtle_wrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> ResultVa
         ));
     };
     check_key_alg_and_usage(rt, &upper, &wrapping_key, USAGE_WRAP_KEY)?;
-    let exported = export_key_inner(rt, format, &key)?;
-    let mut plaintext = if format == "jwk" {
-        let JsVal::Object(oid) = exported else {
-            return Err(dom_err(rt, "OperationError", "Invalid exported JWK"));
-        };
-        jwk::export_jwk_bytes(rt, oid)?
-    } else {
-        buffer_source(rt, &exported, "exportedKey")?
-    };
+    let mut plaintext = export_key_bytes(rt, format, &key)?;
     let wrapped = run_aes_encrypt(rt, mode, alg_obj, &wrapping_key, &plaintext);
     wipe(&mut plaintext);
     Ok(crate::blob::buffer(rt, wrapped?))
@@ -2565,9 +2644,14 @@ fn subtle_unwrap_key(rt: &mut JsRuntime, this: &JsVal, args: &[JsVal]) -> Result
                 .map_err(|_| dom_err(rt, "DataError", "Unwrapped JWK is not valid UTF-8"))?;
             let parsed = crate::vm::json_parse_str(rt, text)
                 .map_err(|_| dom_err(rt, "DataError", "Unwrapped JWK is not valid JSON"))?;
-            if !matches!(parsed, JsVal::Object(_)) {
+            let JsVal::Object(oid) = parsed else {
+                return Err(dom_err(rt, "DataError", "Unwrapped JWK must be a JSON object"));
+            };
+            if !matches!(rt.heap[oid.0].kind, ObjectKind::Ordinary) {
                 return Err(dom_err(rt, "DataError", "Unwrapped JWK must be a JSON object"));
             }
+            // Isolate from page-controlled `Object.prototype` / `Array.prototype` hooks.
+            rt.heap[oid.0].proto = None;
             import_jwk_obj(rt, &parsed, &args[4], extractable, usages)
         }
         _ => unreachable!(),

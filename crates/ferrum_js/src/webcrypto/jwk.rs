@@ -1,9 +1,9 @@
 //! Strict base64url and JWK (RFC 7517 / W3C WebCrypto) helpers.
-use crate::{JsRuntime, JsVal, ObjId};
+use crate::{JsRuntime, JsVal, value::ObjectKind};
 use ferrum_net::base64;
 use std::collections::HashSet;
 
-use super::{dom_err, ec, usage_names, usages_mask_to_js_array};
+use super::{dom_err, ec, hash::wipe, usage_names, usages_mask_to_js_array};
 
 pub(crate) fn b64url_encode(bytes: &[u8]) -> String {
     base64::encode_with_options(bytes, true, true)
@@ -66,16 +66,49 @@ pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Returns `true` for internal JSON objects produced during `unwrapKey('jwk')`
+/// whose prototype has been stripped so page prototypes cannot interfere.
+fn is_isolated(rt: &JsRuntime, obj: &JsVal) -> bool {
+    matches!(*obj, JsVal::Object(oid) if rt.heap[oid.0].proto.is_none())
+}
+
+fn read_prop(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<JsVal, JsVal> {
+    if let JsVal::Object(oid) = *obj
+        && rt.heap[oid.0].proto.is_none()
+    {
+        return Ok(rt.heap[oid.0]
+            .props
+            .get(key)
+            .map_or(JsVal::Undefined, |s| s.value.clone()));
+    }
+    rt.get_prop(obj, key)
+}
+
+fn isolated_to_string(rt: &mut JsRuntime, v: &JsVal) -> String {
+    match v {
+        JsVal::Undefined => "undefined".into(),
+        JsVal::Null => "null".into(),
+        JsVal::Bool(b) => if *b { "true" } else { "false" }.into(),
+        JsVal::Number(_) => rt.val_to_string(v),
+        JsVal::Str(s) => s.to_string(),
+        JsVal::BigInt(n) => n.to_string(),
+        JsVal::Object(_) | JsVal::Symbol(_) => "[object Object]".into(),
+    }
+}
+
 pub(crate) fn str_opt(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Option<String>, JsVal> {
-    let v = rt.get_prop(obj, key)?;
+    let v = read_prop(rt, obj, key)?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
+    }
+    if is_isolated(rt, obj) {
+        return Ok(Some(isolated_to_string(rt, &v)));
     }
     Ok(Some(rt.checked_text(&v)?.to_string()))
 }
 
 pub(crate) fn bool_opt(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Option<bool>, JsVal> {
-    let v = rt.get_prop(obj, key)?;
+    let v = read_prop(rt, obj, key)?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
     }
@@ -83,9 +116,22 @@ pub(crate) fn bool_opt(rt: &mut JsRuntime, obj: &JsVal, key: &str) -> Result<Opt
 }
 
 pub(crate) fn key_ops_opt(rt: &mut JsRuntime, obj: &JsVal) -> Result<Option<Vec<String>>, JsVal> {
-    let v = rt.get_prop(obj, "key_ops")?;
+    let v = read_prop(rt, obj, "key_ops")?;
     if matches!(v, JsVal::Undefined) {
         return Ok(None);
+    }
+    if is_isolated(rt, obj) {
+        let JsVal::Object(aid) = v else {
+            return Err(rt.throw_str("TypeError: JWK 'key_ops' must be a sequence"));
+        };
+        let ObjectKind::Array(items) = rt.heap[aid.0].kind.clone() else {
+            return Err(rt.throw_str("TypeError: JWK 'key_ops' must be a sequence"));
+        };
+        let ops = items
+            .iter()
+            .map(|item| isolated_to_string(rt, item))
+            .collect();
+        return Ok(Some(ops));
     }
     let items = rt.iterable_to_vec(&v)?;
     let mut ops = Vec::with_capacity(items.len());
@@ -174,12 +220,63 @@ pub(crate) fn export_ec(
     JsVal::Object(obj)
 }
 
-pub(crate) fn export_jwk_bytes(rt: &mut JsRuntime, obj: ObjId) -> Result<Vec<u8>, JsVal> {
-    let json = crate::vm::json_stringify(rt, JsVal::Undefined, &[JsVal::Object(obj)])?;
-    let JsVal::Str(s) = json else {
-        return Err(dom_err(rt, "OperationError", "Failed to serialize JWK"));
-    };
-    Ok(s.to_string().into_bytes())
+fn write_key_ops_json(out: &mut Vec<u8>, usages: u8) {
+    out.push(b'[');
+    for (i, name) in usage_names(usages).into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'"');
+        out.extend_from_slice(name.as_bytes());
+        out.push(b'"');
+    }
+    out.push(b']');
+}
+
+/// Serializes an internal symmetric JWK directly to UTF-8 JSON bytes without
+/// consulting JS prototypes (`Object.prototype.toJSON` / `Array.prototype.toJSON`).
+pub(crate) fn export_oct_json(raw: &[u8], alg: &str, usages: u8) -> Vec<u8> {
+    let mut k = b64url_encode(raw).into_bytes();
+    let mut out = Vec::with_capacity(64 + k.len());
+    out.extend_from_slice(b"{\"kty\":\"oct\",\"k\":\"");
+    out.extend_from_slice(&k);
+    wipe(&mut k);
+    out.extend_from_slice(b"\",\"alg\":\"");
+    out.extend_from_slice(alg.as_bytes());
+    out.extend_from_slice(b"\",\"key_ops\":");
+    write_key_ops_json(&mut out, usages);
+    out.extend_from_slice(b",\"ext\":true}");
+    out
+}
+
+/// Serializes an internal EC JWK directly to UTF-8 JSON bytes without
+/// consulting JS prototypes (`Object.prototype.toJSON` / `Array.prototype.toJSON`).
+pub(crate) fn export_ec_json(
+    curve: ec::Curve,
+    x: &[u8],
+    y: &[u8],
+    d: Option<&[u8]>,
+    usages: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"kty\":\"EC\",\"crv\":\"");
+    out.extend_from_slice(curve.name().as_bytes());
+    out.extend_from_slice(b"\",\"x\":\"");
+    out.extend_from_slice(b64url_encode(x).as_bytes());
+    out.extend_from_slice(b"\",\"y\":\"");
+    out.extend_from_slice(b64url_encode(y).as_bytes());
+    out.push(b'"');
+    if let Some(d_bytes) = d {
+        let mut d_enc = b64url_encode(d_bytes).into_bytes();
+        out.extend_from_slice(b",\"d\":\"");
+        out.extend_from_slice(&d_enc);
+        wipe(&mut d_enc);
+        out.push(b'"');
+    }
+    out.extend_from_slice(b",\"key_ops\":");
+    write_key_ops_json(&mut out, usages);
+    out.extend_from_slice(b",\"ext\":true}");
+    out
 }
 
 #[cfg(test)]
