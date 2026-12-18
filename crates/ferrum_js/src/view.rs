@@ -599,6 +599,7 @@ impl JsRuntime {
         self.view.observers.scroll_dirty = true;
     }
     pub fn after_layout(&mut self) {
+        self.realms.invalidate_all_layouts();
         self.view.observers.dirty = true;
         if let Some((id, block)) = self.view.pending_target.take() {
             reveal(self, id, block)

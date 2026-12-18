@@ -244,6 +244,9 @@ impl View {
                 continue;
             }
             values.retain(|id, value| {
+                if doc.nodes.get(id.0).is_some_and(|n| n.owner_doc != doc.root()) {
+                    return true;
+                }
                 let (Some(s), Some(m)) = (self.styles.get(id), self.boxes.get(id)) else {
                     return false;
                 };
@@ -762,6 +765,13 @@ impl JsRuntime {
         if ferrum_platform::stack_is_low() {
             return;
         }
+        // `reflow()` always lays out the top-level document (realm 0). If a child
+        // realm triggered a parent layout flush, switch back to realm 0 so the
+        // main document uses its own viewport, scroll offset, and CSP.
+        if self.realms.current != 0 {
+            self.with_realm(0, |rt| rt.reflow(target, rendering));
+            return;
+        }
         if self.view.generation == Some(self.doc.dirty_generation) {
             if !rendering {
                 self.sync_animated_layers(target);
@@ -826,6 +836,7 @@ impl JsRuntime {
             styles,
             &mut self.fonts,
         );
+        self.realms.invalidate_all_layouts();
         self.view.layout = Some(tree);
         self.view.prepared = true;
         self.view.layout_cost += started.elapsed();

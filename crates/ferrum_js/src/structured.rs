@@ -117,6 +117,8 @@ impl Encoder {
                 }
                 if *o == rt.global_obj
                     || *o == rt.location
+                    || rt.realms.realm_for_global(*o).is_some()
+                    || rt.realms.realm_for_location(*o).is_some()
                     || rt.frames.proxies.values().any(|v| v == o)
                 {
                     return Err(invalid(rt));

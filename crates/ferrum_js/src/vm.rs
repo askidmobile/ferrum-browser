@@ -1012,13 +1012,26 @@ impl JsRuntime {
         crate::realms::active_realm_for_node(self, nid)
     }
 
-    /// Resumes any in-heap child realms waiting on load-blocking visual mirror
-    /// images or stylesheets once their mirrors settle.
+    /// Resumes any in-heap child realms waiting on visual-mirror script-blocking
+    /// stylesheets or load-blocking resources once their mirrors settle.
     pub fn reconcile_mirror_resources(
         &mut self,
         loading_mirror_realms: &std::collections::HashSet<u16>,
+        loading_css_mirror_realms: &std::collections::HashSet<u16>,
+        installed_mirror_gens: &HashMap<u16, u64>,
     ) {
-        crate::realms::reconcile_mirror_resources(self, loading_mirror_realms);
+        crate::realms::reconcile_mirror_resources(
+            self,
+            loading_mirror_realms,
+            loading_css_mirror_realms,
+            installed_mirror_gens,
+        );
+    }
+
+    /// Marks a mirrored `<link>` stylesheet node in `realm` as settled (loaded or errored)
+    /// so any parser script barrier waiting on it can advance.
+    pub fn mark_mirror_style_settled(&mut self, realm: u16, link_nid: NodeId) {
+        self.realms.mark_mirror_style_settled(realm, link_nid);
     }
 
     /// Returns `true` the first time a mirrored `<link>` element settles for `(link_nid, href)`.

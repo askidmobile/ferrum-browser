@@ -54,7 +54,7 @@ fn construct(rt: &mut JsRuntime, this: JsVal, _: &[JsVal]) -> Result<JsVal, JsVa
     let JsVal::Object(o) = this else {
         return Err(rt.throw_str("TypeError: XMLHttpRequest requires new"));
     };
-    if o == rt.global_obj {
+    if o == rt.global_obj || rt.realms.realm_for_global(o).is_some() {
         return Err(rt.throw_str("TypeError: XMLHttpRequest requires new"));
     }
     let upload = rt.alloc_obj(

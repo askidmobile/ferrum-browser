@@ -224,6 +224,8 @@ struct Child {
     parent_realm: u16,
     mirror_host: Option<NodeId>,
     mirror_realm: u16,
+    mirror_doc_gen: u64,
+    mirror_scroll_notified: (f32, f32),
     mirror_to_live: HashMap<NodeId, NodeId>,
     mirror_remote_slots: Vec<(NodeId, NodeId)>,
 }
@@ -480,6 +482,8 @@ impl Tab {
             bridge::set_document(js, id, None);
         }
         let mut mirror_realm = 0u16;
+        let mut mirror_doc_gen = 0u64;
+        let mut mirror_scroll_notified = (0.0f32, 0.0f32);
         let mut mirror_to_live = HashMap::new();
         let mut mirror_remote_slots = Vec::new();
         match &spec.source {
@@ -489,7 +493,7 @@ impl Tab {
                     .as_ref()
                     .and_then(|js| js.clone_in_heap_frame_doc(id))
                 {
-                    let (realm, to_live, remote_slots) = install_mirror_doc(
+                    let (realm, doc_gen, scroll_notified, to_live, remote_slots) = install_mirror_doc(
                         &mut tab,
                         mirror,
                         self.csp.as_ref(),
@@ -497,6 +501,8 @@ impl Tab {
                         None,
                     );
                     mirror_realm = realm;
+                    mirror_doc_gen = doc_gen;
+                    mirror_scroll_notified = scroll_notified;
                     mirror_to_live = to_live;
                     mirror_remote_slots = remote_slots;
                 } else {
@@ -596,6 +602,8 @@ impl Tab {
                 parent_realm: inherit.parent_realm,
                 mirror_host: inherit.mirror_host,
                 mirror_realm,
+                mirror_doc_gen,
+                mirror_scroll_notified,
                 mirror_to_live,
                 mirror_remote_slots,
             },
@@ -730,7 +738,7 @@ impl Tab {
             if let Some(child) = self.frames.children.get_mut(&id) {
                 let preserved = snapshot_mirror_css_tree(child);
                 child.spec = spec;
-                let (realm, to_live, remote_slots) = install_mirror_doc(
+                let (realm, doc_gen, scroll_notified, to_live, remote_slots) = install_mirror_doc(
                     &mut child.tab,
                     mirror,
                     self.csp.as_ref(),
@@ -738,6 +746,8 @@ impl Tab {
                     Some(preserved),
                 );
                 child.mirror_realm = realm;
+                child.mirror_doc_gen = doc_gen;
+                child.mirror_scroll_notified = scroll_notified;
                 child.mirror_to_live = to_live;
                 child.mirror_remote_slots = remote_slots;
                 child.loaded = Some(child.tab.nav_generation);
@@ -793,6 +803,8 @@ impl Tab {
         let mut loaded: Vec<(NodeId, u16)> = Vec::new();
         let mut dirty_mirrors: Vec<NodeId> = Vec::new();
         let mut loading_mirror_realms: HashSet<u16> = HashSet::new();
+        let mut loading_css_mirror_realms: HashSet<u16> = HashSet::new();
+        let mut installed_mirror_gens: HashMap<u16, u64> = HashMap::new();
         let mut mirror_link_events: Vec<(u16, NodeId, &'static str)> = Vec::new();
         let mut mirror_anim_notices: Vec<(u16, NodeId, ferrum_js::CssAnimationNotice)> = Vec::new();
         for (&id, child) in &mut self.frames.children {
@@ -818,7 +830,12 @@ impl Tab {
                     self.video_only_nodes.clear();
                     self.needs_repaint = true;
                 }
-                collect_loading_mirror_realms_recursive(child, &mut loading_mirror_realms);
+                collect_loading_mirror_realms_recursive(
+                    child,
+                    &mut loading_mirror_realms,
+                    &mut loading_css_mirror_realms,
+                    &mut installed_mirror_gens,
+                );
                 if !child.tab.frames.denied
                     && child.tab.js.is_some()
                     && (visual_mirror_needs_repaint(child)
@@ -908,6 +925,7 @@ impl Tab {
             js.dispatch_css_animation_notice(realm, live_node, notice);
         }
         for (realm, link_nid, event_type) in mirror_link_events {
+            js.mark_mirror_style_settled(realm, link_nid);
             let href = js
                 .doc
                 .get_attribute(link_nid, "href")
@@ -929,7 +947,11 @@ impl Tab {
             }
         }
         js.flush_image_events();
-        js.reconcile_mirror_resources(&loading_mirror_realms);
+        js.reconcile_mirror_resources(
+            &loading_mirror_realms,
+            &loading_css_mirror_realms,
+            &installed_mirror_gens,
+        );
         if js.dom_mutated {
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
@@ -1157,10 +1179,14 @@ impl Tab {
             && !mirror_ids.is_empty()
             && let Some(js) = self.js.as_mut()
         {
+            let mut notified = false;
             for id in mirror_ids {
                 if let Some(child) = self.frames.children.get_mut(&id) {
-                    publish_mirror_layouts_recursive(js, child);
+                    notified |= publish_mirror_layouts_recursive(js, child);
                 }
+            }
+            if notified {
+                self.needs_repaint = true;
             }
         }
     }
@@ -1279,7 +1305,7 @@ impl Tab {
     pub(super) fn sync_mirror_scroll_to_js(&mut self, id: NodeId) {
         if !self.frames.is_visual_mirror
             && let Some(js) = self.js.as_mut()
-            && let Some(child) = self.frames.children.get(&id)
+            && let Some(child) = self.frames.children.get_mut(&id)
             && child.is_visual_mirror()
         {
             sync_mirror_scroll_recursive(js, child);
@@ -2866,6 +2892,8 @@ impl Tab {
 }
 
 struct PreservedMirrorTree {
+    realm: u16,
+    scroll_notified: (f32, f32),
     css: Option<ferrum_js::PreservedMirrorCssState>,
     stylesheets: HashMap<String, Rc<Stylesheet>>,
     font_set: fonts::FontSet,
@@ -2874,6 +2902,8 @@ struct PreservedMirrorTree {
 }
 
 fn snapshot_mirror_css_tree(child: &mut Child) -> PreservedMirrorTree {
+    let realm = child.mirror_realm;
+    let scroll_notified = child.mirror_scroll_notified;
     let css = child
         .tab
         .js
@@ -2903,6 +2933,8 @@ fn snapshot_mirror_css_tree(child: &mut Child) -> PreservedMirrorTree {
         }
     }
     PreservedMirrorTree {
+        realm,
+        scroll_notified,
         css,
         stylesheets,
         font_set,
@@ -2943,12 +2975,29 @@ fn install_mirror_doc(
     fallback_csp: Option<&CspPolicy>,
     storage: &mut BrowserStorage,
     preserved: Option<PreservedMirrorTree>,
-) -> (u16, HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
-    let (preserved_css, preserved_sheets, preserved_font_set, preserved_fonts, mut preserved_children) =
-        match preserved {
-            Some(p) => (p.css, p.stylesheets, Some(p.font_set), p.fonts, p.children),
-            None => (None, HashMap::new(), None, None, HashMap::new()),
-        };
+) -> (u16, u64, (f32, f32), HashMap<NodeId, NodeId>, Vec<(NodeId, NodeId)>) {
+    let (
+        scroll_notified,
+        preserved_css,
+        preserved_sheets,
+        preserved_font_set,
+        preserved_fonts,
+        mut preserved_children,
+    ) = match preserved {
+        Some(p) => (
+            if p.realm == mirror.realm {
+                p.scroll_notified
+            } else {
+                (0.0, 0.0)
+            },
+            p.css,
+            p.stylesheets,
+            Some(p.font_set),
+            p.fonts,
+            p.children,
+        ),
+        None => ((0.0, 0.0), None, HashMap::new(), None, None, HashMap::new()),
+    };
     let csp = mirror.csp.or_else(|| fallback_csp.cloned());
     let mirror_url = mirror.base_url;
     tab.frames.is_visual_mirror = true;
@@ -2997,7 +3046,7 @@ fn install_mirror_doc(
         nested_tab.dark_mode = tab.dark_mode;
         nested_tab.reduced_motion = tab.reduced_motion;
         nested_tab.language = tab.language;
-        let (n_realm, n_to_live, n_remote_slots) = install_mirror_doc(
+        let (n_realm, n_doc_gen, n_scroll_notified, n_to_live, n_remote_slots) = install_mirror_doc(
             &mut nested_tab,
             nested_mirror,
             csp.as_ref(),
@@ -3020,6 +3069,8 @@ fn install_mirror_doc(
                 parent_realm: 0,
                 mirror_host: None,
                 mirror_realm: n_realm,
+                mirror_doc_gen: n_doc_gen,
+                mirror_scroll_notified: n_scroll_notified,
                 mirror_to_live: n_to_live,
                 mirror_remote_slots: n_remote_slots,
             },
@@ -3028,7 +3079,13 @@ fn install_mirror_doc(
     if let Some(js) = &tab.js {
         tab.frames.scanned = Some(js.doc.dirty_generation);
     }
-    (mirror.realm, mirror.mirror_to_live, mirror.remote_slots)
+    (
+        mirror.realm,
+        mirror.doc_gen,
+        scroll_notified,
+        mirror.mirror_to_live,
+        mirror.remote_slots,
+    )
 }
 
 fn apply_mirror_pending_scrolls(js: &mut JsRuntime, child: &mut Child) -> bool {
@@ -3039,10 +3096,17 @@ fn apply_mirror_pending_scrolls(js: &mut JsRuntime, child: &mut Child) -> bool {
         child.tab.scroll_y = (sy * zoom).max(0.0);
         if child.tab.layout.is_some() {
             child.tab.clamp_scroll();
-            js.set_child_scroll_pos(
-                child.mirror_realm,
-                (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom),
-            );
+            let actual = (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom);
+            js.set_child_scroll_pos(child.mirror_realm, actual);
+            if (actual.0 - child.mirror_scroll_notified.0).abs() > 0.01
+                || (actual.1 - child.mirror_scroll_notified.1).abs() > 0.01
+            {
+                child.mirror_scroll_notified = actual;
+                if let Some(prev) = js.enter_active_realm(child.mirror_realm) {
+                    view::notify(js, None);
+                    js.leave_realm(prev);
+                }
+            }
         }
         child.tab.needs_repaint = true;
         changed = true;
@@ -3114,13 +3178,16 @@ fn copy_remapped_scroll(
     true
 }
 
-fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
+fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &mut Child) {
     let zoom = child.tab.zoom.max(0.1);
     let next_pos = (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom);
-    let prev_pos = js.child_scroll_pos(child.mirror_realm);
     js.set_child_scroll_pos(child.mirror_realm, next_pos);
-    let vp_moved =
-        (prev_pos.0 - next_pos.0).abs() > 0.01 || (prev_pos.1 - next_pos.1).abs() > 0.01;
+    let vp_moved = child.tab.layout.is_some()
+        && ((child.mirror_scroll_notified.0 - next_pos.0).abs() > 0.01
+            || (child.mirror_scroll_notified.1 - next_pos.1).abs() > 0.01);
+    if vp_moved {
+        child.mirror_scroll_notified = next_pos;
+    }
     let mut moved_elems = Vec::new();
     for (&mirror_id, &live_id) in &child.mirror_to_live {
         let mx = copy_remapped_scroll(
@@ -3149,7 +3216,7 @@ fn sync_mirror_scroll_recursive(js: &mut JsRuntime, child: &Child) {
             js.leave_realm(prev);
         }
     }
-    for nested in child.tab.frames.children.values() {
+    for nested in child.tab.frames.children.values_mut() {
         if nested.is_visual_mirror() {
             sync_mirror_scroll_recursive(js, nested);
         }
@@ -3195,13 +3262,24 @@ fn collect_mirror_css_animation_notices_recursive(
     }
 }
 
-fn collect_loading_mirror_realms_recursive(child: &Child, out: &mut HashSet<u16>) {
-    if child.tab.pending_requests > 0 {
-        out.insert(child.mirror_realm);
+fn collect_loading_mirror_realms_recursive(
+    child: &Child,
+    loading: &mut HashSet<u16>,
+    loading_css: &mut HashSet<u16>,
+    installed_gens: &mut HashMap<u16, u64>,
+) {
+    if child.mirror_realm != 0 {
+        installed_gens.insert(child.mirror_realm, child.mirror_doc_gen);
+        if child.tab.pending_requests > 0 {
+            loading.insert(child.mirror_realm);
+        }
+        if child.tab.pending_css_requests > 0 {
+            loading_css.insert(child.mirror_realm);
+        }
     }
     for nested in child.tab.frames.children.values() {
         if nested.is_visual_mirror() {
-            collect_loading_mirror_realms_recursive(nested, out);
+            collect_loading_mirror_realms_recursive(nested, loading, loading_css, installed_gens);
         }
     }
 }
@@ -3212,7 +3290,7 @@ fn sync_mirror_stylesheets_recursive(
     link_events: &mut Vec<(u16, NodeId, &'static str)>,
 ) -> bool {
     let mut changed = false;
-    let mirror_loading = child.tab.pending_requests > 0;
+    let mirror_loading = child.tab.pending_css_requests > 0;
     if let Some(mirror_js) = child.tab.js.as_ref() {
         changed |= js.sync_mirror_stylesheets(
             child.mirror_realm,
@@ -3326,11 +3404,12 @@ fn sync_mirror_images_recursive(js: &mut JsRuntime, child: &Child) {
     }
 }
 
-fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
+fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) -> bool {
+    let mut notified = false;
     sync_mirror_images_recursive(js, child);
     if let Some(layout) = child.tab.layout.clone() {
         let zoom = child.tab.zoom.max(0.1);
-        let mirror_loading = child.tab.pending_requests > 0;
+        let mirror_loading = child.tab.pending_css_requests > 0;
         if child.tab.pending_css_requests == 0
             && let Some(mirror_js) = child.tab.js.as_ref()
         {
@@ -3346,16 +3425,25 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
             );
         }
         child.tab.clamp_scroll();
-        js.set_child_scroll_pos(
-            child.mirror_realm,
-            (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom),
-        );
+        let actual = (child.tab.scroll_x / zoom, child.tab.scroll_y / zoom);
+        js.set_child_scroll_pos(child.mirror_realm, actual);
+        if (actual.0 - child.mirror_scroll_notified.0).abs() > 0.01
+            || (actual.1 - child.mirror_scroll_notified.1).abs() > 0.01
+        {
+            child.mirror_scroll_notified = actual;
+            if let Some(prev) = js.enter_active_realm(child.mirror_realm) {
+                view::notify(js, None);
+                js.leave_realm(prev);
+                notified = true;
+            }
+        }
     }
     for nested in child.tab.frames.children.values_mut() {
         if nested.is_visual_mirror() {
-            publish_mirror_layouts_recursive(js, nested);
+            notified |= publish_mirror_layouts_recursive(js, nested);
         }
     }
+    notified
 }
 
 fn collect_mirror_remote_rects(

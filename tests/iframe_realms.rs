@@ -7489,3 +7489,201 @@ fn child_manual_slot_container_queries_inline_write_import_node_and_teardown_gc(
         "detaching a child iframe with pending stream readers must drop realm task roots cleanly"
     );
 }
+
+#[test]
+fn child_geometry_query_reflows_parent_in_realm_zero_preserving_vw_layout() {
+    let mut rt = runtime(
+        r#"<!doctype html><body style="margin:0">
+            <div id="pbox" style="width:50vw;height:20px"></div>
+            <iframe id="f" style="display:block;width:200px;height:100px;border:0"></iframe>
+        </body>"#,
+    );
+    rt.viewport_size = (800.0, 600.0);
+    rt.eval_script(
+        r#"
+        const f = document.getElementById('f');
+        f.srcdoc = '<!doctype html><body style="margin:0"><div id="cbox" style="width:50vw;height:20px"></div></body>';
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 10);
+
+    // Baseline: parent 50vw is 400px on an 800px viewport.
+    assert_eq!(eval(&mut rt, "String(document.getElementById('pbox').offsetWidth)"), "400");
+
+    // Mutate parent DOM so parent layout is dirty, then force layout from INSIDE
+    // the child realm (where viewport_size is 200x100). Parent 50vw MUST stay 400px!
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const marker = document.createElement('div');
+            document.body.appendChild(marker);
+            const f = document.getElementById('f');
+            const childW = f.contentWindow.eval("document.getElementById('cbox').offsetWidth");
+            const parentW = document.getElementById('pbox').offsetWidth;
+            return `${childW}|${parentW}`;
+        })()
+        "#,
+    );
+    assert_eq!(
+        res, "100|400",
+        "child geometry read forcing a dirty parent reflow must run parent reflow in realm 0 (800px viewport), not child realm (200px)"
+    );
+}
+
+#[test]
+fn child_scripted_window_scroll_to_and_scroll_top_dispatch_scroll_event() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:120px;border:0"></iframe>
+            <script>
+              window.__scrolls = [];
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div style="height:800px"></div>
+                <script>
+                  window.addEventListener('scroll', () => parent.__scrolls.push(Math.round(window.scrollY)));
+                <\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    assert_eq!(page.eval("window.__scrolls.join(',')"), "");
+
+    // 1. window.scrollTo(0, 200) moves child mirror AND fires window scroll listener once.
+    page.eval("document.getElementById('f').contentWindow.scrollTo(0, 200)");
+    page.tick();
+    assert_eq!(
+        page.eval("Math.round(document.getElementById('f').contentWindow.scrollY) + '|' + window.__scrolls.join(',')"),
+        "200|200",
+        "scripted child window.scrollTo() must notify child scroll listeners once mirror moves"
+    );
+
+    // 2. documentElement.scrollTop = 320 moves child mirror AND fires scroll listener again.
+    page.eval("document.getElementById('f').contentDocument.documentElement.scrollTop = 320");
+    page.tick();
+    assert_eq!(
+        page.eval("Math.round(document.getElementById('f').contentWindow.scrollY) + '|' + window.__scrolls.join(',')"),
+        "320|200,320",
+        "scripted child documentElement.scrollTop must notify child scroll listeners"
+    );
+
+    // 3. Re-scrolling to the same offset must NOT dispatch a duplicate scroll event.
+    page.eval("document.getElementById('f').contentWindow.scrollTo(0, 320)");
+    page.tick();
+    assert_eq!(page.eval("window.__scrolls.join(',')"), "200,320");
+    drop(root_srv);
+}
+
+#[test]
+fn cross_realm_global_delete_removes_child_environment_binding() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const f = document.createElement('iframe');
+            document.body.appendChild(f);
+            const cw = f.contentWindow;
+            cw.x = 23;
+            const before = cw.eval('typeof x');
+            const deleted = delete cw.x;
+            const after = cw.eval('typeof x');
+            const hasProp = 'x' in cw;
+
+            // Non-configurable global var binding declared by <script> must not be deleted across realms,
+            // while eval-declared var bindings are configurable per ECMAScript spec.
+            const s = f.contentDocument.createElement('script');
+            s.textContent = 'var y = 7;';
+            f.contentDocument.body.appendChild(s);
+            const delVar = delete cw.y;
+            const afterVar = cw.eval('typeof y');
+            cw.eval('var z = 9;');
+            const delEvalVar = delete cw.z;
+            const afterEvalVar = cw.eval('typeof z');
+
+            // Cross-realm Window and Location must not be structuredCloneable.
+            let winCloneErr = '';
+            try { structuredClone(cw); } catch (e) { winCloneErr = e.name; }
+            let locCloneErr = '';
+            try { structuredClone(cw.location); } catch (e) { locCloneErr = e.name; }
+
+            return [before, deleted, after, hasProp, delVar, afterVar, delEvalVar, afterEvalVar, winCloneErr, locCloneErr].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res, "number|true|undefined|false|false|number|true|undefined|DataCloneError|DataCloneError",
+        "deleting a cross-realm global property must remove its binding from the owning global environment"
+    );
+}
+
+#[test]
+fn child_parser_scripts_wait_for_preceding_blocking_stylesheets() {
+    let (base, root_srv) = server(10, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        if req.starts_with("GET /slow-style.css ") {
+            std::thread::sleep(Duration::from_millis(120));
+            return response(
+                "200 OK",
+                "Content-Type: text/css\r\n",
+                "#box { width: 321px; height: 24px; }",
+            );
+        }
+        if req.starts_with("GET /missing.css ") {
+            return response("404 Not Found", "Content-Type: text/plain\r\n", "missing");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:400px;height:120px;border:0"></iframe>
+            <iframe id="f404" style="display:block;width:200px;height:60px;border:0"></iframe>
+            <script>
+              window.__seq = [];
+              const f = document.getElementById('f');
+              f.addEventListener('load', () => window.__seq.push('iframe-load'));
+              f.srcdoc = `<!doctype html><head>
+                <script>parent.__seq.push('pre:' + document.readyState);<\/script>
+                <link rel="stylesheet" href="/slow-style.css">
+              </head><body style="margin:0">
+                <div id="box"></div>
+                <script>
+                  const b = document.getElementById('box');
+                  parent.__duringWidth = b.offsetWidth;
+                  parent.__duringComputed = getComputedStyle(b).width;
+                  parent.__seq.push('post:' + b.offsetWidth);
+                <\/script>
+              </body>`;
+
+              const f404 = document.getElementById('f404');
+              f404.srcdoc = `<!doctype html><head>
+                <link rel="stylesheet" href="/missing.css">
+              </head><body>
+                <script>parent.__after404 = 'ran';<\/script>
+              </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.eval("String(window.__duringWidth) + '|' + window.__duringComputed + '|' + window.__seq.join(',')"),
+        "321|321px|pre:loading,post:321,iframe-load",
+        "classic parser scripts following a blocking <link rel=stylesheet> in child srcdoc must wait until the stylesheet loads"
+    );
+    assert_eq!(
+        page.eval("String(window.__after404)"),
+        "ran",
+        "a 404 blocking stylesheet in child srcdoc must settle and unblock following parser scripts without deadlocking"
+    );
+    drop(root_srv);
+}

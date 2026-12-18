@@ -334,7 +334,7 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         let JsVal::Object(id) = this else {
             return Ok(JsVal::str(local_string(epoch_ms_now())));
         };
-        if id == rt.global_obj {
+        if id == rt.global_obj || rt.realms.realm_for_global(id).is_some() {
             return Ok(JsVal::str(local_string(epoch_ms_now())));
         }
         let ms = match args {

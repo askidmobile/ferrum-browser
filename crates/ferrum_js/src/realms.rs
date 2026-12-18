@@ -243,6 +243,7 @@ pub(crate) enum ChildParserScript {
     Inline(NodeId),
     External(NodeId),
     Module(NodeId),
+    WaitForStyles(Vec<NodeId>),
 }
 
 /// Recursive visual-mirror snapshot of an active in-heap child document,
@@ -250,6 +251,7 @@ pub(crate) enum ChildParserScript {
 /// nested in-heap mirror subtrees, and nested host-backed iframe slot pairs.
 pub struct MirrorDoc {
     pub realm: u16,
+    pub doc_gen: u64,
     pub doc: Document,
     pub base_url: Url,
     pub csp: Option<CspPolicy>,
@@ -311,6 +313,10 @@ pub(crate) struct RealmMeta {
     pub pending_in_heap_children: HashSet<NodeId>,
     pub awaiting_mirror_resources: bool,
     pub mirror_resources_checked: bool,
+    pub awaiting_mirror_styles: bool,
+    pub mirror_styles_settled: bool,
+    pub style_barrier_gen: u64,
+    pub settled_mirror_styles: HashSet<NodeId>,
     pub autofocus_applied: bool,
     pub fired_mirror_links: HashMap<NodeId, String>,
     pub defer_finish_frame: Option<(NodeId, RealmId)>,
@@ -422,6 +428,10 @@ impl RealmTable {
                 pending_in_heap_children: HashSet::new(),
                 awaiting_mirror_resources: false,
                 mirror_resources_checked: false,
+                awaiting_mirror_styles: false,
+                mirror_styles_settled: false,
+                style_barrier_gen: 0,
+                settled_mirror_styles: HashSet::new(),
                 autofocus_applied: true,
                 fired_mirror_links: HashMap::new(),
                 defer_finish_frame: None,
@@ -622,7 +632,8 @@ impl RealmTable {
                     || !s.meta.pending_async_scripts.is_empty()
                     || !s.meta.pending_remote_frames.is_empty()
                     || !s.meta.pending_in_heap_children.is_empty()
-                    || s.meta.awaiting_mirror_resources)
+                    || s.meta.awaiting_mirror_resources
+                    || s.meta.awaiting_mirror_styles)
         })
     }
 
@@ -727,6 +738,20 @@ impl RealmTable {
         }
     }
 
+    pub(crate) fn invalidate_all_layouts(&mut self) {
+        for slot in self.slots.iter_mut().skip(1).flatten() {
+            slot.meta.layout_version = None;
+        }
+    }
+
+    pub(crate) fn mark_mirror_style_settled(&mut self, realm: RealmId, link_nid: NodeId) {
+        if let Some(Some(slot)) = self.slots.get_mut(realm as usize)
+            && slot.meta.active
+        {
+            slot.meta.settled_mirror_styles.insert(link_nid);
+        }
+    }
+
     pub(crate) fn record_fired_mirror_link(
         &mut self,
         realm: RealmId,
@@ -736,7 +761,11 @@ impl RealmTable {
         let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
             return false;
         };
-        if !slot.meta.active {
+        if !slot.meta.active
+            || slot.meta.awaiting_script.is_some()
+            || slot.meta.awaiting_mirror_styles
+            || !slot.meta.pending_parser_scripts.is_empty()
+        {
             return false;
         }
         if slot.meta.fired_mirror_links.get(&link_nid) == Some(&href) {
@@ -999,6 +1028,10 @@ impl RealmTable {
             slot.meta.pending_in_heap_children.clear();
             slot.meta.awaiting_mirror_resources = false;
             slot.meta.mirror_resources_checked = false;
+            slot.meta.awaiting_mirror_styles = false;
+            slot.meta.mirror_styles_settled = false;
+            slot.meta.style_barrier_gen = 0;
+            slot.meta.settled_mirror_styles.clear();
             slot.meta.autofocus_applied = false;
             slot.meta.fired_mirror_links.clear();
             slot.meta.external_stylesheets.clear();
@@ -1515,7 +1548,11 @@ pub(crate) fn ensure_blank_iframe(
         ) else {
             return BlankOutcome::DepthBlocked;
         };
-        if !rt.realms.meta(realm).is_some_and(|m| m.awaiting_script.is_some()) {
+        if !rt.realms.meta(realm).is_some_and(|m| {
+            m.awaiting_script.is_some()
+                || m.awaiting_mirror_styles
+                || !m.pending_parser_scripts.is_empty()
+        }) {
             finish_child_document_lifecycle(rt, realm);
         }
         return BlankOutcome::Realm(realm);
@@ -2243,6 +2280,10 @@ fn create_child_realm(
             pending_in_heap_children: HashSet::new(),
             awaiting_mirror_resources: false,
             mirror_resources_checked: false,
+            awaiting_mirror_styles: false,
+            mirror_styles_settled: false,
+            style_barrier_gen: 0,
+            settled_mirror_styles: HashSet::new(),
             autofocus_applied: false,
             fired_mirror_links: HashMap::new(),
             defer_finish_frame,
@@ -2598,19 +2639,69 @@ fn subdoc_has_load_blocking_resources(
     false
 }
 
-/// Resumes in-heap child realms waiting on visual-mirror load-blocking resources
-/// (parser-inserted images and external stylesheets) once their mirror `Tab`
-/// has settled all `pending_requests`.
+/// Resumes in-heap child realms waiting on visual-mirror script-blocking
+/// stylesheets or load-blocking resources once their mirror `Tab`s settle.
 pub(crate) fn reconcile_mirror_resources(
     rt: &mut JsRuntime,
     loading_mirror_realms: &HashSet<RealmId>,
+    loading_css_mirror_realms: &HashSet<RealmId>,
+    installed_mirror_gens: &HashMap<RealmId, u64>,
 ) {
+    let mut style_ready_realms = Vec::new();
+    for realm_idx in 1..rt.realms.slots.len() {
+        let realm = realm_idx as RealmId;
+        let ready = {
+            let Some(Some(slot)) = rt.realms.slots.get_mut(realm_idx) else {
+                continue;
+            };
+            if !slot.meta.active || !slot.meta.awaiting_mirror_styles {
+                continue;
+            }
+            if installed_mirror_gens
+                .get(&realm)
+                .is_some_and(|&g| g >= slot.meta.style_barrier_gen)
+                && !loading_css_mirror_realms.contains(&realm)
+            {
+                slot.meta.mirror_styles_settled = true;
+            }
+            if slot.meta.mirror_styles_settled {
+                true
+            } else if let Some(ChildParserScript::WaitForStyles(links)) =
+                slot.meta.pending_parser_scripts.front()
+            {
+                let sub_doc = slot.meta.document_root;
+                links.iter().all(|&lid| {
+                    rt.doc.composed_root(lid) != sub_doc
+                        || rt
+                            .doc
+                            .as_element(lid)
+                            .is_some_and(|e| e.get_attr("disabled").is_some())
+                        || slot.meta.settled_mirror_styles.contains(&lid)
+                })
+            } else {
+                true
+            }
+        };
+        if ready {
+            if let Some(Some(slot)) = rt.realms.slots.get_mut(realm_idx) {
+                slot.meta.awaiting_mirror_styles = false;
+            }
+            style_ready_realms.push(realm);
+        }
+    }
+    for realm in style_ready_realms {
+        if advance_child_parser_scripts(rt, realm) {
+            let _ = finish_child_document_lifecycle(rt, realm);
+        }
+    }
+
     let mut ready_realms = Vec::new();
     for realm_idx in 1..rt.realms.slots.len() {
         let realm = realm_idx as RealmId;
         if let Some(Some(slot)) = rt.realms.slots.get_mut(realm_idx)
             && slot.meta.active
             && slot.meta.awaiting_mirror_resources
+            && installed_mirror_gens.contains_key(&realm)
             && !loading_mirror_realms.contains(&realm)
         {
             slot.meta.awaiting_mirror_resources = false;
@@ -2619,7 +2710,9 @@ pub(crate) fn reconcile_mirror_resources(
     }
     for realm in ready_realms {
         let parser_done = rt.realms.meta(realm).is_some_and(|m| {
-            m.awaiting_script.is_none() && m.pending_parser_scripts.is_empty()
+            m.awaiting_script.is_none()
+                && !m.awaiting_mirror_styles
+                && m.pending_parser_scripts.is_empty()
         });
         if parser_done {
             let _ = finish_child_document_lifecycle(rt, realm);
@@ -2690,7 +2783,11 @@ pub(crate) fn finish_child_document_lifecycle(rt: &mut JsRuntime, realm: RealmId
         let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) else {
             return false;
         };
-        if !slot.meta.active {
+        if !slot.meta.active
+            || slot.meta.awaiting_script.is_some()
+            || slot.meta.awaiting_mirror_styles
+            || !slot.meta.pending_parser_scripts.is_empty()
+        {
             return false;
         }
         if !slot.meta.dcl_completed {
@@ -2920,7 +3017,11 @@ fn process_pending_nav(rt: &mut JsRuntime, frame: NodeId, seq: u64, nav: Pending
                 let waiting_parser = rt
                     .realms
                     .meta(child_realm)
-                    .is_some_and(|m| m.awaiting_script.is_some());
+                    .is_some_and(|m| {
+                        m.awaiting_script.is_some()
+                            || m.awaiting_mirror_styles
+                            || !m.pending_parser_scripts.is_empty()
+                    });
                 if !waiting_parser {
                     let _ = finish_child_document_lifecycle(rt, child_realm);
                     rt.doc.mark_dirty();
@@ -3577,9 +3678,11 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
         .realms
         .document_base_url_for(parent_realm, &rt.document_base_url)
         .clone();
+    let doc_gen = live_subdoc_version(rt, meta.document_root, 0);
     let animations = rt.collect_mirrored_animations(meta.document_root, &mirror_to_live);
     Some(MirrorDoc {
         realm,
+        doc_gen,
         doc: out,
         base_url,
         csp,
@@ -3613,12 +3716,21 @@ pub(crate) fn run_parsed_subdoc_scripts(
     }
     let mut blocking = VecDeque::new();
     let mut deferred = VecDeque::new();
-    let scripts: Vec<NodeId> = rt
+    let mut seen_styles: Vec<NodeId> = Vec::new();
+    let vp_size = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+    let vp = ferrum_css::MediaViewport {
+        width: vp_size.0.max(1.0),
+        height: vp_size.1.max(1.0),
+        dark_mode: rt.dark_mode,
+        reduced_motion: rt.reduced_motion,
+    };
+    let nodes: Vec<NodeId> = rt
         .doc
         .descendant_ids(sub_doc)
         .filter(|&id| {
             rt.doc.as_element(id).is_some_and(|el| {
-                el.namespace == ferrum_html::Namespace::Html && el.tag_name == "script"
+                el.namespace == ferrum_html::Namespace::Html
+                    && matches!(el.tag_name.as_str(), "script" | "link" | "style")
             }) && !rt.doc.ancestors(id).iter().any(|&a| {
                 rt.doc
                     .as_element(a)
@@ -3626,7 +3738,46 @@ pub(crate) fn run_parsed_subdoc_scripts(
             })
         })
         .collect();
-    for sid in scripts {
+    for sid in nodes {
+        let tag = rt.doc.as_element(sid).map(|el| el.tag_name.clone());
+        match tag.as_deref() {
+            Some("link") => {
+                if rt.frames.host_managed
+                    && let Some(el) = rt.doc.as_element(sid)
+                    && el.get_attr("disabled").is_none()
+                    && el.get_attr("href").is_some_and(|h| !h.trim().is_empty())
+                    && el.get_attr("rel").is_some_and(|rel| {
+                        let mut has_sheet = false;
+                        let mut is_alt = false;
+                        for tok in rel.split_ascii_whitespace() {
+                            if tok.eq_ignore_ascii_case("stylesheet") {
+                                has_sheet = true;
+                            } else if tok.eq_ignore_ascii_case("alternate") {
+                                is_alt = true;
+                            }
+                        }
+                        has_sheet && !is_alt
+                    })
+                    && el.get_attr("media").is_none_or(|m| {
+                        let m = m.trim();
+                        m.is_empty() || ferrum_css::parser::matches_media_query(m, vp)
+                    })
+                {
+                    seen_styles.push(sid);
+                }
+                continue;
+            }
+            Some("style") => {
+                if rt.frames.host_managed
+                    && rt.doc.text_content(sid).to_ascii_lowercase().contains("@import")
+                {
+                    seen_styles.push(sid);
+                }
+                continue;
+            }
+            Some("script") => {}
+            _ => continue,
+        }
         let (kind, has_nomodule, src, is_async, is_defer) = {
             let Some(el) = rt.doc.as_element(sid) else {
                 continue;
@@ -3725,11 +3876,20 @@ pub(crate) fn run_parsed_subdoc_scripts(
             if is_defer {
                 deferred.push_back(ChildParserScript::External(sid));
             } else {
+                if !seen_styles.is_empty() {
+                    blocking.push_back(ChildParserScript::WaitForStyles(seen_styles.clone()));
+                }
                 blocking.push_back(ChildParserScript::External(sid));
             }
         } else {
+            if !seen_styles.is_empty() {
+                blocking.push_back(ChildParserScript::WaitForStyles(seen_styles.clone()));
+            }
             blocking.push_back(ChildParserScript::Inline(sid));
         }
+    }
+    if !deferred.is_empty() && !seen_styles.is_empty() {
+        blocking.push_back(ChildParserScript::WaitForStyles(seen_styles));
     }
     blocking.extend(deferred);
     if blocking.is_empty() {
@@ -3811,6 +3971,41 @@ fn advance_child_parser_scripts(rt: &mut JsRuntime, realm: RealmId) -> bool {
                         },
                     );
                 });
+            }
+            ChildParserScript::WaitForStyles(links) => {
+                let (sub_doc, settled_all) = match rt.realms.meta(realm) {
+                    Some(m) => (m.document_root, m.mirror_styles_settled),
+                    None => continue,
+                };
+                if settled_all {
+                    continue;
+                }
+                let remaining: Vec<NodeId> = links
+                    .into_iter()
+                    .filter(|&lid| {
+                        rt.doc.composed_root(lid) == sub_doc
+                            && !rt
+                                .doc
+                                .as_element(lid)
+                                .is_some_and(|e| e.get_attr("disabled").is_some())
+                            && rt
+                                .realms
+                                .meta(realm)
+                                .is_none_or(|m| !m.settled_mirror_styles.contains(&lid))
+                    })
+                    .collect();
+                if !remaining.is_empty() {
+                    let barrier_gen = live_subdoc_version(rt, sub_doc, 0);
+                    if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+                        slot.meta
+                            .pending_parser_scripts
+                            .push_front(ChildParserScript::WaitForStyles(remaining));
+                        slot.meta.awaiting_mirror_styles = true;
+                        slot.meta.style_barrier_gen = barrier_gen;
+                    }
+                    rt.doc.mark_dirty();
+                    return false;
+                }
             }
             ChildParserScript::Module(sid) => {
                 if !rt.execute_deferred_module(sid) {

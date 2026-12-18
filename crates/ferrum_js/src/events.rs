@@ -488,7 +488,7 @@ fn call(rt: &mut JsRuntime, callback: ObjId, id: ObjId, event: ObjId, handler: b
     // passes (message, filename, lineno, colno, error) for ErrorEvent instances
     // and cancels the event only when the handler strictly returns `true`.
     let on_error_handler = handler
-        && id == rt.global_obj
+        && (id == rt.global_obj || rt.realms.realm_for_global(id).is_some())
         && event_type(rt, event) == "error"
         && event_is_brand(rt, event, "ErrorEvent");
     let one_arg = [JsVal::Object(event)];

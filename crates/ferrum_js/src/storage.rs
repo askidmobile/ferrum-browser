@@ -701,13 +701,13 @@ impl JsRuntime {
             }
             self.update_mapping(id, key, None, true);
             self.heap[id.0].props.remove(key);
-            if id == self.global_obj
-                && self.envs[self.global_env.0]
+            if let Some(target_env) = self.realms.global_env_for_obj(id)
+                && self.envs[target_env.0]
                     .bindings
                     .get(key)
                     .is_some_and(|b| !b.lexical)
             {
-                self.envs[self.global_env.0].bindings.remove(key);
+                self.envs[target_env.0].bindings.remove(key);
             }
         }
         true
