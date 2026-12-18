@@ -312,7 +312,7 @@ fn disk_reads_cannot_restore_an_entry_after_replacement_or_clear() {
             .disk
             .as_mut()
             .unwrap()
-            .start_read(&key)
+            .start_read_name(&key.name)
             .unwrap()
     };
     let current = |ticket: &disk::ReadTicket| {
@@ -323,16 +323,16 @@ fn disk_reads_cannot_restore_an_entry_after_replacement_or_clear() {
             .disk
             .as_ref()
             .unwrap()
-            .current(&key, ticket)
+            .current(ticket)
     };
     let first = start_read();
-    assert_eq!(first.read(&key).unwrap().body, b"test");
+    assert_eq!(first.read(&key).unwrap().entry.body, b"test");
     assert!(current(&first));
     resp.body = b"next".to_vec();
     cache.save(&key, &resp);
     assert!(!current(&first));
     let second = start_read();
-    assert_eq!(second.read(&key).unwrap().body, b"next");
+    assert_eq!(second.read(&key).unwrap().entry.body, b"next");
     assert!(current(&second));
     cache.clear();
     assert!(!current(&second));
@@ -382,7 +382,7 @@ fn regular_status_codes_share_the_memory_lru_limit() {
 }
 
 #[test]
-fn legacy_disk_response_recovers_encoded_size_before_overwriting_with_frc5() {
+fn legacy_disk_response_recovers_encoded_size_before_overwriting_with_frc7() {
     let tmp = Temp::new("disk-legacy");
     let cache = HttpCache::new_persistent(tmp.0.clone());
     let url = "https://example.test/asset";
@@ -395,16 +395,31 @@ fn legacy_disk_response_recovers_encoded_size_before_overwriting_with_frc5() {
     cache.save(&key, &resp);
     drop(cache);
     let path = tmp.0.join(&key.name);
-    let mut record = fs::read(&path).unwrap();
-    assert_eq!(&record[..4], b"FRC5");
-    // FRC4 lacked the explicit wire size between the two dates and flags.
-    record.truncate(record.len() - 32);
-    record[..4].copy_from_slice(b"FRC4");
-    let position = 4 + 4 + key.name.len() + 2 + 8 + 8;
-    record.drain(position..position + 8);
-    let checksum = Sha2::Sha256.hash(&record);
-    record.extend_from_slice(&checksum);
-    fs::write(&path, record).unwrap();
+    let record = fs::read(&path).unwrap();
+    assert_eq!(&record[..4], b"FRC7");
+    // Synthesize a legacy FRC4 record (no base_name, no vary_fields, no encoded_body_size).
+    let mut frc4 = Vec::new();
+    frc4.extend_from_slice(b"FRC4");
+    frc4.extend_from_slice(&(key.name.len() as u32).to_be_bytes());
+    frc4.extend_from_slice(key.name.as_bytes());
+    frc4.extend_from_slice(&200u16.to_be_bytes());
+    let now = now_epoch_secs();
+    frc4.extend_from_slice(&now.to_be_bytes());
+    frc4.extend_from_slice(&(now + 300).to_be_bytes());
+    frc4.push(0); // must_revalidate
+    frc4.extend_from_slice(&2u32.to_be_bytes());
+    frc4.extend_from_slice(b"OK");
+    frc4.extend_from_slice(&(resp.headers.len() as u32).to_be_bytes());
+    for (k, v) in &resp.headers {
+        frc4.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        frc4.extend_from_slice(k.as_bytes());
+        frc4.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        frc4.extend_from_slice(v.as_bytes());
+    }
+    frc4.extend_from_slice(&resp.body);
+    let checksum = Sha2::Sha256.hash(&frc4);
+    frc4.extend_from_slice(&checksum);
+    fs::write(&path, frc4).unwrap();
     let cache = HttpCache::new_persistent(tmp.0.clone());
     let CacheLookup::Fresh(r) = cache.lookup(url) else {
         panic!("missing legacy record")
@@ -413,7 +428,7 @@ fn legacy_disk_response_recovers_encoded_size_before_overwriting_with_frc5() {
     assert_eq!(r.encoded_body_size, 17);
     assert_eq!(r.transfer_size(), 0);
     cache.save(&key, &r);
-    assert_eq!(&fs::read(&path).unwrap()[..4], b"FRC5");
+    assert_eq!(&fs::read(&path).unwrap()[..4], b"FRC7");
 }
 
 fn style_key(cookie: &str, mode: &str) -> Key {
@@ -443,41 +458,162 @@ fn static_style(key: &Key) -> HttpResponse {
 }
 
 #[test]
-fn credentialed_disk_candidate_is_bound_to_its_slot_and_legacy_is_exact_only() {
-    let tmp = Temp::new("asset-bound");
+fn vary_keying_reuses_across_cookie_rotation_and_isolates_vary_headers_and_private() {
+    let tmp = Temp::new("vary-keying");
     let cache = HttpCache::new_persistent(tmp.0.clone());
     let a = style_key("A", "1");
     let b = style_key("B", "1");
-    let other = style_key("B", "2");
-    assert_eq!(a.disk_name(), b.disk_name());
-    assert_ne!(a.disk_name(), other.disk_name());
+    let other_mode = style_key("B", "2");
+    assert_eq!(a.name, b.name, "primary key must not hash Cookie");
     assert!(cache.save(&a, &static_style(&a)));
+    assert_eq!(cache.stats().disk_entries, 1);
     drop(cache);
 
-    let path = tmp.0.join(a.disk_name());
-    let mut record = fs::read(&path).unwrap();
-    assert_eq!(&record[..4], b"FRC6");
-    // A valid checksum alone cannot authorize a file under a new name.
-    fs::write(tmp.0.join(other.disk_name()), &record).unwrap();
+    // After restart: rotating Cookie hits disk cache (Vary: X-Mode only),
+    // while changing X-Mode misses cleanly!
     let cache = HttpCache::new_persistent(tmp.0.clone());
-    assert!(cache.validation_candidate(&other).is_none());
-    assert!(matches!(cache.find(&b, false), CacheLookup::Miss));
-    assert!(cache.validation_candidate(&b).is_some());
+    assert!(matches!(cache.find(&b, false), CacheLookup::Fresh(_)));
+    assert!(matches!(cache.find(&other_mode, false), CacheLookup::Miss));
     assert!(matches!(cache.find(&a, false), CacheLookup::Fresh(_)));
+
+    // Vary: Cookie MUST isolate different Cookie values and NEVER persist to disk.
+    let mut vary_cookie = static_style(&a);
+    vary_cookie.headers.push(("Vary".into(), "Cookie".into()));
+    let vary_url = "https://example.test/personal.css";
+    let mut k1 = style_key("user1", "1");
+    k1.url = vary_url.into();
+    let k1 = Key::new(vary_url, "https://example.test", &[("Cookie".into(), "sid=u1".into())]);
+    let k2 = Key::new(vary_url, "https://example.test", &[("Cookie".into(), "sid=u2".into())]);
+    let mut r1 = response(vary_url, "max-age=600");
+    r1.headers.push(("Vary".into(), "Cookie".into()));
+    r1.body = b"user-1-secret".to_vec();
+    let disk_before = cache.stats().disk_entries;
+    assert!(cache.save(&k1, &r1));
+    assert_eq!(cache.stats().disk_entries, disk_before, "Vary: Cookie must not hit disk");
+    assert!(matches!(cache.find(&k1, false), CacheLookup::Fresh(_)));
+    assert!(matches!(cache.find(&k2, false), CacheLookup::Miss));
+
+    // Cache-Control: private MUST also isolate across Cookie rotation even without Vary: Cookie.
+    let priv_url = "https://example.test/account.json";
+    let pk1 = Key::new(priv_url, "https://example.test", &[("Cookie".into(), "sid=u1".into())]);
+    let pk2 = Key::new(priv_url, "https://example.test", &[("Cookie".into(), "sid=u2".into())]);
+    let mut pr1 = response(priv_url, "private, max-age=600");
+    pr1.body = b"private-u1".to_vec();
+    assert!(cache.save(&pk1, &pr1));
+    assert_eq!(cache.stats().disk_entries, disk_before);
+    assert!(matches!(cache.find(&pk1, false), CacheLookup::Fresh(_)));
+    assert!(matches!(cache.find(&pk2, false), CacheLookup::Miss));
+}
+
+#[test]
+fn disk_cache_reads_are_read_only_and_never_touch_mtime() {
+    let tmp = Temp::new("disk-readonly");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    let url = "https://example.test/img.png";
+    let key = Key::new(url, "", &[]);
+    cache.save(&key, &response(url, "max-age=300"));
     drop(cache);
 
-    // Older credentialed records bind only the complete request digest.
-    record.truncate(record.len() - 32);
-    record[..4].copy_from_slice(b"FRC5");
-    let start = 8 + a.name.len();
-    record.drain(start..start + 4 + a.disk_name().len());
-    let checksum = Sha2::Sha256.hash(&record);
-    record.extend_from_slice(&checksum);
-    fs::write(&path, record).unwrap();
+    let path = tmp.0.join(&key.name);
+    let mtime_before = fs::metadata(&path).unwrap().modified().unwrap();
+    // Mark file read-only so any write-open or set_modified would fail.
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&path, perms).unwrap();
+    std::thread::sleep(Duration::from_millis(25));
+
     let cache = HttpCache::new_persistent(tmp.0.clone());
-    assert!(cache.validation_candidate(&b).is_none());
-    assert!(matches!(cache.find(&b, false), CacheLookup::Miss));
-    assert!(matches!(cache.find(&a, false), CacheLookup::Fresh(_)));
+    let CacheLookup::Fresh(hit) = cache.lookup(url) else {
+        panic!("read-only disk cache file must still produce a hit");
+    };
+    assert_eq!(hit.body, b"test");
+    let mtime_after = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "disk cache read must not call set_modified or mutate NTFS metadata"
+    );
+
+    // Restore writable permission so Temp::drop can clean up on Windows.
+    let mut perms = fs::metadata(&path).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&path, perms).unwrap();
+}
+
+#[test]
+fn concurrent_disk_writes_and_reads_do_not_deadlock_or_corrupt() {
+    use std::sync::Barrier;
+    let tmp = Temp::new("disk-concurrent");
+    let cache = HttpCache::new_persistent(tmp.0.clone());
+    const THREADS: usize = 12;
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+        let c = cache.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for i in 0..8 {
+                let url = format!("https://cdn.example.test/asset-{t}-{i}.bin");
+                let mut resp = response(&url, "max-age=600");
+                resp.body = vec![(t * 17 + i) as u8; 4096];
+                c.store(&url, &resp);
+                let CacheLookup::Fresh(got) = c.lookup(&url) else {
+                    panic!("expected fresh hit for {url}");
+                };
+                assert_eq!(got.body.len(), 4096);
+                assert_eq!(got.body[0], (t * 17 + i) as u8);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(cache.stats().disk_entries, THREADS * 8);
+}
+
+#[test]
+fn vary_index_is_bounded_and_newer_vary_shape_replaces_old_across_restart() {
+    // 1. RAM-only cache must bound vary_map size when many distinct Vary URLs are evicted.
+    let ram_cache = HttpCache::new();
+    let cap = RAM[0].entries + RAM[1].entries;
+    for i in 0..(cap + 64) {
+        let url = format!("https://vary-bound.test/item/{i}");
+        let mut resp = response(&url, "max-age=600");
+        resp.headers.push(("Vary".into(), "X-Theme".into()));
+        let key = Key::new(&url, "", &[("X-Theme".into(), "dark".into())]);
+        assert!(ram_cache.save(&key, &resp));
+    }
+    assert!(
+        ram_cache.inner.lock().unwrap().vary_map.len() <= cap,
+        "vary_map exceeded RAM cache bound"
+    );
+
+    // 2. Replacing a non-varying disk entry with a newer Vary: X-Mode entry
+    // must select the newer representation after a persistent cache restart.
+    let tmp = Temp::new("vary-upgrade");
+    let url = "https://vary-upgrade.test/config";
+    let k_one = Key::new(url, "", &[("X-Mode".into(), "one".into())]);
+    let k_two = Key::new(url, "", &[("X-Mode".into(), "two".into())]);
+    {
+        let cache = HttpCache::new_persistent(tmp.0.clone());
+        let mut old = response(url, "max-age=600");
+        old.body = b"old-no-vary".to_vec();
+        assert!(cache.save(&k_one, &old));
+
+        let mut newer = response(url, "max-age=600");
+        newer.headers.push(("Vary".into(), "X-Mode".into()));
+        newer.body = b"new-vary-one".to_vec();
+        assert!(cache.save(&k_one, &newer));
+    }
+    let reopened = HttpCache::new_persistent(tmp.0.clone());
+    let CacheLookup::Fresh(hit) = reopened.find(&k_one, false) else {
+        panic!("expected fresh hit for newer Vary: X-Mode entry after restart");
+    };
+    assert_eq!(hit.body, b"new-vary-one");
+    assert!(
+        matches!(reopened.find(&k_two, false), CacheLookup::Miss),
+        "different X-Mode must not hit old non-varying record after restart"
+    );
 }
 
 #[test]
@@ -527,4 +663,125 @@ fn static_cookie_effect_requires_revalidation_and_is_removed_in_memory() {
         assert!(!cache.save(&key, &r), "{name}: {value}");
         assert_eq!(cache.stats().entries, 0);
     }
+}
+
+#[test]
+fn forget_slot_except_cancels_unpublished_pending_writes_of_older_vary_shape() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-pending-vary-prune-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cache = HttpCache::new_persistent(dir.clone());
+    let url = "https://cdn.example/widget";
+    let key = Key::new(
+        url,
+        "https://app.example",
+        &[
+            ("X-Mode".into(), "compact".into()),
+            ("X-Theme".into(), "dark".into()),
+        ],
+    );
+    let old_vary = vec!["x-mode".to_owned()];
+    let new_vary = vec!["x-theme".to_owned()];
+    let old_variant = key.variant_name(&old_vary);
+    let new_variant = key.variant_name(&new_vary);
+    assert_ne!(old_variant, new_variant);
+
+    // 1. Older writer begins a write for `Vary: X-Mode` (unpublished, not in `by_slot` yet).
+    let old_ticket = {
+        let mut g = cache.inner.lock().unwrap();
+        let old_resp = response(url, "public, max-age=300");
+        let old_entry = CacheEntry::from_response(&key, &old_resp, &directives(&old_resp.headers))
+            .unwrap();
+        let _ = g.remember(
+            &key.name,
+            &key.slot_prefix,
+            &old_variant,
+            &old_vary,
+            old_entry,
+            true,
+        );
+        g.disk.as_mut().unwrap().begin_write(&old_variant)
+    };
+    assert!(
+        cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .unwrap()
+            .is_write_current(&old_ticket)
+    );
+
+    // 2. Newer save publishes `Vary: X-Theme` for the same slot.
+    let mut new_resp = response(url, "public, max-age=300");
+    new_resp.headers.push(("Vary".into(), "X-Theme".into()));
+    new_resp.body = b"theme-dark-body".to_vec();
+    assert!(cache.save(&key, &new_resp));
+
+    // 3. The older `Vary: X-Mode` write ticket MUST have been cancelled!
+    assert!(
+        !cache
+            .inner
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .unwrap()
+            .is_write_current(&old_ticket),
+        "pruning incompatible Vary shape must cancel unpublished pending_writes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cold_restart_discovers_oldest_variant_beyond_eight_vary_entries() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrum-cold-vary-many-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let url = "https://cdn.example/localized";
+    {
+        let cache = HttpCache::new_persistent(dir.clone());
+        for i in 0..12 {
+            let lang = format!("lang-{i:02}");
+            let key = Key::new(
+                url,
+                "https://app.example",
+                &[("Accept-Language".into(), lang.clone())],
+            );
+            let mut resp = response(url, "public, max-age=600");
+            resp.headers.push(("Vary".into(), "Accept-Language".into()));
+            resp.body = format!("body-{lang}").into_bytes();
+            assert!(cache.save(&key, &resp));
+        }
+        assert_eq!(cache.stats().disk_entries, 12);
+    }
+
+    // Reopen cold cache (`vary_map` empty) and immediately fetch the OLDEST
+    // variant (`lang-00`, well beyond the first 8 entries).
+    let reopened = HttpCache::new_persistent(dir.clone());
+    assert_eq!(reopened.stats().disk_entries, 12);
+    for idx in [0usize, 1, 11, 5] {
+        let lang = format!("lang-{idx:02}");
+        let key = Key::new(
+            url,
+            "https://app.example",
+            &[("Accept-Language".into(), lang.clone())],
+        );
+        let CacheLookup::Fresh(hit) = reopened.find(&key, false) else {
+            panic!("expected cold disk hit for {lang} among 12 Vary variants");
+        };
+        assert_eq!(hit.body, format!("body-{lang}").into_bytes());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

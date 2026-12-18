@@ -126,9 +126,9 @@ fn accept_language_defaults_propagates_overrides_and_validates() {
 }
 
 impl Stream {
-    pub fn connect(url: &Url, tcp: TcpStream) -> Result<Self, String> {
+    pub fn connect_partitioned(url: &Url, tcp: TcpStream, partition: &str) -> Result<Self, String> {
         if url.is_https() {
-            TlsStream::connect(url.host.trim_matches(['[', ']']), tcp)
+            TlsStream::connect_partitioned(url.host.trim_matches(['[', ']']), tcp, partition)
                 .map(|tls| Self::Secure(Box::new(tls)))
                 .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", url.host))
         } else {
@@ -142,6 +142,27 @@ impl Stream {
             Self::Secure(tls) => tls.set_read_timeout(Some(delay)),
         }
         .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(tcp) => tcp,
+            Self::Secure(tls) => tls.tcp_ref(),
+        }
+    }
+
+    pub(crate) fn has_buffered_data(&self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Secure(tls) => tls.has_buffered_data(),
+        }
+    }
+
+    pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Plain(tcp) => tcp.set_nonblocking(nonblocking),
+            Self::Secure(tls) => tls.set_nonblocking(nonblocking),
+        }
     }
 
     pub(crate) fn summary(&self) -> Option<String> {
@@ -298,6 +319,7 @@ impl HttpClient {
                 Err(err) => error = err.to_string(),
             }
         }
+        self.resolver.invalidate(key);
         Err(format!("TCP connect failed to '{host}': {error}"))
     }
 
@@ -613,18 +635,23 @@ impl HttpClient {
         if req.url.is_https() {
             req.clock.stamp(|t, at| t.secure_start = Some(at));
         }
+        let partition = self.cookies.for_request(req).partition_key(&req.url);
         let stream = if req.url.is_https() && negotiate {
             let protocols: &[&[u8]] = if self.force_version.is_some() {
                 &[b"h2"]
             } else {
                 &[b"h2", b"http/1.1"]
             };
-            let tls =
-                TlsStream::connect_alpn(req.url.host.trim_matches(['[', ']']), tcp, protocols)
-                    .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?;
+            let tls = TlsStream::connect_alpn_partitioned(
+                req.url.host.trim_matches(['[', ']']),
+                tcp,
+                protocols,
+                &partition,
+            )
+            .map_err(|e| format!("HTTPS/TLS error for '{}': {e}", req.url.host))?;
             Stream::Secure(Box::new(tls))
         } else {
-            Stream::connect(&req.url, tcp)?
+            Stream::connect_partitioned(&req.url, tcp, &partition)?
         };
         req.clock.stamp(|t, at| t.connect_end = Some(at));
         Ok(stream)

@@ -1,6 +1,6 @@
 //! A single owner reads and writes one negotiated connection. HPACK and
 //! the connection window are shared by streams, response bytes are not.
-use super::{Job, MAX_ACTIVE, hpack};
+use super::{Job, MAX_ACTIVE, PEER_STREAMS_UNLIMITED, PEER_STREAMS_UNKNOWN, hpack};
 use crate::{
     HttpVersion,
     http::MAX_RESPONSE_BODY_BYTES,
@@ -8,16 +8,21 @@ use crate::{
     is_valid_header_name, is_valid_header_value,
     transport::Stream,
 };
+use ferrum_platform::{SocketWaiter, WaitResult};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
+
+/// Maximum concurrent idempotent bodyless streams allowed before the server's
+/// initial SETTINGS frame arrives (RFC 9113 §3.4 allows immediate HEADERS).
+const INITIAL_PRE_SETTINGS_STREAMS: usize = 6;
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -166,6 +171,23 @@ impl Session {
         );
     }
 
+    fn has_writable_body(&self) -> bool {
+        self.window > 0
+            && self
+                .streams
+                .values()
+                .any(|r| r.sent < r.job.payload.len() && r.window > 0)
+    }
+
+    fn pre_settings_allows(&self, job: &Job) -> bool {
+        if self.streams.is_empty() {
+            return true;
+        }
+        self.streams.len() < INITIAL_PRE_SETTINGS_STREAMS
+            && job.payload.is_empty()
+            && matches!(job.method.as_str(), "GET" | "HEAD")
+    }
+
     fn write_bodies(&mut self) {
         while self.window > 0 && self.out.len() < 512 * 1024 {
             let mut progress = false;
@@ -226,7 +248,12 @@ impl Session {
         r.job.tx.send(Ok((head, r.raw)));
     }
 
-    fn settings(&mut self, flags: u8, payload: &[u8]) -> Result<(), String> {
+    fn settings(
+        &mut self,
+        flags: u8,
+        payload: &[u8],
+        peer_max_streams: Option<&AtomicUsize>,
+    ) -> Result<(), String> {
         if flags & ACK != 0 {
             if !payload.is_empty() || !self.settings {
                 return Err("Invalid HTTP/2 settings ACK".into());
@@ -236,11 +263,21 @@ impl Session {
         if payload.len() % 6 != 0 {
             return Err("Invalid HTTP/2 settings length".into());
         }
+        let mut saw_max_streams = false;
         for pair in payload.chunks_exact(6) {
             let n = uint(&pair[2..]);
             match u16::from_be_bytes([pair[0], pair[1]]) {
                 2 if n > 1 => return Err("Invalid HTTP/2 push setting".into()),
-                3 => self.max_streams = (n as usize).min(MAX_ACTIVE),
+                3 => {
+                    saw_max_streams = true;
+                    self.max_streams = (n as usize).min(MAX_ACTIVE);
+                    if let Some(shared) = peer_max_streams {
+                        shared.store(
+                            (n as usize).min(PEER_STREAMS_UNLIMITED),
+                            Ordering::Release,
+                        );
+                    }
+                }
                 4 => {
                     if i64::from(n) > MAX_WINDOW {
                         return Err("Invalid initial window".into());
@@ -259,6 +296,14 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+        if !saw_max_streams && let Some(shared) = peer_max_streams {
+            let _ = shared.compare_exchange(
+                PEER_STREAMS_UNKNOWN,
+                PEER_STREAMS_UNLIMITED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         self.settings = true;
         frame(&mut self.out, SETTINGS, ACK, 0, &[]);
@@ -386,7 +431,14 @@ impl Session {
         Ok(())
     }
 
-    fn handle(&mut self, kind: u8, flags: u8, id: u32, data: &[u8]) -> Result<(), String> {
+    fn handle(
+        &mut self,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        data: &[u8],
+        peer_max_streams: Option<&AtomicUsize>,
+    ) -> Result<(), String> {
         if !self.settings && kind != SETTINGS {
             return Err("Missing server SETTINGS preface".into());
         }
@@ -412,7 +464,7 @@ impl Session {
         match kind {
             DATA => self.recv_data(id, flags, data)?,
             HEADERS | CONT => self.headers(kind, id, flags, data)?,
-            SETTINGS => self.settings(flags, data)?,
+            SETTINGS => self.settings(flags, data, peer_max_streams)?,
             PRIORITY if data.len() != 5 || stream_id(data) == id => {
                 return Err("Invalid PRIORITY".into());
             }
@@ -462,7 +514,11 @@ impl Session {
         Ok(())
     }
 
-    fn parse(&mut self, buf: &mut Vec<u8>) -> Result<(), String> {
+    fn parse(
+        &mut self,
+        buf: &mut Vec<u8>,
+        peer_max_streams: Option<&AtomicUsize>,
+    ) -> Result<(), String> {
         let mut offset = 0;
         while buf.len() - offset >= 9 {
             let header = &buf[offset..offset + 9];
@@ -478,6 +534,7 @@ impl Session {
                 header[4],
                 stream_id(&header[5..]),
                 &buf[offset + 9..offset + 9 + len],
+                peer_max_streams,
             )?;
             offset += 9 + len;
         }
@@ -489,13 +546,14 @@ impl Session {
         &mut self,
         stream: &mut Stream,
         jobs: &mpsc::Receiver<Job>,
+        waiter: &mut SocketWaiter,
         open: &AtomicBool,
+        peer_max_streams: &AtomicUsize,
     ) -> Result<(), String> {
         let mut data = [0; 32768];
         let mut input = Vec::new();
         let mut last_use = Instant::now();
         let mut first = true;
-        stream.timeout(Duration::from_millis(15))?;
         loop {
             let now = Instant::now();
             if self.draining {
@@ -510,24 +568,35 @@ impl Session {
             for id in expired {
                 self.reject(id, "HTTP/2 stream timed out", Some(8));
             }
-            // Wait for the server's initial SETTINGS before opening streams:
-            // its SETTINGS_MAX_CONCURRENT_STREAMS may be below our default,
-            // and starting a burst early makes the peer reset excess streams
-            // with REFUSED_STREAM.
-            while self.settings
-                && !self.draining
-                && self.streams.len() < self.max_streams
+            // Clear the wake signal BEFORE draining `jobs` so a job enqueued
+            // concurrently after `try_recv()` leaves the event latched.
+            waiter.clear_wake();
+            // Per RFC 9113 §3.4, send initial HEADERS immediately after client
+            // preface + SETTINGS without waiting +1 RTT for server SETTINGS.
+            let stream_limit = if self.settings {
+                self.max_streams
+            } else {
+                INITIAL_PRE_SETTINGS_STREAMS
+            };
+            while !self.draining
+                && self.streams.len() < stream_limit
                 && self.out.len() < MAX_HEADER_BYTES
             {
-                match self
-                    .waiting
-                    .take()
-                    .map(Ok)
-                    .unwrap_or_else(|| jobs.try_recv())
-                {
+                let next = if let Some(job) = self.waiting.take() {
+                    Ok(job)
+                } else {
+                    jobs.try_recv()
+                };
+                match next {
                     Ok(job) if job.tx.abandoned() => continue,
                     Ok(job) if job.deadline <= now => job.fail("HTTP/2 queue timeout"),
-                    Ok(job) => self.start(job),
+                    Ok(job) => {
+                        if !self.settings && !self.pre_settings_allows(&job) {
+                            self.waiting = Some(job);
+                            break;
+                        }
+                        self.start(job);
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.draining = true;
@@ -554,49 +623,87 @@ impl Session {
                 }
             }
             first = false;
-            if self.streams.is_empty()
-                && self.settings
-                && !self.draining
-                && self.max_streams > 0
+            let more_upload = self.has_writable_body();
+
+            let can_accept_jobs = !self.draining
                 && self.waiting.is_none()
-                && self.pending.is_none()
-                && input.is_empty()
-            {
-                // A blocking read on an idle connection used to add one
-                // socket timeout to every dependent request. Wake directly
-                // on a new job, checking the peer for FIN, PING or GOAWAY
-                // before assigning a stream. Still service idle control frames.
-                let poll = if last_use.elapsed() < Duration::from_secs(2) {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_millis(250)
-                };
-                match jobs.recv_timeout(poll) {
-                    Ok(job) => self.waiting = Some(job),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                && self.streams.len() < stream_limit
+                && self.out.len() < MAX_HEADER_BYTES;
+            let wait_timeout = if !self.streams.is_empty() {
+                let nearest = self
+                    .streams
+                    .values()
+                    .map(|r| r.job.deadline.saturating_duration_since(now))
+                    .min()
+                    .unwrap_or(Duration::from_millis(50));
+                nearest
+                    .min(Duration::from_millis(50))
+                    .max(Duration::from_millis(1))
+            } else {
+                let idle_rem = self.idle_limit().saturating_sub(last_use.elapsed());
+                if idle_rem.is_zero() {
+                    return Ok(());
                 }
-                if stream
-                    .is_idle()
-                    .map_err(|e| format!("HTTP/2 socket: {e}"))?
+                idle_rem
+                    .min(Duration::from_millis(250))
+                    .max(Duration::from_millis(1))
+            };
+
+            // Between bounded upload batches, poll the socket non-blocking without
+            // sleeping so early responses (e.g. 413), RST_STREAM, GOAWAY, or sibling
+            // stream frames are serviced immediately even with large peer windows.
+            let should_read = if stream.has_buffered_data() || more_upload {
+                true
+            } else {
+                match waiter
+                    .wait(stream.tcp_ref(), can_accept_jobs, wait_timeout)
+                    .map_err(|e| format!("HTTP/2 wait: {e}"))?
                 {
-                    continue;
+                    WaitResult::Readable => true,
+                    WaitResult::Woken | WaitResult::TimedOut => false,
                 }
-            }
-            match stream.read(&mut data) {
-                Ok(0) => return Err("HTTP/2 connection closed".into()),
-                Ok(n) => {
-                    input.extend_from_slice(&data[..n]);
-                    self.parse(&mut input)?;
+            };
+            if should_read {
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|e| format!("HTTP/2 socket: {e}"))?;
+                let mut read_err = None;
+                for _ in 0..32 {
+                    match stream.read(&mut data) {
+                        Ok(0) => {
+                            read_err = Some("HTTP/2 connection closed".to_string());
+                            break;
+                        }
+                        Ok(n) => {
+                            input.extend_from_slice(&data[..n]);
+                            if let Err(e) = self.parse(&mut input, Some(peer_max_streams)) {
+                                read_err = Some(e);
+                                break;
+                            }
+                            if self.out.len() >= 64 * 1024 {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(e) => {
+                            read_err = Some(format!("HTTP/2 read: {e}"));
+                            break;
+                        }
+                    }
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(e) => return Err(format!("HTTP/2 read: {e}")),
+                let _ = stream.set_nonblocking(false);
+                if let Some(err) = read_err {
+                    return Err(err);
+                }
             }
         }
     }
@@ -619,10 +726,10 @@ fn only_an_established_usable_session_gets_the_longer_idle_budget() {
     let timeout = Duration::from_secs(5);
     let mut session = Session::new(timeout);
     assert_eq!(session.idle_limit(), timeout);
-    session.settings(0, &[]).unwrap();
+    session.settings(0, &[], None).unwrap();
     assert!(session.idle_limit() > Duration::from_secs(17));
     assert!(session.idle_limit() <= Duration::from_secs(60));
-    session.settings(0, &[0, 3, 0, 0, 0, 0]).unwrap();
+    session.settings(0, &[0, 3, 0, 0, 0, 0], None).unwrap();
     assert_eq!(session.idle_limit(), timeout);
 }
 
@@ -677,11 +784,13 @@ pub(crate) fn validate_fields(
 pub(super) fn drive(
     mut stream: Stream,
     jobs: mpsc::Receiver<Job>,
+    mut waiter: SocketWaiter,
     open: Arc<AtomicBool>,
+    peer_max_streams: Arc<AtomicUsize>,
     timeout: Duration,
 ) {
     let mut state = Session::new(timeout);
-    let result = state.run(&mut stream, &jobs, &open);
+    let result = state.run(&mut stream, &jobs, &mut waiter, &open, &peer_max_streams);
     open.store(false, Ordering::Release);
     let reason = result
         .as_ref()

@@ -9,9 +9,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-const MAX_RUNNING: usize = 6;
+const MAX_RUNNING_PER_ORIGIN: usize = 6;
+const MAX_RUNNING_TOTAL: usize = 32;
 const MAX_PENDING: usize = 128;
 type Response = Result<HttpResponse, String>;
+
+fn origin_key(url: &ferrum_net::Url) -> String {
+    url.origin()
+}
 
 pub struct Transfer {
     pub method: String,
@@ -86,6 +91,8 @@ pub(crate) struct Requests {
     sender: mpsc::Sender<(u64, Response)>,
     receiver: mpsc::Receiver<(u64, Response)>,
     active: usize,
+    active_by_origin: HashMap<String, usize>,
+    running_origin: HashMap<u64, String>,
     pending: HashMap<u64, Pending>,
     queue: VecDeque<Job>,
     pub xhr: HashMap<ObjId, crate::xhr::State>,
@@ -99,6 +106,8 @@ impl Default for Requests {
             sender,
             receiver,
             active: 0,
+            active_by_origin: HashMap::new(),
+            running_origin: HashMap::new(),
             pending: HashMap::new(),
             queue: VecDeque::new(),
             xhr: HashMap::new(),
@@ -280,10 +289,22 @@ pub(crate) fn enqueue(
     Ok(())
 }
 fn run_queue(rt: &mut JsRuntime) {
-    while rt.requests.active < MAX_RUNNING {
-        let Some(job) = rt.requests.queue.pop_front() else {
+    while rt.requests.active < MAX_RUNNING_TOTAL {
+        let Some(pos) = rt.requests.queue.iter().position(|job| {
+            if !rt.requests.pending.contains_key(&job.id) {
+                return true;
+            }
+            let key = origin_key(&job.req.url);
+            rt.requests
+                .active_by_origin
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                < MAX_RUNNING_PER_ORIGIN
+        }) else {
             break;
         };
+        let job = rt.requests.queue.remove(pos).unwrap();
         let Job {
             id,
             blob,
@@ -293,9 +314,15 @@ fn run_queue(rt: &mut JsRuntime) {
         if !rt.requests.pending.contains_key(&id) {
             continue;
         }
+        let key = origin_key(&req.url);
+        rt.requests.active += 1;
+        *rt.requests
+            .active_by_origin
+            .entry(key.clone())
+            .or_insert(0) += 1;
+        rt.requests.running_origin.insert(id, key);
         let tx = rt.requests.sender.clone();
         if req.url.scheme == "blob" {
-            rt.requests.active += 1;
             let response = blob_response(rt, &req, blob.as_deref());
             let _ = rt.requests.pending[&id].done.set(Instant::now());
             let _ = tx.send((id, response));
@@ -304,7 +331,6 @@ fn run_queue(rt: &mut JsRuntime) {
         let client = rt.http_client.clone();
         let origin = rt.base_url.clone();
         let csp = rt.csp.clone();
-        rt.requests.active += 1;
         let pending = rt.requests.pending.get_mut(&id).unwrap();
         let done = pending.done.clone();
         let alive = Arc::downgrade(&pending.alive);
@@ -416,11 +442,19 @@ pub(crate) fn drain(rt: &mut JsRuntime) -> bool {
         }
     }
     // Bound script callbacks per tick, including those that enqueue another request.
-    for _ in 0..MAX_RUNNING {
+    for _ in 0..MAX_RUNNING_TOTAL {
         let Ok((id, result)) = rt.requests.receiver.try_recv() else {
             break;
         };
         rt.requests.active -= 1;
+        if let Some(origin) = rt.requests.running_origin.remove(&id)
+            && let Some(count) = rt.requests.active_by_origin.get_mut(&origin)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                rt.requests.active_by_origin.remove(&origin);
+            }
+        }
         // A last fragment may have arrived between the previous tick
         // and the worker completion. Never close before delivering it.
         if rt.requests.pending.get(&id).is_some_and(|p| {

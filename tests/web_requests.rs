@@ -1302,3 +1302,124 @@ fn xhr_response_xml_and_document_parsing() {
         "true|true|true|ok|true|true|true|Привет"
     );
 }
+
+#[test]
+fn per_origin_request_concurrency_prevents_cross_origin_starvation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    // Origin A: holds the first 6 concurrent requests open until `release` fires.
+    let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_a = format!("http://{}", listener_a.local_addr().unwrap());
+    let active_a = Arc::new(AtomicUsize::new(0));
+    let max_active_a = Arc::new(AtomicUsize::new(0));
+    let (six_in_flight_tx, six_in_flight_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let active_a_srv = Arc::clone(&active_a);
+    let max_active_a_srv = Arc::clone(&max_active_a);
+    let server_a = thread::spawn(move || {
+        let mut workers = Vec::new();
+        for idx in 0..7 {
+            let (mut conn, _) = listener_a.accept().unwrap();
+            let active = Arc::clone(&active_a_srv);
+            let max_active = Arc::clone(&max_active_a_srv);
+            let six_tx = six_in_flight_tx.clone();
+            let release = Arc::clone(&release_rx);
+            workers.push(thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let _ = conn.read(&mut buf);
+                let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                max_active.fetch_max(cur, Ordering::AcqRel);
+                if cur == 6 {
+                    let _ = six_tx.send(());
+                }
+                if idx < 6 {
+                    // Hold until origin B has already completed.
+                    let _ = release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+                active.fetch_sub(1, Ordering::AcqRel);
+                let body = format!("slow-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+    });
+
+    // Origin B: responds immediately.
+    let (origin_b, server_b) = server(1, |_| {
+        response(
+            "200 OK",
+            "Access-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\n",
+            "fast-b",
+        )
+    });
+
+    let mut rt = runtime(&origin_b);
+    eval(
+        &mut rt,
+        &format!(
+            r#"
+        var aDone = 0, bResult = '';
+        for (var i = 0; i < 7; i++) {{
+            fetch('{origin_a}/slow/' + i).then(r => r.text()).then(() => {{ aDone++; }});
+        }}
+        fetch('{origin_b}/fast').then(r => r.text()).then(t => {{ bResult = t; }});
+    "#
+        ),
+    );
+
+    // Wait until all 6 slots on origin A are actively occupied on the server.
+    six_in_flight_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("6 slow requests should be in flight on origin A");
+
+    // Origin B MUST complete promptly while origin A's 6 slow requests are still blocked!
+    let start = Instant::now();
+    loop {
+        rt.tick_timers_and_raf();
+        if eval(&mut rt, "bResult") == "fast-b" {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "origin B was starved by 6 slow requests on origin A"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        eval(&mut rt, "aDone"),
+        "0",
+        "origin B finished while all slow origin A requests were still blocked"
+    );
+    // Per-origin limit of 6 must still cap origin A (7th request queued until a slot frees).
+    assert!(
+        max_active_a.load(Ordering::Acquire) <= 6,
+        "origin A exceeded per-origin concurrency cap of 6 (saw {})",
+        max_active_a.load(Ordering::Acquire)
+    );
+
+    // Release all 6 blocked requests on origin A.
+    for _ in 0..6 {
+        let _ = release_tx.send(());
+    }
+    wait(&mut rt);
+    assert_eq!(eval(&mut rt, "aDone"), "7");
+    server_a.join().unwrap();
+    server_b.join().unwrap();
+}
