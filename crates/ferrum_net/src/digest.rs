@@ -204,6 +204,110 @@ impl Sha2 {
     }
 }
 
+/// Incremental SHA-2 state. Keyed constructions (HMAC, PBKDF2, HKDF)
+/// clone a primed state instead of rehashing the padded key every time.
+#[derive(Clone)]
+pub struct Sha2Hasher {
+    kind: Sha2,
+    s32: [u32; 8],
+    s64: [u64; 8],
+    buf: [u8; 128],
+    used: usize,
+    total: u128,
+}
+
+impl Sha2Hasher {
+    pub fn new(kind: Sha2) -> Self {
+        let start = if kind == Sha2::Sha384 { 8 } else { 0 };
+        Self {
+            kind,
+            s32: std::array::from_fn(|i| (IV[i] >> 32) as u32),
+            s64: std::array::from_fn(|i| IV[start + i]),
+            buf: [0; 128],
+            used: 0,
+            total: 0,
+        }
+    }
+    pub fn block_size(&self) -> usize {
+        if self.kind == Sha2::Sha256 { 64 } else { 128 }
+    }
+    fn compress(&mut self, block: &[u8]) {
+        if self.kind == Sha2::Sha256 {
+            round32(&mut self.s32, block);
+        } else {
+            round64(&mut self.s64, block);
+        }
+    }
+    pub fn update(&mut self, mut data: &[u8]) {
+        let size = self.block_size();
+        self.total = self.total.wrapping_add(data.len() as u128);
+        if self.used > 0 {
+            let take = (size - self.used).min(data.len());
+            self.buf[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            data = &data[take..];
+            if self.used < size {
+                return;
+            }
+            let block = self.buf;
+            self.compress(&block[..size]);
+            self.used = 0;
+        }
+        let mut parts = data.chunks_exact(size);
+        for block in parts.by_ref() {
+            self.compress(block);
+        }
+        let rest = parts.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.used = rest.len();
+    }
+    pub fn finish(mut self) -> Vec<u8> {
+        let size = self.block_size();
+        let field = size / 8;
+        let bits = self.total.wrapping_mul(8);
+        let mut tail = [0u8; 256];
+        tail[0] = 0x80;
+        let mut len = 1;
+        while (self.used + len) % size != size - field {
+            len += 1;
+        }
+        if field == 8 {
+            tail[len..len + 8].copy_from_slice(&(bits as u64).to_be_bytes());
+        } else {
+            tail[len..len + 16].copy_from_slice(&bits.to_be_bytes());
+        }
+        self.update(&tail[..len + field]);
+        let out = if self.kind == Sha2::Sha256 {
+            self.s32.iter().flat_map(|w| w.to_be_bytes()).collect()
+        } else {
+            self.s64
+                .iter()
+                .flat_map(|w| w.to_be_bytes())
+                .take(self.kind.size())
+                .collect()
+        };
+        self.s32 = [0; 8];
+        self.s64 = [0; 8];
+        self.buf = [0; 128];
+        out
+    }
+}
+
+#[test]
+fn incremental_hasher_matches_one_shot_for_split_inputs() {
+    let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();
+    for kind in [Sha2::Sha256, Sha2::Sha384, Sha2::Sha512] {
+        for len in [0, 1, 55, 56, 63, 64, 111, 112, 127, 128, 129, 1000] {
+            for split in [0, 1, len / 2, len.saturating_sub(1), len] {
+                let mut h = Sha2Hasher::new(kind);
+                h.update(&data[..split]);
+                h.update(&data[split..len]);
+                assert_eq!(h.finish(), kind.hash(&data[..len]), "{kind:?} {len} {split}");
+            }
+        }
+    }
+}
+
 #[test]
 fn digests_match_reference_vectors_and_both_padding_cases() {
     for (algorithm, length, expected) in [

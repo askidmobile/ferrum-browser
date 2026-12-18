@@ -48,6 +48,7 @@ pub mod structured;
 mod requests;
 mod realtime;
 mod url_api;
+mod webcrypto;
 mod pairs;
 mod xhr;
 pub mod view;
