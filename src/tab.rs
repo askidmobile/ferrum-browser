@@ -4858,7 +4858,7 @@ impl Tab {
             return false;
         }
         let Some(mut fresh) =
-            SelectPopup::from_dom(&js.doc, select_id, self.styles.get(&select_id), self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
         else {
             self.select_popup = None;
             self.bump_paint_epoch();
@@ -4913,7 +4913,7 @@ impl Tab {
             return false;
         }
         if let Some(popup) =
-            SelectPopup::from_dom(&js.doc, select_id, self.styles.get(&select_id), self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
         {
             self.select_popup = Some(popup);
             let vis = self.select_popup_visible_count();

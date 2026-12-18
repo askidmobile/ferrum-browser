@@ -323,65 +323,120 @@ impl Scene {
         out
     }
 
+    fn check_element_clip(
+        &self,
+        e: &Element,
+        state: &SvgStyle,
+        px: f32,
+        py: f32,
+        b: &mut Budget,
+    ) -> bool {
+        let Some(clip_id) = self.fragment(e, "clip-path", "clippath") else {
+            return true;
+        };
+        let mut base = SvgStyle {
+            transform: state.transform,
+            viewport: state.viewport,
+            ..Default::default()
+        };
+        if self.nodes[clip_id].attr("clipPathUnits") == Some("objectBoundingBox") {
+            let bounds = geometry::bounds(&geometry::shape(e, state));
+            if bounds.iter().all(|v| v.is_finite()) {
+                let [bx, by, bw, bh] = bounds;
+                base.transform = base.transform.then(Affine2D {
+                    m: [bw, 0.0, 0.0, bh, bx, by],
+                });
+                base.viewport = (1.0, 1.0);
+            }
+        }
+        self.hit_clip_path(clip_id, &base, px, py, b)
+    }
+
     fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
+        let key = (std::ptr::from_ref(self), clip_id);
         let clip_el = &self.nodes[clip_id];
-        if is_display_none(clip_el) {
+        if b.commands == 0
+            || is_display_none(clip_el)
+            || b.active.len() >= 48
+            || b.active.contains(&key)
+        {
             return false;
         }
+        b.commands -= 1;
         let clip_state = apply_style_attrs(base, &clip_el.attrs, &clip_el.css);
         if clip_state.transform.m.iter().any(|x| !x.is_finite()) {
             return false;
         }
-        for child in self.children(clip_id) {
-            if b.commands == 0 {
-                break;
-            }
-            let ce = &self.nodes[child];
-            if is_display_none(ce) {
-                continue;
-            }
-            let st = apply_style_attrs(&clip_state, &ce.attrs, &ce.css);
-            if matches!(
-                ce.name.as_str(),
-                "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path"
-            ) {
-                if let Some(inv) = st.transform.inverse() {
-                    let (ux, uy) = inv.apply(px, py);
-                    if hit_shape_local(ce, &st, ux, uy, true, false, true) {
-                        return true;
-                    }
+        b.active.push(key);
+        let mut matched = false;
+        if self.check_element_clip(clip_el, &clip_state, px, py, b) {
+            for child in self.children(clip_id) {
+                if b.commands == 0 {
+                    break;
                 }
-            } else if ce.name == "text" {
-                if self.hit_test_text(child, &st, px, py, b, true, None).is_some() {
-                    return true;
+                let ce = &self.nodes[child];
+                if is_display_none(ce) {
+                    continue;
                 }
-            } else if ce.name == "use" {
-                let target = ce
-                    .href()
-                    .and_then(|h| self.ids.get(h).map(|&idx| (self, idx)))
-                    .or_else(|| self.external.get(&child).map(|(s, idx)| (s.as_ref(), *idx)));
-                if let Some((scene, next)) = target {
-                    let (w, h) = st.viewport;
-                    let mut ubase = st.clone();
-                    ubase.transform = ubase
-                        .transform
-                        .translated(ce.length("x", w, 0.0), ce.length("y", h, 0.0));
-                    let te = &scene.nodes[next];
-                    let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
-                    if te.name == "text" {
-                        if scene.hit_test_text(next, &tst, px, py, b, true, None).is_some() {
-                            return true;
-                        }
-                    } else if let Some(inv) = tst.transform.inverse() {
+                let st = apply_style_attrs(&clip_state, &ce.attrs, &ce.css);
+                if st.transform.m.iter().any(|x| !x.is_finite()) {
+                    continue;
+                }
+                if !self.check_element_clip(ce, &st, px, py, b) {
+                    continue;
+                }
+                if matches!(
+                    ce.name.as_str(),
+                    "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path"
+                ) {
+                    if let Some(inv) = st.transform.inverse() {
                         let (ux, uy) = inv.apply(px, py);
-                        if hit_shape_local(te, &tst, ux, uy, true, false, true) {
-                            return true;
+                        if hit_shape_local(ce, &st, ux, uy, true, false, true) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                } else if ce.name == "text" {
+                    if self.hit_test_text(child, &st, px, py, b, true, None).is_some() {
+                        matched = true;
+                        break;
+                    }
+                } else if ce.name == "use" {
+                    let target = ce
+                        .href()
+                        .and_then(|h| self.ids.get(h).map(|&idx| (self, idx)))
+                        .or_else(|| self.external.get(&child).map(|(s, idx)| (s.as_ref(), *idx)));
+                    if let Some((scene, next)) = target {
+                        let (w, h) = st.viewport;
+                        let mut ubase = st.clone();
+                        ubase.transform = ubase
+                            .transform
+                            .translated(ce.length("x", w, 0.0), ce.length("y", h, 0.0));
+                        let te = &scene.nodes[next];
+                        let tst = apply_style_attrs(&ubase, &te.attrs, &te.css);
+                        if tst.transform.m.iter().all(|x| x.is_finite())
+                            && scene.check_element_clip(te, &tst, px, py, b)
+                        {
+                            if te.name == "text" {
+                                if scene.hit_test_text(next, &tst, px, py, b, true, None).is_some()
+                                {
+                                    matched = true;
+                                    break;
+                                }
+                            } else if let Some(inv) = tst.transform.inverse() {
+                                let (ux, uy) = inv.apply(px, py);
+                                if hit_shape_local(te, &tst, ux, uy, true, false, true) {
+                                    matched = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        false
+        b.active.pop();
+        matched
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -430,25 +485,8 @@ impl Scene {
             state.viewport = (vb[2], vb[3]);
         }
 
-        if let Some(clip_id) = self.fragment(e, "clip-path", "clippath") {
-            let mut base = SvgStyle {
-                transform: state.transform,
-                viewport: state.viewport,
-                ..Default::default()
-            };
-            if self.nodes[clip_id].attr("clipPathUnits") == Some("objectBoundingBox") {
-                let bounds = geometry::bounds(&geometry::shape(e, &state));
-                if bounds.iter().all(|v| v.is_finite()) {
-                    let [bx, by, bw, bh] = bounds;
-                    base.transform = base.transform.then(Affine2D {
-                        m: [bw, 0.0, 0.0, bh, bx, by],
-                    });
-                    base.viewport = (1.0, 1.0);
-                }
-            }
-            if !self.hit_clip_path(clip_id, &base, px, py, b) {
-                return None;
-            }
+        if !self.check_element_clip(e, &state, px, py, b) {
+            return None;
         }
 
         b.active.push(key);
@@ -795,6 +833,38 @@ mod tests {
                 doc.get_element_by_id("front").unwrap(),
                 doc.get_element_by_id("back").unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn hit_tests_nested_clip_path_intersection() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100">
+                <defs>
+                    <clipPath id="left-half"><rect x="0" y="0" width="50" height="100"/></clipPath>
+                    <clipPath id="outer" clip-path="url(#left-half)">
+                        <rect x="0" y="0" width="100" height="100"/>
+                    </clipPath>
+                </defs>
+                <rect id="under" x="0" y="0" width="100" height="100" fill="#10b981"/>
+                <rect id="clipped" x="0" y="0" width="100" height="100" fill="#ef4444" clip-path="url(#outer)"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        // Left half (25, 50) lies inside both #outer and #left-half -> hits #clipped.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 25.0, 50.0),
+            doc.get_element_by_id("clipped")
+        );
+        // Right half (75, 50) is clipped away by #left-half on #outer -> passes through to #under!
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 75.0, 50.0),
+            doc.get_element_by_id("under")
         );
     }
 }

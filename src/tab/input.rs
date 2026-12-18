@@ -584,9 +584,24 @@ impl Tab {
             } else if el.tag_name == "select"
                 && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
             {
+                let is_hidden = |node: NodeId| {
+                    self.styles.get(&node).map_or_else(
+                        || js.doc.as_element(node).is_some_and(|e| e.get_attr("hidden").is_some()),
+                        |st| st.display == ferrum_css::Display::None,
+                    )
+                };
                 let choices: Vec<_> = ferrum_js::forms::options(&js.doc, id)
                     .into_iter()
-                    .filter(|&n| !ferrum_js::forms::disabled(&js.doc, n))
+                    .filter(|&n| {
+                        !ferrum_js::forms::disabled(&js.doc, n)
+                            && !is_hidden(n)
+                            && !js.doc.ancestors(n).into_iter().take_while(|&a| a != id).any(|a| {
+                                js.doc
+                                    .as_element(a)
+                                    .is_some_and(|e| e.tag_name == "optgroup")
+                                    && is_hidden(a)
+                            })
+                    })
                     .collect();
                 let current = ferrum_js::forms::selected(&js.doc, id);
                 let idx = choices

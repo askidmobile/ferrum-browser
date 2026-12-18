@@ -959,3 +959,56 @@ fn select_popup_commits_option_on_press_drag_release_gesture() {
     assert_eq!(p.eval("document.getElementById('sel').value"), "b");
     assert_eq!(p.eval("log.join('|')"), "input:b|change:b");
 }
+
+#[test]
+fn window_focus_loss_cancels_range_drag_and_pointer_capture() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <input id="sl" type="range" min="0" max="100" value="50"
+               style="position:absolute;left:20px;top:20px;width:200px;height:24px">
+        </body>"#,
+    );
+    let vp = p.vp();
+    let rect = p.elem_rect("sl");
+    let mid_y = vp.y + rect.y + rect.height * 0.5;
+    // Start dragging slider at midpoint, then lose & regain OS window focus without mouseup.
+    p.mouse_down(vp.x + rect.x + rect.width * 0.5, mid_y);
+    assert!(p.app.cur_tab().is_capturing_pointer());
+    p.app.handle_event(WindowEvent::FocusChanged(false), &mut p.window);
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+    p.app.handle_event(WindowEvent::FocusChanged(true), &mut p.window);
+    // Subsequent buttonless mouse movement across the right end must NOT move the slider!
+    p.mouse_move(vp.x + rect.x + rect.width - 2.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+}
+
+#[test]
+fn select_popup_excludes_hidden_options_and_textarea_keeps_text_on_remove_value_attr() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0;background:#fff">
+        <select id="sel" style="position:absolute;left:20px;top:20px;width:160px;height:30px">
+            <option value="a">A</option>
+            <option hidden value="secret">Secret</option>
+            <option style="display:none" value="css-hidden">CssHidden</option>
+            <optgroup hidden label="HiddenGroup"><option value="gh">GH</option></optgroup>
+            <option value="b">B</option>
+        </select>
+        <textarea id="ta" value="ignored">Keep this text</textarea>
+        </body>"#,
+    );
+    // Removing ignored `value` attribute on <textarea> must preserve its live text content.
+    assert_eq!(
+        p.eval("(() => { const ta = document.getElementById('ta'); ta.removeAttribute('value'); return ta.value; })()"),
+        "Keep this text"
+    );
+
+    let vp = p.vp();
+    let sel_rect = p.elem_rect("sel");
+    p.mouse_down(vp.x + sel_rect.x + 20.0, vp.y + sel_rect.y + 15.0);
+    p.mouse_up(vp.x + sel_rect.x + 20.0, vp.y + sel_rect.y + 15.0);
+    assert_eq!(p.app.cur_tab().select_popup.as_ref().unwrap().items.len(), 2);
+    // Down from A must skip hidden options/optgroup and land on B!
+    p.key(Key::Down, 40);
+    p.key(Key::Enter, 13);
+    assert_eq!(p.eval("document.getElementById('sel').value"), "b");
+}

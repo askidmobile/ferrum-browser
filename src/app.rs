@@ -889,6 +889,9 @@ impl BrowserApp {
             }
             WindowEvent::VisibilityChanged(visible) => {
                 self.window_visible=visible;
+                if !visible {
+                    self.tabs[self.active_tab].cancel_pointer_drag();
+                }
                 self.needs_redraw=visible;
             }
             WindowEvent::FocusChanged(focused) => {
@@ -901,6 +904,7 @@ impl BrowserApp {
                     self.dragging_scrollbar = None;
                     self.dragging_omnibox = false;
                     self.cancel_console_drags();
+                    self.tabs[self.active_tab].cancel_pointer_drag();
                 }
                 self.needs_redraw = true;
             }

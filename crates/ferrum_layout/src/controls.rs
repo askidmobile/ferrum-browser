@@ -615,12 +615,23 @@ pub(crate) fn select_display_label(doc: &ferrum_html::Document, select_id: NodeI
     String::new()
 }
 
+fn option_or_group_hidden(
+    el: &ElementData,
+    style: Option<&ferrum_css::ComputedStyle>,
+) -> bool {
+    if let Some(st) = style {
+        st.display == ferrum_css::Display::None
+    } else {
+        el.get_attr("hidden").is_some()
+    }
+}
+
 impl SelectPopup {
     /// Builds a dropdown popup from the live DOM subtree of `select_node`.
     pub fn from_dom(
         doc: &ferrum_html::Document,
         select_node: NodeId,
-        style: Option<&ferrum_css::ComputedStyle>,
+        styles: &std::collections::HashMap<NodeId, ferrum_css::ComputedStyle>,
         dark_mode: bool,
     ) -> Option<Self> {
         let sel_el = doc.as_element(select_node)?;
@@ -660,6 +671,9 @@ impl SelectPopup {
             let Some(child_el) = doc.as_element(child_id) else {
                 continue;
             };
+            if option_or_group_hidden(child_el, styles.get(&child_id)) {
+                continue;
+            }
             match child_el.tag_name.as_str() {
                 "option" => {
                     let label = option_label(doc, child_id, child_el);
@@ -688,6 +702,7 @@ impl SelectPopup {
                     for opt_id in doc.element_children(child_id) {
                         if let Some(opt_el) = doc.as_element(opt_id)
                             && opt_el.tag_name == "option"
+                            && !option_or_group_hidden(opt_el, styles.get(&opt_id))
                         {
                             let label = option_label(doc, opt_id, opt_el);
                             items.push(SelectPopupEntry {
@@ -717,7 +732,8 @@ impl SelectPopup {
                     .position(|it| it.option_node.is_some() && !it.disabled)
             });
 
-        let (font_size, font_family, accent_color, is_dark) = if let Some(st) = style {
+        let (font_size, font_family, accent_color, is_dark) =
+            if let Some(st) = styles.get(&select_node) {
             (
                 st.font_size.clamp(11.0, 28.0),
                 st.font_family.clone(),
