@@ -1140,3 +1140,29 @@ fn cssom_elements_from_point_resolves_external_svg_sprite_use() {
     );
     server_handle.join().unwrap();
 }
+
+#[test]
+fn range_distant_step_base_preserves_odd_values_and_validity() {
+    let mut p = Page::new(
+        r##"<!doctype html><body>
+        <input id="r1" type="range" value="10000000000000000" step="1">
+        <input id="r3" type="range" value="10000000000000000" step="3">
+        </body>"##,
+    );
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                const r = document.getElementById('r1');
+                const out = [r.value];
+                r.value = '1'; out.push(r.value, String(r.validity.stepMismatch));
+                r.value = '3'; out.push(r.value, String(r.validity.stepMismatch));
+                r.value = '0'; r.stepUp(); out.push(r.value, String(r.validity.stepMismatch));
+                const r3 = document.getElementById('r3');
+                r3.value = '0'; out.push(r3.value, String(r3.validity.stepMismatch));
+                r3.stepUp(); out.push(r3.value, String(r3.validity.stepMismatch));
+                return out.join('|');
+            })()"#
+        ),
+        "100|1|false|3|false|1|false|1|false|4|false"
+    );
+}

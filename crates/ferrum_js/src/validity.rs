@@ -179,8 +179,10 @@ fn state(doc: &Document, id: NodeId) -> Option<State<'_>> {
                     .is_some_and(|s| s.eq_ignore_ascii_case("any"))
                 {
                     let step = attr("step").filter(|n| *n > 0.).unwrap_or(1.);
-                    let units = (n - min.or_else(|| attr("value")).unwrap_or(0.)) / step;
-                    flags[7] = (units - units.round()).abs() > 1e-8;
+                    let raw_base = min.or_else(|| attr("value")).unwrap_or(0.);
+                    let base = ferrum_html::RangeSpec::normalized_step_base(n, raw_base, step);
+                    let units = (n - base) / step;
+                    flags[7] = units.is_finite() && (units - units.round()).abs() > 1e-8;
                 }
             } else {
                 flags[8] = true;

@@ -360,6 +360,30 @@ fn rasterize(scene: &Scene, width: Option<u32>, height: Option<u32>, color: [u8;
     out
 }
 
+fn transformed_shape_paths(e: &Element, state: &SvgStyle) -> Option<(Paths, [f32; 4])> {
+    let mut paths = geometry::shape(e, state);
+    if paths.is_empty() {
+        return None;
+    }
+    let bounds = geometry::bounds(&paths);
+    for (pts, _) in &mut paths {
+        for p in pts.iter_mut() {
+            *p = state.transform.apply(p.0, p.1);
+        }
+        pts.retain(|p| p.0.is_finite() && p.1.is_finite());
+    }
+    paths.retain(|(pts, _)| pts.len() >= 2);
+    if paths.is_empty() {
+        None
+    } else {
+        Some((paths, bounds))
+    }
+}
+
+fn transformed_stroke_width(state: &SvgStyle) -> f32 {
+    (state.stroke_width * state.transform.avg_scale()).max(0.75)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Normal,
@@ -556,21 +580,9 @@ impl Scene {
         b: &mut Budget,
         clip: bool,
     ) {
-        let mut paths = geometry::shape(e, state);
-        if paths.is_empty() {
+        let Some((paths, bounds)) = transformed_shape_paths(e, state) else {
             return;
-        }
-        let bounds = geometry::bounds(&paths);
-        for (pts, _) in &mut paths {
-            for p in pts.iter_mut() {
-                *p = state.transform.apply(p.0, p.1);
-            }
-            pts.retain(|p| p.0.is_finite() && p.1.is_finite());
-        }
-        paths.retain(|(pts, _)| pts.len() >= 2);
-        if paths.is_empty() {
-            return;
-        }
+        };
         let [_, _, dx, dy] = geometry::bounds(&paths);
         let rows = (dy.min(dst.height as f32).ceil() as usize) + 1;
         let points = paths.iter().map(|(p, _)| p.len()).sum::<usize>();
@@ -606,7 +618,7 @@ impl Scene {
             && state.stroke_alpha > 0.
             && (state.stroke_link.is_some() || state.stroke.is_some_and(|c| c[3] > 0))
         {
-            let sw = (state.stroke_width * state.transform.avg_scale()).max(0.75);
+            let sw = transformed_stroke_width(state);
             let diagonal =
                 (dx + sw + 3.).min(dst.width as f32) * (dy + sw + 3.).min(dst.height as f32);
             if !b.spend(diagonal as usize) {

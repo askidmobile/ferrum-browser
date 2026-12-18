@@ -156,19 +156,16 @@ fn point_near_paths(px: f32, py: f32, paths: &Paths, half_stroke: f32) -> bool {
     false
 }
 
-fn hit_shape_local(
+fn hit_shape_fill_local(
     e: &Element,
     state: &SvgStyle,
     ux: f32,
     uy: f32,
-    test_fill: bool,
-    test_stroke: bool,
     clip_mode: bool,
 ) -> bool {
     let (width, height) = state.viewport;
     let x = |name| e.length(name, width, 0.0);
     let y = |name| e.length(name, height, 0.0);
-    let half_stroke = (state.stroke_width * 0.5).max(0.0);
     let even_odd = if clip_mode {
         e.attr("clip-rule") == Some("evenodd") || state.fill_rule_evenodd
     } else {
@@ -184,17 +181,7 @@ fn hit_shape_local(
                 width.hypot(height) * std::f32::consts::FRAC_1_SQRT_2,
                 0.0,
             );
-            if r <= 0.0 {
-                return false;
-            }
-            let d = (ux - cx).hypot(uy - cy);
-            if test_fill && d <= r {
-                return true;
-            }
-            if test_stroke && (d - r).abs() <= half_stroke {
-                return true;
-            }
-            false
+            r > 0.0 && (ux - cx).hypot(uy - cy) <= r
         }
         "ellipse" => {
             let cx = x("cx");
@@ -204,18 +191,9 @@ fn hit_shape_local(
             if rx <= 0.0 || ry <= 0.0 {
                 return false;
             }
-            if test_fill {
-                let nx = (ux - cx) / rx;
-                let ny = (uy - cy) / ry;
-                if nx * nx + ny * ny <= 1.0 {
-                    return true;
-                }
-            }
-            if test_stroke {
-                let paths = geometry::shape(e, state);
-                return point_near_paths(ux, uy, &paths, half_stroke);
-            }
-            false
+            let nx = (ux - cx) / rx;
+            let ny = (uy - cy) / ry;
+            nx * nx + ny * ny <= 1.0
         }
         "rect" => {
             let (x0, y0, w, h) = (x("x"), y("y"), x("width"), y("height"));
@@ -224,21 +202,7 @@ fn hit_shape_local(
             }
             let rx = e.length("rx", width, y("ry")).clamp(0.0, w * 0.5);
             let ry = e.length("ry", height, x("rx")).clamp(0.0, h * 0.5);
-            if test_fill && point_in_rounded_rect(ux, uy, x0, y0, w, h, rx, ry) {
-                return true;
-            }
-            if test_stroke {
-                let paths = geometry::shape(e, state);
-                return point_near_paths(ux, uy, &paths, half_stroke);
-            }
-            false
-        }
-        "line" => {
-            if !test_stroke {
-                return false;
-            }
-            let d_sq = dist_sq_to_segment(ux, uy, x("x1"), y("y1"), x("x2"), y("y2"));
-            d_sq <= half_stroke * half_stroke
+            point_in_rounded_rect(ux, uy, x0, y0, w, h, rx, ry)
         }
         "polygon" | "polyline" | "path" => {
             let paths = geometry::shape(e, state);
@@ -246,23 +210,57 @@ fn hit_shape_local(
                 return false;
             }
             let [bx, by, bw, bh] = geometry::bounds(&paths);
-            if !bx.is_finite() || !by.is_finite() {
+            if !bx.is_finite()
+                || !by.is_finite()
+                || ux < bx
+                || ux > bx + bw
+                || uy < by
+                || uy > by + bh
+            {
                 return false;
             }
-            let pad = if test_stroke { half_stroke } else { 0.0 };
-            if ux < bx - pad || ux > bx + bw + pad || uy < by - pad || uy > by + bh + pad {
-                return false;
-            }
-            if test_fill && point_in_paths(ux, uy, &paths, even_odd) {
-                return true;
-            }
-            if test_stroke && point_near_paths(ux, uy, &paths, half_stroke) {
-                return true;
-            }
-            false
+            point_in_paths(ux, uy, &paths, even_odd)
         }
         _ => false,
     }
+}
+
+fn hit_shape(
+    e: &Element,
+    state: &SvgStyle,
+    px: f32,
+    py: f32,
+    test_fill: bool,
+    test_stroke: bool,
+    clip_mode: bool,
+) -> bool {
+    if test_fill
+        && let Some(inv) = state.transform.inverse()
+    {
+        let (ux, uy) = inv.apply(px, py);
+        if hit_shape_fill_local(e, state, ux, uy, clip_mode) {
+            return true;
+        }
+    }
+    if test_stroke
+        && !clip_mode
+        && state.stroke_width > 0.0
+        && let Some((paths, _)) = transformed_shape_paths(e, state)
+    {
+        let half_stroke = transformed_stroke_width(state) * 0.5;
+        let [bx, by, bw, bh] = geometry::bounds(&paths);
+        if bx.is_finite()
+            && by.is_finite()
+            && px >= bx - half_stroke
+            && px <= bx + bw + half_stroke
+            && py >= by - half_stroke
+            && py <= by + bh + half_stroke
+            && point_near_paths(px, py, &paths, half_stroke)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl Scene {
@@ -437,13 +435,9 @@ impl Scene {
                     }
                 }
                 "text" => self.hit_test_text(id, &state, px, py, b, true, None).is_some(),
-                "path" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => state
-                    .transform
-                    .inverse()
-                    .is_some_and(|inv| {
-                        let (ux, uy) = inv.apply(px, py);
-                        hit_shape_local(e, &state, ux, uy, true, false, true)
-                    }),
+                "path" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => {
+                    hit_shape(e, &state, px, py, true, false, true)
+                }
                 _ => self
                     .children(id)
                     .any(|child| b.commands > 0 && self.hit_clip_node(child, &state, px, py, b)),
@@ -583,19 +577,14 @@ impl Scene {
             "path" | "line" | "rect" | "circle" | "ellipse" | "polyline" | "polygon" => {
                 let (test_fill, test_stroke) = pointer_test_modes(e, &state);
                 if (test_fill || test_stroke)
-                    && let Some(inv) = state.transform.inverse()
+                    && hit_shape(e, &state, px, py, test_fill, test_stroke, false)
                 {
-                    let (ux, uy) = inv.apply(px, py);
-                    if hit_shape_local(e, &state, ux, uy, test_fill, test_stroke, false) {
-                        if let Some(vec) = out.as_deref_mut()
-                            && let Some(dom_id) = e.dom_id
-                        {
-                            vec.push(dom_id);
-                        }
-                        hit_element(e)
-                    } else {
-                        None
+                    if let Some(vec) = out.as_deref_mut()
+                        && let Some(dom_id) = e.dom_id
+                    {
+                        vec.push(dom_id);
                     }
+                    hit_element(e)
                 } else {
                     None
                 }
@@ -929,5 +918,45 @@ mod tests {
         let img = svg.image(root, 100, 100, [0, 0, 0, 255]).unwrap();
         assert_eq!(img.data[((50 * 100 + 50) * 4 + 3) as usize], 0);
         assert_eq!(img.data[((50 * 100 + 80) * 4 + 3) as usize], 255);
+    }
+
+    #[test]
+    fn hit_tests_non_uniformly_scaled_strokes_consistent_with_painting() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 160 100">
+                <g transform="scale(4 1)">
+                    <line id="stretched" x1="10" y1="50" x2="30" y2="50" stroke="#ff0000" stroke-width="4"/>
+                </g>
+                <g transform="scale(4 1)">
+                    <circle id="ring" cx="20" cy="80" r="5" fill="none" stroke="#0000ff" stroke-width="4"/>
+                </g>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        let img = svg.image(root, 160, 100, [0, 0, 0, 255]).unwrap();
+        // Transformed stroke width = 4 * avg_scale(4, 1) = 10 -> half_w = 5 around y=50.
+        assert_eq!(img.data[((54 * 160 + 80) * 4 + 3) as usize], 255);
+        assert_eq!(
+            svg.hit_test(root, 160.0, 100.0, 80.0, 54.0),
+            doc.get_element_by_id("stretched")
+        );
+        assert_eq!(img.data[((56 * 160 + 80) * 4 + 3) as usize], 0);
+        assert_eq!(svg.hit_test(root, 160.0, 100.0, 80.0, 56.0), None);
+
+        // Ring top sits at (80, 75), stretched stroke reaches y=71 (dist=4 <= 5).
+        assert_eq!(img.data[((71 * 160 + 80) * 4 + 3) as usize], 255);
+        assert_eq!(
+            svg.hit_test(root, 160.0, 100.0, 80.0, 71.0),
+            doc.get_element_by_id("ring")
+        );
+        // Interior center (80, 80) is empty (fill="none", y dist 5 from top/bottom at x=80 -> wait:
+        // top is y=75, bottom is y=85, distance from (80, 80) is exactly 5.0 == half_w! So check (80, 68) outside).
+        assert_eq!(img.data[((68 * 160 + 80) * 4 + 3) as usize], 0);
+        assert_eq!(svg.hit_test(root, 160.0, 100.0, 80.0, 68.0), None);
     }
 }

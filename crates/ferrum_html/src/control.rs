@@ -42,7 +42,40 @@ fn decimal_places(raw: Option<&str>) -> u32 {
     frac.saturating_sub(exp).clamp(0, 400) as u32
 }
 
+/// Exact Euclidean remainder `a mod step` in `[0, step)`.
+/// `f64::rem_euclid` uses exact IEEE-754 remainder (`%`) without cancellation.
+fn exact_rem(a: f64, step: f64) -> f64 {
+    let r = a.rem_euclid(step);
+    if !r.is_finite() || r >= step { 0.0 } else { r }
+}
+
 impl RangeSpec {
+    /// Shifts `step_base` by an exact integer multiple of `step` into `[0, step)`
+    /// whenever `step_base` is far enough from `target` to cause floating-point
+    /// cancellation in `target - step_base` (e.g. `value="10000000000000000"` with
+    /// `step="1"` and `0..100` bounds).
+    pub fn normalized_step_base(target: f64, step_base: f64, step: f64) -> f64 {
+        if !step.is_finite() || step <= 0.0 {
+            return step_base;
+        }
+        let diff = target - step_base;
+        let dist_steps = if diff.is_finite() {
+            diff.abs() / step
+        } else {
+            let half_step = step * 0.5;
+            if half_step > 0.0 {
+                (target * 0.5 - step_base * 0.5).abs() / half_step
+            } else {
+                f64::INFINITY
+            }
+        };
+        if dist_steps <= 1e6 {
+            step_base
+        } else {
+            exact_rem(step_base, step)
+        }
+    }
+
     pub fn default_value(&self) -> f64 {
         if self.max <= self.min {
             if self.min == 0.0 { 0.0 } else { self.min }
@@ -66,9 +99,10 @@ impl RangeSpec {
         }
         let clamped = value.clamp(self.min, self.max);
         let snapped = if let Some(step) = self.step {
+            let base = Self::normalized_step_base(clamped, self.step_base, step);
             let half_step = step * 0.5;
             let step_ratio = |x: f64| -> f64 {
-                let diff = x - self.step_base;
+                let diff = x - base;
                 if diff.is_finite() {
                     let q = diff / step;
                     if q.is_finite() {
@@ -76,24 +110,36 @@ impl RangeSpec {
                     }
                 }
                 if half_step > 0.0 {
-                    (x * 0.5 - self.step_base * 0.5) / half_step
+                    (x * 0.5 - base * 0.5) / half_step
                 } else {
                     f64::INFINITY
                 }
             };
-            let min_q = step_ratio(self.min);
-            let max_q = step_ratio(self.max);
             let val_q = step_ratio(clamped);
-            if min_q.is_finite() && max_q.is_finite() && val_q.is_finite() {
-                let min_k = (min_q - 1e-12).ceil();
-                let max_k = (max_q + 1e-12).floor();
+            if val_q.is_finite() {
+                let min_q = step_ratio(self.min);
+                let max_q = step_ratio(self.max);
+                let min_k = if min_q.is_finite() {
+                    (min_q - 1e-12).ceil()
+                } else if min_q.is_sign_negative() {
+                    f64::NEG_INFINITY
+                } else {
+                    return if clamped == 0.0 { 0.0 } else { clamped };
+                };
+                let max_k = if max_q.is_finite() {
+                    (max_q + 1e-12).floor()
+                } else if max_q.is_sign_positive() {
+                    f64::INFINITY
+                } else {
+                    return if clamped == 0.0 { 0.0 } else { clamped };
+                };
                 if min_k <= max_k {
                     let n = round_half_up(val_q).clamp(min_k, max_k);
-                    let raw = self.step_base + n * step;
+                    let raw = base + n * step;
                     let mut v = if raw.is_finite() {
                         raw.clamp(self.min, self.max)
                     } else {
-                        let half_v = self.step_base * 0.5 + n * half_step;
+                        let half_v = base * 0.5 + n * half_step;
                         let combined = half_v + half_v;
                         if combined.is_finite() {
                             combined.clamp(self.min, self.max)
@@ -128,20 +174,24 @@ impl RangeSpec {
             && step >= 1e-10
             && v.abs() < 1e14
         {
-            let prec = self.step_decimals as usize;
-            let mut s = format!("{v:.prec$}");
-            if prec > 0 && s.contains('.') {
-                while s.ends_with('0') {
-                    s.pop();
+            let factor = 10f64.powi(self.step_decimals as i32);
+            let rounded = (v * factor).round() / factor;
+            if (rounded - v).abs() <= 1e-9 * step {
+                let prec = self.step_decimals as usize;
+                let mut s = format!("{v:.prec$}");
+                if prec > 0 && s.contains('.') {
+                    while s.ends_with('0') {
+                        s.pop();
+                    }
+                    if s.ends_with('.') {
+                        s.pop();
+                    }
                 }
-                if s.ends_with('.') {
-                    s.pop();
+                if s == "-0" {
+                    return String::from("0");
                 }
+                return s;
             }
-            if s == "-0" {
-                return String::from("0");
-            }
-            return s;
         }
         format!("{v}")
     }
@@ -545,5 +595,36 @@ mod tests {
         doc.set_attribute(id, "max", "100");
         assert_eq!(doc.as_element(id).unwrap().input_value, "40");
         assert_eq!(doc.as_element(id).unwrap().range_value_string(), "40");
+    }
+
+    #[test]
+    fn range_spec_distant_step_base_avoids_cancellation() {
+        let doc = parse_html(
+            r#"<input id="r1" type="range" value="10000000000000000" step="1">
+               <input id="r3" type="range" value="10000000000000000" step="3">
+               <input id="rh" type="range" value="1000000000000000.5" step="1">"#,
+        );
+        let r1 = doc.as_element(doc.get_element_by_id("r1").unwrap()).unwrap();
+        let s1 = r1.range_spec();
+        assert_eq!(s1.format(s1.sanitize(0.0)), "0");
+        assert_eq!(s1.format(s1.sanitize(1.0)), "1");
+        assert_eq!(s1.format(s1.sanitize(3.0)), "3");
+        assert_eq!(s1.format(s1.step_by(0.0, s1.step_delta())), "1");
+        assert_eq!(s1.format(s1.sanitize(2.5)), "3");
+
+        // 1e16 % 3 == 1, so valid grid in 0..100 is 1, 4, 7, ..., 100.
+        let r3 = doc.as_element(doc.get_element_by_id("r3").unwrap()).unwrap();
+        let s3 = r3.range_spec();
+        assert_eq!(s3.format(s3.sanitize(0.0)), "1");
+        assert_eq!(s3.format(s3.sanitize(1.0)), "1");
+        assert_eq!(s3.format(s3.sanitize(2.5)), "4");
+        assert_eq!(s3.format(s3.step_by(1.0, s3.step_delta())), "4");
+
+        // 1e15 + 0.5 has exact fractional remainder 0.5 mod 1.0 -> valid grid 0.5, 1.5, ..., 99.5.
+        let rh = doc.as_element(doc.get_element_by_id("rh").unwrap()).unwrap();
+        let sh = rh.range_spec();
+        assert_eq!(sh.format(sh.sanitize(0.99)), "0.5");
+        assert_eq!(sh.format(sh.sanitize(1.0)), "1.5");
+        assert_eq!(sh.format(sh.sanitize(1.01)), "1.5");
     }
 }
