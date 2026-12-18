@@ -383,6 +383,20 @@ pub(crate) fn is_paint_only_property(name: &str) -> bool {
     )
 }
 
+pub(crate) fn is_transform_property(name: &str) -> bool {
+    let name = name.strip_prefix("-webkit-").unwrap_or(name);
+    matches!(name, "transform" | "translate" | "rotate" | "scale")
+}
+
+fn effect_animates_transform(e: &Effect) -> bool {
+    if let Some((key, _, _)) = &e.transition {
+        return is_transform_property(key);
+    }
+    e.frames
+        .iter()
+        .any(|f| f.values.iter().any(|(k, _)| is_transform_property(k)))
+}
+
 fn effect_needs_layout(rt: &JsRuntime, e: &Effect) -> bool {
     let Some(target) = e.target else {
         return false;
@@ -818,6 +832,48 @@ impl JsRuntime {
         }) {paint_only=false;}
         Some((samples,paint_only))
     }
+    pub(crate) fn needs_transform_sync_for(&self, target: Option<NodeId>) -> bool {
+        if !self.animations.dirty || self.animations.active.is_empty() {
+            return false;
+        }
+        let mut transform_targets = Vec::new();
+        for &id in &self.animations.active {
+            let Some(anim) = animation(self, id) else {
+                continue;
+            };
+            let Some(e) = effect(self, anim.effect) else {
+                continue;
+            };
+            if let Some(node) = e.target
+                && e.pseudo == PseudoTarget::None
+                && effect_animates_transform(e)
+            {
+                transform_targets.push(node);
+            }
+        }
+        if transform_targets.is_empty() {
+            return false;
+        }
+        let Some(mut cur) = target else {
+            return true;
+        };
+        for _ in 0..self.doc.nodes.len() {
+            if transform_targets.contains(&cur) {
+                return true;
+            }
+            let Some(parent) = self
+                .doc
+                .assigned_slot(cur)
+                .or(self.doc.nodes[cur.0].parent)
+                .or_else(|| self.doc.shadow(cur).map(|root| root.host))
+            else {
+                break;
+            };
+            cur = parent;
+        }
+        false
+    }
+
     pub(crate) fn sample_node_animation(&self, node: NodeId) -> Option<ComputedStyle> {
         let base = self.animations.underlying.get(&node)?;
         let mut style = base.clone();

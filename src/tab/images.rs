@@ -477,22 +477,38 @@ impl Tab {
     }
 
     fn parent_has_definite_height(&self, js: &JsRuntime, node_id: NodeId) -> bool {
-        let Some(parent) = js
-            .doc
-            .assigned_slot(node_id)
-            .or(js.doc.nodes[node_id.0].parent)
-            .or_else(|| js.doc.shadow(node_id).map(|root| root.host))
-        else {
-            return false;
-        };
-        let Some(pstyle) = self.styles.get(&parent) else {
-            return false;
-        };
-        pstyle.height_intrinsic == ferrum_css::IntrinsicSize::None
-            && !matches!(
-                pstyle.height,
-                ferrum_css::LengthVal::Auto | ferrum_css::LengthVal::None
-            )
+        use ferrum_css::{IntrinsicSize, LengthVal};
+        let mut cur = node_id;
+        for _ in 0..js.doc.nodes.len() {
+            let Some(parent) = js
+                .doc
+                .assigned_slot(cur)
+                .or(js.doc.nodes[cur.0].parent)
+                .or_else(|| js.doc.shadow(cur).map(|root| root.host))
+            else {
+                return false;
+            };
+            if parent == js.doc.root() {
+                return true;
+            }
+            let Some(pstyle) = self.styles.get(&parent) else {
+                return false;
+            };
+            if pstyle.height_intrinsic != IntrinsicSize::None {
+                return false;
+            }
+            match &pstyle.height {
+                LengthVal::Px(_) => return true,
+                LengthVal::Calc { percent, .. } if *percent == 0.0 => return true,
+                LengthVal::Auto | LengthVal::None => return false,
+                _ => {
+                    // Percentage/calc heights are only definite if the ancestor
+                    // chain resolves to a definite containing-block height.
+                    cur = parent;
+                }
+            }
+        }
+        false
     }
 
     fn img_has_definite_box(&self, js: &JsRuntime, node_id: NodeId, style: &ComputedStyle) -> bool {
@@ -588,6 +604,11 @@ impl Tab {
                         .get_attr("type")
                         .is_some_and(|t| t.eq_ignore_ascii_case("image"))
                     && el.get_attr("src").is_some_and(|u| keys.contains(&u))
+                {
+                    return true;
+                }
+                if el.tag_name == "object"
+                    && el.get_attr("data").is_some_and(|u| keys.contains(&u))
                 {
                     return true;
                 }
@@ -1593,7 +1614,9 @@ mod stop_loading_tests {
             Url::parse("https://example.test/").unwrap(),
             r#"<!doctype html>
             <img id="fixed" src="https://example.test/fixed.png" width="100" height="100">
-            <img id="auto" src="https://example.test/auto.png">"#
+            <img id="auto" src="https://example.test/auto.png">
+            <div style="height:auto"><div style="height:50%"><img id="pct" src="https://example.test/pct.png" style="width:100px;height:100%"></div></div>
+            <object id="obj" data="https://example.test/obj.png">fallback</object>"#
                 .into(),
             None,
             None,
@@ -1619,11 +1642,27 @@ mod stop_loading_tests {
         );
 
         tab.needs_repaint = false;
-        tab.decoded_image("https://example.test/auto.png".into(), Some(img));
+        tab.decoded_image("https://example.test/auto.png".into(), Some(img.clone()));
         assert!(tab.needs_repaint, "auto-sized img decode must trigger repaint");
         assert!(
             tab.needs_style_and_layout,
             "auto-sized img decode must trigger style+layout"
+        );
+
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        tab.decoded_image("https://example.test/pct.png".into(), Some(img.clone()));
+        assert!(
+            tab.needs_style_and_layout,
+            "unresolved percentage-height ancestor chain must trigger style+layout"
+        );
+
+        tab.needs_style_and_layout = false;
+        tab.needs_repaint = false;
+        tab.decoded_image("https://example.test/obj.png".into(), Some(img));
+        assert!(
+            tab.needs_style_and_layout,
+            "<object data=...> image decode must trigger style+layout"
         );
     }
 

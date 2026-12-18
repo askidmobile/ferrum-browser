@@ -628,9 +628,13 @@ impl LayoutTree {
                     *bounds_changed = true;
                     *stacking_changed = true;
                 }
-                if (node.style.opacity < 1.0) != (style.opacity < 1.0)
-                    || node.style.filters.is_some() != style.filters.is_some()
+                if node.style.opacity != style.opacity
+                    || node.style.filters != style.filters
                     || node.style.has_clip_path != style.has_clip_path
+                    || node.style.clip_inset != style.clip_inset
+                    || node.style.clip_path != style.clip_path
+                    || node.style.border_radius != style.border_radius
+                    || node.style.border_radius_len != style.border_radius_len
                 {
                     *stacking_changed = true;
                 }

@@ -366,9 +366,23 @@ impl JsRuntime {
     }
 
     fn reflow(&mut self, target: Option<NodeId>, rendering: bool) {
-        if self.view.generation == Some(self.doc.dirty_generation)
-            || ferrum_platform::stack_is_low()
-        {
+        if ferrum_platform::stack_is_low() {
+            return;
+        }
+        if self.view.generation == Some(self.doc.dirty_generation) {
+            if !rendering
+                && self.needs_transform_sync_for(target)
+                && let Some((layers, true)) = self.animation_sample()
+                && let Some(tree) = self.view.layout.as_mut()
+            {
+                Rc::make_mut(tree).update_layers(&layers);
+                Rc::make_mut(&mut self.view.styles).extend(layers);
+                self.view.projected.borrow_mut().take();
+                for (&nid, rect) in &tree.node_bounds {
+                    self.node_bounds
+                        .insert(nid, (rect.x, rect.y, rect.width, rect.height));
+                }
+            }
             return;
         }
         // A script may interleave mutations and geometry reads in a loop.
