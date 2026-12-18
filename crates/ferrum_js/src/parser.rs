@@ -2186,11 +2186,28 @@ impl<'src> Parser<'src> {
                             raw_parts,
                             expr_sources,
                         } = *tpl;
+                        let mut tpl_bytes = std::mem::size_of::<TaggedTemplateExpr>()
+                            .saturating_add(std::mem::size_of::<TemplateParts>())
+                            .saturating_add(expr_sources.len().saturating_mul(std::mem::size_of::<JsExpr>()));
+                        for p in &parts {
+                            tpl_bytes = tpl_bytes.saturating_add(std::mem::size_of::<Option<crate::value::JsString>>());
+                            if let Some(s) = p
+                                && s.len() > 14
+                            {
+                                tpl_bytes = tpl_bytes.saturating_add(s.len().saturating_add(64));
+                            }
+                        }
+                        for r in &raw_parts {
+                            tpl_bytes = tpl_bytes.saturating_add(std::mem::size_of::<String>());
+                            if !r.is_empty() {
+                                tpl_bytes = tpl_bytes.saturating_add(r.len().saturating_add(24));
+                            }
+                        }
+                        self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
                         for src in expr_sources {
                             exprs.push(self.interpolation(&src)?);
                         }
-                        self.charge_ast(std::mem::size_of::<TaggedTemplateExpr>())?;
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
                             parts: Arc::new(TemplateParts {
@@ -2279,11 +2296,28 @@ impl<'src> Parser<'src> {
                             raw_parts,
                             expr_sources,
                         } = *tpl;
+                        let mut tpl_bytes = std::mem::size_of::<TaggedTemplateExpr>()
+                            .saturating_add(std::mem::size_of::<TemplateParts>())
+                            .saturating_add(expr_sources.len().saturating_mul(std::mem::size_of::<JsExpr>()));
+                        for p in &parts {
+                            tpl_bytes = tpl_bytes.saturating_add(std::mem::size_of::<Option<crate::value::JsString>>());
+                            if let Some(s) = p
+                                && s.len() > 14
+                            {
+                                tpl_bytes = tpl_bytes.saturating_add(s.len().saturating_add(64));
+                            }
+                        }
+                        for r in &raw_parts {
+                            tpl_bytes = tpl_bytes.saturating_add(std::mem::size_of::<String>());
+                            if !r.is_empty() {
+                                tpl_bytes = tpl_bytes.saturating_add(r.len().saturating_add(24));
+                            }
+                        }
+                        self.charge_ast(tpl_bytes)?;
                         let mut exprs = Vec::with_capacity(expr_sources.len());
                         for src in expr_sources {
                             exprs.push(self.interpolation(&src)?);
                         }
-                        self.charge_ast(std::mem::size_of::<TaggedTemplateExpr>())?;
                         expr = JsExpr::TaggedTemplate(Box::new(TaggedTemplateExpr {
                             tag: expr,
                             parts: Arc::new(TemplateParts {
@@ -2354,6 +2388,17 @@ impl<'src> Parser<'src> {
             expr_sources,
             ..
         } = *tpl;
+        let mut tpl_bytes = std::mem::size_of::<TemplateExpr>()
+            .saturating_add(expr_sources.len().saturating_mul(std::mem::size_of::<JsExpr>()));
+        for p in &parts {
+            tpl_bytes = tpl_bytes.saturating_add(std::mem::size_of::<crate::value::JsString>());
+            if let Some(s) = p
+                && s.len() > 14
+            {
+                tpl_bytes = tpl_bytes.saturating_add(s.len().saturating_add(64));
+            }
+        }
+        self.charge_ast(tpl_bytes)?;
         let mut exprs = Vec::with_capacity(expr_sources.len());
         for src in expr_sources {
             exprs.push(self.interpolation(&src)?);
@@ -2362,7 +2407,6 @@ impl<'src> Parser<'src> {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or("SyntaxError: invalid escape in an untagged template")?;
-        self.charge_ast(std::mem::size_of::<TemplateExpr>())?;
         Ok(JsExpr::Template(Box::new(TemplateExpr {
             parts: parts.into_boxed_slice(),
             exprs: exprs.into_boxed_slice(),
@@ -2379,6 +2423,7 @@ impl<'src> Parser<'src> {
                 let LexTok::BigInt(n) = self.bump().tok else {
                     unreachable!()
                 };
+                self.charge_ast(n.estimated_heap_bytes())?;
                 Ok(JsExpr::BigInt(*n))
             }
             LexTok::Number(n) | LexTok::LegacyNumber(n) => {
@@ -2399,7 +2444,14 @@ impl<'src> Parser<'src> {
                     unreachable!()
                 };
                 let (pattern, flags) = *rx;
+                let base_bytes =
+                    crate::regexp::Pattern::min_estimated_bytes(pattern.len(), flags.len());
+                self.charge_ast(base_bytes)?;
                 let parsed = crate::regexp::Pattern::new(pattern, flags)?;
+                let extra = parsed.extra_estimated_bytes();
+                if extra > 0 {
+                    self.charge_ast(extra)?;
+                }
                 Ok(JsExpr::Regex(parsed))
             }
             LexTok::Template(_) => self.parse_template_primary(),
@@ -2712,6 +2764,8 @@ mod tests {
             format!("var {}b=1;", "a=1,".repeat(2_000)),
             format!("({{{}}})", "a:1,".repeat(3_000)),
             format!("[{}]", "'0123456789abcdef',".repeat(3_000)),
+            format!("[{}]", "/a/,".repeat(500)),
+            format!("[{}]", "1n,".repeat(2_000)),
             ";".repeat(5_000),
         ];
         for src in cases {
@@ -2727,6 +2781,23 @@ mod tests {
             );
             assert_eq!(format_compile_error(&err).as_ref(), err.as_str());
         }
+    }
+
+    #[test]
+    fn template_interpolation_preserves_class_private_refs() {
+        // Both untagged and tagged template substitutions inside a class method must
+        // transfer private references to the enclosing class parser before `finish_cover`.
+        assert!(parse_script(r#"class C { #x = 1; m() { return `${this.#x}`; } }"#).is_ok());
+        assert!(
+            parse_script(r#"class C { #x = 1; m() { return tag`v=${this.#x}`; } }"#).is_ok()
+        );
+        // Undeclared private names inside template substitutions must still be rejected.
+        let err = parse_script(r#"class C { #x = 1; m() { return `${this.#missing}`; } }"#)
+            .expect_err("undeclared private name in template must fail");
+        assert!(err.contains("undeclared private name"), "unexpected error: {err}");
+        let err = parse_script(r#"`${this.#outside}`"#)
+            .expect_err("top-level private name in template must fail");
+        assert!(err.contains("undeclared private name"), "unexpected error: {err}");
     }
 
     #[test]

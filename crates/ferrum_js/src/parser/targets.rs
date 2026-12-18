@@ -52,12 +52,15 @@ impl Parser<'_> {
         let result = (|| {
             let expr = p.parse_expr()?;
             p.expect(&LexTok::Eof)?;
+            // Transfer private references to the enclosing parser BEFORE `finish_cover()`
+            // so class bodies resolve `#x` inside template substitutions while still
+            // validating cover initializers (`cover_inits == 0`) inside the interpolation.
+            self.private_refs.append(&mut p.private_refs);
             p.finish_cover()?;
             Ok(expr)
         })();
         let expr = p.finish_stream(result)?;
         self.ast_bytes = p.ast_bytes;
-        self.private_refs.append(&mut p.private_refs);
         Ok(expr)
     }
 
