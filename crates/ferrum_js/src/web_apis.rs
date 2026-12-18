@@ -3805,6 +3805,13 @@ pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId)
         let url = el.get_attr("data").filter(|s| !s.trim().is_empty())?;
         Some((id, url.to_owned()))
     };
+    for id in rt.doc.including_shadow(root_inserted) {
+        if rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe")
+            && let Some(frame_parent_realm) = crate::realms::connected_active_realm(rt, id)
+        {
+            crate::realms::connect_dynamic_iframe(rt, id, frame_parent_realm);
+        }
+    }
     let all: Vec<NodeId> = std::iter::once(root_inserted)
         .chain(rt.doc.descendant_ids(root_inserted))
         .collect();
@@ -3816,9 +3823,6 @@ pub(crate) fn process_connected_nodes(rt: &mut JsRuntime, root_inserted: NodeId)
     }
     for id in all {
         if rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe") {
-            if let Some(frame_parent_realm) = crate::realms::connected_active_realm(rt, id) {
-                crate::realms::connect_dynamic_iframe(rt, id, frame_parent_realm);
-            }
             continue;
         }
         if target_realm != 0

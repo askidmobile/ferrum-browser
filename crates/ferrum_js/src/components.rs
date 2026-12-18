@@ -261,6 +261,17 @@ fn define(rt: &mut JsRuntime, _: JsVal, args: &[JsVal]) -> ResultVal {
     let info = definition(rt, name.clone(), local, ctor);
     rt.custom.defining = false;
     let info = Rc::new(info?);
+    let mut cur_proto = Some(info.proto);
+    for _ in 0..32 {
+        let Some(p) = cur_proto else {
+            break;
+        };
+        if rt.heap[p.0].dom_proto || p == rt.object_proto {
+            break;
+        }
+        rt.heap[p.0].dom_proto = true;
+        cur_proto = rt.heap[p.0].proto;
+    }
     let doc_root = rt.current_doc_root();
     rt.doc.register_custom_in_doc(doc_root, name.clone());
     rt.custom.names.insert(ctor, name.clone());

@@ -887,31 +887,16 @@ impl SelectPopup {
     }
 }
 
-/// Computes the screen-pixel geometry of an open `<select>` dropdown popup.
-#[allow(clippy::too_many_arguments)]
-pub fn select_popup_geometry(
-    tree: &LayoutTree,
+/// Computes the screen-pixel geometry of an open `<select>` dropdown popup
+/// anchored to an explicit screen-pixel `anchor` rectangle.
+pub fn select_popup_geometry_for_anchor(
+    anchor: Rect,
     fonts: &mut FontSystem,
     popup: &SelectPopup,
     viewport_rect: Rect,
-    scroll_x: f32,
-    scroll_y: f32,
     zoom: f32,
-    elem_scroll: Option<&dyn crate::ElementScroll>,
-) -> Option<SelectPopupGeometry> {
+) -> SelectPopupGeometry {
     let scale = zoom.max(0.1);
-    let anchor_css = tree.node_border_box_in_viewport(
-        popup.select_node,
-        scroll_x / scale,
-        scroll_y / scale,
-        elem_scroll,
-    )?;
-    let anchor = Rect {
-        x: viewport_rect.x + anchor_css.x * scale,
-        y: viewport_rect.y + anchor_css.y * scale,
-        width: anchor_css.width * scale,
-        height: anchor_css.height * scale,
-    };
     let fs = popup.font_size * scale;
     let row_height = (fs * 1.75).clamp(24.0 * scale, 42.0 * scale);
     let pad_y = 4.0 * scale;
@@ -951,7 +936,7 @@ pub fn select_popup_geometry(
     let max_off = popup.items.len().saturating_sub(visible_count);
     let scroll_offset = popup.scroll_offset.min(max_off);
 
-    Some(SelectPopupGeometry {
+    SelectPopupGeometry {
         popup_rect: Rect {
             x,
             y,
@@ -962,7 +947,41 @@ pub fn select_popup_geometry(
         pad_y,
         visible_count,
         scroll_offset,
-    })
+    }
+}
+
+/// Computes the screen-pixel geometry of an open `<select>` dropdown popup.
+#[allow(clippy::too_many_arguments)]
+pub fn select_popup_geometry(
+    tree: &LayoutTree,
+    fonts: &mut FontSystem,
+    popup: &SelectPopup,
+    viewport_rect: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll: Option<&dyn crate::ElementScroll>,
+) -> Option<SelectPopupGeometry> {
+    let scale = zoom.max(0.1);
+    let anchor_css = tree.node_border_box_in_viewport(
+        popup.select_node,
+        scroll_x / scale,
+        scroll_y / scale,
+        elem_scroll,
+    )?;
+    let anchor = Rect {
+        x: viewport_rect.x + anchor_css.x * scale,
+        y: viewport_rect.y + anchor_css.y * scale,
+        width: anchor_css.width * scale,
+        height: anchor_css.height * scale,
+    };
+    Some(select_popup_geometry_for_anchor(
+        anchor,
+        fonts,
+        popup,
+        viewport_rect,
+        zoom,
+    ))
 }
 
 /// Returns the item index inside `popup.items` under `(screen_x, screen_y)`, if inside the popup.

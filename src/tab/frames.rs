@@ -1733,6 +1733,95 @@ impl Tab {
         }
     }
 
+    pub(super) fn mirror_hits_live_node(
+        &mut self,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        target_live: NodeId,
+    ) -> bool {
+        let Some((id, vp, x, y)) = self.frame_at(vp_rect, sx, sy) else {
+            return false;
+        };
+        if !self.frames.is_visual_mirror(id) {
+            return false;
+        }
+        let resolved = self
+            .frames
+            .children
+            .get_mut(&id)
+            .and_then(|c| resolve_mirror_hit(c, vp, x, y, false));
+        let Some(MirrorHit::Live { live_node, .. }) = resolved else {
+            return false;
+        };
+        if live_node == target_live {
+            return true;
+        }
+        self.js.as_ref().is_some_and(|js| {
+            resolve_live_focus_target(&js.doc, live_node) == Some(target_live)
+        })
+    }
+
+    pub(super) fn mirror_keyboard_scroll(
+        &mut self,
+        realm: u16,
+        key: Key,
+        mods: Modifiers,
+    ) -> bool {
+        if mods.ctrl || mods.alt {
+            return false;
+        }
+        if !matches!(
+            key,
+            Key::Down
+                | Key::Up
+                | Key::Left
+                | Key::Right
+                | Key::PageDown
+                | Key::PageUp
+                | Key::Space
+                | Key::Home
+                | Key::End
+        ) {
+            return false;
+        }
+        let mut chain = Vec::new();
+        if let Some(js) = self.js.as_ref() {
+            let mut cur = realm;
+            for _ in 0..=16 {
+                if cur == 0 {
+                    break;
+                }
+                let Some(frame) = js.realm_frame_node(cur) else {
+                    break;
+                };
+                chain.push((cur, frame));
+                match js.realm_parent(cur) {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        }
+        chain.reverse();
+        let Some(&(_, top_frame)) = chain.first() else {
+            return false;
+        };
+        let scrolled = self
+            .frames
+            .children
+            .get_mut(&top_frame)
+            .is_some_and(|top_child| scroll_mirror_chain(top_child, &chain[1..], key, mods));
+        if scrolled {
+            if let Some(top_child) = self.frames.children.get_mut(&top_frame) {
+                top_child.tab.needs_repaint = true;
+            }
+            self.sync_mirror_scroll_to_js(top_frame);
+            self.needs_repaint = true;
+        }
+        self.suppress_char = key == Key::Space;
+        true
+    }
+
     pub(super) fn mirror_mouse_down(
         &mut self,
         id: NodeId,
@@ -1742,14 +1831,14 @@ impl Tab {
         y: f32,
         mods: Modifiers,
         fonts: &mut FontSystem,
-    ) {
+    ) -> bool {
         let resolved = self
             .frames
             .children
             .get_mut(&id)
             .and_then(|c| resolve_mirror_hit(c, vp, x, y, false));
         let Some(hit) = resolved else {
-            return;
+            return false;
         };
         match hit {
             MirrorHit::Remote { frame_id, vp, x, y } => {
@@ -1765,6 +1854,7 @@ impl Tab {
                     });
                     self.needs_repaint = true;
                 }
+                false
             }
             MirrorHit::Live {
                 realm,
@@ -1797,6 +1887,7 @@ impl Tab {
                 };
                 self.mouse_buttons_mask |= buttons_bit;
                 let buttons = self.mouse_buttons_mask;
+                let mut open_select_node = None;
                 if let Some(js) = &mut self.js
                     && let Some(prev) = js.enter_active_realm(realm)
                 {
@@ -1852,26 +1943,37 @@ impl Tab {
                             }
                         }
                         if let Some(fid) = focus_target
-                            && let Some(el) = js.doc.as_element(fid).filter(|e| e.is_text_control())
+                            && let Some(el) = js.doc.as_element(fid)
                         {
-                            let pos = layout
-                                .as_ref()
-                                .and_then(|l| {
-                                    ferrum_layout::text_control_offset(
-                                        l,
-                                        &mut js.fonts,
-                                        mirror_node,
-                                        el,
-                                        (offset_x, offset_y),
-                                        zoom,
-                                        false,
-                                    )
-                                })
-                                .unwrap_or(el.input_value.len());
-                            if let Some(el_mut) = js.doc.as_element_mut(fid) {
-                                el_mut.selection = Some((pos, pos));
+                            if el.is_text_control() {
+                                let pos = layout
+                                    .as_ref()
+                                    .and_then(|l| {
+                                        ferrum_layout::text_control_offset(
+                                            l,
+                                            &mut js.fonts,
+                                            mirror_node,
+                                            el,
+                                            (offset_x, offset_y),
+                                            zoom,
+                                            false,
+                                        )
+                                    })
+                                    .unwrap_or(el.input_value.len());
+                                if let Some(el_mut) = js.doc.as_element_mut(fid) {
+                                    el_mut.selection = Some((pos, pos));
+                                }
+                                js.doc.mark_tree_mutated(fid);
+                            } else if el.tag_name == "select"
+                                && !ferrum_js::forms::disabled(&js.doc, fid)
+                                && el.get_attr("multiple").is_none()
+                                && el
+                                    .get_attr("size")
+                                    .and_then(|s| s.trim().parse::<u32>().ok())
+                                    .is_none_or(|n| n <= 1)
+                            {
+                                open_select_node = Some(fid);
                             }
-                            js.doc.mark_tree_mutated(fid);
                         }
                     }
                     js.doc.mark_dirty();
@@ -1882,7 +1984,9 @@ impl Tab {
                         self.needs_style_and_layout = true;
                     }
                 }
+                let opened = open_select_node.is_some_and(|sid| self.open_select_popup(sid));
                 self.needs_repaint = true;
+                opened
             }
         }
     }
@@ -2730,6 +2834,159 @@ fn resolve_mirror_hit(
         layout: child.tab.layout.clone(),
         zoom: child.tab.zoom,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mirror_select_popup_anchor_parts(
+    js: &JsRuntime,
+    layout: &LayoutTree,
+    frames: &Host,
+    elem_scroll_x: &HashMap<NodeId, f32>,
+    elem_scroll_y: &HashMap<NodeId, f32>,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    realm: u16,
+    live_node: NodeId,
+    vp_rect: Rect,
+) -> Option<Rect> {
+    let mut chain = Vec::new();
+    let mut cur = realm;
+    for _ in 0..=16 {
+        if cur == 0 {
+            break;
+        }
+        let frame = js.realm_frame_node(cur)?;
+        chain.push((cur, frame));
+        match js.realm_parent(cur) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    chain.reverse();
+    let &(_, top_frame) = chain.first()?;
+    let scale = zoom.max(0.1);
+    let main_offsets = ScrollAxes {
+        x: elem_scroll_x,
+        y: elem_scroll_y,
+    };
+    let top_box = layout.node_border_box_in_viewport(
+        top_frame,
+        scroll_x / scale,
+        scroll_y / scale,
+        Some(&main_offsets),
+    )?;
+    let (mut ox, mut oy) = (top_box.x, top_box.y);
+    let mut cur_child = frames.children.get(&top_frame)?;
+    for &(_, nested_live_frame) in chain.iter().skip(1) {
+        let (&dst_f, _) = cur_child
+            .mirror_to_live
+            .iter()
+            .find(|(_, l)| **l == nested_live_frame)?;
+        let cz = cur_child.tab.zoom.max(0.1);
+        let c_offsets = ScrollAxes {
+            x: &cur_child.tab.elem_scroll_x,
+            y: &cur_child.tab.elem_scroll_y,
+        };
+        let nested_box = cur_child.tab.layout.as_ref()?.node_border_box_in_viewport(
+            dst_f,
+            cur_child.tab.scroll_x / cz,
+            cur_child.tab.scroll_y / cz,
+            Some(&c_offsets),
+        )?;
+        ox += nested_box.x;
+        oy += nested_box.y;
+        cur_child = cur_child.tab.frames.children.get(&dst_f)?;
+    }
+    let (&mirror_node, _) = cur_child
+        .mirror_to_live
+        .iter()
+        .find(|(_, l)| **l == live_node)?;
+    let lz = cur_child.tab.zoom.max(0.1);
+    let l_offsets = ScrollAxes {
+        x: &cur_child.tab.elem_scroll_x,
+        y: &cur_child.tab.elem_scroll_y,
+    };
+    let leaf_box = cur_child.tab.layout.as_ref()?.node_border_box_in_viewport(
+        mirror_node,
+        cur_child.tab.scroll_x / lz,
+        cur_child.tab.scroll_y / lz,
+        Some(&l_offsets),
+    )?;
+    Some(Rect {
+        x: vp_rect.x + (ox + leaf_box.x) * scale,
+        y: vp_rect.y + (oy + leaf_box.y) * scale,
+        width: leaf_box.width * scale,
+        height: leaf_box.height * scale,
+    })
+}
+
+fn scroll_mirror_chain(
+    child: &mut Child,
+    remaining: &[(u16, NodeId)],
+    key: Key,
+    mods: Modifiers,
+) -> bool {
+    if let Some(&(_, nested_live_frame)) = remaining.first() {
+        let dst_f = child
+            .mirror_to_live
+            .iter()
+            .find_map(|(&m, &l)| (l == nested_live_frame).then_some(m));
+        if let Some(dst_f) = dst_f
+            && let Some(next) = child.tab.frames.children.get_mut(&dst_f)
+            && scroll_mirror_chain(next, &remaining[1..], key, mods)
+        {
+            child.tab.needs_repaint = true;
+            return true;
+        }
+        return false;
+    }
+    let zoom = child.tab.zoom.max(0.1);
+    let vp_w = if child.tab.viewport_w > 0.0 {
+        child.tab.viewport_w
+    } else {
+        child
+            .tab
+            .layout
+            .as_ref()
+            .map_or(300.0 * zoom, |l| l.viewport_width * zoom)
+    };
+    let vp_h = if child.tab.viewport_h > 0.0 {
+        child.tab.viewport_h
+    } else {
+        child
+            .tab
+            .layout
+            .as_ref()
+            .map_or(150.0 * zoom, |l| l.viewport_height * zoom)
+    };
+    let (dx, dy) = match key {
+        Key::Down => (0.0, 56.0),
+        Key::Up => (0.0, -56.0),
+        Key::Right => (56.0, 0.0),
+        Key::Left => (-56.0, 0.0),
+        Key::PageDown => (0.0, vp_h * 0.85),
+        Key::PageUp => (0.0, -vp_h * 0.85),
+        Key::Space => (0.0, (if mods.shift { -1.0 } else { 1.0 }) * vp_h * 0.85),
+        Key::Home => (0.0, -1.0e8),
+        Key::End => (0.0, 1.0e8),
+        _ => return false,
+    };
+    let vp = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: vp_w,
+        height: vp_h,
+    };
+    child.tab.scroll_at_local(
+        vp,
+        vp_w * 0.5,
+        vp_h * 0.5,
+        dx,
+        dy,
+        Modifiers::default(),
+        false,
+    ) == ScrollOutcome::Moved
 }
 
 fn resolve_live_focus_target(doc: &Document, start: NodeId) -> Option<NodeId> {

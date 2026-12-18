@@ -587,6 +587,67 @@ impl Tab {
         true
     }
 
+    fn handle_select_popup_key_down(&mut self, key: Key) -> bool {
+        self.sync_select_popup();
+        if self.select_popup.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => {
+                self.select_popup = None;
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+                true
+            }
+            Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
+                let vis = self.select_popup_visible_count();
+                let page = (vis as isize).max(1);
+                let delta = match key {
+                    Key::Down => 1,
+                    Key::Up => -1,
+                    Key::PageDown => page,
+                    _ => -page,
+                };
+                if let Some(popup) = &mut self.select_popup
+                    && popup.move_highlight(delta, vis)
+                {
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                true
+            }
+            Key::Home | Key::End => {
+                let vis = self.select_popup_visible_count();
+                if let Some(popup) = &mut self.select_popup
+                    && popup.highlight_edge(key == Key::End, vis)
+                {
+                    self.bump_paint_epoch();
+                    self.needs_repaint = true;
+                }
+                true
+            }
+            Key::Enter | Key::Space => {
+                if let Some(popup) = self.select_popup.take() {
+                    if let Some(opt_id) = popup.highlighted_option() {
+                        self.commit_select_option(popup.select_node, opt_id);
+                    } else {
+                        self.bump_paint_epoch();
+                        self.needs_repaint = true;
+                    }
+                }
+                self.suppress_char = key == Key::Space;
+                true
+            }
+            Key::Tab => {
+                self.select_popup = None;
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
+                false
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_key_down(
         &mut self,
         key: Key,
@@ -618,61 +679,8 @@ impl Tab {
             );
             return true;
         }
-        self.sync_select_popup();
-        if self.select_popup.is_some() {
-            match key {
-                Key::Escape => {
-                    self.select_popup = None;
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                    return true;
-                }
-                Key::Down | Key::Up | Key::PageDown | Key::PageUp => {
-                    let vis = self.select_popup_visible_count();
-                    let page = (vis as isize).max(1);
-                    let delta = match key {
-                        Key::Down => 1,
-                        Key::Up => -1,
-                        Key::PageDown => page,
-                        _ => -page,
-                    };
-                    if let Some(popup) = &mut self.select_popup
-                        && popup.move_highlight(delta, vis)
-                    {
-                        self.bump_paint_epoch();
-                        self.needs_repaint = true;
-                    }
-                    return true;
-                }
-                Key::Home | Key::End => {
-                    let vis = self.select_popup_visible_count();
-                    if let Some(popup) = &mut self.select_popup
-                        && popup.highlight_edge(key == Key::End, vis)
-                    {
-                        self.bump_paint_epoch();
-                        self.needs_repaint = true;
-                    }
-                    return true;
-                }
-                Key::Enter | Key::Space => {
-                    if let Some(popup) = self.select_popup.take() {
-                        if let Some(opt_id) = popup.highlighted_option() {
-                            self.commit_select_option(popup.select_node, opt_id);
-                        } else {
-                            self.bump_paint_epoch();
-                            self.needs_repaint = true;
-                        }
-                    }
-                    self.suppress_char = key == Key::Space;
-                    return true;
-                }
-                Key::Tab => {
-                    self.select_popup = None;
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                }
-                _ => {}
-            }
+        if self.handle_select_popup_key_down(key) {
+            return true;
         }
         if !mods.ctrl && !mods.alt && self.js.as_mut().is_some_and(|js|js.media_key(code)) {
             self.suppress_char=matches!(key,Key::Char(_)|Key::Space);
@@ -1118,6 +1126,9 @@ impl Tab {
             );
             return true;
         }
+        if self.handle_select_popup_key_down(key) {
+            return true;
+        }
         if key == Key::Tab && !mods.ctrl && !mods.alt {
             return self.mirror_focus_next(realm, mods.shift);
         }
@@ -1126,13 +1137,13 @@ impl Tab {
             .as_ref()
             .and_then(|js| Self::mirror_focused_node(js, realm))
         else {
-            return false;
+            return self.mirror_keyboard_scroll(realm, key, mods);
         };
         let Some(js) = &mut self.js else {
             return false;
         };
         if ferrum_js::forms::disabled(&js.doc, id) {
-            return false;
+            return self.mirror_keyboard_scroll(realm, key, mods);
         }
         let Some(prev) = js.enter_active_realm(realm) else {
             return false;
@@ -1329,6 +1340,14 @@ impl Tab {
             js.leave_realm(prev);
             return true;
         } else if tag_name == "select"
+            && !mods.ctrl
+            && (matches!(key, Key::Space | Key::Enter) || (mods.alt && key == Key::Down))
+        {
+            js.leave_realm(prev);
+            self.open_select_popup(id);
+            self.suppress_char = key == Key::Space;
+            return true;
+        } else if tag_name == "select"
             && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
         {
             let is_hidden = |node: NodeId| {
@@ -1396,6 +1415,6 @@ impl Tab {
             }
         }
         js.leave_realm(prev);
-        false
+        self.mirror_keyboard_scroll(realm, key, mods)
     }
 }

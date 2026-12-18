@@ -4,18 +4,18 @@
 //! on background worker threads and moved into `JsRuntime` in O(1), and use
 //! iterative `Drop` so arbitrarily deep/chained trees never overflow the stack.
 
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Lock-free monomorphic inline cache slot embedded in `JsExpr::Member`.
 /// Packed layout: `(shape_id: u32) << 32 | (runtime_id: u16) << 16 | (slot_idx: u16)`.
 /// `0` means uncached / miss. Safe to read/write across cloned/shared ASTs.
-pub struct MemberIc(AtomicU64, AtomicU64);
+pub struct MemberIc(AtomicU64, AtomicU64, AtomicU32);
 
 impl MemberIc {
     #[inline]
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0), AtomicU64::new(0))
+        Self(AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0))
     }
 
     #[inline]
@@ -68,6 +68,16 @@ impl MemberIc {
     #[inline]
     pub fn store_version(&self, version: u64) {
         self.1.store(version, Ordering::Relaxed);
+    }
+    /// Receiver prototype `ObjId` paired with a DOM inline cache entry so
+    /// cross-realm and subclass DOM wrappers never alias cached methods/getters.
+    #[inline]
+    pub fn load_dom_proto(&self) -> u32 {
+        self.2.load(Ordering::Relaxed)
+    }
+    #[inline]
+    pub fn store_dom_proto(&self, proto: u32) {
+        self.2.store(proto, Ordering::Relaxed);
     }
 }
 

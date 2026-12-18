@@ -35,7 +35,8 @@ use ferrum_image::{decode_image, decode_image_resource, ImageResource, RgbaImage
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
     build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_hit_at_point,
-    select_popup_geometry, select_popup_hit_item, ScrollAxes, SelectPopup,
+    select_popup_geometry, select_popup_geometry_for_anchor, select_popup_hit_item, ScrollAxes,
+    SelectPopup, SelectPopupGeometry,
     paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
     SearchMatch,
 };
@@ -134,6 +135,55 @@ impl From<ferrum_net::Credentials> for PreloadCredentials {
 enum PreloadCors {
     NoCors,
     Cors(PreloadCredentials),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_popup_geometry_for_parts(
+    js: &JsRuntime,
+    layout: &LayoutTree,
+    frames: &frames::Host,
+    elem_scroll_x: &HashMap<NodeId, f32>,
+    elem_scroll_y: &HashMap<NodeId, f32>,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    popup: &SelectPopup,
+    fonts: &mut FontSystem,
+    vp_rect: Rect,
+) -> Option<SelectPopupGeometry> {
+    let realm = js.active_realm_for_connected_node(popup.select_node)?;
+    if realm == 0 {
+        let offsets = ScrollAxes {
+            x: elem_scroll_x,
+            y: elem_scroll_y,
+        };
+        return select_popup_geometry(
+            layout,
+            fonts,
+            popup,
+            vp_rect,
+            scroll_x,
+            scroll_y,
+            zoom,
+            Some(&offsets),
+        );
+    }
+    let anchor = frames::mirror_select_popup_anchor_parts(
+        js,
+        layout,
+        frames,
+        elem_scroll_x,
+        elem_scroll_y,
+        scroll_x,
+        scroll_y,
+        zoom,
+        realm,
+        popup.select_node,
+        vp_rect,
+    )?;
+    Some(select_popup_geometry_for_anchor(
+        anchor, fonts, popup, vp_rect, zoom,
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4801,23 +4851,15 @@ impl Tab {
             return ScrollOutcome::Unhandled;
         }
         self.sync_select_popup();
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&mut self.select_popup, &self.layout, &mut self.js)
-        {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp_rect,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) && geom.popup_rect.contains(screen_x, screen_y)
+        if self.select_popup.is_some() {
+            if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                && geom.popup_rect.contains(screen_x, screen_y)
             {
                 let step = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
-                if step != 0 && popup.scroll_by_rows(step, geom.visible_count) {
+                if step != 0
+                    && let Some(popup) = &mut self.select_popup
+                    && popup.scroll_by_rows(step, geom.visible_count)
+                {
                     self.bump_paint_epoch();
                     self.needs_repaint = true;
                 }
@@ -5652,18 +5694,21 @@ impl Tab {
                 effective_dirty,
             );
             if let Some(popup) = &self.select_popup
-                && let Some(geom) = select_popup_geometry(
+                && let Some(geom) = select_popup_geometry_for_parts(
+                    js,
                     layout,
-                    &mut js.fonts,
-                    popup,
-                    vp_rect,
+                    &self.frames,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
                     self.scroll_x,
                     self.scroll_y,
                     self.zoom,
-                    Some(&offsets),
+                    popup,
+                    fonts,
+                    vp_rect,
                 )
             {
-                paint_select_popup(painter, &mut js.fonts, popup, &geom, vp_rect, self.zoom);
+                paint_select_popup(painter, fonts, popup, &geom, vp_rect, self.zoom);
             }
             js.record_paint();
 
@@ -5789,6 +5834,49 @@ impl Tab {
         true
     }
 
+    fn active_select_popup_geometry(&mut self, vp_rect: Rect) -> Option<SelectPopupGeometry> {
+        let popup = self.select_popup.as_ref()?;
+        let layout = self.layout.as_ref()?;
+        let js = self.js.as_mut()?;
+        let realm = js.active_realm_for_connected_node(popup.select_node)?;
+        if realm == 0 {
+            let offsets = ScrollAxes {
+                x: &self.elem_scroll_x,
+                y: &self.elem_scroll_y,
+            };
+            return select_popup_geometry(
+                layout,
+                &mut js.fonts,
+                popup,
+                vp_rect,
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                Some(&offsets),
+            );
+        }
+        let anchor = frames::mirror_select_popup_anchor_parts(
+            js,
+            layout,
+            &self.frames,
+            &self.elem_scroll_x,
+            &self.elem_scroll_y,
+            self.scroll_x,
+            self.scroll_y,
+            self.zoom,
+            realm,
+            popup.select_node,
+            vp_rect,
+        )?;
+        Some(select_popup_geometry_for_anchor(
+            anchor,
+            &mut js.fonts,
+            popup,
+            vp_rect,
+            self.zoom,
+        ))
+    }
+
     pub(super) fn select_popup_visible_count(&mut self) -> usize {
         let vp = Rect {
             x: 0.0,
@@ -5796,22 +5884,8 @@ impl Tab {
             width: self.viewport_w,
             height: self.viewport_h,
         };
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&self.select_popup, &self.layout, &mut self.js)
-        {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) {
-                return geom.visible_count.max(1);
-            }
+        if let Some(geom) = self.active_select_popup_geometry(vp) {
+            return geom.visible_count.max(1);
         }
         10
     }
@@ -5827,17 +5901,25 @@ impl Tab {
             self.needs_repaint = true;
             return false;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || js.focused_node != Some(select_id)
-            || ferrum_js::forms::disabled(&js.doc, select_id)
-        {
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            self.select_popup = None;
+            self.bump_paint_epoch();
+            self.needs_repaint = true;
+            return false;
+        };
+        if js.focused_node != Some(select_id) || ferrum_js::forms::disabled(&js.doc, select_id) {
             self.select_popup = None;
             self.bump_paint_epoch();
             self.needs_repaint = true;
             return false;
         }
+        let styles = if realm == 0 {
+            &self.styles
+        } else {
+            &js.view.styles
+        };
         let Some(mut fresh) =
-            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, styles, self.dark_mode)
         else {
             self.select_popup = None;
             self.bump_paint_epoch();
@@ -5885,14 +5967,19 @@ impl Tab {
         let Some(js) = &self.js else {
             return false;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || js.focused_node != Some(select_id)
-            || ferrum_js::forms::disabled(&js.doc, select_id)
-        {
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            return false;
+        };
+        if js.focused_node != Some(select_id) || ferrum_js::forms::disabled(&js.doc, select_id) {
             return false;
         }
+        let styles = if realm == 0 {
+            &self.styles
+        } else {
+            &js.view.styles
+        };
         if let Some(popup) =
-            SelectPopup::from_dom(&js.doc, select_id, &self.styles, self.dark_mode)
+            SelectPopup::from_dom(&js.doc, select_id, styles, self.dark_mode)
         {
             self.select_popup = Some(popup);
             let vis = self.select_popup_visible_count();
@@ -5911,8 +5998,10 @@ impl Tab {
         let Some(js) = &mut self.js else {
             return;
         };
-        if js.doc.composed_root(select_id) != js.doc.root()
-            || !ferrum_js::forms::options(&js.doc, select_id).contains(&opt_id)
+        let Some(realm) = js.active_realm_for_connected_node(select_id) else {
+            return;
+        };
+        if !ferrum_js::forms::options(&js.doc, select_id).contains(&opt_id)
             || ferrum_js::forms::disabled(&js.doc, select_id)
             || ferrum_js::forms::disabled(&js.doc, opt_id)
         {
@@ -5920,11 +6009,19 @@ impl Tab {
         }
         let prev = ferrum_js::forms::selected(&js.doc, select_id);
         if !prev.contains(&opt_id) {
-            ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
-            ferrum_js::forms::changed(js, select_id);
-            js.view.invalidate();
-            self.layout_deferrable = false;
-            self.needs_style_and_layout = true;
+            if realm == 0 {
+                ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
+                ferrum_js::forms::changed(js, select_id);
+                js.view.invalidate();
+                self.layout_deferrable = false;
+                self.needs_style_and_layout = true;
+            } else if let Some(prev_realm) = js.enter_active_realm(realm) {
+                ferrum_js::forms::select_option(&mut js.doc, select_id, Some(opt_id));
+                js.doc.mark_tree_mutated(select_id);
+                ferrum_js::forms::changed(js, select_id);
+                js.doc.mark_dirty();
+                js.leave_realm(prev_realm);
+            }
         }
         if js.focus_changed {
             js.focus_changed = false;
@@ -6123,33 +6220,21 @@ impl Tab {
         fonts: &mut FontSystem,
     ) -> (CursorIcon, Option<HitResult>) {
         self.sync_select_popup();
-        if let (Some(popup), Some(layout), Some(js)) =
-            (&mut self.select_popup, &self.layout, &mut self.js)
+        if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+            && geom.popup_rect.contains(sx, sy)
         {
-            let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-            if let Some(geom) = select_popup_geometry(
-                layout,
-                &mut js.fonts,
-                popup,
-                vp_rect,
-                self.scroll_x,
-                self.scroll_y,
-                self.zoom,
-                Some(&offsets),
-            ) && geom.popup_rect.contains(sx, sy)
+            if let Some(popup) = &mut self.select_popup
+                && let Some(idx) = select_popup_hit_item(&geom, popup, sx, sy)
+                && let Some(item) = popup.items.get(idx)
+                && item.option_node.is_some()
+                && !item.disabled
+                && popup.highlighted != Some(idx)
             {
-                if let Some(idx) = select_popup_hit_item(&geom, popup, sx, sy)
-                    && let Some(item) = popup.items.get(idx)
-                    && item.option_node.is_some()
-                    && !item.disabled
-                    && popup.highlighted != Some(idx)
-                {
-                    popup.highlighted = Some(idx);
-                    self.bump_paint_epoch();
-                    self.needs_repaint = true;
-                }
-                return (CursorIcon::Pointer, None);
+                popup.highlighted = Some(idx);
+                self.bump_paint_epoch();
+                self.needs_repaint = true;
             }
+            return (CursorIcon::Pointer, None);
         }
         if let Some(id) = self.frames.pressed
             && self.frames.child_is_capturing(id)
@@ -6287,28 +6372,16 @@ impl Tab {
             if button == MouseButton::Left {
                 let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
                 let mut inside_popup = false;
-                if let (Some(popup), Some(layout), Some(js)) =
-                    (&self.select_popup, &self.layout, &mut self.js)
+                if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                    && geom.popup_rect.contains(sx, sy)
+                    && let Some(popup) = &self.select_popup
                 {
-                    let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-                    if let Some(geom) = select_popup_geometry(
-                        layout,
-                        &mut js.fonts,
-                        popup,
-                        vp_rect,
-                        self.scroll_x,
-                        self.scroll_y,
-                        self.zoom,
-                        Some(&offsets),
-                    ) && geom.popup_rect.contains(sx, sy)
-                    {
-                        inside_popup = true;
-                        let opt = select_popup_hit_item(&geom, popup, sx, sy)
-                            .and_then(|idx| popup.items.get(idx))
-                            .filter(|it| !it.disabled)
-                            .and_then(|it| it.option_node);
-                        popup_hit = Some((popup.select_node, opt));
-                    }
+                    inside_popup = true;
+                    let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                        .and_then(|idx| popup.items.get(idx))
+                        .filter(|it| !it.disabled)
+                        .and_then(|it| it.option_node);
+                    popup_hit = Some((popup.select_node, opt));
                 }
                 if inside_popup {
                     self.popup_click_consumed = true;
@@ -6321,12 +6394,15 @@ impl Tab {
                 let prev_select = self.select_popup.take().map(|p| p.select_node);
                 self.bump_paint_epoch();
                 self.needs_repaint = true;
-                if let Some(prev_id) = prev_select
-                    && let Some(hit) = self.hit_test(vp_rect, sx, sy)
-                    && (hit.node == prev_id || hit.form_input == Some(prev_id))
-                {
-                    self.popup_click_consumed = true;
-                    return;
+                if let Some(prev_id) = prev_select {
+                    let same_control = self
+                        .hit_test(vp_rect, sx, sy)
+                        .is_some_and(|hit| hit.node == prev_id || hit.form_input == Some(prev_id))
+                        || self.mirror_hits_live_node(vp_rect, sx, sy, prev_id);
+                    if same_control {
+                        self.popup_click_consumed = true;
+                        return;
+                    }
                 }
             } else {
                 self.select_popup = None;
@@ -6365,7 +6441,9 @@ impl Tab {
                     js.focus_changed = false;
                     self.interaction.focused = js.focused_node_in_main_doc();
                 }
-                self.mirror_mouse_down(id, vp, button, x, y, mods, fonts);
+                if self.mirror_mouse_down(id, vp, button, x, y, mods, fonts) {
+                    self.popup_open_origin = Some((sx, sy));
+                }
                 self.needs_repaint = true;
                 return;
             }
@@ -6740,28 +6818,16 @@ impl Tab {
         {
             let mut popup_hit: Option<(NodeId, Option<NodeId>)> = None;
             let mut inside_popup = false;
-            if let (Some(popup), Some(layout), Some(js)) =
-                (&self.select_popup, &self.layout, &mut self.js)
+            if let Some(geom) = self.active_select_popup_geometry(vp_rect)
+                && geom.popup_rect.contains(sx, sy)
+                && let Some(popup) = &self.select_popup
             {
-                let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-                if let Some(geom) = select_popup_geometry(
-                    layout,
-                    &mut js.fonts,
-                    popup,
-                    vp_rect,
-                    self.scroll_x,
-                    self.scroll_y,
-                    self.zoom,
-                    Some(&offsets),
-                ) && geom.popup_rect.contains(sx, sy)
-                {
-                    inside_popup = true;
-                    let opt = select_popup_hit_item(&geom, popup, sx, sy)
-                        .and_then(|idx| popup.items.get(idx))
-                        .filter(|it| !it.disabled)
-                        .and_then(|it| it.option_node);
-                    popup_hit = Some((popup.select_node, opt));
-                }
+                inside_popup = true;
+                let opt = select_popup_hit_item(&geom, popup, sx, sy)
+                    .and_then(|idx| popup.items.get(idx))
+                    .filter(|it| !it.disabled)
+                    .and_then(|it| it.option_node);
+                popup_hit = Some((popup.select_node, opt));
             }
             if inside_popup {
                 self.mouse_buttons_mask &= !1;

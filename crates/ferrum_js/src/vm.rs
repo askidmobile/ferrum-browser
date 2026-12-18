@@ -841,6 +841,16 @@ impl JsRuntime {
         crate::realms::clone_in_heap_frame_doc(self, frame)
     }
 
+    /// Returns the active owning realm (`0` for the main document, or a child
+    /// `RealmId`) if `id` is connected to that realm's document tree.
+    pub fn active_realm_for_connected_node(&self, id: NodeId) -> Option<u16> {
+        if crate::web_apis::is_connected_to_main_doc(&self.doc, id) {
+            Some(0)
+        } else {
+            self.realms.connected_realm_for_node(&self.doc, id)
+        }
+    }
+
     /// Returns the document root `NodeId` of an active realm (or `self.doc.root()` for realm 0).
     pub fn realm_doc_root(&self, realm: u16) -> Option<NodeId> {
         if realm == 0 {
@@ -3885,10 +3895,15 @@ impl JsRuntime {
                         }
                         return self.get_prop(target, key);
                     }
-                    if matches!(o.kind, ObjectKind::DomNode(_)) && o.props.is_empty() {
+                    if matches!(o.kind, ObjectKind::DomNode(_))
+                        && o.props.is_empty()
+                        && let Some(proto_id) = o.proto
+                        && let Ok(proto_u32) = u32::try_from(proto_id.0)
+                    {
                         if let Some((rid, tag, obj_index)) = ic.load_dom()
                             && rid == self.runtime_id
                             && ic.load_version() == self.dom_version
+                            && ic.load_dom_proto() == proto_u32
                             && let Some(obj) = self.heap.get(obj_index as usize)
                         {
                             if tag == 0xFE
@@ -3906,8 +3921,9 @@ impl JsRuntime {
                         if let Some(slot) = self.dom_descriptor(oid, key) {
                             if let Some(getter) = slot.getter() {
                                 if let Ok(index) = u32::try_from(getter.0) {
-                                    ic.store_dom(self.runtime_id, 0xFE, index);
+                                    ic.store_dom_proto(proto_u32);
                                     ic.store_version(self.dom_version);
+                                    ic.store_dom(self.runtime_id, 0xFE, index);
                                 }
                                 return self.call_getter(getter, target.clone());
                             }
@@ -3917,8 +3933,9 @@ impl JsRuntime {
                                 && matches!(self.heap[value.0].kind, ObjectKind::Function(_))
                                 && let Ok(index) = u32::try_from(value.0)
                             {
-                                ic.store_dom(self.runtime_id, 0xFD, index);
+                                ic.store_dom_proto(proto_u32);
                                 ic.store_version(self.dom_version);
+                                ic.store_dom(self.runtime_id, 0xFD, index);
                                 return Ok(slot.value.clone());
                             }
                         }

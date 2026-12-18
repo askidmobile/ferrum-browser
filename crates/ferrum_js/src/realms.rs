@@ -1668,15 +1668,12 @@ pub(crate) fn detach_subtree(rt: &mut JsRuntime, root: NodeId) {
     {
         return;
     }
-    let mut frames = Vec::new();
-    if rt.doc.as_element(root).is_some_and(|e| e.tag_name == "iframe") {
-        frames.push(root);
-    }
-    for id in rt.doc.descendant_ids(root) {
-        if rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe") {
-            frames.push(id);
-        }
-    }
+    let frames: Vec<NodeId> = rt
+        .doc
+        .including_shadow(root)
+        .into_iter()
+        .filter(|&id| rt.doc.as_element(id).is_some_and(|e| e.tag_name == "iframe"))
+        .collect();
     for frame in frames {
         rt.frames.nav_overrides.remove(&frame);
         detach_frame_realm(rt, frame);

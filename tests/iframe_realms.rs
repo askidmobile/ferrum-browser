@@ -3624,9 +3624,12 @@ fn child_range_and_select_controls_preserve_native_keyboard_actions() {
         "focused child range input must support native arrow/Home/End stepping and input/change events"
     );
 
-    // 2. Focus child <select> and navigate options with ArrowDown, End, Home.
+    // 2. Focus child <select>, dismiss its native popup with Escape, and navigate options with ArrowDown, End, Home.
     let (sx, sy) = page.frame_point("f", 90.0, 54.0);
     page.click_at(sx, sy);
+    assert!(page.app.cur_tab().select_popup.is_some());
+    page.press_key(Key::Escape, "Escape", 27);
+    assert!(page.app.cur_tab().select_popup.is_none());
     page.press_key(Key::Down, "ArrowDown", 40);
     page.press_key(Key::End, "End", 35);
     page.press_key(Key::Home, "Home", 36);
@@ -5889,5 +5892,300 @@ fn child_custom_element_clone_node_upgrades_with_child_registry() {
         ),
         "true|true|true|true|true",
         "cloneNode on child custom elements and their ancestors must synchronously upgrade clones using the child realm's CustomElementRegistry"
+    );
+}
+
+#[test]
+fn child_keyboard_scrolling_scrolls_viewport_from_focused_button_and_honors_prevent_default() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0;height:2000px">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <body style="margin:0;height:1200px">
+                  <button id="btn" style="width:120px;height:32px">Focus</button>
+                  <script>
+                    window.__scrolls = 0;
+                    window.__blockKeys = false;
+                    window.addEventListener('scroll', () => { window.__scrolls++; });
+                    window.addEventListener('keydown', (e) => {
+                      if (window.__blockKeys) e.preventDefault();
+                    });
+                  <\/script>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let (bx, by) = page.frame_point("f", 30.0, 16.0);
+    page.click_at(bx, by);
+
+    page.press_key(Key::PageDown, "PageDown", 34);
+    page.tick();
+    let after_pgdn: f64 = page
+        .eval("document.getElementById('f').contentWindow.scrollY")
+        .parse()
+        .unwrap();
+    assert!(
+        after_pgdn > 50.0,
+        "PageDown on a focused button inside an in-heap iframe must scroll the child viewport, got {after_pgdn}"
+    );
+    assert_eq!(page.eval("window.scrollY"), "0");
+
+    page.press_key(Key::End, "End", 35);
+    page.tick();
+    let after_end: f64 = page
+        .eval("document.getElementById('f').contentWindow.scrollY")
+        .parse()
+        .unwrap();
+    assert!(
+        after_end > after_pgdn + 200.0,
+        "End must scroll child viewport to the bottom, got {after_end}"
+    );
+
+    page.press_key(Key::Home, "Home", 36);
+    page.tick();
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.scrollY"),
+        "0",
+        "Home must scroll child viewport back to the top"
+    );
+
+    page.press_key(Key::Down, "ArrowDown", 40);
+    page.tick();
+    let after_down: f64 = page
+        .eval("document.getElementById('f').contentWindow.scrollY")
+        .parse()
+        .unwrap();
+    assert!(
+        after_down > 0.0,
+        "ArrowDown on a focused button inside an in-heap iframe must scroll the child viewport, got {after_down}"
+    );
+
+    // preventDefault() on keydown must suppress native keyboard scrolling.
+    page.eval("document.getElementById('f').contentWindow.__blockKeys = true");
+    page.press_key(Key::PageDown, "PageDown", 34);
+    page.tick();
+    let after_blocked: f64 = page
+        .eval("document.getElementById('f').contentWindow.scrollY")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        after_blocked, after_down,
+        "canceled keydown must not scroll the child viewport"
+    );
+    assert_eq!(
+        page.eval("document.getElementById('f').contentWindow.__scrolls > 0"),
+        "true"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_select_click_opens_native_popup_and_commits_option_in_child_realm() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:140px;border:0"></iframe>
+            <script>
+              document.getElementById('f').srcdoc = `<!doctype html>
+                <body style="margin:10px">
+                  <select id="sel" style="width:140px;height:28px">
+                    <option value="a">Alpha</option>
+                    <option value="b">Beta</option>
+                    <option value="c">Gamma</option>
+                  </select>
+                  <script>
+                    window.__events = [];
+                    const sel = document.getElementById('sel');
+                    for (const ty of ['input', 'change']) {
+                      sel.addEventListener(ty, (e) => {
+                        window.__events.push(ty + ':' + sel.value + ':' + (e instanceof window.Event));
+                      });
+                    }
+                  <\/script>
+                </body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    let (sx, sy) = page.frame_point("f", 50.0, 22.0);
+
+    // 1. Clicking the <select> inside the child iframe must open the native select popup.
+    page.click_at(sx, sy);
+    assert!(
+        page.app.cur_tab().select_popup.is_some(),
+        "clicking an enabled <select> inside an in-heap iframe must open its native select popup"
+    );
+
+    // 2. Clicking the second option ("Beta") in the open popup commits the choice in the child realm.
+    let (opt_x, opt_y) = {
+        let vp = page.app.chrome_layout.webpage_viewport;
+        let (fx, fy) = page.frame_point("f", 50.0, 42.0);
+        // Popup opens immediately below the <select> (anchor bottom ~ y=38+2px, pad=4, row ~28px):
+        // row 0 ("Alpha") is ~44..72, row 1 ("Beta") center is ~86px below iframe top.
+        let _ = vp;
+        (fx, fy + 44.0)
+    };
+    page.click_at(opt_x, opt_y);
+    assert!(
+        page.app.cur_tab().select_popup.is_none(),
+        "choosing an option from the native select popup must close the popup"
+    );
+    assert_eq!(
+        page.eval(
+            "(() => { const w = document.getElementById('f').contentWindow; return [w.document.getElementById('sel').value, w.__events.join(',')].join('|'); })()"
+        ),
+        "b|input:b:true,change:b:true",
+        "clicking an option in the child select popup must update value and dispatch input/change in the child realm"
+    );
+
+    // 3. Pressing Space opens the popup again, Down+Enter selects "Gamma".
+    page.press_key(Key::Space, "Space", 32);
+    page.tick();
+    assert!(
+        page.app.cur_tab().select_popup.is_some(),
+        "Space on a focused child <select> must open the native select popup"
+    );
+    page.press_key(Key::Down, "ArrowDown", 40);
+    page.press_key(Key::Enter, "Enter", 13);
+    page.tick();
+    assert!(page.app.cur_tab().select_popup.is_none());
+    assert_eq!(
+        page.eval("document.getElementById('f').contentDocument.getElementById('sel').value"),
+        "c",
+        "keyboard navigation inside an open child select popup must commit the highlighted option"
+    );
+
+    // 4. Clicking the open <select> a second time toggles the popup closed cleanly.
+    page.click_at(sx, sy);
+    assert!(page.app.cur_tab().select_popup.is_some());
+    page.click_at(sx, sy);
+    assert!(
+        page.app.cur_tab().select_popup.is_none(),
+        "clicking the anchor <select> while its popup is open must toggle it closed"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn dom_inline_cache_keys_by_receiver_prototype_across_realms() {
+    let mut rt = runtime("<!doctype html><body><div id='p'></div><iframe id='f'></iframe></body>");
+    let res = eval(
+        &mut rt,
+        r#"
+        (() => {
+            const p = document.getElementById('p');
+            const f = document.getElementById('f');
+            const cw = f.contentWindow;
+            const c = f.contentDocument.createElement('div');
+            c.id = 'c';
+
+            function getClone(n) { return n.cloneNode; }
+            function callClone(n) { return n.cloneNode(false); }
+            function getId(n) { return n.id; }
+
+            const pFn1 = getClone(p);
+            const cFn1 = getClone(c);
+            const distinct = pFn1 === Node.prototype.cloneNode
+                && cFn1 === cw.Node.prototype.cloneNode
+                && pFn1 !== cFn1;
+
+            // Warm IC on parent element first, then verify child Element.prototype method override is respected.
+            const parentClone = callClone(p);
+            cw.Element.prototype.cloneNode = function() { return 'child-override'; };
+            const childOverride = callClone(c);
+
+            // Warm getter IC on parent element, then verify child Element.prototype getter override is respected.
+            const pId = getId(p);
+            const cIdBefore = getId(c);
+            Object.defineProperty(cw.Element.prototype, 'id', {
+                get() { return 'child-getter-override'; },
+                configurable: true,
+            });
+            const pIdAfter = getId(p);
+            const cIdAfter = getId(c);
+
+            return [
+                distinct,
+                parentClone instanceof Node,
+                childOverride,
+                pId,
+                cIdBefore,
+                pIdAfter,
+                cIdAfter,
+            ].join('|');
+        })()
+        "#,
+    );
+    assert_eq!(
+        res,
+        "true|true|child-override|p|c|p|child-getter-override",
+        "DOM inline caches must key by receiver prototype and honor child realm prototype methods and overrides"
+    );
+}
+
+#[test]
+fn removing_shadow_host_synchronously_tears_down_shadow_hosted_iframe_realm() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    rt.eval_script(
+        r#"
+        window.__oldTicks = 0;
+        const host = document.createElement('div');
+        const sr = host.attachShadow({ mode: 'open' });
+        const sf = document.createElement('iframe');
+        sr.appendChild(sf);
+        document.body.appendChild(host);
+
+        const oldWin = sf.contentWindow;
+        const oldDoc = sf.contentDocument;
+        oldWin.marker = 42;
+        oldWin.setInterval(() => { window.__oldTicks++; }, 0);
+
+        // Remove and immediately reinsert the shadow host in the same JS task.
+        host.remove();
+        window.__duringDetach = [
+            oldWin.closed,
+            oldDoc.defaultView === null,
+            sf.contentWindow === null,
+            sf.contentDocument === null,
+        ].join(',');
+
+        document.body.appendChild(host);
+        const newWin = sf.contentWindow;
+        window.__afterReattach = [
+            oldWin.closed,
+            newWin !== null,
+            newWin !== oldWin,
+            newWin.closed === false,
+            newWin.marker === undefined,
+        ].join(',');
+        "#,
+    )
+    .unwrap();
+    tick_rt(&mut rt, 8);
+    assert_eq!(
+        eval(&mut rt, "window.__duringDetach"),
+        "true,true,true,true",
+        "removing a shadow host must synchronously tear down shadow-hosted iframe realms"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__afterReattach"),
+        "true,true,true,true,true",
+        "reinserting a shadow host in the same JS task must create a fresh blank realm instead of retaining the old one"
+    );
+    assert_eq!(
+        eval(&mut rt, "window.__oldTicks"),
+        "0",
+        "timers belonging to the discarded shadow-hosted iframe realm must be canceled"
     );
 }
