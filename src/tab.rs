@@ -249,6 +249,7 @@ pub struct Tab {
     preferences_request: u64,
     pub(crate) preferences_pending: bool,
     pointer: pointer::Pointer,
+    press_target: Option<NodeId>,
     active_range: Option<ActiveRangeDrag>,
     pub select_popup: Option<SelectPopup>,
     popup_click_consumed: bool,
@@ -389,6 +390,7 @@ impl Tab {
             preferences_request: 0,
             preferences_pending: false,
             pointer: pointer::Pointer::default(),
+            press_target: None,
             active_range: None,
             select_popup: None,
             popup_click_consumed: false,
@@ -691,6 +693,7 @@ impl Tab {
             self.child(id).cancel_pointer_drag();
         }
         self.selecting_text = false;
+        self.press_target = None;
         self.active_range = None;
         self.popup_click_consumed = false;
         self.mouse_buttons_mask = 0;
@@ -704,6 +707,8 @@ impl Tab {
                 ..Default::default()
             };
             let captured = js.process_pending_pointer_capture(1, &init);
+            // Pointer is no longer in the active-buttons state during cancel/capture-loss callbacks.
+            js.set_pointer_active(1, true, false);
             if let Some(cap) = captured {
                 dispatch_dom_event(js, Some(cap), init.clone());
                 js.implicit_release_pointer_capture(1, &init);
@@ -5212,7 +5217,9 @@ impl Tab {
                 self.sel_anchor_page = Some(page_pt);
             }
 
-            self.set_active_node(hit.as_ref().map(|h| h.node));
+            let down_node = hit.as_ref().map(|h| h.node);
+            self.press_target = down_node;
+            self.set_active_node(down_node);
         }
 
         let mut start_range_node: Option<(NodeId, String)> = None;
@@ -5374,6 +5381,7 @@ impl Tab {
                 MouseButton::Middle => 4,
             };
             self.mouse_buttons_mask &= !bit;
+            self.press_target = None;
             self.set_active_node(None);
             self.selecting_text = false;
             return TabAction::None;
@@ -5431,7 +5439,11 @@ impl Tab {
         let release = self.mouse_buttons_mask == 0;
         let suppress_mouse = self.pointer.suppress_mouse;
         if release { self.pointer.suppress_mouse = false; }
-        let active = self.interaction.active;
+        let press_target = if button == MouseButton::Left {
+            self.press_target.take()
+        } else {
+            self.press_target
+        };
         let mut finished_range = None;
         if button == MouseButton::Left {
             self.set_active_node(None);
@@ -5487,6 +5499,11 @@ impl Tab {
                 (base_ox, base_oy)
             };
 
+            if release {
+                // Clear active-buttons state before dispatching pointerup/mouseup/lostpointercapture
+                // so handlers cannot re-establish pointer capture after release.
+                js.set_pointer_active(1, true, false);
+            }
             let _ = dispatch_dom_event(
                 js,
                 target,
@@ -5562,7 +5579,7 @@ impl Tab {
                     js.doc.as_element(cap).map(|_| cap)
                 } else {
                     let up_node = hit.as_ref().map(|h| h.node);
-                    match (active, up_node) {
+                    match (press_target, up_node) {
                         (Some(down), Some(up)) => {
                             Self::lowest_common_inclusive_ancestor(&js.doc, down, up)
                         }

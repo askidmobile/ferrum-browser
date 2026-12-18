@@ -275,6 +275,14 @@ impl Scene {
     }
 
     fn hit_clip_path(&self, clip_id: usize, base: &SvgStyle, px: f32, py: f32, b: &mut Budget) -> bool {
+        let clip_el = &self.nodes[clip_id];
+        if is_display_none(clip_el) {
+            return false;
+        }
+        let clip_state = apply_style_attrs(base, &clip_el.attrs, &clip_el.css);
+        if clip_state.transform.m.iter().any(|x| !x.is_finite()) {
+            return false;
+        }
         for child in self.children(clip_id) {
             if b.commands == 0 {
                 break;
@@ -283,7 +291,7 @@ impl Scene {
             if is_display_none(ce) {
                 continue;
             }
-            let st = apply_style_attrs(base, &ce.attrs, &ce.css);
+            let st = apply_style_attrs(&clip_state, &ce.attrs, &ce.css);
             if matches!(
                 ce.name.as_str(),
                 "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path"
@@ -591,6 +599,33 @@ mod tests {
         assert_eq!(
             svg.hit_test(root, 100.0, 100.0, 75.0, 75.0),
             doc.get_element_by_id("css-on")
+        );
+    }
+
+    #[test]
+    fn hit_tests_clip_path_own_transform() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 100 100">
+                <defs>
+                    <clipPath id="shifted" transform="translate(50 0)">
+                        <rect x="0" y="0" width="50" height="100"/>
+                    </clipPath>
+                </defs>
+                <rect id="target" x="0" y="0" width="100" height="100" fill="#2563eb" clip-path="url(#shifted)"/>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = HashMap::new();
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        // Left half (25, 50) is clipped away after clipPath translate(50, 0).
+        assert_eq!(svg.hit_test(root, 100.0, 100.0, 25.0, 50.0), None);
+        // Right half (75, 50) is inside the translated clipPath and hits #target.
+        assert_eq!(
+            svg.hit_test(root, 100.0, 100.0, 75.0, 50.0),
+            doc.get_element_by_id("target")
         );
     }
 }

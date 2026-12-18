@@ -33,7 +33,7 @@ fn decimal_places(raw: Option<&str>) -> u32 {
         Some(dot) => mantissa[dot + 1..].trim_end_matches('0').len() as i32,
         None => 0,
     };
-    (frac - exp).clamp(0, 10) as u32
+    frac.saturating_sub(exp).clamp(0, 400) as u32
 }
 
 impl RangeSpec {
@@ -95,10 +95,10 @@ impl RangeSpec {
                             clamped
                         }
                     };
-                    if self.step_decimals <= 10 && v.abs() < 1e14 {
+                    if self.step_decimals <= 10 && step >= 1e-10 && v.abs() < 1e14 {
                         let factor = 10f64.powi(self.step_decimals as i32);
                         let rounded = (v * factor).round() / factor;
-                        if (rounded - v).abs() <= 1e-9 * step.max(1.0) {
+                        if (rounded - v).abs() <= 1e-9 * step {
                             v = rounded.clamp(self.min, self.max);
                         }
                     }
@@ -117,7 +117,11 @@ impl RangeSpec {
 
     pub fn format(&self, value: f64) -> String {
         let v = self.sanitize(value);
-        if self.step.is_some() && self.step_decimals <= 10 && v.abs() < 1e14 {
+        if let Some(step) = self.step
+            && self.step_decimals <= 10
+            && step >= 1e-10
+            && v.abs() < 1e14
+        {
             let prec = self.step_decimals as usize;
             let mut s = format!("{v:.prec$}");
             if prec > 0 && s.contains('.') {
@@ -240,8 +244,13 @@ impl ElementData {
         } else {
             Some(parse_finite_f64(step_attr).filter(|&s| s > 0.0).unwrap_or(1.0))
         };
-        let base_attr = if parsed_min.is_some() { min_attr } else { value_attr };
-        let step_decimals = decimal_places(base_attr).max(decimal_places(step_attr));
+        let valid_step_attr = step_attr.filter(|&s| parse_finite_f64(Some(s)).is_some_and(|v| v > 0.0));
+        let base_attr = if parsed_min.is_some() {
+            min_attr
+        } else {
+            value_attr.filter(|&s| parse_finite_f64(Some(s)).is_some())
+        };
+        let step_decimals = decimal_places(base_attr).max(decimal_places(valid_step_attr));
         RangeSpec {
             min,
             max,
@@ -473,5 +482,20 @@ mod tests {
         assert_eq!(half.range_value_string(), "1.5");
         assert_eq!(hspec.format(hspec.value_from_fraction(0.0)), "1.5");
         assert_eq!(hspec.format(hspec.value_from_fraction(1.0)), "3.5");
+    }
+
+    #[test]
+    fn range_spec_preserves_high_precision_sub_1e_minus_10_steps() {
+        let doc = parse_html(
+            r#"<input id="tiny" type="range" min="0" max="4e-12" step="1e-12" value="3e-12">"#,
+        );
+        let tiny = doc.as_element(doc.get_element_by_id("tiny").unwrap()).unwrap();
+        let spec = tiny.range_spec();
+        assert!(spec.step_decimals > 10);
+        assert!((tiny.range_value() - 3e-12).abs() <= 1e-24);
+        assert_eq!(tiny.range_value_string().parse::<f64>().unwrap(), 3e-12);
+        let stepped = spec.step_by(tiny.range_value(), spec.step_delta());
+        assert!((stepped - 4e-12).abs() <= 1e-24);
+        assert_eq!(spec.format(stepped).parse::<f64>().unwrap(), 4e-12);
     }
 }

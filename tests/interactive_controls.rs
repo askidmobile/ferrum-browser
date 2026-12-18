@@ -388,7 +388,9 @@ fn active_pseudo_class_propagates_to_ancestors_repaints_and_click_uses_lca() {
     p.mouse_up(s2_x, s2_y);
     assert_eq!(p.eval("clicks.join(',')"), "btn,btn");
 
-    // Mouse leave while active must clear :active and trigger repaint.
+    // Mouse leave while active must clear :active and trigger repaint,
+    // while returning and releasing over the button still dispatches click.
+    p.eval("clicks.length = 0");
     p.mouse_down(s1_x, s1_y);
     p.app.render_and_present(&mut p.window);
     assert_eq!(p.pixel_rgb(sample_x, sample_y), (255, 0, 0));
@@ -399,6 +401,10 @@ fn active_pseudo_class_propagates_to_ancestors_repaints_and_click_uses_lca() {
         "rgb(200, 200, 200)"
     );
     assert_eq!(p.pixel_rgb(sample_x, sample_y), (200, 200, 200));
+    // Return over #btn while holding mouse button and release -> click still fires on #btn!
+    p.mouse_move(sample_x, sample_y);
+    p.mouse_up(sample_x, sample_y);
+    assert_eq!(p.eval("clicks.join(',')"), "btn");
 }
 
 #[test]
@@ -770,4 +776,32 @@ fn select_popup_short_viewport_scrolls_keyboard_and_refreshes_stale_dom() {
     assert!(p.app.cur_tab().select_popup.is_some());
     p.eval("document.getElementById('sel').disabled = true");
     assert!(p.app.cur_tab().select_popup.is_none());
+}
+
+#[test]
+fn pointer_capture_cannot_be_reacquired_inside_lostpointercapture_on_release() {
+    let mut p = Page::new(
+        r#"<!doctype html><body style="margin:0">
+        <div id="a" style="position:absolute;left:20px;top:20px;width:80px;height:80px;background:#3b82f6"></div>
+        <div id="b" style="position:absolute;left:140px;top:20px;width:80px;height:80px;background:#ef4444"></div>
+        <script>
+            window.log = [];
+            const a = document.getElementById('a');
+            const b = document.getElementById('b');
+            a.addEventListener('pointerdown', e => a.setPointerCapture(e.pointerId));
+            a.addEventListener('lostpointercapture', e => {
+                a.setPointerCapture(e.pointerId);
+                log.push('lost:has=' + a.hasPointerCapture(e.pointerId));
+            });
+            a.addEventListener('pointermove', () => log.push('amv'));
+            b.addEventListener('pointermove', () => log.push('bmv'));
+        </script></body>"#,
+    );
+    let vp = p.vp();
+    p.mouse_down(vp.x + 50.0, vp.y + 50.0);
+    p.mouse_up(vp.x + 50.0, vp.y + 50.0);
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+    // Subsequent buttonless hover over #b must hit #b, never #a.
+    p.mouse_move(vp.x + 170.0, vp.y + 50.0);
+    assert_eq!(p.eval("log.join('|')"), "lost:has=false|bmv");
 }
