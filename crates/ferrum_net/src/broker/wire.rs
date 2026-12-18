@@ -45,7 +45,7 @@ wire_enum!(ReferrerPolicy {
 wire_enum!(CacheMode {0=>Default,1=>NoStore,2=>Reload,3=>NoCache,4=>ForceCache,5=>OnlyIfCached});
 wire_enum!(RedirectMode {0=>Follow,1=>Error,2=>Manual});
 wire_enum!(Credentials {0=>Omit,1=>SameOrigin,2=>Include});
-wire_enum!(ResourceKind {0=>Script,1=>Style,2=>Image,3=>Media,4=>Worker});
+wire_enum!(ResourceKind {0=>Script,1=>Style,2=>Image,3=>Media,4=>Worker,5=>Font,6=>Fetch});
 wire_enum!(HttpVersion {0=>Http10,1=>Http11,2=>Http2,3=>Http3});
 wire_fields!(EmbedPolicy {
     ancestors,

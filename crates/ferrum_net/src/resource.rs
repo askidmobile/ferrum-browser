@@ -14,6 +14,8 @@ pub enum ResourceKind {
     Style,
     Image,
     Media,
+    Font,
+    Fetch,
 }
 
 #[derive(Debug, Clone)]
@@ -35,7 +37,7 @@ impl ResourcePolicy {
         }
     }
 
-    pub(crate) fn check(&self, req: &HttpRequest) -> Result<(), String> {
+    pub fn check(&self, req: &HttpRequest) -> Result<(), String> {
         let Some(origin) = req.initiator_url.as_ref() else {
             return Err("Missing resource initiator".into());
         };
@@ -79,6 +81,8 @@ impl ResourcePolicy {
             ResourceKind::Style => csp.allows_stylesheet(origin, target, self.nonce.as_deref()),
             ResourceKind::Image => csp.allows_url("img-src", origin, target),
             ResourceKind::Media => csp.allows_url("media-src", origin, target),
+            ResourceKind::Font => csp.allows_url("font-src", origin, target),
+            ResourceKind::Fetch => csp.allows_url("connect-src", origin, target),
         };
         if allowed {
             Ok(())
