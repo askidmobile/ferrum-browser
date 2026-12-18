@@ -4728,6 +4728,11 @@ pub fn set_dom_node_prop(
         }
         "valueAsNumber" if rt.doc.as_element(nid).is_some_and(|e| e.tag_name == "input") => {
             let n = val.to_number();
+            if n.is_infinite() {
+                return Err(rt.throw_str(
+                    "TypeError: Failed to set the 'valueAsNumber' property on 'HTMLInputElement': The provided double value is non-finite.",
+                ));
+            }
             if let Some(el) = rt.doc.as_element_mut(nid) {
                 if el.is_range_control() {
                     let spec = el.range_spec();

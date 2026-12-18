@@ -15,7 +15,8 @@ pub use stacking::ClientBox;
 mod find;
 mod flex;
 pub use controls::{
-    measure_text_control, paint_select_popup, range_fraction_at_point, select_popup_geometry,
+    measure_text_control, paint_select_popup, range_fraction_at_point, range_hit_at_point,
+    select_popup_geometry,
     select_popup_hit_item, text_control_offset, SelectPopup, SelectPopupEntry, SelectPopupGeometry,
 };
 pub mod layout;

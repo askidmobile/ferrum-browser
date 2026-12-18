@@ -250,6 +250,7 @@ impl Scene {
             state,
             1.0,
             preserve,
+            true,
             &mut prev_space,
             &mut spans,
             b,
@@ -482,6 +483,7 @@ impl Scene {
         parent: &SvgStyle,
         parent_opacity: f32,
         preserve: bool,
+        filter_invisible: bool,
         prev_space: &mut bool,
         out: &mut Vec<TextSpan>,
         b: &mut Budget,
@@ -512,13 +514,17 @@ impl Scene {
                 }
             } else if child.name == "tspan" {
                 b.commands -= 1;
-                if child.css.hidden {
+                if filter_invisible {
+                    if child.css.hidden {
+                        continue;
+                    }
+                } else if hit::is_display_none(child) {
                     continue;
                 }
                 let mut child_style = apply_style_attrs(parent, &child.attrs, &child.css);
                 let op = (parent_opacity * child_style.opacity).clamp(0.0, 1.0);
                 child_style.opacity = 1.0;
-                if op <= 0.0 {
+                if filter_invisible && op <= 0.0 {
                     continue;
                 }
                 let child_preserve = match child.attr("xml:space") {
@@ -536,6 +542,7 @@ impl Scene {
                     &child_style,
                     op,
                     child_preserve,
+                    filter_invisible,
                     prev_space,
                     out,
                     b,
@@ -577,6 +584,7 @@ impl Scene {
             state,
             1.0,
             preserve,
+            clip_mode,
             &mut prev_space,
             &mut spans,
             b,

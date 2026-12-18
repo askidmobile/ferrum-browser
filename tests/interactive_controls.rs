@@ -1296,3 +1296,162 @@ fn outer_pointer_capture_keeps_chorded_press_over_iframe_and_releases_cleanly() 
     );
     assert!(!p.app.cur_tab().is_capturing_pointer());
 }
+
+#[test]
+fn range_thumb_grab_preserves_offset_value_as_number_rejects_infinity_and_tab_switch_cancels_drag() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><body style="margin:0">
+        <input id="sl" type="range" min="0" max="100" step="1" value="50"
+               style="position:absolute;left:40px;top:40px;width:200px;height:24px">
+        <input id="num" type="range" min="0" max="100" value="20">
+        <script>
+        window.__events = [];
+        const sl = document.getElementById('sl');
+        sl.addEventListener('input', () => window.__events.push('in:' + sl.value));
+        sl.addEventListener('change', () => window.__events.push('ch:' + sl.value));
+        </script>
+        </body>"##,
+        500,
+        300,
+    );
+    // 1. valueAsNumber = Infinity / -Infinity must throw TypeError without changing value, while NaN resets to 50.
+    assert_eq!(
+        p.eval(
+            r#"(() => {
+                const n = document.getElementById('num');
+                const out = [];
+                for (const bad of [Infinity, -Infinity]) {
+                    try { n.valueAsNumber = bad; out.push('no-throw'); }
+                    catch (e) { out.push(e.name + ':' + n.value); }
+                }
+                n.valueAsNumber = NaN;
+                out.push('nan:' + n.value);
+                return out.join('|');
+            })()"#
+        ),
+        "TypeError:20|TypeError:20|nan:50"
+    );
+
+    // 2. Pressing inside the thumb 5px right of center at value=50 must NOT jump value before moving.
+    let vp = p.vp();
+    let rect = p.elem_rect("sl");
+    let mid_x = vp.x + rect.x + rect.width * 0.5;
+    let mid_y = vp.y + rect.y + rect.height * 0.5;
+    p.mouse_down(mid_x + 5.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+    assert_eq!(p.eval("window.__events.join(',')"), "");
+    // Releasing without movement keeps 50 and fires neither input nor change.
+    p.mouse_up(mid_x + 5.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+    assert_eq!(p.eval("window.__events.join(',')"), "");
+
+    // Grab off-center (+5px), drag right by 18.4px (~10% of 184px travel -> value ~60), then past right edge (100).
+    p.mouse_down(mid_x + 5.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+    p.mouse_move(mid_x + 5.0 + 18.4, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "60");
+    p.mouse_move(vp.x + rect.x + rect.width + 60.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "100");
+    p.mouse_up(vp.x + rect.x + rect.width + 60.0, mid_y);
+    assert_eq!(p.eval("window.__events.join(',')"), "in:60,in:100,ch:100");
+
+    // 3. Switching tabs with Ctrl+Tab while dragging cancels the outgoing tab's drag cleanly.
+    p.eval("document.getElementById('sl').value = '50'; window.__events.length = 0");
+    p.app.render_and_present(&mut p.window);
+    p.app.open_new_tab(
+        ferrum_net::Url::parse("data:text/html,<p>tab2</p>").unwrap(),
+        false,
+    );
+    p.mouse_down(mid_x, mid_y);
+    assert!(p.app.cur_tab().is_capturing_pointer());
+    // Ctrl+Tab to tab 2, release button there, then Ctrl+Tab back to tab 1.
+    let ctrl = Modifiers { ctrl: true, ..Default::default() };
+    p.app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Tab,
+            code: "Tab".into(),
+            key_code: 9,
+            modifiers: ctrl,
+            repeat: false,
+        },
+        &mut p.window,
+    );
+    p.mouse_up(vp.x + 10.0, vp.y + 10.0);
+    p.app.handle_event(
+        WindowEvent::KeyDown {
+            key: Key::Tab,
+            code: "Tab".into(),
+            key_code: 9,
+            modifiers: ctrl,
+            repeat: false,
+        },
+        &mut p.window,
+    );
+    assert!(!p.app.cur_tab().is_capturing_pointer());
+    // Buttonless mouse movement over the right edge of the slider must NOT alter value.
+    p.mouse_move(vp.x + rect.x + rect.width + 40.0, mid_y);
+    assert_eq!(p.eval("document.getElementById('sl').value"), "50");
+}
+
+#[test]
+fn middle_button_capture_release_refreshes_hover_and_pointer_boundaries() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><style>
+        body { margin: 0; }
+        #cap { position:absolute; left:10px; top:10px; width:80px; height:40px; background:rgb(200,200,200); }
+        #cap:hover { background:rgb(255,0,0); }
+        #sib { position:absolute; left:120px; top:10px; width:80px; height:40px; background:rgb(200,200,200); }
+        #sib:hover { background:rgb(0,0,255); }
+        </style><body>
+        <div id="cap">Cap</div>
+        <div id="sib">Sib</div>
+        <script>
+        window.__log = [];
+        const cap = document.getElementById('cap');
+        const sib = document.getElementById('sib');
+        cap.addEventListener('pointerdown', e => {
+            cap.setPointerCapture(e.pointerId);
+            window.__log.push('down:' + e.button);
+        });
+        cap.addEventListener('lostpointercapture', () => window.__log.push('lost'));
+        cap.addEventListener('pointerout', () => window.__log.push('cap-out'));
+        sib.addEventListener('pointerover', () => window.__log.push('sib-over'));
+        </script></body>"##,
+        400,
+        300,
+    );
+    let vp = p.vp();
+    // Middle-press on #cap (acquires pointer capture), move over #sib, release middle button.
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Middle,
+            x: vp.x + 40.0,
+            y: vp.y + 25.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.mouse_move(vp.x + 150.0, vp.y + 25.0);
+    assert_eq!(
+        p.eval("[document.getElementById('cap').matches(':hover'), document.getElementById('sib').matches(':hover')].join(',')"),
+        "true,false"
+    );
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Middle,
+            x: vp.x + 150.0,
+            y: vp.y + 25.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.app.tick(&mut p.window);
+    assert_eq!(
+        p.eval("[document.getElementById('cap').hasPointerCapture(1), document.getElementById('cap').matches(':hover'), document.getElementById('sib').matches(':hover')].join(',')"),
+        "false,false,true"
+    );
+    assert_eq!(
+        p.eval("window.__log.join('|')"),
+        "down:1|lost|cap-out|sib-over"
+    );
+}

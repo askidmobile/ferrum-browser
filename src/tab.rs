@@ -34,7 +34,7 @@ use ferrum_html::{parse_html, Document, NodeId};
 use ferrum_image::{decode_image, decode_image_resource, ImageResource, RgbaImage};
 use ferrum_js::{dispatch_dom_event, ConsoleEntry, DomEventInit, JsRuntime, LogLevel};
 use ferrum_layout::{
-    build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_fraction_at_point,
+    build_layout_tree, hit_test_webpage_styled, paint_select_popup, range_hit_at_point,
     select_popup_geometry, select_popup_hit_item, ScrollAxes, SelectPopup,
     paint_and_hit::paint_with_sprites, HitResult, LayoutContext, LayoutTree, PaintWebpageParams, Rect,
     SearchMatch,
@@ -128,6 +128,7 @@ struct ActiveRangeDrag {
     node: NodeId,
     initial_value: String,
     changed: bool,
+    grab_offset_frac: f32,
 }
 
 #[derive(Clone)]
@@ -4977,7 +4978,14 @@ impl Tab {
         self.needs_repaint = true;
     }
 
-    fn update_range_at(&mut self, node: NodeId, vp_rect: Rect, sx: f32, sy: f32) -> bool {
+    fn update_range_at(
+        &mut self,
+        node: NodeId,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        grab_offset_frac: f32,
+    ) -> bool {
         let (Some(layout), Some(js)) = (&self.layout, &mut self.js) else {
             return false;
         };
@@ -4988,7 +4996,7 @@ impl Tab {
             return false;
         }
         let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
-        let Some(frac) = range_fraction_at_point(
+        let Some((raw_frac, _)) = range_hit_at_point(
             layout,
             node,
             el,
@@ -5002,6 +5010,7 @@ impl Tab {
         ) else {
             return false;
         };
+        let frac = (raw_frac + grab_offset_frac).clamp(0.0, 1.0);
         let spec = el.range_spec();
         let old_val = el.range_value_string();
         let new_val = spec.format(spec.value_from_fraction(frac));
@@ -5157,12 +5166,12 @@ impl Tab {
             return (cursor, None);
         }
         let has_capture = self.js.as_ref().is_some_and(|js| js.has_any_pointer_capture(1));
-        let range_drag_node = (self.mouse_buttons_mask & 1 != 0)
-            .then(|| self.active_range.as_ref().map(|r| r.node))
+        let range_drag = (self.mouse_buttons_mask & 1 != 0)
+            .then(|| self.active_range.as_ref().map(|r| (r.node, r.grab_offset_frac)))
             .flatten();
         if !vp_rect.contains(sx, sy) {
-            if let Some(node) = range_drag_node {
-                if self.update_range_at(node, vp_rect, sx, sy)
+            if let Some((node, grab_offset)) = range_drag {
+                if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
                     && let Some(drag) = &mut self.active_range
                 {
                     drag.changed = true;
@@ -5173,7 +5182,7 @@ impl Tab {
                 self.point(loc, None, None, true);
                 return (CursorIcon::Default, None);
             }
-            if range_drag_node.is_some() {
+            if range_drag.is_some() {
                 return (CursorIcon::Pointer, None);
             }
             self.leave_pointer();
@@ -5183,8 +5192,8 @@ impl Tab {
         let hit = self.hit_test(vp_rect, sx, sy);
         let frame = if has_capture { None } else { self.frame_at(vp_rect, sx, sy) };
         self.point(loc, hit.as_ref(), frame.map(|f| f.0), true);
-        if let Some(node) = range_drag_node {
-            if self.update_range_at(node, vp_rect, sx, sy)
+        if let Some((node, grab_offset)) = range_drag {
+            if self.update_range_at(node, vp_rect, sx, sy, grab_offset)
                 && let Some(drag) = &mut self.active_range
             {
                 drag.changed = true;
@@ -5494,11 +5503,37 @@ impl Tab {
         }
 
         if let Some((range_id, initial_value)) = start_range_node {
-            let changed = self.update_range_at(range_id, vp_rect, sx, sy);
+            let thumb_grab = self
+                .layout
+                .as_ref()
+                .zip(self.js.as_ref())
+                .and_then(|(layout, js)| {
+                    let el = js.doc.as_element(range_id).filter(|e| e.is_range_control())?;
+                    let offsets = ScrollAxes { x: &self.elem_scroll_x, y: &self.elem_scroll_y };
+                    let (raw_frac, on_thumb) = range_hit_at_point(
+                        layout,
+                        range_id,
+                        el,
+                        vp_rect,
+                        sx,
+                        sy,
+                        self.scroll_x,
+                        self.scroll_y,
+                        self.zoom,
+                        Some(&offsets),
+                    )?;
+                    let cur_frac = el.range_spec().fraction(el.range_value());
+                    Some((cur_frac - raw_frac, on_thumb))
+                });
+            let (grab_offset_frac, changed) = match thumb_grab {
+                Some((offset, true)) => (offset, false),
+                _ => (0.0, self.update_range_at(range_id, vp_rect, sx, sy, 0.0)),
+            };
             self.active_range = Some(ActiveRangeDrag {
                 node: range_id,
                 initial_value,
                 changed,
+                grab_offset_frac,
             });
         } else if let Some(select_id) = open_select_node {
             if self.open_select_popup(select_id) {
@@ -5507,11 +5542,33 @@ impl Tab {
         }
     }
 
+    fn refresh_pointer_after_capture_release(
+        &mut self,
+        vp_rect: Rect,
+        sx: f32,
+        sy: f32,
+        mods: Modifiers,
+    ) {
+        if vp_rect.contains(sx, sy) {
+            let post_hit = self.hit_test(vp_rect, sx, sy);
+            let post_frame = self.frame_at(vp_rect, sx, sy).map(|f| f.0);
+            self.point(
+                pointer::Location { vp: vp_rect, x: sx, y: sy, mods },
+                post_hit.as_ref(),
+                post_frame,
+                false,
+            );
+        } else {
+            self.leave_pointer();
+        }
+    }
+
     fn finish_popup_pointer_release(&mut self, vp_rect: Rect, sx: f32, sy: f32, mods: Modifiers) {
         if self.mouse_buttons_mask != 0 {
             return;
         }
         self.pointer.suppress_mouse = false;
+        let mut had_capture = false;
         if let Some(js) = &mut self.js {
             let client_x = (sx - vp_rect.x) / self.zoom;
             let client_y = (sy - vp_rect.y) / self.zoom;
@@ -5531,6 +5588,7 @@ impl Tab {
             let captured = js.process_pending_pointer_capture(1, &init);
             js.set_pointer_active(1, true, false);
             if let Some(cap) = captured {
+                had_capture = true;
                 let (ox, oy) = js
                     .client_box(cap)
                     .map(|(l, t, _, _)| (client_x - l, client_y - t))
@@ -5550,6 +5608,9 @@ impl Tab {
                 js.implicit_release_pointer_capture(1, &init);
             }
             js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
+        }
+        if had_capture {
+            self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
         }
     }
 
@@ -5705,7 +5766,7 @@ impl Tab {
             finished_range = self.active_range.take();
         }
         if let Some(mut drag) = finished_range {
-            if self.update_range_at(drag.node, vp_rect, sx, sy) {
+            if self.update_range_at(drag.node, vp_rect, sx, sy, drag.grab_offset_frac) {
                 drag.changed = true;
             }
             finished_range = Some(drag);
@@ -5894,8 +5955,8 @@ impl Tab {
             self.bump_paint_epoch();
             self.needs_repaint = true;
         }
-        if !vp_rect.contains(sx, sy) && release && has_capture {
-            self.leave_pointer();
+        if release && has_capture {
+            self.refresh_pointer_after_capture_release(vp_rect, sx, sy, mods);
         }
 
         if let Some(serial) = menu && button == MouseButton::Right {

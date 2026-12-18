@@ -484,10 +484,11 @@ pub(crate) fn paint_range(
     );
 }
 
-/// Maps a screen coordinate `(screen_x, screen_y)` onto a normalized `[0.0, 1.0]`
-/// slider fraction using the exact track/thumb geometry painted by `paint_range`.
+/// Maps a screen coordinate `(screen_x, screen_y)` onto the slider's unclamped
+/// normalized fraction and reports whether the point landed inside the current
+/// painted thumb (using the exact track/thumb geometry painted by `paint_range`).
 #[allow(clippy::too_many_arguments)]
-pub fn range_fraction_at_point(
+pub fn range_hit_at_point(
     tree: &LayoutTree,
     id: NodeId,
     el: &ElementData,
@@ -498,7 +499,7 @@ pub fn range_fraction_at_point(
     scroll_y: f32,
     zoom: f32,
     elem_scroll: Option<&dyn crate::ElementScroll>,
-) -> Option<f32> {
+) -> Option<(f32, bool)> {
     let scale = zoom.max(0.1);
     let (content, world, rtl) =
         tree.node_control_placement(id, scroll_x / scale, scroll_y / scale, elem_scroll)?;
@@ -515,13 +516,53 @@ pub fn range_fraction_at_point(
     let thumb_d = range_thumb_diameter(minor, major, 1.0);
     let thumb_r = thumb_d * 0.5;
     let travel = (major - thumb_d).max(1e-3);
-    let frac = if vertical {
-        ((content.bottom() - thumb_r - ly) / travel).clamp(0.0, 1.0)
+    let spec = el.range_spec();
+    let cur_frac = spec.fraction(el.range_value());
+    let (thumb_cx, thumb_cy, raw_frac) = if vertical {
+        let cx = content.x + content.width * 0.5;
+        let cy = content.bottom() - thumb_r - cur_frac * travel;
+        let f = (content.bottom() - thumb_r - ly) / travel;
+        (cx, cy, f)
     } else {
-        let raw = ((lx - (content.x + thumb_r)) / travel).clamp(0.0, 1.0);
-        if rtl { 1.0 - raw } else { raw }
+        let vfrac = if rtl { 1.0 - cur_frac } else { cur_frac };
+        let cx = content.x + thumb_r + vfrac * travel;
+        let cy = content.y + content.height * 0.5;
+        let raw = (lx - (content.x + thumb_r)) / travel;
+        let f = if rtl { 1.0 - raw } else { raw };
+        (cx, cy, f)
     };
-    Some(frac)
+    let on_thumb = (lx - thumb_cx).hypot(ly - thumb_cy) <= thumb_r + 1.5;
+    Some((raw_frac, on_thumb))
+}
+
+/// Maps a screen coordinate `(screen_x, screen_y)` onto a normalized `[0.0, 1.0]`
+/// slider fraction using the exact track/thumb geometry painted by `paint_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn range_fraction_at_point(
+    tree: &LayoutTree,
+    id: NodeId,
+    el: &ElementData,
+    viewport_rect: Rect,
+    screen_x: f32,
+    screen_y: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    zoom: f32,
+    elem_scroll: Option<&dyn crate::ElementScroll>,
+) -> Option<f32> {
+    range_hit_at_point(
+        tree,
+        id,
+        el,
+        viewport_rect,
+        screen_x,
+        screen_y,
+        scroll_x,
+        scroll_y,
+        zoom,
+        elem_scroll,
+    )
+    .map(|(f, _)| f.clamp(0.0, 1.0))
 }
 
 /// One row in an open `<select>` dropdown popup (`option_node == None` for `<optgroup>` headers).

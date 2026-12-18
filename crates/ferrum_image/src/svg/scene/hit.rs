@@ -28,7 +28,7 @@ pub(super) fn nested_svg_clips_viewport(e: &Element) -> bool {
     })
 }
 
-fn is_display_none(e: &Element) -> bool {
+pub(super) fn is_display_none(e: &Element) -> bool {
     e.css
         .box_style
         .as_ref()
@@ -1037,6 +1037,36 @@ mod tests {
         assert_eq!(
             svg.hit_test(root, 150.0, 150.0, 24.0, 100.0),
             doc.get_element_by_id("diag")
+        );
+    }
+
+    #[test]
+    fn hit_tests_zero_opacity_and_hidden_pointer_events_all_tspan() {
+        let doc = parse_html(
+            r##"
+            <svg id="s" viewBox="0 0 120 80">
+                <rect id="bg" x="0" y="0" width="120" height="80" fill="#f8fafc"/>
+                <text id="t1" x="10" y="30" font-size="20" pointer-events="all"><tspan id="zero" opacity="0">AAA</tspan></text>
+                <text id="t2" x="10" y="65" font-size="20" pointer-events="all"><tspan id="hid" visibility="hidden">BBB</tspan></text>
+            </svg>
+            "##,
+        );
+        let root = doc.get_element_by_id("s").unwrap();
+        let styles = ferrum_css::compute_styles(
+            &doc,
+            &[],
+            ferrum_css::MediaViewport::default(),
+            &ferrum_css::InteractionState::default(),
+        );
+        let mut svg = InlineSvg::new(&doc, &styles);
+
+        assert_eq!(
+            svg.hit_test(root, 120.0, 80.0, 20.0, 22.0),
+            doc.get_element_by_id("zero")
+        );
+        assert_eq!(
+            svg.hit_test(root, 120.0, 80.0, 20.0, 57.0),
+            doc.get_element_by_id("hid")
         );
     }
 }

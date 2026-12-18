@@ -330,6 +330,11 @@ impl BrowserApp {
     }
 
     fn refresh_after_tab_switch(&mut self) {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active_tab {
+                tab.cancel_pointer_drag();
+            }
+        }
         self.focus = ActiveFocus::Page;
         self.cancel_console_drags();
         self.suggestions.clear();
