@@ -482,6 +482,38 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         if (xhtmlDoc.evaluate('count(/x:html)', xhtmlDoc, xhtmlRes, XPathResult.NUMBER_TYPE, null).numberValue !== 1)
             throw new Error('XML doc with XHTML element must match prefixed /x:html');
 
+        // 6. Adjacent DOM Text nodes coalesce into a single logical XPath text node
+        const tdoc = document.implementation.createHTMLDocument('text');
+        const p = tdoc.createElement('p');
+        const t1 = tdoc.createTextNode('hello');
+        const t2 = tdoc.createTextNode('world');
+        const sp = tdoc.createElement('span');
+        sp.textContent = 'mid';
+        const t3 = tdoc.createTextNode('tail');
+        p.appendChild(t1);
+        p.appendChild(t2);
+        p.appendChild(sp);
+        p.appendChild(t3);
+        const emptyP = tdoc.createElement('div');
+        emptyP.appendChild(tdoc.createTextNode(''));
+        tdoc.body.appendChild(p);
+        tdoc.body.appendChild(emptyP);
+
+        if (tdoc.evaluate('count(//p/text())', tdoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 2)
+            throw new Error('adjacent text nodes must coalesce into 1');
+        if (tdoc.evaluate('string(//p/text())', tdoc, null, XPathResult.STRING_TYPE, null).stringValue !== 'helloworld')
+            throw new Error('string(//p/text()) must concatenate adjacent text nodes');
+        const matched = tdoc.evaluate('//p/text()[.="helloworld"]', tdoc, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (matched !== t1) throw new Error('coalesced text predicate must return first text node');
+        if (tdoc.evaluate('string(//p/text()[2])', tdoc, null, XPathResult.STRING_TYPE, null).stringValue !== 'tail')
+            throw new Error('second logical text node must be tail');
+        const nextSib = tdoc.evaluate('following-sibling::node()[1]', t1, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (nextSib !== sp) throw new Error('following-sibling of coalesced text must skip continuation text');
+        if (tdoc.evaluate('string(.)', t2, null, XPathResult.STRING_TYPE, null).stringValue !== 'helloworld')
+            throw new Error('string(.) on continuation text node must yield full run');
+        if (tdoc.evaluate('count(//div/text())', tdoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('empty text node must not be exposed as XPath text node');
+
         'ok';
         "#,
     );

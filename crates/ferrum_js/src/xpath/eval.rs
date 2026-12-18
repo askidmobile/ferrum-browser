@@ -54,6 +54,10 @@ impl<'a> EvalContext<'a> {
         expr: &Expr,
         context_node: XPathNode,
     ) -> Result<XPathValue, XPathError> {
+        let context_node = match context_node {
+            XPathNode::Dom(id) => XPathNode::Dom(canonical_text_node(self.doc, id)),
+            other => other,
+        };
         let ctx = StepCtx {
             node: context_node,
             position: 1,
@@ -313,7 +317,7 @@ impl<'a> EvalContext<'a> {
                     let mut cur = self.doc.nodes.get(id.0).and_then(|n| n.first_child);
                     while let Some(cid) = cur {
                         self.tick(1)?;
-                        if !is_doctype(self.doc, cid) {
+                        if !is_skipped_dom_node(self.doc, cid) {
                             let cand = XPathNode::Dom(cid);
                             if self.matches_test(axis, &cand, test)? {
                                 out.push(cand);
@@ -368,7 +372,7 @@ impl<'a> EvalContext<'a> {
                     let mut cur = self.doc.nodes.get(id.0).and_then(|n| n.next_sibling);
                     while let Some(sid) = cur {
                         self.tick(1)?;
-                        if !is_doctype(self.doc, sid) {
+                        if !is_skipped_dom_node(self.doc, sid) {
                             let cand = XPathNode::Dom(sid);
                             if self.matches_test(axis, &cand, test)? {
                                 out.push(cand);
@@ -384,7 +388,7 @@ impl<'a> EvalContext<'a> {
                     let mut cur = self.doc.nodes.get(id.0).and_then(|n| n.prev_sibling);
                     while let Some(sid) = cur {
                         self.tick(1)?;
-                        if !is_doctype(self.doc, sid) {
+                        if !is_skipped_dom_node(self.doc, sid) {
                             let cand = XPathNode::Dom(sid);
                             if self.matches_test(axis, &cand, test)? {
                                 out.push(cand);
@@ -408,7 +412,7 @@ impl<'a> EvalContext<'a> {
                     let mut sib = self.doc.nodes.get(id.0).and_then(|n| n.next_sibling);
                     while let Some(sid) = sib {
                         self.tick(1)?;
-                        if !is_doctype(self.doc, sid) {
+                        if !is_skipped_dom_node(self.doc, sid) {
                             let cand = XPathNode::Dom(sid);
                             if self.matches_test(axis, &cand, test)? {
                                 out.push(cand);
@@ -431,7 +435,7 @@ impl<'a> EvalContext<'a> {
                     while let Some(sid) = sib {
                         self.collect_descendants_reverse(axis, sid, test, &mut out)?;
                         self.tick(1)?;
-                        if !is_doctype(self.doc, sid) {
+                        if !is_skipped_dom_node(self.doc, sid) {
                             let cand = XPathNode::Dom(sid);
                             if self.matches_test(axis, &cand, test)? {
                                 out.push(cand);
@@ -490,7 +494,7 @@ impl<'a> EvalContext<'a> {
             if let Some(child) = self.doc.nodes[id.0].first_child {
                 stack.push(child);
             }
-            if !is_doctype(self.doc, id) {
+            if !is_skipped_dom_node(self.doc, id) {
                 let cand = XPathNode::Dom(id);
                 if self.matches_test(axis, &cand, test)? {
                     out.push(cand);
@@ -520,7 +524,7 @@ impl<'a> EvalContext<'a> {
         while let Some((id, visited_children)) = stack.pop() {
             self.tick(1)?;
             if visited_children {
-                if !is_doctype(self.doc, id) {
+                if !is_skipped_dom_node(self.doc, id) {
                     let cand = XPathNode::Dom(id);
                     if self.matches_test(axis, &cand, test)? {
                         out.push(cand);
@@ -691,7 +695,22 @@ impl<'a> EvalContext<'a> {
     pub(crate) fn node_string_value(&self, node: &XPathNode) -> String {
         match node {
             XPathNode::Dom(id) => match self.doc.nodes.get(id.0).map(|n| &n.kind) {
-                Some(NodeKind::Text(s) | NodeKind::Comment(s)) => s.clone(),
+                Some(NodeKind::Text(_)) => {
+                    let head = canonical_text_node(self.doc, *id);
+                    let mut combined = String::new();
+                    let mut cur = Some(head);
+                    while let Some(tid) = cur {
+                        match self.doc.nodes.get(tid.0).map(|n| &n.kind) {
+                            Some(NodeKind::Text(s)) => {
+                                combined.push_str(s);
+                                cur = self.doc.nodes[tid.0].next_sibling;
+                            }
+                            _ => break,
+                        }
+                    }
+                    combined
+                }
+                Some(NodeKind::Comment(s)) => s.clone(),
                 Some(NodeKind::Element(_) | NodeKind::Document | NodeKind::DocumentFragment) => {
                     self.doc.text_content(*id)
                 }
@@ -1272,11 +1291,55 @@ fn attr_namespace_uri(doc: &Document, owner: NodeId, attr_name: &str) -> Option<
     None
 }
 
-fn is_doctype(doc: &Document, id: NodeId) -> bool {
-    matches!(
-        doc.nodes.get(id.0).map(|n| &n.kind),
-        Some(NodeKind::Doctype { .. })
-    )
+fn is_text_node(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.nodes.get(id.0).map(|n| &n.kind), Some(NodeKind::Text(_)))
+}
+
+fn canonical_text_node(doc: &Document, id: NodeId) -> NodeId {
+    if !is_text_node(doc, id) {
+        return id;
+    }
+    let mut head = id;
+    while let Some(prev) = doc.nodes.get(head.0).and_then(|n| n.prev_sibling) {
+        if is_text_node(doc, prev) {
+            head = prev;
+        } else {
+            break;
+        }
+    }
+    head
+}
+
+fn text_run_is_empty(doc: &Document, head: NodeId) -> bool {
+    let mut cur = Some(head);
+    while let Some(id) = cur {
+        match doc.nodes.get(id.0).map(|n| &n.kind) {
+            Some(NodeKind::Text(s)) => {
+                if !s.is_empty() {
+                    return false;
+                }
+                cur = doc.nodes[id.0].next_sibling;
+            }
+            _ => break,
+        }
+    }
+    true
+}
+
+/// Returns true for DOM nodes not exposed as distinct XPath nodes:
+/// `DocumentType` nodes, continuation `Text` nodes inside an adjacent text run,
+/// and all-empty text runs (XPath 1.0 §5.7 / DOM Level 3 XPath §1.3).
+fn is_skipped_dom_node(doc: &Document, id: NodeId) -> bool {
+    match doc.nodes.get(id.0).map(|n| &n.kind) {
+        Some(NodeKind::Doctype { .. }) => true,
+        Some(NodeKind::Text(_)) => {
+            doc.nodes[id.0]
+                .prev_sibling
+                .is_some_and(|p| is_text_node(doc, p))
+                || text_run_is_empty(doc, id)
+        }
+        _ => false,
+    }
 }
 
 fn tree_root(doc: &Document, node: &XPathNode) -> NodeId {
