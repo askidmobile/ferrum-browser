@@ -226,6 +226,7 @@ enum NetResourceKind {
     },
     Preload {
         key: PreloadKey,
+        integrity: String,
     },
     Image { raw_src: String },
     SvgSprite,
@@ -368,7 +369,7 @@ pub struct Tab {
     in_flight_preloads: HashMap<PreloadKey, Vec<NodeId>>,
     preload_consumers: HashMap<PreloadKey, Vec<(HttpRequest, NetResourceKind)>>,
     preload_links: HashMap<NodeId, PreloadKey>,
-    pending_link_events: VecDeque<(NodeId, &'static str)>,
+    pending_link_events: VecDeque<(NodeId, &'static str, Option<PreloadKey>)>,
     last_link_scan_gen: u64,
     image_queue: images::ImageQueue,
     image_animations: images::ImageAnimations,
@@ -1252,7 +1253,8 @@ impl Tab {
         if let Some(policy) = &req.resource
             && policy.check(&req).is_err()
         {
-            self.pending_link_events.push_back((nid, "error"));
+            self.pending_link_events
+                .push_back((nid, "error", Some(key)));
             return;
         }
         if let Some(entry) = self.preloaded_resources.get(&key) {
@@ -1263,7 +1265,7 @@ impl Tab {
                         .as_ref()
                         .is_some_and(|r| ferrum_net::verify_integrity(&req.integrity, &r.body)));
             self.pending_link_events
-                .push_back((nid, if ok { "load" } else { "error" }));
+                .push_back((nid, if ok { "load" } else { "error" }, Some(key)));
             return;
         }
         if let Some(waiters) = self.in_flight_preloads.get_mut(&key) {
@@ -1275,8 +1277,9 @@ impl Tab {
         if self.preloaded_resources.len() + self.in_flight_preloads.len() >= 160 {
             return;
         }
+        let integrity = req.integrity.clone();
         self.in_flight_preloads.insert(key.clone(), vec![nid]);
-        self.spawn_net_task(req, NetResourceKind::Preload { key });
+        self.spawn_net_task(req, NetResourceKind::Preload { key, integrity });
     }
 
     fn try_fulfill_from_preload(
@@ -1393,9 +1396,14 @@ impl Tab {
             return;
         }
         if let Some(js) = &mut self.js {
-            for (nid, event_type) in events {
+            for (nid, event_type, expected_key) in events {
                 if ferrum_js::Interrupt::requested() {
                     break;
+                }
+                if let Some(ref key) = expected_key
+                    && self.preload_links.get(&nid) != Some(key)
+                {
+                    continue;
                 }
                 let _ = dispatch_dom_event(
                     js,
@@ -1491,7 +1499,7 @@ impl Tab {
         self.preload_links
             .retain(|nid, _| active_preload_nodes.contains(nid));
         for nid in blocked_links {
-            self.pending_link_events.push_back((nid, "error"));
+            self.pending_link_events.push_back((nid, "error", None));
         }
         for (nid, url, as_kind, req) in pending_preloads {
             self.start_preload(nid, url, as_kind, req);
@@ -1539,6 +1547,7 @@ impl Tab {
                         as_kind: PreloadAs::Style | PreloadAs::Script,
                         ..
                     },
+                    ..
                 }
         ) {
             self.queue.push_front((req, kind));
@@ -1630,6 +1639,7 @@ impl Tab {
                                             | PreloadAs::Font,
                                         ..
                                     },
+                                    ..
                                 }
                         );
                     if !needs_pool {
@@ -1713,6 +1723,7 @@ impl Tab {
                                 }
                                 NetResourceKind::Preload {
                                     key: PreloadKey { as_kind, .. },
+                                    ..
                                 } if (200..300).contains(&resp.status) => {
                                     match as_kind {
                                         PreloadAs::Style if Self::css_response_allowed(resp) => {
@@ -1929,7 +1940,7 @@ impl Tab {
                                     self.fetched_css_urls.insert((nid, u.to_string()));
                                     external_css.push((style_order, u, Some(nid), (nid, href.to_owned())));
                                 } else {
-                                    self.pending_link_events.push_back((nid, "error"));
+                                    self.pending_link_events.push_back((nid, "error", None));
                                 }
                             }
                         }
@@ -2712,38 +2723,44 @@ impl Tab {
                         }
                     }
                 }
-                (NetResourceKind::Preload { key }, res) => {
+                (NetResourceKind::Preload { key, integrity }, res) => {
                     let (ok, failed_res) = match res {
                         Ok(resp) => {
                             self.record_net_log(&msg.req_method, &resp);
                             let ok = (200..300).contains(&resp.status);
                             let failed_res = (!ok).then(|| Ok(resp.clone()));
-                            self.preloaded_resources.insert(
-                                key.clone(),
-                                PreloadedResource {
-                                    response: Some(resp),
-                                    stylesheet: msg.stylesheet,
-                                    decoded_image: msg.decoded,
-                                    decoded_font: msg.font,
-                                    parsed_script: msg.parsed_script,
-                                    ok,
-                                },
-                            );
+                            if ok || integrity.is_empty() {
+                                self.preloaded_resources.insert(
+                                    key.clone(),
+                                    PreloadedResource {
+                                        response: Some(resp),
+                                        stylesheet: msg.stylesheet,
+                                        decoded_image: msg.decoded,
+                                        decoded_font: msg.font,
+                                        parsed_script: msg.parsed_script,
+                                        ok,
+                                    },
+                                );
+                            }
                             (ok, failed_res)
                         }
                         Err(err) => {
                             self.record_failed_net_log(&msg.req_method, &msg.req_url, &err);
-                            self.preloaded_resources.insert(
-                                key.clone(),
-                                PreloadedResource {
-                                    response: None,
-                                    stylesheet: None,
-                                    decoded_image: None,
-                                    decoded_font: None,
-                                    parsed_script: None,
-                                    ok: false,
-                                },
-                            );
+                            // Do not poison the preload cache with integrity-specific failures;
+                            // another link or consumer with different integrity metadata must fetch independently.
+                            if integrity.is_empty() {
+                                self.preloaded_resources.insert(
+                                    key.clone(),
+                                    PreloadedResource {
+                                        response: None,
+                                        stylesheet: None,
+                                        decoded_image: None,
+                                        decoded_font: None,
+                                        parsed_script: None,
+                                        ok: false,
+                                    },
+                                );
+                            }
                             (false, Some(Err(err)))
                         }
                     };
@@ -2754,6 +2771,11 @@ impl Tab {
                         for lnid in waiters {
                             if ferrum_js::Interrupt::requested() {
                                 break;
+                            }
+                            // Suppress completion events for superseded preload operations
+                            // (e.g. `href`, `as`, `crossorigin`, or `rel` changed while in flight).
+                            if self.preload_links.get(&lnid) != Some(&key) {
+                                continue;
                             }
                             let _ = dispatch_dom_event(
                                 js,
@@ -2773,7 +2795,9 @@ impl Tab {
                     }
                     for (req, consumer_kind) in consumers {
                         self.pending_requests = self.pending_requests.saturating_sub(1);
-                        if ok {
+                        if ok || req.integrity != integrity {
+                            // Either reuse the succeeded preload (with consumer's own integrity/policy checks)
+                            // or retry independently when the preload failed with different integrity metadata.
                             self.spawn_net_task(req, consumer_kind);
                         } else if let Some(ref res) = failed_res {
                             self.enqueue_cached_net_msg(

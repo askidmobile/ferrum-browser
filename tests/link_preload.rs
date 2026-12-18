@@ -554,3 +554,65 @@ fn preload_redirect_with_nonce_is_not_reused_by_nonceless_consumer() {
     // The nonceless consumer was blocked at the redirect target before fetching /evil.css a second time.
     assert_eq!(cross.hits("/evil.css"), 1);
 }
+
+#[test]
+fn preload_bad_integrity_does_not_break_valid_consumer_and_superseded_href_suppresses_stale_event() {
+    let script_body = "window.__script_ran = true;";
+    let good_sri = "sha256-oh+uRtjnMrV6YGvDSeKLRk5qYnhDOCtwZztwFzuNbjs=";
+    let bad_sri = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    let srv = TestServer::start(move |path, _| match path {
+        "/" => http_response(
+            "200 OK",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            &format!(
+                r#"<!doctype html><html><head>
+                <script>window.__script_ran = false; window.__events = [];</script>
+                <link rel="preload" as="script" href="/app.js" integrity="{bad_sri}"
+                    onload="window.__events.push('pre:load')" onerror="window.__events.push('pre:error')">
+                <script src="/app.js" integrity="{good_sri}" defer></script>
+                <link id="swap" rel="preload" as="style" href="/slow-a.css"
+                    onload="window.__events.push('swap:' + this.getAttribute('href'))"
+                    onerror="window.__events.push('swap-err:' + this.getAttribute('href'))">
+                <script>
+                // Mutate href while /slow-a.css is still in flight: /slow-a.css completion must NOT fire on #swap.
+                document.getElementById('swap').setAttribute('href', '/fast-b.css');
+                </script>
+                </head><body>ok</body></html>"#
+            ),
+        ),
+        "/app.js" => {
+            std::thread::sleep(Duration::from_millis(60));
+            http_response(
+                "200 OK",
+                "Content-Type: application/javascript\r\nCache-Control: no-store\r\n",
+                script_body,
+            )
+        }
+        "/slow-a.css" => {
+            std::thread::sleep(Duration::from_millis(160));
+            http_response(
+                "200 OK",
+                "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+                "body { color: red; }",
+            )
+        }
+        "/fast-b.css" => http_response(
+            "200 OK",
+            "Content-Type: text/css\r\nCache-Control: no-store\r\n",
+            "body { color: green; }",
+        ),
+        _ => http_response("404 Not Found", "Content-Type: text/plain\r\n", "nope"),
+    });
+
+    let mut page = TestPage::open(&format!("{}/", srv.base));
+    page.wait_until("String(window.__script_ran)", "true", Duration::from_secs(5));
+    // Give /slow-a.css plenty of time to finish and confirm it does NOT fire a duplicate event on #swap.
+    let deadline = Instant::now() + Duration::from_millis(350);
+    while Instant::now() < deadline {
+        page.app.tick(&mut page.window);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let events = page.eval("window.__events.slice().sort().join('|')");
+    assert_eq!(events, "pre:error|swap:/fast-b.css");
+}

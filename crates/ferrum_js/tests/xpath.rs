@@ -377,16 +377,38 @@ fn xpath_resolver_errors_limits_and_subdocuments() {
         }
         if (!nsErr) throw new Error('expected NamespaceError');
 
-        // Invalid syntax -> DOMException SyntaxError
-        for (const bad of ['', '//div[', '//div/', '$var', '1 + * 2', 'unknownfn()']) {
+        // Invalid syntax -> DOMException SyntaxError (including compile-time function/arity validation
+        // even inside short-circuited branches, unmatched predicates, or createExpression)
+        for (const bad of [
+            '', '//div[', '//div/', '$var', '1 + * 2', 'unknownfn()',
+            'false() and unknownfn()', 'true() or count()', '//missing[unknownfn()]',
+            'concat("only-one")', 'true(1)', 'substring("a")', 'substring("a", 1, 2, 3)',
+        ]) {
             let synErr = false;
             try {
-                document.evaluate(bad, document, null, XPathResult.ANY_TYPE, null);
+                document.createExpression(bad, null);
             } catch (e) {
                 synErr = (e instanceof DOMException) && e.name === 'SyntaxError';
             }
-            if (!synErr) throw new Error('expected SyntaxError for: ' + bad);
+            if (!synErr) throw new Error('expected compile-time SyntaxError for: ' + bad);
         }
+
+        // Principal node type on non-attribute axes & relational node-set vs boolean comparisons
+        const cmpDoc = new DOMParser().parseFromString('<p id="p">0</p>', 'text/html');
+        if (cmpDoc.evaluate('count(//@id/self::id)', cmpDoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('self::id must not match attribute node');
+        if (cmpDoc.evaluate('count(//@id/self::*)', cmpDoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('self::* must not match attribute node');
+        if (cmpDoc.evaluate('count(//@id/ancestor-or-self::id)', cmpDoc, null, XPathResult.NUMBER_TYPE, null).numberValue !== 0)
+            throw new Error('ancestor-or-self::id must not match attribute node');
+        if (!cmpDoc.evaluate('//p < true()', cmpDoc, null, XPathResult.BOOLEAN_TYPE, null).booleanValue)
+            throw new Error('//p < true() must be true (0 < 1)');
+        if (!cmpDoc.evaluate('true() > //p', cmpDoc, null, XPathResult.BOOLEAN_TYPE, null).booleanValue)
+            throw new Error('true() > //p must be true (1 > 0)');
+        if (cmpDoc.evaluate('//p > true()', cmpDoc, null, XPathResult.BOOLEAN_TYPE, null).booleanValue)
+            throw new Error('//p > true() must be false (0 > 1)');
+        if (!cmpDoc.evaluate('//p = true()', cmpDoc, null, XPathResult.BOOLEAN_TYPE, null).booleanValue)
+            throw new Error('//p = true() must still convert node-set to boolean for =');
 
         // Deeply nested expression (parens AND flat binary/union chains) hits depth limit cleanly
         for (const deep of [

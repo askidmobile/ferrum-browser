@@ -770,6 +770,7 @@ impl Parser {
                         "Expected ')' after function arguments",
                     )));
                 }
+                validate_core_function(prefix.as_deref(), &local, args.len())?;
                 Ok(Expr::FunctionCall {
                     prefix,
                     name: local,
@@ -931,6 +932,37 @@ impl Parser {
         }
         Ok(preds)
     }
+}
+
+fn validate_core_function(prefix: Option<&str>, name: &str, argc: usize) -> Result<(), XPathError> {
+    if let Some(p) = prefix {
+        return Err(XPathError::Syntax(format!(
+            "Unsupported namespaced XPath function '{p}:{name}()'"
+        )));
+    }
+    let (min, max) = match name {
+        "last" | "position" | "true" | "false" => (0, 0),
+        "local-name" | "namespace-uri" | "name" | "string" | "string-length"
+        | "normalize-space" | "number" => (0, 1),
+        "count" | "id" | "boolean" | "not" | "lang" | "sum" | "floor" | "ceiling" | "round" => {
+            (1, 1)
+        }
+        "starts-with" | "contains" | "substring-before" | "substring-after" => (2, 2),
+        "substring" => (2, 3),
+        "translate" => (3, 3),
+        "concat" => (2, usize::MAX),
+        _ => {
+            return Err(XPathError::Syntax(format!(
+                "Unknown XPath function '{name}()'"
+            )));
+        }
+    };
+    if argc < min || argc > max {
+        return Err(XPathError::Syntax(format!(
+            "Invalid number of arguments for XPath function '{name}()': got {argc}"
+        )));
+    }
+    Ok(())
 }
 
 fn descendant_or_self_step() -> Step {

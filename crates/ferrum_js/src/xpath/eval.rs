@@ -585,35 +585,20 @@ impl<'a> EvalContext<'a> {
             },
             NodeTest::PrefixWildcard(prefix) => {
                 let uri = self.resolve_prefix(prefix)?;
-                match node {
-                    XPathNode::Dom(id) => Ok(self
+                match (axis, node) {
+                    (Axis::Attribute, XPathNode::Attr(owner, attr_name)) => Ok(
+                        attr_namespace_uri(self.doc, *owner, attr_name).as_deref() == Some(uri),
+                    ),
+                    (Axis::Attribute | Axis::Namespace, _) => Ok(false),
+                    (_, XPathNode::Dom(id)) => Ok(self
                         .doc
                         .as_element(*id)
                         .is_some_and(|el| el.namespace_uri.as_deref() == Some(uri))),
-                    XPathNode::Attr(owner, attr_name) => Ok(
-                        attr_namespace_uri(self.doc, *owner, attr_name).as_deref() == Some(uri),
-                    ),
+                    (_, XPathNode::Attr(..)) => Ok(false),
                 }
             }
-            NodeTest::Name { prefix, local } => match node {
-                XPathNode::Dom(id) => {
-                    let Some(el) = self.doc.as_element(*id) else {
-                        return Ok(false);
-                    };
-                    if let Some(p) = prefix.as_deref() {
-                        let uri = self.resolve_prefix(p)?;
-                        Ok(el.namespace_uri.as_deref() == Some(uri) && el.local_name() == local)
-                    } else if el.namespace_uri.as_deref() == Some(HTML_NS) {
-                        // Per DOM spec for HTML documents: unprefixed name tests match
-                        // HTML-namespace elements ASCII case-insensitively.
-                        Ok(el.local_name().eq_ignore_ascii_case(local))
-                    } else if el.namespace_uri.is_none() {
-                        Ok(el.local_name() == local)
-                    } else {
-                        Ok(false)
-                    }
-                }
-                XPathNode::Attr(owner, attr_name) => {
+            NodeTest::Name { prefix, local } => match (axis, node) {
+                (Axis::Attribute, XPathNode::Attr(owner, attr_name)) => {
                     if let Some(p) = prefix.as_deref() {
                         let uri = self.resolve_prefix(p)?;
                         if let Some((_, al)) = attr_name.split_once(':') {
@@ -635,6 +620,25 @@ impl<'a> EvalContext<'a> {
                         Ok(attr_name == local)
                     }
                 }
+                (Axis::Attribute | Axis::Namespace, _) => Ok(false),
+                (_, XPathNode::Dom(id)) => {
+                    let Some(el) = self.doc.as_element(*id) else {
+                        return Ok(false);
+                    };
+                    if let Some(p) = prefix.as_deref() {
+                        let uri = self.resolve_prefix(p)?;
+                        Ok(el.namespace_uri.as_deref() == Some(uri) && el.local_name() == local)
+                    } else if el.namespace_uri.as_deref() == Some(HTML_NS) {
+                        // Per DOM spec for HTML documents: unprefixed name tests match
+                        // HTML-namespace elements ASCII case-insensitively.
+                        Ok(el.local_name().eq_ignore_ascii_case(local))
+                    } else if el.namespace_uri.is_none() {
+                        Ok(el.local_name() == local)
+                    } else {
+                        Ok(false)
+                    }
+                }
+                (_, XPathNode::Attr(..)) => Ok(false),
             },
         }
     }
@@ -767,10 +771,34 @@ impl<'a> EvalContext<'a> {
                 Ok(false)
             }
             (XPathValue::NodeSet(ns), XPathValue::Boolean(b)) => {
-                Ok(cmp_bool(op, !ns.is_empty(), *b))
+                if is_eq {
+                    Ok(cmp_bool(op, !ns.is_empty(), *b))
+                } else {
+                    let bnum = if *b { 1.0 } else { 0.0 };
+                    for n in ns {
+                        self.tick(1)?;
+                        let a = parse_xpath_number(&self.node_string_value(n));
+                        if cmp_num(op, a, bnum) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
             }
             (XPathValue::Boolean(b), XPathValue::NodeSet(ns)) => {
-                Ok(cmp_bool(op, *b, !ns.is_empty()))
+                if is_eq {
+                    Ok(cmp_bool(op, *b, !ns.is_empty()))
+                } else {
+                    let bnum = if *b { 1.0 } else { 0.0 };
+                    for n in ns {
+                        self.tick(1)?;
+                        let a = parse_xpath_number(&self.node_string_value(n));
+                        if cmp_num(op, bnum, a) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
             }
             (XPathValue::NodeSet(ns), XPathValue::Number(num)) => {
                 for n in ns {
