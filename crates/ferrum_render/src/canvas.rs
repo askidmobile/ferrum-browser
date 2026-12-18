@@ -350,7 +350,11 @@ impl Painter {
 
     pub fn push_clip_shape(&mut self, x: f32, y: f32, w: f32, h: f32, shape: ClipShape) {
         self.push_clip(x, y, w, h);
-        if !self.current_clip().is_empty() {
+        let needs_curve = match &shape {
+            ClipShape::Rounded(rc) => rc.max_radius > 0.25,
+            ClipShape::Circle { .. } | ClipShape::Polygon(_) => true,
+        };
+        if needs_curve && !self.current_clip().is_empty() {
             self.curves.push((self.clip_stack.len(), shape));
         }
     }

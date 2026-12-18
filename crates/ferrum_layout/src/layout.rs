@@ -1313,11 +1313,15 @@ fn measure_intrinsic_width_inner(
     if !is_root
         && !ignore_self_width
         && width_applies
+        && st.width.is_auto()
         && st.width_intrinsic == IntrinsicSize::MinContent
         && !matches!(st.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
         && st.container_type == ferrum_css::ContainerType::Normal
     {
-        return min_width_contribution(ctx, node_id, true, false, false);
+        ctx.depth += 1;
+        let w = min_width_contribution(ctx, node_id, true, false, false);
+        ctx.depth -= 1;
+        return w;
     }
     if !ignore_self_width && let Some(&cached) = ctx.intrinsic_cache.get(&node_id) {
         return cached;
@@ -1679,9 +1683,13 @@ fn min_width_contribution(
         && !ignore_self_width
         && preferred
         && width_applies
+        && style.width.is_auto()
         && style.width_intrinsic == IntrinsicSize::MaxContent
     {
-        return measure_intrinsic_width_inner(ctx, id, false, false);
+        ctx.depth += 1;
+        let w = measure_intrinsic_width_inner(ctx, id, false, false);
+        ctx.depth -= 1;
+        return w;
     }
     if preferred && !ignore_self_width && let Some(&width) = ctx.min_cache.get(&id) {
         return width;

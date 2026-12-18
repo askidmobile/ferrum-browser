@@ -9,7 +9,7 @@ use crate::style::{
 use crate::values::{
     parse_color, parse_length, parse_single_shadow, split_top_level_commas, split_top_level_spaces,
 };
-use crate::{BgPos, BoxShadow, ComputedStyle, CssColor, LengthVal, UnitContext};
+use crate::{BgPos, BoxShadow, ComputedStyle, CssColor, IntrinsicSize, LengthVal, UnitContext};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Easing {
@@ -786,7 +786,16 @@ impl Value {
             },
             ("visibility", Self::Hidden(v)) => s.visibility_hidden = v,
             (_, Self::Transform(list)) => s.transforms.set(name, list),
-            (_, Self::Length(v)) => lengths!(name,s,slot,*slot=v,(),&mut),
+            (_, Self::Length(v)) => {
+                match name {
+                    "width" => s.width_intrinsic = IntrinsicSize::None,
+                    "min-width" => s.min_width_intrinsic = IntrinsicSize::None,
+                    "max-width" => s.max_width_intrinsic = IntrinsicSize::None,
+                    "height" => s.height_intrinsic = IntrinsicSize::None,
+                    _ => {}
+                }
+                lengths!(name, s, slot, *slot = v, (), &mut)
+            }
             _ => {}
         }
     }
@@ -1713,5 +1722,25 @@ mod tests {
             !st.box_shadows[0].current_color,
             "mixing currentColor with a fixed color resolves to a concrete interpolated color"
         );
+    }
+
+    #[test]
+    fn applying_sampled_length_clears_intrinsic_size_metadata() {
+        let mut st = ComputedStyle::default();
+        st.width_intrinsic = IntrinsicSize::MinContent;
+        st.min_width_intrinsic = IntrinsicSize::MaxContent;
+        st.max_width_intrinsic = IntrinsicSize::FitContent;
+        st.height_intrinsic = IntrinsicSize::MaxContent;
+
+        Value::Length(LengthVal::Px(150.0)).apply("width", &mut st);
+        Value::Length(LengthVal::Px(80.0)).apply("min-width", &mut st);
+        Value::Length(LengthVal::Px(240.0)).apply("max-width", &mut st);
+        Value::Length(LengthVal::Px(60.0)).apply("height", &mut st);
+
+        assert_eq!(st.width, LengthVal::Px(150.0));
+        assert_eq!(st.width_intrinsic, IntrinsicSize::None);
+        assert_eq!(st.min_width_intrinsic, IntrinsicSize::None);
+        assert_eq!(st.max_width_intrinsic, IntrinsicSize::None);
+        assert_eq!(st.height_intrinsic, IntrinsicSize::None);
     }
 }

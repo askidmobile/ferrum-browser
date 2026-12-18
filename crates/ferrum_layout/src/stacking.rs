@@ -141,16 +141,7 @@ impl Planner<'_> {
             || style.clip_path.is_some()
             || (style.clip_rect.is_some()
                 && matches!(style.position, Position::Absolute | Position::Fixed));
-        let has_shape_clip = match &style.clip_path {
-            Some(ferrum_css::ClipPath::Circle { .. } | ferrum_css::ClipPath::Polygon(_)) => true,
-            Some(ferrum_css::ClipPath::Inset { round, .. }) => round.iter().any(|r| {
-                !matches!(
-                    r,
-                    ferrum_css::LengthVal::Px(v) | ferrum_css::LengthVal::Percent(v) if *v <= 0.0
-                )
-            }),
-            None => false,
-        };
+        let has_shape_clip = style.clip_path.is_some();
         let top_layer_order = node
             .dom_node
             .and_then(|id| self.modal_dialogs.iter().position(|&m| m == id));
@@ -567,22 +558,18 @@ impl Placement<'_> {
                     round[2].resolve_or(basis, 0.0).max(0.0),
                     round[3].resolve_or(basis, 0.0).max(0.0),
                 ];
-                if radii.iter().any(|&v| v > 0.0) {
-                    Some((
-                        rect,
-                        ferrum_render::canvas::ClipShape::Rounded(
-                            ferrum_render::canvas::RoundedClip::new(
-                                rect.x,
-                                rect.y,
-                                rect.width,
-                                rect.height,
-                                radii,
-                            ),
+                Some((
+                    rect,
+                    ferrum_render::canvas::ClipShape::Rounded(
+                        ferrum_render::canvas::RoundedClip::new(
+                            rect.x,
+                            rect.y,
+                            rect.width,
+                            rect.height,
+                            radii,
                         ),
-                    ))
-                } else {
-                    None
-                }
+                    ),
+                ))
             }
             ferrum_css::ClipPath::Circle { radius, cx, cy } => {
                 let cx_px = cx.resolve_or(bb.width, bb.width * 0.5);
@@ -843,6 +830,10 @@ impl LayoutTree {
                 cache.views.resize(n, root_view);
 
                 for (index, sn) in self.static_nodes.iter().enumerate() {
+                    // CSS Masking 1: `clip-path` clips all non-top-layer descendants in the
+                    // element's subtree, including out-of-flow `absolute`/`fixed` descendants
+                    // whose positioning containing block lies outside the clipped ancestor.
+                    let dom_shape_parent = sn.parent.and_then(|p| cache.views[p].shape_parent);
                     let mut view = if matches!(sn.position, Position::Absolute | Position::Fixed) {
                         let cb = if sn.position == Position::Fixed {
                             sn.fixed_cb
@@ -852,6 +843,7 @@ impl LayoutTree {
                         if let Some(outer_idx) = cb {
                             View {
                                 opacity: sn.opacity,
+                                shape_parent: dom_shape_parent.or(cache.views[outer_idx].shape_parent),
                                 ..cache.views[outer_idx]
                             }
                         } else {
@@ -862,7 +854,7 @@ impl LayoutTree {
                             v.opacity = sn.opacity;
                             v.clip = viewport;
                             v.curved_parent = None;
-                            v.shape_parent = None;
+                            v.shape_parent = dom_shape_parent;
                             v.extra_y = 0.;
                             v.scroll_x = if v.fixed { 0. } else { x };
                             v.scrollport = viewport;
@@ -895,7 +887,7 @@ impl LayoutTree {
                         view.scroll_x = 0.;
                         view.clip = viewport;
                         view.curved_parent = None;
-                        view.shape_parent = None;
+                        view.shape_parent = dom_shape_parent;
                         view.extra_y = 0.;
                         view.scrollport = viewport;
                     }
@@ -1884,12 +1876,20 @@ mod tests {
             <div id="scaled_parent" style="position:absolute;left:0;top:200px;width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
                 <div id="scaled_child" style="width:100px;height:100px;background:#ff0000;transform:scale(0.5)"></div>
             </div>
+            <div id="outer_rel" style="position:relative;left:100px;top:200px;width:100px;height:100px">
+                <div id="static_clip_abs" style="width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
+                    <div id="abs_child" style="position:absolute;left:0;top:0;width:100px;height:100px;background:#ff8800"></div>
+                </div>
+            </div>
+            <div id="static_clip_fix" style="position:absolute;left:0;top:300px;width:100px;height:100px;clip-path:circle(50% at 50% 50%)">
+                <div id="fix_child" style="position:fixed;left:0;top:300px;width:100px;height:100px;background:#0088ff"></div>
+            </div>
         </body></html>"#;
         let doc = parse_html(html);
         let styles = compute_styles(
             &doc,
             &[parse_stylesheet("")],
-            MediaViewport { width: 200.0, height: 300.0, dark_mode: false, reduced_motion: false },
+            MediaViewport { width: 200.0, height: 400.0, dark_mode: false, reduced_motion: false },
             &InteractionState::default(),
         );
         let images = HashMap::new();
@@ -1900,10 +1900,10 @@ mod tests {
             fonts: &mut fonts,
             images: &images,
             viewport_w: 200.0,
-            viewport_h: 300.0,
+            viewport_h: 400.0,
         });
-        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 300.0 };
-        let mut painter = Painter::new(200, 300);
+        let vp = Rect { x: 0.0, y: 0.0, width: 200.0, height: 400.0 };
+        let mut painter = Painter::new(200, 400);
         let mut svg_cache = HashMap::new();
         paint_webpage(
             &mut painter,
@@ -1970,5 +1970,20 @@ mod tests {
         assert_eq!(rgb_at(&painter, 95, 295), (255, 255, 255));
         assert_eq!(hit_at(26.0, 226.0), Some(scaled_child));
         assert_ne!(hit_at(95.0, 295.0), Some(scaled_child));
+
+        // 6. Out-of-flow `position: absolute` child whose containing block lies outside the
+        //    statically positioned `clip-path: circle(50%)` parent must still be clipped.
+        let abs_child = doc.get_element_by_id("abs_child").unwrap();
+        assert_eq!(rgb_at(&painter, 150, 250), (255, 0x88, 0));
+        assert_eq!(rgb_at(&painter, 195, 295), (255, 255, 255));
+        assert_eq!(hit_at(150.0, 250.0), Some(abs_child));
+        assert_ne!(hit_at(195.0, 295.0), Some(abs_child));
+
+        // 7. Out-of-flow `position: fixed` child inside `clip-path: circle(50%)` parent must still be clipped.
+        let fix_child = doc.get_element_by_id("fix_child").unwrap();
+        assert_eq!(rgb_at(&painter, 50, 350), (0, 0x88, 255));
+        assert_eq!(rgb_at(&painter, 95, 395), (255, 255, 255));
+        assert_eq!(hit_at(50.0, 350.0), Some(fix_child));
+        assert_ne!(hit_at(95.0, 395.0), Some(fix_child));
     }
 }

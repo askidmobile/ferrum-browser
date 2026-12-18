@@ -2362,9 +2362,28 @@ fn effect_pseudo_element_retargeting_and_current_color_shadow_animation() {
             g.pause();
             g.currentTime = 500;
             var gs = getComputedStyle(glow);
-            [before1, after1, before2, after2, a.effect.pseudoElement, badErr, gs.color, gs.boxShadow].join('|')
+
+            // Animating a numeric width over `width: min-content` inside `width: max-content`
+            // must clear intrinsic width metadata and never recurse infinitely during layout.
+            var wrap = document.createElement('div');
+            wrap.style.width = 'max-content';
+            var inner = document.createElement('div');
+            inner.style.width = 'min-content';
+            inner.textContent = 'alpha beta';
+            wrap.appendChild(inner);
+            document.body.appendChild(wrap);
+            var wAnim = inner.animate([{ width: '100px' }, { width: '200px' }], { duration: 1000 });
+            wAnim.pause();
+            wAnim.currentTime = 500;
+            var wr = wrap.getBoundingClientRect();
+            var ir = inner.getBoundingClientRect();
+
+            [
+                before1, after1, before2, after2, a.effect.pseudoElement, badErr,
+                gs.color, gs.boxShadow, Math.round(ir.width), Math.round(wr.width)
+            ].join('|')
             "#
         ),
-        "0.5|1|1|0.5|::after|SyntaxError|rgb(128, 0, 128)|rgb(128, 0, 128) 0px 0px 5px 0px"
+        "0.5|1|1|0.5|::after|SyntaxError|rgb(128, 0, 128)|rgb(128, 0, 128) 0px 0px 5px 0px|150|150"
     );
 }
