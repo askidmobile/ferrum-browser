@@ -58,6 +58,7 @@ pub mod regexp;
 pub mod value;
 pub mod vm;
 pub mod web_apis;
+mod xpath;
 
 pub use ferrum_platform::js_kernels::{
     KernelBackend, active_scanner_backend, select_scanner_backend,
