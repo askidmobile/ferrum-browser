@@ -1662,3 +1662,90 @@ fn worker_mode_batched_out_of_viewport_release_delivers_pointerup_and_range_chan
     }
     assert_eq!(app.cur_tab().title, "down,up,ch:100");
 }
+
+#[test]
+fn captured_transformed_offsets_chorded_press_target_and_hidden_svg_pointer_events_all() {
+    let mut p = Page::new_sized(
+        r##"<!doctype html><body style="margin:0">
+        <canvas id="cv" width="100" height="100"
+                style="position:absolute;left:0;top:0;width:100px;height:100px;transform-origin:0 0;transform:scale(2)"></canvas>
+        <button id="cap" style="position:absolute;left:220px;top:10px;width:70px;height:30px">Cap</button>
+        <a id="lnk" href="#bad" style="position:absolute;left:310px;top:10px;width:70px;height:30px;display:block">Link</a>
+        <div id="under" style="position:absolute;left:220px;top:70px;width:100px;height:100px"></div>
+        <svg id="hidsvg" viewBox="0 0 100 100"
+             style="position:absolute;left:220px;top:70px;width:100px;height:100px;visibility:hidden">
+            <rect id="hitrect" x="0" y="0" width="50" height="100" fill="red" pointer-events="all"/>
+            <rect id="missrect" x="50" y="0" width="50" height="100" fill="blue"/>
+        </svg>
+        <script>
+        window.__cv = [];
+        const cv = document.getElementById('cv');
+        cv.addEventListener('pointerdown', e => {
+            cv.setPointerCapture(e.pointerId);
+            window.__cv.push('d:' + Math.round(e.offsetX));
+        });
+        cv.addEventListener('pointermove', e => window.__cv.push('m:' + Math.round(e.offsetX)));
+        cv.addEventListener('pointerup', e => window.__cv.push('u:' + Math.round(e.offsetX)));
+
+        window.__chord = [];
+        const cap = document.getElementById('cap');
+        const lnk = document.getElementById('lnk');
+        cap.addEventListener('pointerdown', e => {
+            if (e.button === 1) cap.setPointerCapture(e.pointerId);
+        });
+        cap.addEventListener('mousedown', e => {
+            if (e.button === 0) {
+                window.__chord.push('cap-down');
+                cap.releasePointerCapture(1);
+            }
+        });
+        lnk.addEventListener('click', e => {
+            e.preventDefault();
+            window.__chord.push('lnk-click');
+        });
+        document.getElementById('hitrect').addEventListener('click', () => window.__chord.push('hitrect-click'));
+        </script></body>"##,
+        450,
+        240,
+    );
+    let vp = p.vp();
+
+    // 1. Canvas scaled 2x at origin (0,0): screen x=40 -> offsetX=20; moving 10px right -> x=50 -> offsetX=25!
+    p.mouse_down(vp.x + 40.0, vp.y + 40.0);
+    p.mouse_move(vp.x + 50.0, vp.y + 40.0);
+    p.mouse_up(vp.x + 50.0, vp.y + 40.0);
+    assert_eq!(p.eval("window.__cv.join('|')"), "d:20|m:25|u:25");
+
+    // 2. Middle-press on #cap (captures), chorded Left press over #lnk releases capture in cap's mousedown,
+    // then Left release over #lnk must NOT click #lnk (effective press target was #cap, LCA is body!).
+    p.app.handle_event(
+        WindowEvent::MouseDown {
+            button: MouseButton::Middle,
+            x: vp.x + 250.0,
+            y: vp.y + 25.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    p.mouse_move(vp.x + 340.0, vp.y + 25.0);
+    p.mouse_down(vp.x + 340.0, vp.y + 25.0);
+    p.mouse_up(vp.x + 340.0, vp.y + 25.0);
+    p.app.handle_event(
+        WindowEvent::MouseUp {
+            button: MouseButton::Middle,
+            x: vp.x + 340.0,
+            y: vp.y + 25.0,
+            modifiers: Modifiers::default(),
+        },
+        &mut p.window,
+    );
+    assert_eq!(p.eval("window.__chord.join('|')"), "cap-down");
+
+    // 3. visibility:hidden <svg> with child pointer-events="all" (#hitrect) must hit #hitrect in BOTH
+    // elementFromPoint and native click, while default visibility-dependent #missrect falls through to #under.
+    assert_eq!(p.eval("document.elementFromPoint(240, 110).id"), "hitrect");
+    assert_eq!(p.eval("document.elementFromPoint(290, 110).id"), "under");
+    p.mouse_down(vp.x + 240.0, vp.y + 110.0);
+    p.mouse_up(vp.x + 240.0, vp.y + 110.0);
+    assert_eq!(p.eval("window.__chord.join('|')"), "cap-down|hitrect-click");
+}

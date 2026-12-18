@@ -69,7 +69,13 @@ impl Location {
     }
 }
 
-fn boundaries(js: &mut JsRuntime, before: &[NodeId], after: &[NodeId], init: &DomEventInit) {
+fn boundaries(
+    js: &mut JsRuntime,
+    before: &[NodeId],
+    after: &[NodeId],
+    init: &DomEventInit,
+    offset_for: impl Fn(&JsRuntime, NodeId, f32, f32) -> Option<(f32, f32)>,
+) {
     let from = before.first().copied();
     let to = after.first().copied();
     let shared = before
@@ -101,10 +107,10 @@ fn boundaries(js: &mut JsRuntime, before: &[NodeId], after: &[NodeId], init: &Do
                 ..init.clone()
             };
             if Some(id) != to
-                && let Some((left, top, _, _)) = js.client_box(id)
+                && let Some((ox, oy)) = offset_for(js, id, event.client_x, event.client_y)
             {
-                event.offset_x = event.client_x - left;
-                event.offset_y = event.client_y - top;
+                event.offset_x = ox;
+                event.offset_y = oy;
             }
             dispatch_dom_event(js, Some(id), event);
         };
@@ -156,13 +162,32 @@ impl Tab {
             }
             self.hover_style_dirty = true;
         }
+        let layout = self.layout.as_deref();
+        let scroll_x = self.scroll_x;
+        let scroll_y = self.scroll_y;
+        let zoom = self.zoom;
+        let elem_scroll_x = &self.elem_scroll_x;
+        let elem_scroll_y = &self.elem_scroll_y;
         let js = self.js.as_mut().unwrap();
         js.view
             .sources
             .interaction
             .hovered
             .clone_from(&self.interaction.hovered);
-        boundaries(js, &old, &self.pointer.path, event);
+        boundaries(js, &old, &self.pointer.path, event, |rt, nid, cx, cy| {
+            Self::local_offset_for_node(
+                layout,
+                scroll_x,
+                scroll_y,
+                zoom,
+                elem_scroll_x,
+                elem_scroll_y,
+                rt,
+                nid,
+                cx,
+                cy,
+            )
+        });
         if js.dom_mutated {
             self.needs_style_and_layout = true;
             self.needs_repaint = true;
@@ -222,10 +247,21 @@ impl Tab {
         self.pointer.retest_after = None;
         let Some(js) = self.js.as_ref() else { return };
         if let Some(cap) = captured
-            && let Some((left, top, _, _)) = js.client_box(cap)
+            && let Some((ox, oy)) = Self::local_offset_for_node(
+                self.layout.as_deref(),
+                self.scroll_x,
+                self.scroll_y,
+                self.zoom,
+                &self.elem_scroll_x,
+                &self.elem_scroll_y,
+                js,
+                cap,
+                event.client_x,
+                event.client_y,
+            )
         {
-            event.offset_x = event.client_x - left;
-            event.offset_y = event.client_y - top;
+            event.offset_x = ox;
+            event.offset_y = oy;
         }
         let target = captured
             .or_else(|| hit.map(|h| h.node))

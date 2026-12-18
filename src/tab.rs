@@ -5048,6 +5048,39 @@ impl Tab {
         true
     }
 
+    /// Inverse-maps viewport CSS coordinates `(client_x, client_y)` into `node`'s
+    /// local border-box offset, matching ordinary hit testing under CSS transforms.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_offset_for_node(
+        layout: Option<&LayoutTree>,
+        scroll_x: f32,
+        scroll_y: f32,
+        zoom: f32,
+        elem_scroll_x: &HashMap<NodeId, f32>,
+        elem_scroll_y: &HashMap<NodeId, f32>,
+        js: &JsRuntime,
+        node: NodeId,
+        client_x: f32,
+        client_y: f32,
+    ) -> Option<(f32, f32)> {
+        let scale = zoom.max(0.1);
+        if let Some(tree) = layout {
+            let offsets = ScrollAxes { x: elem_scroll_x, y: elem_scroll_y };
+            if let Some(off) = tree.viewport_point_to_node_offset(
+                node,
+                client_x,
+                client_y,
+                scroll_x / scale,
+                scroll_y / scale,
+                Some(&offsets),
+            ) {
+                return Some(off);
+            }
+        }
+        js.client_box(node)
+            .map(|(left, top, _, _)| (client_x - left, client_y - top))
+    }
+
     fn lowest_common_inclusive_ancestor(doc: &Document, a: NodeId, b: NodeId) -> Option<NodeId> {
         if a == b {
             return doc.as_element(a).map(|_| a);
@@ -5386,12 +5419,9 @@ impl Tab {
                 self.selecting_text = true;
                 self.sel_anchor_page = Some(page_pt);
             }
-
-            let down_node = hit.as_ref().map(|h| h.node);
-            self.press_target = down_node;
-            self.set_active_node(down_node);
         }
 
+        let mut effective_left_target: Option<NodeId> = hit.as_ref().map(|h| h.node);
         let mut start_range_node: Option<(NodeId, String)> = None;
         let mut open_select_node: Option<NodeId> = None;
 
@@ -5423,10 +5453,25 @@ impl Tab {
                 .or_else(|| {
                     if button == MouseButton::Right { js.doc.document_element() } else { None }
                 });
+            if button == MouseButton::Left {
+                effective_left_target = target;
+                js.view.sources.interaction.active = target;
+            }
             let (ox, oy) = if let Some(cap) = captured
-                && let Some((left, top, _, _)) = js.client_box(cap)
+                && let Some(off) = Self::local_offset_for_node(
+                    self.layout.as_deref(),
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
+                    js,
+                    cap,
+                    client_x,
+                    client_y,
+                )
             {
-                (client_x - left, client_y - top)
+                off
             } else {
                 (base_init.offset_x, base_init.offset_y)
             };
@@ -5514,6 +5559,10 @@ impl Tab {
             }
             self.bump_paint_epoch();
             self.needs_repaint = true;
+        }
+        if button == MouseButton::Left {
+            self.press_target = effective_left_target;
+            self.set_active_node(effective_left_target);
         }
 
         if let Some((range_id, initial_value)) = start_range_node {
@@ -5603,23 +5652,35 @@ impl Tab {
             js.set_pointer_active(1, true, false);
             if let Some(cap) = captured {
                 had_capture = true;
-                let (ox, oy) = js
-                    .client_box(cap)
-                    .map(|(l, t, _, _)| (client_x - l, client_y - t))
-                    .unwrap_or((client_x, client_y));
+                let (ox, oy) = Self::local_offset_for_node(
+                    self.layout.as_deref(),
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
+                    js,
+                    cap,
+                    client_x,
+                    client_y,
+                )
+                .unwrap_or((client_x, client_y));
+                let cap_init = DomEventInit {
+                    offset_x: ox,
+                    offset_y: oy,
+                    ..init.clone()
+                };
                 let _ = dispatch_dom_event(
                     js,
                     Some(cap),
                     DomEventInit {
                         event_type: String::from("pointerup"),
                         cancelable: true,
-                        offset_x: ox,
-                        offset_y: oy,
                         bubbles: true,
-                        ..init.clone()
+                        ..cap_init.clone()
                     },
                 );
-                js.implicit_release_pointer_capture(1, &init);
+                js.implicit_release_pointer_capture(1, &cap_init);
             }
             js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
         }
@@ -5823,9 +5884,20 @@ impl Tab {
                     if right_click { js.doc.document_element() } else { None }
                 });
             let (ox, oy) = if let Some(cap) = captured
-                && let Some((left, top, _, _)) = js.client_box(cap)
+                && let Some(off) = Self::local_offset_for_node(
+                    self.layout.as_deref(),
+                    self.scroll_x,
+                    self.scroll_y,
+                    self.zoom,
+                    &self.elem_scroll_x,
+                    &self.elem_scroll_y,
+                    js,
+                    cap,
+                    client_x,
+                    client_y,
+                )
             {
-                (client_x - left, client_y - top)
+                off
             } else {
                 (base_ox, base_oy)
             };
@@ -5860,7 +5932,12 @@ impl Tab {
                 },
             );
             if release {
-                js.implicit_release_pointer_capture(1, &base_init);
+                let release_init = DomEventInit {
+                    offset_x: ox,
+                    offset_y: oy,
+                    ..base_init
+                };
+                js.implicit_release_pointer_capture(1, &release_init);
                 js.set_pointer_active(1, vp_rect.contains(sx, sy), false);
             }
 
@@ -5919,9 +5996,20 @@ impl Tab {
                 };
                 if let Some(id) = resolved_click_target {
                     let (cx, cy) = if Some(id) != hit.as_ref().map(|h| h.node)
-                        && let Some((left, top, _, _)) = js.client_box(id)
+                        && let Some(off) = Self::local_offset_for_node(
+                            self.layout.as_deref(),
+                            self.scroll_x,
+                            self.scroll_y,
+                            self.zoom,
+                            &self.elem_scroll_x,
+                            &self.elem_scroll_y,
+                            js,
+                            id,
+                            client_x,
+                            client_y,
+                        )
                     {
-                        (client_x - left, client_y - top)
+                        off
                     } else {
                         (ox, oy)
                     };

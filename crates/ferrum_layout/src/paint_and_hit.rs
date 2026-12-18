@@ -1422,8 +1422,8 @@ fn visit_hits(
             });
         match step.phase {
             Phase::Box | Phase::Replaced => {
-                if ln.style.visibility_hidden
-                    || (ln.style.pointer_events_none && !is_svg_replaced)
+                if ((ln.style.visibility_hidden || ln.style.pointer_events_none)
+                    && !is_svg_replaced)
                     || ln.dom_node.is_none()
                 {
                     continue;
@@ -1596,7 +1596,10 @@ fn visit_hits(
                                 return;
                             }
                         }
-                        if !ln.style.pointer_events_none && visit(step.index, id, bb) {
+                        if !ln.style.pointer_events_none
+                            && !ln.style.visibility_hidden
+                            && visit(step.index, id, bb)
+                        {
                             return;
                         }
                     } else if visit(step.index, id, bb) {
