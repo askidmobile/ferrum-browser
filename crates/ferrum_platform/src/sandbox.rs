@@ -297,6 +297,12 @@ impl Process {
             TerminateJobObject(self.job.as_raw_handle(), 1);
         }
     }
+    /// Query the child's OS exit code without blocking; returns `Ok(None)` if
+    /// the process is still running.
+    pub fn exit_code(&self) -> io::Result<Option<u32>> {
+        self.wait(Duration::ZERO)
+    }
+
     pub fn wait(&self, timeout: Duration) -> io::Result<Option<u32>> {
         let ms = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
         // SAFETY: the handle stays live during both calls.

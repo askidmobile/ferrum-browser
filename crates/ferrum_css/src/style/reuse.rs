@@ -1,14 +1,13 @@
 //! Retain the unanimated cascade, separately from the sampled styles seen
 //! by script and layout. No global keys or pointers into a previous document.
 use super::{
-    RuleIndex, cascade, compute_node,
+    RuleIndex, adjust_box, cascade, compute_element_style_with_index, compute_node, flat_parent,
     filter::{Filter, Relation},
     ua_stylesheet,
 };
 use crate::selector::{Combinator, ComplexSelector, CompoundSelector, PseudoClass, Specificity};
 use crate::{
-    BoxSizing, ComputedStyle, Display, InteractionState, IntrinsicSize, LengthVal, MediaViewport,
-    ObjectFit, Position, Stylesheet,
+    ComputedStyle, Display, InteractionState, MediaViewport, Stylesheet,
 };
 use ferrum_html::{Document, ElementData, Namespace, NodeId, NodeKind};
 use std::{
@@ -20,6 +19,14 @@ use std::{
 struct HoverIndex {
     any_hover: bool,
     has_hover: bool,
+    /// `:host(:hover) ...` or `:host(:hover) { --var: ... }` affecting shadow descendants.
+    host_descendant_hover: bool,
+    /// `:host-context(...:hover...)` affecting shadow hosts (and possibly their shadow trees).
+    host_context_hover: bool,
+    /// `slot:hover::slotted(...)` affecting slotted light-DOM children.
+    slot_hover: bool,
+    /// `host:hover::part(...)` filters affecting exported shadow parts.
+    part_hover: Vec<Filter>,
     /// Subject filters for compounds with `:hover` followed by `+` (next sibling).
     sibling_next: Vec<Filter>,
     /// Subject filters for compounds with `:hover` followed by `~` (or chained `+`).
@@ -47,7 +54,7 @@ impl HoverIndex {
                     .iter()
                     .any(|d| d.property.starts_with("--"));
                 for sel in &rule.selectors {
-                    idx.visit_complex(sel, declares_var);
+                    idx.visit_complex(sel, declares_var, false);
                 }
             }
         }
@@ -95,8 +102,9 @@ impl HoverIndex {
         }
     }
 
-    fn visit_complex(&mut self, sel: &ComplexSelector, declares_var: bool) {
+    fn visit_complex(&mut self, sel: &ComplexSelector, declares_var: bool, in_host: bool) {
         for (i, part) in sel.parts.iter().enumerate() {
+            let is_host = in_host || part.selects_host();
             for ps in &part.pseudos {
                 match ps {
                     PseudoClass::Has(rel) => {
@@ -105,14 +113,26 @@ impl HoverIndex {
                             self.has_hover = true;
                         }
                     }
+                    PseudoClass::HostContext(list) => {
+                        if list.iter().any(Self::complex_has_hover) {
+                            self.any_hover = true;
+                            self.host_context_hover = true;
+                        }
+                        for sub in list {
+                            self.visit_complex(sub, false, false);
+                        }
+                    }
+                    PseudoClass::Host(list) => {
+                        for sub in list {
+                            self.visit_complex(sub, declares_var, true);
+                        }
+                    }
                     PseudoClass::Not(list)
                     | PseudoClass::Is(list)
                     | PseudoClass::Where(list)
-                    | PseudoClass::Host(list)
-                    | PseudoClass::HostContext(list)
                     | PseudoClass::Slotted(list) => {
                         for sub in list {
-                            self.visit_complex(sub, declares_var);
+                            self.visit_complex(sub, declares_var, is_host);
                         }
                     }
                     _ => {}
@@ -123,6 +143,12 @@ impl HoverIndex {
             }
             self.any_hover = true;
             let filter = Self::compound_filter(part);
+            if part.projects_slot() {
+                self.slot_hover = true;
+            }
+            if part.projects_part() {
+                Self::push_unique(&mut self.part_hover, filter);
+            }
             if i + 1 < sel.parts.len() {
                 match sel.combinators[i] {
                     Combinator::NextSibling => {
@@ -140,11 +166,19 @@ impl HoverIndex {
                         Self::push_unique(&mut self.sibling_subsequent, filter);
                     }
                     Combinator::Child | Combinator::Descendant => {
-                        Self::push_unique(&mut self.ancestor_or_vars, filter);
+                        if is_host {
+                            self.host_descendant_hover = true;
+                        } else {
+                            Self::push_unique(&mut self.ancestor_or_vars, filter);
+                        }
                     }
                 }
             } else if declares_var {
-                Self::push_unique(&mut self.ancestor_or_vars, filter);
+                if is_host {
+                    self.host_descendant_hover = true;
+                } else {
+                    Self::push_unique(&mut self.ancestor_or_vars, filter);
+                }
             }
         }
     }
@@ -170,6 +204,7 @@ impl StyleCache {
         true
     }
     pub fn has_sizes(&self) -> bool { !self.sizes.is_empty() }
+    pub fn has_viewport(&self) -> bool { self.viewport.is_some() }
 
     pub fn covers(&self, sheets: &[Rc<Stylesheet>], viewport: MediaViewport) -> bool {
         self.viewport == Some((viewport.width, viewport.height, viewport.dark_mode, viewport.reduced_motion))
@@ -179,6 +214,79 @@ impl StyleCache {
                 .iter()
                 .zip(sheets)
                 .all(|(a, b)| Rc::ptr_eq(a, b))
+    }
+
+    /// Computes a single connected element's style on demand (e.g. inside a
+    /// `display: none` subtree for `getComputedStyle`), reusing the cached
+    /// `RuleIndex` and already-computed ancestor styles when available.
+    pub fn compute_one(
+        &mut self,
+        doc: &Document,
+        target: NodeId,
+        author: &[Rc<Stylesheet>],
+        viewport: MediaViewport,
+        interaction: &InteractionState,
+        known_styles: &HashMap<NodeId, ComputedStyle>,
+    ) -> Option<ComputedStyle> {
+        let sheets: Vec<_> = std::iter::once(ua_stylesheet())
+            .chain(author.iter().map(Rc::as_ref))
+            .collect();
+        if !self.covers(author, viewport) {
+            let key = (
+                viewport.width,
+                viewport.height,
+                viewport.dark_mode,
+                viewport.reduced_motion,
+            );
+            self.index = RuleIndex::build(&sheets, viewport);
+            self.hover = HoverIndex::build(&sheets, viewport);
+            self.sheets = author.to_vec();
+            self.viewport = Some(key);
+            self.nodes = Elements::default();
+        }
+        compute_element_style_with_index(
+            doc,
+            doc.root(),
+            target,
+            &sheets,
+            &self.index,
+            viewport,
+            interaction,
+            &self.sizes,
+            known_styles,
+        )
+    }
+
+    /// Computes a single element's style using the already-indexed stylesheets
+    /// and viewport from the most recent cascade without re-collecting sheets.
+    pub fn compute_one_with_current(
+        &self,
+        doc: &Document,
+        target: NodeId,
+        interaction: &InteractionState,
+        known_styles: &HashMap<NodeId, ComputedStyle>,
+    ) -> Option<ComputedStyle> {
+        let (width, height, dark_mode, reduced_motion) = self.viewport?;
+        let viewport = MediaViewport {
+            width,
+            height,
+            dark_mode,
+            reduced_motion,
+        };
+        let sheets: Vec<_> = std::iter::once(ua_stylesheet())
+            .chain(self.sheets.iter().map(Rc::as_ref))
+            .collect();
+        compute_element_style_with_index(
+            doc,
+            doc.root(),
+            target,
+            &sheets,
+            &self.index,
+            viewport,
+            interaction,
+            &self.sizes,
+            known_styles,
+        )
     }
 
     /// Keep rule numbers valid by retaining the exact ordered immutable sheets.
@@ -201,13 +309,41 @@ impl StyleCache {
             self.viewport = Some(key);
             self.nodes = Elements::default();
         }
+        if self.index.relational.len() > 128 {
+            self.nodes = Elements::default();
+            return cascade(
+                doc,
+                doc.root(),
+                &sheets,
+                &self.index,
+                viewport,
+                interaction,
+                None,
+                &self.sizes,
+            );
+        }
+        // On cold start, cascade first so `display: none` subtrees (such as a
+        // 130K-option `<datalist>`) are never materialized into `Elements`.
+        if self.nodes.entries.is_empty() {
+            let styles = cascade(
+                doc,
+                doc.root(),
+                &sheets,
+                &self.index,
+                viewport,
+                interaction,
+                None,
+                &self.sizes,
+            );
+            if !self.nodes.populate(doc, interaction, &self.index.relational, &styles) {
+                self.nodes = Elements::default();
+            }
+            return styles;
+        }
         // Shadow hosts, shadow-scoped nodes, and slotted light-DOM children
         // always recompute fresh (never_reuse), while pure light-DOM subtrees
         // safely reuse cached styles even when the document has shadow roots.
-        let cache = if doc.nodes.len() <= 131072
-            && self.index.relational.len() <= 128
-            && self.nodes.prepare(doc, interaction, &self.index.relational)
-        {
+        let cache = if self.nodes.prepare(doc, interaction, &self.index.relational) {
             Some(&mut self.nodes)
         } else {
             self.nodes = Elements::default();
@@ -230,9 +366,9 @@ impl StyleCache {
     /// container sizes, focus/active/visited).
     ///
     /// Returns `Some(updated_nodes)` containing only the recomputed nodes (typically
-    /// 2-20 nodes instead of 15,000+ on Wikipedia), or `None` when a full `compute()`
-    /// fallback is required (e.g. `:has(:hover)`, shadow DOM, container sizes, or
-    /// uncached state).
+    /// 2-20 nodes instead of 15,000+), or `None` when a full `compute()` fallback
+    /// is required (e.g. `:has(:hover)`, container sizes, `display: none` toggle,
+    /// or huge hovered subtrees).
     pub fn compute_hover_delta(
         &mut self,
         doc: &Document,
@@ -243,8 +379,6 @@ impl StyleCache {
         current_styles: &HashMap<NodeId, ComputedStyle>,
     ) -> Option<HashMap<NodeId, ComputedStyle>> {
         if !self.covers(author, viewport)
-            || self.nodes.entries.is_empty()
-            || doc.has_shadow_trees()
             || self.has_sizes()
             || self.hover.has_hover
         {
@@ -255,12 +389,9 @@ impl StyleCache {
         }
         let root_html = doc.document_element()?;
         let mut root_font_size = current_styles.get(&root_html)?.font_size.max(1.0);
-        // Validate every changed node exists in our live cache before doing local work.
+        // Validate every changed node is a styled element in the current snapshot.
         for &id in changed_nodes {
-            if !self.nodes.entries.contains_key(&id) || !current_styles.contains_key(&id) {
-                return None;
-            }
-            if doc.as_element(id).is_none() {
+            if !current_styles.contains_key(&id) || doc.as_element(id).is_none() {
                 return None;
             }
         }
@@ -273,6 +404,9 @@ impl StyleCache {
             return Some(HashMap::new());
         }
 
+        let has_shadows = doc.has_shadow_trees();
+        let filter_tree = !has_shadows;
+        let dom_unchanged = self.nodes.dom_generation == doc.dirty_generation;
         let changed_set: HashSet<NodeId> = changed_nodes.iter().copied().collect();
         let mut work_roots: Vec<NodeId> = Vec::with_capacity(changed_nodes.len() * 2);
         let mut work_seen: HashSet<NodeId> = HashSet::with_capacity(changed_nodes.len() * 2);
@@ -298,7 +432,7 @@ impl StyleCache {
                 let mut cur = doc.nodes[id.0].next_sibling;
                 let mut added = 0usize;
                 while let Some(sib) = cur {
-                    if doc.as_element(sib).is_some() {
+                    if doc.as_element(sib).is_some() && current_styles.contains_key(&sib) {
                         if added >= 256 {
                             return None;
                         }
@@ -311,7 +445,9 @@ impl StyleCache {
                 let mut cur = doc.nodes[id.0].next_sibling;
                 while let Some(sib) = cur {
                     if doc.as_element(sib).is_some() {
-                        push_root(sib);
+                        if current_styles.contains_key(&sib) {
+                            push_root(sib);
+                        }
                         break;
                     }
                     cur = doc.nodes[sib.0].next_sibling;
@@ -319,10 +455,10 @@ impl StyleCache {
             }
         }
 
-        // Order roots shallowest-first so ancestor recomputation precedes descendants.
+        // Order roots shallowest-first in the flat tree so ancestor recomputation precedes descendants.
         let depth_of = |mut n: NodeId| -> usize {
             let mut d = 0usize;
-            while let Some(p) = doc.nodes[n.0].parent {
+            while let Some(p) = flat_parent(doc, n) {
                 d += 1;
                 n = p;
                 if d > 512 {
@@ -346,9 +482,13 @@ impl StyleCache {
             if visited.contains(&root_id) {
                 continue;
             }
-            // Build ancestor filter chain from <html> down to parent(root_id).
+            // Build flat-tree ancestor chain from <html> down to flat_parent(root_id).
             let mut chain: Vec<NodeId> = Vec::with_capacity(16);
-            let mut cur = doc.nodes[root_id.0].parent;
+            let mut cur = if root_id == root_html {
+                None
+            } else {
+                flat_parent(doc, root_id)
+            };
             while let Some(p) = cur {
                 if doc.as_element(p).is_some() {
                     chain.push(p);
@@ -356,14 +496,22 @@ impl StyleCache {
                 if p == root_html {
                     break;
                 }
-                cur = doc.nodes[p.0].parent;
+                if chain.len() > 512 {
+                    return None;
+                }
+                cur = flat_parent(doc, p);
+            }
+            if root_id != root_html && chain.last().copied() != Some(root_html) {
+                return None;
             }
             chain.reverse();
 
             let mut anc_filter = Filter::default();
             let mut parent_items = false;
             for &anc in &chain {
-                if let Some(el) = doc.as_element(anc) {
+                if filter_tree
+                    && let Some(el) = doc.as_element(anc)
+                {
                     anc_filter = Filter::element(anc_filter, el);
                 }
                 let st = updated
@@ -385,7 +533,11 @@ impl StyleCache {
                 let Some(el) = doc.as_element(node) else {
                     continue;
                 };
-                let filter = Filter::element(ancestor_filter, el);
+                let filter = if filter_tree {
+                    Filter::element(ancestor_filter, el)
+                } else {
+                    Filter::unrestricted()
+                };
                 let inherited = parent
                     .and_then(|id| updated.get(&id).or_else(|| current_styles.get(&id)))
                     .unwrap_or(&root_default);
@@ -403,40 +555,7 @@ impl StyleCache {
                     &sheets,
                     &containers,
                 );
-                if node != root_html && doc.fullscreen.contains(&node) {
-                    style.position = Position::Fixed;
-                    style.box_sizing = BoxSizing::BorderBox;
-                    style.transforms = Default::default();
-                    style.margin_left = LengthVal::zero();
-                    style.margin_right = LengthVal::zero();
-                    style.margin_top = LengthVal::zero();
-                    style.margin_bottom = LengthVal::zero();
-                    style.left = LengthVal::zero();
-                    style.right = LengthVal::zero();
-                    style.top = LengthVal::zero();
-                    style.bottom = LengthVal::zero();
-                    style.width = LengthVal::Px(viewport.width);
-                    style.height = LengthVal::Px(viewport.height);
-                    style.width_intrinsic = IntrinsicSize::None;
-                    style.min_width_intrinsic = IntrinsicSize::None;
-                    style.max_width_intrinsic = IntrinsicSize::None;
-                    style.height_intrinsic = IntrinsicSize::None;
-                    style.min_width = LengthVal::zero();
-                    style.min_height = LengthVal::zero();
-                    style.max_width = LengthVal::None;
-                    style.max_height = LengthVal::None;
-                    if style.object_fit == ObjectFit::Fill {
-                        style.object_fit = ObjectFit::Contain;
-                    }
-                }
-                if item || doc.fullscreen.contains(&node) {
-                    style.display = match style.display {
-                        Display::Inline | Display::InlineBlock => Display::Block,
-                        Display::InlineFlex => Display::Flex,
-                        Display::InlineGrid => Display::Grid,
-                        other => other,
-                    };
-                }
+                adjust_box(doc, node, node == root_html, item, viewport, &mut style);
                 let old_opt = current_styles.get(&node);
                 if node == root_html
                     && old_opt.is_some_and(|o| (o.font_size - style.font_size).abs() > 1e-4)
@@ -444,13 +563,22 @@ impl StyleCache {
                     // Root `rem` unit changed; fall back to full document cascade.
                     return None;
                 }
+                let was_hidden = old_opt.is_some_and(|o| o.display == Display::None);
+                let is_hidden = style.display == Display::None;
+                if was_hidden != is_hidden {
+                    // Toggling `display: none` reveals or hides descendants; run full cascade.
+                    return None;
+                }
                 let own_differs = old_opt.is_none_or(|o| hover_style_differs(o, &style));
-                let node_matches_anc_hover = changed_set.contains(&node)
-                    && !self.hover.ancestor_or_vars.is_empty()
-                    && {
-                        let ef = Filter::element(Filter::default(), el);
-                        self.hover.ancestor_or_vars.iter().any(|f| ef.permits(*f))
-                    };
+                let node_matches_anc_hover = changed_set.contains(&node) && {
+                    let is_host = has_shadows && doc.shadow_root(node).is_some();
+                    let ef = Filter::element(Filter::default(), el);
+                    self.hover.ancestor_or_vars.iter().any(|f| ef.permits(*f))
+                        || (has_shadows && self.hover.host_context_hover)
+                        || (is_host && self.hover.host_descendant_hover)
+                        || (is_host && self.hover.part_hover.iter().any(|f| ef.permits(*f)))
+                        || (has_shadows && self.hover.slot_hover && doc.is_slot(node))
+                };
                 let next_force = force_descend || node_matches_anc_hover;
                 let items = matches!(
                     style.display,
@@ -459,6 +587,28 @@ impl StyleCache {
                 let descend = next_force || own_differs;
                 updated.insert(node, style);
                 if descend && depth < 512 {
+                    if is_hidden {
+                        // Hidden subtrees only contain styled SVG paths; skip non-SVG hidden children.
+                        if dom_unchanged
+                            && self
+                                .nodes
+                                .entries
+                                .get(&node)
+                                .is_some_and(|e| e.svg_descendants == Some(false))
+                        {
+                            continue;
+                        }
+                        let mut children: Vec<NodeId> = doc
+                            .flat_elements(node)
+                            .into_iter()
+                            .filter(|c| current_styles.contains_key(c))
+                            .collect();
+                        children.reverse();
+                        for child in children {
+                            stack.push((child, Some(node), depth + 1, items, filter, next_force));
+                        }
+                        continue;
+                    }
                     if updated.len() > 2048 {
                         // Huge subtree hover (e.g. body:hover changing color); fall back cleanly.
                         return None;
@@ -543,15 +693,8 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
         || old.background_pattern != new.background_pattern
         || old.background_pos_x != new.background_pos_x
         || old.background_pos_y != new.background_pos_y
-        || old.background_layers.len() != new.background_layers.len()
-        || old.background_layers.iter().zip(&new.background_layers).any(|(a, b)| {
-            a.pattern != b.pattern || a.pos_x != b.pos_x || a.pos_y != b.pos_y
-        })
-        || !match (&old.background_gradient, &new.background_gradient) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            _ => false,
-        }
+        || old.background_layers != new.background_layers
+        || old.background_gradient != new.background_gradient
         || old.fill != new.fill
         || old.stroke != new.stroke
         || old.vector != new.vector
@@ -603,13 +746,9 @@ fn hover_style_differs(old: &ComputedStyle, new: &ComputedStyle) -> bool {
             (None, None) => false,
             _ => true,
         }
-        || old.after_positioned.is_some() != new.after_positioned.is_some()
+        || old.after_positioned != new.after_positioned
         || old.mask_image_url != new.mask_image_url
-        || match (&old.mask_gradients, &new.mask_gradients) {
-            (Some(a), Some(b)) => !std::rc::Rc::ptr_eq(a, b),
-            (None, None) => false,
-            _ => true,
-        }
+        || old.mask_gradients != new.mask_gradients
         || old.content_url != new.content_url
         || old.appearance_none != new.appearance_none
         || old.accent_color != new.accent_color
@@ -643,6 +782,7 @@ struct Entry {
     relations: u128,
     order_changed: bool,
     never_reuse: bool,
+    svg_descendants: Option<bool>,
     invalid: bool,
     seen: bool,
     style: Option<ComputedStyle>,
@@ -661,6 +801,7 @@ impl Entry {
             relations: 0,
             order_changed: true,
             never_reuse: false,
+            svg_descendants: None,
             invalid: true,
             seen: false,
             style: None,
@@ -670,6 +811,32 @@ impl Entry {
 #[derive(Default)]
 pub(super) struct Elements {
     entries: HashMap<NodeId, Entry>,
+    dom_generation: u64,
+    dom_unchanged: bool,
+}
+
+fn is_empty_element(doc: &Document, node: NodeId) -> bool {
+    let mut cur = doc.nodes.get(node.0).and_then(|n| n.first_child);
+    while let Some(id) = cur {
+        match &doc.nodes[id.0].kind {
+            NodeKind::Comment(_) => {}
+            NodeKind::Text(t) if t.is_empty() => {}
+            _ => return false,
+        }
+        cur = doc.nodes[id.0].next_sibling;
+    }
+    true
+}
+
+fn has_styled_child(doc: &Document, node: NodeId, styles: &HashMap<NodeId, ComputedStyle>) -> bool {
+    let mut cur = doc.nodes.get(node.0).and_then(|n| n.first_child);
+    while let Some(id) = cur {
+        if doc.as_element(id).is_some() && styles.contains_key(&id) {
+            return true;
+        }
+        cur = doc.nodes[id.0].next_sibling;
+    }
+    false
 }
 
 impl Elements {
@@ -685,6 +852,121 @@ impl Elements {
             e.invalid = false;
         }
     }
+    pub(super) fn known_no_svg(&self, id: NodeId) -> bool {
+        self.dom_unchanged
+            && self
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.svg_descendants == Some(false))
+    }
+    pub(super) fn set_has_svg(&mut self, id: NodeId, has_svg: bool) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.svg_descendants = Some(has_svg);
+        }
+    }
+    fn populate(
+        &mut self,
+        doc: &Document,
+        interaction: &InteractionState,
+        relational: &[Relation],
+        styles: &HashMap<NodeId, ComputedStyle>,
+    ) -> bool {
+        let Some(root) = doc.document_element() else {
+            return false;
+        };
+        let within: HashSet<_> = interaction
+            .focused
+            .into_iter()
+            .flat_map(|id| doc.ancestors(id))
+            .collect();
+        let active_chain: HashSet<_> = interaction
+            .active
+            .into_iter()
+            .flat_map(|id| std::iter::once(id).chain(doc.event_path(id, true)))
+            .collect();
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        let mut visit = vec![root];
+        while let Some(node) = visit.pop() {
+            let Some(el) = doc.as_element(node) else {
+                continue;
+            };
+            count += 1;
+            bytes = bytes.saturating_add(el.tag_name.len());
+            for (name, value) in &el.attributes {
+                bytes = bytes.saturating_add(
+                    name.len() + value.len() + std::mem::size_of::<(String, String)>(),
+                );
+            }
+            if count > 65536 || bytes > 32 * 1024 * 1024 {
+                return false;
+            }
+            let empty = is_empty_element(doc, node);
+            let has_shadow = doc.shadow_root(node).is_some();
+            let parent_id = doc.nodes[node.0].parent;
+            let parent_has_shadow = parent_id.is_some_and(|p| doc.shadow_root(p).is_some());
+            let shadow_affected = has_shadow
+                || parent_has_shadow
+                || doc.shadow_scope(node).is_some()
+                || doc.assigned_slot(node).is_some();
+            let state = State {
+                namespace: el.namespace,
+                parent: parent_id,
+                flags: [
+                    el.input_value.is_empty(),
+                    el.checked,
+                    el.selected,
+                    el.disabled,
+                    empty,
+                    doc.fullscreen.contains(&node),
+                    interaction.focused == Some(node),
+                    active_chain.contains(&node),
+                    interaction.hovered.contains(&node),
+                    within.contains(&node),
+                    el.tag_name == "a"
+                        && el
+                            .get_attr("href")
+                            .is_some_and(|h| interaction.visited_hrefs.contains(h)),
+                    has_shadow,
+                    doc.is_modal_dialog(node),
+                    doc.is_defined_element(node),
+                ],
+            };
+            let style = styles.get(&node).cloned();
+            let is_hidden = style.as_ref().is_some_and(|s| s.display == Display::None);
+            let svg_descendants = if is_hidden {
+                Some(has_styled_child(doc, node, styles))
+            } else {
+                None
+            };
+            let skip_children = relational.is_empty() && svg_descendants == Some(false);
+            let children = if skip_children {
+                Vec::new()
+            } else {
+                doc.element_children(node)
+            };
+            let relations = if relational.is_empty() {
+                0
+            } else {
+                Relation::evaluate(relational, doc, node, interaction)
+            };
+            let mut entry = Entry::new(el, state);
+            entry.own_changed = false;
+            entry.subtree_changed = false;
+            entry.order_changed = false;
+            entry.relations = relations;
+            entry.never_reuse = shadow_affected;
+            entry.svg_descendants = svg_descendants;
+            entry.invalid = shadow_affected || style.is_none();
+            entry.style = if shadow_affected { None } else { style };
+            visit.extend(children.iter().rev().copied());
+            entry.children = children;
+            self.entries.insert(node, entry);
+        }
+        self.dom_generation = doc.dirty_generation;
+        self.dom_unchanged = false;
+        true
+    }
     fn prepare(
         &mut self,
         doc: &Document,
@@ -694,6 +976,8 @@ impl Elements {
         let Some(root) = doc.document_element() else {
             return false;
         };
+        self.dom_unchanged = self.dom_generation == doc.dirty_generation;
+        self.dom_generation = doc.dirty_generation;
         let within: HashSet<_> = interaction
             .focused
             .into_iter()
@@ -719,16 +1003,10 @@ impl Elements {
                     name.len() + value.len() + std::mem::size_of::<(String, String)>(),
                 );
             }
-            if count > 32768 || bytes > 16 * 1024 * 1024 {
+            if count > 65536 || bytes > 32 * 1024 * 1024 {
                 return false;
             }
-            let mut children = doc.children(node);
-            let empty = children.iter().all(|id| match &doc.nodes[id.0].kind {
-                NodeKind::Comment(_) => true,
-                NodeKind::Text(t) => t.is_empty(),
-                _ => false,
-            });
-            children.retain(|&id| doc.as_element(id).is_some());
+            let empty = is_empty_element(doc, node);
             let has_shadow = doc.shadow_root(node).is_some();
             let parent_id = doc.nodes[node.0].parent;
             let parent_has_shadow = parent_id.is_some_and(|p| doc.shadow_root(p).is_some());
@@ -769,9 +1047,18 @@ impl Elements {
                 e.tag.clone_from(&el.tag_name);
                 e.attrs.clone_from(&el.attributes);
             }
+            let skip_children = relational.is_empty()
+                && !changed
+                && e.svg_descendants == Some(false)
+                && e.style.as_ref().is_some_and(|s| s.display == Display::None);
+            let children = if skip_children {
+                Vec::new()
+            } else {
+                doc.element_children(node)
+            };
             e.seen = true;
             e.own_changed = changed || (!shadow_affected && e.style.is_none());
-            e.order_changed = e.children != children;
+            e.order_changed = !skip_children && e.children != children;
             e.subtree_changed = e.own_changed || e.order_changed;
             e.later_changed = false;
             e.never_reuse = shadow_affected;
@@ -1205,5 +1492,204 @@ mod tests {
 
         // 5. Subsequent full cache.compute() remains 100% consistent with cached hover flags.
         check(&mut cache, &doc, &sheets, &interaction, vp);
+    }
+
+    #[test]
+    fn ua_hidden_elements_skip_eager_descendant_styles_and_support_on_demand_lookup() {
+        let mut html = String::from(
+            "<html><head><base id='b' href='/'><basefont id='bf'></head><body>\
+             <area id='ar'><param id='pr'><noembed id='ne'>x</noembed><ruby>漢<rp id='rp'>(</rp><rt>h</rt></ruby>\
+             <datalist id='dl' style='color: rgb(17, 136, 51); font-size: 22px; --accent: rgb(180, 40, 200);'>",
+        );
+        for i in 0..500 {
+            html.push_str(&format!("<option id='o{i}' class='opt'>Item {i}</option>"));
+        }
+        html.push_str(
+            "</datalist>\
+             <div id='hidden_svg' style='display:none'><svg id='sp'><defs><path id='p1' d='M0 0'/></defs></svg></div>\
+             <div id='vis'>hello</div></body></html>",
+        );
+        let mut doc = parse_html(&html);
+        let sheets = [Rc::new(parse_stylesheet(
+            ".opt { background-color: var(--accent); font-weight: 700; } #p1 { fill: rgb(1, 2, 3); }",
+        ))];
+        let vp = MediaViewport::default();
+        let interaction = InteractionState::default();
+        let mut cache = StyleCache::default();
+        let styles = cache.compute(&doc, &sheets, vp, &interaction);
+
+        let b = doc.get_element_by_id("b").unwrap();
+        assert!(!styles.contains_key(&b), "<base> inside <head> must not be eagerly styled");
+        for id in ["b", "bf", "ar", "pr", "ne", "rp", "dl"] {
+            let nid = doc.get_element_by_id(id).unwrap();
+            let st = styles.get(&nid).cloned().unwrap_or_else(|| {
+                cache
+                    .compute_one_with_current(&doc, nid, &interaction, &styles)
+                    .expect("on-demand style for hidden element")
+            });
+            assert_eq!(st.display, Display::None, "{id} must be display:none");
+        }
+        // None of the 500 `<option>` descendants should be eagerly materialized in `styles`.
+        assert!(
+            styles.len() < 40,
+            "expected display:none descendants to be skipped, got styles.len()={}",
+            styles.len()
+        );
+        let opt = doc.get_element_by_id("o42").unwrap();
+        assert!(!styles.contains_key(&opt));
+
+        // On-demand computation still resolves inherited color/font-size, custom properties, and author rules.
+        let opt_style = cache
+            .compute_one_with_current(&doc, opt, &interaction, &styles)
+            .expect("on-demand style for <option> inside <datalist>");
+        assert_eq!(opt_style.color, crate::CssColor::rgb(17, 136, 51));
+        assert_eq!(opt_style.font_size, 22.0);
+        assert_eq!(opt_style.background_color, crate::CssColor::rgb(180, 40, 200));
+        assert_eq!(opt_style.font_weight, 700);
+
+        // Hidden SVG sprite sheets stay eagerly styled for `<use>` / paint-server references.
+        let p1 = doc.get_element_by_id("p1").unwrap();
+        assert_eq!(
+            styles[&p1].fill.rgba(styles[&p1].color),
+            Some([1, 2, 3, 255])
+        );
+
+        // Toggling `<datalist>` to `display: block` reveals and styles all descendants accurately.
+        let dl = doc.get_element_by_id("dl").unwrap();
+        doc.set_attribute(dl, "style", "display: block; color: rgb(17, 136, 51);");
+        let revealed = cache.compute(&doc, &sheets, vp, &interaction);
+        assert!(revealed.contains_key(&opt));
+        assert_eq!(revealed[&opt].color, crate::CssColor::rgb(17, 136, 51));
+        // Re-hiding drops descendant styles again.
+        doc.set_attribute(dl, "style", "display: none;");
+        let rehidden = cache.compute(&doc, &sheets, vp, &interaction);
+        assert!(!rehidden.contains_key(&opt));
+    }
+
+    #[test]
+    fn localized_hover_delta_supports_shadow_trees_host_slotted_and_part() {
+        let mut doc = parse_html(
+            "<body><div id='outer' class='outer'>\
+             <div id='host' class='card'><span id='slotted'>S</span></div>\
+             <p id='other'>Other</p></div></body>",
+        );
+        let outer = doc.get_element_by_id("outer").unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let slotted = doc.get_element_by_id("slotted").unwrap();
+        let shadow = doc
+            .attach_shadow(ferrum_html::ShadowRoot {
+                host,
+                closed: false,
+                declarative: false,
+                delegates_focus: false,
+                manual: false,
+                clonable: false,
+                serializable: false,
+            })
+            .unwrap();
+        let btn = doc.create_element(
+            "button",
+            Namespace::Html,
+            vec![("id".into(), "sbtn".into()), ("part".into(), "action".into())],
+        );
+        let slot = doc.create_element("slot", Namespace::Html, vec![]);
+        doc.append_child(shadow, btn);
+        doc.append_child(shadow, slot);
+
+        let doc_sheet = Rc::new(parse_stylesheet(
+            "#host:hover::part(action) { background-color: rgb(10, 20, 30); }",
+        ));
+        let mut shadow_sheet = parse_stylesheet(
+            r#"
+            :host(:hover) { color: rgb(200, 10, 10); }
+            :host(:hover) button { font-weight: 700; }
+            :host-context(.outer:hover) { opacity: 0.5; }
+            button:hover { color: rgb(10, 180, 90); }
+            ::slotted(span:hover) { text-decoration: underline; }
+            "#,
+        );
+        shadow_sheet.scope = Some(shadow);
+        let sheets = [doc_sheet, Rc::new(shadow_sheet)];
+        let vp = MediaViewport::default();
+        let mut cache = StyleCache::default();
+        let mut interaction = InteractionState::default();
+        let mut styles = cache.compute(&doc, &sheets, vp, &interaction);
+
+        let check_delta = |cache: &mut StyleCache,
+                           styles: &mut HashMap<NodeId, ComputedStyle>,
+                           interaction: &InteractionState,
+                           changed: &[NodeId]| {
+            let delta = cache
+                .compute_hover_delta(&doc, &sheets, vp, interaction, changed, styles)
+                .expect("shadow-tree hover must use localized delta");
+            styles.extend(delta);
+            let expected = compute_styles_from_root(
+                &doc,
+                doc.root(),
+                sheets.iter().map(Rc::as_ref),
+                vp,
+                interaction,
+            );
+            assert_eq!(styles.len(), expected.len());
+            for (id, st) in styles.iter() {
+                let exp = &expected[id];
+                assert_eq!(st.color, exp.color, "color mismatch on {id:?}");
+                assert_eq!(st.background_color, exp.background_color, "bg mismatch on {id:?}");
+                assert_eq!(st.font_weight, exp.font_weight, "weight mismatch on {id:?}");
+                assert_eq!(st.opacity, exp.opacity, "opacity mismatch on {id:?}");
+                assert_eq!(st.underline, exp.underline, "underline mismatch on {id:?}");
+            }
+        };
+
+        // 1. Hover button inside shadow root (hover chain includes outer -> host -> btn).
+        interaction.hovered.extend([outer, host, btn]);
+        check_delta(&mut cache, &mut styles, &interaction, &[outer, host, btn]);
+        assert_eq!(styles[&btn].color, crate::CssColor::rgb(10, 180, 90));
+        assert_eq!(styles[&btn].background_color, crate::CssColor::rgb(10, 20, 30));
+        assert_eq!(styles[&btn].font_weight, 700);
+        assert_eq!(styles[&host].opacity, 0.5);
+
+        // 2. Move hover to slotted light-DOM span inside slot (host still hovered -> :host(:hover) color stays on host).
+        interaction.hovered.remove(&btn);
+        interaction.hovered.extend([slot, slotted]);
+        check_delta(&mut cache, &mut styles, &interaction, &[btn, slot, slotted]);
+        assert!(styles[&slotted].underline);
+        assert_eq!(styles[&host].color, crate::CssColor::rgb(200, 10, 10));
+        assert_eq!(styles[&btn].font_weight, 700);
+
+        // 3. Clear hover completely.
+        let prev: Vec<NodeId> = interaction.hovered.iter().copied().collect();
+        interaction.hovered.clear();
+        check_delta(&mut cache, &mut styles, &interaction, &prev);
+        assert!(!styles[&slotted].underline);
+        assert_eq!(styles[&host].opacity, 1.0);
+    }
+
+    #[test]
+    fn visible_svg_wrapper_hidden_by_interaction_retains_svg_styles_in_cache() {
+        let doc = parse_html(
+            "<body><div id='wrap'><svg><defs><path id='p' d='M0 0'/></defs></svg></div></body>",
+        );
+        let wrap = doc.get_element_by_id("wrap").unwrap();
+        let p = doc.get_element_by_id("p").unwrap();
+        let sheets = [Rc::new(parse_stylesheet(
+            "#wrap:hover { display: none; } #p { fill: rgb(12, 34, 56); }",
+        ))];
+        let vp = MediaViewport::default();
+        let mut cache = StyleCache::default();
+        let mut interaction = InteractionState::default();
+
+        // Initial cascade: `#wrap` is visible, so its SVG absence has NOT been scanned.
+        let initial = cache.compute(&doc, &sheets, vp, &interaction);
+        assert_eq!(initial[&wrap].display, Display::Block);
+        assert_eq!(initial[&p].fill.rgba(initial[&p].color), Some([12, 34, 56, 255]));
+
+        // Interaction-only hide (unchanged DOM): `#p` MUST remain styled just like a fresh cascade.
+        interaction.hovered.insert(wrap);
+        let cached = cache.compute(&doc, &sheets, vp, &interaction);
+        let fresh = compute_styles_from_root(&doc, doc.root(), sheets.iter().map(Rc::as_ref), vp, &interaction);
+        assert_eq!(cached[&wrap].display, Display::None);
+        assert_eq!(cached.len(), fresh.len());
+        assert_eq!(cached[&p].fill.rgba(cached[&p].color), Some([12, 34, 56, 255]));
     }
 }
