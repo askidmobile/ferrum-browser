@@ -56,6 +56,8 @@ impl JsRuntime {
         self.channels.discard_realm(realm, &self.heap);
         self.indexed.discard_realm(realm, &self.heap);
         self.animations.discard_realm(realm, &self.heap);
+        self.queries.discard_realm(realm);
+        self.view.observers.discard_realm(realm, &self.heap);
     }
     pub(crate) fn install_timers(&mut self) {
         install(self);

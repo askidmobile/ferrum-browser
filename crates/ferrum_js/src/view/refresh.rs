@@ -322,7 +322,7 @@ impl JsRuntime {
         realm: u16,
         mirror_doc: &Document,
         mirror_to_live: &HashMap<NodeId, NodeId>,
-        tree: &LayoutTree,
+        tree: Rc<LayoutTree>,
         styles: &HashMap<NodeId, ComputedStyle>,
         version: Option<u64>,
     ) {
@@ -333,6 +333,7 @@ impl JsRuntime {
         let extent = visit_into(&mut tmp_boxes, mirror_doc, &tree.root, &mut self.fonts);
         let content_size = (extent.right, tree.content_height);
         let mut new_nodes = Vec::with_capacity(mirror_to_live.len());
+        let mut live_to_mirror = HashMap::with_capacity(mirror_to_live.len());
         let main_root = self.doc.root();
         let live_styles = Rc::make_mut(&mut self.view.styles);
         for (&mirror_id, &live_id) in mirror_to_live {
@@ -345,6 +346,7 @@ impl JsRuntime {
             {
                 continue;
             }
+            live_to_mirror.insert(live_id, mirror_id);
             let mut touched = false;
             if let Some(r) = tree.node_bounds.get(&mirror_id) {
                 self.node_bounds
@@ -364,9 +366,17 @@ impl JsRuntime {
             }
         }
         let new_set: std::collections::HashSet<NodeId> = new_nodes.iter().copied().collect();
-        let prev_nodes = self
-            .realms
-            .update_layout_cache(realm, version, content_size, new_nodes);
+        let (prev_ver, prev_nodes) = self.realms.update_layout_cache(
+            realm,
+            version,
+            content_size,
+            new_nodes,
+            tree,
+            live_to_mirror,
+        );
+        if prev_ver != version && !self.view.observers.active.is_empty() {
+            self.view.observers.dirty = true;
+        }
         if !prev_nodes.is_empty() {
             let live_styles = Rc::make_mut(&mut self.view.styles);
             for old in prev_nodes {
@@ -389,7 +399,7 @@ impl JsRuntime {
         realm: u16,
         mirror_doc: &Document,
         mirror_to_live: &HashMap<NodeId, NodeId>,
-        tree: &LayoutTree,
+        tree: Rc<LayoutTree>,
         styles: &HashMap<NodeId, ComputedStyle>,
         external_sheets: &[(usize, Rc<Stylesheet>)],
         mirror_loading: bool,
@@ -508,7 +518,7 @@ impl JsRuntime {
             realm,
             &mirror.doc,
             &mirror.mirror_to_live,
-            &tree,
+            Rc::new(tree),
             &styles,
             Some(ver),
         );

@@ -47,6 +47,31 @@ impl JsRuntime {
             self.set_hidden(o, "length", JsVal::Number(self.history.length as f64));
         }
     }
+    pub(crate) fn record_child_fragment(&mut self, old_url: &str, new_url: &str, replace: bool) {
+        if self.realms.current == 0 {
+            return;
+        }
+        if self.history.child_entries.is_empty() {
+            self.history.child_entries.push((old_url.to_owned(), None));
+        }
+        let cursor = if replace {
+            self.history
+                .cursor
+                .min(self.history.child_entries.len().saturating_sub(1))
+        } else {
+            self.history.child_entries.truncate(self.history.cursor + 1);
+            if self.history.child_entries.len() >= MAX_ENTRIES {
+                self.history.child_entries.remove(0);
+            }
+            self.history.child_entries.push((new_url.to_owned(), None));
+            self.history.child_entries.len() - 1
+        };
+        if replace {
+            self.history.child_entries[cursor] = (new_url.to_owned(), None);
+        }
+        let len = self.history.child_entries.len();
+        self.init_history(len, cursor, None);
+    }
     pub(crate) fn traverse_child_history(&mut self, delta: i32) {
         if self.realms.current == 0 || self.history.child_entries.is_empty() {
             return;

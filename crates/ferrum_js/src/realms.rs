@@ -88,6 +88,7 @@ pub(crate) struct RealmIntrinsics {
     pub custom_registry: crate::components::RealmRegistry,
     pub animations_timeline: Option<ObjId>,
     pub queries_orientation: Option<ObjId>,
+    pub queries_landscape: Option<bool>,
     pub timeline: crate::performance::Timeline,
 }
 
@@ -149,6 +150,7 @@ impl RealmIntrinsics {
             custom_registry: Default::default(),
             animations_timeline: None,
             queries_orientation: None,
+            queries_landscape: None,
             timeline: Default::default(),
         }
     }
@@ -291,6 +293,8 @@ pub(crate) struct RealmMeta {
     pub content_size: (f32, f32),
     pub layout_version: Option<u64>,
     pub layout_nodes: Vec<NodeId>,
+    pub layout_tree: Option<std::rc::Rc<ferrum_layout::LayoutTree>>,
+    pub live_to_mirror: HashMap<NodeId, NodeId>,
     pub external_stylesheets: Vec<(usize, std::rc::Rc<ferrum_css::Stylesheet>)>,
     pub doc_url: String,
     pub pending_parser_scripts: VecDeque<ChildParserScript>,
@@ -390,6 +394,8 @@ impl RealmTable {
                 content_size: (0.0, 0.0),
                 layout_version: None,
                 layout_nodes: Vec::new(),
+                layout_tree: None,
+                live_to_mirror: HashMap::new(),
                 external_stylesheets: Vec::new(),
                 doc_url: String::new(),
                 pending_parser_scripts: VecDeque::new(),
@@ -607,6 +613,33 @@ impl RealmTable {
             .collect()
     }
 
+    pub(crate) fn active_child_realms(&self) -> Vec<RealmId> {
+        self.slots
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(i, s)| s.as_ref().filter(|s| s.meta.active).map(|_| i as RealmId))
+            .collect()
+    }
+
+    pub(crate) fn queries_orientation_for(
+        &self,
+        realm: RealmId,
+    ) -> Option<(Option<ObjId>, Option<bool>)> {
+        let saved = self.slots.get(realm as usize)?.as_ref()?.saved.as_ref()?;
+        Some((saved.queries_orientation, saved.queries_landscape))
+    }
+
+    pub(crate) fn layout_tree_for(
+        &self,
+        realm: RealmId,
+    ) -> Option<(&std::rc::Rc<ferrum_layout::LayoutTree>, &HashMap<NodeId, NodeId>)> {
+        let meta = self.meta(realm)?;
+        meta.layout_tree
+            .as_ref()
+            .map(|t| (t, &meta.live_to_mirror))
+    }
+
     pub(crate) fn external_stylesheets_for(
         &self,
         realm: RealmId,
@@ -714,13 +747,18 @@ impl RealmTable {
         version: Option<u64>,
         content_size: (f32, f32),
         nodes: Vec<NodeId>,
-    ) -> Vec<NodeId> {
+        layout_tree: std::rc::Rc<ferrum_layout::LayoutTree>,
+        live_to_mirror: HashMap<NodeId, NodeId>,
+    ) -> (Option<u64>, Vec<NodeId>) {
         let Some(Some(slot)) = self.slots.get_mut(realm as usize) else {
-            return Vec::new();
+            return (None, Vec::new());
         };
+        let prev_ver = slot.meta.layout_version;
         slot.meta.layout_version = version;
         slot.meta.content_size = content_size;
-        std::mem::replace(&mut slot.meta.layout_nodes, nodes)
+        slot.meta.layout_tree = Some(layout_tree);
+        slot.meta.live_to_mirror = live_to_mirror;
+        (prev_ver, std::mem::replace(&mut slot.meta.layout_nodes, nodes))
     }
 
     pub(crate) fn take_layout_nodes(&mut self, realm: RealmId) -> Vec<NodeId> {
@@ -729,6 +767,8 @@ impl RealmTable {
         };
         slot.meta.layout_version = None;
         slot.meta.content_size = (0.0, 0.0);
+        slot.meta.layout_tree = None;
+        slot.meta.live_to_mirror.clear();
         std::mem::take(&mut slot.meta.layout_nodes)
     }
 
@@ -1546,7 +1586,11 @@ pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
             .collect()
     };
     for (realm, size) in updates {
+        let mut resized = false;
         if let Some(Some(slot)) = rt.realms.slots.get_mut(realm as usize) {
+            if slot.meta.viewport_size != size {
+                resized = true;
+            }
             slot.meta.viewport_size = size;
             if let Some(saved) = slot.saved.as_mut() {
                 saved.viewport_size = size;
@@ -1554,6 +1598,9 @@ pub(crate) fn sync_in_heap_frame_viewports(rt: &mut JsRuntime) {
         }
         if rt.realms.current == realm {
             rt.viewport_size = size;
+        }
+        if resized {
+            rt.view.observers.dirty = true;
         }
     }
 }
@@ -1793,6 +1840,8 @@ fn create_child_realm(
             content_size: (0.0, 0.0),
             layout_version: None,
             layout_nodes: Vec::new(),
+            layout_tree: None,
+            live_to_mirror: HashMap::new(),
             external_stylesheets: Vec::new(),
             doc_url: doc_url.to_owned(),
             pending_parser_scripts: VecDeque::new(),
@@ -2392,6 +2441,7 @@ pub(crate) fn navigate_location(
         if new_url != current_url {
             set_child_doc_url(rt, realm, new_url.clone());
             rt.with_realm(realm, |rt| {
+                rt.record_child_fragment(&current_url, &new_url, replace);
                 let ev = crate::events::create(rt, "hashchange", true);
                 rt.set_prop_raw(ev, "oldURL", JsVal::str(&current_url));
                 rt.set_prop_raw(ev, "newURL", JsVal::str(&new_url));
@@ -2506,6 +2556,7 @@ pub(crate) fn location_set_prop(
         if target != current {
             set_child_doc_url(rt, realm, target.clone());
             rt.with_realm(realm, |rt| {
+                rt.record_child_fragment(&current, &target, false);
                 let ev = crate::events::create(rt, "hashchange", true);
                 rt.set_prop_raw(ev, "oldURL", JsVal::str(&current));
                 rt.set_prop_raw(ev, "newURL", JsVal::str(&target));
@@ -2657,19 +2708,22 @@ fn clone_in_heap_frame_doc_depth(rt: &JsRuntime, frame: NodeId, depth: u8) -> Op
             remote_slots.push((dst_f, src_f));
         }
     }
-    // Strip `<script>` (already executed in the real realm) and `<noscript>` when
-    // scripting is enabled in the child realm so the scriptless visual mirror matches.
-    let strip: Vec<NodeId> = out
-        .descendant_ids(out.root())
-        .filter(|&id| {
-            out.as_element(id).is_some_and(|el| {
-                el.namespace == ferrum_html::Namespace::Html
-                    && (el.tag_name == "script" || (skip_noscript && el.tag_name == "noscript"))
+    // Strip `<noscript>` when scripting is enabled in the live child realm so the
+    // scriptless visual mirror does not render `<noscript>` fallback content, while
+    // preserving `<script>` elements intact (inert under `js_enabled = false`) so
+    // structural CSS selectors (`:nth-child`, `:empty`, `+`, `~`, `:has(script)`) match.
+    if skip_noscript {
+        let strip: Vec<NodeId> = out
+            .descendant_ids(out.root())
+            .filter(|&id| {
+                out.as_element(id).is_some_and(|el| {
+                    el.namespace == ferrum_html::Namespace::Html && el.tag_name == "noscript"
+                })
             })
-        })
-        .collect();
-    for nid in strip {
-        out.detach(nid);
+            .collect();
+        for nid in strip {
+            out.detach(nid);
+        }
     }
     let focused = rt.focused_node.and_then(|live| {
         mirror_to_live

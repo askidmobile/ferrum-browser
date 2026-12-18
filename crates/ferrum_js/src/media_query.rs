@@ -1,8 +1,10 @@
 //! Live matchMedia results use the same CSS evaluator as style resolution.
 use crate::{JsRuntime, JsVal, ObjId, channels, events, value::{ObjectKind, PromiseState}};
 use ferrum_css::{MediaViewport, parser::matches_media_query};
+use std::collections::HashMap;
 
 struct Query {
+    realm: u16,
     id: ObjId,
     text: String,
     last: bool,
@@ -10,7 +12,7 @@ struct Query {
 #[derive(Default)]
 pub(crate) struct Queries {
     changes: Vec<Query>,
-    viewport: Option<(f32, f32, bool, bool)>,
+    viewports: HashMap<u16, (f32, f32, bool, bool)>,
     last_preferences_check: Option<std::time::Instant>,
     /// The realm's single `ScreenOrientation` instance (`screen.orientation`).
     /// `screen` is `[Replaceable]`, so it is rooted here rather than relying
@@ -21,19 +23,32 @@ pub(crate) struct Queries {
     landscape: Option<bool>,
 }
 impl Queries {
-    pub(crate) fn swap_realm_handles(&mut self, orientation: &mut Option<ObjId>) {
+    pub(crate) fn swap_realm_handles(
+        &mut self,
+        orientation: &mut Option<ObjId>,
+        landscape: &mut Option<bool>,
+    ) {
         std::mem::swap(&mut self.orientation, orientation);
+        std::mem::swap(&mut self.landscape, landscape);
+    }
+    pub(crate) fn discard_realm(&mut self, realm: u16) {
+        if realm == 0 {
+            return;
+        }
+        self.changes.retain(|q| q.realm != realm);
+        self.viewports.remove(&realm);
     }
     pub fn roots(&self, rt: &JsRuntime) -> impl Iterator<Item = ObjId> + '_ {
         let observed = self
             .changes
             .iter()
             .filter(|q| {
-                rt.events.observes_any(q.id)
-                    || matches!(
-                        rt.heap[q.id.0].props.get("onchange").map(|s| &s.value),
-                        Some(JsVal::Object(_))
-                    )
+                (q.realm == 0 || rt.realms.is_active(q.realm))
+                    && (rt.events.observes_any(q.id)
+                        || matches!(
+                            rt.heap[q.id.0].props.get("onchange").map(|s| &s.value),
+                            Some(JsVal::Object(_))
+                        ))
             })
             .map(|q| q.id)
             .chain(self.orientation)
@@ -47,15 +62,30 @@ impl Queries {
         if self.orientation_flip_pending(rt) {
             return true;
         }
+        for r in rt.realms.active_child_realms() {
+            if let Some((orient, last)) = rt.realms.queries_orientation_for(r)
+                && orient.is_some_and(|o| orientation_observed(rt, o))
+                && last.is_some_and(|l| l != is_landscape_for(rt, r))
+            {
+                return true;
+            }
+        }
         if self.changes.is_empty() {
             return false;
         }
-        let vp = viewport(rt);
-        let key = (vp.width, vp.height, vp.dark_mode, vp.reduced_motion);
-        self.viewport.map_or_else(
-            || self.changes.iter().any(|q| matches_media_query(&q.text, vp) != q.last),
-            |prev| prev != key,
-        )
+        for q in &self.changes {
+            if q.realm != 0 && !rt.realms.is_active(q.realm) {
+                continue;
+            }
+            let vp = viewport_for_realm(rt, q.realm);
+            let key = (vp.width, vp.height, vp.dark_mode, vp.reduced_motion);
+            if self.viewports.get(&q.realm).copied() != Some(key)
+                || matches_media_query(&q.text, vp) != q.last
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 impl Queries {
@@ -77,6 +107,11 @@ fn orientation_observed(rt: &JsRuntime, id: ObjId) -> bool {
 /// the CSS `orientation` media feature (a square viewport is landscape).
 fn is_landscape(rt: &JsRuntime) -> bool {
     rt.viewport_size.0 >= rt.viewport_size.1
+}
+
+fn is_landscape_for(rt: &JsRuntime, realm: u16) -> bool {
+    let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+    vp.0 >= vp.1
 }
 
 fn orientation_type(rt: &JsRuntime) -> &'static str {
@@ -187,6 +222,15 @@ fn viewport(rt: &JsRuntime) -> MediaViewport {
         reduced_motion: rt.reduced_motion,
     }
 }
+fn viewport_for_realm(rt: &JsRuntime, realm: u16) -> MediaViewport {
+    let vp = rt.realms.viewport_size_resolved(realm, rt.viewport_size);
+    MediaViewport {
+        width: vp.0,
+        height: vp.1,
+        dark_mode: rt.dark_mode,
+        reduced_motion: rt.reduced_motion,
+    }
+}
 pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
     if !rt.reduced_motion_managed
         && rt
@@ -203,28 +247,66 @@ pub(crate) fn tick(rt: &mut JsRuntime) -> bool {
             rt.dom_mutated = true;
         }
     }
-    let rotated = tick_orientation(rt);
-    let vp = viewport(rt);
-    let key = Some((vp.width, vp.height, vp.dark_mode, vp.reduced_motion));
-    if rt.queries.viewport == key {
+    let mut rotated = rt.with_realm(0, tick_orientation);
+    for child_realm in rt.realms.active_child_realms() {
+        if rt.realms.is_active(child_realm) {
+            rotated |= rt.with_realm(child_realm, tick_orientation);
+        }
+    }
+    let mut changed = Vec::new();
+    let mut active_keys: HashMap<u16, (MediaViewport, (f32, f32, bool, bool))> = HashMap::new();
+    let main_vp = viewport_for_realm(rt, 0);
+    active_keys.insert(
+        0,
+        (
+            main_vp,
+            (
+                main_vp.width,
+                main_vp.height,
+                main_vp.dark_mode,
+                main_vp.reduced_motion,
+            ),
+        ),
+    );
+    for r in rt.realms.active_child_realms() {
+        let vp = viewport_for_realm(rt, r);
+        active_keys.insert(r, (vp, (vp.width, vp.height, vp.dark_mode, vp.reduced_motion)));
+    }
+    let mut dirty_realms = Vec::new();
+    for (&r, &(_, key)) in &active_keys {
+        if rt.queries.viewports.get(&r).copied() != Some(key) {
+            rt.queries.viewports.insert(r, key);
+            dirty_realms.push(r);
+        }
+    }
+    if dirty_realms.is_empty() {
         return rotated;
     }
-    rt.queries.viewport = key;
-    let mut changed = vec![];
     for q in &mut rt.queries.changes {
+        if !dirty_realms.contains(&q.realm) {
+            continue;
+        }
+        let Some(&(vp, _)) = active_keys.get(&q.realm) else {
+            continue;
+        };
         let matches = matches_media_query(&q.text, vp);
         if q.last != matches {
-            changed.push((q.id, q.text.clone(), matches));
+            changed.push((q.realm, q.id, q.text.clone(), matches));
             q.last = matches;
         }
     }
     let fired = rotated || !changed.is_empty();
-    for (id, text, matches) in changed {
-        let ev = events::create_as(rt, "MediaQueryListEvent", "change", true);
-        rt.set_prop_raw(ev, "matches", JsVal::Bool(matches));
-        rt.set_prop_raw(ev, "media", JsVal::str(text));
-        events::dispatch(rt, id, ev);
-        rt.drain_microtasks();
+    for (realm, id, text, matches) in changed {
+        if realm != 0 && !rt.realms.is_active(realm) {
+            continue;
+        }
+        rt.with_realm(realm, |rt| {
+            let ev = events::create_as(rt, "MediaQueryListEvent", "change", true);
+            rt.set_prop_raw(ev, "matches", JsVal::Bool(matches));
+            rt.set_prop_raw(ev, "media", JsVal::str(text));
+            events::dispatch(rt, id, ev);
+            rt.drain_microtasks();
+        });
     }
     fired
 }
@@ -240,7 +322,8 @@ pub(crate) fn install(rt: &mut JsRuntime) {
         if let JsVal::Object(id) = this
             && let Some(q) = rt.queries.changes.iter().find(|q| q.id == id)
         {
-            return Ok(JsVal::Bool(matches_media_query(&q.text, viewport(rt))));
+            let vp = viewport_for_realm(rt, q.realm);
+            return Ok(JsVal::Bool(matches_media_query(&q.text, vp)));
         }
         Err(rt.throw_str("TypeError: expected MediaQueryList"))
     });
@@ -284,7 +367,12 @@ pub(crate) fn install(rt: &mut JsRuntime) {
             Some(rt.dom_interfaces["MediaQueryList"]),
             ObjectKind::Ordinary,
         );
-        rt.queries.changes.push(Query { id, text, last });
+        rt.queries.changes.push(Query {
+            realm: rt.realms.current,
+            id,
+            text,
+            last,
+        });
         Ok(JsVal::Object(id))
     });
 }

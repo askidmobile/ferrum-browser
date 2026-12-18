@@ -770,7 +770,8 @@ impl JsRuntime {
         std::mem::swap(&mut self.history, &mut other.history);
         self.custom.swap_realm(&mut other.custom_registry);
         self.animations.swap_realm_handles(&mut other.animations_timeline);
-        self.queries.swap_realm_handles(&mut other.queries_orientation);
+        self.queries
+            .swap_realm_handles(&mut other.queries_orientation, &mut other.queries_landscape);
         std::mem::swap(&mut self.timeline, &mut other.timeline);
     }
 
@@ -869,8 +870,12 @@ impl JsRuntime {
 
     /// Updates the CSS-pixel scroll offset observed on a child realm's visual mirror.
     pub fn set_child_scroll_pos(&mut self, realm: u16, pos: (f32, f32)) {
+        let prev = self.realms.scroll_pos_for(realm, self.scroll_pos);
         self.realms
             .set_scroll_pos_for(realm, pos, &mut self.scroll_pos);
+        if (prev.0 - pos.0).abs() > 0.01 || (prev.1 - pos.1).abs() > 0.01 {
+            self.view.observers.scroll_dirty = true;
+        }
     }
 
     /// Returns `true` when any active in-heap child realm has an unapplied window scroll.

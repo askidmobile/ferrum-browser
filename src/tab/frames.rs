@@ -1689,7 +1689,7 @@ fn publish_mirror_layouts_recursive(js: &mut JsRuntime, child: &mut Child) {
                 child.mirror_realm,
                 &mirror_js.doc,
                 &child.mirror_to_live,
-                &layout,
+                layout,
                 &child.tab.styles,
                 &mirror_js.view.sources.external,
                 mirror_loading,

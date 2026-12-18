@@ -3161,3 +3161,230 @@ fn gc_reclaims_discarded_child_realms_even_with_dom_listeners_canvas_and_animati
     rt.collect_garbage();
     assert_eq!(rt.live_realm_count(), 1);
 }
+
+#[test]
+fn child_media_query_changes_track_child_viewport_independently_of_parent() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:150px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><script>
+                window.__mqChanges = [];
+                window.__mql = matchMedia('(max-width: 300px)');
+                window.__mql.addEventListener('change', e => {
+                    window.__mqChanges.push(
+                        e.matches + ':' +
+                        (e instanceof window.MediaQueryListEvent) + ':' +
+                        !(e instanceof parent.MediaQueryListEvent)
+                    );
+                });
+              <\/script>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    page.tick();
+
+    // Child is 200px inside an 800px parent: must match (max-width: 300px) with zero spurious change events.
+    assert_eq!(
+        page.eval("(() => { const cw = document.getElementById('f').contentWindow; return cw.__mql.matches + '|' + cw.__mqChanges.join(','); })()"),
+        "true|",
+        "child matchMedia must evaluate against child viewport and not fire spurious changes from parent width"
+    );
+
+    // Resize ONLY the iframe wider than 300px -> change event must fire in child realm.
+    page.eval("document.getElementById('f').style.width = '400px';");
+    page.tick();
+    page.tick();
+    assert_eq!(
+        page.eval("(() => { const cw = document.getElementById('f').contentWindow; return cw.__mql.matches + '|' + cw.__mqChanges.join(','); })()"),
+        "false|false:true:true",
+        "widening only the iframe must fire MediaQueryList change event in child realm"
+    );
+
+    // Shrink iframe back below 300px -> change event must fire again with matches=true.
+    page.eval("document.getElementById('f').style.width = '220px';");
+    page.tick();
+    page.tick();
+    assert_eq!(
+        page.eval("(() => { const cw = document.getElementById('f').contentWindow; return cw.__mql.matches + '|' + cw.__mqChanges.join(','); })()"),
+        "true|false:true:true,true:true:true"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_resize_and_intersection_observers_receive_live_child_geometry() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r#"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:240px;height:120px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><body style="margin:0">
+                <div id="box" style="width:150px;height:60px"></div>
+                <div style="height:300px"></div>
+                <div id="below" style="width:100px;height:50px"></div>
+                <script>
+                  window.__roLog = [];
+                  window.__ioMap = {};
+                  window.__realmOk = true;
+                  const box = document.getElementById('box');
+                  const below = document.getElementById('below');
+                  const ro = new ResizeObserver(entries => {
+                      for (const e of entries) {
+                          if (!(e instanceof window.ResizeObserverEntry) || (e instanceof parent.ResizeObserverEntry)) {
+                              window.__realmOk = false;
+                          }
+                          window.__roLog.push(Math.round(e.contentRect.width) + 'x' + Math.round(e.contentRect.height));
+                      }
+                  });
+                  ro.observe(box);
+                  const io = new IntersectionObserver(entries => {
+                      for (const e of entries) {
+                          if (!(e instanceof window.IntersectionObserverEntry) || (e instanceof parent.IntersectionObserverEntry)) {
+                              window.__realmOk = false;
+                          }
+                          window.__ioMap[e.target.id] = e.isIntersecting;
+                      }
+                  });
+                  io.observe(box);
+                  io.observe(below);
+                <\/script>
+              </body>`;
+            </script></body>"#;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = document.getElementById('f').contentWindow;
+                return [cw.__realmOk, cw.__roLog.join(','), cw.__ioMap.box, cw.__ioMap.below].join('|');
+            })()
+            "#
+        ),
+        "true|150x60|true|false",
+        "child ResizeObserver and IntersectionObserver must see live child geometry and child viewport"
+    );
+
+    // Resize #box and scroll child viewport down to #below.
+    page.eval(
+        r#"
+        (() => {
+            const f = document.getElementById('f');
+            f.contentDocument.getElementById('box').style.width = '190px';
+            f.contentWindow.scrollTo(0, 320);
+        })()
+        "#,
+    );
+    page.tick();
+    page.tick();
+
+    assert_eq!(
+        page.eval(
+            r#"
+            (() => {
+                const cw = document.getElementById('f').contentWindow;
+                return [cw.__realmOk, cw.__roLog.join(','), cw.__ioMap.box, cw.__ioMap.below].join('|');
+            })()
+            "#
+        ),
+        "true|150x60,190x60|false|true",
+        "child ResizeObserver and IntersectionObserver must reflect child element resize and child scroll"
+    );
+    drop(root_srv);
+}
+
+#[test]
+fn child_fragment_navigations_record_session_history_and_support_back_forward() {
+    let mut rt = runtime("<!doctype html><body></body>");
+    eval(
+        &mut rt,
+        r#"
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        window.__f = f;
+        const cw = f.contentWindow;
+        cw.__hashes = [];
+        cw.__pops = 0;
+        cw.addEventListener('hashchange', e => cw.__hashes.push(e.oldURL + '->' + e.newURL));
+        cw.addEventListener('popstate', () => cw.__pops++);
+        cw.location.hash = '#one';
+        cw.location.assign('#two');
+        cw.location.replace('#two-r');
+        "#,
+    );
+    assert_eq!(
+        eval(
+            &mut rt,
+            "window.__f.contentWindow.history.length + '|' + window.__f.contentWindow.location.hash + '|' + window.location.hash"
+        ),
+        "3|#two-r|"
+    );
+
+    eval(&mut rt, "window.__f.contentWindow.history.back();");
+    tick_rt(&mut rt, 5);
+    assert_eq!(eval(&mut rt, "window.__f.contentWindow.location.hash"), "#one");
+
+    eval(&mut rt, "window.__f.contentWindow.history.back();");
+    tick_rt(&mut rt, 5);
+    assert_eq!(eval(&mut rt, "window.__f.contentWindow.location.hash"), "");
+
+    eval(&mut rt, "window.__f.contentWindow.history.forward();");
+    tick_rt(&mut rt, 5);
+    assert_eq!(
+        eval(&mut rt, "window.__f.contentWindow.location.hash + '|' + window.__f.contentWindow.__pops + '|' + window.__f.contentWindow.__hashes.length"),
+        "#one|3|6",
+        "child fragment navigations must record session history entries and replay hashchange/popstate on back/forward"
+    );
+}
+
+#[test]
+fn visual_mirror_preserves_inert_script_nodes_for_structural_css_selectors() {
+    let (base, root_srv) = server(2, |req| {
+        if req.starts_with("GET /favicon.ico ") {
+            return response("204 No Content", "", "");
+        }
+        let html = r##"<!doctype html><body style="margin:0">
+            <iframe id="f" style="display:block;width:200px;height:140px;border:0"></iframe>
+            <script>
+              const f = document.getElementById('f');
+              f.srcdoc = `<!doctype html><style>
+                body { margin: 0; }
+                p { width: 100px; height: 80px; margin: 0; background: #cc2222; }
+                p:nth-child(2) { width: 140px; background: #22aa55; }
+                div:has(> script) > p { height: 110px; }
+              </style><body><div><script type="application/json">{"k":1}<\/script><p id="p">Text</p></div></body>`;
+            </script></body>"##;
+        response("200 OK", "Content-Type: text/html; charset=utf-8\r\n", html)
+    });
+
+    let mut page = Page::open(&base);
+    page.tick();
+
+    assert_eq!(
+        page.frame_pixel("f", 50.0, 50.0),
+        0x22aa55,
+        "visual mirror must preserve inert <script> nodes so structural selectors like p:nth-child(2) match"
+    );
+    assert_eq!(
+        page.eval("(() => { const p = document.getElementById('f').contentDocument.getElementById('p'); return p.offsetWidth + '|' + p.offsetHeight; })()"),
+        "140|110",
+        "child layout must preserve inert <script> nodes for :nth-child and :has(> script) selectors"
+    );
+    drop(root_srv);
+}
